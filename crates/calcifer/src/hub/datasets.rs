@@ -14,11 +14,12 @@ use std::{
 };
 
 use api::{
+    calcifer::OperationKind,
     error::{Error, Kind},
     hub::datasets::{
         DEFAULT_CONCURRENCY, DatasetCard, DatasetDeleted, DatasetRef, DatasetRelease,
         DatasetSearch, DatasetTarget, DatasetTree, DatasetUnpublished, DatasetUpdate,
-        LocalDatasetCas, PullOptions, PushResult, normalize_sha256, pull_dataset,
+        LocalDatasetCas, PullOptions, PushResult, Stretch, Told, normalize_sha256, pull_dataset,
     },
     ids::Digest,
 };
@@ -37,7 +38,27 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 
 use super::{origin, reader, refusal, signed_in};
-use crate::api::{Api, Refusal, parse};
+use crate::{
+    Calcifer,
+    api::{Api, Refusal, parse},
+    doing::Listed,
+};
+
+/// The row of dataset `name` while its files come here or go to the Hub, and what hears of their bytes (cl-1761).
+fn in_queue(api: &Api, kind: OperationKind, name: &str) -> (Arc<Listed<Arc<Calcifer>>>, Told) {
+    let row = Arc::new(Listed::of(api.calcifer.clone(), "local", None, kind, name, 0));
+    let hears = row.clone();
+    let told: Told = Arc::new(move |stretch| match stretch {
+        Stretch::Due(bytes) => hears.due(bytes as i64),
+        Stretch::Moved(bytes) => hears.moved_by(bytes),
+    });
+    (row, told)
+}
+
+fn stopped(what: &str, name: &str) -> Refusal {
+    let error = Error::new(Kind::Conflict, "dataset_stopped", format!("The {what} of {name} was stopped."));
+    Refusal(error.remedy("Start it again to go on: what's whole already doesn't move twice."))
+}
 
 #[derive(Deserialize, Default)]
 pub(super) struct ListQuery {
@@ -216,39 +237,51 @@ pub(super) async fn push(
         unique_blobs.push((entry.sha256.clone(), entry.length.max(0) as u64, path));
     }
 
+    let dataset = format!("{org}/{name}");
+    let (row, told) = in_queue(&api, OperationKind::DatasetPush, &dataset);
+    told(Stretch::Due(unique_blobs.iter().map(|(_, length, _)| length).sum()));
     let concurrency = req.concurrency.unwrap_or(DEFAULT_CONCURRENCY).clamp(1, 32);
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut set = tokio::task::JoinSet::new();
     let uploaded_count = Arc::new(Mutex::new(0usize));
     let dedup_count = Arc::new(Mutex::new(0usize));
 
-    for (sha256, length, path) in unique_blobs {
-        let permit = sem.clone().acquire_owned().await.map_err(|e| {
-            Refusal(Error::new(Kind::Internal, "dataset_push_semaphore", e.to_string()))
-        })?;
-        let client = client.clone();
-        let hub = hub.clone();
-        let uploaded_count = Arc::clone(&uploaded_count);
-        let dedup_count = Arc::clone(&dedup_count);
-        set.spawn(async move {
-            let _permit = permit;
-            let uploaded = client
-                .upload_dataset_blob_file(&sha256, length, &path)
-                .await
-                .map_err(|e| refusal(&hub, e))?;
-            if uploaded {
-                *uploaded_count.lock().await += 1;
-            } else {
-                *dedup_count.lock().await += 1;
-            }
-            Ok::<(), Refusal>(())
-        });
-    }
+    let sends = async {
+        for (sha256, length, path) in unique_blobs {
+            let permit = sem.clone().acquire_owned().await.map_err(|e| {
+                Refusal(Error::new(Kind::Internal, "dataset_push_semaphore", e.to_string()))
+            })?;
+            let client = client.clone();
+            let hub = hub.clone();
+            let uploaded_count = Arc::clone(&uploaded_count);
+            let dedup_count = Arc::clone(&dedup_count);
+            let (row, told) = (row.clone(), told.clone());
+            set.spawn(async move {
+                let _permit = permit;
+                let uploaded = client
+                    .upload_dataset_blob_file(&sha256, length, &path, &told)
+                    .await
+                    .map_err(|e| refusal(&hub, e))?;
+                if uploaded {
+                    *uploaded_count.lock().await += 1;
+                } else {
+                    row.due(-(length as i64));
+                    *dedup_count.lock().await += 1;
+                }
+                Ok::<(), Refusal>(())
+            });
+        }
 
-    while let Some(joined) = set.join_next().await {
-        joined.map_err(|e| {
-            Refusal(Error::new(Kind::Internal, "dataset_push_task", e.to_string()))
-        })??;
+        while let Some(joined) = set.join_next().await {
+            joined.map_err(|e| {
+                Refusal(Error::new(Kind::Internal, "dataset_push_task", e.to_string()))
+            })??;
+        }
+        Ok::<(), Refusal>(())
+    };
+    tokio::select! {
+        sent = sends => sent?,
+        () = row.stopped() => return Err(stopped("upload", &dataset)),
     }
 
     let tree_uploaded = client
@@ -323,15 +356,18 @@ pub(super) async fn pull(
         }
         Some(ver) => DatasetTarget::Release(ver.to_owned()),
     };
+    let dataset = format!("{org}/{name}");
     let dataset_ref = DatasetRef { org, name, target };
     let cas = LocalDatasetCas::default_cache();
     let opts = PullOptions {
         paths: req.paths,
         concurrency: req.concurrency.unwrap_or(DEFAULT_CONCURRENCY).clamp(1, 32),
     };
-    let pulled = pull_dataset(&client, &cas, &dataset_ref, None, &opts)
-        .await
-        .map_err(|e| refusal(&hub, e))?;
+    let (row, told) = in_queue(&api, OperationKind::DatasetPull, &dataset);
+    let pulled = tokio::select! {
+        pulled = pull_dataset(&client, &cas, &dataset_ref, None, &opts, &told) => pulled.map_err(|e| refusal(&hub, e))?,
+        () = row.stopped() => return Err(stopped("download", &dataset)),
+    };
     let tree = cas.read_tree(&pulled.snapshot).map_err(|e| {
         Refusal(Error::new(
             Kind::Internal,

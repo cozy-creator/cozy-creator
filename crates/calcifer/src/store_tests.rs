@@ -13,6 +13,7 @@ fn store() -> Arc<Store> {
         wal: platform::durable::wal::Wal::new("state.db"),
         rewrote: Default::default(),
         checkpoint: Default::default(),
+        trial: Default::default(),
     })
 }
 
@@ -544,7 +545,7 @@ fn a_deletion_cut_short_is_finished_at_the_next_start() {
     reader.query_row("SELECT count(*) FROM projects", [], |row| row.get::<_, i64>(0)).unwrap();
     let no_vacuum = |auth: AuthContext<'_>| if matches!(auth.action, AuthAction::Attach { .. }) { Authorization::Deny } else { Authorization::Allow };
     store.writer.lock().unwrap().authorizer(Some(no_vacuum)).unwrap();
-    store.projects_gone(&["the-projects-id".into()]).unwrap();
+    store.projects_gone(&[("the-projects-id".into(), film.into())]).unwrap();
     assert_eq!((owed(&store), left("live")), (true, 4));
     killed("live", "deleted");
     // As one from before this was noted.
@@ -565,6 +566,50 @@ fn a_deletion_cut_short_is_finished_at_the_next_start() {
         let next = Store::open(&at(name)).unwrap();
         assert_eq!((owed(&next), left(name), next.known_projects().unwrap().len()), (false, 0, 0), "{name}");
     }
+}
+
+/// A picture was deleted for good. What runs had staged goes with it if only runs read it that made nothing else, such as a crop for it, and none of them is going.
+#[test]
+fn what_was_staged_for_a_deleted_picture_goes_with_it() {
+    let digest = |of: &str| Digest::of(of.as_bytes());
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE runs (id, inputs, state); CREATE TABLE outputs (run, digest, done)").unwrap();
+    for (run, inputs, state, made) in [
+        ("made it", vec!["its crop", "a face"], "settled", vec!["picture"]),
+        ("read it", vec!["picture"], "settled", vec!["another"]),
+        ("made two", vec!["their crop"], "settled", vec!["picture", "another"]),
+        ("made nothing", vec!["a film"], "settled", vec![]),
+        ("made one that's still used", vec!["a face"], "settled", vec!["another"]),
+        ("is going", vec!["used"], "accepted", vec![]),
+        ("made it too", vec!["used"], "settled", vec!["picture"]),
+    ] {
+        let inputs: Vec<(Digest, u64)> = inputs.into_iter().map(|input| (digest(input), 1)).collect();
+        conn.execute("INSERT INTO runs VALUES (?1, ?2, ?3)", params![run, serde_json::to_string(&inputs).unwrap(), state]).unwrap();
+        for output in made { conn.execute("INSERT INTO outputs VALUES (?1, ?2, 1)", params![run, digest(output).to_string()]).unwrap(); }
+    }
+    let goes = |gone: &str| super::staged_for_gone(&conn, &[digest(gone)].into()).unwrap();
+    assert_eq!(goes("picture"), ([digest("picture"), digest("its crop")].into(), true), "a run that's going reads what it was made from too");
+    assert_eq!(goes("used"), (Default::default(), true), "a run that's going reads it");
+    assert_eq!(goes("another").1, false);
+}
+
+/// An earlier Cozy kept where each deleted project had been. None of it is left once this one has opened the store.
+#[test]
+fn where_deleted_projects_were_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("state.db");
+    drop(Store::open(&at).unwrap());
+    let named = || std::fs::read_dir(dir.path()).unwrap().flatten().any(|file| std::fs::read(file.path()).unwrap().windows(10).any(|part| part == b"quiet-film"));
+    let earlier = Connection::open(&at).unwrap();
+    earlier.execute_batch("CREATE TABLE projects_gone (id TEXT PRIMARY KEY, code TEXT NOT NULL, path TEXT NOT NULL) STRICT;
+        INSERT INTO projects_gone (id, code, path) VALUES ('gone-1', '', '/projects/quiet-film')").unwrap();
+    drop(earlier);
+    assert!(named());
+    let store = Store::open(&at).unwrap();
+    assert!(!named());
+    store.project_opened("its-id", "", std::path::Path::new("/projects/quiet-film"), None, None).unwrap();
+    store.projects_gone(&[("its-id".into(), "/projects/quiet-film".into())]).unwrap();
+    assert!(!named(), "nor is it kept of one deleted now");
 }
 
 /// A store made before a clean-up named its project still has what's owed, and takes more.
@@ -640,11 +685,42 @@ fn a_deletion_makes_no_other_file() {
         std::iter::from_fn(|| events.next().ok().map(|event| event.file_name().unwrap().to_string_lossy().into_owned()))
             .filter(|name| !["state.db", "state.db-wal", "state.db-shm"].contains(&name.as_str())).collect::<std::collections::BTreeSet<_>>()
     };
-    store.projects_gone(&["the-projects-id".into()]).unwrap();
+    store.projects_gone(&[("the-projects-id".into(), "/projects/film".into())]).unwrap();
     assert_eq!(others(), Default::default());
     // One that keeps its temporary data in files is seen here.
     Connection::open(&at).unwrap().execute_batch("PRAGMA temp_store = FILE; VACUUM").unwrap();
     assert!(!others().is_empty());
+}
+
+/// var-028: a run stopped because other programs needed the RAM goes back in line there, and says why once it was its last attempt.
+#[test]
+fn a_run_stopped_for_the_computers_ram_goes_back_in_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    store.put_machine(&MachineRow {
+        name: "pod".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(),
+        rental_id: None, endpoint: None, key: dir.path().join("pod.key"),
+        state: MachineState::Ready, served: true, reason: None, tier: None,
+    }).unwrap();
+    let id = RunId::mint([43; 12]);
+    store.submit(id.as_str(), id.as_str(), NewRun {
+        project: None, id: id.clone(), kind: Kind::Call, target: "test/chat".into(), hub: None,
+        machine: Some("pod".into()), pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join("out"),
+        warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+        batch: String::new(), job: None, task: Task::None,
+    }).unwrap();
+    let said = "Other programs needed this computer's RAM, so this was stopped.";
+    let outcome = v1::Outcome { status: "failed".into(), reason: Some(Reason { code: RAM_TAKEN.into(), message: said.into(), ..Default::default() }), ..Default::default() };
+    for attempt in 1..=ATTEMPTS {
+        assert!(store.mark_sent(id.as_str(), "pod").unwrap());
+        store.accept(id.as_str(), "pod", &v1::RunState { number: attempt.into(), state: "running".into(), started_at_ms: now_ms() as u64, ..Default::default() }).unwrap();
+        store.settle(id.as_str(), &outcome, 1).unwrap();
+        let row = store.run(id.as_str()).unwrap().unwrap();
+        let again = attempt < ATTEMPTS;
+        assert_eq!((row.state == State::Queued, row.attempt, row.machine.as_deref()), (again, attempt + u32::from(again), Some("pod")));
+    }
+    let end = store.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap().reason.expect("why it ended");
+    assert_eq!((end.code.as_str(), end.message.as_str()), (RAM_TAKEN, said));
 }
 
 /// cl-1529: a machine that lost its journal has no record of a run. One that hadn't ended is sent again; one whose end is on record here isn't.

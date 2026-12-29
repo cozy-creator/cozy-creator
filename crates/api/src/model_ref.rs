@@ -111,6 +111,19 @@ fn slug(part: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+/// Whether `org/name` can be something of the Hub's: two of its segments, and none that a person gave on this computer (`local/…`). The Hub is
+/// asked about nothing else, as what isn't its own it needn't hear of.
+pub fn hubs(org: &str, name: &str) -> bool {
+    !org.eq_ignore_ascii_case("local") && (org == ROOT || slug(org)) && slug(name)
+}
+
+/// Whether `text`, typed to find a model, names a source and no model of the Hub's: `local/…`, an address or a path.
+pub fn a_source(text: &str) -> bool {
+    let text = text.trim_start();
+    let drive = matches!(text.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    drive || text.contains("://") || text.starts_with(['/', '~', '.', '\\']) || text.get(..6).is_some_and(|org| org.eq_ignore_ascii_case("local/"))
+}
+
 /// A release or lane label: alphanumeric first, then up to 63 of `A-Za-z0-9._+!-`.
 pub fn label(flag: &str, value: &str) -> Result<String, Error> {
     match tensorfs::format::label(value) {
@@ -137,6 +150,16 @@ pub fn components(raw: &str) -> (&str, Vec<String>) {
         Some((head, tail)) if !head.is_empty() && !head.ends_with("@sha256") && !["sha256", "run"].contains(&head)
             && tail.split(',').all(name) => (head, tail.split(',').map(str::to_owned).collect()),
         _ => (raw, vec![]),
+    }
+}
+
+/// `raw` with the components its slot reads of it, where it names none itself and they aren't all of it.
+pub fn with_components<S: AsRef<str>>(raw: &str, of_slot: &[S]) -> String {
+    let read: Vec<&str> = of_slot.iter().map(|part| part.as_ref().trim()).filter(|part| !part.is_empty()).collect();
+    match read[..] {
+        [] | ["model"] => raw.to_owned(),
+        _ if !components(raw).1.is_empty() => raw.to_owned(),
+        _ => format!("{raw}:{}", read.join(",")),
     }
 }
 

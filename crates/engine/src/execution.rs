@@ -4,7 +4,7 @@ use platform::durable::create_dir_below;
 use platform::process::Birth;
 use crate::{
     journal::{
-        Artifact, CallMemo, Execution, Invocation, Journal, Outcome, ProgressSnapshot,
+        Artifact, CallMemo, Execution, Invocation, Journal, Outcome, Paused, ProgressSnapshot,
         ResultRecord, State, Waits,
     },
     run_table::{Record, What},
@@ -239,6 +239,7 @@ pub(crate) struct Engine {
     /// The machine's persistent model-weights store (also holds run objects in local mode).
     pub(crate) store: Arc<crate::storage::Store>,
     roots: Mutex<crate::storage::Roots>,
+    pub(crate) brought: Mutex<crate::reclaim::Brought>,
     private_roots: Mutex<HashMap<String, Arc<Mutex<crate::storage::Roots>>>>,
     /// Projects whose folders are gone, whose records go as the last of their runs ends (cl-1031).
     gone: Mutex<HashSet<String>>,
@@ -275,9 +276,17 @@ pub(crate) struct Engine {
     preparations_stopped: AtomicBool,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
+    /// The runs that are paused now (`observe_pause`). Held while what a run's calls do is put on its box (`calls_moved`).
+    paused: Mutex<HashSet<RunKey>>,
     /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
     /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
+    /// The runs whose outcome is being written, or is written and not on the disk (`kept_outcome`). None can be told apart, so all wait, if
+    /// the disk refused what an earlier engine left, as this one began (`unsure_since_start`).
+    unsure_outcomes: Mutex<HashSet<RunKey>>,
+    unsure_since_start: AtomicBool,
+    /// The disk refused that a project's records are gone (`retired`).
+    retirement_refused: AtomicBool,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
     /// Each running run's text outputs so far (xs-209), and what it thought before them, dropped at its end:
@@ -346,7 +355,11 @@ impl Stoppable {
 }
 impl Drop for Stoppable {
     fn drop(&mut self) {
-        self.engine.preparations.lock().unwrap().remove(&self.key);
+        // A run that was parked may be prepared anew by now, under a stop of its own.
+        let mut preparations = self.engine.preparations.lock().unwrap();
+        if preparations.get(&self.key).is_some_and(|preparation| preparation.stop.is(&self.stop)) {
+            preparations.remove(&self.key);
+        }
     }
 }
 
@@ -407,6 +420,11 @@ fn stop_preparation<T>(
             (Some(preparation.stop.clone()), preparation.halt.clone())
         });
     Ok((record, prep_stop, halt))
+}
+
+/// Whether the disk refuses what an earlier engine left in `journal`, just opened: some of it may be in memory alone.
+fn is_unsure(journal: &Journal) -> bool {
+    journal.committed().0.refused().is_some()
 }
 
 /// See `Engine::hold_objects`.
@@ -499,7 +517,7 @@ impl Engine {
             let mut journal = Journal::open(root)?;
             journal.forget_lists(|header| store.holds(header))?;
             journal.interrupt_preparations(None, |_| false)?;
-            let reader = Journal::open_reader(root)?;
+            let reader = Journal::open_reader(root, &journal)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
             journal.empty_wal();
             (Some(Mutex::new(journal)), Some(Mutex::new(reader)))
@@ -509,6 +527,7 @@ impl Engine {
         } else {
             Arc::new(crate::blob_store::BlobStore::default_local(root))
         };
+        let unsure = journal.as_ref().is_some_and(|journal: &Mutex<Journal>| is_unsure(&journal.lock().unwrap()));
         let records = journal.as_ref().map(|journal: &Mutex<Journal>| journal.lock().unwrap().records()).unwrap_or_default();
         let backend = Arc::new(crate::run_table::JournalBackend {
             journal,
@@ -532,6 +551,7 @@ impl Engine {
             triage_memory: Mutex::new(HashMap::new()),
             store,
             roots: Mutex::default(),
+            brought: Mutex::default(),
             private_roots: Mutex::default(),
             gone: Mutex::default(),
             away: Mutex::default(),
@@ -552,7 +572,11 @@ impl Engine {
             preparations: Mutex::new(HashMap::new()),
             preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
+            paused: Mutex::new(HashSet::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
+            unsure_outcomes: Mutex::default(),
+            unsure_since_start: unsure.into(),
+            retirement_refused: Default::default(),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
             run_stops: Mutex::new(HashMap::new()),
@@ -749,6 +773,13 @@ impl Engine {
             tracing::warn!("a project's folder doesn't answer: what is yet to be recorded there isn't");
         }
         self.backend.give_up_records();
+    }
+    /// What is asked for from now on (`later`) is written by who reads the run, until the given end is dropped.
+    #[cfg(test)]
+    pub(crate) fn writes_nothing_itself(&self) -> std::sync::mpsc::Sender<()> {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        self.threads.add(None, move || { let _ = ended.recv(); });
+        end
     }
     /// A record of top-level run `run` that is written a moment later: no caller waits for the disk. Not for who has the journal.
     fn later(&self, run: RunKey, private: Option<api::machine::LocalPrivateStorage>, what: What) {
@@ -1365,7 +1396,7 @@ impl Engine {
         // before entering `with_journal` so zero async writes can land after `retire_project`.
         let _retiring = self.enter_retiring_project(project_id);
         self.flush_project(Some(project_id));
-        self.with_journal(|j| {
+        let ((), flush) = self.with_journal_deferred(|j| {
             if self.run_table.has_active_for_project(project_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
@@ -1384,11 +1415,34 @@ impl Engine {
             self.private_roots.lock().unwrap().remove(project_id);
             j.retire_project(project_id)
         })?;
+        // A disk that refuses it keeps no project open.
+        if let Err(error) = self.retired(flush) { tracing::warn!("a locked project's records are gone here, but not from the disk yet: {error}"); }
         self.empty_wal();
         Ok(())
     }
-    /// After a retirement: the WAL emptied on the status reader's connection, so that reader is held off and only one outside
-    /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write. The journal
+    /// Waits until the records of a project are gone from the disk, too. If that refuses it, dispatch goes on asking (`retire_refused`).
+    fn retired(&self, flush: JournalFlush) -> io::Result<()> {
+        let flushed = flush.wait();
+        if flushed.is_err() {
+            self.retirement_refused.store(true, Ordering::Release);
+            self.notify_activity();
+        }
+        flushed
+    }
+    /// What a project's end here left on the disk as that refused it goes as soon as it takes it. The error until then.
+    fn retire_refused(&self) -> io::Result<()> {
+        if !self.retirement_refused.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(error) = self.with_journal(|_| Ok(())) {
+            self.retirement_refused.store(true, Ordering::Release);
+            return Err(error);
+        }
+        self.empty_wal();
+        Ok(())
+    }
+    /// After a retirement or a whole purge: the WAL emptied on the status reader's connection, so that reader is held off and only
+    /// one outside Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write. The journal
     /// is held meanwhile: a write that doesn't wait (`Journal::at_once`) would take this for another program.
     fn empty_wal(&self) {
         if let (Some(journal), Some(reader)) = (&self.backend.journal, &self.backend.reader) {
@@ -1490,7 +1544,7 @@ impl Engine {
             Ok(!held)
         })?;
         drop(owned);
-        let flushed = flush.wait();
+        let flushed = self.retired(flush);
         if went {
             let left: Vec<RunKey> = left.into_iter().collect();
             for run in &left {
@@ -1513,6 +1567,10 @@ impl Engine {
     /// again what is left of its runs (`private_io::admit`).
     fn over(&self, key: &RunKey) {
         self.owned.lock().remove(key);
+        self.let_go_of(key);
+    }
+    /// The rest of `over`, once nobody here owns run `key`.
+    fn let_go_of(&self, key: &RunKey) {
         self.notify_activity();
         let Some(project) = self.of_project(&key.id) else { return };
         let gone = self.gone.lock().unwrap().contains(&project);
@@ -1565,10 +1623,13 @@ impl Engine {
         match crate::private_io::current() {
             Some(scope) => {
                 let store = crate::private_io::store(&scope)?;
-                self.roots_of(&scope).lock().unwrap().reset(&store, objects)
+                self.roots_of(&scope).lock().unwrap().reset(&store, objects)?;
             }
-            None => self.roots.lock().unwrap().reset(self.run_store(), objects),
+            None => self.roots.lock().unwrap().reset(self.run_store(), objects)?,
         }
+        // The models of a run that ended may go for others now.
+        crate::reclaim::ask_reclaimable();
+        Ok(())
     }
 
     /// Writes a run object (input/output/tree manifest) into the appropriate run store, sealing
@@ -1709,13 +1770,25 @@ impl Engine {
         actor: &str,
         alias: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
+        if Self::has_packages() {
+            let own = self.planned(|at| crate::plans::installation(at, actor, alias))?;
+            if own.is_some() { return Ok(own); }
+        }
         self.read_journal(|j| j.installation(actor, alias))
+    }
+    /// Whether the current project has its own packages in it, and their installations too (`plans`), as an encrypted one does.
+    fn has_packages() -> bool {
+        crate::private_io::current().is_some_and(|project| !project.ordinary)
     }
     pub(crate) fn installation_for_generation(
         &self,
         actor: &str,
         generation: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
+        if Self::has_packages() {
+            let own = self.planned(|at| crate::plans::installations(at, actor))?.into_iter().find(|own| own.generation == generation);
+            if own.is_some() { return Ok(own); }
+        }
         self.read_journal(|j| j.installation_for_generation(actor, generation))
     }
     pub(crate) fn bound_generations(&self) -> io::Result<std::collections::HashSet<String>> {
@@ -1732,10 +1805,20 @@ impl Engine {
                 return Ok(out);
             }
         }
-        self.read_journal(|j| j.bound_generations())
+        let mut bound = self.read_journal(|j| j.bound_generations())?;
+        if Self::has_packages() { bound.extend(self.planned(crate::plans::generations)?); }
+        Ok(bound)
     }
+    /// What `actor` installed, by alias. An encrypted project's folder is asked for its own.
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
-        Ok(self.read_journal(|j| j.installations(actor))?.decoded())
+        let mut found = self.read_journal(|j| j.installations(actor))?.decoded();
+        if Self::has_packages() {
+            let own = self.planned(|at| crate::plans::installations(at, actor))?;
+            found.retain(|installed| own.iter().all(|own| own.alias != installed.alias));
+            found.extend(own);
+            found.sort_by(|one, other| one.alias.cmp(&other.alias));
+        }
+        Ok(found)
     }
     /// Durable journal mutation, on disk when it returns: `journal.czvb1` of the active encrypted scope when sealed vaults are
     /// active, else the machine's own journal. That wait for the disk is made with the journal free, and so is every wait for a
@@ -1758,6 +1841,14 @@ impl Engine {
         }
         self.backend.sync_writes.fetch_add(1, Ordering::AcqRel);
         crate::private_journal::unit(false, || f(&mut self.local_journal()))
+    }
+    /// [`Engine::with_journal`] without its last wait, for a step a power loss may take back whole: a project's payloads are on disk
+    /// before what names them commits, and that commit follows with the next flush.
+    fn with_journal_unwaited<T>(&self, f: impl FnMut(&mut Journal) -> io::Result<T>) -> io::Result<T> {
+        if let Some(vault) = &self.backend.sealed_vault {
+            return vault.active_unlocked()?.with_journal_coalesced(f);
+        }
+        self.with_journal_deferred(f).map(|(out, _)| out)
     }
     /// A durable mutation under the caller's locks (e.g. `progress`): once it drops them, it waits for the flush answered.
     fn with_journal_deferred<T>(
@@ -1801,6 +1892,19 @@ impl Engine {
             Some(scope) => crate::project_objects::on(&scope, project),
             None => self.with_journal(journal),
         }
+    }
+    /// `read` of what planning left (`plans`), which of a project only a thread that nobody else waits for asks.
+    pub(crate) fn planned<T>(&self, read: impl Fn(&rusqlite::Connection) -> rusqlite::Result<T>) -> io::Result<T> {
+        if crate::private_io::current().is_some() { crate::private_journal::for_one()?; }
+        self.ask(|project| read(project).map_err(crate::project_objects::failed), |j| j.planned(&read))
+    }
+    /// `write` there, all of it or nothing.
+    pub(crate) fn plan_with(&self, write: impl Fn(&rusqlite::Connection) -> rusqlite::Result<()>) -> io::Result<()> {
+        let project = |project: &mut rusqlite::Connection| {
+            let tx = project.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(crate::project_objects::failed)?;
+            write(&tx).and_then(|()| tx.commit()).map_err(crate::project_objects::failed)
+        };
+        self.put(project, |j| j.plan_with(&write))
     }
     /// The current project's, or the machine's own, while a run takes object references or unneeded roots are released: one project's
     /// folder may take long, and stops no other's.
@@ -1852,7 +1956,7 @@ impl Engine {
             ProjectLeaseDelete::Deleted { sha256, released_actors, candidate_objects, owned_uses } => DeleteLeaseOutcome::Deleted {
                 sha256,
                 native_candidates: self.read_journal(|j| j.native_candidates(&released_actors, &ended))?,
-                purged: crate::journal::PurgedExecution { purged: !candidate_objects.is_empty(), execution_ids: vec![], candidate_objects, owned_uses },
+                purged: crate::journal::PurgedExecution { purged: !candidate_objects.is_empty(), execution_ids: vec![], candidate_objects, owned_uses, memos: vec![] },
             },
         })
     }
@@ -1879,6 +1983,13 @@ impl Engine {
         let live = self.with_journal(|j| j.live_runs(&scope.project_id, since_ms))?;
         crate::project_objects::on(&scope, |project| crate::project_objects::needed(project, since_ms, &live))
     }
+    /// `project_objects::forget`, of the project in use. Whether anything is kept for a run that's unfinished or being sent.
+    /// Caller MUST hold `self.hold_objects()`, so no run comes to use one between the looks.
+    pub(crate) fn forget_objects(&self, scope: &api::machine::LocalPrivateStorage, since_ms: i64, gone: &[String]) -> io::Result<bool> {
+        let live = self.with_journal(|j| j.unfinished_project_runs(&scope.project_id))?;
+        let used = crate::project_objects::on(scope, |project| crate::project_objects::forget(project, since_ms, gone, &live))?;
+        Ok(used || !live.is_empty())
+    }
     /// See `Journal::object_releasable`.
     pub(crate) fn object_releasable(&self, sha256: &str, before_ms: i64) -> io::Result<bool> {
         let Some(scope) = crate::private_io::current() else { return self.with_journal(|j| j.object_releasable(sha256, before_ms)) };
@@ -1899,7 +2010,19 @@ impl Engine {
         let scope = self.current_vault_scope();
         let resource_actor = crate::private_io::resource_key(&record.actor);
         let alias = record.alias.clone();
-        let saved = self.with_journal(|j| j.bind_installation(record.clone()))?;
+        // A project's plans first: a break in between costs only those.
+        let replaces = || self.installation(&record.actor, &alias).map_or(true, |was| was.is_some_and(|was| record.replaces(&was)));
+        let own = Self::has_packages() && record.package.starts_with("local/");
+        if !own && crate::private_io::current().is_some() && replaces() {
+            self.plan_with(|at| crate::plans::forget(at, &record.actor, &alias))?;
+        }
+        let saved = if own {
+            crate::journal::validate_scope(&record.actor, &record.alias, &record.generation)?;
+            self.plan_with(|at| crate::plans::install(at, &record))?;
+            record
+        } else {
+            self.with_journal(|j| j.bind_installation(record.clone()))?
+        };
         self.run_table
             .invalidate_preparations_for_installation(scope.as_deref(), &resource_actor, &alias);
         Ok(saved)
@@ -1912,7 +2035,17 @@ impl Engine {
     ) -> io::Result<Option<crate::journal::Installation>> {
         let scope = self.current_vault_scope();
         let resource_actor = crate::private_io::resource_key(actor);
-        let gone = self.with_journal(|j| j.remove_installation(actor, alias))?;
+        let mut own = None;
+        if Self::has_packages() {
+            own = self.planned(|at| crate::plans::installation(at, actor, alias))?;
+            self.plan_with(|at| crate::plans::uninstall(at, actor, alias))?;
+        } else if crate::private_io::current().is_some() {
+            self.plan_with(|at| crate::plans::forget(at, actor, alias))?;
+        }
+        let gone = match own {
+            Some(own) => Some(own),
+            None => self.with_journal(|j| j.remove_installation(actor, alias))?,
+        };
         if gone.is_some() {
             self.run_table.invalidate_preparations_for_installation(
                 scope.as_deref(),
@@ -1943,7 +2076,7 @@ impl Engine {
         {
             return Ok(Some(cached));
         }
-        let found = self.read_journal(|j| j.preparation(actor, id))?;
+        let found = self.planned(|at| crate::plans::plan(at, actor, id))?;
         if let Some(ref prep) = found {
             let project_id = crate::private_io::current().map(|p| p.project_id);
             self.run_table
@@ -1952,35 +2085,55 @@ impl Engine {
         Ok(found)
     }
 
-    /// What planning run `caller` finds under `name`, and when that was read (`Journal::named`).
+    /// What planning run `caller` finds under `name`, and when that was read (`plans::named`).
     pub(crate) fn named(&self, caller: &str, name: &str) -> io::Result<Option<(String, i64)>> {
         match self.lists.named(caller, name) {
             Some(held) => Ok(Some(held)),
-            None => self.read_journal(|j| j.named(name)),
+            None => self.planned(|at| crate::plans::named(at, name)),
         }
     }
 
     pub(crate) fn keep_named(&self, caller: &str, name: &str, named: String) -> io::Result<()> {
-        match self.lists.keep_named(caller, name, &named) {
-            true => Ok(()),
-            false => self.with_journal(|j| j.bind_named(name, &named)),
+        if crate::ahead::hidden(caller) {
+            self.lists.keep_named(caller, name, &named);
+            return Ok(());
         }
+        self.plan_with(|at| crate::plans::bind_named(at, name, &named))
+    }
+
+    /// `name` reads as `named` from now on. Whether that's new: then no plan made under the old is used again (`Journal::move_catalog`). A
+    /// project's name changes after that, as a break in between then costs only plans.
+    pub(crate) fn rename(&self, name: &str, named: &str) -> io::Result<bool> {
+        let moves = |held: Option<(String, i64)>| held.is_none_or(|(held, _)| held != named);
+        if crate::private_io::current().is_none() {
+            return self.with_journal(|j| {
+                let moved = moves(j.planned(|at| crate::plans::named(at, name))?);
+                j.plan_with(|at| crate::plans::bind_named(at, name, named))?;
+                if moved { j.move_catalog()?; }
+                Ok(moved)
+            });
+        }
+        let moved = moves(self.planned(|at| crate::plans::named(at, name))?);
+        if moved { self.with_journal(|j| j.move_catalog())?; }
+        self.plan_with(|at| crate::plans::bind_named(at, name, named))?;
+        Ok(moved)
     }
 
     pub(crate) fn bind_preparation(
         &self,
         record: crate::journal::Preparation,
     ) -> io::Result<crate::journal::Preparation> {
-        let resource_actor = crate::private_io::resource_key(&record.actor);
+        crate::journal::validate_scope(&record.actor, &record.id, &record.installation)?;
+        if self.installation(&record.actor, &record.installation)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Package installation '{}' is not registered on this machine. Retry the run to reinstall it.", record.installation),
+            ));
+        }
+        self.plan_with(|at| crate::plans::bind(at, &record))?;
         let project_id = crate::private_io::current().map(|p| p.project_id);
-        let saved = self.with_journal(|j| j.bind_preparation(record.clone()))?;
-        self.run_table.put_preparation(
-            self.current_vault_scope(),
-            resource_actor,
-            project_id,
-            saved.clone(),
-        );
-        Ok(saved)
+        self.run_table.put_preparation(self.current_vault_scope(), crate::private_io::resource_key(&record.actor), project_id, record.clone());
+        Ok(record)
     }
 
     /// The attempt stays with its dispatcher, awaiting a fresh executor; false if a cancel
@@ -2032,6 +2185,18 @@ impl Engine {
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         self.read_journal(|j| j.public_terminal(id)).or_else(|error| if crate::private_journal::lacks(&error) { Ok(None) } else { Err(error) })
     }
+    /// The same, for who goes by it: once it's on the disk, which may have refused it.
+    pub(crate) fn kept_outcome(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let (held, key) = (self.public_terminal(id)?, self.run_key(id));
+        let unsure = || self.unsure_outcomes.lock().unwrap();
+        if held.is_some() && (self.unsure_since_start.load(Ordering::Acquire) || unsure().contains(&key)) {
+            self.with_journal(|_| Ok(()))?;
+            self.unsure_since_start.store(false, Ordering::Release);
+            unsure().remove(&key);
+        }
+        Ok(held)
+    }
+    /// Not waited for: until the run's end is on disk, and this with it, a power loss fails the run anyway.
     pub(crate) fn bind_native_output_for(
         &self,
         execution_id: &str,
@@ -2039,7 +2204,7 @@ impl Engine {
         owner: &str,
         source: &[u8],
     ) -> io::Result<()> {
-        self.with_journal(|j| j.bind_native_output_for(execution_id, actor, owner, source))
+        self.with_journal_unwaited(|j| j.bind_native_output_for(execution_id, actor, owner, source))
     }
     /// Journal one product. `decide` sees the run's earlier products and returns the product
     /// to append, or `None` when it would change nothing (sequence 0).
@@ -2191,7 +2356,7 @@ impl Engine {
     pub(crate) fn needs(&self, id: &str, account: crate::journal::Account) -> io::Result<()> {
         let key = self.run_key(id);
         if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
-            if !live.record.state.terminal() && live.record.needs.is_none() {
+            if !live.record.state.terminal() && (live.record.needs.is_none() || account.unagreed) {
                 live.record.needs = Some(account);
             }
             Ok(())
@@ -2206,7 +2371,7 @@ impl Engine {
         let key = self.run_key(id);
         if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
             if !live.record.state.terminal() && live.record.size.is_none() {
-                live.record.size = Some(size.clone());
+                (live.record.sized, live.record.size) = (size.declared, Some(size.clone()));
             }
             Ok(())
         })? {
@@ -2299,7 +2464,13 @@ impl Engine {
             .and_then(|r| r.result)
             .map(|res| res.artifacts.into_iter().map(|a| a.path).collect())
             .unwrap_or_default();
-        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()))?;
+        let key = self.run_key(id);
+        self.unsure_outcomes.lock().unwrap().insert(key.clone());
+        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()));
+        if !committed.as_ref().is_err_and(crate::journal::unwritten) {
+            self.unsure_outcomes.lock().unwrap().remove(&key);
+        }
+        let committed = committed?;
         // Once the public terminal is committed, every output has been retained in the object
         // store; unlink `results/` copies immediately instead of waiting for `reclaim::sweep`.
         if self.private_storage(id).ok().flatten().is_none() && self.backend.sealed_vault.is_some() {
@@ -2368,12 +2539,12 @@ impl Engine {
     ) -> io::Result<Execution> {
         let key = self.run_key(id);
         let (mut owned, mut progress) = (self.owned.lock(), self.progress.lock());
-        if let Some((bound, waiters)) = self.run_table.mutate(&key, |live| {
+        if let Some(((), bound, waiters)) = self.run_table.mutate_to(&key, |live| {
             let record = &mut live.record;
             if record.state != State::Queued
                 || record.waiting_reason.as_deref() != Some(crate::journal::PREPARING)
             {
-                return Ok(record.clone());
+                return Ok(());
             }
             let (root, family) = (
                 std::mem::take(&mut record.invocation.root),
@@ -2405,24 +2576,10 @@ impl Engine {
                 record.state = State::Completed;
                 record.result = Some(result);
             }
-            Ok(record.clone())
-        })? {
-            let held = progress.remove(&key);
-            if let Some(ProgressSnapshot { waits: Some((arriving, own)), .. }) = held {
-                if bound.state == State::Queued {
-                    progress.insert(
-                        key.clone(),
-                        ProgressSnapshot {
-                            completed_units: bound.completed_units,
-                            detail: arriving.over(&own),
-                            waiting: bound.waiting.clone(),
-                            place: bound.place,
-                            waits: Some((arriving, own)),
-                            revision: bound.revision.saturating_add(1),
-                            at_ms: crate::machine::lifecycle::now_ms() as u64,
-                        },
-                    );
-                }
+            Ok(())
+        }, Execution::clone)? {
+            if let Some(held) = progress.remove(&key).and_then(|held| held.bound(&bound)) {
+                progress.insert(key.clone(), held);
             }
             owned.remove(&key);
             drop((progress, owned));
@@ -2434,7 +2591,9 @@ impl Engine {
         let (record, flush) = crate::private_journal::unit(true, || {
             let (mut owned, mut progress) = (self.owned.lock(), self.progress.lock());
             // Other runs need these locks, so this waits for no other program with them.
-            let result = self.with_journal_deferred(|j| j.at_once(|j| j.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone())));
+            let bind = |j: &mut Journal| j.at_once(|j| j.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone()));
+            // Bound to start later, a power loss has it prepared again: its start is what waits for the disk.
+            let result = if answer.is_some() { self.with_journal_deferred(bind) } else { self.with_journal_unwaited(bind).map(|bound| (bound, JournalFlush::Done)) };
             let (record, flush) = match result {
                 Ok((bound, token)) => (Ok(bound), token),
                 // Its preparation goes on, and asks again (`Service::bind_prepared`). Nothing changed, so nobody is woken.
@@ -2442,18 +2601,8 @@ impl Engine {
                 Err(err) => (Err(err), JournalFlush::Done),
             };
             let held = progress.remove(&key);
-            if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
-                if bound.state == State::Queued {
-                    progress.insert(key.clone(), ProgressSnapshot {
-                        completed_units: bound.completed_units,
-                        detail: arriving.over(&own),
-                        waiting: bound.waiting.clone(),
-                        place: bound.place,
-                        waits: Some((arriving, own)),
-                        revision: bound.revision.saturating_add(1),
-                        at_ms: crate::machine::lifecycle::now_ms() as u64,
-                    });
-                }
+            if let Some(held) = record.as_ref().ok().and_then(|bound| held?.bound(bound)) {
+                progress.insert(key.clone(), held);
             }
             owned.remove(&key);
             Ok((record, flush))
@@ -2516,11 +2665,32 @@ impl Engine {
         Ok(again)
     }
 
-    /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
-    /// with the access that stayed off this machine's disk.
+    /// Whether run `id` is to be prepared and nothing here does that.
+    pub(crate) fn left_preparing(&self, id: &str) -> bool {
+        let preparing = |run: Option<Execution>| run.is_some_and(|run| run.state == State::Queued && run.waiting_reason.as_deref() == Some(crate::journal::PREPARING));
+        !self.owns_key(&self.run_key(id)) && self.going(id).is_ok_and(preparing)
+    }
+
+    /// A preparing run waits, `needs_access`, for its sender to send it again with its access: a restart interrupted it and the access
+    /// stayed off this machine's disk, or it lacks a model and came with none. Whoever sees that may send it again at once, so it's let go
+    /// of in the same step: what prepares it then is another's, its stop included. One canceled before stays canceled.
     pub(crate) fn park(&self, id: &str) -> io::Result<()> {
-        self.with_journal(|j| j.park(id))?;
-        self.end_observation(id);
+        let key = self.run_key(id);
+        let flush = crate::private_journal::unit(true, || {
+            let mut preparations = self.preparations.lock().unwrap();
+            let (mut owned, mut progress) = (self.owned.lock(), self.progress.lock());
+            let (_, flush) = self.with_journal_deferred(|j| j.park(id))?;
+            preparations.remove(&key);
+            owned.remove(&key);
+            progress.remove(&key);
+            Ok(flush)
+        })?;
+        // Whoever sent it may have it by now, so there's no way back.
+        if let Err(error) = flush.wait() {
+            tracing::warn!("that a run waits for its access isn't on the disk yet: {}", crate::private_io::kind(&error));
+        }
+        crate::held_models::changed();
+        self.let_go_of(&key);
         Ok(())
     }
 
@@ -2587,7 +2757,9 @@ impl Engine {
     /// Run `id` can't be taken up now, and stays for its project's next opening, or the next start.
     pub(crate) fn leave(&self, id: &str) {
         let key = self.run_key(id);
-        self.progress.lock().remove(&key);
+        if let Some(held) = self.progress.lock().get_mut(&key) {
+            held.silence();
+        }
         self.owned.lock().remove(&key);
         self.notify_activity();
     }
@@ -2746,6 +2918,10 @@ impl Engine {
         }
         self.read_journal(|j| j.gpu_births_after(after, limit))
     }
+    /// See `Journal::waited`.
+    pub(crate) fn waited(&self, record: &crate::journal::Execution) -> io::Result<u64> {
+        self.read_journal(|j| j.waited(record))
+    }
     /// See `Journal::run_times`.
     pub(crate) fn run_times(&self, function: &str, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<crate::journal::RunTime>> {
         self.read_journal(|j| j.run_times(function, limit, memory_limit_bytes))
@@ -2753,11 +2929,17 @@ impl Engine {
     pub(crate) fn all_run_times(&self, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<api::machine::Timed>> {
         self.read_journal(|j| j.all_run_times(limit, memory_limit_bytes))
     }
-    pub(crate) fn record_reads(&self, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
-        self.with_journal_coalesced(|j| j.record_reads(function, reads))
+    pub(crate) fn record_reads(&self, caller: &str, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
+        if crate::ahead::hidden(caller) {
+            self.lists.record_reads(function, reads);
+            return Ok(());
+        }
+        self.with_journal_coalesced(|j| j.record_reads(function, reads))?;
+        self.lists.wrote_reads(function, reads);
+        Ok(())
     }
     pub(crate) fn function_reads(&self) -> io::Result<Vec<(String, crate::journal::FunctionRead)>> {
-        self.read_journal(|j| j.function_reads())
+        Ok(self.lists.with_reads(self.read_journal(|j| j.function_reads())?))
     }
     pub(crate) fn nonterminal(&self, limit: usize) -> io::Result<Vec<Execution>> {
         let scope = self.current_vault_scope();
@@ -3049,6 +3231,15 @@ impl Engine {
         Ok(claimed)
     }
 
+    /// `dispatch_managed`'s claim, without its thread: the run is owned from the same moment on.
+    #[cfg(test)]
+    pub(crate) fn claim_owned_for_test(&self, id: &str) -> io::Result<bool> {
+        let mut owned = self.owned.lock();
+        let claimed = self.with_journal_coalesced(|j| j.claim(id, 1))?;
+        if claimed { owned.insert(self.run_key(id)); }
+        Ok(claimed)
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_owned_for_test(&self, id: &str, owned: bool) {
         let key = self.run_key(id);
@@ -3186,6 +3377,8 @@ impl Engine {
         drop(owned);
         pending_waiters.fire();
         self.notify_activity();
+        let root = self.root_of(&key);
+        let _ = self.calls_moved(root.clone());
         let engine = self.clone();
         let id = id.to_owned();
         let thread_id = id.clone();
@@ -3214,22 +3407,24 @@ impl Engine {
                             tracing::warn!(execution = %thread_id, "execution failed; diagnostic details stay out of machine logs");
                         }
                     }
-                    if engine
-                        .get(&thread_id)
-                        .is_ok_and(|record| !matches!(record.state, State::Starting | State::Running))
-                    {
+                    let now = engine.get(&thread_id);
+                    if now.as_ref().is_ok_and(|record| !matches!(record.state, State::Starting | State::Running)) {
                         engine.active.lock().unwrap().remove(&thread_key);
                     }
                     // A run its preparation left queued may already be told what it waits for.
                     let mut progress = engine.progress.lock();
-                    if progress.get(&thread_key).is_none_or(|held| held.waiting.is_none()) {
-                        progress.remove(&thread_key);
+                    if let Some(held) = progress.get_mut(&thread_key).filter(|held| held.waiting.is_none()) {
+                        match now.is_ok_and(|record| record.state == State::Queued) {
+                            true => held.silence(),
+                            false => drop(progress.remove(&thread_key)),
+                        }
                     }
                     drop(progress);
                     engine.previews.lock().unwrap().remove(&thread_key);
                     engine.texts.lock().unwrap().remove(&thread_key);
                     engine.run_stops.lock().unwrap().remove(&thread_key);
                     engine.over(&thread_key);
+                    let _ = engine.calls_moved(root);
                 });
             });
         if let Err(error) = launched {
@@ -3491,6 +3686,26 @@ impl Engine {
         self.set_waiting(id, Some(reason), Some(place), false)
     }
 
+    /// Room for the number of one more observation of run `id`, whose `record` shows `held`: the record it's observed on, with what the
+    /// run's waiters are told of it. A run at its ceiling gets a new one, and is observed on that.
+    fn room(&self, id: &str, key: &RunKey, record: Execution, on: u64, held: Option<&ProgressSnapshot>, at_once: bool) -> io::Result<(Execution, u64, crate::run_table::PendingWaiters)> {
+        if record.revision < record.revision_ceiling {
+            return Ok((record, on, crate::run_table::PendingWaiters::empty()));
+        }
+        if self.run_table.contains(key) {
+            let past = self.run_table.mutate_to(key, |live| {
+                live.record.revision_ceiling = live.record.revision_ceiling.max(record.revision);
+                Ok(())
+            }, Execution::base)?;
+            let (on, waiters) = past.map_or_else(|| (on, crate::run_table::PendingWaiters::empty()), |((), on, waiters)| (on, waiters));
+            return Ok((record, on, waiters));
+        }
+        let reserve = |j: &mut Journal| j.reserve_observations(id, held);
+        let record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
+        let on = record.base();
+        Ok((record, on, crate::run_table::PendingWaiters::empty()))
+    }
+
     fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>, at_once: bool) -> io::Result<()> {
         let key = self.run_key(id);
         let mut progress = self.progress.lock();
@@ -3498,23 +3713,11 @@ impl Engine {
             return Ok(());
         }
         let Some(mut record) = self.going(id)?.filter(|record| record.state == State::Queued) else { return Ok(()) };
+        let (on, count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
-        let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-        if record.revision >= record.revision_ceiling {
-            if self.run_table.contains(&key) {
-                if let Ok(Some(((), waiters))) = self.run_table.mutate(&key, |live| {
-                    live.record.revision_ceiling = live.record.revision.max(record.revision).saturating_add(4096);
-                    Ok(())
-                }) {
-                    pending_waiters = waiters;
-                }
-            } else {
-                let reserve = |j: &mut Journal| j.reserve_observations(id, progress.get(&key));
-                record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
-            }
-        }
+        let (record, on, pending_waiters) = self.room(id, &key, record, on, progress.get(&key), at_once)?;
         let waits = progress.get(&key).and_then(|held| held.waits.clone());
         progress.insert(
             key,
@@ -3524,10 +3727,8 @@ impl Engine {
                 waiting: reason,
                 place,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -3578,6 +3779,7 @@ impl Engine {
         let mut progress = self.progress.lock();
         let Some(mut record) = self.going(id)? else { return Ok(()) };
         let waits = progress.get(&key).and_then(|snapshot| snapshot.waits.clone());
+        let (on, count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
@@ -3589,19 +3791,7 @@ impl Engine {
         {
             return Ok(());
         }
-        let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-        if record.revision >= record.revision_ceiling {
-            if self.run_table.contains(&key) {
-                if let Ok(Some(((), waiters))) = self.run_table.mutate(&key, |live| {
-                    live.record.revision_ceiling = live.record.revision.max(record.revision).saturating_add(4096);
-                    Ok(())
-                }) {
-                    pending_waiters = waiters;
-                }
-            } else {
-                record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
-            }
-        }
+        let (record, on, pending_waiters) = self.room(id, &key, record, on, progress.get(&key), false)?;
         // Weights still arriving show over it; it shows once they are here.
         let (detail, waits) = match waits {
             Some((arriving, _)) => (arriving.over(&detail), Some((arriving, detail))),
@@ -3616,10 +3806,8 @@ impl Engine {
                 waiting: None,
                 place: None,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -3810,14 +3998,65 @@ impl Engine {
     /// weights queued and owned by no dispatcher yet, so a queued run is observed whoever owns it (cl-691: its bytes froze at their
     /// first value). An install it waits on meanwhile stays said (`observe_install`).
     pub(crate) fn observe_waits(&self, id: &str, waits: Option<Waits>) -> io::Result<()> {
-        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default()))
+        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default(), held.map(|held| held.paused).unwrap_or_default()))
     }
 
     /// The machine's install run `id` waits on while another job builds it (cl-1218): its item's id there and its package, shown
     /// over its own progress as a download it waits on is; `None` once it is built. Downloads it waits on meanwhile stay said.
     pub(crate) fn observe_install(&self, id: &str, install: Option<(&str, &str)>) -> io::Result<()> {
         let installs: Vec<(String, String)> = install.into_iter().map(|(on, package)| (on.to_owned(), package.to_owned())).collect();
-        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs))
+        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs, held.map(|held| held.paused).unwrap_or_default()))
+    }
+
+    /// Whether run `id` is paused while others have its GPUs (cl-1707): its box says so, with the steps it has done, until it goes on.
+    /// So does the box of the run it was called for, once nothing of that goes on.
+    pub(crate) fn observe_pause(&self, id: &str, paused: bool) -> io::Result<()> {
+        let key = self.run_key(id);
+        let root = self.root_of(&key);
+        let mut all = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if paused { all.insert(key) } else { all.remove(&key) };
+        drop(all);
+        self.say_paused(id, |held| Paused { itself: paused, ..held })?;
+        self.calls_moved(root)
+    }
+
+    fn say_paused(&self, id: &str, change: impl FnOnce(Paused) -> Paused) -> io::Result<()> {
+        self.waits(id, |held| {
+            let paused = change(held.map(|held| held.paused).unwrap_or_default());
+            Waits::of(held.and_then(Waits::downloads), held.map(|held| held.installs.clone()).unwrap_or_default(), paused)
+        })
+    }
+
+    /// The run that call `key` was made for: its caller's caller and so on. None: it's no call.
+    fn root_of(&self, key: &RunKey) -> Option<RunKey> {
+        let root = self.run_table.get(key)?.invocation.root;
+        (!root.is_empty() && root != key.id).then(|| RunKey::new(key.scope.clone(), &root))
+    }
+
+    /// Something that was called for `root` pauses, goes on, begins or is over: its box says that it's paused while something of that is
+    /// and nothing goes on (cl-1729).
+    fn calls_moved(&self, root: Option<RunKey>) -> io::Result<()> {
+        let Some(root) = root else { return Ok(()) };
+        // One after the other, each after what moved: the last sees all of it.
+        let paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let says = || self.progress.shown().get(&root).and_then(|held| held.waits.as_ref()).is_some_and(|(waits, _)| waits.paused.its_calls);
+        if paused.is_empty() && !says() {
+            return Ok(());
+        }
+        let its_calls = self.calls_of(&root, &paused).is_some_and(|(paused, goes_on)| paused && !goes_on);
+        self.say_paused(&root.id, |held| Paused { its_calls, ..held })
+    }
+
+    /// Of the calls of `run` that aren't over, whether one is paused and whether one goes on. One that waits for calls of its own is as
+    /// they are, and one in line is neither. None: it has none.
+    fn calls_of(&self, run: &RunKey, paused: &HashSet<RunKey>) -> Option<(bool, bool)> {
+        self.run_table.children_of(run).into_iter().map(|call| {
+            let key = RunKey::new(run.scope.clone(), &call.id);
+            self.calls_of(&key, paused).unwrap_or_else(|| {
+                let paused = paused.contains(&key);
+                (paused, !paused && matches!(call.state, State::Starting | State::Running))
+            })
+        }).reduce(|one, other| (one.0 || other.0, one.1 || other.1))
     }
 
     /// What run `id` waits on becomes what `change` makes of what it waited on.
@@ -3852,6 +4091,7 @@ impl Engine {
             return Ok(());
         };
         let held = progress.get(&key);
+        let (on, count) = ProgressSnapshot::next(&record, held);
         if let Some(snapshot) = held {
             snapshot.overlay(&mut record);
         }
@@ -3859,19 +4099,7 @@ impl Engine {
             Some((_, own)) => own.clone(),
             None => record.progress.clone().unwrap_or_default(),
         };
-        let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-        if record.revision >= record.revision_ceiling {
-            if self.run_table.contains(&key) {
-                if let Ok(Some(((), waiters))) = self.run_table.mutate(&key, |live| {
-                    live.record.revision_ceiling = live.record.revision.max(record.revision).saturating_add(4096);
-                    Ok(())
-                }) {
-                    pending_waiters = waiters;
-                }
-            } else {
-                record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
-            }
-        }
+        let (record, on, pending_waiters) = self.room(id, &key, record, on, progress.get(&key), false)?;
         let (detail, waits) = match waits {
             Some(arriving) => (arriving.over(&own), Some((arriving, own))),
             None => (own, None),
@@ -3884,10 +4112,8 @@ impl Engine {
                 waiting: record.waiting.clone(),
                 place: record.place,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -4296,8 +4522,9 @@ impl Engine {
     }
 
     /// Immediately unlinks all output/input blobs, `results/`, `staging/<id>/`, `scratch/<id>/`,
-    /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
-    pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
+    /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged. `wholly`, for a computer that
+    /// asked: also what's held of it for reuse, and the journal's WAL is emptied.
+    pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str, wholly: bool) -> io::Result<bool> {
         self.backend.write_records(&self.run_key(request_id));
         let _custody = self.hold_objects();
         let prior = self.get_public(actor, request_id).ok();
@@ -4315,15 +4542,15 @@ impl Engine {
                 )
             })
         });
-        let purged = self.with_journal(|j| match actor {
-            Some(actor) => j.purge_execution_for_actor(Some(actor), request_id),
-            None => j.purge_execution(request_id),
-        })?;
+        let purged = self.with_journal(|j| j.purge_execution(actor, request_id, wholly))?;
         if !purged.purged {
             return Ok(false);
         }
         if let Some((memo_actor, memo_private, computation)) = purged_memo {
             self.evict_memo_in_memory_for(&memo_actor, memo_private.as_ref(), &computation);
+        }
+        for (actor, computation) in &purged.memos {
+            self.evict_memo_in_memory_for(actor, None, computation);
         }
         if let Some(vault) = &self.backend.sealed_vault {
             if let Some(scope_id) = crate::sealed_vault::current_scope() {
@@ -4340,6 +4567,9 @@ impl Engine {
             }
         }
         self.reclaim_purged_artifacts(&purged)?;
+        if wholly {
+            self.empty_wal();
+        }
         self.notify_activity();
         Ok(true)
     }
@@ -4443,26 +4673,50 @@ impl Engine {
                 }
             }
         }
+        let private = crate::private_io::current();
+        let (mut objects, mut uses) = (purged.candidate_objects.clone(), purged.owned_uses.clone());
+        let mut noted = false;
+        if private.is_none() {
+            let owed = self.read_journal(|j| j.purges_owed())?;
+            noted = !owed.1.is_empty();
+            objects.extend(owed.0);
+            uses.extend(owed.1);
+        }
         let keep = crate::objects::reroot_live(self)?;
-        if !purged.candidate_objects.is_empty() {
+        if !objects.is_empty() || !uses.is_empty() {
             let keep_set: HashSet<&str> = keep.iter().map(|o| o.sha256.as_str()).collect();
-            let private = crate::private_io::current();
             if private.is_none() && self.backend.sealed_vault.is_some() {
                 if let Ok(scope) = self.active_scope() {
-                    for obj in &purged.candidate_objects {
+                    for obj in &objects {
                         if !keep_set.contains(obj.sha256.as_str()) {
                             scope.remove_sealed(&obj.sha256);
                         }
                     }
                 }
             }
-            let store = match private {
-                Some(scope) => crate::private_io::store(&scope)?,
+            let store = match &private {
+                Some(scope) => crate::private_io::store(scope)?,
                 None => self.run_store().clone(),
             };
-            let _ = store.retire_objects(&purged.candidate_objects, &purged.owned_uses, &keep);
+            match store.retire_objects(&objects, &uses, &keep) {
+                Ok(retired) if noted => drop(self.with_journal_deferred(|j| j.purges_took(&retired.retained))?),
+                Ok(_) => {}
+                Err(error) => tracing::warn!("files of deleted runs stay until the next deletion or start: {error}"),
+            }
         }
         Ok(())
+    }
+
+    /// Takes out of the store what a stop or a reader kept a purge from.
+    pub(crate) fn finish_purges(&self) {
+        let _custody = self.hold_objects();
+        let finished = self.read_journal(|j| j.purges_owed()).and_then(|(_, uses)| {
+            if uses.is_empty() { return Ok(()); }
+            self.reclaim_purged_artifacts(&crate::journal::PurgedExecution::default())?;
+            self.empty_wal();
+            Ok(())
+        });
+        if let Err(error) = finished { tracing::warn!("what deleted runs had in the store stays until the next start: {error}"); }
     }
 
     pub(crate) fn watch_process(
@@ -4820,7 +5074,7 @@ impl Engine {
         let mut due = self.unsettled.lock().unwrap().clone();
         let ends: Vec<RunKey> = self.unwritten_ends.lock().unwrap().keys().cloned().collect();
         due.extend(ends.iter().filter(|key| key.scope == self.current_vault_scope()).map(|key| self.of_project(&key.id)));
-        let mut failed = None;
+        let mut failed = self.retire_refused().err();
         for project in due {
             failed = failed.or(match project {
                 None => self.settle(None, true).1,
@@ -4989,8 +5243,10 @@ impl Engine {
 
     /// `fail_unstarted`, by a thread that others wait for: a project's own thread writes it, and until then the run counts as ended.
     pub(crate) fn refuse(self: &Arc<Self>, id: &str, code: &str, reason: impl Into<String>) -> io::Result<()> {
-        let Some(project) = self.of_project(id) else { return self.fail_unstarted(id, code, reason).map(drop) };
-        let failure = crate::journal::Failure::machine(code, reason);
+        self.refuse_as(id, crate::journal::Failure::machine(code, reason))
+    }
+    pub(crate) fn refuse_as(self: &Arc<Self>, id: &str, failure: crate::journal::Failure) -> io::Result<()> {
+        let Some(project) = self.of_project(id) else { return self.fail_as(id, failure).map(drop) };
         self.unwritten_ends.lock().unwrap().entry(self.run_key(id)).or_insert((Outcome::Failed(failure), vec![]));
         self.settle_later(project);
         Ok(())
@@ -5283,7 +5539,7 @@ impl Engine {
             return Ok(false);
         }
         match record.invocation.parent.as_str() {
-            "" => Ok(self.public_terminal(id)?.is_some()),
+            "" => Ok(self.kept_outcome(id)?.is_some()),
             parent => Ok(self.get(parent).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |parent| parent.state.terminal())),
         }
     }
@@ -5575,6 +5831,156 @@ pub(crate) mod tests {
         });
     }
 
+    /// A file that two runs name goes with the last of them, in either order. It stays while anything needs it: a run that reads it or has
+    /// yet to, a held result, somebody's lease, one who puts it there again, or one who has it open. After a stop in the middle, or once
+    /// it's closed, the next start has neither the file nor any use of it left.
+    #[test]
+    fn a_file_of_two_runs_goes_with_the_last_of_them() {
+        let bytes = &b"where a segment ends"[..];
+        let file = tensorfs::format::ObjectRef::of(bytes);
+        let (dir, slot) = (tempfile::tempdir().unwrap(), std::cell::RefCell::new(None::<Arc<Engine>>));
+        let machine = dir.path().join("machine");
+        let starts = || {
+            slot.take();
+            // In the order of the machine's start: until its leases are looked through, the store deletes nothing.
+            let (writer, store) = crate::storage::open_writer(&dir.path().join("store"), false, None).unwrap();
+            let service = crate::service::Service::open(&machine, &dir.path().join("generations"), 1, store).unwrap();
+            service.configure_store_writer(writer);
+            crate::objects::restore(&service.engine).unwrap();
+            service.complete_store_reconciliation().unwrap();
+            service.force_stop().unwrap();
+            drop(service);
+            let engine = Engine::open(&machine.join("execution"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+            crate::objects::restore(&engine).unwrap();
+            slot.replace(Some(engine));
+        };
+        starts();
+        let now = || slot.borrow().clone().unwrap();
+        let accepted = |id: &str, reads: &[tensorfs::format::ObjectRef]| {
+            let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes()));
+            let run = crate::journal::Accepting { id, digest: &digest, invocation: Default::default(), objects: reads, spec: b"{}" };
+            now().accept_runs("actor", vec![run], false).unwrap().remove(0).unwrap().0.id
+        };
+        let begins = |id: &str, reads: &[tensorfs::format::ObjectRef]| {
+            let run = accepted(id, reads);
+            assert!(now().with_journal(|j| j.claim(&run, 0)).unwrap());
+            run
+        };
+        let done = || Outcome::Completed(crate::journal::ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] });
+        let ends = |run: &str| drop(now().finish(run, done()).unwrap());
+        let makes = |id: &str| {
+            let run = begins(id, &[]);
+            crate::products::retain(&now(), "actor", &run, &format!("owner:{id}:latents:0"), &mut &*bytes, &file).unwrap();
+            ends(&run);
+        };
+        let goes = |id: &str| assert!(now().purge_run_artifacts(Some("actor"), id, true).unwrap());
+        // Nor may the store take it when it's short of room.
+        let stays = |why: &str| {
+            now().run_store().collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+            assert!(now().run_store().holds(&file), "{why}");
+        };
+        let gone = |why: &str| {
+            assert!(!now().run_store().holds(&file), "{why}: the file is still there");
+            let uses = fs::read_dir(dir.path().join("store/uses")).unwrap().flatten().filter(|at| fs::read_to_string(at.path()).is_ok_and(|names| names.contains(&file.sha256)));
+            assert_eq!(uses.count(), 0, "{why}: a use of it is left");
+            assert!(now().read_journal(|j| j.purges_owed()).unwrap().1.is_empty(), "{why}");
+            assert!(crate::objects::Objects::new(now()).read("actor", &file.id()).unwrap().is_none(), "{why}");
+        };
+        for (first, last) in [("one", "two"), ("two", "one")] {
+            makes("one");
+            makes("two");
+            goes(first);
+            stays("the other made it too");
+            goes(last);
+            gone(last);
+        }
+
+        makes("made");
+        let reads = begins("reads", std::slice::from_ref(&file));
+        goes("made");
+        stays("a run that's going reads it");
+        ends(&reads);
+        stays("a run that's over read it");
+        goes("reads");
+        gone("reads");
+        makes("made");
+        ends(&begins("read", std::slice::from_ref(&file)));
+        goes("read");
+        stays("who made it is still there");
+        now().create_artifact_lease("somebody's", "actor", &file, i64::MAX, 0).unwrap();
+        goes("made");
+        stays("somebody has a lease on it");
+        now().release_artifact_lease("actor", "somebody's").unwrap();
+        gone("the lease");
+
+        makes("made");
+        let (holds, computation) = (accepted("holds", &[]), "sha256:a-cut-out");
+        now().with_journal(|j| {
+            j.bind_prepared(&holds, Default::default(), "holds", crate::journal::CallMemo { computation: computation.into(), ..Default::default() }, None)?;
+            j.claim(&holds, 0)?;
+            let held = crate::journal::HeldMemo { actor: "actor".into(), computation: computation.into(), record: b"{}".to_vec(), objects: vec![file.sha256.clone()] };
+            j.finish_observed(&holds, done(), None, Some(held))
+        }).unwrap();
+        goes("made");
+        stays("a result that's held for reuse names it");
+        goes("holds");
+        gone("the held result");
+
+        makes("made");
+        let mut open = now().open_run_part(None, &file).unwrap();
+        goes("made");
+        let mut read = vec![];
+        open.read_to_end(&mut read).unwrap();
+        assert_eq!(read, bytes);
+        drop(open);
+        starts();
+        gone("one who had it open");
+        makes("made");
+        let (_, puts) = now().run_store().put_pinned(bytes, Some(&file)).unwrap();
+        goes("made");
+        stays("somebody puts it there again");
+        now().with_journal(|j| j.bind_object("actor", &file)).unwrap();
+        drop(puts);
+        let reads = begins("reads", std::slice::from_ref(&file));
+        makes("another");
+        goes("another");
+        stays("it was put there for this run");
+        ends(&reads);
+        goes("reads");
+        gone("what was put there again");
+
+        // The machine stops once the runs are deleted, before their files are.
+        for id in ["one", "two"] { makes(id); }
+        for id in ["one", "two"] { assert!(now().with_journal(|j| j.purge_execution(Some("actor"), id, true)).unwrap().purged); }
+        assert!(now().run_store().holds(&file));
+        starts();
+        gone("a stop in between");
+        // One that's cut short on the disk goes as well, and one that's no file there any more keeps no other.
+        let at = |file: &tensorfs::format::ObjectRef| now().run_store().path(file).unwrap();
+        let whole = tensorfs::format::ObjectRef::of(b"another");
+        for no_file in [false, true] {
+            makes("made");
+            let run = begins("another", &[]);
+            crate::products::retain(&now(), "actor", &run, "owner:another:latents:0", &mut &b"another"[..], &whole).unwrap();
+            ends(&run);
+            fs::remove_file(at(&file)).unwrap();
+            if no_file { fs::create_dir(at(&file)).unwrap() } else { fs::write(at(&file), b"where").unwrap() }
+            goes("made");
+            goes("another");
+            assert!(!at(&whole).exists());
+            assert_eq!(at(&file).exists(), no_file);
+            if no_file { fs::remove_dir(at(&file)).unwrap(); starts(); }
+            gone("a damaged one");
+        }
+        // Of these two only one was deleted.
+        for id in ["one", "two"] { makes(id); }
+        assert!(now().with_journal(|j| j.purge_execution(Some("actor"), "one", true)).unwrap().purged);
+        starts();
+        stays("the other is still there after a stop");
+        goes("two");
+        gone("the other, after a stop");
+    }
+
     /// A run accepted just before the machine stops registers its preparation after the stop went by.
     #[test]
     fn a_preparation_that_registers_after_the_stop_ends_at_once() {
@@ -5759,6 +6165,118 @@ pub(crate) mod tests {
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
     }
 
+    /// cl-1659: only a write that begins the journal's log anew is refused with the disk. It goes once the disk takes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_ends_though_the_journal_was_empty_as_the_disk_refused_it() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal(|_| Ok(())).unwrap();
+        engine.empty_wal();
+        disk.refuse(true);
+        for _ in 0..2 {
+            assert!(crate::journal::unwritten(&engine.finish(&run, failed()).unwrap_err()));
+        }
+        disk.refuse(false);
+        assert_eq!(engine.finish(&run, failed()).unwrap().state, State::Failed);
+    }
+
+    /// cl-1659: an earlier engine left an outcome, and there's no room to write its log anew. Nobody knows whether it's on the disk, so it's
+    /// told once all of that is.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_an_earlier_engine_left_waits_for_the_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root writes to every folder");
+        }
+        let (dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        ends(&engine, &run);
+        engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap();
+        for goes in [false, true] {
+            if goes { goes_in_none(&engine, "going"); }
+            let left = dir.path().join(format!("left-{goes}"));
+            fs::create_dir(&left).unwrap();
+            for end in ["", "-wal"] {
+                fs::copy(engine.root.join(format!("executions.sqlite3{end}")), left.join(format!("executions.sqlite3{end}"))).unwrap();
+            }
+            fs::File::create(left.join("executions.sqlite3-shm")).unwrap();
+            // No new file in it, as on a full disk.
+            let mode = |mode| fs::set_permissions(&left, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o555);
+            let journal = Journal::open(&left);
+            mode(0o755);
+            let journal = journal.unwrap();
+            let (disk, commit) = journal.committed();
+            disk.set_wal(true);
+            disk.refuse(true);
+            assert!(is_unsure(&journal) && disk.wait(commit).is_err(), "with a run that goes: {goes}");
+        }
+
+        // As one that opened such a journal.
+        engine.unsure_since_start.store(true, Ordering::Release);
+        let disk = engine.with_journal_coalesced(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal_coalesced(|j| j.move_catalog()).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        disk.refuse(false);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
+        disk.refuse(true);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
+    }
+
+    /// cl-1659: a project locks though the disk refuses that its records are gone here. They go as soon as it takes it, without another write.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_project_s_records_go_once_the_disk_takes_it() {
+        let (_dir, engine, project, at, _) = a_project_to_move();
+        let storage = project_open(&project, &at, 1);
+        let run = goes_in(&engine, "run", &storage);
+        ends(&engine, &run);
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        let named = || ["", "-wal"].iter().any(|end| {
+            let file = fs::read(engine.root.join(format!("executions.sqlite3{end}"))).unwrap();
+            file.windows(project.len()).any(|part| part == project.as_bytes())
+        });
+        assert!(named());
+        disk.refuse(true);
+        engine.close_private_storage(&project).unwrap();
+        assert!(crate::journal::unwritten(&engine.reconcile_if_needed().unwrap_err()) && named());
+        disk.refuse(false);
+        engine.reconcile_if_needed().unwrap();
+        assert!(!named());
+    }
+
+    /// cl-1659: while the disk refuses the journal, no outcome is told that a power loss could take, however often it's asked for. One from
+    /// before is.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_the_disk_refused_is_not_told() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let (before, run) = (goes_in_none(&engine, "before"), goes_in_none(&engine, "run"));
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        for run in [&before, &run] {
+            let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+            engine.finish(run, Outcome::Completed(result)).unwrap();
+        }
+        engine.commit_public_terminal(&before, b"outcome".to_vec()).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap_err()));
+        for _ in 0..3 {
+            assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        }
+        assert!(engine.result_copies_spent(&run).is_err());
+        assert!(engine.kept_outcome(&before).unwrap().is_some());
+        disk.refuse(false);
+        assert_eq!(engine.kept_outcome(&run).unwrap().as_deref(), Some(b"outcome".as_slice()));
+    }
+
     /// cr-571: a result of an ordinary project is one file with two names, the store's and the project's. Any other is read instead.
     #[test]
     fn a_result_is_linked_into_an_ordinary_project_and_read_into_any_other() {
@@ -5930,6 +6448,24 @@ pub(crate) mod tests {
             }
             assert_eq!(engine.get(&run).unwrap_err().kind(), io::ErrorKind::NotFound, "prepares: {prepares}, commits: {commits}");
         }
+    }
+
+    /// The dispatcher refuses a project's run for which the disk has no more room, and asks no folder: the project's thread writes it with
+    /// what the run still needs (cl-1762).
+    #[test]
+    fn a_projects_run_is_refused_with_what_it_still_needs() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let run = waits_in(&engine, "run", &project_open(&project, &was, 1));
+        let failure = crate::journal::Failure { needs_bytes: 5, ..crate::journal::Failure::machine("machine_disk_full", "no room") };
+        crate::private_journal::for_all(|| engine.refuse_as(&run, failure)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !engine.get(&run).unwrap().state.terminal() {
+            assert!(std::time::Instant::now() < until, "it isn't refused");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let ended = engine.get(&run).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert_eq!(crate::journal::Failure::decode(&ended.failure.unwrap()).unwrap().needs_bytes, 5);
     }
 
     /// A run ends while its project's folder is away and nobody has said that it's gone, or while it can't be read: its records stay, and
@@ -6202,21 +6738,30 @@ pub(crate) mod tests {
             self.make_spare();
         }
 
+        /// Whoever looks now or next. Who comes after waits by itself: two on one pipe would share one answer.
         pub(crate) fn looked(&self) -> fs::File {
-            use std::os::unix::fs::OpenOptionsExt as _;
             let began = std::time::Instant::now();
             loop {
-                match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
-                    Ok(answer) => return answer,
+                match self.looks() {
+                    Ok(answer) => {
+                        self.again();
+                        return answer;
+                    }
                     Err(why) => assert!(began.elapsed().as_secs() < 10, "nothing looked at the folder: {why}"),
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
+        /// Whoever looks now, and who comes after on the same pipe (`again`).
+        pub(crate) fn looks(&self) -> io::Result<fs::File> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0)
+        }
+
         /// `work` goes on while the folder is silent. Who looked at it meanwhile, each by itself.
         pub(crate) fn during<T>(&self, work: impl FnOnce() -> T) -> (T, Vec<fs::File>) {
-            use std::{os::unix::fs::OpenOptionsExt as _, sync::atomic::{AtomicBool, Ordering}};
+            use std::sync::atomic::{AtomicBool, Ordering};
             struct Done<'a>(&'a AtomicBool);
             impl Drop for Done<'_> {
                 fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
@@ -6226,7 +6771,7 @@ pub(crate) mod tests {
                 let looks = threads.spawn(|| {
                     let mut waiting = vec![];
                     while !done.load(Ordering::Relaxed) {
-                        match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
+                        match self.looks() {
                             Ok(one) => { self.again(); waiting.push(one); }
                             Err(_) => std::thread::sleep(std::time::Duration::from_micros(200)),
                         }
@@ -6317,7 +6862,6 @@ pub(crate) mod tests {
                 });
                 for _ in 0..answered {
                     let unread = silent.looked();
-                    silent.again();
                     drop(unread);
                 }
                 let waiting = silent.looked();
@@ -6521,6 +7065,158 @@ pub(crate) mod tests {
         });
     }
 
+    fn plan_of(id: &str) -> crate::journal::Preparation {
+        crate::journal::Preparation { actor: "actor".into(), id: id.into(), installation: "app".into(), document: b"{}".to_vec() }
+    }
+    fn app(generation: &str) -> crate::journal::Installation {
+        crate::journal::Installation { actor: "actor".into(), alias: "app".into(), generation: generation.repeat(32), package: "org/app".into(), interface: b"{}".to_vec(), ..Default::default() }
+    }
+    /// `request` came to plan `plan`, as planning keeps that.
+    fn planned(engine: &Engine, request: &str, plan: &str) -> io::Result<()> {
+        engine.bind_preparation(plan_of(plan))?;
+        engine.plan_with(|at| {
+            crate::plans::bind_resolution(at, "actor", request, "org/app", plan)?;
+            crate::plans::bind_named(at, &serde_json::json!(["warnings", request]).to_string(), "said")
+        })
+    }
+    fn rows(project: &api::machine::LocalPrivateStorage, sql: &str) -> i64 {
+        crate::project_objects::on(project, |project| project.query_row(sql, [], |row| row.get(0)).map_err(crate::project_objects::failed)).unwrap()
+    }
+
+    /// What planning a project's run leaves is in the project alone, and is there again as it opens anew. A package installed anew takes its
+    /// plans along.
+    #[test]
+    fn a_projects_plans_are_in_the_project() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let within = |engine: &Engine, work: &dyn Fn(&Engine) -> io::Result<()>| crate::private_io::within(Some(storage.clone()), || work(engine)).unwrap();
+        within(&engine, &|engine| {
+            engine.bind_installation(app("1"))?;
+            planned(engine, "qz7request", "qz7plan")?;
+            engine.keep_named("", "qz7name", "qz7answer".into())
+        });
+        let kept = |engine: &Engine| {
+            let plan = engine.planned(|at| crate::plans::resolution(at, "actor", "qz7request")).unwrap();
+            (plan, engine.preparation("actor", "qz7plan").unwrap(), engine.named("", "qz7name").unwrap().map(|(answer, _)| answer))
+        };
+        let all = (Some("qz7plan".to_owned()), Some(plan_of("qz7plan")), Some("qz7answer".to_owned()));
+        within(&engine, &|engine| { assert_eq!(kept(engine), all); Ok(()) });
+        assert_eq!(kept(&engine), (None, None, None), "no project's but its own");
+        drop(engine);
+        crate::private_io::close(&storage, "actor").unwrap();
+        for word in ["qz7request", "qz7plan", "qz7answer", "qz7name", &tensorfs::sha256::hex_digest(b"qz7name")] {
+            assert!(!crate::journal::holds(&dir.path().join("engine"), word), "{word}");
+        }
+
+        let engine = Engine::open(&dir.path().join("engine"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, &storage, &format!("{:064x}", 1), "actor").unwrap();
+        within(&engine, &|engine| {
+            assert_eq!(kept(engine), all);
+            engine.bind_installation(app("1"))?;
+            assert_eq!(kept(engine), all);
+            engine.bind_installation(app("2"))?;
+            assert_eq!(kept(engine), (None, None, all.2.clone()));
+            planned(engine, "qz7request", "qz7plan")?;
+            engine.remove_installation("actor", "app")?;
+            assert_eq!(kept(engine), (None, None, all.2.clone()));
+            Ok(())
+        });
+    }
+
+    /// An encrypted project's own package is installed in the project alone, beside what's installed for everybody, and stays so as it closes.
+    #[test]
+    fn an_encrypted_projects_own_installations_are_in_the_project() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open_as(&project, &was, 1, false);
+        let within = |engine: &Engine, work: &dyn Fn(&Engine) -> io::Result<()>| crate::private_io::within(Some(storage.clone()), || work(engine)).unwrap();
+        let own = |generation: &str| crate::journal::Installation { alias: "qz7alias".into(), package: "local/qz7own".into(), ..app(generation) };
+        engine.bind_installation(app("1")).unwrap();
+        within(&engine, &|engine| {
+            engine.bind_installation(own("2"))?;
+            engine.bind_preparation(crate::journal::Preparation { installation: "qz7alias".into(), ..plan_of("qz7plan") }).map(drop)
+        });
+        let has = |engine: &Engine, installed: &crate::journal::Installation| {
+            assert_eq!(engine.installation("actor", "qz7alias").unwrap().as_ref(), Some(installed));
+            assert_eq!(engine.installation_for_generation("actor", &installed.generation).unwrap().as_ref(), Some(installed));
+            assert_eq!(engine.installations("actor").unwrap(), [app("1"), installed.clone()]);
+            assert!(engine.bound_generations().unwrap().contains(&installed.generation));
+        };
+        within(&engine, &|engine| { has(engine, &own("2")); Ok(()) });
+        assert_eq!((engine.installation("actor", "qz7alias").unwrap(), engine.installations("actor").unwrap()), (None, vec![app("1")]));
+        let engine = opened_again(engine, dir.path(), &storage);
+        for word in ["qz7own", "qz7alias", "qz7plan", &own("2").generation] {
+            assert!(!crate::journal::holds(&dir.path().join("engine"), word), "{word}");
+        }
+        within(&engine, &|engine| {
+            has(engine, &own("2"));
+            engine.bind_installation(own("3"))?;
+            has(engine, &own("3"));
+            assert_eq!(engine.preparation("actor", "qz7plan").unwrap(), None);
+            assert_eq!(engine.remove_installation("actor", "qz7alias")?, Some(own("3")));
+            assert_eq!(engine.installations("actor").unwrap(), [app("1")]);
+            Ok(())
+        });
+    }
+
+    /// The engine starts again, and the project opens there.
+    fn opened_again(engine: Arc<Engine>, dir: &Path, storage: &api::machine::LocalPrivateStorage) -> Arc<Engine> {
+        drop(engine);
+        crate::private_io::close(storage, "actor").unwrap();
+        let engine = Engine::open(&dir.join("engine"), crate::storage::open(&dir.join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, storage, &format!("{:064x}", 1), "actor").unwrap();
+        engine
+    }
+
+    /// A project keeps the plans of the requests it planned last. Others go as it opens without an unfinished run.
+    #[test]
+    fn a_project_keeps_the_plans_of_its_last_requests() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let run = waits_in(&engine, "waits", &storage);
+        let all = crate::plans::KEPT + 8;
+        crate::private_io::within(Some(storage.clone()), || {
+            engine.bind_installation(app("1"))?;
+            for n in 0..all { planned(&engine, &format!("request-{n}"), &format!("plan-{n}"))?; }
+            // Asked again, the first is one of the last.
+            planned(&engine, "request-0", "plan-0")?;
+            engine.bind_preparation(plan_of("of no request"))?;
+            engine.keep_named("", "a model", "an answer".into())
+        })
+        .unwrap();
+        let counts = || ["preparations", "resolutions", "held_names"].map(|table| rows(&storage, &format!("SELECT COUNT(*) FROM {table}")));
+        let engine = opened_again(engine, dir.path(), &storage);
+        assert_eq!(counts(), [all + 1, all, all + 1], "a run isn't over, and may need any of them");
+        engine.cancel(&run, "actor").unwrap();
+        let _engine = opened_again(engine, dir.path(), &storage);
+        assert_eq!(counts(), [crate::plans::KEPT, crate::plans::KEPT, crate::plans::KEPT + 1]);
+        let has = |n: i64| rows(&storage, &format!("SELECT COUNT(*) FROM preparations WHERE id='plan-{n}'")) == 1;
+        assert_eq!((has(0), has(1), has(9), has(all - 1)), (true, false, true, true));
+    }
+
+    /// A name that reads as something else in a project: the machine's catalog moves first, so if the project can't take the new name, its
+    /// plans are only made again.
+    #[test]
+    fn a_projects_name_changes_after_the_catalog() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        crate::private_io::within(Some(storage.clone()), || {
+            let catalog = || engine.read_journal(|j| j.catalog()).unwrap();
+            let reads = || engine.named("", "a model").unwrap().map(|(answer, _)| answer);
+            assert!(engine.rename("a model", "first").unwrap());
+            assert_eq!((catalog(), reads()), (1, Some("first".into())));
+            assert!(!engine.rename("a model", "first").unwrap());
+            assert_eq!(catalog(), 1);
+            let records = crate::private_io::records(&storage).unwrap();
+            records.full(true);
+            let second = "second".repeat(8192);
+            assert!(engine.rename("a model", &second).is_err());
+            assert_eq!((catalog(), reads()), (2, Some("first".into())));
+            records.full(false);
+            assert!(engine.rename("a model", &second).unwrap());
+            assert_eq!((catalog(), reads()), (3, Some(second)));
+        });
+    }
+
     /// A run's folder is silent as it takes its files, and it goes back in line. The folder answers, and the run begins again while the thread
     /// of its first start still takes files too: each has its own.
     #[cfg(target_os = "linux")]
@@ -6674,7 +7370,10 @@ pub(crate) mod tests {
             let engine = starts_again(&dir, engine, &storage);
             admitted(&engine, &storage);
             for (id, whole) in [&run, &ended].into_iter().zip(before) {
-                assert_eq!(as_kept(&engine, id), whole, "ordinary: {ordinary}");
+                let (mut kept, mut whole) = (as_kept(&engine, id), whole);
+                let revision = |kept: &mut Value| kept.as_object_mut().unwrap().remove("revision").unwrap().as_u64().unwrap();
+                assert_eq!(revision(&mut kept) > revision(&mut whole), *id == run, "ordinary: {ordinary}");
+                assert_eq!(kept, whole, "ordinary: {ordinary}");
             }
             engine.reconcile_project(&project).unwrap();
             assert_eq!((engine.get(&run).unwrap().state, engine.get(&run).unwrap().attempt), (State::Queued, 1));
@@ -6901,6 +7600,20 @@ pub(crate) mod tests {
         assert_eq!(after.completed_units, 396);
         assert_eq!(after.progress.as_deref(), Some(done_detail.as_str()));
         assert!(after.revision > rev_mid);
+
+        // Paused, it says so with the steps it has done, and goes on from what it said before.
+        let step = json!({"stage": "Turn / denoising", "step_ms": 900.0, "position": 4, "total": 8}).to_string();
+        engine.observe_progress(id, 400, step.clone()).unwrap();
+        engine.observe_pause(id, true).unwrap();
+        let paused = engine.get(id).unwrap();
+        let said: Value = serde_json::from_str(paused.progress.as_deref().unwrap()).unwrap();
+        assert_eq!((said["stage"].as_str(), said["position"].as_u64(), said["total"].as_u64()), (Some("Turn / paused"), Some(4), Some(8)));
+        assert_eq!(said["step_ms"].as_f64(), Some(0.0), "no step runs");
+        assert_eq!(paused.completed_units, 400);
+        engine.observe_waits(id, None).unwrap();
+        assert_eq!(engine.get(id).unwrap().progress, paused.progress, "it waits on no download, and is still paused");
+        engine.observe_pause(id, false).unwrap();
+        assert_eq!(engine.get(id).unwrap().progress, Some(step));
     }
 
     /// cr-634: a change of its record hid what a run had said until its next word.
@@ -6935,6 +7648,146 @@ pub(crate) mod tests {
         works();
         engine.observe_progress(id, 1, said.1.clone()).unwrap();
         assert_eq!(shown().0, 1);
+    }
+
+    /// cl-1729: a run's box says that it's paused while something it called is, and nothing it called goes on.
+    #[test]
+    fn a_run_says_it_is_paused_once_nothing_it_called_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("engine"), store).unwrap());
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (root, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        engine.with_journal(|j| { assert!(j.claim(&root.id, 0)?); j.register_process(&root.id, Birth::own()?)?; j.running(&root.id, None) }).unwrap();
+        // As a character says it: it has no count of its own.
+        let own = json!({"stage": "Generating the front view", "step_ms": 0.0}).to_string();
+        engine.observe_progress(&root.id, 1, own.clone()).unwrap();
+        // A call at work until its end is dropped.
+        let calls = |id: &str, caller: &str| {
+            let call = engine.accept_child("actor", id, "sha256:call", Invocation::default(), &engine.get(caller).unwrap(), None).unwrap().0.id;
+            let (end, ends) = std::sync::mpsc::channel::<()>();
+            assert!(engine.dispatch_managed(&call, 0, |_, _| Ok(()), move |engine, id, _| {
+                let _ = ends.recv();
+                engine.finish(&id, Outcome::Failed(crate::journal::Failure::machine("over", "It's over."))).map(drop)
+            }).unwrap());
+            engine.mark_running_output_phase_for_test(&call).unwrap();
+            (call, end)
+        };
+        let says = || engine.get(&root.id).unwrap().progress.unwrap();
+        let paused = |said: &str| said.contains(r#""stage":"paused""#);
+        let comes_to_paused = || {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !paused(&says()) {
+                assert!(Instant::now() < until, "{}", says());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        let (one, one_ends) = calls("one", &root.id);
+        let (_, other_ends) = calls("other", &root.id);
+        engine.observe_pause(&one, true).unwrap();
+        assert_eq!(says(), own, "the other goes on");
+        drop(other_ends);
+        comes_to_paused();
+        let (third, third_ends) = calls("third", &root.id);
+        assert_eq!(says(), own, "the third has begun");
+        // The third waits for a call of its own, which is paused in turn.
+        let (deep, deep_ends) = calls("deep", &third);
+        engine.observe_pause(&deep, true).unwrap();
+        assert!(paused(&says()), "{}", says());
+        engine.observe_pause(&deep, false).unwrap();
+        assert_eq!(says(), own);
+        drop((deep_ends, third_ends));
+        comes_to_paused();
+        // What the run says of itself stays apart from its calls.
+        engine.observe_pause(&root.id, true).unwrap();
+        engine.observe_pause(&one, false).unwrap();
+        assert!(paused(&says()), "it's paused itself: {}", says());
+        engine.observe_pause(&root.id, false).unwrap();
+        assert_eq!(says(), own);
+        drop(one_ends);
+    }
+
+    /// cr-648: a call waits in line and says why from the first, and each thing it says has a number past the last, however many there are.
+    #[test]
+    fn a_call_says_from_the_first_why_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (root, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        let call = |id: &str| engine.accept_child("actor", id, "sha256:call", Invocation::default(), &root, None).unwrap().0.id;
+        let downloads = |models: &[&str]| crate::journal::Waits { on: vec!["item".into()], models: models.iter().map(|model| (*model).into()).collect(), ..Default::default() };
+        let (first, second) = (call("call-1"), call("call-2"));
+        let mut last = engine.get(&first).unwrap().revision;
+        let mut hears = |place: Option<u32>| {
+            let now = engine.get(&first).unwrap();
+            assert_eq!((now.waiting.as_deref(), now.place), (Some("waiting for a GPU"), place));
+            assert!(now.revision > last, "{} after {last}", now.revision);
+            last = now.revision;
+        };
+        for place in std::iter::once(None).chain((1..5000).map(Some)) {
+            engine.set_waiting(&first, Some("waiting for a GPU".into()), place, false).unwrap();
+            hears(place);
+        }
+        let before = engine.get(&second).unwrap().revision;
+        engine.observe_waits(&second, Some(downloads(&["h3"]))).unwrap();
+        let now = engine.get(&second).unwrap();
+        assert!(now.progress.as_deref().is_some_and(|said| said.contains("waiting for h3 to download")) && now.revision > before, "{:?}", now.progress);
+
+        // Bound while its models still come, it goes on saying so.
+        let preparing = engine.accept_child("actor", "call-3", "sha256:call", Invocation::default(), &root, Some(crate::journal::PREPARING)).unwrap().0.id;
+        engine.observe_waits(&preparing, Some(downloads(&["h3"]))).unwrap();
+        let before = engine.get(&preparing).unwrap();
+        assert!(before.progress.as_deref().is_some_and(|said| said.contains("waiting for h3 to download")), "{:?}", before.progress);
+        engine.bind_prepared(&preparing, Invocation { package: "maker".into(), ..Default::default() }, "bound", CallMemo::default(), None).unwrap();
+        let bound = engine.get(&preparing).unwrap();
+        assert!(bound.progress == before.progress && bound.revision > before.revision, "{:?}", bound.progress);
+    }
+
+    /// cr-648: what a run says as its record changes, and what it says once its attempt's thread has ended, has a number past all before.
+    #[test]
+    fn no_two_things_a_run_says_have_one_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("engine"), store).unwrap());
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (record, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        let (id, key) = (record.id.clone(), engine.run_key(&record.id));
+        engine.bind_prepared(&id, Invocation { package: "maker".into(), ..Default::default() }, "bound", CallMemo::default(), None).unwrap();
+        let revision = || engine.get(&id).unwrap().revision;
+        let downloads = || Some(crate::journal::Waits { on: vec!["item".into()], models: vec!["h3".into()], ..Default::default() });
+
+        // Its attempt's thread leaves it in line, where it waits for a download, and ends after that was read.
+        let (read, reads) = std::sync::mpsc::channel();
+        let said = downloads();
+        assert!(engine.dispatch_managed(&id, 1, |_, _| Ok(()), move |engine, id, _| {
+            engine.back_in_line(&id);
+            engine.observe_waits(&id, said).unwrap();
+            read.send(engine.get(&id).unwrap().revision).unwrap();
+            Ok(())
+        }).unwrap());
+        let heard: u64 = reads.recv().unwrap();
+        while engine.owned.lock().contains(&key) || engine.progress.lock().get(&key).is_some_and(|held| held.waits.is_some()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        engine.observe_waits(&id, downloads()).unwrap();
+        assert!(revision() > heard, "{} after {heard}", revision());
+
+        assert!(engine.claim_for_test(&id).unwrap());
+        engine.mark_owned_for_test(&id, true);
+        engine.with_journal(|j| j.register_process(&id, Birth::of(std::process::id()).unwrap())).unwrap();
+        assert!(engine.authorize_managed(&id, None).unwrap());
+        let step = |position: u64| json!({"stage": "denoising", "position": position, "total": 8}).to_string();
+        engine.observe_progress(&id, 3, step(3)).unwrap();
+        // The next one was made on the record as it was before this change, and is shown after it.
+        let mut late = engine.progress.lock().get(&key).unwrap().clone();
+        engine.set_width(&id, 2).unwrap();
+        let heard = revision();
+        (late.completed_units, late.detail, late.count) = (4, step(4), late.count + 1);
+        engine.progress.lock().insert(key.clone(), late);
+        assert_eq!(engine.get(&id).unwrap().progress, Some(step(4)));
+        assert!(revision() > heard, "{} after {heard}", revision());
     }
 
     pub(crate) fn scan_dir_for_canaries(root: &Path, canaries: &[&[u8]]) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -7160,9 +8013,9 @@ pub(crate) mod tests {
         );
 
         // 4. Purge run artifacts (as `DELETE /v1/runs/{id}/artifacts` does).
-        assert!(engine.purge_run_artifacts(Some(actor), req_id).unwrap());
+        assert!(engine.purge_run_artifacts(Some(actor), req_id, false).unwrap());
         // Idempotent second purge.
-        assert!(!engine.purge_run_artifacts(Some(actor), req_id).unwrap());
+        assert!(!engine.purge_run_artifacts(Some(actor), req_id, false).unwrap());
         assert_eq!(
             engine.get_public(Some(actor), req_id).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -7921,7 +8774,7 @@ pub(crate) mod tests {
             assert_eq!(engine.reconcile().is_err(), !comes_with_it, "{link}");
             assert!(!left.exists() && engine.get(&free).unwrap().state.terminal(), "{link}");
             assert!(refused(&engine, &project).is_some(), "{link}");
-            crate::private_io::within(Some(project), || drop(engine.purge_run_artifacts(Some("actor"), "in it")));
+            crate::private_io::within(Some(project), || drop(engine.purge_run_artifacts(Some("actor"), "in it", false)));
             assert_eq!(kept.iter().filter(|folder| !folder.join("letter").exists()).collect::<Vec<_>>(), Vec::<&PathBuf>::new(), "{link}");
         }
     }
@@ -7991,7 +8844,7 @@ pub(crate) mod tests {
         assert!(kept.iter().all(|folder| folder.exists()), "a run still going keeps its own");
 
         ends(&engine, &going);
-        crate::private_io::within(Some(project.clone()), || assert!(engine.purge_run_artifacts(Some("actor"), "going").unwrap()));
+        crate::private_io::within(Some(project.clone()), || assert!(engine.purge_run_artifacts(Some("actor"), "going", false).unwrap()));
         assert!(!kept.iter().any(|folder| folder.exists()));
     }
 
@@ -8029,5 +8882,126 @@ pub(crate) mod tests {
         let ended = engine.get(&run).unwrap();
         assert_eq!(ended.state, State::Failed);
         assert!(ended.failure.unwrap().contains("the attention kernel broke the GPU"));
+    }
+    /// cr-571: a step waits for what isn't on the disk yet, whoever wrote it, and for nothing else.
+    #[test]
+    fn a_step_that_wrote_nothing_waits_only_for_what_isnt_on_disk() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let durable = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        durable.set_wal(true);
+        let flushes = |step: &dyn Fn()| {
+            let before = durable.sync_count();
+            step();
+            durable.sync_count() - before
+        };
+        let reads = || engine.with_journal(|j| j.catalog()).map(drop).unwrap();
+        reads();
+        assert_eq!(flushes(&reads), 0);
+        assert_eq!(flushes(&|| engine.with_journal(|j| j.move_catalog()).unwrap()), 1);
+        assert_eq!(flushes(&|| engine.with_journal_coalesced(|j| j.move_catalog()).unwrap()), 0);
+        assert_eq!((flushes(&reads), flushes(&reads)), (1, 0), "what nobody waited for");
+        let fails = || assert!(engine.with_journal(|j| j.move_catalog().and_then(|()| Err::<(), _>(io::Error::other("later")))).is_err());
+        assert_eq!((flushes(&fails), flushes(&reads), flushes(&reads)), (0, 1, 0), "what a failed step wrote");
+    }
+
+    /// cr-571: the power goes after any step of a run, and each database keeps at least what it had flushed, whatever the other kept.
+    /// A run that started never starts again, one that ended has its file, and no row names what isn't there.
+    #[test]
+    fn a_power_loss_after_any_step_starts_no_run_twice_and_loses_no_result() {
+        const STEPS: [&str; 9] = ["accepted", "prepared", "claimed", "registered", "started", "stored", "listed", "ended", "told"];
+        let object = |bytes: &[u8]| tensorfs::format::ObjectRef { sha256: tensorfs::sha256::hex(&tensorfs::sha256::digest(bytes)), length: bytes.len() as u64 };
+        let (input, made) = (b"what the run reads".as_slice(), b"what the run makes".as_slice());
+        let cuts = [(true, false), (false, true), (true, true)];
+        for (last, (journal_cut, project_cut)) in (1..=STEPS.len()).flat_map(|last| cuts.map(|cut| (last, cut))) {
+            let (_dir, engine, project, view, _) = a_project_to_move();
+            let base = view.parent().unwrap().to_owned();
+            let scope = project_open(&project, &view, 1);
+            let records = crate::private_io::records(&scope).unwrap();
+            let durable = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+            // As on a disk that outlives its machine, wherever the test's folder is.
+            durable.set_wal(true);
+            records.durable().set_wal(true);
+
+            let mut id = String::new();
+            let digest = format!("sha256:{}", object(input).sha256);
+            for step in 1..=last {
+                match step {
+                    1 => {
+                        let objects = crate::objects::Objects::new(engine.clone());
+                        // As `Runs::accept_carrying` does.
+                        crate::private_io::within(Some(scope.clone()), || crate::project_objects::unwaited(|| objects.carried("actor", &digest, input))).unwrap();
+                        let named = [object(input)];
+                        let run = crate::journal::Accepting { objects: &named, ..accepted_in("run", &scope) };
+                        id = engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id;
+                    }
+                    2 => {
+                        let invocation = Invocation { package: "maker".into(), local_private: Some(scope.clone()), ..Default::default() };
+                        engine.bind_prepared(&id, invocation, "bound", CallMemo::default(), None).map(drop).unwrap();
+                    }
+                    3 => assert!(engine.claim_for_test(&id).unwrap()),
+                    4 => engine.with_journal_coalesced(|j| j.register_process(&id, Birth::of(std::process::id()).unwrap())).map(drop).unwrap(),
+                    5 => assert!(engine.authorize_managed(&id, None).unwrap()),
+                    6 => crate::products::retain(&engine, "actor", &id, "owner", &mut &made[..], &object(made)).map(drop).unwrap(),
+                    7 => engine.append_product(&id, |_| Ok(Some(b"product".to_vec()))).map(drop).unwrap(),
+                    8 => {
+                        let result = ResultRecord { value: json!({ "said": "done" }), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+                        engine.finish(&id, Outcome::Completed(result)).map(drop).unwrap();
+                    }
+                    _ => engine.commit_public_terminal(&id, b"events".to_vec()).map(drop).unwrap(),
+                }
+            }
+
+            let left = |database: PathBuf, flushed: u64, cut: bool| {
+                let log = PathBuf::from(format!("{}-wal", database.display()));
+                let mut written = fs::read(&log).unwrap();
+                if cut {
+                    // A log shorter than its last flush was emptied into its database since: nothing in it is sure.
+                    let sure = if written.len() as u64 >= flushed { flushed } else { 0 };
+                    written.truncate(sure as usize);
+                }
+                [(fs::read(&database).unwrap(), database), (written, log)]
+            };
+            let area = view.join(crate::private_io::AREA);
+            let files = [
+                left(engine.root.join("executions.sqlite3"), durable.flushed_bytes(), journal_cut),
+                left(area.join("objects.sqlite3"), records.durable().flushed_bytes(), project_cut),
+            ];
+            drop((engine, records));
+            crate::private_io::close(&scope, "actor").unwrap();
+            for (bytes, file) in files.into_iter().flatten() {
+                let _ = fs::remove_file(format!("{}-shm", file.display()));
+                fs::write(file, bytes).unwrap();
+            }
+
+            let at = format!("{} and the power went (journal cut: {journal_cut}, project cut: {project_cut})", STEPS[last - 1]);
+            project_open(&project, &view, 1);
+            let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
+            engine.reconcile().unwrap();
+            let objects = crate::objects::Objects::new(engine.clone());
+            let swept = crate::private_io::within(Some(scope.clone()), || objects.sweep());
+            assert!(swept.is_ok(), "{at}: {swept:?}");
+            let run = engine.get(&id).unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(run.state.terminal(), last >= 5, "{at}: {:?}, {:?}", run.state, run.failure);
+            let read = crate::private_io::within(Some(scope.clone()), || objects.read("actor", &digest)).unwrap();
+            assert_eq!(read.as_deref(), Some(input), "{at}: its input");
+            if run.state == State::Queued {
+                let again = engine.interrupted_for(Some(&project)).unwrap().iter().any(|(run, _, spec)| *run == id && spec == b"{}");
+                let bound = run.invocation.package == "maker" && run.submission.unwrap().preparation_id == "bound";
+                assert!(again != bound, "{at}: it is prepared again ({again}), or bound as it was ({bound})");
+            }
+            if last >= 8 {
+                assert_eq!(run.state, State::Completed, "{at}: {:?}", run.failure);
+                assert_eq!(run.result.unwrap().value, json!({ "said": "done" }), "{at}");
+                assert_eq!(engine.history(&id, 0).unwrap()[0].len(), 1, "{at}");
+                let mut kept = vec![];
+                engine.open_run_part(Some(&id), &object(made)).unwrap().read_to_end(&mut kept).unwrap();
+                assert_eq!(kept, made, "{at}");
+            }
+            if last == 9 {
+                assert_eq!(engine.public_terminal(&id).unwrap().as_deref(), Some(b"events".as_slice()), "{at}");
+            }
+            drop((engine, objects));
+            crate::private_io::close(&scope, "actor").unwrap();
+        }
     }
 }

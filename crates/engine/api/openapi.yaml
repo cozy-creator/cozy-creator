@@ -1037,6 +1037,7 @@ components:
         tree: {type: string, description: '`sha256:<hex>` of its tree, as a Hub card names the checkpoint.'}
         bytes: {type: integer, format: int64, minimum: 0, description: Its closure's bytes.}
         held_bytes: {type: integer, format: int64, minimum: 0, description: Of them, those held.}
+        going_bytes: {type: integer, format: int64, minimum: 0, description: "Of those held, the ones that may go for a download (the disk's reclaimable bytes have them): no room for a call that reads this one."}
         drive_bytes: {type: integer, format: int64, minimum: 0, description: "Of those not held, the ones its machine's NFS drive holds (cl-1282)."}
     CheckpointRef:
       type: object
@@ -1048,15 +1049,17 @@ components:
         The filesystem holding the machine's store. What fills it, as the machine's last sweep measured (0 before
         one): its TensorFS model store (`models_bytes`), held package generations (`environments_bytes`), legacy
         runtime bucket (`runtime_bytes`, always 0 on unified Strassen builds), and run files/outputs
-        (`runs_bytes`); the rest is other. `reserve_bytes` is what no download writes into, and `reclaimable_bytes`
-        is the models no process holds that the store could free: a call's weights fit when they are within free
-        past the reserve plus reclaimable (cl-1175).
+        (`runs_bytes`); the rest is other. `reserve_bytes` is what no model's download writes into (50 GB on a person's own
+        computer, cl-1762), and `reclaimable_bytes` is what the store could free for one: on a rental the models no process
+        holds, on a person's own computer only what nothing refers to. A call's weights fit when they are within free past the
+        reserve plus reclaimable (cl-1175).
       properties:
         environments_bytes: {type: integer, format: int64, minimum: 0}
         free_bytes: {type: integer, format: int64, minimum: 0}
         models_bytes: {type: integer, format: int64, minimum: 0}
         reclaimable_bytes: {type: integer, format: int64, minimum: 0}
         reserve_bytes: {type: integer, format: int64, minimum: 0}
+        budget_bytes: {type: integer, format: int64, minimum: 0, description: "The most its models may take in all (`machine.models_budget`), which `reserve_bytes` has in it; 0: not set."}
         runs_bytes: {type: integer, format: int64, minimum: 0}
         runtime_bytes: {type: integer, format: int64, minimum: 0}
         total_bytes: {type: integer, format: int64, minimum: 0}
@@ -1266,7 +1269,9 @@ components:
             signer's runs here read and write at this Hub. Engine redeems it at the Hub (AuthKit's jwt-bearer grant)
             and again before each token expires while those runs live; no executor sees it. A capability bound to
             another key is refused 409 `workload_key_changed`.
+        name: {type: string, description: What its sender calls this Hub whatever address it is read at. Empty means its origin.}
         origin: {type: string}
+        signs: {type: boolean, description: 'It carries no capability, and its sender sends one if a model is not here: the run waits for it, `needs_access`.'}
     InputFile:
       type: object
       properties:
@@ -1365,6 +1370,10 @@ components:
           format: int64
           description: Reached by no other held repository.
           minimum: 0
+        used_ms:
+          type: integer
+          format: int64
+          description: When a run last read one of its checkpoints, or it came (Unix ms).
     RemoveModel:
       type: object
       required: [model]
@@ -1924,7 +1933,7 @@ components:
         platform: {type: string, description: os/arch}
         protocol_version: {type: integer, format: int32, minimum: 0, description: 'Shared status protocol version (`NODE_PROTOCOL_VERSION`); absent or 0 from older nodes.'}
         os_release: {type: string, description: 'Its distribution and kernel major.minor (Ubuntu 24.04 (6.8)); absent when unread.'}
-        memory_bytes: {type: integer, format: int64, minimum: 0, description: Its host's memory; absent when unread.}
+        memory_bytes: {type: integer, format: int64, minimum: 0, description: 'The memory it may use: its host''s, or less where a container''s limit is; absent when unread.'}
         receipt:
           type: string
           format: byte

@@ -212,7 +212,7 @@ pub(crate) fn transport(store: &Store, kind: &str, subject: &str, detail: &str) 
 
 pub(crate) fn io_error(error: tensorfs::store::Error) -> io::Error {
     let kind = match &error {
-        tensorfs::store::Error::Full { .. } => io::ErrorKind::StorageFull,
+        tensorfs::store::Error::Full { .. } | tensorfs::store::Error::Short { .. } | tensorfs::store::Error::Low { .. } | tensorfs::store::Error::Filled { .. } => io::ErrorKind::StorageFull,
         tensorfs::store::Error::Absent(_) => io::ErrorKind::NotFound,
         tensorfs::store::Error::StoreBusy { .. } => io::ErrorKind::AlreadyExists,
         tensorfs::store::Error::Reconciling { .. } => io::ErrorKind::WouldBlock,
@@ -858,10 +858,14 @@ mod tests {
         let letting = crate::reclaim::Letting { ended: &empty, loaded: &loaded, released: &released };
         assert!(!crate::reclaim::frees(lane, &letting), "reclaim::frees must never evict a held lane");
         assert_eq!(
-            crate::reclaim::room_freed(&room, &letting),
+            crate::reclaim::room_freed(&store, &room, &letting),
             room.spare,
             "reclaim::room_freed must never count a held lane as freeable"
         );
+        // One that only an idle executor holds goes for a download: what it holds counts, as it lets go of it.
+        let idle = std::collections::BTreeSet::from([std::process::id()]);
+        let letting = crate::reclaim::Letting { ended: &idle, loaded: &loaded, released: &released };
+        assert_eq!(crate::reclaim::room_freed(&store, &room, &letting), room.spare + blob.length);
         assert_eq!(
             room.lane_exclusive_bytes(lane),
             blob.length,
@@ -1015,7 +1019,7 @@ mod tests {
             lane: "bf16-full".into(),
             tree: old_tree,
         }
-        .record(&store)
+        .record(&store, "https://hub.example", true)
         .unwrap();
         crate::held_models::Pulled {
             model: "minimaxai/minimax-h3".into(),
@@ -1023,7 +1027,7 @@ mod tests {
             lane: "bf16-full".into(),
             tree: new_tree.clone(),
         }
-        .record(&store)
+        .record(&store, "https://hub.example", true)
         .unwrap();
 
         let pulled = crate::held_models::Pulled::of(&store, &header_ref)

@@ -6,8 +6,8 @@
 //! - Exact 15 s (`362` generated frames -> drop last frame -> `361` looping frames) 4-milestone
 //!   (`0, 120, 240, 361` -> `0°, 120°, 240°, 360°`) `ORB360_CW` 6-section caption builder
 //!   (`build_orbit_caption`).
-//! - Loop closure planner (`OrbitLoopMode::{Pinned, Bridged}`) with 96×54 greyscale seam PSNR
-//!   (`compute_seam_psnr_db`) and 5 s FL2VA bridge prompt/resampling for `Bridged`.
+//! - The seam: how close the last frame, which is the first one again, comes to it, as PSNR on 96×54 greyscale
+//!   (`compute_seam_psnr_db`).
 //! - Silent all-intra (`keyframe_interval = 1`) BT.709 MP4 configuration with exact
 //!   `{"orbit": {"degrees": 360, "direction": "cw", "loops": true}}` container metadata JSON.
 
@@ -15,12 +15,12 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use strassen_media::mux::Mp4StreamWriterConfig;
+use strassen_media::mux::{Mp4StreamWriterConfig, VideoColorRange};
 use crate::plates::{
     H3_ORB360_ALIGNED_FRAMES, H3_ORB360_DEFAULT_REF, H3_ORB360_DURATION_S, H3_ORB360_TRIGGER,
     Orb360Spec,
 };
-use crate::{H3_FPS, H3_MIN_DURATION_S, MinimaxH3Error, MinimaxH3Variant, Result};
+use crate::{H3_FPS, MinimaxH3Error, MinimaxH3Variant, Result};
 
 /// Default MATLOWAI ORB360 LoRA Hub reference (`matlowai/orb360@0.1.1`).
 pub const ORBIT_LORA_REF: &str = H3_ORB360_DEFAULT_REF;
@@ -32,181 +32,22 @@ pub const ORBIT_DURATION_S: u32 = H3_ORB360_DURATION_S;
 pub const ORBIT_GENERATED_FRAMES: u32 = H3_ORB360_ALIGNED_FRAMES;
 /// Final emitted looping frame count (`362 - 1 = 361`; last frame duplicates frame 0 and is dropped).
 pub const ORBIT_LOOP_FRAMES: u32 = ORBIT_GENERATED_FRAMES - 1;
-/// Share of the turn redrawn in `OrbitLoopMode::Bridged` (`1/12` ≈ 30° from ~330° to 360°).
-pub const ORBIT_JOIN_FRACTION: f64 = 1.0 / 12.0;
-/// Duration of the FL2VA loop-bridge shot in `OrbitLoopMode::Bridged` (`5` s).
-pub const ORBIT_BRIDGE_DURATION_S: u32 = H3_MIN_DURATION_S;
 /// Every frame is an I-frame (`GOP = 1`) so interactive scrubbers jump to any angle immediately.
 pub const ORBIT_KEYFRAME_INTERVAL: u32 = 1;
 /// Thumbnail dimensions used for seam PSNR (`96 × 54` greyscale, matching `loopcut.py`).
 pub const ORBIT_THUMB_WIDTH: usize = 96;
 pub const ORBIT_THUMB_HEIGHT: usize = 54;
-/// Maximum pixel budget read by the 4%-rim backdrop classifier (`1 << 16 = 65536`).
-pub const ORBIT_BACKDROP_MAX_PIXELS: usize = 1 << 16;
-/// Rim thickness fraction (`4%` of shorter side, minimum `2` px).
-pub const ORBIT_BACKDROP_RIM_FRACTION: f64 = 0.04;
-/// Maximum per-channel absolute deviation from rim median to count as an inlier (`< 16`).
-pub const ORBIT_BACKDROP_TOLERANCE: f64 = 16.0;
-/// Minimum fraction of rim pixels within tolerance to classify as a uniform backdrop (`>= 0.85`).
-pub const ORBIT_BACKDROP_INLIER_RATIO: f64 = 0.85;
-/// Minimum median RGB channel value to classify a uniform backdrop as `"white"` (`> 200`).
-pub const ORBIT_WHITE_THRESHOLD: f64 = 200.0;
 
 // ============================================================================
-// Deterministic 4%-Rim Backdrop Classifier
+// Deterministic 4%-Rim Backdrop Classifier (`strassen_media::image_ops`)
 // ============================================================================
 
 /// Backdrop classification emitted by [`classify_backdrop`] (`""`, `"plain"`, or `"white"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrbitBackdrop {
-    /// Real/textured scene backdrop (`""` in `orbit/__init__.py`).
-    Scene,
-    /// Uniform non-white studio/flat backdrop (`"plain"`).
-    Plain,
-    /// Uniform bright white studio backdrop (`"white"`, `min(median_rgb) > 200`).
-    White,
-}
+pub use strassen_media::image_ops::RimBackdrop as OrbitBackdrop;
 
-impl OrbitBackdrop {
-    /// Exact string label matching `orbit/__init__.py::backdrop` (`""` | `"plain"` | `"white"`).
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Scene => "",
-            Self::Plain => "plain",
-            Self::White => "white",
-        }
-    }
-
-    /// True if the image has a uniform plain/white backdrop rather than a full scene.
-    #[inline]
-    pub const fn is_plain(self) -> bool {
-        !matches!(self, Self::Scene)
-    }
-}
-
-fn validate_rgb8_buffer(rgb8: &[u8], width: usize, height: usize, label: &str) -> Result<()> {
-    if width == 0 || height == 0 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "{label}: image dimensions ({width}x{height}) must be positive"
-        )));
-    }
-    let expected = width
-        .checked_mul(height)
-        .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| MinimaxH3Error::Geometry(format!("{label}: image size overflow")))?;
-    if rgb8.len() != expected {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "{label}: RGB8 buffer len {} != expected {expected} ({width}x{height}x3)",
-            rgb8.len()
-        )));
-    }
-    Ok(())
-}
-
-/// Downsample an RGB8 image proportionally so `w * h <= max_pixels` using area/box averaging.
-fn downsample_rgb8_max_pixels(
-    rgb8: &[u8],
-    width: usize,
-    height: usize,
-    max_pixels: usize,
-) -> Result<(Vec<u8>, usize, usize)> {
-    Ok(strassen_media::resize::downsample_rgb8_max_pixels(
-        rgb8, width, height, max_pixels,
-    )?)
-}
-
-fn median_i16(mut values: Vec<i16>) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.sort_unstable();
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        0.5 * (f64::from(values[mid - 1]) + f64::from(values[mid]))
-    } else {
-        f64::from(values[mid])
-    }
-}
-
-/// Deterministic 4%-rim backdrop classifier matching `packages/orbit/orbit/__init__.py::backdrop`:
-///
-/// 1. Bounds image area to `<= 65536` (`1 << 16`) pixels.
-/// 2. Takes all pixels within the outer `edge = max(2, round(min(H, W) * 0.04))` rim on top,
-///    bottom, left, and right edges (concatenated in the exact NumPy order).
-/// 3. Computes per-channel median `middle = [med_r, med_g, med_b]`.
-/// 4. Computes fraction of rim pixels with `max(|px - middle|) < 16`.
-/// 5. If `< 0.85` -> [`OrbitBackdrop::Scene`] (`""`); else if `min(middle) > 200` ->
-///    [`OrbitBackdrop::White`] (`"white"`); else [`OrbitBackdrop::Plain`] (`"plain"`).
+/// Deterministic 4%-rim backdrop classifier matching `packages/orbit/orbit/__init__.py::backdrop`.
 pub fn classify_backdrop(rgb8: &[u8], width: usize, height: usize) -> Result<OrbitBackdrop> {
-    validate_rgb8_buffer(rgb8, width, height, "classify_backdrop")?;
-    let (pixels, w, h) =
-        downsample_rgb8_max_pixels(rgb8, width, height, ORBIT_BACKDROP_MAX_PIXELS)?;
-    let min_side = w.min(h);
-    let edge = ((min_side as f64) * ORBIT_BACKDROP_RIM_FRACTION)
-        .round_ties_even()
-        .max(2.0) as usize;
-    let edge = edge.min(min_side);
-
-    let total_rim = 2 * edge * w + 2 * h * edge;
-    let mut rs = Vec::with_capacity(total_rim);
-    let mut gs = Vec::with_capacity(total_rim);
-    let mut bs = Vec::with_capacity(total_rim);
-
-    let mut push_px = |y: usize, x: usize| {
-        let off = (y * w + x) * 3;
-        rs.push(i16::from(pixels[off]));
-        gs.push(i16::from(pixels[off + 1]));
-        bs.push(i16::from(pixels[off + 2]));
-    };
-
-    // Exact NumPy rim concatenation order: top, bottom, left, right.
-    for y in 0..edge {
-        for x in 0..w {
-            push_px(y, x);
-        }
-    }
-    for y in (h - edge)..h {
-        for x in 0..w {
-            push_px(y, x);
-        }
-    }
-    for y in 0..h {
-        for x in 0..edge {
-            push_px(y, x);
-        }
-    }
-    for y in 0..h {
-        for x in (w - edge)..w {
-            push_px(y, x);
-        }
-    }
-
-    let med_r = median_i16(rs.clone());
-    let med_g = median_i16(gs.clone());
-    let med_b = median_i16(bs.clone());
-
-    let mut inliers = 0usize;
-    for i in 0..rs.len() {
-        let dr = (f64::from(rs[i]) - med_r).abs();
-        let dg = (f64::from(gs[i]) - med_g).abs();
-        let db = (f64::from(bs[i]) - med_b).abs();
-        let max_diff = dr.max(dg).max(db);
-        if max_diff < ORBIT_BACKDROP_TOLERANCE {
-            inliers += 1;
-        }
-    }
-
-    let ratio = (inliers as f64) / (rs.len() as f64);
-    if ratio < ORBIT_BACKDROP_INLIER_RATIO {
-        return Ok(OrbitBackdrop::Scene);
-    }
-    if med_r.min(med_g).min(med_b) > ORBIT_WHITE_THRESHOLD {
-        Ok(OrbitBackdrop::White)
-    } else {
-        Ok(OrbitBackdrop::Plain)
-    }
+    Ok(strassen_media::image_ops::classify_rim_backdrop(rgb8, width, height)?)
 }
 
 // ============================================================================
@@ -439,81 +280,8 @@ pub fn build_orbit_caption(
 }
 
 // ============================================================================
-// Loop Closure Planner (`Pinned` & `Bridged`) + 96×54 Greyscale Seam PSNR
+// The Seam: 96×54 Greyscale PSNR (`strassen_media::image_ops`)
 // ============================================================================
-
-/// Loop closure strategy for `orbit` (`Pinned` is the production default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrbitLoopMode {
-    /// Single Ref2VA shot with `first_frame = last_frame = subject`; drops the final duplicate frame
-    /// (`362 -> 361` frames).
-    #[default]
-    Pinned,
-    /// Unpinned Ref2VA turn cut where tail comes closest to frame 0, with its final `1/12` redrawn
-    /// by a 5 s FL2VA bridge shot without ORB360 LoRA and resampled into that span.
-    Bridged,
-}
-
-/// Convert an RGB8 frame to a `96 × 54` (`ORBIT_THUMB_WIDTH × ORBIT_THUMB_HEIGHT`) `f32` luma
-/// thumbnail (ITU-R 601 `0.299 R + 0.587 G + 0.114 B`, matching `PIL.Image.convert("L").resize((96, 54))`).
-pub fn rgb8_to_grey_thumb_96x54(rgb8: &[u8], width: usize, height: usize) -> Result<Vec<f32>> {
-    validate_rgb8_buffer(rgb8, width, height, "rgb8_to_grey_thumb_96x54")?;
-    let mut out = vec![0.0f32; ORBIT_THUMB_WIDTH * ORBIT_THUMB_HEIGHT];
-    let sx_scale = (width as f64) / (ORBIT_THUMB_WIDTH as f64);
-    let sy_scale = (height as f64) / (ORBIT_THUMB_HEIGHT as f64);
-
-    for dy in 0..ORBIT_THUMB_HEIGHT {
-        let fy = (((dy as f64) + 0.5) * sy_scale - 0.5).clamp(0.0, (height - 1) as f64);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(height - 1);
-        let wy = fy - (y0 as f64);
-        for dx in 0..ORBIT_THUMB_WIDTH {
-            let fx = (((dx as f64) + 0.5) * sx_scale - 0.5).clamp(0.0, (width - 1) as f64);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(width - 1);
-            let wx = fx - (x0 as f64);
-
-            let luma = |y: usize, x: usize| -> f64 {
-                let off = (y * width + x) * 3;
-                (0.299 * f64::from(rgb8[off])
-                    + 0.587 * f64::from(rgb8[off + 1])
-                    + 0.114 * f64::from(rgb8[off + 2]))
-                .round()
-                .clamp(0.0, 255.0)
-            };
-            let top = luma(y0, x0) * (1.0 - wx) + luma(y0, x1) * wx;
-            let bot = luma(y1, x0) * (1.0 - wx) + luma(y1, x1) * wx;
-            out[dy * ORBIT_THUMB_WIDTH + dx] = (top * (1.0 - wy) + bot * wy) as f32;
-        }
-    }
-    Ok(out)
-}
-
-/// Compute PSNR in dB between two equal-length `f32` greyscale thumbnails (`99.0` dB if exact match).
-pub fn grey_thumb_psnr_db(a: &[f32], b: &[f32]) -> Result<f64> {
-    if a.is_empty() || a.len() != b.len() {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "grey_thumb_psnr_db expects equal non-empty slices, got {} vs {}",
-            a.len(),
-            b.len()
-        )));
-    }
-    let mse = a
-        .iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| {
-            let d = f64::from(x) - f64::from(y);
-            d * d
-        })
-        .sum::<f64>()
-        / (a.len() as f64);
-    if mse == 0.0 {
-        Ok(99.0)
-    } else {
-        Ok(10.0 * ((255.0 * 255.0) / mse).log10())
-    }
-}
 
 /// Compute loop-seam PSNR in dB between two RGB8 frames on `96 × 54` greyscale thumbnails
 /// (matching `orbit/__init__.py::grey` + `psnr`; returns `99.0` dB for identical frames).
@@ -523,133 +291,14 @@ pub fn compute_seam_psnr_db(
     width: usize,
     height: usize,
 ) -> Result<f64> {
-    let a = rgb8_to_grey_thumb_96x54(frame_a_rgb8, width, height)?;
-    let b = rgb8_to_grey_thumb_96x54(frame_b_rgb8, width, height)?;
-    grey_thumb_psnr_db(&a, &b)
-}
-
-/// Loop closure plan for [`OrbitLoopMode::Pinned`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OrbitPinnedLoopPlan {
-    /// Total frames produced by H3 (`362` for canonical 15 s).
-    pub generated_frames: usize,
-    /// Emitted frame indices (`0..generated_frames - 1`, i.e. `361` frames dropping the last).
-    pub keep_frames: usize,
-    /// Seam PSNR (dB) between the dropped closing frame (`generated_frames - 1`) and frame `0`.
-    pub seam_psnr_db: f64,
-}
-
-/// Plan pinned loop closure: keeps `0..total_frames - 1` (drops the last frame) and measures
-/// seam PSNR between `last_frame_rgb8` and `first_frame_rgb8`.
-pub fn plan_pinned_loop(
-    total_frames: usize,
-    first_frame_rgb8: &[u8],
-    last_frame_rgb8: &[u8],
-    width: usize,
-    height: usize,
-) -> Result<OrbitPinnedLoopPlan> {
-    if total_frames < 2 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "plan_pinned_loop requires total_frames >= 2 (got {total_frames})"
-        )));
-    }
-    let seam_psnr_db = compute_seam_psnr_db(last_frame_rgb8, first_frame_rgb8, width, height)?;
-    Ok(OrbitPinnedLoopPlan {
-        generated_frames: total_frames,
-        keep_frames: total_frames - 1,
-        seam_psnr_db,
-    })
-}
-
-/// Build the exact 5 s FL2VA bridge prompt used in [`OrbitLoopMode::Bridged`].
-pub fn build_orbit_bridge_prompt(arc_degrees: u32) -> String {
-    format!(
-        "[Shot 1] The camera continues a slow, smooth clockwise orbit around the completely \
-         stationary subject, moving from the first frame's viewpoint to the last frame's viewpoint: \
-         about {arc_degrees} degrees of arc over the whole shot, at constant angular speed, constant \
-         radius, constant elevation and constant focal length, without pausing or reversing. The \
-         subject and the whole scene stay frozen in time and perfectly rigid. No zoom, dolly, \
-         camera roll, cuts, lighting changes or scene changes.\n\n\
-         overall_soundscape:\nN/A\n\n\
-         non_diegetic_music:\nN/A"
-    )
-}
-
-/// Resample `bridge_frames` into `span` output slots using the exact midpoint integer formula from
-/// `orbit/__init__.py::bridged`: `((i * (bridge_frames - 1) * 2 + span) / (2 * span))`.
-pub fn bridged_frame_picks(span: usize, bridge_frames: usize) -> Result<Vec<usize>> {
-    if span == 0 || bridge_frames == 0 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "bridged_frame_picks requires positive span ({span}) and bridge_frames ({bridge_frames})"
-        )));
-    }
-    let last = bridge_frames - 1;
-    Ok((0..span)
-        .map(|i| (i * last * 2 + span) / (2 * span))
-        .collect())
-}
-
-/// Loop closure plan for [`OrbitLoopMode::Bridged`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OrbitBridgedLoopPlan {
-    /// Index in the final 16 frames with peak PSNR against frame `0`.
-    pub turn_frame: usize,
-    /// First frame index replaced by the 5 s FL2VA bridge (`turn_frame - max(1, round(turn_frame / 12))`).
-    pub bridge_start_frame: usize,
-    /// Number of output frames filled by the bridge (`turn_frame - bridge_start_frame`).
-    pub bridge_span_frames: usize,
-    /// Estimated clockwise arc (degrees) bridged by the 5 s FL2VA shot.
-    pub arc_degrees: u32,
-    /// Pre-bridge tail seam PSNR (dB) at `turn_frame` against frame `0`.
-    pub tail_psnr_db: f64,
-    /// Exact 5 s FL2VA bridge prompt (run WITHOUT `orb360` LoRA).
-    pub bridge_prompt: String,
-    /// Duration of the FL2VA bridge shot in seconds (`5` s).
-    pub bridge_duration_s: u32,
-}
-
-/// Plan bridged loop closure over an unpinned Ref2VA turn's RGB8 frames.
-pub fn plan_bridged_loop(
-    frames_rgb8: &[&[u8]],
-    width: usize,
-    height: usize,
-) -> Result<OrbitBridgedLoopPlan> {
-    let n = frames_rgb8.len();
-    if n < 2 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "plan_bridged_loop requires at least 2 frames (got {n})"
-        )));
-    }
-    let mut thumbs = Vec::with_capacity(n);
-    for f in frames_rgb8 {
-        thumbs.push(rgb8_to_grey_thumb_96x54(f, width, height)?);
-    }
-    let tail_start = n.saturating_sub(16).max(1);
-    let mut best_turn = tail_start;
-    let mut best_psnr = f64::NEG_INFINITY;
-    for (idx, thumb) in thumbs.iter().enumerate().skip(tail_start) {
-        let p = grey_thumb_psnr_db(&thumbs[0], thumb)?;
-        if p > best_psnr {
-            best_psnr = p;
-            best_turn = idx;
-        }
-    }
-    let joined = ((best_turn as f64) * ORBIT_JOIN_FRACTION)
-        .round_ties_even()
-        .max(1.0) as usize;
-    let start = best_turn.saturating_sub(joined);
-    let span = best_turn - start;
-    let arc_degrees =
-        ((360.0 * (span as f64)) / (best_turn as f64)).round_ties_even() as u32;
-    Ok(OrbitBridgedLoopPlan {
-        turn_frame: best_turn,
-        bridge_start_frame: start,
-        bridge_span_frames: span,
-        arc_degrees,
-        tail_psnr_db: best_psnr,
-        bridge_prompt: build_orbit_bridge_prompt(arc_degrees),
-        bridge_duration_s: ORBIT_BRIDGE_DURATION_S,
-    })
+    Ok(strassen_media::image_ops::thumb_psnr_db(
+        frame_a_rgb8,
+        frame_b_rgb8,
+        width,
+        height,
+        ORBIT_THUMB_WIDTH,
+        ORBIT_THUMB_HEIGHT,
+    )?)
 }
 
 // ============================================================================
@@ -697,6 +346,7 @@ pub fn orbit_mp4_config(
 ) -> Mp4StreamWriterConfig {
     let json_str = orbit_metadata_json().to_string();
     Mp4StreamWriterConfig::all_intra(output_path, width, height)
+        .with_color_range(VideoColorRange::Limited)
         .with_metadata_tag("comment", json_str)
 }
 
@@ -712,10 +362,6 @@ pub struct OrbitOrchestrationPlan {
     pub orb360: Orb360Spec,
     /// Classified backdrop (`Scene`, `Plain`, or `White`).
     pub backdrop: OrbitBackdrop,
-    /// Loop closure mode (`Pinned` default or `Bridged`).
-    pub loop_mode: OrbitLoopMode,
-    /// Whether the subject picture is pinned as both `first_frame` and `last_frame`.
-    pub pin_first_and_last_frame: bool,
     /// Target duration (`15` s) and H3 frame counts (`362` generated -> `361` emitted).
     pub duration_s: u32,
     pub generated_frames: u32,
@@ -733,14 +379,13 @@ pub struct OrbitOrchestrationPlan {
 }
 
 /// Build the complete deterministic [`OrbitOrchestrationPlan`] from the subject mention name,
-/// raw user prompt, subject RGB8 pixels, and chosen [`OrbitLoopMode`].
+/// raw user prompt and subject RGB8 pixels.
 pub fn plan_orbit_turn(
     subject_mention: &str,
     prompt: &str,
     subject_rgb8: &[u8],
     width: usize,
     height: usize,
-    loop_mode: OrbitLoopMode,
 ) -> Result<OrbitOrchestrationPlan> {
     let backdrop = classify_backdrop(subject_rgb8, width, height)?;
     let extra_words = extract_orbit_extra_words(prompt);
@@ -752,8 +397,6 @@ pub fn plan_orbit_turn(
         turbo: true,
         orb360,
         backdrop,
-        loop_mode,
-        pin_first_and_last_frame: loop_mode == OrbitLoopMode::Pinned,
         duration_s: ORBIT_DURATION_S,
         generated_frames: ORBIT_GENERATED_FRAMES,
         loop_frames: ORBIT_LOOP_FRAMES,
@@ -763,5 +406,26 @@ pub fn plan_orbit_turn(
         keyframe_interval: ORBIT_KEYFRAME_INTERVAL,
         silent: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orbit_backdrop_seam_psnr_and_plan_delegate_with_exact_semantics() {
+        let white = vec![240u8; 64 * 64 * 3];
+        let plain = vec![120u8; 64 * 64 * 3];
+        let scene: Vec<u8> = (0..64 * 64 * 3).map(|i| ((i * 73) % 256) as u8).collect();
+        assert_eq!(classify_backdrop(&white, 64, 64).unwrap(), OrbitBackdrop::White);
+        assert_eq!(classify_backdrop(&plain, 64, 64).unwrap(), OrbitBackdrop::Plain);
+        assert_eq!(classify_backdrop(&scene, 64, 64).unwrap(), OrbitBackdrop::Scene);
+        assert_eq!(compute_seam_psnr_db(&white, &white, 64, 64).unwrap(), 99.0);
+        assert!(compute_seam_psnr_db(&white, &plain, 64, 64).unwrap() < 15.0);
+
+        let plan = plan_orbit_turn("figurine", "<figurine>", &white, 64, 64).unwrap();
+        assert_eq!((plan.backdrop, plan.generated_frames, plan.loop_frames), (OrbitBackdrop::White, 362, 361));
+        assert!(plan.caption.contains(ORBIT_TRIGGER));
+    }
 }
 

@@ -16,6 +16,8 @@ use super::{
 
 /// Why a machine with no GPU isn't quoted for a function that builds a model (`quote`): a `Quote::refusal`'s code.
 pub const NO_GPU: &str = "no_gpu";
+/// The same where the machine has one that Cozy can't use: its driver is too old, say.
+pub const GPU_UNUSABLE: &str = "gpu_unusable";
 /// Why a machine with fewer GPUs in service than explicitly requested isn't quoted (`quote`): a `Quote::refusal`'s code.
 pub const INSUFFICIENT_GPUS: &str = "insufficient_gpus";
 /// Why a machine isn't quoted that has too little memory for the files of an encrypted project's run (`quote`): a `Quote::refusal`'s code.
@@ -60,13 +62,14 @@ impl Time {
 /// run was quoted 23 times as long, its rewrite growing about 2.4 times). And the median load of those that loaded. Until two widths
 /// ran it scales as `known` says (a `KNOWN` speed-up), else as `Scaling::PRIOR`. `warm`: the machine holds its model with its plan
 /// compiled, so its warm runs time it; else its cold one (its first call there, its plan compiling). With only one kind, that one: a
-/// cold time alone is the conservative quote. No runs: unknown.
+/// cold time alone is the conservative quote. No runs, or none that times this size (`JobSize::timed_by`): unknown.
 pub fn time(runs: &[TimedRun], size: &JobSize, shape: &Shape, known: Option<Scaling>, warm: bool) -> Time {
+    let runs: Vec<TimedRun> = runs.iter().filter(|run| size.timed_by(&run.size)).cloned().collect();
     let (cold, hot): (Vec<TimedRun>, Vec<TimedRun>) = runs.iter().cloned().partition(|run| run.cold);
     let runs: &[TimedRun] = match (warm, hot.is_empty(), cold.is_empty()) {
         (true, false, _) => &hot,
         (false, _, false) => &cold,
-        _ => runs,
+        _ => &runs,
     };
     let prior = known.unwrap_or(Scaling::PRIOR);
     let Some(fewest) = runs.iter().map(|run| switched(size, &run.size)).min() else {
@@ -336,7 +339,8 @@ impl<'r> Machine<'r> {
                 // install names local code, not by the `sha256:` name its benchmarks are under, while the job asked was timed 230 s).
                 let named = self.named.get(&root.function).map_or("", String::as_str);
                 let shape = self.shape(&root.function, named, Runs::default(), vec![]);
-                let (time, widths) = self.timed(&root.function, named, &root.size, Runs::default(), &shape, &[], root.widths.clone(), warm);
+                let size = JobSize { declared: root.sized, ..root.size.clone() };
+                let (time, widths) = self.timed(&root.function, named, &size, Runs::default(), &shape, &[], root.widths.clone(), warm);
                 let mut job = Job { widths, one_ms: time.one_ms, scaling: time.scaling, ready_ms: Some(0.0), running: None };
                 match root.running && !root.gpu_waits {
                     // On its GPUs: what it has left there, counted from when it took them (cl-1107); from its executor's start on a
@@ -420,12 +424,23 @@ fn held<'f>(frame: &'f StatusFrame, model: &v1::ModelRef) -> Option<&'f v1::Chec
     named.or_else(pulled).map(|(_, c)| c)
 }
 
-/// The bytes of `model` `frame`'s store lacks: what its held checkpoint lacks of its closure, no more than the call fetches of it; else all
-/// the call fetches of it (`ModelRef::bytes`).
+/// `frame`'s disk for a job that reads `models`: what of those may go for a download makes no room for this one, which holds them as it
+/// asks for the room. Counted, it was sent, refused and sent again without end (cl-1762).
+pub fn disk_for(frame: &StatusFrame, models: &[v1::ModelRef]) -> Option<v1::Disk> {
+    let own: BTreeMap<&str, u64> = models.iter().filter_map(|model| held(frame, model)).map(|held| (held.manifest.as_str(), held.going_bytes)).collect();
+    let disk = frame.disk.as_ref()?;
+    Some(v1::Disk { reclaimable_bytes: disk.reclaimable_bytes.saturating_sub(own.values().sum()), ..disk.clone() })
+}
+
+/// The bytes of `model` `frame`'s store lacks: of a checkpoint held in part, what the components the call reads lack, where its machine
+/// says that (cl-1763), else what all of it lacks, no more than the call fetches of it; else all the call fetches of it (`ModelRef::bytes`).
 fn absent(frame: &StatusFrame, model: &v1::ModelRef) -> Fetch {
     match held(frame, model) {
         // What the checkpoint lacks here, no more than the call fetches of it (cl-1071: its components, its objects no other slot reads).
         Some(checkpoint) if checkpoint.bytes > 0 => {
+            if let Some((_, missing, drive)) = Some(&model.components).filter(|asked| !asked.is_empty()).and_then(|asked| v1::parts(&checkpoint.components, asked)) {
+                return Fetch::of(missing, drive);
+            }
             Fetch::of(checkpoint.bytes.saturating_sub(checkpoint.held_bytes), checkpoint.drive_bytes).at_most(model.bytes)
         }
         _ => Fetch::of(model.bytes, 0),
@@ -453,14 +468,22 @@ fn fetches(frame: &StatusFrame, function: &str, model: &v1::ModelRef) -> Fetch {
     }
 }
 
-/// The bytes of `model` its machine lands on its disk before a call of it runs (cl-1175): none while an idle executor holds it loaded; else
-/// what its held checkpoint lacks (`absent`), whatever a run of it read.
+/// What each of `job`'s models has to download on `frame`'s machine before a run of it, in their order: together its quote's `fetch_bytes`.
+pub fn brings(frame: &StatusFrame, job: &EstimateJob) -> Vec<u64> {
+    job.models.iter().map(|model| fetches(frame, &job.function, model).bytes).collect()
+}
+
+/// The bytes of `model` its machine still has to find room for on its disk before a call of it runs (cl-1175): none while an idle executor
+/// holds it loaded; else what its held checkpoint lacks (`absent`), whatever a run of it read, but for what is being downloaded of it
+/// already, as one fetched ahead is, which no queue lists (cl-1762).
 fn lands(frame: &StatusFrame, model: &v1::ModelRef) -> u64 {
     let header = header(frame, model);
-    match frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
-        true => 0,
-        false => absent(frame, model).bytes,
+    if frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
+        return 0;
     }
+    let same = |operation: &&v1::Operation| operation.kind == "download" && !model.model.is_empty() && operation.subject.eq_ignore_ascii_case(&model.model);
+    let under_way: u64 = frame.activity.iter().filter(same).map(|operation| operation.bytes_total).sum();
+    absent(frame, model).bytes.saturating_sub(under_way)
 }
 
 /// Each of `job`'s models' `reads` not known yet (cl-967): the most a run of its function read of it on any of `frames`' machines.
@@ -648,8 +671,7 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
     let mut assigned_idle_slots: usize = 0;
     let mut assigned_vram_by_fn: HashMap<String, usize> = HashMap::new();
     let mut warm: HashSet<String> = queue.iter().map(|root| root.function.clone()).filter(|function| !function.is_empty()).collect();
-    // What a download may take on its disk, and what its queue still brings into it.
-    let room = frame.disk.as_ref().map_or(u64::MAX, v1::Disk::room);
+    // What its queue still brings onto its disk.
     let mut coming: u64 = queue.iter().map(|root| root.bytes_left).sum();
     let lost = frame.gpus.iter().any(|gpu| !gpu.out_of_service.is_empty());
     // Each code's install, once, after those ahead of it.
@@ -748,7 +770,10 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // GPU"): its own runs of it, or its CPU row. Never a minute assumed. One that hasn't said what it has isn't judged so.
         let gpuless = frame.gpus.is_empty() && frame.booting.is_none() && frame.node.phase.is_known();
         if job.gpu && gpuless && !matches!(quote.basis, Basis::Measured | Basis::Reference) {
-            quote.refusal = refused(NO_GPU, "it has no GPU, and nothing measured says this runs without one".into());
+            quote.refusal = match frame.node.gpu_problems.is_empty() {
+                true => refused(NO_GPU, "it has no GPU, and this needs one".into()),
+                false => refused(GPU_UNUSABLE, format!("it can't use its GPU: {}", frame.node.gpu_problems.join("; "))),
+            };
             asked.push((None, quote));
             continue;
         }
@@ -764,8 +789,14 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // sent there, so none of them starts to download. Judged by what the machine lands before the run, never by what a run read.
         let coming_here = |model: &&v1::ModelRef| !line.lands.contains_key(&model.model);
         let lands: u64 = job.models.iter().filter(coming_here).map(|model| lands(frame, model)).sum();
-        if lands.saturating_add(coming) > room {
-            quote.short_bytes = lands.saturating_add(coming) - room;
+        // What it said itself they take, as long as it holds no more than then: a hundredth more is what it read to say so.
+        let told = job.disk.as_ref().filter(|told| told.worker_id == frame.node.worker_id && frame.node.models_bytes <= told.models_bytes + told.bytes / 100);
+        let lands = told.map_or(lands, |told| lands.max(told.bytes));
+        // One that brings nothing is short of nothing, however little is free.
+        let lacks = |bytes| disk_for(frame, &job.models).map_or(0, |disk| disk.lacks(bytes));
+        let short = if lands > 0 { lacks(lands.saturating_add(coming)) } else { 0 };
+        if short > 0 {
+            (quote.short_bytes, quote.fetch_bytes) = (short, lands);
             quote.refusal = refused("machine_disk_full", "its disk has no room for its models".into());
             asked.push((None, quote));
             continue;
@@ -947,6 +978,22 @@ mod tests {
     }
 
     /// cl-1585: only a machine that keeps an encrypted project's files in memory says how much room it has for them.
+    /// What waits behind a run knows when it starts, though the machine never ran that function and its only benchmark is from before the
+    /// function declared its steps. Not where the size alone says the time (`Queued::sized`).
+    #[test]
+    fn a_run_ahead_is_timed_by_a_benchmark_that_lacks_a_number() {
+        let size = |values: &[(&str, f64)]| JobSize { values: values.iter().map(|(name, n)| ((*name).to_owned(), *n)).collect(), ..Default::default() };
+        let mut refs = References::default();
+        refs.add("h3", &[super::super::Benchmark { function: "generate".into(), gpu: "NVIDIA H100".into(), gpus: 1, warm_ms: 247_000, request: size(&[("seconds", 15.0)]), ..Default::default() }]);
+        let start = |sized| {
+            let ahead = Queued { function: "org/h3/generate".into(), size: size(&[("seconds", 15.0), ("steps", 8.0)]), sized, widths: vec![1], ..Default::default() };
+            let frame = StatusFrame { queue: Some(vec![ahead]), ..frame_with_gpus(1, 1, &[]) };
+            quote(&frame, 1_000, &[sample_job(1)], &refs).remove(0).start_ms
+        };
+        assert!(start(false).is_some_and(|ms| ms >= 247_000), "{:?}", start(false));
+        assert_eq!(start(true), None);
+    }
+
     #[test]
     fn a_machine_with_too_little_memory_for_a_runs_files_is_not_quoted() {
         let refs = References::default();
@@ -956,6 +1003,43 @@ mod tests {
             let quoted = quote(&machine(room), 1_000, &asks(files), &refs).remove(0);
             assert_eq!(quoted.fits, fits, "{room:?} {files}");
             assert_eq!(quoted.refusal.map(|refusal| refusal.code), (!fits).then(|| MEMORY_SMALL.to_owned()));
+        }
+    }
+
+    /// Under what a disk keeps free, what is missing of that counts too (cl-1762); what brings nothing goes on.
+    #[test]
+    fn a_disk_under_its_reserve_is_short_of_that_too() {
+        let disk = |free_bytes| Some(v1::Disk { total_bytes: 500, free_bytes, reserve_bytes: 50, ..Default::default() });
+        let asks = |bytes| [EstimateJob { models: vec![v1::ModelRef { checkpoint: "sha256:a".into(), bytes, model: "org/model".into(), ..Default::default() }], ..sample_job(0) }];
+        for (free, bytes, short) in [(80, 22, 0), (72, 22, 0), (71, 22, 1), (34, 22, 38), (34, 0, 0)] {
+            let quoted = quote(&StatusFrame { disk: disk(free), ..frame_with_gpus(1, 1, &[]) }, 1_000, &asks(bytes), &References::default()).remove(0);
+            assert_eq!((quoted.short_bytes, quoted.fits), (short, short == 0), "{free} {bytes}");
+        }
+        // What comes ahead of it takes room too, and isn't its own.
+        let mut frame = StatusFrame { disk: disk(110), ..frame_with_gpus(1, 1, &[]) };
+        frame.queue = Some(vec![v1::Queued { bytes_left: 40, ..Default::default() }]);
+        let quoted = quote(&frame, 1_000, &asks(22), &References::default()).remove(0);
+        assert_eq!((quoted.short_bytes, quoted.fetch_bytes), (2, 22));
+        // Its own model, fetched ahead: that has taken its room and isn't in the list of models yet. Another's is no help.
+        for (subject, short) in [("org/model", 0), ("org/other", 18)] {
+            let coming = v1::Operation { kind: "download".into(), subject: subject.into(), bytes_done: 15, bytes_total: 22, ..Default::default() };
+            let frame = StatusFrame { disk: disk(54), activity: vec![coming], ..frame_with_gpus(1, 1, &[]) };
+            assert_eq!(quote(&frame, 1_000, &asks(22), &References::default())[0].short_bytes, short, "{subject}");
+        }
+        // What may go counts, but not where it's the job's own: it would be refused there, for good.
+        let held = v1::Checkpoint { manifest: "sha256:own".into(), tree: "sha256:own".into(), bytes: 30, held_bytes: 30, going_bytes: 30, ..Default::default() };
+        let mut frame = StatusFrame { disk: disk(54), models: vec![v1::Model { model: "org/own".into(), checkpoints: vec![held], ..Default::default() }], ..frame_with_gpus(1, 1, &[]) };
+        frame.disk.as_mut().unwrap().reclaimable_bytes = 30;
+        let mut both = asks(22);
+        assert_eq!(quote(&frame, 1_000, &both, &References::default())[0].short_bytes, 0);
+        both[0].models.push(v1::ModelRef { checkpoint: "sha256:own".into(), bytes: 30, model: "org/own".into(), ..Default::default() });
+        assert_eq!(quote(&frame, 1_000, &both, &References::default())[0].short_bytes, 18);
+        // A machine that refused it says what it takes there, until it holds more than then; it says nothing of another machine.
+        let told = |worker_id: &str| [EstimateJob { disk: Some(v1::DiskNeeds { worker_id: worker_id.into(), models_bytes: 100, bytes: 30 }), ..asks(22)[0].clone() }];
+        for (worker, models_bytes, short) in [("here", 100, 1), ("elsewhere", 100, 0), ("here", 122, 0)] {
+            let mut frame = StatusFrame { disk: disk(79), ..frame_with_gpus(1, 1, &[]) };
+            (frame.node.worker_id, frame.node.models_bytes) = ("here".into(), models_bytes);
+            assert_eq!(quote(&frame, 1_000, &told(worker), &References::default())[0].short_bytes, short, "{worker} {models_bytes}");
         }
     }
 
@@ -1296,7 +1380,7 @@ mod tests {
                 ("height".into(), 768.0),
                 ("duration".into(), 10.0),
             ]),
-            refs: None,
+            ..Default::default()
         };
         let jobs = vec![
             EstimateJob {

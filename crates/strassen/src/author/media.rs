@@ -1,6 +1,6 @@
-//! Immutable typed media & tensor artifact handles, bounded outputs, host media views,
-//! streaming video handles, `Prompt`/`Enhance`, and host-side `ArtifactStore`
-//! (`API-REVISION.md` A11, A18, A19; `cr-444` Spec #2; `review-5400-author.md` S9).
+//! Immutable typed media artifact handles, bounded outputs, host media views,
+//! video frame spools, and host-side `ArtifactStore`
+//! (`API-REVISION.md` A11; `cr-444` Spec #2; `review-5400-author.md` S9).
 //!
 //! Public artifacts are compact immutable handles (`artifact_id`, `media_type`, typed dims,
 //! SHA-256 `content_digest`, optional `byte_grant`) — NEVER raw pixel `Vec<u8>` embedded in JSON.
@@ -11,30 +11,18 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::marker::PhantomData;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use cozy_plugin_spec::{InputFieldSchema, MediaKind, SchemaError, StagedInputs};
 use cozytensors::sha256::{Sha256, digest as sha256_digest, hex as sha256_hex};
 use serde::{Deserialize, Deserializer, Serialize};
-use varena::{PinnedHostBudget, PinnedHostReservation, global_pinned_host_budget};
 
-use crate::author::facade::{SharedHost, Tensor};
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult};
-use crate::author::pending::Pending;
-use crate::ShortAt;
-use crate::exec::executor::ExecError;
-use crate::exec::graph::{DType, Layout, TensorDesc};
-
-type Brand<'r> = PhantomData<fn(&'r ()) -> &'r ()>;
-
-/// Default streaming video chunk flush threshold (64 MiB) keeping host RAM bounded across long
-/// video writes (`review-5400-delta` A13).
-pub const DEFAULT_VIDEO_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+use crate::exec::graph::TensorDesc;
 
 static NEXT_VIDEO_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -78,70 +66,8 @@ mod serde_hex_digest {
 }
 
 // ============================================================================
-// Canvas, Bounded<T, N>, ErrorInfo, Outcome<T>
+// Bounded<T, N>
 // ============================================================================
-
-/// Target image canvas dimensions `(width, height)` in pixels (`cr-434` §1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Canvas {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Canvas {
-    #[inline]
-    pub const fn new(width: u32, height: u32) -> Self {
-        Self { width, height }
-    }
-}
-
-impl From<[u32; 2]> for Canvas {
-    #[inline]
-    fn from([width, height]: [u32; 2]) -> Self {
-        Self { width, height }
-    }
-}
-
-impl From<(u32, u32)> for Canvas {
-    #[inline]
-    fn from((width, height): (u32, u32)) -> Self {
-        Self { width, height }
-    }
-}
-
-impl InputFieldSchema for Canvas {
-    fn field_type_json() -> serde_json::Value {
-        serde_json::json!({
-            "name": "Canvas",
-            "fields": [
-                { "name": "width", "type": "uint" },
-                { "name": "height", "type": "uint" }
-            ]
-        })
-    }
-
-    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
-        let c: Self = serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
-            field: field.to_owned(),
-            message: e.to_string(),
-        })?;
-        c.validate_field(field)?;
-        Ok(c)
-    }
-
-    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
-        if self.width == 0 || self.height == 0 {
-            return Err(SchemaError::Custom {
-                field: field.to_owned(),
-                message: format!(
-                    "canvas {}x{} must have positive width and height",
-                    self.width, self.height
-                ),
-            });
-        }
-        Ok(())
-    }
-}
 
 /// Bounded-length collection enforced at construction and wire deserialization (`API-REVISION.md` A11).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -305,110 +231,8 @@ impl<T: InputFieldSchema, const N: usize> InputFieldSchema for Bounded<T, N> {
     }
 }
 
-/// Bounded serializable error description carried inside [`Outcome::Failed`] (`API-REVISION.md` A11/A19).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ErrorInfo {
-    pub code: String,
-    pub message: String,
-}
-
-impl ErrorInfo {
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-}
-
-impl From<&AuthorError> for ErrorInfo {
-    fn from(err: &AuthorError) -> Self {
-        let code = match err {
-            AuthorError::MissingWeight { .. } => "missing_weight",
-            AuthorError::UnknownSlot { .. } => "unknown_slot",
-            AuthorError::WeightShapeMismatch { .. } => "weight_shape_mismatch",
-            AuthorError::InvalidShape { .. } => "invalid_shape",
-            AuthorError::InvalidOp { .. } => "invalid_op",
-            AuthorError::Unsupported { .. } => "unsupported",
-            AuthorError::SchemaMismatch { .. } => "schema_mismatch",
-            AuthorError::AmbiguousSlot { .. } => "ambiguous_slot",
-            AuthorError::MissingLineage { .. } => "missing_lineage",
-            AuthorError::Graph(_) => "graph_error",
-            AuthorError::Plan(_) => "plan_error",
-            AuthorError::Check(_) => "schedule_check_error",
-            AuthorError::Exec(_) => "exec_error",
-            AuthorError::Cancelled => "cancelled",
-            AuthorError::Paused { .. } => "paused",
-            AuthorError::ChildCancelled { .. } => "child_cancelled",
-            AuthorError::ContextLengthExceeded { .. } => "context_length_exceeded",
-            AuthorError::ResourceExhausted(_) => "resource_exhausted",
-            AuthorError::ChildQueueFull { .. } => "child_queue_full",
-            AuthorError::ChildDispatch { code, .. } => code.as_str(),
-            AuthorError::ChildSerialization(_) => "child_serialization",
-            AuthorError::Strassen(_) => "strassen_error",
-        };
-        Self {
-            code: code.to_owned(),
-            message: err.to_string(),
-        }
-    }
-}
-
-impl From<AuthorError> for ErrorInfo {
-    fn from(err: AuthorError) -> Self {
-        Self::from(&err)
-    }
-}
-
-/// Explicit partial-result outcome carried in typed workflow outputs (`API-REVISION.md` A11 & A19).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Outcome<T> {
-    Ok(T),
-    Failed(ErrorInfo),
-    Canceled,
-}
-
-impl<T> Outcome<T> {
-    #[inline]
-    pub fn is_ok(&self) -> bool {
-        matches!(self, Self::Ok(_))
-    }
-
-    #[inline]
-    pub fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
-
-    #[inline]
-    pub fn is_canceled(&self) -> bool {
-        matches!(self, Self::Canceled)
-    }
-
-    pub fn into_result(self) -> AuthorResult<T> {
-        match self {
-            Self::Ok(v) => Ok(v),
-            Self::Canceled => Err(AuthorError::Cancelled),
-            Self::Failed(info) => Err(AuthorError::ChildDispatch {
-                code: info.code,
-                detail: info.message,
-            }),
-        }
-    }
-}
-
-impl<T> From<AuthorResult<T>> for Outcome<T> {
-    fn from(res: AuthorResult<T>) -> Self {
-        match res {
-            Ok(v) => Self::Ok(v),
-            Err(AuthorError::Cancelled | AuthorError::ChildCancelled { .. }) => Self::Canceled,
-            Err(err) => Self::Failed(ErrorInfo::from(err)),
-        }
-    }
-}
-
 // ============================================================================
-// Immutable Typed Artifact Handles (`Image`, `Mask`, `Video`, `Audio`, `Text`, `TensorArtifact`)
+// Immutable Typed Artifact Handles (`Image`, `Video`, `Audio`)
 // ============================================================================
 
 /// High-level artifact modality carried by an [`Artifact`] handle.
@@ -416,11 +240,8 @@ impl<T> From<AuthorResult<T>> for Outcome<T> {
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     Image,
-    Mask,
     Video,
     Audio,
-    Text,
-    Tensor,
     Adapter,
     Structured,
 }
@@ -641,103 +462,6 @@ impl InputFieldSchema for Image {
 
 /// Bounded list of up to 16 immutable [`Image`] artifact handles (`API-REVISION.md` A11).
 pub type Images = Bounded<Image, 16>;
-
-/// Immutable single-channel mask artifact handle (`API-REVISION.md` A11).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Mask {
-    artifact_id: String,
-    media_type: String,
-    width: u32,
-    height: u32,
-    #[serde(with = "serde_hex_digest")]
-    content_digest: [u8; 32],
-    byte_len: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    byte_grant: Option<String>,
-}
-
-impl Mask {
-    pub fn from_handle(
-        artifact_id: impl Into<String>,
-        media_type: impl Into<String>,
-        width: u32,
-        height: u32,
-        content_digest: [u8; 32],
-        byte_len: u64,
-        byte_grant: Option<String>,
-    ) -> AuthorResult<Self> {
-        let artifact_id = artifact_id.into();
-        validate_artifact_id("Mask::from_handle", &artifact_id)?;
-        if width == 0 || height == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "Mask::from_handle".into(),
-                detail: format!("invalid mask dimensions {width}x{height}"),
-            });
-        }
-        Ok(Self {
-            artifact_id,
-            media_type: media_type.into(),
-            width,
-            height,
-            content_digest,
-            byte_len,
-            byte_grant,
-        })
-    }
-
-    #[inline]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-    #[inline]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-}
-
-impl Artifact for Mask {
-    fn artifact_id(&self) -> &str {
-        &self.artifact_id
-    }
-    fn media_type(&self) -> &str {
-        &self.media_type
-    }
-    fn content_digest(&self) -> [u8; 32] {
-        self.content_digest
-    }
-    fn byte_len(&self) -> u64 {
-        self.byte_len
-    }
-    fn byte_grant(&self) -> Option<&str> {
-        self.byte_grant.as_deref()
-    }
-    fn artifact_kind(&self) -> ArtifactKind {
-        ArtifactKind::Mask
-    }
-}
-
-impl InputFieldSchema for Mask {
-    fn field_type_json() -> serde_json::Value {
-        serde_json::json!({ "asset": "mask" })
-    }
-    fn media_kind() -> Option<MediaKind> {
-        Some(MediaKind::Image)
-    }
-    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
-        let m: Self = serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
-            field: field.to_owned(),
-            message: e.to_string(),
-        })?;
-        m.validate_field(field)?;
-        Ok(m)
-    }
-    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
-        validate_artifact_id(field, &self.artifact_id).map_err(|e| SchemaError::Custom {
-            field: field.to_owned(),
-            message: e.to_string(),
-        })
-    }
-}
 
 /// Exact rational frame rate (`num / den`, `den > 0`) for zero-drift A/V clocks (`API-REVISION.md` A11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1060,222 +784,8 @@ impl InputFieldSchema for Audio {
     }
 }
 
-/// Immutable text artifact handle (`API-REVISION.md` A11).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Text {
-    artifact_id: String,
-    media_type: String,
-    char_len: usize,
-    #[serde(with = "serde_hex_digest")]
-    content_digest: [u8; 32],
-    byte_len: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    byte_grant: Option<String>,
-}
-
-impl Text {
-    pub fn from_handle(
-        artifact_id: impl Into<String>,
-        media_type: impl Into<String>,
-        char_len: usize,
-        content_digest: [u8; 32],
-        byte_len: u64,
-        byte_grant: Option<String>,
-    ) -> AuthorResult<Self> {
-        let artifact_id = artifact_id.into();
-        validate_artifact_id("Text::from_handle", &artifact_id)?;
-        Ok(Self {
-            artifact_id,
-            media_type: media_type.into(),
-            char_len,
-            content_digest,
-            byte_len,
-            byte_grant,
-        })
-    }
-
-    #[inline]
-    pub fn char_len(&self) -> usize {
-        self.char_len
-    }
-}
-
-impl Artifact for Text {
-    fn artifact_id(&self) -> &str {
-        &self.artifact_id
-    }
-    fn media_type(&self) -> &str {
-        &self.media_type
-    }
-    fn content_digest(&self) -> [u8; 32] {
-        self.content_digest
-    }
-    fn byte_len(&self) -> u64 {
-        self.byte_len
-    }
-    fn byte_grant(&self) -> Option<&str> {
-        self.byte_grant.as_deref()
-    }
-    fn artifact_kind(&self) -> ArtifactKind {
-        ArtifactKind::Text
-    }
-}
-
-impl InputFieldSchema for Text {
-    fn field_type_json() -> serde_json::Value {
-        serde_json::json!({ "asset": "text" })
-    }
-    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
-        let t: Self = serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
-            field: field.to_owned(),
-            message: e.to_string(),
-        })?;
-        t.validate_field(field)?;
-        Ok(t)
-    }
-    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
-        validate_artifact_id(field, &self.artifact_id).map_err(|e| SchemaError::Custom {
-            field: field.to_owned(),
-            message: e.to_string(),
-        })
-    }
-}
-
-/// Package-declared semantic tensor artifact space validated on `export`, `import_artifact`, and
-/// child calls (e.g. `TensorSpace::new("minimax-h3/video-latent@1", DType::Bf16, 5)`)
-/// (`API-REVISION.md` A11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TensorSpace {
-    pub tag: &'static str,
-    pub dtype: DType,
-    pub rank: usize,
-}
-
-impl TensorSpace {
-    #[inline]
-    pub const fn new(tag: &'static str, dtype: DType, rank: usize) -> Self {
-        Self { tag, dtype, rank }
-    }
-
-    /// Validate that `desc` conforms to this declared tensor space.
-    pub fn validate_desc(&self, op: &str, desc: &TensorDesc) -> AuthorResult<()> {
-        if desc.dtype != self.dtype {
-            return Err(AuthorError::InvalidOp {
-                op: op.into(),
-                detail: format!(
-                    "tensor space '{}' expects dtype {}, got {}",
-                    self.tag, self.dtype, desc.dtype
-                ),
-            });
-        }
-        if desc.shape.len() != self.rank {
-            return Err(AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!(
-                    "tensor space '{}' expects rank {}, got shape {:?}",
-                    self.tag, self.rank, desc.shape
-                ),
-            });
-        }
-        Ok(())
-    }
-}
-
-/// Immutable typed tensor artifact handle (`API-REVISION.md` A11, `cr-434` §4).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TensorArtifact {
-    artifact_id: String,
-    space_tag: String,
-    desc: TensorDesc,
-    #[serde(with = "serde_hex_digest")]
-    content_digest: [u8; 32],
-    byte_len: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    byte_grant: Option<String>,
-}
-
-impl TensorArtifact {
-    pub fn from_handle(
-        artifact_id: impl Into<String>,
-        space_tag: impl Into<String>,
-        desc: TensorDesc,
-        content_digest: [u8; 32],
-        byte_len: u64,
-        byte_grant: Option<String>,
-    ) -> AuthorResult<Self> {
-        let artifact_id = artifact_id.into();
-        validate_artifact_id("TensorArtifact::from_handle", &artifact_id)?;
-        Ok(Self {
-            artifact_id,
-            space_tag: space_tag.into(),
-            desc,
-            content_digest,
-            byte_len,
-            byte_grant,
-        })
-    }
-
-    #[inline]
-    pub fn space_tag(&self) -> &str {
-        &self.space_tag
-    }
-    #[inline]
-    pub fn desc(&self) -> &TensorDesc {
-        &self.desc
-    }
-    #[inline]
-    pub fn shape(&self) -> &[usize] {
-        &self.desc.shape
-    }
-    #[inline]
-    pub fn dtype(&self) -> DType {
-        self.desc.dtype
-    }
-}
-
-impl Artifact for TensorArtifact {
-    fn artifact_id(&self) -> &str {
-        &self.artifact_id
-    }
-    fn media_type(&self) -> &str {
-        "application/vnd.cozy.tensor"
-    }
-    fn content_digest(&self) -> [u8; 32] {
-        self.content_digest
-    }
-    fn byte_len(&self) -> u64 {
-        self.byte_len
-    }
-    fn byte_grant(&self) -> Option<&str> {
-        self.byte_grant.as_deref()
-    }
-    fn artifact_kind(&self) -> ArtifactKind {
-        ArtifactKind::Tensor
-    }
-}
-
-impl InputFieldSchema for TensorArtifact {
-    fn field_type_json() -> serde_json::Value {
-        serde_json::json!({ "asset": "tensor" })
-    }
-    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
-        let t: Self = serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
-            field: field.to_owned(),
-            message: e.to_string(),
-        })?;
-        t.validate_field(field)?;
-        Ok(t)
-    }
-    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
-        validate_artifact_id(field, &self.artifact_id).map_err(|e| SchemaError::Custom {
-            field: field.to_owned(),
-            message: e.to_string(),
-        })
-    }
-}
-
 // ============================================================================
-// Host Image Views, Pixel Specs, Image Encode, Video/Audio Streaming Specs
+// Host Image Views, Image Encode, Video Spooling
 // ============================================================================
 
 /// Pixel layout of a decoded host-side [`HostImage`].
@@ -1487,105 +997,6 @@ impl HostImage {
             }
         }
     }
-
-    /// Convert this [`HostImage`] into a device-importable [`HostTensor`] obeying `px`.
-    pub fn to_host_tensor(&self, px: &PixelSpec) -> AuthorResult<HostTensor> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let hw = w * h;
-        let out_channels = match (self.format, px.alpha) {
-            (HostPixelFormat::Mask8, _) => 1usize,
-            (HostPixelFormat::Rgba8 | HostPixelFormat::RgbaF32, AlphaMode::Keep) => 4usize,
-            _ => 3usize,
-        };
-        let scale = |unit_01: f32| -> f32 {
-            match px.range {
-                PixelRange::ZeroToOne => unit_01,
-                PixelRange::NegOneToOne => unit_01 * 2.0 - 1.0,
-                PixelRange::ZeroTo255 => unit_01 * 255.0,
-            }
-        };
-
-        let mut hwc = Vec::with_capacity(hw * out_channels);
-        match self.format {
-            HostPixelFormat::Rgb8 => {
-                for px_bytes in self.bytes.chunks_exact(3) {
-                    for &b in px_bytes {
-                        hwc.push(scale(f32::from(b) / 255.0));
-                    }
-                }
-            }
-            HostPixelFormat::Rgba8 => {
-                for px_bytes in self.bytes.chunks_exact(4) {
-                    let a = f32::from(px_bytes[3]) / 255.0;
-                    for &b in &px_bytes[..3] {
-                        let c = f32::from(b) / 255.0;
-                        let blended = match px.alpha {
-                            AlphaMode::CompositeWhite => c * a + (1.0 - a),
-                            AlphaMode::CompositeBlack => c * a,
-                            AlphaMode::Drop | AlphaMode::Keep => c,
-                        };
-                        hwc.push(scale(blended));
-                    }
-                    if out_channels == 4 {
-                        hwc.push(scale(a));
-                    }
-                }
-            }
-            HostPixelFormat::Mask8 => {
-                for &b in &self.bytes {
-                    hwc.push(scale(f32::from(b) / 255.0));
-                }
-            }
-            HostPixelFormat::RgbF32 => {
-                for c in self.bytes.chunks_exact(4) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    hwc.push(scale(v));
-                }
-            }
-            HostPixelFormat::RgbaF32 => {
-                for px_bytes in self.bytes.chunks_exact(16) {
-                    let mut vals = [0.0f32; 4];
-                    for ch in 0..4 {
-                        let c = &px_bytes[ch * 4..(ch + 1) * 4];
-                        vals[ch] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    }
-                    let a = vals[3];
-                    for ch in 0..3 {
-                        let blended = match px.alpha {
-                            AlphaMode::CompositeWhite => vals[ch] * a + (1.0 - a),
-                            AlphaMode::CompositeBlack => vals[ch] * a,
-                            AlphaMode::Drop | AlphaMode::Keep => vals[ch],
-                        };
-                        hwc.push(scale(blended));
-                    }
-                    if out_channels == 4 {
-                        hwc.push(scale(a));
-                    }
-                }
-            }
-        }
-
-        match px.layout {
-            Layout::Nhwc => {
-                let t = HostTensor::from_f32_as(&hwc, [1, h, w, out_channels], px.dtype)?;
-                Ok(t.with_layout(Layout::Nhwc))
-            }
-            _ => {
-                let mut chw = vec![0.0_f32; out_channels * hw];
-                for y in 0..h {
-                    for x in 0..w {
-                        let pix = y * w + x;
-                        for c in 0..out_channels {
-                            chw[c * hw + pix] = hwc[pix * out_channels + c];
-                        }
-                    }
-                }
-                let t = HostTensor::from_f32_as(&chw, [1, out_channels, h, w], px.dtype)?;
-                Ok(t.with_layout(Layout::Nchw))
-            }
-        }
-    }
 }
 
 /// Numeric range convention for image pixel tensors (`API-REVISION.md` A11).
@@ -1596,60 +1007,6 @@ pub enum PixelRange {
     #[default]
     NegOneToOne,
     ZeroTo255,
-}
-
-/// Alpha handling policy when importing images into tensors (`API-REVISION.md` A11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlphaMode {
-    #[default]
-    Drop,
-    Keep,
-    CompositeWhite,
-    CompositeBlack,
-}
-
-/// Pixel conversion specification passed to `req.import_image(&img, &spec)` (`API-REVISION.md` A11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PixelSpec {
-    pub layout: Layout,
-    pub dtype: DType,
-    pub range: PixelRange,
-    pub alpha: AlphaMode,
-}
-
-impl PixelSpec {
-    pub const fn nchw_f32_neg1_1() -> Self {
-        Self {
-            layout: Layout::Nchw,
-            dtype: DType::F32,
-            range: PixelRange::NegOneToOne,
-            alpha: AlphaMode::Drop,
-        }
-    }
-
-    pub const fn nchw_bf16_neg1_1() -> Self {
-        Self {
-            layout: Layout::Nchw,
-            dtype: DType::Bf16,
-            range: PixelRange::NegOneToOne,
-            alpha: AlphaMode::Drop,
-        }
-    }
-
-    pub const fn nchw_f32_zero_one() -> Self {
-        Self {
-            layout: Layout::Nchw,
-            dtype: DType::F32,
-            range: PixelRange::ZeroToOne,
-            alpha: AlphaMode::Drop,
-        }
-    }
-
-    pub const fn with_alpha(mut self, alpha: AlphaMode) -> Self {
-        self.alpha = alpha;
-        self
-    }
 }
 
 /// Channel layout encoded by `req.image` / `req.image_from_host` (`API-REVISION.md` A11).
@@ -1753,18 +1110,18 @@ impl ImageEncode {
     }
 }
 
-/// Probed metadata of an opened video stream (`API-REVISION.md` A11).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct VideoInfo {
-    pub width: u32,
-    pub height: u32,
-    pub fps: RationalFps,
-    pub frame_count: u32,
-    pub duration_ms: u64,
-    pub has_audio: bool,
+/// Probed metadata of an unpacked video stored inside [`ArtifactStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VideoInfo {
+    width: u32,
+    height: u32,
+    fps: RationalFps,
+    frame_count: u32,
+    duration_ms: u64,
+    has_audio: bool,
 }
 
-/// Output video container specification passed to `req.video_writer(&spec)` (`API-REVISION.md` A11).
+/// Video geometry & container metadata passed to [`ArtifactStore::register_video`] and [`UnpackedVideo`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoSpec {
     pub width: u32,
@@ -1794,24 +1151,6 @@ impl VideoSpec {
     }
 }
 
-/// Output audio encoding specification passed to `req.audio(&wave, &spec)` (`API-REVISION.md` A11).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioSpec {
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub media_type: String,
-}
-
-impl AudioSpec {
-    pub fn wav(sample_rate: u32, channels: u16) -> Self {
-        Self {
-            sample_rate,
-            channels,
-            media_type: "audio/wav".into(),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct VideoFrameEntry {
     offset: u64,
@@ -1827,14 +1166,12 @@ enum Frames {
     File(PathBuf),
 }
 
-/// The frames behind [`VideoReader`] and [`VideoWriter`], one after the other.
+/// Indexed spool of unpacked video frames stored in the call's folder (or in memory when absent).
 #[derive(Debug)]
 pub(crate) struct VideoSpool {
     frames: Frames,
     entries: Vec<VideoFrameEntry>,
     total_bytes: u64,
-    /// The host budget's share of frames a call wrote and that stay in memory.
-    reserved: Vec<PinnedHostReservation>,
 }
 
 impl Drop for VideoSpool {
@@ -1856,7 +1193,7 @@ impl VideoSpool {
                 Frames::File(path)
             }
         };
-        Ok(Self { frames, entries: Vec::new(), total_bytes: 0, reserved: Vec::new() })
+        Ok(Self { frames, entries: Vec::new(), total_bytes: 0 })
     }
 
     fn failed(what: &str, error: std::io::Error) -> AuthorError {
@@ -1916,36 +1253,8 @@ impl VideoSpool {
     }
 
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
     pub(crate) fn total_bytes(&self) -> u64 {
         self.total_bytes
-    }
-
-    pub(crate) fn window_byte_len(&self, range: std::ops::Range<usize>) -> AuthorResult<usize> {
-        if range.start > range.end || range.end > self.entries.len() {
-            return Err(AuthorError::InvalidShape {
-                op: "VideoReader::frames".into(),
-                detail: format!(
-                    "frame range {:?} out of bounds for {} frames",
-                    range,
-                    self.entries.len()
-                ),
-            });
-        }
-        let mut total = 0usize;
-        for entry in &self.entries[range] {
-            total = total
-                .checked_add(entry.byte_len)
-                .ok_or_else(|| AuthorError::InvalidShape {
-                    op: "VideoReader::frames".into(),
-                    detail: "video window byte size overflow".into(),
-                })?;
-        }
-        Ok(total)
     }
 
     pub(crate) fn read_frame(&self, index: usize) -> AuthorResult<HostTensor> {
@@ -1953,7 +1262,7 @@ impl VideoSpool {
             .entries
             .get(index)
             .ok_or_else(|| AuthorError::InvalidShape {
-                op: "VideoReader::frame".into(),
+                op: "VideoSpool::read_frame".into(),
                 detail: format!(
                     "frame index {index} out of bounds for {} frames",
                     self.entries.len()
@@ -1961,568 +1270,6 @@ impl VideoSpool {
             })?;
         let buf = self.read(entry.offset, entry.byte_len)?;
         HostTensor::from_raw(entry.desc.clone(), buf)
-    }
-
-    pub(crate) fn read_window(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> AuthorResult<Vec<HostTensor>> {
-        if range.start > range.end || range.end > self.entries.len() {
-            return Err(AuthorError::InvalidShape {
-                op: "VideoReader::frames_window".into(),
-                detail: format!(
-                    "frame range {:?} out of bounds for {} frames",
-                    range,
-                    self.entries.len()
-                ),
-            });
-        }
-        range.map(|index| self.read_frame(index)).collect()
-    }
-
-    /// Read ONLY `range` into a single contiguous stacked [`HostTensor`] (`review-5400-delta` A13).
-    pub(crate) fn read_window_stacked(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> AuthorResult<HostTensor> {
-        let total_bytes = self.window_byte_len(range.clone())?;
-        if range.is_empty() {
-            return Err(AuthorError::InvalidShape {
-                op: "VideoReader::frames".into(),
-                detail: "frame range must be non-empty".into(),
-            });
-        }
-        let first_desc = &self.entries[range.start].desc;
-        for entry in &self.entries[range.clone()] {
-            if entry.desc != *first_desc {
-                return Err(AuthorError::InvalidShape {
-                    op: "VideoReader::frames".into(),
-                    detail: format!(
-                        "heterogeneous frame descriptors in video window: {:?} vs {:?}",
-                        first_desc, entry.desc
-                    ),
-                });
-            }
-        }
-        let t = range.len();
-        let (stacked_shape, stacked_layout) = match first_desc.shape.as_slice() {
-            [1, c, h, w] => (vec![t, *c, *h, *w], Layout::Nchw),
-            [c, h, w] => (vec![t, *c, *h, *w], Layout::Nchw),
-            other => {
-                let mut s = Vec::with_capacity(other.len() + 1);
-                s.push(t);
-                s.extend_from_slice(other);
-                (s, Layout::Contiguous)
-            }
-        };
-        let buf = self.read(self.entries[range.start].offset, total_bytes)?;
-        HostTensor::from_raw(
-            TensorDesc::new(stacked_shape, first_desc.dtype, stacked_layout),
-            buf,
-        )
-    }
-}
-
-/// Windowed host video reader returned by `req.open_video(&video)` (`API-REVISION.md` A11,
-/// `review-5400-delta` A13).
-///
-/// Backed by an indexed [`VideoSpool`]; [`Self::frames`] reads ONLY the requested window on demand under `varena::PinnedHostBudget`.
-/// Borrows NO `&mut Request<'r>` so callers can read frame windows alongside `req.advance` /
-/// `req.compute` calls.
-pub struct VideoReader<'r> {
-    request_nonce: u64,
-    info: VideoInfo,
-    spool: Arc<VideoSpool>,
-    audio: Option<Audio>,
-    host_budget: Arc<PinnedHostBudget>,
-    host: Option<SharedHost<'r>>,
-    _brand: Brand<'r>,
-}
-
-impl<'r> VideoReader<'r> {
-    pub(crate) fn new(
-        request_nonce: u64,
-        info: VideoInfo,
-        spool: Arc<VideoSpool>,
-        audio: Option<Audio>,
-        host_budget: Arc<PinnedHostBudget>,
-        host: Option<SharedHost<'r>>,
-    ) -> Self {
-        Self {
-            request_nonce,
-            info,
-            spool,
-            audio,
-            host_budget,
-            host,
-            _brand: PhantomData,
-        }
-    }
-
-    #[inline]
-    pub fn info(&self) -> &VideoInfo {
-        &self.info
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.spool.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.spool.is_empty()
-    }
-
-    #[inline]
-    pub fn audio(&self) -> Option<&Audio> {
-        self.audio.as_ref()
-    }
-
-    /// Read one host frame by index on demand without loading the full clip into memory.
-    pub fn frame(&self, index: usize) -> AuthorResult<HostTensor> {
-        self.spool.read_frame(index)
-    }
-
-    /// Read a contiguous frame window `[range.start..range.end]` as host frames on demand.
-    pub fn frames_window(&self, range: std::ops::Range<usize>) -> AuthorResult<Vec<HostTensor>> {
-        self.spool.read_window(range)
-    }
-
-    /// Read ONLY `range` on demand under `varena::PinnedHostBudget` and upload the
-    /// stacked window tensor `[T, C, H, W]` onto the request's compute device
-    /// (`review-5400-delta` A13).
-    pub fn frames(&mut self, range: std::ops::Range<usize>) -> Pending<'r, Tensor<'r>> {
-        let res = (|| {
-            let host = self.host.as_ref().ok_or_else(|| AuthorError::InvalidOp {
-                op: "VideoReader::frames".into(),
-                detail: "VideoReader was opened without a RequestHost; use frames_window for host access".into(),
-            })?;
-            let window_bytes = self.spool.window_byte_len(range.clone())?;
-            let _resv = self.host_budget.try_reserve(window_bytes).ok_or_else(|| {
-                ExecError::out_of_ram(ShortAt::Frames, format!("VideoReader::frames({range:?})"), window_bytes, &self.host_budget)
-            })?;
-            let stacked = self.spool.read_window_stacked(range)?;
-            let lin = crate::author::facade::lineage_for_host_tensor(
-                "video.frames",
-                &stacked,
-                None,
-            );
-            let (rec, req_id, drop_queue) = {
-                let mut h = host.borrow_mut();
-                h.reclaim_dropped_handles();
-                let rec = h.import_host_tensor(stacked)?;
-                let req_id = h.request_id();
-                let dq = h.drop_queue();
-                (rec, req_id, dq)
-            };
-            Ok(Tensor::from_handle_record(
-                rec,
-                req_id,
-                self.request_nonce,
-                drop_queue,
-                Some(lin),
-            ))
-        })();
-        Pending::ready(res)
-    }
-}
-
-struct VideoWriterInner {
-    spec: VideoSpec,
-    host_budget: Arc<PinnedHostBudget>,
-    chunk_flush_bytes: usize,
-    chunk_frames: Vec<HostTensor>,
-    chunk_reservations: Vec<PinnedHostReservation>,
-    buffered_bytes: usize,
-    /// Taken by `finish`.
-    spool: Option<VideoSpool>,
-    hasher: Sha256,
-    frame_count: u32,
-    audio: Option<Audio>,
-    finished: bool,
-}
-
-impl VideoWriterInner {
-    fn flush_chunk(&mut self) -> AuthorResult<()> {
-        let frames = std::mem::take(&mut self.chunk_frames);
-        let reservations = std::mem::take(&mut self.chunk_reservations);
-        self.buffered_bytes = 0;
-        if let Some(spool) = self.spool.as_mut().filter(|_| !frames.is_empty()) {
-            spool.push(&frames)?;
-            if matches!(spool.frames, Frames::Memory(_)) {
-                spool.reserved.extend(reservations);
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Streaming video writer returned by `req.video_writer(&spec)` (`API-REVISION.md` A11,
-/// `review-5400-delta` A13).
-///
-/// Charges buffered frame bytes against `varena::PinnedHostBudget`, flushes bounded chunks to a
-/// [`VideoSpool`] in the call's folder (rejecting with [`ExecError::OutOfMemory`] if the budget
-/// is exceeded; without a folder every frame stays in memory and counts), and borrows NO `&mut Request<'r>` so callers can call `writer.append(&frame)?`
-/// between `req.compute` stages.
-pub struct VideoWriter<'r> {
-    request_nonce: u64,
-    inner: Arc<Mutex<VideoWriterInner>>,
-    store: Arc<Mutex<ArtifactStore>>,
-    host: Option<SharedHost<'r>>,
-    _brand: Brand<'r>,
-}
-
-impl<'r> VideoWriter<'r> {
-    pub(crate) fn new(
-        request_nonce: u64,
-        spec: VideoSpec,
-        store: Arc<Mutex<ArtifactStore>>,
-        host: Option<SharedHost<'r>>,
-    ) -> AuthorResult<Self> {
-        let (host_budget, chunk_flush_bytes, spool) = {
-            let s = store.lock().unwrap_or_else(|e| e.into_inner());
-            (Arc::clone(&s.host_budget), s.video_chunk_bytes, VideoSpool::new(s.folder.as_deref())?)
-        };
-        let audio = spec.audio.clone();
-        let mut hasher = Sha256::new();
-        hasher.update(spec.media_type.as_bytes());
-        hasher.update(&spec.width.to_le_bytes());
-        hasher.update(&spec.height.to_le_bytes());
-        Ok(Self {
-            request_nonce,
-            inner: Arc::new(Mutex::new(VideoWriterInner {
-                spec,
-                host_budget,
-                chunk_flush_bytes: chunk_flush_bytes.max(1),
-                chunk_frames: Vec::new(),
-                chunk_reservations: Vec::new(),
-                buffered_bytes: 0,
-                spool: Some(spool),
-                hasher,
-                frame_count: 0,
-                audio,
-                finished: false,
-            })),
-            store,
-            host,
-            _brand: PhantomData,
-        })
-    }
-
-    #[inline]
-    pub(crate) fn request_nonce(&self) -> u64 {
-        self.request_nonce
-    }
-
-    /// Currently buffered (unflushed) host bytes held by this writer against `PinnedHostBudget`.
-    #[inline]
-    pub fn buffered_bytes(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .buffered_bytes
-    }
-
-    /// Attach or replace the muxed/passthrough audio track before `finish()`.
-    pub fn audio(&mut self, audio: Audio) -> AuthorResult<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.finished {
-            return Err(AuthorError::InvalidOp {
-                op: "VideoWriter::audio".into(),
-                detail: "cannot attach audio after VideoWriter::finish".into(),
-            });
-        }
-        g.audio = Some(audio);
-        Ok(())
-    }
-
-    /// Append a device [`Tensor<'r>`] frame directly without borrowing `&mut Request<'r>`
-    /// (`review-5400-delta` A13).
-    pub fn append(&mut self, frame: &Tensor<'r>) -> AuthorResult<()> {
-        if frame.request_nonce() != self.request_nonce {
-            return Err(AuthorError::InvalidOp {
-                op: "VideoWriter::append".into(),
-                detail: "frame tensor belongs to a different request".into(),
-            });
-        }
-        let host = self.host.as_ref().ok_or_else(|| AuthorError::InvalidOp {
-            op: "VideoWriter::append".into(),
-            detail:
-                "VideoWriter was created without a RequestHost; use append_host for host frames"
-                    .into(),
-        })?;
-        let host_frame = {
-            let mut h = host.borrow_mut();
-            h.reclaim_dropped_handles();
-            h.readback_handle(frame.handle_id())?
-        };
-        self.append_host(host_frame)
-    }
-
-    /// Append a host frame tensor directly, charging `varena::PinnedHostBudget` and flushing
-    /// bounded chunks to the call's folder so host RAM never grows unboundedly (`review-5400-delta` A13).
-    pub fn append_host(&mut self, frame: HostTensor) -> AuthorResult<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.finished {
-            return Err(AuthorError::InvalidOp {
-                op: "VideoWriter::append_host".into(),
-                detail: "cannot append frames after VideoWriter::finish".into(),
-            });
-        }
-        let frame_bytes = frame.byte_len();
-        let resv = match g.host_budget.try_reserve(frame_bytes) {
-            Some(r) => r,
-            None => {
-                if !g.chunk_frames.is_empty() {
-                    g.flush_chunk()?;
-                }
-                g.host_budget.try_reserve(frame_bytes).ok_or_else(|| {
-                    ExecError::out_of_ram(ShortAt::Frames, "VideoWriter::append_host", frame_bytes, &g.host_budget)
-                })?
-            }
-        };
-        g.hasher.update(frame.bytes());
-        g.frame_count = g
-            .frame_count
-            .checked_add(1)
-            .ok_or_else(|| AuthorError::InvalidShape {
-                op: "VideoWriter::append_host".into(),
-                detail: "video frame count overflow".into(),
-            })?;
-        g.buffered_bytes = g.buffered_bytes.saturating_add(frame_bytes);
-        g.chunk_frames.push(frame);
-        g.chunk_reservations.push(resv);
-        if g.buffered_bytes >= g.chunk_flush_bytes {
-            g.flush_chunk()?;
-        }
-        Ok(())
-    }
-
-    /// Finalize the streamed video into an immutable [`Video`] artifact handle stored in the host
-    /// artifact store (flushing any trailing buffered chunk and releasing all host reservations).
-    pub fn finish(self) -> Pending<'r, Video> {
-        let res = (|| {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.finished {
-                return Err(AuthorError::InvalidOp {
-                    op: "VideoWriter::finish".into(),
-                    detail: "VideoWriter already finished".into(),
-                });
-            }
-            g.flush_chunk()?;
-            g.finished = true;
-            let spool = g.spool.take().expect("taken only here, once");
-            let audio = g.audio.take();
-            let spec = g.spec.clone();
-            if let Some(ref a) = audio {
-                g.hasher.update(&a.content_digest());
-            }
-            let digest = std::mem::replace(&mut g.hasher, Sha256::new()).finish();
-            drop(g);
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.register_video_spool(&spec, spool, digest, audio)
-        })();
-        Pending::ready(res)
-    }
-}
-
-// ============================================================================
-// Prompt & Enhance (`API-REVISION.md` A18)
-// ============================================================================
-
-/// Unique call identifier linking a resolved prompt enhancement to its child call (`API-REVISION.md` A18).
-pub type CallId = u64;
-
-/// Prompt enhancement policy / resolution state (`API-REVISION.md` A18).
-///
-/// Note: `#[entrypoint(enhance = ...)]` is purely optional descriptive metadata (`5187cc69d`);
-/// no implicit call-service enhancement runs automatically. Workflows that want prompt enhancement
-/// invoke an enhancer explicitly via `req.call(...)` and stamp [`Enhance::Resolved`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum Enhance {
-    /// Caller permits explicit prompt enhancement by the workflow (zero implicit server magic).
-    #[default]
-    Auto,
-    /// Disable prompt enhancement; pass `Prompt::text` verbatim.
-    Off,
-    /// Already enhanced by an ancestor call or Calcifer speculative pre-pass.
-    Resolved {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        negative_prompt: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        canvas: Option<Canvas>,
-        lineage: CallId,
-    },
-}
-
-/// Structured prompt input carrying text, ordered immutable [`Image`] references, and
-/// [`Enhance`] policy (`API-REVISION.md` A18).
-///
-/// Accepts either a plain JSON string (`"a red fox"`) or a structured object
-/// (`{"text": "a red fox", "references": [...], "enhance": ...}`) on the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
-pub struct Prompt {
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub references: Vec<Image>,
-    #[serde(default)]
-    pub enhance: Enhance,
-}
-
-impl<'de> Deserialize<'de> for Prompt {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct PromptStructured {
-            #[serde(default)]
-            text: String,
-            #[serde(default)]
-            references: Vec<Image>,
-            #[serde(default)]
-            enhance: Enhance,
-        }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum PromptWire {
-            Text(String),
-            Structured(PromptStructured),
-        }
-        match PromptWire::deserialize(deserializer)? {
-            PromptWire::Text(text) => Ok(Self::from_text(text)),
-            PromptWire::Structured(s) => Ok(Self {
-                text: s.text,
-                references: s.references,
-                enhance: s.enhance,
-            }),
-        }
-    }
-}
-
-impl Prompt {
-    /// Construct a text-only prompt with `Enhance::Auto`.
-    pub fn from_text(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            references: Vec::new(),
-            enhance: Enhance::Auto,
-        }
-    }
-
-    pub fn with_references(mut self, references: Vec<Image>) -> Self {
-        self.references = references;
-        self
-    }
-
-    pub fn with_enhance(mut self, enhance: Enhance) -> Self {
-        self.enhance = enhance;
-        self
-    }
-
-    /// Mark this prompt as already resolved by an enhancer child call so downstream children skip
-    /// re-running their own enhancer.
-    pub fn resolved(
-        mut self,
-        text: impl Into<String>,
-        canvas: Option<Canvas>,
-        lineage: CallId,
-    ) -> Self {
-        self.enhance = Enhance::Resolved {
-            text: text.into(),
-            negative_prompt: None,
-            canvas,
-            lineage,
-        };
-        self
-    }
-
-    /// Optional negative prompt emitted by an enhancer (`Enhance::Resolved`), if any.
-    #[inline]
-    pub fn negative_prompt_hint(&self) -> Option<&str> {
-        match &self.enhance {
-            Enhance::Resolved {
-                negative_prompt, ..
-            } => negative_prompt.as_deref(),
-            Enhance::Auto | Enhance::Off => None,
-        }
-    }
-
-    /// Effective prompt text (resolved enhanced text when [`Enhance::Resolved`], else raw `text`).
-    #[inline]
-    pub fn effective(&self) -> &str {
-        match &self.enhance {
-            Enhance::Resolved { text, .. } => text.as_str(),
-            Enhance::Auto | Enhance::Off => self.text.as_str(),
-        }
-    }
-
-    /// Optional canvas dimension hint emitted by an enhancer (`Enhance::Resolved`), if any.
-    #[inline]
-    pub fn canvas_hint(&self) -> Option<Canvas> {
-        match &self.enhance {
-            Enhance::Resolved { canvas, .. } => *canvas,
-            Enhance::Auto | Enhance::Off => None,
-        }
-    }
-}
-
-impl InputFieldSchema for Prompt {
-    fn field_type_json() -> serde_json::Value {
-        serde_json::json!({
-            "prompt": {
-                "kinds": ["image"],
-                "enhance": true
-            }
-        })
-    }
-
-    fn is_prompt() -> bool {
-        true
-    }
-
-    fn media_kind() -> Option<MediaKind> {
-        Some(MediaKind::Image)
-    }
-
-    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
-        match value {
-            serde_json::Value::String(text) => Ok(Self::from_text(text)),
-            serde_json::Value::Object(_) => {
-                let p: Self =
-                    serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
-                        field: field.to_owned(),
-                        message: e.to_string(),
-                    })?;
-                p.validate_field(field)?;
-                Ok(p)
-            }
-            other => Err(SchemaError::InvalidType {
-                field: field.to_owned(),
-                message: format!("expected prompt string or object, got {other}"),
-            }),
-        }
-    }
-
-    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
-        for (i, img) in self.references.iter().enumerate() {
-            img.validate_field(&format!("{field}.references[{i}]"))?;
-        }
-        Ok(())
-    }
-
-    fn check_max_items_field(&self, field: &str, max_items: usize) -> Result<(), SchemaError> {
-        if self.references.len() > max_items {
-            return Err(SchemaError::TooManyItems {
-                field: field.to_owned(),
-                count: self.references.len(),
-                max_items,
-            });
-        }
-        Ok(())
     }
 }
 
@@ -2594,11 +1341,9 @@ enum StoredPayload {
         host: HostImage,
         encoded: Vec<u8>,
     },
-    Tensor(HostTensor),
     Video {
         info: VideoInfo,
         spool: Arc<VideoSpool>,
-        audio: Option<Audio>,
         frame_times_secs: Vec<f64>,
     },
     EncodedVideo {
@@ -2616,8 +1361,7 @@ enum StoredPayload {
         frames: Vec<Vec<u8>>,
         has_audio: bool,
     },
-    Audio(HostTensor),
-    Text(String),
+    AudioPlaceholder,
 }
 
 #[derive(Debug, Clone)]
@@ -2633,13 +1377,11 @@ static NEXT_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Host-side immutable artifact store backing [`crate::author::facade::SessionRequestHost`] and
 /// `HostAuthorSession` (NEVER exported in `strassen::prelude`).
 ///
-/// Owns raw media and tensor artifact bytes behind content-addressed handles and byte grants so
-/// public entrypoints and child calls carry only lightweight immutable handles.
-#[derive(Debug)]
+/// Owns raw media artifact bytes behind content-addressed handles and byte grants so public
+/// entrypoints and child calls carry only lightweight immutable handles.
+#[derive(Debug, Default)]
 pub struct ArtifactStore {
     entries: BTreeMap<String, StoredEntry>,
-    host_budget: Arc<PinnedHostBudget>,
-    video_chunk_bytes: usize,
     /// The call's own, for the frames of its videos. Without one they stay in memory.
     folder: Option<PathBuf>,
     staged_videos: BTreeMap<String, Arc<dyn StagedVideo>>,
@@ -2656,54 +1398,14 @@ pub struct UnpackedVideo {
     pub frame_times_secs: Vec<f64>,
 }
 
-impl Default for ArtifactStore {
-    fn default() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            host_budget: Arc::clone(global_pinned_host_budget()),
-            video_chunk_bytes: DEFAULT_VIDEO_CHUNK_BYTES,
-            folder: None,
-            staged_videos: BTreeMap::new(),
-        }
-    }
-}
-
 impl ArtifactStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Override the `varena::PinnedHostBudget` enforced on streaming video writes and reads.
-    pub fn with_host_budget(mut self, host_budget: Arc<PinnedHostBudget>) -> Self {
-        self.host_budget = host_budget;
-        self
-    }
-
-    /// Override the streaming video chunk flush threshold (bytes buffered before flushing to spool).
-    pub fn with_video_chunk_bytes(mut self, chunk_bytes: usize) -> Self {
-        self.video_chunk_bytes = chunk_bytes.max(1);
-        self
-    }
-
-    /// Update the `varena::PinnedHostBudget` on an existing store.
-    pub fn set_host_budget(&mut self, host_budget: Arc<PinnedHostBudget>) {
-        self.host_budget = host_budget;
-    }
-
-    /// Update the streaming video chunk flush threshold on an existing store.
-    pub fn set_video_chunk_bytes(&mut self, chunk_bytes: usize) {
-        self.video_chunk_bytes = chunk_bytes.max(1);
-    }
-
     /// The folder of the call that starts now, or none.
     pub fn set_folder(&mut self, folder: Option<PathBuf>) {
         self.folder = folder;
-    }
-
-    /// Access the active `varena::PinnedHostBudget`.
-    #[inline]
-    pub fn host_budget(&self) -> &Arc<PinnedHostBudget> {
-        &self.host_budget
     }
 
     /// Snapshot all currently registered artifact IDs (used by host RAII cleanup guards).
@@ -2720,8 +1422,7 @@ impl ArtifactStore {
                 StoredPayload::GrantedImage { grant, encoded } => grant
                     .as_bytes()
                     .map_or_else(|| encoded.get().map_or(0, Vec::len), <[u8]>::len),
-                StoredPayload::Tensor(t) | StoredPayload::Audio(t) => t.bytes().len(),
-                StoredPayload::Text(s) => s.len(),
+                StoredPayload::AudioPlaceholder => 0,
                 StoredPayload::EncodedVideo { bytes, .. } => bytes.len(),
                 StoredPayload::VideoRgb8Frames { frames, .. } => {
                     frames.iter().map(Vec::len).sum()
@@ -2762,44 +1463,6 @@ impl ArtifactStore {
             },
         );
         Image::from_handle(id, "image/raw", w, h, digest, byte_len, Some(grant))
-    }
-
-    /// Register a host-staged input image under an explicit `artifact_id` without re-encoding.
-    pub fn register_staged_image_with_id(
-        &mut self,
-        artifact_id: impl Into<String>,
-        media_type: impl Into<String>,
-        host: HostImage,
-        raw_bytes: Vec<u8>,
-    ) -> AuthorResult<Image> {
-        let id = artifact_id.into();
-        validate_artifact_id("ArtifactStore::register_staged_image_with_id", &id)?;
-        let media_type = media_type.into();
-        let (w, h) = (host.width(), host.height());
-        let digest = if raw_bytes.is_empty() {
-            sha256_digest(host.bytes())
-        } else {
-            sha256_digest(&raw_bytes)
-        };
-        let byte_len = if raw_bytes.is_empty() {
-            host.bytes().len() as u64
-        } else {
-            raw_bytes.len() as u64
-        };
-        let grant = format!("grant:staged:{id}");
-        self.entries.insert(
-            id.clone(),
-            StoredEntry {
-                media_type: media_type.clone(),
-                content_digest: digest,
-                byte_grant: grant.clone(),
-                payload: StoredPayload::Image {
-                    host,
-                    encoded: raw_bytes,
-                },
-            },
-        );
-        Image::from_handle(id, media_type, w, h, digest, byte_len, Some(grant))
     }
 
     /// Register an already-decoded staged image under an explicit `artifact_id` reusing Engine's
@@ -2954,89 +1617,13 @@ impl ArtifactStore {
         Image::from_handle(id, media_type, w, h, digest, byte_len, Some(grant))
     }
 
-    /// Register an already-encoded image blob alongside its dimensions (for host/test fixtures).
-    pub fn register_encoded_image(
-        &mut self,
-        media_type: impl Into<String>,
-        width: u32,
-        height: u32,
-        encoded: Vec<u8>,
-    ) -> AuthorResult<Image> {
-        if width == 0 || height == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "ArtifactStore::register_encoded_image".into(),
-                detail: format!("invalid image dimensions {width}x{height}"),
-            });
-        }
-        let media_type = media_type.into();
-        let digest = sha256_digest(&encoded);
-        let byte_len = encoded.len() as u64;
-        let (id, grant) = Self::next_id("img", &digest);
-        let host = if media_type == "image/webp" {
-            match strassen_media::image::decode_webp_lossless_rgba(&encoded) {
-                Ok((rgba, dw, dh)) => HostImage::from_rgba8(dw, dh, rgba)?,
-                Err(_) => HostImage::from_rgba8(
-                    width,
-                    height,
-                    vec![0u8; (width as usize) * (height as usize) * 4],
-                )?,
-            }
-        } else if encoded.len() == (width as usize) * (height as usize) * 4 {
-            HostImage::from_rgba8(width, height, encoded.clone())?
-        } else if encoded.len() == (width as usize) * (height as usize) * 3 {
-            HostImage::from_rgb8(width, height, encoded.clone())?
-        } else {
-            HostImage::from_rgba8(
-                width,
-                height,
-                vec![0u8; (width as usize) * (height as usize) * 4],
-            )?
-        };
-        self.entries.insert(
-            id.clone(),
-            StoredEntry {
-                media_type: media_type.clone(),
-                content_digest: digest,
-                byte_grant: grant.clone(),
-                payload: StoredPayload::Image { host, encoded },
-            },
-        );
-        Image::from_handle(id, media_type, width, height, digest, byte_len, Some(grant))
-    }
-
-    /// Register an exported [`HostTensor`] tagged with `space` as an immutable [`TensorArtifact`].
-    pub fn register_tensor(
-        &mut self,
-        space: &TensorSpace,
-        tensor: HostTensor,
-    ) -> AuthorResult<TensorArtifact> {
-        space.validate_desc("ArtifactStore::register_tensor", tensor.desc())?;
-        let mut h = Sha256::new();
-        h.update(space.tag.as_bytes());
-        h.update(tensor.bytes());
-        let digest = h.finish();
-        let byte_len = tensor.byte_len() as u64;
-        let desc = tensor.desc().clone();
-        let (id, grant) = Self::next_id("tensor", &digest);
-        self.entries.insert(
-            id.clone(),
-            StoredEntry {
-                media_type: "application/vnd.cozy.tensor".into(),
-                content_digest: digest,
-                byte_grant: grant.clone(),
-                payload: StoredPayload::Tensor(tensor),
-            },
-        );
-        TensorArtifact::from_handle(id, space.tag, desc, digest, byte_len, Some(grant))
-    }
-
     fn register_video_spool_with_id(
         &mut self,
         explicit_id: Option<String>,
         spec: &VideoSpec,
         spool: VideoSpool,
         digest: [u8; 32],
-        audio: Option<Audio>,
+        has_audio: bool,
         frame_times_secs: Vec<f64>,
     ) -> AuthorResult<Video> {
         let frame_count = spool.len() as u32;
@@ -3052,7 +1639,7 @@ impl ArtifactStore {
             fps: spec.fps,
             frame_count,
             duration_ms,
-            has_audio: audio.is_some(),
+            has_audio,
         };
         let (id, grant) = match explicit_id {
             Some(id) => {
@@ -3071,7 +1658,6 @@ impl ArtifactStore {
                 payload: StoredPayload::Video {
                     info,
                     spool: Arc::new(spool),
-                    audio: audio.clone(),
                     frame_times_secs: frame_times_secs.clone(),
                 },
             },
@@ -3084,7 +1670,7 @@ impl ArtifactStore {
             spec.fps,
             frame_count,
             duration_ms,
-            audio.is_some(),
+            has_audio,
             digest,
             byte_len,
             Some(grant),
@@ -3096,37 +1682,14 @@ impl ArtifactStore {
         }
     }
 
-    fn register_video_spool(
-        &mut self,
-        spec: &VideoSpec,
-        spool: VideoSpool,
-        digest: [u8; 32],
-        audio: Option<Audio>,
-    ) -> AuthorResult<Video> {
-        self.register_video_spool_with_id(None, spec, spool, digest, audio, Vec::new())
-    }
-
-    /// Register streamed video frames + optional audio as an immutable [`Video`] artifact.
+    /// Register unpacked video frames + optional audio as an immutable [`Video`] artifact.
     pub fn register_video(
         &mut self,
         spec: &VideoSpec,
         frames: Vec<HostTensor>,
         audio: Option<Audio>,
     ) -> AuthorResult<Video> {
-        self.register_video_with_timestamps(spec, frames, &[], audio)
-    }
-
-    /// Register streamed video frames + explicit per-frame timestamps (seconds) + optional audio
-    /// as an immutable [`Video`] artifact (`cr-445`), folding timestamps into the
-    /// content digest so clips with different timing never collide in multimodal prefix caches.
-    pub fn register_video_with_timestamps(
-        &mut self,
-        spec: &VideoSpec,
-        frames: Vec<HostTensor>,
-        frame_times_secs: &[f64],
-        audio: Option<Audio>,
-    ) -> AuthorResult<Video> {
-        self.register_host_frames(None, spec, &frames, frame_times_secs, audio)
+        self.register_host_frames(None, spec, &frames, &[], audio)
     }
 
     fn register_host_frames(
@@ -3159,7 +1722,7 @@ impl ArtifactStore {
         }
         let mut spool = VideoSpool::new(self.folder.as_deref())?;
         spool.push(frames)?;
-        self.register_video_spool_with_id(artifact_id, spec, spool, h.finish(), audio, frame_times_secs.to_vec())
+        self.register_video_spool_with_id(artifact_id, spec, spool, h.finish(), audio.is_some(), frame_times_secs.to_vec())
     }
 
     /// An input video of the call, unpacked when [`crate::author::Request::staged_video`] asks for it.
@@ -3343,70 +1906,24 @@ impl ArtifactStore {
         sample_rate: u32,
         channels: u16,
     ) -> AuthorResult<Audio> {
+        let rate = sample_rate.max(1);
         let ch = channels.max(1);
-        let spec = AudioSpec::wav(sample_rate.max(1), ch);
-        let zeros = vec![0.0_f32; usize::from(ch)];
-        let wave = HostTensor::from_f32(&zeros, [1, usize::from(ch)])?;
-        self.register_audio(&spec, wave)
-    }
-
-    /// Register a waveform [`HostTensor`] as an immutable [`Audio`] artifact.
-    pub fn register_audio(&mut self, spec: &AudioSpec, wave: HostTensor) -> AuthorResult<Audio> {
-        let numel = wave.numel()?;
-        let channels = usize::from(spec.channels.max(1));
-        let samples_per_channel = numel / channels;
-        let duration_ms = if spec.sample_rate > 0 {
-            ((samples_per_channel as u64) * 1000) / u64::from(spec.sample_rate)
-        } else {
-            0
-        };
-        let digest = sha256_digest(wave.bytes());
-        let byte_len = wave.byte_len() as u64;
+        let mut h = Sha256::new();
+        h.update(b"strassen.audio_placeholder/1:");
+        h.update(&rate.to_le_bytes());
+        h.update(&ch.to_le_bytes());
+        let digest = h.finish();
         let (id, grant) = Self::next_id("aud", &digest);
         self.entries.insert(
             id.clone(),
             StoredEntry {
-                media_type: spec.media_type.clone(),
+                media_type: "audio/wav".into(),
                 content_digest: digest,
                 byte_grant: grant.clone(),
-                payload: StoredPayload::Audio(wave),
+                payload: StoredPayload::AudioPlaceholder,
             },
         );
-        Audio::from_handle(
-            id,
-            spec.media_type.clone(),
-            spec.sample_rate,
-            spec.channels,
-            duration_ms,
-            digest,
-            byte_len,
-            Some(grant),
-        )
-    }
-
-    /// Register UTF-8 text as an immutable [`Text`] artifact handle.
-    pub fn register_text(&mut self, text: String) -> AuthorResult<Text> {
-        let char_len = text.chars().count();
-        let byte_len = text.len() as u64;
-        let digest = sha256_digest(text.as_bytes());
-        let (id, grant) = Self::next_id("txt", &digest);
-        self.entries.insert(
-            id.clone(),
-            StoredEntry {
-                media_type: "text/plain; charset=utf-8".into(),
-                content_digest: digest,
-                byte_grant: grant.clone(),
-                payload: StoredPayload::Text(text),
-            },
-        );
-        Text::from_handle(
-            id,
-            "text/plain; charset=utf-8",
-            char_len,
-            digest,
-            byte_len,
-            Some(grant),
-        )
+        Audio::from_handle(id, "audio/wav", rate, ch, 0, digest, 0, Some(grant))
     }
 
     fn verify_entry<'a>(
@@ -3561,33 +2078,6 @@ impl ArtifactStore {
         }
     }
 
-    /// Resolve a verified [`TensorArtifact`] checking exact [`TensorSpace`] match.
-    pub fn resolve_tensor(
-        &self,
-        artifact: &TensorArtifact,
-        space: &TensorSpace,
-    ) -> AuthorResult<HostTensor> {
-        if artifact.space_tag() != space.tag {
-            return Err(AuthorError::InvalidOp {
-                op: "ArtifactStore::resolve_tensor".into(),
-                detail: format!(
-                    "tensor artifact space '{}' != expected '{}'",
-                    artifact.space_tag(),
-                    space.tag
-                ),
-            });
-        }
-        space.validate_desc("ArtifactStore::resolve_tensor", artifact.desc())?;
-        let entry = self.verify_entry("ArtifactStore::resolve_tensor", artifact)?;
-        match &entry.payload {
-            StoredPayload::Tensor(t) => Ok(t.clone()),
-            _ => Err(AuthorError::InvalidOp {
-                op: "ArtifactStore::resolve_tensor".into(),
-                detail: format!("artifact '{}' is not a tensor", artifact.artifact_id()),
-            }),
-        }
-    }
-
     /// Resolve raw encoded container bytes of a verified [`Video`] artifact registered via
     /// [`Self::register_encoded_video`].
     pub fn resolve_video_encoded_bytes(&self, video: &Video) -> AuthorResult<&[u8]> {
@@ -3629,24 +2119,11 @@ impl ArtifactStore {
         }
     }
 
-    /// Resolve a verified [`Video`] artifact into `(VideoInfo, spool, optional_audio, host_budget)`.
-    pub(crate) fn resolve_video(
-        &self,
-        video: &Video,
-    ) -> AuthorResult<(
-        VideoInfo,
-        Arc<VideoSpool>,
-        Option<Audio>,
-        Arc<PinnedHostBudget>,
-    )> {
+    /// Resolve a verified [`Video`] artifact into its underlying [`VideoSpool`].
+    pub(crate) fn resolve_video(&self, video: &Video) -> AuthorResult<Arc<VideoSpool>> {
         let entry = self.verify_entry("ArtifactStore::resolve_video", video)?;
         match &entry.payload {
-            StoredPayload::Video { info, spool, audio, .. } => Ok((
-                info.clone(),
-                Arc::clone(spool),
-                audio.clone(),
-                Arc::clone(&self.host_budget),
-            )),
+            StoredPayload::Video { spool, .. } => Ok(Arc::clone(spool)),
             _ => Err(AuthorError::InvalidOp {
                 op: "ArtifactStore::resolve_video".into(),
                 detail: format!("artifact '{}' is not a video", video.artifact_id()),
@@ -3654,32 +2131,8 @@ impl ArtifactStore {
         }
     }
 
-    /// Resolve a verified [`Text`] artifact into its UTF-8 string contents.
-    pub fn resolve_text(&self, text: &Text) -> AuthorResult<String> {
-        let entry = self.verify_entry("ArtifactStore::resolve_text", text)?;
-        match &entry.payload {
-            StoredPayload::Text(s) => Ok(s.clone()),
-            _ => Err(AuthorError::InvalidOp {
-                op: "ArtifactStore::resolve_text".into(),
-                detail: format!("artifact '{}' is not text", text.artifact_id()),
-            }),
-        }
-    }
-
-    /// Resolve a verified [`Audio`] artifact into its host waveform tensor.
-    pub fn resolve_audio(&self, audio: &Audio) -> AuthorResult<HostTensor> {
-        let entry = self.verify_entry("ArtifactStore::resolve_audio", audio)?;
-        match &entry.payload {
-            StoredPayload::Audio(wave) => Ok(wave.clone()),
-            _ => Err(AuthorError::InvalidOp {
-                op: "ArtifactStore::resolve_audio".into(),
-                detail: format!("artifact '{}' is not audio", audio.artifact_id()),
-            }),
-        }
-    }
-
     /// Resolve a verified image-capable [`Artifact`] into `(width, height, rgb8)` for host preview
-    /// delivery (`Request::preview` / `Request::offer_preview`).
+    /// delivery (`Request::preview`).
     pub fn resolve_preview_rgb8(
         &self,
         artifact: &dyn Artifact,
@@ -3830,20 +2283,26 @@ fn encode_host_image(host: &HostImage, enc: &ImageEncode) -> AuthorResult<Vec<u8
                 detail: e.to_string(),
             })
         }
-        (ImageCodec::Png | ImageCodec::Jpeg, _) => {
+        (ImageCodec::Png, _) => {
             let rgb = host.to_rgb8()?;
             strassen_media::image::encode_png_rgb(&rgb, w, h).map_err(|e| AuthorError::InvalidOp {
                 op: "encode_host_image".into(),
                 detail: e.to_string(),
             })
         }
+        (ImageCodec::Jpeg, _) => Err(AuthorError::Unsupported {
+            op: "encode_host_image".into(),
+            detail: "JPEG image encoding is not supported (use ImageCodec::Png or ImageCodec::Webp)"
+                .into(),
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
-    use crate::Memory;
     use crate::author::pending::block_on;
 
     #[test]
@@ -3935,102 +2394,54 @@ mod tests {
         let aud_json = serde_json::to_value(&aud).unwrap();
         assert_eq!(aud_json["content_digest"], expected_hex);
         assert_eq!(serde_json::from_value::<Audio>(aud_json).unwrap(), aud);
-
-        let mask = Mask::from_handle("mask-hex-1", "image/png", 8, 8, digest, 64, None).unwrap();
-        let mask_json = serde_json::to_value(&mask).unwrap();
-        assert_eq!(mask_json["content_digest"], expected_hex);
-        assert_eq!(serde_json::from_value::<Mask>(mask_json).unwrap(), mask);
-
-        let ta = TensorArtifact::from_handle(
-            "ten-hex-1",
-            "test/latent@1",
-            TensorDesc::contiguous(vec![1, 4], DType::F32),
-            digest,
-            16,
-            None,
-        )
-        .unwrap();
-        let ta_json = serde_json::to_value(&ta).unwrap();
-        assert_eq!(ta_json["content_digest"], expected_hex);
-        assert_eq!(
-            serde_json::from_value::<TensorArtifact>(ta_json).unwrap(),
-            ta
-        );
     }
 
     #[test]
-    fn video_writer_enforces_pinned_host_budget_and_streams_chunks_to_the_calls_folder() {
+    fn video_spool_registers_reads_frames_and_unlinks_folder_file_on_remove() {
         let folder = tempfile::tempdir().unwrap();
         let files = || std::fs::read_dir(folder.path()).unwrap().count();
-        let budget = PinnedHostBudget::with_limit(256);
-        let store = Arc::new(Mutex::new(
-            ArtifactStore::new()
-                .with_host_budget(Arc::clone(&budget))
-                .with_video_chunk_bytes(128),
-        ));
-        store.lock().unwrap().set_folder(Some(folder.path().into()));
+        let mut store = ArtifactStore::new();
+        store.set_folder(Some(folder.path().into()));
         let spec = VideoSpec::mp4(2, 2, RationalFps::new(24, 1));
 
-        // 1. A single frame exceeding the budget (1024 B > 256 B) is out of RAM.
-        let mut w_oom = VideoWriter::new(1, spec.clone(), Arc::clone(&store), None).unwrap();
-        let huge = HostTensor::from_f32(&vec![1.0_f32; 256], [1, 4, 8, 8]).unwrap();
-        let err = w_oom
-            .append_host(huge)
-            .expect_err("a frame past the budget");
-        let short = err.out_of_memory().unwrap().short;
-        assert_eq!((short.memory, short.at, short.asked, short.limit), (Memory::Ram, ShortAt::Frames, Some(1024), Some(256)));
-        assert!(err.is_oom());
-        drop(w_oom);
-        assert_eq!((budget.used_bytes(), files()), (0, 0));
-
-        // 2. Streaming 10 x 64 B frames (640 B > 256 B budget) succeeds via bounded chunk flushes.
-        let mut w = VideoWriter::new(1, spec.clone(), Arc::clone(&store), None).unwrap();
-        for i in 0..10usize {
-            // [1, 4, 2, 2] F32 = 16 * 4 = 64 bytes per frame.
-            let frame = HostTensor::from_f32(&vec![(i + 1) as f32; 16], [1, 4, 2, 2]).unwrap();
-            w.append_host(frame).unwrap();
-            assert!(
-                budget.used_bytes() <= 128,
-                "buffered host bytes {} must stay bounded by chunk threshold",
-                budget.used_bytes()
-            );
-        }
-        let video = block_on(w.finish()).unwrap();
-        assert_eq!(video.frame_count(), 10);
-        assert_eq!(
-            budget.used_bytes(),
-            0,
-            "finish() must release all host budget"
-        );
-
-        // 3. On-demand spool reads recover exact frames without holding full clip in RAM.
-        let (info, spool, audio, hb) = store.lock().unwrap().resolve_video(&video).unwrap();
-        let reader = VideoReader::new(1, info, spool, audio, hb, None);
-        assert_eq!(reader.len(), 10);
-        let f7 = reader.frame(7).unwrap().to_f32().unwrap();
-        assert_eq!(f7, vec![8.0_f32; 16]);
-        let win = reader.frames_window(2..5).unwrap();
-        assert_eq!(win.len(), 3);
-        assert_eq!(win[0].to_f32().unwrap(), vec![3.0_f32; 16]);
-        assert_eq!(win[2].to_f32().unwrap(), vec![5.0_f32; 16]);
+        // 1. Folder-backed spool keeps 0 bytes in host RAM, reads exact frames, and unlinks on remove.
+        let frames: Vec<HostTensor> = (0..6usize)
+            .map(|i| HostTensor::from_f32(&vec![(i + 1) as f32; 16], [1, 4, 2, 2]).unwrap())
+            .collect();
+        let video = store.register_video(&spec, frames, None).unwrap();
+        assert_eq!(video.frame_count(), 6);
+        assert_eq!(video.byte_len(), 6 * 64);
+        assert_eq!(store.retained_bytes(), 0, "folder-backed spool holds 0 heap bytes");
         assert_eq!(files(), 1);
-        drop(reader);
-        store.lock().unwrap().remove(video.artifact_id());
-        assert_eq!(files(), 0, "the file goes with the video");
 
-        // 4. A call without a folder keeps its frames in memory, where they count until the video goes.
-        store.lock().unwrap().set_folder(None);
-        let mut w = VideoWriter::new(1, spec, Arc::clone(&store), None).unwrap();
-        let frame = |i: usize| HostTensor::from_f32(&vec![i as f32; 16], [1, 4, 2, 2]).unwrap();
-        (0..4).for_each(|i| w.append_host(frame(i)).unwrap());
-        assert!(w.append_host(frame(4)).is_err_and(|err| err.out_of_memory().is_some()));
-        let video = block_on(w.finish()).unwrap();
-        assert_eq!(budget.used_bytes(), 256);
-        let (_, spool, ..) = store.lock().unwrap().resolve_video(&video).unwrap();
-        assert_eq!(spool.read_frame(3).unwrap().to_f32().unwrap(), vec![3.0_f32; 16]);
+        let spool = store.resolve_video(&video).unwrap();
+        assert_eq!(spool.len(), 6);
+        assert_eq!(spool.read_frame(0).unwrap().to_f32().unwrap(), vec![1.0_f32; 16]);
+        assert_eq!(spool.read_frame(5).unwrap().to_f32().unwrap(), vec![6.0_f32; 16]);
+        assert!(spool.read_frame(6).is_err());
         drop(spool);
-        store.lock().unwrap().remove(video.artifact_id());
-        assert_eq!((budget.used_bytes(), files()), (0, 0));
+
+        assert!(store.remove(video.artifact_id()));
+        assert_eq!(files(), 0, "the spool file goes with the video");
+
+        // 2. Without a folder, frames stay in memory and retained_bytes drops to 0 on remove.
+        store.set_folder(None);
+        let mem_frames: Vec<HostTensor> = (0..4usize)
+            .map(|i| HostTensor::from_f32(&vec![i as f32; 16], [1, 4, 2, 2]).unwrap())
+            .collect();
+        let mem_video = store.register_video(&spec, mem_frames, None).unwrap();
+        assert_eq!(store.retained_bytes(), 4 * 64);
+        let mem_spool = store.resolve_video(&mem_video).unwrap();
+        assert_eq!(mem_spool.read_frame(3).unwrap().to_f32().unwrap(), vec![3.0_f32; 16]);
+        drop(mem_spool);
+
+        assert!(store.remove(mem_video.artifact_id()));
+        assert_eq!((store.retained_bytes(), files()), (0, 0));
+
+        // 3. AudioPlaceholder carries 0 retained heap bytes with deterministic metadata.
+        let aud = store.register_audio_placeholder(48_000, 2).unwrap();
+        assert_eq!((aud.sample_rate(), aud.channels(), aud.byte_len()), (48_000, 2, 0));
+        assert_eq!(store.retained_bytes(), 0);
     }
 
     #[test]
@@ -4099,5 +2510,167 @@ mod tests {
         let opened_rgb = store.resolve_image(&reg_rgb).unwrap();
         assert_eq!(opened_rgb.format(), HostPixelFormat::Rgba8);
         assert_eq!(opened_rgb.bytes(), &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn public_author_image_encode_rejects_jpeg_and_verifies_png_webp_ranges_and_nonfinite() {
+        use crate::author::facade::{SessionRequestHost, with_request};
+        use crate::author::{AuthorSession, OperationId, RequestSpec};
+        use crate::exec::HardwareBudget;
+        use crate::{Engine, SmArch};
+
+        let store = Arc::new(Mutex::new(ArtifactStore::new()));
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut session = AuthorSession::new(
+            Engine::cpu(SmArch::Sm120),
+            RequestSpec::new(1, OperationId::new("test", "encode"), budget),
+        );
+        let mut host = SessionRequestHost::new(&mut session).with_artifact_store(Arc::clone(&store));
+
+        // Known 3x1 RGBA image with distinct channel order and transparent / half-transparent / opaque alpha.
+        let rgba_pixels = vec![
+            17u8, 134, 241, 128, // half-transparent -> white composite (136, 194, 248)
+            255, 0, 127, 0,      // fully transparent -> white composite (255, 255, 255)
+            10, 200, 50, 255,    // opaque -> exact (10, 200, 50)
+        ];
+        let known_host = HostImage::from_rgba8(3, 1, rgba_pixels.clone()).unwrap();
+
+        with_request(&mut host, |req| {
+            // 1. JPEG must fail loudly BEFORE registering any artifact (both image_from_host and image).
+            for channels in [ImageChannels::Rgb, ImageChannels::Rgba] {
+                let jpeg_enc = ImageEncode {
+                    channels,
+                    codec: ImageCodec::Jpeg,
+                    range: PixelRange::ZeroToOne,
+                };
+                let err = block_on(req.image_from_host(known_host.clone(), &jpeg_enc))
+                    .expect_err("ImageCodec::Jpeg must be rejected instead of tagging PNG as image/jpeg");
+                assert!(
+                    matches!(err, AuthorError::Unsupported { ref op, .. } if op == "encode_host_image"),
+                    "expected AuthorError::Unsupported from encode_host_image, got {err:?}"
+                );
+            }
+            let dev_rgb = block_on(
+                req.import(HostTensor::from_f32(&[0.0; 12], [1, 3, 2, 2]).unwrap()),
+            )
+            .unwrap();
+            let err = block_on(req.image(
+                &dev_rgb,
+                &ImageEncode {
+                    channels: ImageChannels::Rgb,
+                    codec: ImageCodec::Jpeg,
+                    range: PixelRange::ZeroToOne,
+                },
+            ))
+            .expect_err("req.image with ImageCodec::Jpeg must be rejected");
+            assert!(
+                matches!(err, AuthorError::Unsupported { ref op, .. } if op == "encode_host_image")
+            );
+            assert!(
+                store.lock().unwrap().is_empty(),
+                "rejected JPEG encode must register zero artifacts"
+            );
+
+            // 2. PNG RGBA & lossless WebP RGBA preserve exact dimensions, MIME, channel order, and alpha.
+            let png_rgba =
+                block_on(req.image_from_host(known_host.clone(), &ImageEncode::png())).unwrap();
+            assert_eq!((png_rgba.media_type(), png_rgba.size()), ("image/png", [3, 1]));
+            let webp_rgba =
+                block_on(req.image_from_host(known_host.clone(), &ImageEncode::webp())).unwrap();
+            assert_eq!(
+                (webp_rgba.media_type(), webp_rgba.size()),
+                ("image/webp", [3, 1])
+            );
+
+            // 3. PNG RGB & WebP RGB composite straight alpha over white with exact half-transparent rounding.
+            let png_rgb =
+                block_on(req.image_from_host(known_host.clone(), &ImageEncode::rgb_png())).unwrap();
+            assert_eq!((png_rgb.media_type(), png_rgb.size()), ("image/png", [3, 1]));
+            let webp_rgb =
+                block_on(req.image_from_host(known_host, &ImageEncode::rgb_webp())).unwrap();
+            assert_eq!(
+                (webp_rgb.media_type(), webp_rgb.size()),
+                ("image/webp", [3, 1])
+            );
+
+            let expected_rgb = vec![136u8, 194, 248, 255, 255, 255, 10, 200, 50];
+            let expected_rgb_as_rgba =
+                vec![136u8, 194, 248, 255, 255, 255, 255, 255, 10, 200, 50, 255];
+            {
+                let guard = store.lock().unwrap();
+                let png_bytes = guard.resolve_image_encoded_bytes(&png_rgba).unwrap();
+                assert_eq!(png_bytes[25], 6);
+                assert_eq!(
+                    strassen_media::image::try_decode_png(png_bytes, true),
+                    Some((3, 1, rgba_pixels.clone()))
+                );
+                let webp_bytes = guard.resolve_image_encoded_bytes(&webp_rgba).unwrap();
+                assert!(
+                    strassen_media::image::decode_webp_lossless_header(webp_bytes)
+                        .unwrap()
+                        .alpha_is_used
+                );
+                assert_eq!(
+                    strassen_media::image::decode_webp_lossless_rgba(webp_bytes).unwrap(),
+                    (rgba_pixels, 3, 1)
+                );
+                let png_rgb_bytes = guard.resolve_image_encoded_bytes(&png_rgb).unwrap();
+                assert_eq!(png_rgb_bytes[25], 2);
+                assert_eq!(
+                    strassen_media::image::try_decode_png(png_rgb_bytes, false),
+                    Some((3, 1, expected_rgb))
+                );
+                let webp_rgb_bytes = guard.resolve_image_encoded_bytes(&webp_rgb).unwrap();
+                assert_eq!(
+                    strassen_media::image::decode_webp_lossless_rgba(webp_rgb_bytes).unwrap(),
+                    (expected_rgb_as_rgba, 3, 1)
+                );
+            }
+
+            // 4. Range conversion (ZeroToOne, NegOneToOne, ZeroTo255) and non-finite -> 0 via req.image.
+            let nonfinite = HostTensor::from_f32(
+                &[
+                    f32::NAN, 0.5,         // R plane
+                    f32::INFINITY, 1.5,    // G plane
+                    f32::NEG_INFINITY, -0.5, // B plane
+                ],
+                [1, 3, 1, 2],
+            )
+            .unwrap();
+            let h_01 = host_tensor_to_image(
+                &nonfinite,
+                &ImageEncode::rgb_png().with_range(PixelRange::ZeroToOne),
+            )
+            .unwrap();
+            assert_eq!(h_01.bytes(), &[0, 0, 0, 128, 255, 0]);
+            let h_neg = host_tensor_to_image(
+                &nonfinite,
+                &ImageEncode::rgb_png().with_range(PixelRange::NegOneToOne),
+            )
+            .unwrap();
+            assert_eq!(h_neg.bytes(), &[0, 0, 0, 191, 255, 64]);
+
+            let t_255 =
+                HostTensor::from_f32(&[12.0, 300.0, 34.0, -5.0, 56.0, 128.0], [1, 3, 1, 2])
+                    .unwrap();
+            let dev_255 = block_on(req.import(t_255)).unwrap();
+            let img_255 = block_on(req.image(
+                &dev_255,
+                &ImageEncode::webp().with_range(PixelRange::ZeroTo255),
+            ))
+            .unwrap();
+            let guard = store.lock().unwrap();
+            let bytes_255 = guard.resolve_image_encoded_bytes(&img_255).unwrap();
+            assert_eq!(
+                strassen_media::image::decode_webp_lossless_rgba(bytes_255).unwrap(),
+                (vec![12, 34, 56, 255, 255, 0, 128, 255], 2, 1)
+            );
+        });
     }
 }

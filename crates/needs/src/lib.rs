@@ -16,7 +16,8 @@
 
 mod estimate;
 mod expr;
-pub use estimate::{Card, Cost, Declared, Estimated, OUTPUTS};
+pub mod labels;
+pub use estimate::{Card, Cost, Declared, Estimated, Pictures, pictures, OUTPUTS};
 pub use expr::{MAX_ALLOC_BYTES, MAX_STEPS};
 
 use std::{
@@ -51,15 +52,47 @@ pub struct Answers {
     pub unanswered: Vec<(String, String)>,
 }
 
-/// Each rule of an interface's entrypoint: a model slot's by its parameter, a called function's by its name.
+/// What a rule on `call`, one of `entry`'s, goes by: its function's name. Where `entry` calls one of that name in another package too (a
+/// prompt's rewriter calls Qwen4's `ask` or Qwen3.5's), behind its package: `qwen4/ask`.
+fn call_name(entry: &Value, call: &Value) -> Option<String> {
+    let function = call["function"].as_str()?;
+    let twice = calls(entry).any(|other| other["function"] == function && package_of(other) != package_of(call));
+    Some(if twice { behind(&package_of(call), function) } else { function.to_owned() })
+}
+
+/// `function` behind its `package`, as a rule goes by it where its caller calls two of that name.
+pub fn behind(package: &str, function: &str) -> String {
+    format!("{}/{function}", short(package))
+}
+
+fn calls(entry: &Value) -> impl Iterator<Item = &Value> {
+    entry["calls"].as_array().into_iter().flatten()
+}
+
+/// The package `call` names, as `short` spells it; empty: its caller's own.
+fn package_of(call: &Value) -> String {
+    short(call["package"].as_str().unwrap_or_default())
+}
+
+/// A package's name, one of Cozy's own without its `_/`.
+fn short(package: &str) -> String {
+    normalized(package.strip_prefix("_/").unwrap_or(package))
+}
+
+/// What the rule on `entry`'s call of `function` in `package` goes by (`Answers`).
+fn called_name(entry: &Value, package: &str, function: &str) -> String {
+    let package = short(package);
+    let named = calls(entry).filter(|call| call["function"] == function).find(|call| [package.as_str(), ""].contains(&package_of(call).as_str()));
+    named.and_then(|call| call_name(entry, call)).unwrap_or_else(|| function.to_owned())
+}
+
+/// Each rule of an interface's entrypoint: a model slot's by its parameter, a called function's by its name (`call_name`).
 pub fn rules(entry: &Value) -> Vec<(String, String)> {
     let slots = api::interface::models(entry).iter().filter_map(|slot| {
         let parameter = api::interface::slot_param(slot)?;
         Some((parameter.to_owned(), slot["needs"].as_str()?.to_owned()))
     });
-    let calls = (entry["calls"].as_array().into_iter().flatten())
-        .filter_map(|call| Some((call["function"].as_str()?.to_owned(), call["needs"].as_str()?.to_owned())));
-    slots.chain(calls).collect()
+    slots.chain(calls(entry).filter_map(|call| Some((call_name(entry, call)?, call["needs"].as_str()?.to_owned())))).collect()
 }
 
 /// Deserialize a function's request schema from either `entry["request"]` or `cozy.package/1`'s `entry["fields"]`.
@@ -231,12 +264,12 @@ impl Admitted {
     }
 
     /// Evaluates admitted `estimate` size variables for `entrypoint` against `sent` under budget.
-    pub fn cost(&self, entrypoint: &str, sent: &Value) -> Cost {
+    pub fn cost(&self, entrypoint: &str, sent: &Value, pictures: &Pictures) -> Cost {
         let Some(entry) = self.entries.get(entrypoint) else {
             return Cost::fallback(sent, vec![]);
         };
         match &entry.request {
-            Ok(schema) => Cost::from_admitted(schema, &entry.estimate, sent),
+            Ok(schema) => Cost::from_admitted(schema, &entry.estimate, sent, pictures),
             Err(why) => Cost::fallback(
                 sent,
                 entry
@@ -251,13 +284,13 @@ impl Admitted {
     }
 
     /// The plan of a call of `entrypoint` in `document` using this admitted rule set.
-    pub fn plan(&self, document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Option<&Value>) -> Plan {
+    pub fn plan(&self, document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Option<&Value>, pictures: &Pictures) -> Plan {
         if api::interface::entrypoint(document, entrypoint).is_none() {
             return Plan::default();
         }
         let answers = sent.map(|sent| self.answers(entrypoint, sent)).unwrap_or_default();
         let wants = wants(document, others, entrypoint, &answers);
-        let cost = sent.map(|sent| self.cost(entrypoint, sent)).unwrap_or_default();
+        let cost = sent.map(|sent| self.cost(entrypoint, sent, pictures)).unwrap_or_default();
         Plan { answers, wants, cost }
     }
 }
@@ -324,7 +357,7 @@ pub fn plan(document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Opti
     let Some(entry) = api::interface::entrypoint(document, entrypoint) else { return Plan::default() };
     let answers = sent.map(|sent| answers(entry, sent)).unwrap_or_default();
     let wants = wants(document, others, entrypoint, &answers);
-    let cost = sent.map(|sent| Cost::of(entry, sent)).unwrap_or_default();
+    let cost = sent.map(|sent| Cost::of(entry, sent, &Pictures::new())).unwrap_or_default();
     Plan { answers, wants, cost }
 }
 
@@ -345,8 +378,8 @@ impl<'a> Packages<'a> {
 
     /// The package a call `from` a function of `from` goes to: another's when it is one of `others`, else `from`'s own.
     fn called(&self, from: Option<usize>, call: &Value) -> Option<usize> {
-        let named = call["package"].as_str().map(normalized);
-        named.and_then(|named| self.others.iter().position(|(distribution, _)| normalized(distribution) == named)).or(from)
+        let named = call["package"].as_str().map(short);
+        named.and_then(|named| self.others.iter().position(|(distribution, _)| short(distribution) == named)).or(from)
     }
 
     /// What a walk names `function` of `package`: bare, its own; behind its distribution, another's.
@@ -359,7 +392,7 @@ impl<'a> Packages<'a> {
 
     /// The function a walk's name names, with its package.
     fn entry(&self, name: &str) -> Option<(Option<usize>, &'a Value)> {
-        match name.split_once('/') {
+        match name.rsplit_once('/') {
             None => api::interface::entrypoint(self.own, name).map(|entry| (None, entry)),
             Some((distribution, function)) => {
                 let at = self.others.iter().position(|(held, _)| *held == distribution)?;
@@ -420,9 +453,9 @@ pub const ON_DEMAND: &str = "its on-demand models";
 /// which only its call brings (Orbit builds H3's in code): none of them answers here.
 pub fn wants(document: &Value, others: &[Other<'_>], entrypoint: &str, answers: &Answers) -> Wants {
     let mut wants = Wants::default();
-    let Some(entry) = api::interface::entrypoint(document, entrypoint) else { return wants };
-    if !api::interface::models(entry).is_empty() {
-        let (needed, extras) = split(entry, answers, "");
+    let Some(root) = api::interface::entrypoint(document, entrypoint) else { return wants };
+    if !api::interface::models(root).is_empty() {
+        let (needed, extras) = split(root, answers, "");
         wants.needed = needed;
         if !extras.is_empty() {
             wants.extras.push((ON_DEMAND.to_owned(), extras));
@@ -436,7 +469,8 @@ pub fn wants(document: &Value, others: &[Other<'_>], entrypoint: &str, answers: 
             Some(at) => format!("{}/", others[at].0),
         };
         let (needed, extras) = split(entry, &unasked, &behind);
-        match api::interface::name(entry).is_some_and(|name| answers.needed.contains(name)) {
+        let own = package.map_or_else(|| document["package"].as_str().unwrap_or_default(), |at| others[at].0);
+        match api::interface::name(entry).is_some_and(|name| answers.needed.contains(&called_name(root, own, name))) {
             true => {
                 wants.needed.extend(needed);
                 if !extras.is_empty() {
@@ -490,7 +524,7 @@ pub fn callees(document: &Value, others: &[Other<'_>], entrypoint: &str, uncalle
         while let Some((package, entry)) = pending.pop() {
             for call in entry["calls"].as_array().into_iter().flatten() {
                 let Some(called) = call["function"].as_str() else { continue };
-                if std::ptr::eq(entry, root) && uncalled.contains(called) {
+                if std::ptr::eq(entry, root) && call_name(root, call).is_some_and(|name| uncalled.contains(&name)) {
                     continue;
                 }
                 let to = packages.called(package, call);
@@ -1296,7 +1330,11 @@ impl<'a> Checker<'a> {
                 (1, Some(Kind::Text | Kind::Any | Kind::Optional(_))) => Ok(Kind::Float),
                 _ => Err("`words(text)` counts a text's words".into()),
             },
-            other if !matches!(self.mode, Mode::Rule) => Err(format!("`{other}` isn't something an estimate may call; it calls `measured`, `pow`, `sum`, `min`, `max`, `words`, and what a rule may")),
+            "megapixels" if matches!(self.mode, Mode::Size) => match (args.len(), args.first()) {
+                (1, Some(Kind::Text | Kind::Any | Kind::Optional(_))) => Ok(Kind::Float),
+                _ => Err("`megapixels(file)` takes a picture of the request".into()),
+            },
+            other if !matches!(self.mode, Mode::Rule) => Err(format!("`{other}` isn't something an estimate may call; it calls `measured`, `pow`, `sum`, `min`, `max`, `words`, `megapixels` in a size, and what a rule may")),
             other => Err(format!("`{other}` isn't something a rule may call; {MAY}")),
         }
     }
@@ -1539,12 +1577,41 @@ mod tests {
         assert_eq!(holds(fl2va, &with_pickup), Ok(false));
     }
 
+    /// Ideogram's steps of three edits on one card, by the pixels asked and the picture read: 1.13, 2.78 and 18.7 s.
+    #[test]
+    fn an_edits_step_grows_with_its_picture() {
+        let interface = api::builtins::find("ideogram-4-6").unwrap().interface_value();
+        assert_eq!(estimate_faults(&interface), Vec::<String>::new());
+        let pictures = Pictures::from([("sha256:hd".to_owned(), 2.0736), ("sha256:photo".to_owned(), 12.0), ("sha256:phone".to_owned(), 48.0), ("sha256:most".to_owned(), 16.777)]);
+        let cost = |function: &str, more: Value, file: &str| {
+            let mut sent = json!({"prompt": {"text": "A hat for image 1", "references": [{"key": "a", "type": "image", "role": "edit", "file": file}]}});
+            sent.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Cost::of(api::interface::entrypoint(&interface, function).unwrap(), &sent, &pictures)
+        };
+        let work = |function: &str, more: Value, file: &str| cost(function, more, file).size.values["work"];
+        let hd = work("generate", json!({"megapixels": 4}), "sha256:hd");
+        for (step_s, asked) in [(1.13, work("generate", json!({}), "sha256:hd")), (18.7, work("generate", json!({}), "sha256:photo"))] {
+            assert!((asked / hd * 2.78 / step_s - 1.0).abs() < 0.05, "{} for {step_s} s", asked / hd * 2.78);
+        }
+        // The Canvas always names its megapixels; a shape asked for makes the usual four.
+        assert_eq!(work("image", json!({"megapixels": 4}), "sha256:hd"), hd);
+        assert_eq!(work("generate", json!({"aspect_ratio": "1:1"}), "sha256:hd"), hd);
+        let words = Cost::of(api::interface::entrypoint(&interface, "generate").unwrap(), &json!({"prompt": "A lighthouse"}), &pictures);
+        assert!((words.size.values["work"] - 16.384 * (1.0 + 0.0585 * 16.384)).abs() < 1e-6 && words.size.values["steps"] == 12.0);
+        // The model makes anything above 4096 x 4096 smaller first.
+        for more in [json!({}), json!({"megapixels": 4})] {
+            assert_eq!(work("generate", more.clone(), "sha256:phone"), work("generate", more, "sha256:most"));
+        }
+        let unmeasured = cost("generate", json!({}), "sha256:elsewhere");
+        assert!(unmeasured.unmeasured() && unmeasured.size.values["steps"] == 12.0 && !unmeasured.size.values.contains_key("work"));
+    }
+
     #[test]
     fn real_h3_and_qwen_image_2_estimates() {
         // Real MiniMax-H3 shot estimate formula (`duration_s`) + generic list-sum comprehension coverage.
         let h3_builtin = api::builtins::find("minimax-h3").expect("minimax-h3 builtin").interface_value();
         let h3_gen = api::interface::entrypoint(&h3_builtin, "generate").expect("minimax-h3/generate");
-        let h3_cost = Cost::of(h3_gen, &json!({"duration_s": 10.0, "turbo": true}));
+        let h3_cost = Cost::of(h3_gen, &json!({"duration_s": 10.0, "turbo": true}), &Pictures::new());
         assert!(h3_cost.faults.is_empty(), "h3 estimate faults: {:?}", h3_cost.faults);
         assert!(h3_cost.size_unanswered.is_empty());
         assert_eq!(h3_cost.size.values.get("seconds"), Some(&10.0));
@@ -1552,7 +1619,33 @@ mod tests {
         assert_eq!(h3_cost.size.values.get("steps"), Some(&8.0));
         // A pickup samples the frames it goes on from too.
         let pickup = json!({"duration_s": 10.0, "pickup": {"take": {}, "out_frame": 90}, "carried_frames": 39});
-        assert_eq!(Cost::of(h3_gen, &pickup).size.values.get("seconds"), Some(&11.625));
+        assert_eq!(Cost::of(h3_gen, &pickup, &Pictures::new()).size.values.get("seconds"), Some(&11.625));
+
+        // A picture it's pinned to is one latent frame more: of these 10 s, 72 have 41,472 rows, and three more 1,728.
+        let pinned = json!([{"image": "sha256:a", "at_s": 2.0}, {"image": "sha256:b", "at_s": 5.0}, {"image": "sha256:c", "at_s": 8.0}]);
+        let with = |more: Value, seconds: f64| {
+            let mut asked = json!({"duration_s": seconds, "turbo": true});
+            asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Cost::of(h3_gen, &asked, &Pictures::new())
+        };
+        for more in [json!({"keyframes": pinned}), json!({"first_frame": "sha256:a", "last_frame": "sha256:c", "keyframes": [pinned[1]]})] {
+            let share = with(more, 10.0).size.values["seconds"] / 10.0 - 1.0;
+            assert!((share - 1728.0 / 41472.0).abs() < 0.001, "{share}");
+        }
+
+        // Its formula reads only a row's seconds, so one from before the function declared its steps times it all the same.
+        let mut refs = References::default();
+        let request = JobSize { values: [("seconds".to_owned(), 15.0)].into(), ..Default::default() };
+        refs.add("minimax-h3", &[Benchmark { function: "generate".into(), gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, warm_ms: 230_000, request, ..Default::default() }]);
+        let card = Card { gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, memory_bytes: 32 << 30, ..Default::default() };
+        let shot = Cost::of(h3_gen, &json!({"duration_s": 15.0, "turbo": true}), &Pictures::new());
+        assert_eq!(shot.on("minimax-h3/generate", &card, &refs).ms.map(f64::round), Some(230_000.0));
+        // Also at its longest, and a past run's by its own pictures, not by this one's.
+        let longest = with(json!({"keyframes": pinned}), 15.0);
+        let there = shot.formula_at("minimax-h3/generate", &card, &refs, [&longest.size]);
+        for ms in [longest.on("minimax-h3/generate", &card, &refs).ms.unwrap(), there[0].1] {
+            assert!((1.03..1.06).contains(&(ms / 230_000.0)), "{ms}");
+        }
 
         // Preserve `sum(list.map(...))` estimate comprehension coverage (multi-segment timing curve).
         let shot_seconds = "sum(request.clips.map(c, double(c.duration)))";
@@ -1581,7 +1674,7 @@ mod tests {
         let doc = json!({"entrypoints": [h3_entry]});
         assert_eq!(estimate_faults(&doc), Vec::<String>::new());
 
-        let cost = Cost::of(&doc["entrypoints"][0], &json!({"clips": [{"duration": 15}, {"duration": 15}], "turbo": true}));
+        let cost = Cost::of(&doc["entrypoints"][0], &json!({"clips": [{"duration": 15}, {"duration": 15}], "turbo": true}), &Pictures::new());
         assert!(cost.faults.is_empty());
         assert!(cost.size_unanswered.is_empty());
         assert_eq!(cost.size.values.get("clips"), Some(&2.0));
@@ -1648,6 +1741,7 @@ mod tests {
         let qcost = Cost::of(
             &qdoc["entrypoints"][0],
             &json!({"prompt": "A red bicycle against a white wall at night.", "prompt_upsampling": false}),
+            &Pictures::new(),
         );
         assert_eq!(qcost.size.values.get("megapixels"), Some(&2.0));
         assert_eq!(qcost.size.values.get("steps"), Some(&4.0));
@@ -1731,6 +1825,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Cozy's functions without a model of their own that call another package's: each waits for just those its request calls (cl-1763).
+    #[test]
+    fn a_function_waits_for_the_models_of_those_it_calls() {
+        let document = |package: &str| api::builtins::find(package).unwrap().interface_value();
+        let (qwen4, qwen35, image) = (document("qwen4"), document("qwen3.5"), document("qwen-image-2"));
+        let others: Vec<Other<'_>> = vec![("qwen4", &qwen4), ("qwen3.5", &qwen35), ("qwen-image-2", &image)];
+        let waits = |package: &str, function: &str, request: Value| {
+            let document = document(package);
+            let answers = answers(api::interface::entrypoint(&document, function).unwrap(), &request);
+            assert_eq!(answers.unanswered, vec![]);
+            let wants = wants(&document, &others, function, &answers);
+            (wants.needed.into_iter().map(|slot| slot.split(".models.").next().unwrap().to_owned()).collect::<Vec<_>>(), wants.either.len())
+        };
+        let enhance = |mode: Value| waits("prompt-enhancer", "enhance", mode);
+        assert_eq!(enhance(json!({"prompt": "a boat"})), (vec!["qwen4/ask".to_owned()], 0));
+        assert_eq!(enhance(json!({"prompt": "a boat", "mode": "qwen4"})), (vec!["qwen4/ask".to_owned()], 0));
+        assert_eq!(enhance(json!({"prompt": "a boat", "mode": "official"})), (vec!["qwen3.5/ask".to_owned()], 0));
+        // Its only call that has a model: what it may call is what it does.
+        assert_eq!(waits("prompt-enhancer", "divide", json!({"prompt": "a boat", "segments": []})), (vec![], 1));
+        let (mut sheets, either) = waits("character", "prepare", json!({"images": []}));
+        sheets.sort();
+        sheets.dedup();
+        assert_eq!((sheets, either), (vec!["qwen-image-2/image".to_owned(), "qwen4/ask".to_owned()], 0));
     }
 
     #[test]

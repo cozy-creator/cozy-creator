@@ -69,6 +69,10 @@ export const lost = (error: unknown) =>
   error instanceof TypeError ||
   (error instanceof ApiError && (error.body.kind === "unavailable" || error.body.kind === "internal"))
 
+/** The Hub says rentals, or this machine's, are paused: a sentence for the person, shown as it is. */
+export const paused = (error: unknown) =>
+  error instanceof ApiError && errorCodes(error).some((code) => code === "rental.paused" || code === "rental.sku_paused")
+
 /** Whether an error is a Hub 5xx / communication / unavailability failure rather than a stale quote or account/stock refusal. */
 export function isHubUnavailable(error: unknown): boolean {
   if (error instanceof TypeError) return true

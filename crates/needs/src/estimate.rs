@@ -10,6 +10,7 @@
 //! - `pow(x, y)`: x to the power y.
 //! - `sum(list)`: its numbers added; `min(x, y, …)`, `max(x, y, …)`: the least and the greatest.
 //! - `words(text)`: how many words it has, as whitespace parts them (a prompt's length: Qwen Image 2's rewrite grows with it).
+//! - `megapixels(file)`: a picture's (`Pictures`), for a size that is its picture's. No value for a file nobody measured.
 //!
 //! One evaluation of a request on a machine gives its size and its outputs. A function that declares no `ms` is timed by the platform's
 //! own default from the same row (`References::estimate`); one that declares no `size` is sized by `JobSize::of`'s guess. On a machine
@@ -33,7 +34,23 @@ use crate::{
 
 /// What an `estimate` may say of a request beside its size.
 pub const OUTPUTS: [&str; 4] = ["ms", "cold_ms", "peak_device_bytes", "peak_host_bytes"];
-/// The helper that reads a function's benchmark rows. The others: `pow`, `sum`, `min`, `max` (`context`).
+/// Each picture a request reads, its megapixels by its digest (`sha256:<hex>`), as whoever holds the files measured them.
+pub type Pictures = HashMap<String, f64>;
+const UNMEASURED: &str = "nobody measured that picture";
+
+/// The `Pictures` of `request`, by the width and height that `measured` says of a file.
+pub fn pictures(request: &Value, measured: &dyn Fn(&str) -> Option<(u64, u64)>) -> Pictures {
+    match request {
+        Value::Object(fields) => fields.values().flat_map(|value| pictures(value, measured)).collect(),
+        Value::Array(items) => items.iter().flat_map(|value| pictures(value, measured)).collect(),
+        Value::String(file) if file.starts_with("sha256:") => {
+            measured(file).filter(|(width, height)| width * height > 0).map(|(width, height)| (file.clone(), (width * height) as f64 / 1e6)).into_iter().collect()
+        }
+        _ => Pictures::new(),
+    }
+}
+
+/// The helper that reads a function's benchmark rows. The others: `pow`, `sum`, `min`, `max`, `words`, `megapixels` (`context`).
 pub(crate) const MEASURED: &str = "measured";
 
 /// A function's `estimate` as its interface declares it: its size variables and its outputs, by name, each one CEL expression.
@@ -168,9 +185,9 @@ pub struct Cost {
 
 impl Cost {
     /// The request `sent` to the function `entry` of an interface.
-    pub fn of(entry: &Value, sent: &Value) -> Self {
+    pub fn of(entry: &Value, sent: &Value, pictures: &Pictures) -> Self {
         match Struct::deserialize(&entry["request"]) {
-            Ok(request) => Self::declared(&request, &entry["estimate"], sent),
+            Ok(request) => Self::declared(&request, &entry["estimate"], sent, pictures),
             Err(error) => {
                 let declared = Declared::parse(&entry["estimate"]);
                 let why = format!("its request can't be read: {error}");
@@ -187,9 +204,9 @@ impl Cost {
     }
 
     /// The request `sent` to a function whose request is `request` and whose `estimate` is `estimate` (null: none declared).
-    pub fn declared(request: &Struct, estimate: &Value, sent: &Value) -> Self {
+    pub fn declared(request: &Struct, estimate: &Value, sent: &Value, pictures: &Pictures) -> Self {
         let admitted = AdmittedEstimate::compile(Declared::parse(estimate), request);
-        Self::from_admitted(request, &admitted, sent)
+        Self::from_admitted(request, &admitted, sent, pictures)
     }
 
     pub(crate) fn fallback(sent: &Value, size_unanswered: Vec<(String, String)>) -> Self {
@@ -202,13 +219,22 @@ impl Cost {
         }
     }
 
-    pub(crate) fn from_admitted(request: &Struct, admitted: &AdmittedEstimate, sent: &Value) -> Self {
+    pub(crate) fn from_admitted(request: &Struct, admitted: &AdmittedEstimate, sent: &Value, pictures: &Pictures) -> Self {
         let request_val = Value::Object(crate::fields(&request.fields, sent.as_object().unwrap_or(&Map::new())));
         let (mut size, mut size_unanswered) = (JobSize::default(), vec![]);
-        if admitted.size.is_empty() {
-            size = JobSize::of(sent);
+        match admitted.size.is_empty() {
+            true => size = JobSize::of(sent),
+            false => size.declared = admitted.output("ms").is_none(),
         }
-        let context = context(&request_val, None, HashMap::new());
+        let mut context = context(&request_val, None, HashMap::new());
+        let pictures = pictures.clone();
+        context.add_fn("megapixels", move |args, budget: &mut Budget| {
+            budget.step(1)?;
+            match args.first() {
+                Some(ExprValue::String(file)) => pictures.get(file.as_ref()).map(|n| ExprValue::Float(*n)).ok_or_else(|| UNMEASURED.into()),
+                _ => Err("megapixels(file) takes a request's file".into()),
+            }
+        });
         for (name, program) in &admitted.size {
             match number_program(program, &context) {
                 Ok(n) if n >= 0.0 => {
@@ -239,6 +265,11 @@ impl Cost {
             at.extend(there.ms.filter(|_| there.declared).map(|ms| (size.clone(), ms)));
         }
         at
+    }
+
+    /// A variable waits for the size of a picture that `Pictures` didn't have.
+    pub fn unmeasured(&self) -> bool {
+        self.size_unanswered.iter().any(|(_, why)| why.contains(UNMEASURED))
     }
 
     /// Its function declares its own size variables.

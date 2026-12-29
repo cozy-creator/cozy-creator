@@ -26,7 +26,7 @@ pub(in crate::exec) fn late_reads(graph: &OpGraph) -> Vec<(ValId, usize)> {
                 in_features,
                 weight,
                 ..
-            } if weight.encoding == WeightEncoding::Int8 => {
+            } if weight.encoding.computed() == WeightEncoding::Int8 => {
                 late.extend(made_by.swiglu_halves(node, *in_features).map(|v| (v, at)));
             }
             // `fused_ssm_conv`: history and new rows.
@@ -139,6 +139,14 @@ impl<'a> MadeBy<'a> {
         let Some((at, decay)) = self.behind(gate, reshaped) else {
             return Vec::new();
         };
+        let unwrap_f32_cast = |value: ValId| -> ValId {
+            self.behind(value, reshaped)
+                .and_then(|(_, n)| match n.op {
+                    OpKind::Cast { target: DType::F32 } => n.inputs.first().copied(),
+                    _ => None,
+                })
+                .unwrap_or(value)
+        };
         let input_of = |value: ValId, op: ElementwiseOp| {
             let (_, node) = self.behind(value, reshaped)?;
             (matches!(&node.op, OpKind::Elementwise(o) if *o == op)).then_some(&node.inputs[..])
@@ -148,13 +156,19 @@ impl<'a> MadeBy<'a> {
             self.behind(value, expanded)
                 .is_some_and(|(_, node)| matches!(node.op, OpKind::WeightConst { .. }))
         };
-        let alpha = decay
-            .inputs
-            .iter()
-            .find_map(|&factor| input_of(factor, ElementwiseOp::Softplus))
-            .and_then(|sum| input_of(sum[0], ElementwiseOp::Add))
-            .and_then(|terms| terms.iter().copied().find(|term| !is_weight(term)));
-        let beta = input_of(beta, ElementwiseOp::Sigmoid).map(|inputs| inputs[0]);
+        let alpha = if matches!(decay.op, OpKind::GdnDecayGate { .. }) {
+            decay.inputs.first().copied().map(unwrap_f32_cast)
+        } else {
+            decay
+                .inputs
+                .iter()
+                .find_map(|&factor| input_of(factor, ElementwiseOp::Softplus))
+                .and_then(|sum| input_of(sum[0], ElementwiseOp::Add))
+                .and_then(|terms| terms.iter().copied().find(|term| !is_weight(term)))
+                .map(unwrap_f32_cast)
+        };
+        let beta = input_of(beta, ElementwiseOp::Sigmoid)
+            .map(|inputs| unwrap_f32_cast(inputs[0]));
         alpha.into_iter().chain(beta).map(|value| (value, at)).collect()
     }
 }

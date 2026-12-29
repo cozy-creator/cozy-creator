@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
     CanonicalF32, DType, ElementwiseOp, GateMode, NormKind, OpGraph, OpKind, OpNode,
-    QUANT_PART_ALIGN, ValId, WeightEncoding,
+    QUANT_PART_ALIGN, ValId, WeightEncoding, nvfp4_scale_bytes,
 };
 use crate::exec::kernels::{ExecTarget, KernelChoice};
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, view_offset};
@@ -35,14 +35,22 @@ pub(super) use decode::reads_raw_while_writing;
 pub(crate) use decode::weight_dense_dtype;
 pub(super) use late_reads::late_reads;
 
-/// An int8 or fp8 linear's activation quantization workspace: quantized `[m, k]` (1 B/elem)
-/// aligned up to [`QUANT_PART_ALIGN`], followed by `m` F32 row scales.
-/// Returns `(scale_offset_bytes, total_bytes)`.
-pub fn act_quant_layout(m: usize, k: usize) -> Option<(u64, u64)> {
-    let q = (m as u64)
-        .checked_mul(k as u64)?
-        .checked_next_multiple_of(QUANT_PART_ALIGN)?;
-    Some((q, q.checked_add((m as u64).checked_mul(4)?)?))
+/// The workspace of a quantized linear's input `[m, k]`, for a weight of `encoding`: the values, aligned up to [`QUANT_PART_ALIGN`], and
+/// their scales. INT8 and FP8 take a byte per value and an F32 scale per row; NVFP4 half a byte, for `m` rounded up to 16 rows, and a
+/// scale per 16 values in cuBLASLt's order. Returns `(scale_offset_bytes, total_bytes)`.
+pub fn act_quant_layout(encoding: WeightEncoding, m: usize, k: usize) -> Option<(u64, u64)> {
+    let (rows, k) = (m as u64, k as u64);
+    let (values, scales) = match encoding {
+        WeightEncoding::NvFp4 => (rows.checked_next_multiple_of(16)?.checked_mul(k.div_ceil(2))?, nvfp4_scale_bytes(rows, k)?),
+        _ => (rows.checked_mul(k)?, rows.checked_mul(4)?),
+    };
+    let scales_at = values.checked_next_multiple_of(QUANT_PART_ALIGN)?;
+    Some((scales_at, scales_at.checked_add(scales)?))
+}
+
+/// Whether `kernel_id` is a linear that reads an input quantized beforehand, in the plan's `QuantActScratch` where several share it.
+pub(crate) fn shares_quantized_input(kernel_id: &str) -> bool {
+    matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_nvfp4")
 }
 
 /// True when two non-empty byte ranges `[a_off, a_off + a_len)` and `[b_off, b_off + b_len)`
@@ -81,13 +89,18 @@ pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) ->
 /// ([`only_in_quant_act_scratch`]).
 pub(super) fn leave_to_quant_act_scratch(graph: &OpGraph, choices: &mut [KernelChoice]) {
     for (at, _) in in_quant_act_scratch(graph, choices) {
-        choices[at].workspace_bytes = Some(0);
+        choices[at].workspace_bytes = Some(only_unpacks(graph, at));
     }
+}
+
+/// The workspace of a `Linear` whose quantized input lies elsewhere.
+fn only_unpacks(graph: &OpGraph, at: usize) -> u64 {
+    graph.nodes[at].op.unpacks().map_or(0, |(_, _, bytes)| bytes)
 }
 
 /// Whether some `Linear` of `graph` has no workspace of its own for its quantized input.
 pub(super) fn only_in_quant_act_scratch(graph: &OpGraph, choices: &[KernelChoice]) -> bool {
-    in_quant_act_scratch(graph, choices).into_iter().any(|(at, _)| choices[at].workspace_bytes == Some(0))
+    in_quant_act_scratch(graph, choices).into_iter().any(|(at, _)| choices[at].workspace_bytes == Some(only_unpacks(graph, at)))
 }
 
 /// The nodes that [`required_quant_act_scratch_bytes`] is about, each with its bytes.
@@ -108,8 +121,7 @@ fn in_quant_act_scratch(graph: &OpGraph, choices: &[KernelChoice]) -> Vec<(usize
                     prologue_vals.insert(out_v);
                 }
             }
-            OpKind::Linear { .. }
-                if matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") =>
+            OpKind::Linear { .. } if shares_quantized_input(&choice.kernel_id) =>
             {
                 if let Some(&in_v) = node.inputs.first() {
                     *quant_input_uses.entry(in_v).or_insert(0) += 1;
@@ -120,10 +132,10 @@ fn in_quant_act_scratch(graph: &OpGraph, choices: &[KernelChoice]) -> Vec<(usize
     }
     let mut served = Vec::new();
     for (at, (node, choice)) in graph.nodes.iter().zip(choices).enumerate() {
-        if !matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") {
+        if !shares_quantized_input(&choice.kernel_id) {
             continue;
         }
-        let OpKind::Linear { in_features, .. } = &node.op else {
+        let OpKind::Linear { in_features, weight, .. } = &node.op else {
             continue;
         };
         if *in_features == 0 {
@@ -132,15 +144,16 @@ fn in_quant_act_scratch(graph: &OpGraph, choices: &[KernelChoice]) -> Vec<(usize
         let Some(&in_v) = node.inputs.first() else {
             continue;
         };
-        let needs_scratch =
-            quant_input_uses.get(&in_v).copied().unwrap_or(0) >= 2 || prologue_vals.contains(&in_v);
+        // No norm is computed straight into NVFP4.
+        let after_a_norm = weight.encoding != WeightEncoding::NvFp4 && prologue_vals.contains(&in_v);
+        let needs_scratch = quant_input_uses.get(&in_v).copied().unwrap_or(0) >= 2 || after_a_norm;
         if !needs_scratch {
             continue;
         }
         if let Some(in_desc) = graph.value_desc(in_v)
             && let Ok(numel) = in_desc.numel()
             && numel.is_multiple_of(*in_features)
-            && let Some((_, need)) = act_quant_layout(numel / *in_features, *in_features)
+            && let Some((_, need)) = act_quant_layout(weight.encoding, numel / *in_features, *in_features)
         {
             served.push((at, need));
         }
@@ -312,8 +325,8 @@ impl<'a> ScheduleAnalysis<'a> {
                 producer.insert(v, idx);
             }
         }
-        // Outputs stay live past their final internal use, including passthrough inputs.
-        for &v in &graph_outputs {
+        // Outputs stay live past their final internal use, including passthrough inputs, but those that have left.
+        for &v in graph_outputs.difference(&graph.leaving) {
             if producer.contains_key(&v) || graph_inputs.contains(&v) {
                 last_use.insert(v, schedule.len());
             }
@@ -546,7 +559,7 @@ pub(super) fn plan_analyzed_range(
             continue;
         }
         let rows = h_desc.shape[0];
-        let Some((_, need)) = act_quant_layout(rows, ff) else {
+        let Some((_, need)) = act_quant_layout(WeightEncoding::Int8, rows, ff) else {
             continue;
         };
         let Some(&op_lin_in) = producer.get(&h_val) else {
@@ -570,7 +583,7 @@ pub(super) fn plan_analyzed_range(
         else {
             continue;
         };
-        if *out_in != 2 * ff || w_in.encoding != WeightEncoding::Int8 {
+        if *out_in != 2 * ff || w_in.encoding.computed() != WeightEncoding::Int8 {
             continue;
         }
         let h_slice = outs_in[0].1;
@@ -582,7 +595,10 @@ pub(super) fn plan_analyzed_range(
         let out_overlaps_h = outs_out
             .iter()
             .any(|(_, os)| ranges_overlap(h_slice.offset, h_slice.len, os.offset, os.len));
-        if !has_safe_ws || out_overlaps_h {
+        // Unpacking a weight comes before the read.
+        let unpacks_over_h = node_out.op.unpacks().is_some()
+            && ws_out.is_some_and(|w| ranges_overlap(h_slice.offset, h_slice.len, w.offset, w.len));
+        if !has_safe_ws || out_overlaps_h || unpacks_over_h {
             continue;
         }
         let mut safe = true;
@@ -672,7 +688,7 @@ pub(super) fn plan_analyzed_range(
                     continue;
                 }
             }
-            let Some((_, need)) = act_quant_layout(rows, dim) else {
+            let Some((_, need)) = act_quant_layout(WeightEncoding::Int8, rows, dim) else {
                 continue;
             };
             if quant_scratch_bytes < need {
@@ -960,7 +976,7 @@ pub(super) fn plan_analyzed_range(
                     };
                     // Reject if `src` overlaps any live graph output (e.g. an upstream value
                     // aliased to `in_val` via Reshape/Slice).
-                    let overlaps_graph_output = graph_outputs.iter().any(|&go| {
+                    let overlaps_graph_output = graph_outputs.difference(&graph.leaving).any(|&go| {
                         let defined_at_or_before = graph_inputs.contains(&go)
                             || producer.get(&go).is_some_and(|&p| p <= idx);
                         defined_at_or_before
@@ -1048,7 +1064,7 @@ pub(super) fn plan_analyzed_range(
         let Some((node, _, ins, outs, _)) = get_compute(idx) else {
             continue;
         };
-        if node.outputs.len() != 1 || outs.len() != 1 || node.inputs.iter().any(|input| graph.by_segment.contains(input)) {
+        if node.outputs.len() != 1 || outs.len() != 1 || node.inputs.iter().any(|input| graph.unwritten.contains(input)) {
             continue;
         }
         let out_val = node.outputs[0];
@@ -1186,7 +1202,7 @@ pub(super) fn plan_analyzed_range(
             _ => continue,
         };
 
-        let Some((_, need_ws)) = act_quant_layout(m, k) else {
+        let Some((_, need_ws)) = act_quant_layout(WeightEncoding::Int8, m, k) else {
             continue;
         };
         let mut consumer_ops = Vec::new();
@@ -1245,12 +1261,13 @@ pub(super) fn plan_analyzed_range(
             // Workspace check: either dedicated `quant_act_scratch` suffices, or `next_ws`
             // suffices AND does not overlap any prologue input arena slice.
             let uses_scratch = quant_scratch_bytes >= need_ws;
-            if !uses_scratch {
+            // Unpacking a weight comes before the read.
+            if !uses_scratch || next_node.op.unpacks().is_some() {
                 let Some(ws_s) = next_ws else {
                     valid_run = false;
                     break;
                 };
-                if ws_s.len < need_ws
+                if (!uses_scratch && ws_s.len < need_ws)
                     || input_vals
                         .iter()
                         .any(|(_, s)| ranges_overlap(ws_s.offset, ws_s.len, s.offset, s.len))
@@ -1609,7 +1626,7 @@ pub(super) fn plan_analyzed_range(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::exec::graph::{GraphBuilder, PrecisionReq, TensorDesc, WeightRef};
@@ -1646,7 +1663,7 @@ mod tests {
         compile_cuda_ladder(graph).primary().expect("primary plan").clone()
     }
 
-    fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
+    pub(in crate::exec) fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
         compile_cuda_ladder_within(graph, &big_budget())
     }
 
@@ -1662,7 +1679,7 @@ mod tests {
                 ) && let OpKind::Linear { in_features, .. } = &node.op
                     && let Some(d) = node.inputs.first().and_then(|&v| graph.value_desc(v))
                     && let Ok(n) = d.numel()
-                    && let Some((_, need)) = act_quant_layout(n / (*in_features).max(1), *in_features)
+                    && let Some((_, need)) = act_quant_layout(WeightEncoding::Int8, n / (*in_features).max(1), *in_features)
                 {
                     return Ok(need);
                 }
@@ -1706,6 +1723,25 @@ mod tests {
             .device_bytes(&[out_f, in_f])
             .expect("q8_0 bytes");
         WeightRef::new(slot, key, bytes, WeightEncoding::GgmlQ8_0)
+    }
+
+    #[test]
+    fn nvfp4_projections_of_one_input_share_it_quantized() {
+        let bytes = WeightEncoding::NvFp4.quant_layout(&[256, 256]).unwrap().bytes;
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![40, 256], DType::Bf16));
+        for key in ["q", "k", "v"] {
+            let w = WeightRef::new("model", key, bytes, WeightEncoding::NvFp4);
+            let y = gb.linear(key, x, 256, 256, w, None, PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4));
+            gb.mark_output(y);
+        }
+        let graph = gb.finish().unwrap();
+        let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &big_budget(), |_, choice| {
+            assert_eq!(choice.workspace_query.as_deref(), Some("quantize_nvfp4"));
+            Ok(act_quant_layout(WeightEncoding::NvFp4, 40, 256).unwrap().1)
+        });
+        // 40 rows are 48 of values and 128 of scales.
+        assert_eq!(ladder.unwrap().primary().unwrap().quant_act_scratch_bytes, 48 * 128 + 128 * 16);
     }
 
     fn push_scale_only_modulate(
@@ -2757,7 +2793,7 @@ mod tests {
                         && let Some(d) = node.inputs.first().and_then(|&v| graph.value_desc(v))
                         && let Ok(n) = d.numel()
                         && let Some((_, need)) =
-                            act_quant_layout(n / (*in_features).max(1), *in_features)
+                            act_quant_layout(WeightEncoding::Int8, n / (*in_features).max(1), *in_features)
                     {
                         return Ok(need);
                     }
@@ -2774,8 +2810,8 @@ mod tests {
                 .sum()
         };
 
-        let (_, need_h) = act_quant_layout(ROWS, H).expect("act_quant_layout(ROWS, H)");
-        let (_, need_inner) = act_quant_layout(ROWS, INNER).expect("act_quant_layout(ROWS, INNER)");
+        let (_, need_h) = act_quant_layout(WeightEncoding::Int8, ROWS, H).expect("act_quant_layout(WeightEncoding::Int8, ROWS, H)");
+        let (_, need_inner) = act_quant_layout(WeightEncoding::Int8, ROWS, INNER).expect("act_quant_layout(WeightEncoding::Int8, ROWS, INNER)");
         assert!(need_inner > need_h);
 
         // 1. Uncapped (5090-like): FullResident with exact `need_h` (NOT inflated to `need_inner`).

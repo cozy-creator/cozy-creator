@@ -125,9 +125,16 @@ fn workspace(g: &OpGraph, node: &OpNode) -> u64 {
             2 * part(t * k * 4) + part(experts * k * 4) + 2 * part(t * experts * 4) + part(picked * 4)
                 + 2 * part(picked * hidden * 4) + part(picked * k * 4) + stage(*k).max(stage(*hidden))
         }
-        OpKind::DeltaNet { num_k_heads, num_v_heads, head_dim, .. } if desc(0).dtype != DType::F32 => {
+        OpKind::DeltaNet { num_k_heads, num_v_heads, head_dim, .. } => {
             let t = desc(0).shape[1];
-            2 * part(t * num_k_heads * head_dim * 4) + 2 * part(t * num_v_heads * head_dim * 4) + 2 * part(t * num_v_heads * 4)
+            let qk = part(t * num_k_heads * head_dim * 4);
+            let v = part(t * num_v_heads * head_dim * 4);
+            let gb = part(t * num_v_heads * 4);
+            (if desc(0).dtype != DType::F32 { qk } else { 0 })
+                + (if desc(1).dtype != DType::F32 { qk } else { 0 })
+                + (if desc(2).dtype != DType::F32 { 2 * v } else { 0 })
+                + (if desc(3).dtype != DType::F32 { gb } else { 0 })
+                + (if desc(4).dtype != DType::F32 { gb } else { 0 })
         }
         _ => 0,
     }

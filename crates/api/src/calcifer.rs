@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{Digest, RunId};
 
+pub mod goes;
 mod heard;
 pub use heard::{Heard, News};
 pub mod inspect;
@@ -45,7 +46,7 @@ pub enum Kind {
 }
 
 /// Where a run goes: `local`, a machine's name, `any`, or `new:<sku>`, a new rental of that card.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
 #[serde(from = "String", into = "String")]
 pub enum On {
@@ -97,6 +98,9 @@ pub struct SubmitRun {
     /// How its prompt was asked, where `spec` doesn't say.
     #[serde(default, skip_serializing_if = "AskedPrompt::is_empty")]
     pub prompt: AskedPrompt,
+    /// It's longer than its model makes in one go: `spec` is its first, and these are all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes: Option<Box<goes::Goes>>,
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent, and its price. `null` for a run that rents nothing: one Calcifer carries out itself.
@@ -227,6 +231,13 @@ pub struct RunRequest {
     /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
     #[serde(skip)]
     pub plain: bool,
+    /// The same, of what Calcifer asks for by itself: `machine::RunSpec::downloads` of the render it's for.
+    #[serde(skip)]
+    pub downloads: crate::machine::Allowed,
+    /// Calcifer's own to say: nobody pressed anything for it. It goes only to a machine that can run it and has its model, as nobody's told
+    /// of a download.
+    #[serde(skip)]
+    pub ahead: bool,
     /// Calcifer's own to say: `Interactive` where someone waits for the answer (a chat, Enhance, a caption, a routed prompt).
     #[serde(skip)]
     pub priority: crate::machine::Priority,
@@ -562,6 +573,11 @@ pub struct Run {
 }
 
 impl Run {
+    /// Whether it's a shot that ended before all of it was made (`goes`).
+    pub fn short(&self) -> bool {
+        self.warnings.iter().any(|warning| warning.code == goes::SHORT)
+    }
+
     /// What a reader outside an encrypted project may know of one of its runs (cl-1242, the release coordinator's ruling): that it
     /// is there, its id and number, its kind, its machine, its state and times, and how many steps it has gone. Nothing its project
     /// wrote or chose: not its project's name, nor its key (`KEY-N` is made from that name), its tool, its stage, its outputs or their
@@ -718,11 +734,14 @@ pub struct AskedPrompt {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, serde_json::Value>,
+    /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
 }
 
 impl AskedPrompt {
     pub fn is_empty(&self) -> bool {
-        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty()
+        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty() && self.shot.is_none()
     }
 }
 
@@ -814,6 +833,10 @@ pub struct OutputItem {
     /// Where Calcifer serves those bytes once they landed, an API path; a folder's is its tree document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+    /// files are readable only while it's open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// A picture's or video's size, measured as this revision landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -1015,6 +1038,12 @@ pub struct Progress {
     /// installs first: its box and row say it waits and link there, and show no bytes of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+    /// terminal. The page's rows say each download's own.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fetched: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub to_fetch: u64,
 }
 
 impl Progress {
@@ -1562,7 +1591,7 @@ pub struct Machine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
-    /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
+    /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it; `key_lost`: one whose key is gone).
     /// It takes no work; a rental is released, by itself or by the computer that ordered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<crate::machine::Broken>,
@@ -1580,7 +1609,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
+    /// How far a booting rental is, for people; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.
@@ -1637,6 +1666,21 @@ pub struct Machine {
     /// hold is what was asked, this what it runs (cl-1196).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unheld: Option<String>,
+    /// On `local`, while its machine doesn't run: its disk is full (cl-1857).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_full: Option<DiskFull>,
+    /// What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<Operation>,
+}
+
+/// This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
+/// (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiskFull {
+    pub line: String,
+    pub models: Vec<project::Removable>,
 }
 
 /// A dev home's rental and the open RC's newest builds (cl-922).
@@ -1672,6 +1716,9 @@ pub fn clock(ms: i64) -> String {
 pub struct Attempt {
     pub number: u32,
     pub state: String,
+    /// The phase of its boot and what it's at, in the Hub's words: `runtime: machine: rc-autoupdate`. `Machine::boot` says it for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1770,6 +1817,12 @@ pub struct MachineStatus {
     /// What a download may take there: free past the reserve, with what its store could free (`machine::Disk::room`, cl-1175).
     #[serde(default)]
     pub disk_room_bytes: u64,
+    /// What a download leaves free there (`machine::Disk::reserve_bytes`): 50 GB on a person's own computer (cl-1762).
+    #[serde(default)]
+    pub disk_leaves_bytes: u64,
+    /// The most that models may take there, as its person set it (`machine.models_budget`); 0: not set.
+    #[serde(default)]
+    pub disk_budget_bytes: u64,
     /// The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
     /// has room.
     #[serde(default)]
@@ -1786,6 +1839,9 @@ pub struct MachineStatus {
     /// What it does for this controller's runs besides their own work, each once however many wait on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<Operation>,
+    /// What it did that took a moment and is over, newest first: a model removed for another (cl-1762).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finished: Vec<Operation>,
     /// When its GPUs are free of the runs it holds, on this computer's clock to 10 s, as placement's quotes count them
     /// (`api::estimate::busy_ms`, cl-1107); none: none holds or waits for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1863,21 +1919,99 @@ impl MachineStatus {
     }
 }
 
-/// Weights arriving or a package's environment built on a machine (`machine::Operation`), and the runs waiting on it.
+/// What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    /// A model arrives on a machine.
+    Download,
+    /// A package is installed on a machine.
+    Install,
+    /// A model went by itself to make room for another: over at once, so it's in `MachineStatus::finished`, and its `bytes_done` were freed.
+    Remove,
+    /// A machine cleared old results and caches by itself: over at once, as `Remove`, and only the last one is said.
+    Clear,
+    /// A run's result comes here from its machine, once the run has ended.
+    Result,
+    /// Files go to a machine ahead of the run that will read them.
+    Send,
+    Encrypt,
+    Decrypt,
+    /// An encrypted project and its copy on another computer are brought in step, or the copy comes here.
+    Sync,
+    /// A package goes to the Hub.
+    Publish,
+    /// This computer's Cozy.
+    Update,
+    /// A file comes into a project, from a link or the Hub.
+    Import,
+    /// An Edit's film is put together on this computer.
+    Edit,
+    /// A dataset comes to this computer's store from the Hub.
+    DatasetPull,
+    /// A dataset's files go to the Hub.
+    DatasetPush,
+    /// What a newer machine or Cozy does and this one has no word for.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl OperationKind {
+    /// A machine's own word for it (`machine::Operation::kind`).
+    pub fn of(kind: &str) -> Self {
+        match kind {
+            "download" => Self::Download,
+            "install" => Self::Install,
+            "remove" => Self::Remove,
+            "clear" => Self::Clear,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for OperationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Download => "download",
+            Self::Install => "install",
+            Self::Remove => "removal",
+            Self::Clear => "clearing",
+            Self::Result => "result",
+            Self::Send => "upload",
+            Self::Encrypt => "encryption",
+            Self::Decrypt => "decryption",
+            Self::Sync => "sync",
+            Self::Publish => "publication",
+            Self::Update => "update",
+            Self::Import => "import",
+            Self::Edit => "edit",
+            Self::DatasetPull => "dataset_pull",
+            Self::DatasetPush => "dataset_push",
+            Self::Other => "operation",
+        })
+    }
+}
+
+/// One thing that takes a while, a disk or a network: what a machine does (`machine::Operation`), with the runs waiting on it, or what
+/// Calcifer does itself.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Operation {
     /// The same for as long as it lasts.
     pub id: String,
-    /// `download` or `install`.
-    pub kind: String,
-    /// The model's repository (or provider source), or the package.
+    pub kind: OperationKind,
+    /// The model's repository (or provider source), the package, or what else it's about; empty: this reader may not know.
     pub subject: String,
     /// A download's release and components (none: the whole checkpoint), as its machine says: the download row says them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// Of a model that was removed: which lane of its release went, and comes again if it's wanted back.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lane: String,
     /// Where it is, in words.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stage: String,
@@ -1895,7 +2029,19 @@ pub struct Operation {
     /// The seconds its bytes still take at that rate, as its machine says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_s: Option<i64>,
+    /// How much of it is done, 0 to 1, where that's not said in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
     pub started_at_ms: i64,
+    /// When it was over (`MachineStatus::finished`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    /// When a run last read the model that was removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_ms: Option<i64>,
+    /// It can be stopped (`DELETE /v1/operations/{id}`). One that runs wait on ends with them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops: bool,
     /// The runs waiting on it, by number: this computer's own runs, or those of `project`.
     #[serde(default)]
     pub runs: Vec<u64>,
@@ -2016,6 +2162,10 @@ pub struct Gpu {
 }
 
 fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -2910,13 +3060,10 @@ pub struct ConfigSetResponse {
     pub applied_live: bool,
 }
 
-/// `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+/// `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Settings {
-    /// Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
-    /// outputs or names, and nothing that says who ran it (cl-1006).
-    pub send_performance_data: bool,
     /// Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
     #[serde(default)]
     pub dev: bool,

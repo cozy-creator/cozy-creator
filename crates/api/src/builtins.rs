@@ -52,6 +52,8 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/birefnet",
     "_/character",
     "_/flux.3-klein",
+    "_/ideogram-4-6",
+    "_/ltx-2.5",
     "_/qwen-image-2",
     "_/minimax-h3",
     "_/orbit",
@@ -135,15 +137,13 @@ const REMOVED: &[Removed] = &[
     gone("_/hunyuan-image-3", &[], "HunyuanImage 3.0", None),
     gone("_/hy-nomas", &[], "Hy-Nomas", None),
     gone("_/ideogram-4", &[], "Ideogram 4", None),
-    gone("_/ideogram-4-6", &[], "Ideogram 4.6", None),
     gone("_/kandinsky-6", &["_/kandinsky-6.0"], "Kandinsky 6.0", None),
     gone("_/krea-2", &[], "Krea 2", None),
-    gone("_/ltx-2.5", &[], "LTX-2.5", None),
     gone("_/minimax-h3-tools", &[], "MiniMax H3 Tools", None),
     gone("_/moss-image", &[], "MOSS-Image", None),
     gone("_/pan2", &[], "Pan2", None),
     gone("_/qwen-image", &[], "Qwen-Image", Some("qwen-image-2/image")),
-    gone("_/qwen3.6", &[], "Qwen3.6", None),
+    gone("_/qwen3.6", &[], "Qwen3.6", Some("qwen3/write")),
     gone("_/rmbg-3", &["_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
     gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
     gone("_/upscale-models", &["_/upscale-dat2"], "DAT2", Some("seedvr2/upscale_image")),
@@ -377,6 +377,23 @@ type SchemaHashes = BTreeMap<(String, String), String>;
 static BUILT_IN: OnceLock<fn() -> Vec<(String, String, String)>> = OnceLock::new();
 static RUNTIME_SCHEMA_HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
 
+/// What a built-in package answers to `(package, function, attention kernel, request)` before its weights and the request's files are
+/// there: the words it refuses with.
+pub type Asked = fn(&str, &str, &str, &serde_json::Value) -> Option<String>;
+
+static ASKED: OnceLock<Asked> = OnceLock::new();
+
+/// Who asks the packages built into this program ([`refuses`]).
+pub fn asked_through(ask: Asked) {
+    let _ = ASKED.set(ask);
+}
+
+/// Why the built-in `package` doesn't take this request, in the words its worker would use once everything is downloaded. None: it
+/// takes it, knows nothing yet, or nobody here can ask it.
+pub fn refuses(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value) -> Option<String> {
+    ASKED.get().and_then(|ask| ask(find(package)?.package, function, attention_kernel, request))
+}
+
 /// Where the hashes of the runtime built into this program come from: read at the first look-up, since building its registry takes
 /// tens of milliseconds and most commands look none up.
 pub fn schema_hashes_from(built_in: fn() -> Vec<(String, String, String)>) {
@@ -604,6 +621,16 @@ pub fn find(package: &str) -> Option<&'static BuiltinPackage> {
     BUILTINS.iter().find(|builtin| std::iter::once(&builtin.package).chain(builtin.aliases).any(|name| same_name(name, &needle)))
 }
 
+/// Whether Cozy removes `model` (`org/name`, in any release) from a person's own computer only when they say so, whatever it came for:
+/// what Qwen4 and MiniMax H3's video and image tools read (cl-1762; Paul, 2026-12-26: "we're almost always going to want qwen-4 on
+/// their hard drive, along with minimax h3 video and image").
+pub fn stays(model: &str) -> bool {
+    ["_/qwen4", "_/minimax-h3", "_/minimax-h3-image"].into_iter().filter_map(find)
+        .flat_map(|builtin| builtin.spec.entrypoints.iter().flat_map(|spec| spec.slots.unwrap_or(builtin.spec.slots)))
+        .filter_map(|slot| slot.default_ref)
+        .any(|held| held.split('@').next().is_some_and(|held| held.eq_ignore_ascii_case(model)))
+}
+
 /// Look up a built-in package by its `executor_api::Start.application` entrypoint (`flux_2:app`,
 /// `h3:app`, `orbit:app`). Only matches `module:attribute` strings so synthetic test labels do not
 /// accidentally override explicit schema defaults.
@@ -748,17 +775,17 @@ mod tests {
         for name in ["sdxl", "_/sdxl", "SDXL/image", "_/sdxl/image@0.13.2", "stable-diffusion-xl/upscale"] {
             assert_eq!(removed(name).map(|model| model.title), Some("SDXL"), "{name}");
         }
-        for (name, title) in [("ltx25", "LTX-2.5"), ("flux2_klein/image", "FLUX.2 Klein"), ("Qwen_Image/image", "Qwen-Image"), ("ideogram-46", "Ideogram 4.6")] {
+        for (name, title) in [("flux2_klein/image", "FLUX.2 Klein"), ("Qwen_Image/image", "Qwen-Image")] {
             assert_eq!(removed(name).map(|model| model.title), Some(title), "{name}");
         }
-        for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "qwen3.5/ask", ""] {
+        for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "ideogram-4-6/image", "qwen3.5/ask", ""] {
             assert_eq!(removed(name), None, "{name}");
         }
     }
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 14);
+        assert_eq!(BUILTINS.len(), 16);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -898,6 +925,9 @@ mod tests {
         check_default("flux.3-klein", "image", serde_json::json!(4));
         check_default("flux.3-klein", "upscale", serde_json::json!(4));
 
+        check_default("ideogram-4-6", "generate", serde_json::Value::Null);
+        check_default("ideogram-4-6", "image", serde_json::json!(4));
+
         check_default("p-h3-image", "generate", serde_json::Value::Null);
         check_default("p-h3-image", "upscale", serde_json::json!(8));
 
@@ -941,6 +971,7 @@ mod tests {
         for (pkg, eps) in [
             ("qwen-image-2", &["generate", "generate_turbo", "image"][..]),
             ("flux.3-klein", &["generate", "generate_turbo", "image"][..]),
+            ("ideogram-4-6", &["generate", "image"][..]),
             ("minimax-h3-image", &["generate"][..]),
             ("p-h3-image", &["generate"][..]),
         ] {
@@ -1056,9 +1087,12 @@ mod tests {
         }
         for (pkg, expected_lanes) in [
             ("flux.3-klein", &["fp8", "int8", "nvfp4", "w4a8"][..]),
-            ("qwen-image-2", &["int8", "svdq-nvfp4", "w4a8"][..]),
+            ("ideogram-4-6", &["fp8", "int8"][..]),
+            ("qwen-image-2", &["int8", "w4a8"][..]),
             ("p-h3-image", &["fp8", "int8", "nvfp4"][..]),
             ("minimax-h3", &["bf16", "fp8", "int8", "nvfp4"][..]),
+            ("seedvr2", &["fp8", "int8"][..]),
+            ("relayvsr", &["fp8", "int8"][..]),
         ] {
             let doc = find(pkg).expect("strassen builtin").interface_value();
             let lanes: HashSet<&str> = doc["recipes"]
@@ -1345,7 +1379,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 14);
+        assert_eq!(actual_servable.len(), 16);
 
         for target in [
             "_/birefnet",
@@ -1361,6 +1395,11 @@ mod tests {
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",
+            "_/ideogram-4-6",
+            "ideogram-4-6/image",
+            "ideogram-4.6/generate",
+            "_/ltx-2.5",
+            "ltx-2.5/generate",
             "_/qwen-image-2",
             "qwen-image-2/image",
             "_/minimax-h3",

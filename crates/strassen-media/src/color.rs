@@ -8,6 +8,12 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+/// The least alpha that counts as the subject, so the faint fringe a cut-out leaves doesn't pull its colors. 1 where nothing reaches it.
+fn least_alpha(mask: &[u8]) -> u8 {
+    const SUBJECT: u8 = 16;
+    if mask.iter().any(|&a| a >= SUBJECT) { SUBJECT } else { 1 }
+}
+
 /// Color correction method matching upstream `Correction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,9 +94,39 @@ fn low_pass_channel(src: &[f32], h: usize, w: usize) -> Vec<f32> {
     cur
 }
 
-fn wavelet_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
+fn wavelet_frame_masked(
+    restored: &[f32],
+    source: &[f32],
+    h: usize,
+    w: usize,
+    alpha_mask: Option<&[u8]>,
+) -> Vec<f32> {
     let hw = h * w;
     let mut out = vec![0.0_f32; 3 * hw];
+    if let Some(mask) = alpha_mask {
+        let least = least_alpha(mask);
+        let m_f32: Vec<f32> = mask.iter().map(|&a| if a >= least { 1.0 } else { 0.0 }).collect();
+        let m_low = low_pass_channel(&m_f32, h, w);
+        out.par_chunks_mut(hw).enumerate().for_each(|(c, dst)| {
+            let r_ch = &restored[c * hw..(c + 1) * hw];
+            let s_ch = &source[c * hw..(c + 1) * hw];
+            let r_m: Vec<f32> = r_ch.iter().zip(&m_f32).map(|(&v, &m)| v * m).collect();
+            let s_m: Vec<f32> = s_ch.iter().zip(&m_f32).map(|(&v, &m)| v * m).collect();
+            let r_low = low_pass_channel(&r_m, h, w);
+            let s_low = low_pass_channel(&s_m, h, w);
+            for i in 0..hw {
+                if mask[i] >= least {
+                    let denom = m_low[i].max(1e-6);
+                    let rl = r_low[i] / denom;
+                    let sl = s_low[i] / denom;
+                    dst[i] = (r_ch[i] - rl + sl).clamp(-1.0, 1.0);
+                } else {
+                    dst[i] = r_ch[i].clamp(-1.0, 1.0);
+                }
+            }
+        });
+        return out;
+    }
     out.par_chunks_mut(hw).enumerate().for_each(|(c, dst)| {
         let r_ch = &restored[c * hw..(c + 1) * hw];
         let s_ch = &source[c * hw..(c + 1) * hw];
@@ -247,11 +283,34 @@ fn quantile_resample(values: &[f32], reference: &[f32]) -> Vec<f32> {
     matched
 }
 
-fn lab_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
+fn lab_frame_masked(
+    restored: &[f32],
+    source: &[f32],
+    h: usize,
+    w: usize,
+    alpha_mask: Option<&[u8]>,
+    active_idx: Option<&[usize]>,
+) -> Vec<f32> {
     let hw = h * w;
-    let wav = wavelet_frame(restored, source, h, w);
-    let [mut l_c, a_c, b_c] = to_lab(&wav, hw);
+    let wav = wavelet_frame_masked(restored, source, h, w, alpha_mask);
+    let [mut l_c, mut a_c, mut b_c] = to_lab(&wav, hw);
     let [l_s, a_s, b_s] = to_lab(source, hw);
+    if let Some(indices) = active_idx {
+        let gather = |plane: &[f32]| -> Vec<f32> { indices.iter().map(|&i| plane[i]).collect() };
+        let (l_cf, l_sf) = (gather(&l_c), gather(&l_s));
+        let (a_cf, a_sf) = (gather(&a_c), gather(&a_s));
+        let (b_cf, b_sf) = (gather(&b_c), gather(&b_s));
+        let (l_m, (a_m, b_m)) = rayon::join(
+            || quantile_match(&l_cf, &l_sf),
+            || rayon::join(|| quantile_match(&a_cf, &a_sf), || quantile_match(&b_cf, &b_sf)),
+        );
+        for (k, &i) in indices.iter().enumerate() {
+            l_c[i] = 0.8 * l_c[i] + 0.2 * l_m[k];
+            a_c[i] = a_m[k];
+            b_c[i] = b_m[k];
+        }
+        return from_lab(&[l_c, a_c, b_c], hw);
+    }
     let (l_m, (a_m, b_m)) = rayon::join(
         || quantile_match(&l_c, &l_s),
         || rayon::join(|| quantile_match(&a_c, &a_s), || quantile_match(&b_c, &b_s)),
@@ -262,16 +321,40 @@ fn lab_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
     from_lab(&[l_c, a_m, b_m], hw)
 }
 
-fn adain_frame(restored: &[f32], source: &[f32], hw: usize) -> Vec<f32> {
+fn adain_frame_masked(
+    restored: &[f32],
+    source: &[f32],
+    hw: usize,
+    active_idx: Option<&[usize]>,
+) -> Vec<f32> {
     let mut out = vec![0.0_f32; 3 * hw];
-    let denom = (hw.saturating_sub(1)).max(1) as f64;
+    let n = active_idx.map_or(hw, <[usize]>::len);
+    let n_f = n.max(1) as f64;
+    let denom = n.saturating_sub(1).max(1) as f64;
     for c in 0..3 {
         let r = &restored[c * hw..(c + 1) * hw];
         let s = &source[c * hw..(c + 1) * hw];
-        let r_mean = r.iter().map(|&v| f64::from(v)).sum::<f64>() / hw.max(1) as f64;
-        let s_mean = s.iter().map(|&v| f64::from(v)).sum::<f64>() / hw.max(1) as f64;
-        let r_var = r.iter().map(|&v| (f64::from(v) - r_mean).powi(2)).sum::<f64>() / denom;
-        let s_var = s.iter().map(|&v| (f64::from(v) - s_mean).powi(2)).sum::<f64>() / denom;
+        let (r_mean, s_mean, r_var, s_var) = if let Some(indices) = active_idx {
+            let rm = indices.iter().map(|&i| f64::from(r[i])).sum::<f64>() / n_f;
+            let sm = indices.iter().map(|&i| f64::from(s[i])).sum::<f64>() / n_f;
+            let rv = indices
+                .iter()
+                .map(|&i| (f64::from(r[i]) - rm).powi(2))
+                .sum::<f64>()
+                / denom;
+            let sv = indices
+                .iter()
+                .map(|&i| (f64::from(s[i]) - sm).powi(2))
+                .sum::<f64>()
+                / denom;
+            (rm, sm, rv, sv)
+        } else {
+            let rm = r.iter().map(|&v| f64::from(v)).sum::<f64>() / n_f;
+            let sm = s.iter().map(|&v| f64::from(v)).sum::<f64>() / n_f;
+            let rv = r.iter().map(|&v| (f64::from(v) - rm).powi(2)).sum::<f64>() / denom;
+            let sv = s.iter().map(|&v| (f64::from(v) - sm).powi(2)).sum::<f64>() / denom;
+            (rm, sm, rv, sv)
+        };
         let scale = ((s_var + 1e-5).sqrt() / (r_var + 1e-5).sqrt()) as f32;
         let rm = r_mean as f32;
         let sm = s_mean as f32;
@@ -335,7 +418,12 @@ fn from_hsv(hsv: &[Vec<f32>; 3], hw: usize) -> Vec<f32> {
     out
 }
 
-fn hsv_frame(restored: &[f32], source: &[f32], hw: usize) -> Vec<f32> {
+fn hsv_frame_masked(
+    restored: &[f32],
+    source: &[f32],
+    hw: usize,
+    active_idx: Option<&[usize]>,
+) -> Vec<f32> {
     let [h_c, s_c, v_c] = to_hsv(restored, hw);
     let [h_s, s_s, _] = to_hsv(source, hw);
     let mut matched = s_c.clone();
@@ -343,11 +431,25 @@ fn hsv_frame(restored: &[f32], source: &[f32], hw: usize) -> Vec<f32> {
         let low = bin as f32 / 12.0;
         let high = (bin + 1) as f32 / 12.0;
         let in_bin = |h: f32| (h >= low && h < high) || (bin == 0 && h >= 11.0 / 12.0);
-        let mine_idx: Vec<usize> = (0..hw).filter(|&i| in_bin(h_c[i])).collect();
-        let their_vals: Vec<f32> = (0..hw)
-            .filter(|&i| in_bin(h_s[i]))
-            .map(|i| s_s[i])
-            .collect();
+        let (mine_idx, their_vals): (Vec<usize>, Vec<f32>) = if let Some(indices) = active_idx {
+            (
+                indices.iter().copied().filter(|&i| in_bin(h_c[i])).collect(),
+                indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| in_bin(h_s[i]))
+                    .map(|i| s_s[i])
+                    .collect(),
+            )
+        } else {
+            (
+                (0..hw).filter(|&i| in_bin(h_c[i])).collect(),
+                (0..hw)
+                    .filter(|&i| in_bin(h_s[i]))
+                    .map(|i| s_s[i])
+                    .collect(),
+            )
+        };
         if mine_idx.len() > 100 && their_vals.len() > 100 {
             let mine_vals: Vec<f32> = mine_idx.iter().map(|&i| s_c[i]).collect();
             let res = quantile_resample(&mine_vals, &their_vals);
@@ -359,10 +461,17 @@ fn hsv_frame(restored: &[f32], source: &[f32], hw: usize) -> Vec<f32> {
     from_hsv(&[h_c, matched, v_c], hw)
 }
 
-fn wavelet_adaptive_frame(restored: &[f32], source: &[f32], h: usize, w: usize) -> Vec<f32> {
+fn wavelet_adaptive_frame_masked(
+    restored: &[f32],
+    source: &[f32],
+    h: usize,
+    w: usize,
+    alpha_mask: Option<&[u8]>,
+    active_idx: Option<&[usize]>,
+) -> Vec<f32> {
     let hw = h * w;
-    let base = wavelet_frame(restored, source, h, w);
-    let saturated = hsv_frame(restored, source, hw);
+    let base = wavelet_frame_masked(restored, source, h, w, alpha_mask);
+    let saturated = hsv_frame_masked(restored, source, hw, active_idx);
     let ref_sat = to_hsv(source, hw)[1].clone();
     let res_sat = to_hsv(restored, hw)[1].clone();
     let base_sat = to_hsv(&base, hw)[1].clone();
@@ -390,20 +499,52 @@ pub fn correct_frame_chw_f32(
     width: usize,
     method: ColorCorrection,
 ) -> Vec<f32> {
+    correct_frame_chw_f32_masked(restored, source, height, width, method, None)
+}
+
+/// Apply `method` color matching to planar `[3, H, W]` `f32` frames in `[-1.0, 1.0]`, computing
+/// global distribution statistics (Lab quantiles, AdaIN mean/variance, HSV hue-bin saturation)
+/// strictly over the subject's pixels (`least_alpha`) when an RGBA alpha plane is provided.
+pub fn correct_frame_chw_f32_masked(
+    restored: &[f32],
+    source: &[f32],
+    height: usize,
+    width: usize,
+    method: ColorCorrection,
+    alpha_mask: Option<&[u8]>,
+) -> Vec<f32> {
     if height == 0 || width == 0 {
         return Vec::new();
     }
     let hw = height * width;
     debug_assert_eq!(restored.len(), 3 * hw);
     debug_assert_eq!(source.len(), 3 * hw);
+    let active_storage: Option<Vec<usize>> = alpha_mask.and_then(|mask| {
+        if mask.len() != hw {
+            return None;
+        }
+        let least = least_alpha(mask);
+        let idxs: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &a)| (a >= least).then_some(i))
+            .collect();
+        if idxs.is_empty() || idxs.len() == hw {
+            None
+        } else {
+            Some(idxs)
+        }
+    });
+    let active = active_storage.as_deref();
+    let eff_mask = active.is_some().then_some(alpha_mask).flatten();
     match method {
         ColorCorrection::None => restored.to_vec(),
-        ColorCorrection::Wavelet => wavelet_frame(restored, source, height, width),
-        ColorCorrection::Lab => lab_frame(restored, source, height, width),
-        ColorCorrection::Adain => adain_frame(restored, source, hw),
-        ColorCorrection::Hsv => hsv_frame(restored, source, hw),
+        ColorCorrection::Wavelet => wavelet_frame_masked(restored, source, height, width, eff_mask),
+        ColorCorrection::Lab => lab_frame_masked(restored, source, height, width, eff_mask, active),
+        ColorCorrection::Adain => adain_frame_masked(restored, source, hw, active),
+        ColorCorrection::Hsv => hsv_frame_masked(restored, source, hw, active),
         ColorCorrection::WaveletAdaptive => {
-            wavelet_adaptive_frame(restored, source, height, width)
+            wavelet_adaptive_frame_masked(restored, source, height, width, eff_mask, active)
         }
     }
 }
@@ -512,5 +653,113 @@ mod tests {
                 assert_eq!(back[c * hw + i].to_bits(), alone_back[c].to_bits(), "pixel {i} channel {c}");
             }
         }
+    }
+
+    #[test]
+    fn masked_color_correction_ignores_transparent_background_statistics() {
+        let (h, w) = (16usize, 16usize);
+        let hw = h * w;
+        let mut mask = vec![0u8; hw];
+        let mut source = vec![-1.0_f32; 3 * hw];
+        let mut restored = vec![-1.0_f32; 3 * hw];
+        // Small bright warm subject (25% of canvas) surrounded by 75% transparent pixels with
+        // mismatched restored vs source background colors.
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if (4..12).contains(&y) && (4..12).contains(&x) {
+                    mask[i] = 255;
+                    let grad = ((y - 4) * 8 + (x - 4)) as f32 / 64.0;
+                    source[i] = 0.5 + 0.3 * grad;
+                    source[hw + i] = 0.3 + 0.2 * grad;
+                    source[2 * hw + i] = 0.1 + 0.1 * grad;
+                    // Restored subject has exact same distribution, shifted slightly in red.
+                    restored[i] = 0.4 + 0.3 * grad;
+                    restored[hw + i] = 0.3 + 0.2 * grad;
+                    restored[2 * hw + i] = 0.1 + 0.1 * grad;
+                } else {
+                    // Transparent background differs wildly between source (black) and restored (cyan).
+                    source[i] = -1.0;
+                    source[hw + i] = -1.0;
+                    source[2 * hw + i] = -1.0;
+                    restored[i] = -1.0;
+                    restored[hw + i] = 0.8;
+                    restored[2 * hw + i] = 0.8;
+                }
+            }
+        }
+
+        // Masked AdaIN must match foreground mean exactly without being pulled down by transparent pixels.
+        let adain_masked =
+            correct_frame_chw_f32_masked(&restored, &source, h, w, ColorCorrection::Adain, Some(&mask));
+        let adain_unmasked =
+            correct_frame_chw_f32(&restored, &source, h, w, ColorCorrection::Adain);
+        let fg_mean = |buf: &[f32], ch: usize| -> f64 {
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for i in 0..hw {
+                if mask[i] > 0 {
+                    sum += f64::from(buf[ch * hw + i]);
+                    cnt += 1;
+                }
+            }
+            sum / cnt as f64
+        };
+        let src_g = fg_mean(&source, 1);
+        let masked_g = fg_mean(&adain_masked, 1);
+        let unmasked_g = fg_mean(&adain_unmasked, 1);
+        assert!(
+            (masked_g - src_g).abs() < 1e-4,
+            "masked AdaIN fg green mean drifted: got {masked_g} vs {src_g}"
+        );
+        assert!(
+            (unmasked_g - src_g).abs() > 0.2,
+            "expected unmasked AdaIN to be distorted by transparent bg, got {unmasked_g} vs {src_g}"
+        );
+
+        // Masked Lab quantile matching must also stay clean over foreground pixels.
+        let lab_masked =
+            correct_frame_chw_f32_masked(&restored, &source, h, w, ColorCorrection::Lab, Some(&mask));
+        let lab_unmasked = correct_frame_chw_f32(&restored, &source, h, w, ColorCorrection::Lab);
+        let masked_lab_g = fg_mean(&lab_masked, 1);
+        let unmasked_lab_g = fg_mean(&lab_unmasked, 1);
+        assert!(
+            (masked_lab_g - src_g).abs() < (unmasked_lab_g - src_g).abs(),
+            "masked Lab ({masked_lab_g}) should stay closer to source fg ({src_g}) than unmasked Lab ({unmasked_lab_g})"
+        );
+    }
+
+    #[test]
+    fn masked_color_correction_excludes_low_alpha_ringing_fringe() {
+        let (h, w) = (16usize, 16usize);
+        let hw = h * w;
+        let mut mask = vec![0u8; hw];
+        let mut source = vec![0.0_f32; 3 * hw];
+        let mut restored = vec![0.0_f32; 3 * hw];
+        for i in 0..hw {
+            if i < hw / 4 {
+                // True opaque foreground (warm positive values).
+                mask[i] = 255;
+                for c in 0..3 {
+                    source[c * hw + i] = 0.5;
+                    restored[c * hw + i] = 0.4;
+                }
+            } else {
+                // Low-alpha ringing fringe (`a == 6 < 16`) with mismatched dark colors.
+                mask[i] = 6;
+                for c in 0..3 {
+                    source[c * hw + i] = -1.0;
+                    restored[c * hw + i] = 0.9;
+                }
+            }
+        }
+        let adain =
+            correct_frame_chw_f32_masked(&restored, &source, h, w, ColorCorrection::Adain, Some(&mask));
+        // Foreground pixels must match foreground source mean (0.5), unaffected by `a == 6` fringe.
+        assert!(
+            (adain[0] - 0.5).abs() < 1e-4,
+            "a==6 ringing fringe contaminated masked AdaIN: got {} vs 0.5",
+            adain[0]
+        );
     }
 }

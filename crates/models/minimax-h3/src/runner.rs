@@ -9,22 +9,25 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionBackend, AttentionPolicy, has_outlier_key_gain};
-use strassen::author::{
-    BiasMode, CheckpointWeightStore, ProbeWeightResolver, derive_manifest_from_graphs,
-};
+use strassen::adapter::{AttentionBackend, AttentionPolicy};
+use strassen::author::{BiasMode, CheckpointWeightStore};
+#[cfg(test)]
+use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::exec::WeightEncoding;
-use strassen::exec::ulysses::UlyssesRankConfig;
+use strassen::exec::ulysses::{UlyssesRankConfig, UlyssesRowShardPlan};
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
+pub use strassen_model::canonical_f32_bits;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
+use crate::plates::H3AdalnCurveStack;
 use crate::ref2va::Ref2VaPackedPlan;
-pub use crate::video_io::canonical_f32_bits;
-use crate::video_io::UlyssesRowShardPlan;
+#[cfg(test)]
+use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, MinimaxH3Modulation};
 use crate::{
-    H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
-    MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
+    H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error, Result, build_h3_rope_tables,
+    timestep_sinusoidal_f32,
 };
 
 #[inline]
@@ -62,53 +65,19 @@ pub fn detect_outlier_key_blocks(
     slot: &str,
     num_layers: usize,
 ) -> Vec<bool> {
-    (0..num_layers)
-        .map(|i| {
-            let key = format!("transformer_blocks.{i}.attn.norm_k.weight");
-            store
-                .read_f32(slot, &key)
-                .ok()
-                .is_some_and(|vals| has_outlier_key_gain(&vals))
-        })
-        .collect()
-}
-
-#[inline]
-fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
-    if ops.dtype(v)? != target {
-        ops.cast(v, target)
-    } else {
-        Ok(v)
+    let mut flags = vec![false; num_layers];
+    for idx in strassen_model::detect_outlier_qk_norm_layers(
+        store,
+        slot,
+        "transformer_blocks",
+        "attn",
+        num_layers,
+        &["norm_k"],
+        false,
+    ) {
+        flags[idx] = true;
     }
-}
-
-/// Apply `ops.linear` / `ops.linear_bias` casting `x` to match the stored dense weight dtype
-/// when a checkpoint stores boundary projections (`proj_in`, `proj_out`, `audio_proj_*`,
-/// `pdd_proj_out.*`) in strict `F32` while internal blocks run in `BF16`.
-pub fn linear_auto_cast<'g>(
-    ops: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    out_features: usize,
-    bias_mode: BiasMode,
-) -> AuthorResult<Value<'g>> {
-    let x_dt = ops.dtype(x)?;
-    let w_dt = match ops.weight_encoding(&format!("{name}.weight"))? {
-        WeightEncoding::F32 => DType::F32,
-        WeightEncoding::Bf16 => DType::Bf16,
-        WeightEncoding::F16 => DType::Fp16,
-        _ => x_dt,
-    };
-    let x_in = if x_dt != w_dt {
-        ops.cast(x, w_dt)?
-    } else {
-        x
-    };
-    match bias_mode {
-        BiasMode::None => ops.linear(name, x_in, out_features),
-        BiasMode::Required => ops.linear_bias(name, x_in, out_features),
-        BiasMode::Optional => ops.linear_opt_bias(name, x_in, out_features),
-    }
+    flags
 }
 
 /// Apply a dynamic FP32 step head `(w [out_dim, H], b [out_dim])` via `cuBLASLt` `ops.bmm_nt` +
@@ -120,7 +89,7 @@ pub fn dynamic_linear_f32<'g>(
     w_f32: Value<'g>,
     b_f32: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
-    let x_f32 = cast_if_needed(ops, x, DType::F32)?;
+    let x_f32 = ops.cast_if_needed(x, DType::F32)?;
     let mm = ops.bmm_nt(x_f32, w_f32)?;
     let sh = ops.shape(mm)?;
     let b_exp = ops.expand(b_f32, &sh)?;
@@ -181,17 +150,39 @@ pub fn forward_h3_token_refiner<'g>(
 
 /// Pure stateless `Ops<'g>` forward pass for hoisted `time_embedder` + `norm_out.linear`
 /// (`[U, freq_dim] -> (temb_silu [U, te_dim], norm_out_raw [U, 2 * hidden_size])`).
+///
+/// Matches upstream `transformer_minimax_h3.py:124-154,497` (`cr-669`): runs the entire
+/// `sinusoid -> linear_1 -> silu -> linear_2 -> silu` chain in `F32`, casting `temb_silu` to
+/// `BF16` (or `norm_out.linear.weight`'s dtype) strictly AFTER the final `silu`.
 pub fn forward_h3_adaln_time_embed<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     sinusoid: Value<'g>,
 ) -> AuthorResult<(Value<'g>, Value<'g>)> {
+    let temb_out_dt = match ops.weight_encoding("norm_out.linear.weight") {
+        Ok(WeightEncoding::F32) => DType::F32,
+        Ok(WeightEncoding::F16) => DType::Fp16,
+        _ => DType::Bf16,
+    };
+    forward_h3_adaln_time_embed_with_out_dtype(ops, cfg, sinusoid, temb_out_dt)
+}
+
+fn forward_h3_adaln_time_embed_with_out_dtype<'g>(
+    ops: &Ops<'g>,
+    cfg: &MinimaxH3Config,
+    sinusoid: Value<'g>,
+    temb_out_dtype: DType,
+) -> AuthorResult<(Value<'g>, Value<'g>)> {
     let te = ops.sub("time_embedder");
-    let h1 = ops.silu(te.linear_bias("linear_1", sinusoid, cfg.time_embed_hidden_dim as usize)?)?;
-    let temb_silu = ops.silu(te.linear_bias("linear_2", h1, cfg.time_embed_dim as usize)?)?;
+    let sin_f32 = ops.cast_if_needed(sinusoid, DType::F32)?;
+    let l1 = te.linear_bias_auto_cast("linear_1", sin_f32, cfg.time_embed_hidden_dim as usize)?;
+    let h1 = ops.silu(ops.cast_if_needed(l1, DType::F32)?)?;
+    let l2 = te.linear_bias_auto_cast("linear_2", h1, cfg.time_embed_dim as usize)?;
+    let temb_silu_f32 = ops.silu(ops.cast_if_needed(l2, DType::F32)?)?;
+    let temb_silu = ops.cast_if_needed(temb_silu_f32, temb_out_dtype)?;
     let norm_out_raw = ops
         .sub("norm_out")
-        .linear_bias("linear", temb_silu, 2 * cfg.hidden_size as usize)?;
+        .linear_bias_auto_cast("linear", temb_silu, 2 * cfg.hidden_size as usize)?;
     Ok((temb_silu, norm_out_raw))
 }
 
@@ -204,7 +195,7 @@ pub fn forward_h3_adaln_block_proj<'g>(
     temb_silu: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
     ops.sub(format!("transformer_blocks.{blk_idx}.adaln_proj"))
-        .linear_bias("linear", temb_silu, cfg.adaln_out_dim() as usize)
+        .linear_bias_auto_cast("linear", temb_silu, cfg.adaln_out_dim() as usize)
 }
 
 /// Per-step execution policy for the shared 50-block MiniMax-H3 DiT stack.
@@ -235,11 +226,7 @@ pub struct H3DitBlockSpec {
 }
 
 impl H3DitBlockSpec {
-    fn block_attention_approx(&self, blk_idx: usize) -> Approx {
-        self.block_attention_approx_with_sink_q(blk_idx, None)
-    }
-
-    fn block_attention_approx_with_sink_q(&self, blk_idx: usize, sink_q: Option<usize>) -> Approx {
+    pub(crate) fn block_attention_approx(&self, blk_idx: usize) -> Approx {
         let has_outlier = self
             .outlier_key_blocks
             .get(blk_idx)
@@ -259,41 +246,16 @@ impl H3DitBlockSpec {
             && self.protected_prefix < self.global_seq_len;
 
         if use_sol {
-            match sink_q {
-                Some(sq) => Approx::sol_block_sparse_asymmetric(
-                    sq,
-                    self.protected_prefix,
-                    self.attn_policy.tau,
-                ),
-                None => Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau),
-            }
-        } else if matches!(self.attn_policy.backend, AttentionBackend::Int8Mma)
-            || matches!(
-                self.attn_policy.dense_step_backend,
-                AttentionBackend::Int8Mma
-            )
+            Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau)
+        } else if self.attn_policy.backend == AttentionBackend::Int8Mma
+            || (self.attn_policy.backend.is_sparse()
+                && self.attn_policy.dense_step_backend == AttentionBackend::Int8Mma)
         {
             Approx::Int8Dense
         } else {
             Approx::Exact
         }
     }
-}
-
-/// Per-block KV cache execution mode for [`forward_h3_single_dit_block`].
-#[derive(Clone, Copy)]
-pub(crate) enum H3BlockKvMode<'g> {
-    /// Standard full-sequence attention over `[0..s_r)`.
-    None,
-    /// Full-sequence attention returning post-RoPE `(K_U, V_U)` sliced at `[u_start..u_start+u_len)`.
-    Capture { u_start: usize, u_len: usize },
-    /// Live-sequence attention over `[P | TV]`, splicing cached post-RoPE `(k_u, v_u)` between
-    /// protected prefix `P` (`[0..p_len)`) and target video `TV` (`[p_len..s_r)`).
-    Reuse {
-        p_len: usize,
-        k_u: Value<'g>,
-        v_u: Value<'g>,
-    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,8 +268,7 @@ fn forward_h3_block_attention<'g>(
     rope_cos: Value<'g>,
     rope_sin: Value<'g>,
     approx: Approx,
-    kv_mode: H3BlockKvMode<'g>,
-) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
+) -> AuthorResult<Value<'g>> {
     let h = cfg.hidden_size as usize;
     let inner = cfg.attn_inner_dim() as usize;
     let heads = cfg.num_attention_heads as usize;
@@ -332,34 +293,8 @@ fn forward_h3_block_attention<'g>(
     if spec.sequence_parallel {
         attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
     }
-    let (sdpa, captured_kv) = match kv_mode {
-        H3BlockKvMode::None => (attn.attention(q, &[(k, v)], &attn_spec)?, None),
-        H3BlockKvMode::Capture { u_start, u_len } => {
-            let k_u = blk.slice(k, 1, u_start, u_len)?;
-            let v_u = blk.slice(v, 1, u_start, u_len)?;
-            let out = attn.attention(q, &[(k, v)], &attn_spec)?;
-            (out, Some((k_u, v_u)))
-        }
-        H3BlockKvMode::Reuse { p_len, k_u, v_u } => {
-            let out = if p_len == 0 {
-                attn.sdpa_with_kv_prefix(q, Some((k_u, v_u)), (k, v), &attn_spec)?
-            } else {
-                let tv_len = s_r.saturating_sub(p_len);
-                let k_p = blk.slice(k, 1, 0, p_len)?;
-                let v_p = blk.slice(v, 1, 0, p_len)?;
-                if tv_len == 0 {
-                    attn.attention(q, &[(k_p, v_p), (k_u, v_u)], &attn_spec)?
-                } else {
-                    let k_tv = blk.slice(k, 1, p_len, tv_len)?;
-                    let v_tv = blk.slice(v, 1, p_len, tv_len)?;
-                    attn.attention(q, &[(k_p, v_p), (k_u, v_u), (k_tv, v_tv)], &attn_spec)?
-                }
-            };
-            (out, None)
-        }
-    };
-    let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
-    Ok((o, captured_kv))
+    let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
+    attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)
 }
 
 fn forward_h3_swiglu_down<'g>(
@@ -379,10 +314,8 @@ fn forward_h3_swiglu_down<'g>(
     }
 }
 
-/// Shared single-block MiniMax-H3 DiT forward pass (`Ops<'g>`) used by both full-sequence
-/// [`forward_h3_dit_blocks`] and H3-Image's per-layer 3-tier [`strassen::KvCache`] denoising.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forward_h3_single_dit_block<'g>(
+fn forward_h3_single_dit_block<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     spec: &H3DitBlockSpec,
@@ -391,17 +324,12 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
     adaln_step: Value<'g>,
     rope_cos: Value<'g>,
     rope_sin: Value<'g>,
-    kv_mode: H3BlockKvMode<'g>,
-) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
+) -> AuthorResult<Value<'g>> {
     let s_r = ops.shape(packed_hidden)?[0];
     let h = cfg.hidden_size as usize;
     let ff = cfg.ffn_dim as usize;
     let num_segs = spec.segments.len();
-    let sink_q_override = match kv_mode {
-        H3BlockKvMode::Reuse { p_len, .. } => Some(p_len),
-        H3BlockKvMode::None | H3BlockKvMode::Capture { .. } => None,
-    };
-    let approx = spec.block_attention_approx_with_sink_q(blk_idx, sink_q_override);
+    let approx = spec.block_attention_approx(blk_idx);
     let cur = packed_hidden;
 
     ops.block(blk_idx, "transformer_blocks", |blk| {
@@ -473,8 +401,8 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 };
 
             let n1 = modulate_folded(cur, 0, 1)?;
-            let (o, captured_kv) = forward_h3_block_attention(
-                blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx, kv_mode,
+            let o = forward_h3_block_attention(
+                blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx,
             )?;
             let h_mid = gate_res_folded(cur, o, 2)?;
 
@@ -540,7 +468,7 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 }
                 blk.concat(&chunks, 0)?
             };
-            return Ok((gate_res_folded(h_mid, ff_out, 5)?, captured_kv));
+            return gate_res_folded(h_mid, ff_out, 5);
         }
 
         let mut n1_parts = Vec::with_capacity(num_segs);
@@ -565,8 +493,8 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
             blk.concat(&n1_parts, 0)?
         };
 
-        let (o, captured_kv) = forward_h3_block_attention(
-            blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx, kv_mode,
+        let o = forward_h3_block_attention(
+            blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx,
         )?;
 
         // Segment-wise gated attention residual + FFN:
@@ -605,7 +533,7 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 Rows::PerBatch,
                 GateMode::Linear,
             )?;
-            Ok((blk.reshape(out_3d, [seg.len, h])?, captured_kv))
+            blk.reshape(out_3d, [seg.len, h])
         } else {
             let mut h_segs = Vec::with_capacity(num_segs);
             let mut n2_parts = Vec::with_capacity(num_segs);
@@ -672,7 +600,7 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 )?;
                 out_parts.push(blk.reshape(out_3d, [seg.len, h])?);
             }
-            Ok((blk.concat(&out_parts, 0)?, captured_kv))
+            blk.concat(&out_parts, 0)
         }
     })
 }
@@ -694,7 +622,7 @@ pub fn forward_h3_dit_blocks<'g>(
 ) -> AuthorResult<Value<'g>> {
     let mut cur = packed_hidden;
     for i in 0..cfg.num_layers {
-        let (next, _) = forward_h3_single_dit_block(
+        cur = forward_h3_single_dit_block(
             ops,
             cfg,
             spec,
@@ -703,9 +631,7 @@ pub fn forward_h3_dit_blocks<'g>(
             adaln_step,
             rope_cos,
             rope_sin,
-            H3BlockKvMode::None,
         )?;
-        cur = next;
     }
     Ok(cur)
 }
@@ -740,8 +666,8 @@ pub(crate) fn project_h3_modality_velocity_f32<'g>(
     if let Some((w, b)) = pdd_head {
         dynamic_linear_f32(ops, norm_h, w, b)
     } else {
-        let pred = linear_auto_cast(ops, proj_name, norm_h, out_dim, BiasMode::Required)?;
-        cast_if_needed(ops, pred, DType::F32)
+        let pred = ops.linear_bias_auto_cast(proj_name, norm_h, out_dim)?;
+        ops.cast_if_needed(pred, DType::F32)
     }
 }
 
@@ -756,6 +682,10 @@ pub enum H3StaticRun {
 /// Pure stateless `Ops<'g>` pre-step-0 projection of all static conditioning modalities
 /// (`context_embedder + token_refiner` for text, `proj_in` for condition video, `audio_proj_in`
 /// for condition audio) packed into one rank-local `[local_static_len, H]` tensor (`act_dtype`).
+///
+/// A clip's rows are made in 32 bits, `at_a_time` of them at once. A product rounds by how many rows it has, so fewer than all are
+/// only for where all don't fit (cr-732).
+#[allow(clippy::too_many_arguments)]
 pub fn forward_h3_project_static_rows<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
@@ -764,73 +694,43 @@ pub fn forward_h3_project_static_rows<'g>(
     text_embeds: Option<Value<'g>>,
     cond_video_f32: Option<Value<'g>>,
     cond_audio_f32: Option<Value<'g>>,
+    at_a_time: usize,
 ) -> AuthorResult<Value<'g>> {
     let h = cfg.hidden_size as usize;
+    let missing = |what: &str| AuthorError::InvalidOp { op: "h3_project_static".into(), detail: format!("missing {what}") };
+    let project = |name: &str, rows: Value<'g>| ops.cast_if_needed(ops.linear_bias_auto_cast(name, rows, h)?, act_dtype);
     let refined_text = match text_embeds {
-        Some(t) => Some(cast_if_needed(
-            ops,
-            forward_h3_token_refiner(ops, cfg, t)?,
-            act_dtype,
-        )?),
+        Some(t) => Some(ops.cast_if_needed(forward_h3_token_refiner(ops, cfg, t)?, act_dtype)?),
         None => None,
     };
-    let cond_v_h = match cond_video_f32 {
-        Some(cv) => Some(cast_if_needed(
-            ops,
-            linear_auto_cast(ops, "proj_in", cv, h, BiasMode::Required)?,
-            act_dtype,
-        )?),
-        None => None,
+    let few = match cond_video_f32 {
+        Some(clip) => ops.shape(clip)?[0] > at_a_time,
+        None => false,
     };
-    let cond_a_h = match cond_audio_f32 {
-        Some(ca) => Some(cast_if_needed(
-            ops,
-            linear_auto_cast(ops, "audio_proj_in", ca, h, BiasMode::Required)?,
-            act_dtype,
-        )?),
-        None => None,
-    };
-
+    let cond_v_h = cond_video_f32.filter(|_| !few).map(|rows| project("proj_in", rows)).transpose()?;
+    let cond_a_h = cond_audio_f32.map(|rows| project("audio_proj_in", rows)).transpose()?;
     let mut parts = Vec::with_capacity(runs.len());
     for &run in runs {
         let (src, offset, len) = match run {
-            H3StaticRun::Text { offset, len } => (
-                refined_text.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_project_static".into(),
-                    detail: "missing text_embeds for H3StaticRun::Text".into(),
-                })?,
-                offset,
-                len,
-            ),
-            H3StaticRun::CondVideo { offset, len } => (
-                cond_v_h.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_project_static".into(),
-                    detail: "missing cond_video for H3StaticRun::CondVideo".into(),
-                })?,
-                offset,
-                len,
-            ),
-            H3StaticRun::CondAudio { offset, len } => (
-                cond_a_h.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_project_static".into(),
-                    detail: "missing cond_audio for H3StaticRun::CondAudio".into(),
-                })?,
-                offset,
-                len,
-            ),
+            H3StaticRun::Text { offset, len } => (refined_text.ok_or_else(|| missing("text_embeds"))?, offset, len),
+            H3StaticRun::CondVideo { offset, len } if few => {
+                let clip = cond_video_f32.ok_or_else(|| missing("cond_video"))?;
+                for first in (0..len).step_by(at_a_time) {
+                    parts.push(project("proj_in", slice_rows_if_needed(ops, clip, offset + first, at_a_time.min(len - first))?)?);
+                }
+                continue;
+            }
+            H3StaticRun::CondVideo { offset, len } => (cond_v_h.ok_or_else(|| missing("cond_video"))?, offset, len),
+            H3StaticRun::CondAudio { offset, len } => (cond_a_h.ok_or_else(|| missing("cond_audio"))?, offset, len),
         };
-        let total = ops.shape(src)?[0];
-        parts.push(if offset == 0 && len == total {
-            src
-        } else {
-            ops.slice(src, 0, offset, len)?
-        });
+        parts.push(slice_rows_if_needed(ops, src, offset, len)?);
     }
-    if parts.len() == 1 {
-        Ok(parts[0])
-    } else {
-        ops.concat(&parts, 0)
-    }
+    if parts.len() == 1 { Ok(parts[0]) } else { ops.concat(&parts, 0) }
+}
+
+/// The bytes of a step's modulation: 6 rows in BF16 for each block and each stretch of tokens.
+pub(crate) fn modulation_bytes(cfg: &MinimaxH3Config, stretches: usize) -> u64 {
+    2 * 6 * cfg.num_layers as u64 * cfg.hidden_size as u64 * stretches as u64
 }
 
 /// One contiguous source run assembling rank-local `packed_hidden` in [`forward_h3_ref2va_dit_velocities`].
@@ -907,16 +807,16 @@ pub(crate) fn pack_h3_ref2va_step_inputs<'g>(
         detail: msg.into(),
     };
     let tv_h = if target_video_len > 0 {
-        let p = linear_auto_cast(ops, "proj_in", video_state_f32, h, BiasMode::Required)?;
-        Some(cast_if_needed(ops, p, act_dtype)?)
+        let p = ops.linear_bias_auto_cast("proj_in", video_state_f32, h)?;
+        Some(ops.cast_if_needed(p, act_dtype)?)
     } else {
         None
     };
     let ta_h = if target_audio_len > 0 {
         let a_in = audio_state_f32
             .ok_or_else(|| missing("audio_state_f32 required when target_audio_len > 0"))?;
-        let p = linear_auto_cast(ops, "audio_proj_in", a_in, h, BiasMode::Required)?;
-        Some(cast_if_needed(ops, p, act_dtype)?)
+        let p = ops.linear_bias_auto_cast("audio_proj_in", a_in, h)?;
+        Some(ops.cast_if_needed(p, act_dtype)?)
     } else {
         None
     };
@@ -1589,25 +1489,19 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
             None
         };
         let static_runs = stage.static_runs.clone();
+        let given = [("text", &text_dev_opt), ("clip", &cond_v_dev), ("sound", &cond_a_dev)];
+        let inputs: Vec<_> = given.iter().filter_map(|&(name, tensor)| Some((name, tensor.as_ref()?.desc().clone()))).collect();
+        let there = given.map(|(_, tensor)| tensor.is_some());
+        let at_once = req.fits(&inputs, |ops, values| {
+            let mut values = values.iter().copied();
+            let [text, clip, sound] = there.map(|there| there.then(|| values.next()).flatten());
+            Ok(vec![forward_h3_project_static_rows(ops, cfg, &static_runs, DType::Bf16, text, clip, sound, usize::MAX)?])
+        })?;
+        let at_a_time = if at_once { usize::MAX } else { 8192 };
         Some(
-            req.compute(
-                &(
-                    text_dev_opt.as_ref(),
-                    cond_v_dev.as_ref(),
-                    cond_a_dev.as_ref(),
-                ),
-                |ops, (td, cvd, cad)| {
-                    forward_h3_project_static_rows(
-                        ops,
-                        cfg,
-                        &static_runs,
-                        DType::Bf16,
-                        td,
-                        cvd,
-                        cad,
-                    )
-                },
-            )
+            req.compute(&(text_dev_opt.as_ref(), cond_v_dev.as_ref(), cond_a_dev.as_ref()), |ops, (text, clip, sound)| {
+                forward_h3_project_static_rows(ops, cfg, &static_runs, DType::Bf16, text, clip, sound, at_a_time)
+            })
             .await?,
         )
     } else {
@@ -1626,20 +1520,12 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     let target_v_len = stage.video_shard.local_row_count;
     let target_a_len = stage.audio_shard.local_row_count;
 
-    let local_v_init = if target_v_len > 0 {
-        stage
-            .video_shard
-            .gather_local_rows_f32(&cur_target_video, v_dim)
-    } else {
-        vec![0.0_f32; v_dim]
-    };
-    let local_a_init = if target_a_len > 0 {
-        stage
-            .audio_shard
-            .gather_local_rows_f32(&cur_target_audio, a_dim)
-    } else {
-        vec![0.0_f32; a_dim]
-    };
+    let local_v_init = stage
+        .video_shard
+        .gather_local_rows_f32(&cur_target_video, v_dim);
+    let local_a_init = stage
+        .audio_shard
+        .gather_local_rows_f32(&cur_target_audio, a_dim);
     let init_v = req
         .import(HostTensor::from_f32(
             &local_v_init,
@@ -1675,13 +1561,6 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
             .map_err(|e| invalid_op("build_phase_local_segments", e))?;
 
-    let low_vram_cap =
-        effective_vram > 0 && effective_vram <= 8 * (1u64 << 30) + 512 * (1u64 << 20);
-    let ff_stripes = if low_vram_cap {
-        ff_stripes.max(8)
-    } else {
-        ff_stripes
-    };
     let run_steps = step_hi - step_lo;
     let mut adaln_rows = Vec::with_capacity(run_steps);
     let mut norm_rows = Vec::with_capacity(run_steps);
@@ -1879,18 +1758,21 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     );
 
     // Gather target outputs across Ulysses ranks (or take directly on 1 GPU).
-    if let Some(gathered_v) =
-        stage
-            .video_shard
-            .gather_all_f32(req, &local_v_out, total_v_rows, v_dim)?
-    {
+    if let Some(gathered_v) = req.distributed().gather_row_shards_f32(
+        &stage.video_shard,
+        &local_v_out,
+        total_v_rows,
+        v_dim,
+    )? {
         cur_target_video = gathered_v;
     }
     if has_audio_stream
-        && let Some(gathered_a) =
-            stage
-                .audio_shard
-                .gather_all_f32(req, &local_a_out, total_a_rows, a_dim)?
+        && let Some(gathered_a) = req.distributed().gather_row_shards_f32(
+            &stage.audio_shard,
+            &local_a_out,
+            total_a_rows,
+            a_dim,
+        )?
     {
         cur_target_audio = gathered_a;
     }
@@ -1941,7 +1823,7 @@ impl PrecomputedAdalnTables {
         cfg: &MinimaxH3Config,
         required_timesteps: &[f32],
         required_pairs: &[(f32, u8)],
-        act_dtype: DType,
+        temb_out_dtype: DType,
     ) -> AuthorResult<Self> {
         let h = cfg.hidden_size as usize;
         let f_dim = cfg.freq_dim as usize;
@@ -1990,19 +1872,18 @@ impl PrecomputedAdalnTables {
         for &tv in &unique_t {
             sin_f32.extend_from_slice(&timestep_sinusoidal_f32(tv, f_dim));
         }
+        // Keep `sinusoid -> linear_1 -> silu -> linear_2 -> silu` strictly in F32, casting
+        // `temb` to `temb_out_dtype` (`BF16`) only AFTER the final `silu` (`cr-669`).
         let sin_dev = req
-            .import(HostTensor::from_f32_as(
-                &sin_f32,
-                vec![num_t, f_dim],
-                act_dtype,
-            )?)
+            .import(HostTensor::from_f32(&sin_f32, vec![num_t, f_dim])?)
             .await?;
         let slot_name = slot.to_owned();
         let outs = req
             .reusable()
             .compute_many(&sin_dev, |ops, x| {
                 let sc = ops.slot(&slot_name)?;
-                let (t, n) = forward_h3_adaln_time_embed(&sc, cfg, x)?;
+                let (t, n) =
+                    forward_h3_adaln_time_embed_with_out_dtype(&sc, cfg, x, temb_out_dtype)?;
                 Ok(vec![t, n])
             })
             .await?;
@@ -2032,9 +1913,10 @@ impl PrecomputedAdalnTables {
                         let mut out_list = Vec::with_capacity(chunk_end - chunk_start);
                         for blk_idx in chunk_start..chunk_end {
                             let proj = forward_h3_adaln_block_proj(&sc, cfg, blk_idx, x)?;
+                            let proj_rows = ops.reshape(proj, [num_t * 3, 6 * h])?;
                             let mut slices = Vec::with_capacity(row_indices.len());
                             for &src_row in &row_indices {
-                                slices.push(ops.slice(proj, 0, src_row, 1)?);
+                                slices.push(ops.slice(proj_rows, 0, src_row, 1)?);
                             }
                             let compact = if slices.len() == 1 {
                                 slices[0]
@@ -2084,6 +1966,31 @@ impl PrecomputedAdalnTables {
         let stride = 6 * self.hidden_size;
         Ok(&self.block_rows_f32[layer_idx][compact * stride..(compact + 1) * stride])
     }
+
+    /// Add active per-block [`H3AdalnCurveStack`] deltas into every precomputed `(block, t, tag)` row (`cr-712`).
+    pub fn apply_adaln_curves(&mut self, curves: &H3AdalnCurveStack) -> Result<()> {
+        if curves.is_empty() {
+            return Ok(());
+        }
+        curves.validate_against_model(self.block_rows_f32.len(), self.hidden_size)?;
+        let mut idx_to_t = vec![0.0_f32; self.timestep_to_idx.len()];
+        for (&bits, &idx) in &self.timestep_to_idx {
+            idx_to_t[idx] = f32::from_bits(bits);
+        }
+        let stride = 6 * self.hidden_size;
+        for (block_idx, rows) in self.block_rows_f32.iter_mut().enumerate() {
+            for (&(t_idx, tag), &compact) in &self.pair_to_row {
+                let timestep = idx_to_t[t_idx];
+                if let Some(delta) = curves.eval_delta(block_idx, timestep, tag)? {
+                    let dst = &mut rows[compact * stride..(compact + 1) * stride];
+                    for (v, d) in dst.iter_mut().zip(delta.iter()) {
+                        *v += *d;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Source of per-step AdaLN modulation tensors: hoisted precomputed tables (`Full`) or
@@ -2095,6 +2002,20 @@ pub enum H3AdalnSource {
 }
 
 impl H3AdalnSource {
+    /// Apply active [`H3AdalnCurveStack`] deltas to either hoisted or pruned AdaLN tables (`cr-712`).
+    pub fn with_adaln_curves(self, curves: &H3AdalnCurveStack) -> Result<Self> {
+        if curves.is_empty() {
+            return Ok(self);
+        }
+        match self {
+            Self::Precomputed(mut pre) => {
+                pre.apply_adaln_curves(curves)?;
+                Ok(Self::Precomputed(pre))
+            }
+            Self::Tables(tbls) => Ok(Self::Tables(Arc::new(tbls.with_adaln_curves(curves)?))),
+        }
+    }
+
     /// Load pruned `norm_out.table` + `transformer_blocks.{i}.adaln_proj.table` directly out of
     /// a mounted [`CheckpointWeightStore`] slot (used by `AdalnPruned` image/video checkpoints).
     pub fn from_store_tables(
@@ -2211,6 +2132,7 @@ impl H3AdalnSource {
 
 /// Derive the exact single-source-of-truth [`WeightManifest`] for `MiniMaxH3Transformer3DModel`
 /// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears).
+#[cfg(test)]
 pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManifest> {
     let probe = ProbeWeightResolver;
     let h = cfg.hidden_size as usize;
@@ -2309,7 +2231,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
         let adaln_g = Ops::record_multi(
             &[(
                 "sin",
-                TensorDesc::contiguous(vec![1, cfg.freq_dim as usize], DType::Bf16),
+                TensorDesc::contiguous(vec![1, cfg.freq_dim as usize], DType::F32),
             )],
             &probe,
             |ops, xs| {
@@ -2341,7 +2263,7 @@ mod tests {
     use strassen_model::{HostAuthorSession, LocalRunHarness};
 
     use super::*;
-    use crate::video_io::{gather_row_runs_f32, scatter_rank_shards_f32};
+    use strassen::exec::ulysses::{gather_row_runs_f32, scatter_rank_shards_f32};
 
     fn tiny_refiner_cfg() -> MinimaxH3Config {
         let mut cfg = MinimaxH3Config::fl2va();
@@ -2392,7 +2314,7 @@ mod tests {
                 };
                 let out_dev = r
                     .compute(&t_dev.as_ref(), |ops, td| {
-                        forward_h3_project_static_rows(ops, c, sr, DType::Bf16, td, None, None)
+                        forward_h3_project_static_rows(ops, c, sr, DType::Bf16, td, None, None, usize::MAX)
                     })
                     .await?;
                 r.readback(&out_dev).await
@@ -2750,8 +2672,8 @@ mod tests {
                 total_valid, global_seq,
                 "ws={ws}: valid tokens must sum to global_seq"
             );
-            let re_v = scatter_rank_shards_f32(&gathered_v_bytes, &all_v_runs, n_v_rows, v_dim);
-            let re_a = scatter_rank_shards_f32(&gathered_a_bytes, &all_a_runs, n_a_rows, a_dim);
+            let re_v = scatter_rank_shards_f32(&gathered_v_bytes, &all_v_runs, n_v_rows, v_dim).unwrap();
+            let re_a = scatter_rank_shards_f32(&gathered_a_bytes, &all_a_runs, n_a_rows, a_dim).unwrap();
             assert_eq!(re_v, orig_v, "ws={ws}: ragged video gather/scatter mismatch");
             assert_eq!(re_a, orig_a, "ws={ws}: ragged audio gather/scatter mismatch");
 
@@ -3281,5 +3203,157 @@ mod tests {
             let out_b = run_q1(&mut host, &mut harness, &plan_alt_audio, fold);
             assert!(max_diff(&out_a.target_video_f32, &out_b.target_video_f32) > 1e-4, "fold={fold}");
         }
+    }
+
+    #[test]
+    fn adaln_time_embedder_runs_in_f32_casts_after_final_silu_and_binds_cuda_plan() {
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::{ElementwiseOp, OpKind, bind_cuda_plan};
+
+        let mut cfg = MinimaxH3Config::fl2va();
+        cfg.num_layers = 1;
+        cfg.hidden_size = 16;
+        cfg.freq_dim = 8;
+        cfg.time_embed_hidden_dim = 16;
+        cfg.time_embed_dim = 12;
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        let f_dim = cfg.freq_dim as usize;
+        let te_h = cfg.time_embed_hidden_dim as usize;
+        let te_d = cfg.time_embed_dim as usize;
+        let h = cfg.hidden_size as usize;
+        let adaln_out = cfg.adaln_out_dim() as usize;
+
+        store
+            .insert_f32("model", "time_embedder.linear_1.weight", [te_h, f_dim], &det_vec(te_h * f_dim, 1, 0.3))
+            .unwrap();
+        store
+            .insert_f32("model", "time_embedder.linear_1.bias", [te_h], &det_vec(te_h, 2, 0.1))
+            .unwrap();
+        store
+            .insert_f32("model", "time_embedder.linear_2.weight", [te_d, te_h], &det_vec(te_d * te_h, 3, 0.3))
+            .unwrap();
+        store
+            .insert_f32("model", "time_embedder.linear_2.bias", [te_d], &det_vec(te_d, 4, 0.1))
+            .unwrap();
+        store
+            .insert_bf16("model", "norm_out.linear.weight", [2 * h, te_d], &det_vec(2 * h * te_d, 5, 0.2))
+            .unwrap();
+        store
+            .insert_bf16("model", "norm_out.linear.bias", [2 * h], &det_vec(2 * h, 6, 0.05))
+            .unwrap();
+        store
+            .insert_bf16("model", "transformer_blocks.0.adaln_proj.linear.weight", [adaln_out, te_d], &det_vec(adaln_out * te_d, 7, 0.2))
+            .unwrap();
+        store
+            .insert_bf16("model", "transformer_blocks.0.adaln_proj.linear.bias", [adaln_out], &det_vec(adaln_out, 8, 0.05))
+            .unwrap();
+
+        let graph = Ops::record_multi(
+            &[("sin", TensorDesc::contiguous(vec![4, f_dim], DType::F32))],
+            store.as_ref(),
+            |ops, xs| {
+                let sc = ops.slot("model")?;
+                let (temb, norm_out) =
+                    forward_h3_adaln_time_embed_with_out_dtype(&sc, &cfg, xs[0], DType::Bf16)?;
+                let blk = forward_h3_adaln_block_proj(&sc, &cfg, 0, temb)?;
+                Ok(vec![temb, norm_out, blk])
+            },
+        )
+        .unwrap();
+
+        // Verify `linear_1 -> silu -> linear_2 -> silu` are ALL F32, followed by a single F32 -> BF16
+        // cast before `norm_out.linear` and `adaln_proj.linear`.
+        let mut silu_indices = Vec::new();
+        let mut bf16_cast_indices = Vec::new();
+        let mut f32_linears = 0usize;
+        let mut bf16_linears = 0usize;
+        for (idx, n) in graph.nodes.iter().enumerate() {
+            match &n.op {
+                OpKind::Linear { .. } => {
+                    let dt = graph.value_desc(n.outputs[0]).unwrap().dtype;
+                    if dt == DType::F32 {
+                        f32_linears += 1;
+                    } else if dt == DType::Bf16 {
+                        bf16_linears += 1;
+                    }
+                }
+                OpKind::Elementwise(ElementwiseOp::Silu) => {
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    assert_eq!(graph.value_desc(n.outputs[0]).unwrap().dtype, DType::F32);
+                    silu_indices.push(idx);
+                }
+                OpKind::Cast { target: DType::Bf16 } => {
+                    assert_eq!(graph.value_desc(n.inputs[0]).unwrap().dtype, DType::F32);
+                    bf16_cast_indices.push(idx);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((f32_linears, bf16_linears), (2, 2));
+        assert_eq!(silu_indices.len(), 2);
+        assert_eq!(bf16_cast_indices.len(), 1);
+        assert!(
+            bf16_cast_indices[0] > silu_indices[1],
+            "F32 -> BF16 cast must occur strictly AFTER the final silu"
+        );
+        assert_eq!(graph.value_desc(graph.outputs[0]).unwrap().dtype, DType::Bf16);
+        assert_eq!(graph.value_desc(graph.outputs[1]).unwrap().dtype, DType::Bf16);
+        assert_eq!(graph.value_desc(graph.outputs[2]).unwrap().dtype, DType::Bf16);
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 24 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let plan = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
+                .unwrap_or_else(|e| panic!("time_embedder F32 plan on {target}: {e}"))
+                .primary()
+                .expect("tier 0")
+                .clone();
+            bind_cuda_plan(&graph, &plan)
+                .unwrap_or_else(|e| panic!("time_embedder F32 bind_cuda_plan on {target}: {e}"));
+            assert!(
+                plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "cublaslt_matmul_f32"),
+                "time_embedder linears must bind cublaslt_matmul_f32 on {target}"
+            );
+            assert!(
+                plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "cublaslt_matmul_bf16"),
+                "downstream norm_out/adaln_proj linears must bind cublaslt_matmul_bf16 on {target}"
+            );
+        }
+
+        // Also run `PrecomputedAdalnTables::compute_on_request` end-to-end on CPU!
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), store)
+            .unwrap()
+            .with_default_slot("model");
+        let mut harness = LocalRunHarness::new();
+        let req_t = [0.25_f32, 0.75_f32, 1.0_f32];
+        let req_pairs = [(0.25_f32, H3_VIDEO_TAG), (1.0_f32, H3_TEXT_TAG)];
+        let tables = {
+            let mut env = harness.env();
+            let arg = (&cfg, &req_t[..], &req_pairs[..]);
+            host.run_request_with(&mut env, 1, &arg, |req, (c, ts, pairs)| {
+                Box::pin(async move {
+                    PrecomputedAdalnTables::compute_on_request(
+                        req,
+                        "model",
+                        c,
+                        ts,
+                        pairs,
+                        DType::Bf16,
+                    )
+                    .await
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(tables.lookup_norm_out_row(0.25).unwrap().len(), 2 * h);
+        assert_eq!(tables.lookup_block_row(0, 0.25, H3_VIDEO_TAG).unwrap().len(), 6 * h);
+        assert!(tables.lookup_norm_out_row(0.25).unwrap().iter().all(|v| v.is_finite()));
     }
 }

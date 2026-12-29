@@ -1,13 +1,11 @@
-//! Shared cross-model neural, manifest, budget, media, and deterministic fixture components
-//! for Cozy's Rust model runtimes over [`strassen`] and [`strassen_media`].
+//! Shared cross-model neural VAE components for Cozy's Rust model runtimes over [`strassen`]
+//! and [`strassen_media`].
 //!
 //! Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`:
-//! - [`budgets`]: Shared token/context budget defaults for image/multimodal text encoders.
-//! - [`fixture`]: Deterministic xorshift64* / SplitMix64+Box-Muller fixture generators, IEEE-754
-//!   `f16`/`bf16`/`f32` byte converters, and rectified-flow start-latent noising helpers.
-//! - Diffusion schedules, sinusoidal timestep embeddings, and masked ancestral Euler live in
-//!   [`strassen::diffusion`] (canonical single source of truth).
-//! - [`media`]: Canonical shared image codec & pixel conversion helpers over [`strassen_media`].
+//! - Diffusion schedules, sinusoidal timestep embeddings, masked ancestral Euler, and `f16`/`bf16`
+//!   byte conversion utilities live in [`strassen::diffusion`] (canonical single source of truth).
+//! - Deterministic CPU Gaussian RNGs (`TorchCpuRng`, `DeterministicNormalRng`) live in
+//!   [`strassen::noise`].
 //! - [`vae`]: Shared stateless `Ops` VAEs: Conv2d `AutoencoderKL` / `AutoencoderKLFlux2`
 //!   ([`vae::autoencoder_kl_net`]) and `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage`
 //!   ([`vae::qwen_image_net`]).
@@ -16,9 +14,6 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-pub mod budgets;
-pub mod fixture;
-pub mod media;
 pub mod vae;
 
 /// Crate-wide result alias unified with [`strassen::Result`].

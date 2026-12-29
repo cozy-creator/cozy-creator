@@ -10,7 +10,7 @@ import { Copyable } from "../../ui/Copyable"
 import { Failure, KV, Section, useAsk, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { span } from "../format"
-import { Disk } from "./Disk"
+import { Disk, FullDisk } from "./Disk"
 import { End } from "./End"
 import { Gpus } from "./Gpus"
 import { Models, Packages } from "./Installed"
@@ -169,7 +169,7 @@ function Doing({ machine, now }: { machine: Machine; now: number }) {
   const total = machine.running + machine.queued
   const own = total - others.length
   const running = (runs ? Math.min(own, runs.filter((held) => held.state === "running" && (!held.run || held.run.kind === "call")).length) : machine.running - theirs) + theirs
-  const jobs = total ? `${running} running, ${total - running} queued` : "Nothing running"
+  const jobs = total ? `${running} running, ${total - running} queued` : "No jobs running"
   const ends = [endsWords(machine, now), ...holdWords(machine, now)].filter(Boolean).join(" · ")
   const spent = spentWords(machine)
   return (
@@ -236,6 +236,7 @@ export function MachineDrawer() {
       )}
       {brokenWords(machine) && <p className="warn">{brokenWords(machine)}</p>}
       {machine.unreachable && !ended && <p className="muted">It didn't respond just now ({machine.unreachable}), so this is from its last report.</p>}
+      {machine.disk_full && <FullDisk machine={machine} full={machine.disk_full} />}
       {!ended && <Doing machine={machine} now={now} />}
       <div className="machine-actions">
         <KeepRunning machine={machine} />
@@ -256,6 +257,7 @@ export function MachineDrawer() {
           <Models status={machine.status} />
         </>
       )}
+      {!ended && !machine.status && Boolean(machine.operations?.length) && <Queue machine={machine} />}
       {!ended && !machine.status && <p className="muted">Its GPUs, disk, queue, packages and models show here once it reports in.</p>}
     </DrawerFrame>
   )

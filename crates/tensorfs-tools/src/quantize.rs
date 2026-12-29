@@ -17,12 +17,28 @@ mod report;
 pub use report::write_report;
 
 /// Default tensor key globs excluded whenever quantizing with any `ggml.*` scheme so vision/audio
-/// encoders & projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
-/// gates (required in F32 by `llama.cpp`) stay plain BF16/F32. First by the names every import stores
-/// (`canonical::keys`), then by those of models it doesn't rename.
+/// encoders & projectors (synthesized separately into `mmproj`), MoE router/shared-expert gates,
+/// GDN gate/beta projections, Qwen4 Hyper-Connections, QSA indexers, and PLE projections stay
+/// plain BF16/F32. First by the names every import stores (`canonical::keys`), then by those of
+/// models it doesn't rename.
 pub const GGML_DEFAULT_EXCLUDES: &[&str] = &[
     "v.*",
     "mm.*",
+    "*ssm_beta.weight",
+    "*ssm_alpha.weight",
+    "*ssm_ba.weight",
+    "*ssm_beta_alpha.weight",
+    "*linear_attn.in_proj_a.weight",
+    "*linear_attn.in_proj_b.weight",
+    "hc_*",
+    "*.hc_*",
+    "*output_hc_*",
+    "*indexer.*",
+    "ple_*",
+    "*.ple_*",
+    "*.ple.*",
+    "*per_layer_token_embd*",
+    "*embed_tokens_per_layer*",
     "*ffn_gate_inp.weight",
     "*ffn_gate_inp_shexp.weight",
     "*visual.*",
@@ -35,6 +51,20 @@ pub const GGML_DEFAULT_EXCLUDES: &[&str] = &[
     "*mlp.gate.weight",
     "*shared_expert_gate.weight",
     "*block_sparse_moe.gate.weight",
+];
+
+/// Token embedding and LM head globs excluded by default for sub-8-bit super-block `ggml.*`
+/// schemes (`ggml.q4_k`, `ggml.q5_k`, `ggml.q6_k`) and for unguided (`includes.is_empty()`)
+/// `ggml.*` runs, while preserving explicit `ggml.q8_0` recipe includes (such as prompt-upsampler
+/// `output.weight` in `_/flux.3-klein` and `_/p-h3-image`).
+pub const GGML_EMBED_HEAD_EXCLUDES: &[&str] = &[
+    "token_embd.weight",
+    "*.token_embd.weight",
+    "*embed_tokens.weight",
+    "output.weight",
+    "*.output.weight",
+    "lm_head.weight",
+    "*.lm_head.weight",
 ];
 
 /// Additional default excludes for 256-element super-block `ggml.*` schemes (`ggml.q4_k`,
@@ -122,7 +152,11 @@ impl SchemeSpec {
                     strategy: encode::GGML_REF_STRATEGY,
                     block: ty.block,
                     default_lane: "q4_k",
-                    default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
+                    default_excludes: &[
+                        GGML_DEFAULT_EXCLUDES,
+                        GGML_BLOCK256_EXTRA_EXCLUDES,
+                        GGML_EMBED_HEAD_EXCLUDES,
+                    ],
                 })
             }
             "ggml.q5_k" => {
@@ -133,7 +167,11 @@ impl SchemeSpec {
                     strategy: encode::GGML_REF_STRATEGY,
                     block: ty.block,
                     default_lane: "q5_k",
-                    default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
+                    default_excludes: &[
+                        GGML_DEFAULT_EXCLUDES,
+                        GGML_BLOCK256_EXTRA_EXCLUDES,
+                        GGML_EMBED_HEAD_EXCLUDES,
+                    ],
                 })
             }
             "ggml.q6_k" => {
@@ -144,7 +182,11 @@ impl SchemeSpec {
                     strategy: encode::GGML_REF_STRATEGY,
                     block: ty.block,
                     default_lane: "q6_k",
-                    default_excludes: &[GGML_DEFAULT_EXCLUDES, GGML_BLOCK256_EXTRA_EXCLUDES],
+                    default_excludes: &[
+                        GGML_DEFAULT_EXCLUDES,
+                        GGML_BLOCK256_EXTRA_EXCLUDES,
+                        GGML_EMBED_HEAD_EXCLUDES,
+                    ],
                 })
             }
             "ggml.q5_0" => {
@@ -194,8 +236,15 @@ pub fn effective_excludes<'a>(
     includes: &[&'a str],
     excludes: &[&'a str],
 ) -> Vec<&'a str> {
+    let add_embed_head = includes.is_empty()
+        && scheme.is_ggml()
+        && !scheme
+            .default_excludes
+            .iter()
+            .any(|g| std::ptr::eq(*g, GGML_EMBED_HEAD_EXCLUDES));
     let default_count: usize = if includes.is_empty() {
-        scheme.default_excludes.iter().map(|s| s.len()).sum()
+        scheme.default_excludes.iter().map(|s| s.len()).sum::<usize>()
+            + usize::from(add_embed_head) * GGML_EMBED_HEAD_EXCLUDES.len()
     } else {
         0
     };
@@ -203,6 +252,9 @@ pub fn effective_excludes<'a>(
     if includes.is_empty() {
         for group in scheme.default_excludes {
             out.extend_from_slice(group);
+        }
+        if add_embed_head {
+            out.extend_from_slice(GGML_EMBED_HEAD_EXCLUDES);
         }
     }
     out.extend_from_slice(excludes);
@@ -473,6 +525,15 @@ pub fn select_with_observer(
                 skipped(comp, tensor, "scheme_default");
                 continue;
             }
+            if opts.includes.is_empty()
+                && scheme.is_ggml()
+                && GGML_EMBED_HEAD_EXCLUDES
+                    .iter()
+                    .any(|g| matches_key(g, &full_key, &tensor.key))
+            {
+                skipped(comp, tensor, "scheme_default");
+                continue;
+            }
 
             named_components.insert(comp.name().to_owned());
             if !matches!(tensor.body, Body::Data(_)) {
@@ -500,23 +561,47 @@ pub fn select_with_observer(
                 skipped(comp, tensor, "dtype");
                 continue;
             }
-            let [rows, cols] = tensor.shape.as_slice() else {
-                if opts.strict_includes && !opts.includes.is_empty() {
-                    return fail(
-                        Kind::Invalid,
-                        format!(
-                            "{full_key}: matched --include but shape {:?} is not rank-2",
-                            tensor.shape
-                        ),
-                    );
+            let (rows, cols) = match tensor.shape.as_slice() {
+                [rows, cols] => (*rows, *cols),
+                [experts, out, cols] if scheme.is_ggml() && *experts > 1 && *out > 1 => {
+                    let Some(total_rows) = experts.checked_mul(*out) else {
+                        if opts.strict_includes && !opts.includes.is_empty() {
+                            return fail(
+                                Kind::Invalid,
+                                format!(
+                                    "{full_key}: matched --include but packed MoE shape {:?} overflows row count",
+                                    tensor.shape
+                                ),
+                            );
+                        }
+                        skipped(comp, tensor, "rank");
+                        continue;
+                    };
+                    (total_rows, *cols)
                 }
-                skipped(comp, tensor, "rank");
-                continue;
+                _ => {
+                    if opts.strict_includes && !opts.includes.is_empty() {
+                        return fail(
+                            Kind::Invalid,
+                            format!(
+                                "{full_key}: matched --include but shape {:?} is not rank-2{}",
+                                tensor.shape,
+                                if scheme.is_ggml() {
+                                    " or rank-3 packed MoE ([E>1, out>1, cols])"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        );
+                    }
+                    skipped(comp, tensor, "rank");
+                    continue;
+                }
             };
 
             validate(comp, tensor, scheme)?;
 
-            if *rows == 0 || *cols == 0 || cols % scheme.block != 0 {
+            if rows == 0 || cols == 0 || cols % scheme.block != 0 {
                 if opts.strict_includes && !opts.includes.is_empty() {
                     return fail(
                         Kind::Invalid,

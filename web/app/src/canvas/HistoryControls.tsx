@@ -3,6 +3,7 @@ import type { By } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
+import { RecentlyDeleted } from "./RecentlyDeleted"
 
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform)
 const UNDO_KEY = MAC ? "⌘Z" : "Ctrl+Z"
@@ -23,17 +24,22 @@ export function HistoryControls({ onAddFiles }: { onAddFiles: () => void }) {
   const { history } = store
   useSignal(history.moved)
   useSignal(history.entries)
-  const undo = history.nextUndo()
-  const redo = history.nextRedo()
+  const focusedName = useSignal(store.focusedName)
+  const scope = store.activeHistoryScope()
+  const undo = history.nextUndo(scope)
+  const redo = history.nextRedo(scope)
+  const emptyUndo = focusedName ? `Nothing to undo in ${focusedName}` : "Nothing to undo on canvas"
+  const emptyRedo = focusedName ? `Nothing to redo in ${focusedName}` : "Nothing to redo on canvas"
 
   return (
     <div className="history">
-      <button type="button" className="tb" aria-label="Undo" title={undo ? `Undo: ${undo.words}, by ${said(undo.by)} (${UNDO_KEY})` : "Nothing to undo"} disabled={!undo} onClick={() => store.undo()}>
+      <button type="button" className="tb" aria-label="Undo" title={undo ? `Undo: ${undo.words}, by ${said(undo.by)} (${UNDO_KEY})` : emptyUndo} disabled={!undo} onClick={() => store.undo()}>
         <Icon name="undo" />
       </button>
-      <button type="button" className="tb" aria-label="Redo" title={redo ? `Redo: ${redo.words} (${REDO_KEY})` : "Nothing to redo"} disabled={!redo} onClick={() => store.redo()}>
+      <button type="button" className="tb" aria-label="Redo" title={redo ? `Redo: ${redo.words} (${REDO_KEY})` : emptyRedo} disabled={!redo} onClick={() => store.redo()}>
         <Icon name="redo" />
       </button>
+      <RecentlyDeleted />
       <button type="button" className="tb" aria-label="Import files" title="Import files" onClick={onAddFiles}>
         <Icon name="upload" />
       </button>

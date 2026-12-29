@@ -37,7 +37,6 @@ use strassen::{DType, DenoiseGeometry, Error, StepYieldGate};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::fixture::{bf16_bytes_to_f32, f32_to_bf16_bytes};
 use strassen_components::hires::hiflow_guide_velocity_host_f32;
-use strassen_components::media::SourceImage;
 use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae, VaeTileConfig};
 use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
@@ -46,7 +45,7 @@ use strassen_media::edit_frame::{
     outpaint_paste_allowed, prepare_edit_frame, resolve_effective_edit_frame,
     resolve_inherited_canvas_aspect,
 };
-use strassen_media::edit_preserve::{KeepUnchangedConfig, preserve_unchanged_rgba8_masked};
+use strassen_media::edit_preserve::{KeepUnchangedConfig, SourceImage, preserve_unchanged_rgba8_masked};
 use strassen_media::fit::SizeRule;
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8, resize_lanczos3_rgb8};

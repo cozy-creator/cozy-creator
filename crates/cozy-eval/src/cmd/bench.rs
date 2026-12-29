@@ -1,6 +1,6 @@
-//! `cozy-eval bench` CLI subcommand (`rc`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
+//! `cozy-eval bench` CLI subcommand (`rc`, `status`, `run`, `stages`, `kernel-sweep`, `report`, `serve`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
@@ -10,7 +10,7 @@ use cozy_eval::bench::{
     CozyRunnerConfig, DEFAULT_BENCH_DATASET, DEFAULT_MAX_CONSECUTIVE_FAILURES,
     DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES,
     KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase,
-    PromptRewriter, TARGET_GPU_IDS, comfy_model_supported, compute_kernel_ref_comparison,
+    PromptRewriter, TARGET_GPU_IDS, comfy_model_supported, compare_stages, compute_kernel_ref_comparison,
     default_model_specs, detect_git_rc_tag, detect_machine_info, find_kernel_setting, gpu_memory_limit,
     find_model_spec, generate_report, gpu_profile, is_fatal_preflight_error,
     kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id, resolve_hub_bench_suite,
@@ -85,12 +85,34 @@ enum BenchCommand {
     Status(StatusArgs),
     /// Run cached benchmarks across `fal`, `regression` (Old Cozy + 3-arm PE), and `comfyui` (7 GPUs).
     Run(BenchRunArgs),
+    /// Compare how long each stage took in finished runs before and after a change: what got slower, without loading and downloads.
+    Stages(StagesArgs),
     /// Sweep exact & lossy attention kernel settings for speed × quality (SSIM/MS-SSIM/PSNR + VIEScore vs `cudnn`).
     KernelSweep(KernelSweepArgs),
     /// Score cached outputs via `cozy-eval` and build a self-contained 5-tab interactive HTML report.
     Report(BenchReportArgs),
     /// Serve generated benchmark reports dynamically with a pure-Rust Tokio HTTP server.
     Serve(BenchServeArgs),
+}
+
+#[derive(Debug, Args)]
+struct StagesArgs {
+    /// Runs of the program without the change, by name (`SE-5`, from any folder), or by number or id in their project's folder. Or files with what `cozy run --json` or `cozy run show <run> --full --json` printed.
+    #[arg(long, required = true, num_args = 1.., value_name = "RUN|FILE")]
+    before: Vec<PathBuf>,
+    /// Runs of the program with it, on the same card and with the same request. The first run given for a side only shows that the others were warm: four on each side show differences from 5 %.
+    #[arg(long, required = true, num_args = 1.., value_name = "RUN|FILE")]
+    after: Vec<PathBuf>,
+    /// Path to the `cozy` CLI binary.
+    #[arg(long, default_value = "cozy")]
+    cozy_bin: PathBuf,
+}
+
+impl StagesArgs {
+    fn run(self) -> Result<ExitCode> {
+        print!("{}", compare_stages(&self.cozy_bin, &self.before, &self.after)?);
+        Ok(ExitCode::SUCCESS)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -220,7 +242,7 @@ struct BenchRunArgs {
     #[arg(long, default_value = "cozy")]
     cozy_bin: PathBuf,
     /// Cozy SemVer 2.0.0 version label stamped onto new Cozy cache records
-    /// (e.g. `0.29.0-rc.1`, `0.29.0-rc.2`, `0.29.0`).
+    /// (e.g. `0.29.0-rc.1`, `0.29.0-rc.2`, `0.29.0`). `current` asks the machine for its own.
     #[arg(long, default_value = "current")]
     cozy_version: String,
     /// Optional Cozy worker/engine SHA override.
@@ -482,6 +504,7 @@ impl BenchArgs {
             BenchCommand::Rc(args) => args.run(),
             BenchCommand::Status(args) => args.run(),
             BenchCommand::Run(args) => args.run(),
+            BenchCommand::Stages(args) => args.run(),
             BenchCommand::KernelSweep(args) => args.run(),
             BenchCommand::Report(args) => args.run(),
             BenchCommand::Serve(args) => args.run(),
@@ -802,9 +825,25 @@ impl StatusArgs {
             if !st.kernel_settings.is_empty() {
                 println!("Kernels:       {}", join_or_dash(&st.kernel_settings));
             }
+            if st.apart > 0 {
+                println!("Not compared:  {} with pictures: their model read names in place of labels, or nobody kept what it read", st.apart);
+            }
         }
         Ok(ExitCode::SUCCESS)
     }
+}
+
+/// The version and commit of the rows from `machine`. `current` is whichever runs there: under that word another program's rows would be found.
+fn running_version(cozy_bin: &Path, machine: Option<&str>, asked: &str, sha: Option<&str>, dry_run: bool) -> Result<(String, Option<String>)> {
+    let sha = sha.map(str::to_owned);
+    if asked != "current" || dry_run {
+        return Ok((asked.to_owned(), sha));
+    }
+    let info = machine.and_then(|name| detect_machine_info(cozy_bin, name));
+    let sha = sha.or_else(|| info.as_ref()?.commit.clone());
+    let version = resolve_rc_version(None, info.as_ref(), sha.as_deref(), None);
+    let version = version.ok_or_else(|| EvalError::Config("the version that runs isn't known, and saved rows go by it: name the machine with --machine, or the version with --cozy-version".into()))?;
+    Ok((version, sha))
 }
 
 impl BenchRunArgs {
@@ -898,10 +937,11 @@ impl BenchRunArgs {
             };
 
             let primary_gpu = gpus.first().cloned();
+            let (cozy_version, worker_sha) = running_version(&self.cozy_bin, self.machine.as_deref(), &self.cozy_version, self.worker_sha.as_deref(), self.dry_run)?;
             let cozy = CozyRunner::new(CozyRunnerConfig {
                 cozy_bin: self.cozy_bin.clone(),
-                cozy_version: self.cozy_version.clone(),
-                worker_sha: self.worker_sha.clone(),
+                cozy_version,
+                worker_sha,
                 machine: self.machine.clone(),
                 gpu_sku: primary_gpu,
                 gpu_memory_limit: memory_limit_of(&self.cozy_bin, self.machine.as_deref(), self.dry_run)?,
@@ -998,6 +1038,7 @@ impl BenchRunArgs {
                     );
                     continue;
                 };
+                let (cozy_version, worker_sha) = running_version(&self.cozy_bin, Some(&pod_name), &self.cozy_version, self.worker_sha.as_deref(), self.dry_run)?;
                 let gpu_memory_limit = memory_limit_of(&self.cozy_bin, Some(&pod_name), self.dry_run)?;
                 let comfy = comfy.clone().with_gpu_memory_limit(gpu_memory_limit);
 
@@ -1085,8 +1126,8 @@ impl BenchRunArgs {
 
                 let gpu_cozy = CozyRunner::new(CozyRunnerConfig {
                     cozy_bin: self.cozy_bin.clone(),
-                    cozy_version: self.cozy_version.clone(),
-                    worker_sha: self.worker_sha.clone(),
+                    cozy_version,
+                    worker_sha,
                     machine: Some(pod_name.clone()),
                     gpu_sku: Some(gpu_sku.clone()),
                     gpu_memory_limit,
@@ -1162,17 +1203,15 @@ fn memory_limit_of(cozy_bin: &std::path::Path, machine: Option<&str>, dry_run: b
 
 impl KernelSweepArgs {
     fn run(mut self) -> Result<ExitCode> {
-        // Resolve the mutable "current" label before looking up rendered outputs.
-        if !self.dry_run
+        if self.cozy_version != "current"
+            && !self.dry_run
+            && self.worker_sha.is_none()
             && let Some(name) = &self.machine
-            && let Some(info) = detect_machine_info(&self.cozy_bin, name)
         {
-            self.worker_sha = self.worker_sha.or(info.commit.clone());
-            if self.cozy_version == "current" {
-                self.cozy_version = resolve_rc_version(None, Some(&info), self.worker_sha.as_deref(), None)
-                    .unwrap_or(self.cozy_version);
-            }
+            self.worker_sha = detect_machine_info(&self.cozy_bin, name).and_then(|info| info.commit);
         }
+        (self.cozy_version, self.worker_sha) =
+            running_version(&self.cozy_bin, self.machine.as_deref(), &self.cozy_version, self.worker_sha.as_deref(), self.dry_run)?;
         let gpu_memory_limit = memory_limit_of(&self.cozy_bin, self.machine.as_deref(), self.dry_run)?;
         let parsed_preset = self.vlm.parse_preset()?;
         let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
@@ -1521,13 +1560,14 @@ impl BenchReportArgs {
 
         let summary = generate_report(&cache, &out_dir, &cfg, &scorers)?;
         println!(
-            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={}) kernel_groups={} kernel_runs={} alerts={} integrity_warnings={} evals_computed={} assets={}",
+            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={} two_sizes={}) kernel_groups={} kernel_runs={} alerts={} integrity_warnings={} evals_computed={} assets={}",
             summary.index_html.display(),
             summary.fal_pairs,
             summary.regression_cases,
             summary.comfy_cells,
             summary.comfy_speed_wins,
             summary.comfy_speed_losses,
+            summary.comfy_sizes_differ,
             summary.kernel_sweep_groups,
             summary.kernel_sweep_runs,
             summary.kernel_alerts,

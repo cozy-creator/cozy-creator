@@ -76,7 +76,6 @@ pub(crate) struct Api {
     /// What this computer last read of each package's releases.
     pub(crate) releases: crate::runs::target::Releases,
     /// Cached Hub model discovery tags kept across restarts (`kept-model-tags.json`).
-    pub(crate) model_tags: crate::hub::ModelTags,
     /// Memoized two-layer prompt enhancer service (`cl-1454`).
     pub(crate) enhancer: crate::enhance::EnhancerService,
     /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
@@ -94,8 +93,8 @@ pub(crate) struct Api {
     stop: watch::Sender<bool>,
     /// Set once cozy updated itself (cl-978): this Calcifer stops to start the installed binary in its place.
     updated: std::sync::atomic::AtomicBool,
-    /// When this Calcifer started: its own updates are keyed by it.
-    pub(crate) started_ms: i64,
+    /// One update of cozy at a time.
+    pub(crate) updating: tokio::sync::Mutex<()>,
 }
 
 /// Whether `path` is a content-addressed project media route (`/v1/projects/{id}/files/{file}` or `/v1/projects/{id}/thumbs/{sha256}`).
@@ -157,7 +156,6 @@ impl Api {
         token: &str,
     ) -> Arc<Self> {
         let packages_dir = machines.hubs.home().packages();
-        let model_tags = crate::hub::ModelTags::load(&machines.hubs.home().cache_dir());
         let api = Arc::new(Self {
             browser_address: std::sync::OnceLock::new(),
             development_web: std::sync::OnceLock::new(),
@@ -165,7 +163,6 @@ impl Api {
             machines,
             projects: Default::default(),
             releases: Default::default(),
-            model_tags,
             enhancer: Default::default(),
             packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
             codes: Default::default(),
@@ -174,7 +171,7 @@ impl Api {
             stopping: Arc::new(RwLock::new(false)),
             stop: watch::channel(false).0,
             updated: std::sync::atomic::AtomicBool::new(false),
-            started_ms: crate::store::now_ms(),
+            updating: Default::default(),
         });
         api.calcifer.serve_api(&api);
         crate::project::vault::start(&api);
@@ -207,23 +204,39 @@ impl Api {
         Ok(owed)
     }
 
-    /// What keeps this Calcifer from restarting now but `own`, its update's run (cl-978): runs going (its machines', its own),
-    /// and requests being served. None: it's idle; a page with a stream open reconnects.
-    pub(crate) fn busy_but(&self, own: &str) -> Result<Option<String>, Error> {
+    /// Whether something goes on that a restart for cozy's own update would interrupt (cl-978), but updates themselves: a run, a request being
+    /// answered, a project's work or what it still owes, anything else Calcifer does, or a run another computer has going on this one's
+    /// engine. A page that only looks reconnects.
+    pub(crate) async fn busy(&self) -> Result<bool, Error> {
         let internal = |e: StoreError| Error::internal("store_unreadable", e.to_string());
-        let runs: usize = self.calcifer.each_store(|store| store.unsettled().map(|ids| ids.len())).map_err(internal)?.into_iter().sum();
-        let here: usize = self.calcifer.each_store(|store| Ok(store.unsettled_here()?.into_iter().filter(|id| id.as_str() != own).count())).map_err(internal)?.into_iter().sum();
-        let requests = self.activity.requests.load(Ordering::Relaxed);
-        let mut busy = vec![];
-        match runs + here {
-            0 => {}
-            1 => busy.push("a run is going".to_owned()),
-            n => busy.push(format!("{n} runs are going")),
+        let own = |id: &RunId| self.calcifer.store().run(id.as_str()).is_ok_and(|row| row.is_some_and(|row| row.target == ::api::calcifer::hub::job::COZY_UPDATE));
+        let runs = self.calcifer.each_store(|store| Ok(!store.unsettled()?.is_empty() || store.unsettled_here()?.iter().any(|id| !own(id)))).map_err(internal)?;
+        let going = runs.contains(&true) || self.activity.requests.load(Ordering::Relaxed) > 0 || self.calcifer.does_more_than_update() || crate::project::any_at_work(self);
+        Ok(going || self.machines.engine_runs().await)
+    }
+
+    /// Puts the cozy `staged` in place for update `run` and stops this Calcifer for it, which starts it (`serve::main`). False: something began
+    /// meanwhile, `run` was canceled, or another cozy has the kernels' folder, and nothing has changed. No request that changes anything is let
+    /// in while it looks and does it, and none waits behind it: it's now or not at all.
+    pub(crate) async fn restart_on(self: &Arc<Self>, staged: &mut Option<::api::update::Staged>, run: &RunId) -> Result<bool, Error> {
+        crate::project::vault::save_open().await;
+        let Ok(mut stopping) = self.stopping.try_write() else { return Ok(false) };
+        let canceled = self.calcifer.store().run(run.as_str()).is_ok_and(|row| row.is_none_or(|row| row.cancel_requested));
+        if canceled || self.busy().await? {
+            return Ok(false);
         }
-        if requests > 0 {
-            busy.push(format!("{requests} request(s) in flight"));
+        let home = &self.machines.home;
+        if let Some(staged) = staged.as_mut() && !staged.ready(home)? {
+            return Ok(false);
         }
-        Ok((!busy.is_empty()).then(|| busy.join(", ")))
+        if let Some(staged) = staged.take() {
+            staged.activate(home).await?;
+        }
+        *stopping = true;
+        self.updated.store(true, Ordering::Relaxed);
+        drop(stopping);
+        self.stop();
+        Ok(true)
     }
 
     /// Stops this Calcifer for the cozy it updated to, which starts in its place (`serve::main`): as `down` does, admission closed
@@ -307,10 +320,11 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
         .route("/v1/sidecars/provision", post(provision_sidecars))
-        .route("/v1/settings", get(crate::reports::show).put(crate::reports::change).patch(crate::reports::patch))
+        .route("/v1/settings", get(crate::settings::show).patch(crate::settings::patch))
         .route("/v1/appearance", get(appearance).put(set_appearance))
         .route("/v1/activity", get(activity))
         .route("/v1/machines", get(machines::list).post(machines::create))
+        .route("/v1/operations/{id}", delete(crate::doing::stop))
         .route("/v1/machines/share", post(machines::share))
         .route("/v1/machines/join", post(machines::join))
         .route("/v1/machines/local/peers/{name}", delete(machines::unshare))
@@ -433,6 +447,7 @@ fn locked(code: &str) -> Error {
         "project_busy" => ("project_busy", "The project's storage is busy for a moment. Try again."),
         "project_view_changed" => ("project_view_changed", "The project was locked and unlocked again while this was asked. Try again."),
         "project_inspection" => ("project_busy", "Cozy is checking the project's storage for a moment. Try again."),
+        crate::project::UNSAID => (crate::project::UNSAID, "This project takes nothing new yet: its last lock ended its renders, and Cozy couldn't save that. The project says why, and Cozy keeps trying."),
         "project_acting" => ("project_acting", "The project is busy with another change to it. Try again when that finishes."),
         "project_transition" => ("project_transition", "The project's storage is changing (it's locking, unlocking or converting). Try again when that finishes."),
         // Reached by a run alone (`/v1/runs/{id}`), a locked encrypted project and a plaintext one not open look alike here: nothing
@@ -825,10 +840,8 @@ pub(crate) async fn show(
     (run.waiting, run.progress, run.queue_position, run.gpu, run.gpu_width) =
         (record.waiting, record.progress, record.queue_position, record.gpu, record.gpu_width);
     (run.name, run.project, run.project_id, run.stalled) = (record.name, record.project, record.project_id, record.stalled);
-    run.request = crate::runs::asked(&row);
-    if let Some(asked) = run.request.as_mut().filter(|_| row.kind == api::calcifer::Kind::Call) {
-        asked.prompt = api.calcifer.prompt(&row)?.asked;
-    }
+    let prompt = if row.kind == api::calcifer::Kind::Call { api.calcifer.prompt(&row)? } else { Default::default() };
+    run.request = crate::runs::asked(&row, &prompt).map(|asked| api::calcifer::RunAsked { prompt: prompt.asked, ..asked });
     run.report = crate::runs::report::of(&run);
     Ok(Json(run))
 }
@@ -1419,6 +1432,8 @@ pub(crate) mod follow_tests {
         let taken = begin(calcifer, id, "running");
         if taken {
             tell(calcifer, id, vec![v1::Event::Outcome(outcome)]).await;
+            // Its own driver still waits for the machine, and a lock waits for that one.
+            calcifer.wake(id);
         }
         taken
     }
@@ -1813,7 +1828,7 @@ pub(crate) mod follow_tests {
             for step in steps {
                 match step {
                     "store end" => ended = store.settle(id.as_str(), &outcome, 1).unwrap(),
-                    "store file" => saved = store.exported(id.as_str(), "image", 0, 1, &dir.path().join("image.png"), Default::default()).unwrap(),
+                    "store file" => saved = store.exported(id.as_str(), "image", 0, 1, &dir.path().join("image.png"), Default::default()).unwrap().unwrap().0,
                     "say end" => calcifer.publish(&id, ended.clone()),
                     _ => calcifer.publish(&id, saved.clone()),
                 }

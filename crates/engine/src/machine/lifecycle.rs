@@ -23,7 +23,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use api::error::Error;
+use api::{error::Error, machine::Broken};
 
 /// The idle window, `RentalIdleTimeoutSeconds` in the CLI.
 /// Category (d) owner ruling (2026-10-10 / Q18 default): 15-minute machine idle, 5-minute local executor idle.
@@ -127,6 +127,7 @@ struct Ledger {
     released: bool,
 }
 
+#[derive(Clone)]
 struct State {
     ledger: Ledger,
     jobs: Jobs,
@@ -171,7 +172,7 @@ pub(crate) struct Lifecycle {
     /// and when an admission or a follower lets go: the idle clock may start.
     changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Why nothing can run here (cl-977): new work is refused, and a rental releases itself once nothing works there.
-    broken: std::sync::OnceLock<String>,
+    broken: std::sync::OnceLock<Broken>,
 }
 
 /// How long this computer's machine stays up idle while broken (cl-977): long enough for whoever started it to hear why.
@@ -245,6 +246,7 @@ pub(crate) fn now_ms() -> i64 {
 
 impl Lifecycle {
     pub(crate) fn is_local(&self) -> bool { !self.rental }
+
 
     /// `fresh` starts this root's first idle clock; a rental's restart keeps the persisted
     /// ledger. Each start of this computer's machine is a use: its clock starts again, and an
@@ -320,14 +322,14 @@ impl Lifecycle {
     }
 
     /// Nothing can run here (cl-977): it takes no new work, and a rental releases itself once nothing works there.
-    pub(crate) fn broken(&self, why: &str) {
-        let _ = self.broken.set(why.to_owned());
+    pub(crate) fn broken(&self, why: Broken) {
+        let _ = self.broken.set(why);
         self.changed();
         crate::activity::status_changed();
     }
 
     /// Returns the recorded broken reason, if any (exposed on `/v1/status` even when latched at runtime).
-    pub(crate) fn broken_reason(&self) -> Option<String> {
+    pub(crate) fn broken_reason(&self) -> Option<Broken> {
         self.broken.get().cloned()
     }
 
@@ -336,7 +338,7 @@ impl Lifecycle {
     /// runtime process stays stuck in uninterruptible kernel sleep.
     pub(crate) fn mark_driver_wedged(&self, why: &str) {
         self.driver_wedged.store(true, Ordering::Release);
-        self.broken(why);
+        self.broken(Broken { code: "gpu_driver_wedged".into(), message: why.to_owned() });
     }
 
     /// Whether the host GPU driver has been latched as permanently wedged (`cl-1435`).
@@ -405,9 +407,21 @@ impl Lifecycle {
 
     /// When the idle clock started, as last read: none while working, activating or released.
     fn idle_since(&self) -> Option<i64> {
-        let state = self.state.lock().unwrap();
-        let idle = !self.working(&state) && !state.activating && !state.ledger.released;
-        idle.then(|| self.idle_end(&state) - self.window())
+        self.idle_since_by(&self.state.lock().unwrap())
+    }
+    fn idle_since_by(&self, state: &State) -> Option<i64> {
+        let idle = !self.working(state) && !state.activating && !state.ledger.released;
+        idle.then(|| self.idle_end(state) - self.window())
+    }
+
+    /// How long nothing has used this machine, with `jobs` read just now, after admission epoch `epoch`: no job, no request that may
+    /// bring one, no bytes that moved. None while something does.
+    pub(crate) fn unused_for(&self, jobs: Jobs, epoch: u64) -> Option<Duration> {
+        let mut state = self.state.lock().unwrap().clone();
+        state.jobs = Jobs { working: jobs.working, ended_ms: jobs.ended_ms.max(state.jobs.ended_ms) };
+        state.sampled = epoch;
+        let since = self.idle_since_by(&state)?;
+        Some(Duration::from_millis((now_ms() - since).max(0) as u64))
     }
 
     /// A client follows a run's events or a log: the machine is in use until it lets go.
@@ -424,7 +438,7 @@ impl Lifecycle {
                 "the machine is activating an update; submit again once it is back",
             ));
         }
-        if let Some(why) = self.broken.get() {
+        if let Some(Broken { message: why, .. }) = self.broken.get() {
             let then = match self.rental {
                 true => "it releases itself",
                 false => "it stops after 2 idle minutes, and its next use starts it and checks again",
@@ -526,10 +540,10 @@ impl Lifecycle {
             let mut ledger = state.ledger.clone();
             ledger.last_job_ended_ms = ledger.last_job_ended_ms.max(ended_ms);
             ledger.keepalive_streak_start_ms = 0;
-            if let Err(error) = self.save(&ledger) {
-                tracing::warn!("the idle ledger could not record job activity: {error}");
-            } else {
-                state.ledger = ledger;
+            // This computer's machine is never let go for idling: its ledger is kept in memory.
+            match if self.rental { self.save(&ledger) } else { Ok(()) } {
+                Ok(()) => state.ledger = ledger,
+                Err(error) => tracing::warn!("the idle ledger could not record job activity: {error}"),
             }
         }
     }
@@ -865,10 +879,10 @@ pub(crate) async fn release_when_idle(
                 lifecycle.claim()
             };
             match claimed {
-                Ok(true) => match hub.release().await {
+                Ok(true) => match hub.release(lifecycle.broken.get().map(|why| why.code.as_str())).await {
                     Ok(()) => {
                         match lifecycle.broken.get() {
-                            Some(why) => tracing::info!("broken ({why}); Tensorhub accepted the release"),
+                            Some(Broken { message: why, .. }) => tracing::info!("broken ({why}); Tensorhub accepted the release"),
                             None => tracing::info!(target: crate::config::MACHINE, "15 minutes without a job; Tensorhub accepted the release"),
                         }
                         return;
@@ -922,12 +936,14 @@ pub(crate) async fn release_when_idle(
 /// executors outside the warm sets exit (`release`), after the whole window the machine stops
 /// (`stop`, false when work came meanwhile) and this process exits. While `kept` (another
 /// computer's controller is authorized to use it, or a warm set member is held here) it stays up,
-/// It sleeps until activity or the next deadline.
+/// It sleeps until activity or the next deadline. Without `ends_idle` nothing is released and it never exits for being idle: another
+/// program decides that (`--gpu-arbiter-socket`).
 pub(crate) fn exit_when_idle(
     lifecycle: Arc<Lifecycle>,
     engine: Arc<crate::execution::Engine>,
     release: impl Fn(),
     stop: impl Fn() -> io::Result<bool>,
+    ends_idle: bool,
     kept: impl Fn() -> bool,
     rebind: impl Fn() -> bool,
     kill_runtimes: impl Fn(&str) -> usize,
@@ -979,8 +995,10 @@ pub(crate) fn exit_when_idle(
             }
         }
         if now >= since + grace / EXECUTORS_PART && released != Some(since) {
-            tracing::info!("idle {} s: its executors end and give back what they hold", (now - since) / 1000);
-            release();
+            if ends_idle {
+                tracing::info!("idle {} s: its executors end and give back what they hold", (now - since) / 1000);
+                release();
+            }
             released = Some(since);
         }
         // A broken machine serves no controller: it stops, and its next start checks again.
@@ -988,7 +1006,7 @@ pub(crate) fn exit_when_idle(
         if lifecycle.kept.swap(held, Ordering::AcqRel) != held {
             crate::activity::status_changed();
         }
-        if now >= since + grace && !held {
+        if ends_idle && now >= since + grace && !held {
             match lifecycle.claim().and_then(|claimed| Ok(claimed && stop()?)) {
                 Ok(true) => {
                     tracing::info!("idle {} s: this machine exits until it is used", (now - since) / 1000);
@@ -1135,6 +1153,31 @@ mod tests {
             check_in_stale_limit(Duration::from_secs(30)),
             Duration::from_secs(90)
         );
+    }
+
+    /// For `--idle-exit-secs`: the time counts from the last job's end and from the last bytes read, not while either goes on (cr-721).
+    #[test]
+    fn a_machine_is_unused_from_its_last_job_or_bytes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        for rental in [false, true] {
+            let lifecycle = Lifecycle::open(dir.path().join(format!("{rental}.json")), rental, true, 900_000).unwrap();
+            let long_ago = now_ms() - 600_000;
+            lifecycle.state.lock().unwrap().ledger.idle_since_ms = long_ago;
+            let secs = |working, ended_ms| lifecycle.unused_for(Jobs { working, ended_ms }, lifecycle.epoch()).map(|unused| unused.as_secs());
+            assert!(secs(false, 0).unwrap() >= 600);
+            assert_eq!(secs(true, 0), None);
+            assert!((100..160).contains(&secs(false, now_ms() - 100_000).unwrap()));
+            // A request that may bring a job: also once it's through, if the jobs were read before.
+            let before = lifecycle.epoch();
+            let admission = lifecycle.admit().unwrap();
+            assert_eq!(secs(false, 0), None);
+            drop(admission);
+            assert_eq!(lifecycle.unused_for(Jobs::default(), before), None);
+            assert!(secs(false, 0).unwrap() >= 600);
+            // A result is being fetched.
+            lifecycle.transferred();
+            assert!(secs(false, now_ms() - 100_000).unwrap() < 60);
+        }
     }
 
     #[test]
@@ -1345,7 +1388,7 @@ mod tests {
         let reason = "GPU driver wedged (NVML unresponsive >120s)";
         lifecycle.mark_driver_wedged(reason);
         assert!(lifecycle.driver_wedged());
-        assert_eq!(lifecycle.broken_reason().as_deref(), Some(reason));
+        assert_eq!(lifecycle.broken_reason().unwrap().message, reason);
 
         // New work is immediately refused as `machine_broken`.
         let err = lifecycle.admit().err().expect("broken machine must refuse admission");

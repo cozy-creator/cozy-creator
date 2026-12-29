@@ -28,6 +28,7 @@ use strassen_media::{RgbImage, decode_image_file_rgb};
 use super::arms::{self, ArmsCase};
 use super::cache::{BenchCache, eval_cache_key, kernel_ref_cache_key};
 use super::kept;
+use super::words;
 use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
     KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, LOSSY_QUALITY_FLOOR_SSIM,
@@ -182,6 +183,9 @@ pub struct GeneratedReportSummary {
     pub comfy_cells: usize,
     pub comfy_speed_wins: usize,
     pub comfy_speed_losses: usize,
+    /// Cells without a speed verdict, as the two arms' files have different sizes.
+    #[serde(default)]
+    pub comfy_sizes_differ: usize,
     pub kernel_alerts: usize,
     pub kernel_sweep_groups: usize,
     pub kernel_sweep_runs: usize,
@@ -973,6 +977,9 @@ pub fn generate_report(
     });
     let comfy_records: Vec<_> = cache.list_records("comfyui")?.into_iter().filter(whole_gpu).collect();
     let versions: BTreeSet<_> = cozy_records.iter().filter_map(|rec| rec.cozy_version.clone()).collect();
+    // A row stands beside no other if nobody knows what its model read, or if that was a name such as `<ref1>`.
+    let (mut apart, cozy_records): (Vec<CacheRecord>, Vec<CacheRecord>) = cozy_records.into_iter().partition(words::apart);
+    apart.sort_by(|a, b| (&a.cozy_version, &a.model, &a.case_id).cmp(&(&b.cozy_version, &b.model, &b.case_id)));
     let versions = Vec::from_iter(versions);
 
     let model_specs: BTreeMap<String, ModelBenchSpec> = default_model_specs()
@@ -1256,6 +1263,8 @@ pub fn generate_report(
             qwen4_pe.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
         let arms = [cur_raw, official_pe, qwen4_pe];
         let kept = arms.map(|rec| kept::of_record(rec?, case, model_specs.get(model)));
+        // A change of our own prompt text is one to look at. But then the two pictures say nothing of which version is better.
+        let other_words = old_raw.zip(cur_raw).filter(|(old, cur)| !words::same(old, cur)).and_then(|(old, cur)| Some([words::of(old)?, words::of(cur)?]));
 
         reg_rows.push(json!({
             "model": model,
@@ -1271,6 +1280,7 @@ pub fn generate_report(
             "qwen4_pe": qwen4_pe.map(|r| record_to_report_json(r, q4_asset, eval_by_record_key.get(&r.cache_key))),
             "official_kept": kept[1],
             "qwen4_kept": kept[2],
+            "other_words": other_words,
         }));
         if case.is_none() {
             continue;
@@ -1300,12 +1310,17 @@ pub fn generate_report(
             .map(normalize_gpu_id)
             .unwrap_or_else(|| "unknown".to_owned());
         gpus_with_data.insert(gpu_id.clone());
-        comfy_cells_map.insert((gpu_id, rec.model.clone(), rec.case_id.clone()), rec);
+        // The newest that finished: one made at another size or with another ComfyUI stays in the cache beside it.
+        let cell = comfy_cells_map.entry((gpu_id, rec.model.clone(), rec.case_id.clone())).or_insert(rec);
+        if (rec.status == "ok", &rec.created_at) > (cell.status == "ok", &cell.created_at) {
+            *cell = rec;
+        }
     }
 
     let mut comfy_rows: Vec<Value> = Vec::new();
     let mut comfy_speed_wins = 0usize;
     let mut comfy_speed_losses = 0usize;
+    let mut comfy_sizes_differ = 0usize;
 
     for ((gpu_id, model, case_id), comfy_rec) in &comfy_cells_map {
         // Never silently fall back to stale `v0.1.0-first` / `v0.1.0-perf` worker builds when
@@ -1320,10 +1335,16 @@ pub fn generate_report(
             Some(gpu_id),
         );
 
+        let sizes = [cozy_rec, Some(*comfy_rec)].map(|rec| rec.and_then(|rec| size_of(cache, rec)));
         let (speed_verdict, speedup_vs_comfy) = match (
             cozy_rec.and_then(CacheRecord::primary_time_s),
             comfy_rec.primary_time_s(),
         ) {
+            // Times of two sizes say nothing about which is faster.
+            (Some(_), Some(_)) if matches!(sizes, [Some(ours), Some(theirs)] if ours != theirs) => {
+                comfy_sizes_differ += 1;
+                ("sizes_differ", None)
+            }
             (Some(zt), Some(ct)) if zt > 0.0 && ct > 0.0 => {
                 let ratio = round2(ct / zt);
                 if zt <= ct {
@@ -1380,8 +1401,8 @@ pub fn generate_report(
             "speed_verdict": speed_verdict,
             "speedup_vs_comfy": speedup_vs_comfy,
             "precision_note": precision_note,
-            "cozy": cozy_rec.map(|r| record_to_report_json(r, cozy_asset, eval_by_record_key.get(&r.cache_key))),
-            "comfyui": record_to_report_json(comfy_rec, comfy_asset, eval_by_record_key.get(&comfy_rec.cache_key)),
+            "cozy": cozy_rec.map(|r| sized(record_to_report_json(r, cozy_asset, eval_by_record_key.get(&r.cache_key)), sizes[0])),
+            "comfyui": sized(record_to_report_json(comfy_rec, comfy_asset, eval_by_record_key.get(&comfy_rec.cache_key)), sizes[1]),
         }));
     }
 
@@ -1416,6 +1437,12 @@ pub fn generate_report(
         };
         if replace {
             slot.insert(ks, rec);
+        }
+    }
+
+    for by_kernel in kernel_groups_map.values_mut() {
+        if let Some(exact) = by_kernel.get(EXACT_REF_KERNEL_ID).copied() {
+            by_kernel.retain(|_, rec| words::same(rec, exact));
         }
     }
 
@@ -1675,6 +1702,7 @@ pub fn generate_report(
             "comfy_cells": comfy_rows.len(),
             "comfy_speed_wins": comfy_speed_wins,
             "comfy_speed_losses": comfy_speed_losses,
+            "comfy_sizes_differ": comfy_sizes_differ,
             "kernel_alerts": kernel_alerts.len(),
             "kernel_sweep_groups": kernel_rows.len(),
             "kernel_sweep_runs": kernel_sweep_runs,
@@ -1682,6 +1710,8 @@ pub fn generate_report(
             "cache": refreshed_status,
         },
         "integrity_warnings": integrity_warnings,
+        "apart": apart.iter().map(|rec| json!({"model": rec.model, "model_name": model_display_name(&rec.model, &model_specs), "case_id": rec.case_id, "arm": rec.arm,
+            "cozy_version": rec.cozy_version, "gpu_sku": rec.gpu_sku})).collect::<Vec<_>>(),
         "kernel_alerts": kernel_alerts,
         "fal_rows": fal_rows,
         "reg_rows": reg_rows,
@@ -1710,6 +1740,7 @@ pub fn generate_report(
         comfy_cells: comfy_rows.len(),
         comfy_speed_wins,
         comfy_speed_losses,
+        comfy_sizes_differ,
         kernel_alerts: kernel_alerts.len(),
         kernel_sweep_groups: kernel_rows.len(),
         kernel_sweep_runs,
@@ -1845,6 +1876,24 @@ fn case_display_title(case_id: &str, case: Option<&PromptCase>) -> String {
         "perf_sdxl_4k_hidiffusion" => "SDXL 4096² HiDiffusion".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// The size of what `rec` made, read from the file. Without the file, what the record says.
+fn size_of(cache: &BenchCache, rec: &CacheRecord) -> Option<(u32, u32)> {
+    let file = rec.output_blob.as_deref().map(|blob| cache.blob_abs_path(blob)).filter(|path| path.is_file());
+    let read = file.and_then(|path| match &rec.media_kind[..] {
+        "video" => strassen_media::Mp4Reader::probe(&path).ok().map(|probe| (probe.width, probe.height)),
+        _ => strassen_media::probe_file(&path).map(|header| (header.width, header.height)),
+    });
+    read.or(rec.width.zip(rec.height))
+}
+
+/// `card` with the size that the file has.
+fn sized(mut card: Value, size: Option<(u32, u32)>) -> Value {
+    if let Some((width, height)) = size {
+        (card["width"], card["height"]) = (json!(width), json!(height));
+    }
+    card
 }
 
 fn record_to_report_json(
@@ -2061,8 +2110,19 @@ function renderEvalChips(ev) {
   return chips.join(' ');
 }
 
-function renderArmCard(label, rec, kept) {
-  if (!rec) return `<div class="arm"><div class="arm-title"><span>${esc(label)}</span><span class="badge neutral">Missing</span></div></div>`;
+// The speed verdict of a Cozy and ComfyUI cell. There's none for two sizes.
+function speedBadge(row) {
+  const size = (rec) => `${rec.width}×${rec.height}`;
+  if (row.speed_verdict === 'sizes_differ') return `<span class="badge warn">NO SPEED VERDICT · Cozy ${size(row.cozy)}, ComfyUI ${size(row.comfyui)}</span>`;
+  const cls = row.speed_verdict === 'win' ? 'win' : (row.speed_verdict === 'loss' ? 'loss' : 'neutral');
+  return `<span class="badge ${cls}">${row.speed_verdict.toUpperCase()}${row.speedup_vs_comfy ? ` · ${row.speedup_vs_comfy}×` : ''}</span>`;
+}
+
+// What an empty raw card says: there may be a row that's set aside for its words.
+const absent = (r, version) => DATA.apart.some(a => a.model === r.model && a.case_id === r.case_id && a.arm === 'raw' && a.cozy_version === version) ? 'Set aside: see Overview' : 'Missing';
+
+function renderArmCard(label, rec, kept, missing = 'Missing') {
+  if (!rec) return `<div class="arm"><div class="arm-title"><span>${esc(label)}</span><span class="badge neutral">${esc(missing)}</span></div></div>`;
   const media = rec.asset
     ? (rec.media_kind === 'video'
         ? `<video controls muted loop src="${esc(rec.asset)}"></video>`
@@ -2107,9 +2167,7 @@ function renderArmCard(label, rec, kept) {
             const row = cellMap.get(`${g.id}::${w.model}::${w.case_id}`);
             if (!row) return `<td><span class="badge neutral">Not run</span></td>`;
             const c = row.comfyui, z = row.cozy;
-            const cls = row.speed_verdict === 'win' ? 'win' : (row.speed_verdict === 'loss' ? 'loss' : 'neutral');
-            const sp = row.speedup_vs_comfy ? ` (${row.speedup_vs_comfy}×)` : '';
-            return `<td><div><b>${fmtSec(z?.time_s)}</b> / ${fmtSec(c?.time_s)}</div><span class="badge ${cls}">${row.speed_verdict.toUpperCase()}${sp}</span></td>`;
+            return `<td><div><b>${fmtSec(z?.time_s)}</b> / ${fmtSec(c?.time_s)}</div>${speedBadge(row)}</td>`;
           }).join('') + `</tr>`).join('') + `</tbody></table>`;
   }
 
@@ -2137,7 +2195,9 @@ function renderArmCard(label, rec, kept) {
     <h2>Cozy vs ComfyUI Speed Matrix (Cozy / ComfyUI warm median)</h2>
     ${matrixHtml}
     <h2>Kernel Dispatch &amp; Residency Alerts</h2>
-    ${alertsHtml}`;
+    ${alertsHtml}
+    ${DATA.apart.length ? `<h2>Saved Rows Beside No Other</h2><details class="card"><summary>${DATA.apart.length} with pictures: their model read names such as &lt;ref1&gt; in place of its labels, or nobody kept what it read</summary>
+      <pre>${DATA.apart.map(a => esc(`${a.cozy_version ?? 'unknown'} · ${a.model_name} · ${a.case_id} · ${a.arm} · ${a.gpu_sku ?? 'unknown'}`)).join('\n')}</pre></details>` : ''}`;
 })();
 
 (function renderFal() {
@@ -2158,7 +2218,7 @@ function renderArmCard(label, rec, kept) {
         <div class="prompt-box">${esc(r.prompt)}</div>
         ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
         <div class="arm-grid">
-          ${renderArmCard('Cozy (' + (r.cozy?.cozy_version || DATA.current_version || 'current') + ')', r.cozy)}
+          ${renderArmCard('Cozy (' + (r.cozy?.cozy_version || DATA.current_version || 'current') + ')', r.cozy, undefined, absent(r, DATA.current_version))}
           ${renderArmCard('fal.ai (' + (r.fal?.fal_endpoint || 'oracle') + ')', r.fal)}
         </div>
       </div>`).join('') : `<div class="empty">No fal.ai comparison records found.</div>`;
@@ -2191,9 +2251,11 @@ function renderArmCard(label, rec, kept) {
         </div>
         <div class="prompt-box">${esc(r.prompt)}</div>
         ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
+        ${r.other_words ? `<div><span class="badge warn">NO VERDICT</span> Old and Current read other words, so this doesn't show which version is better.
+          <details><summary>What each read</summary><pre>${r.other_words.map((w, i) => `${i ? 'Current' : 'Old'}: ${esc(w)}`).join('\n\n')}</pre></details></div>` : ''}
         <div class="arm-grid">
-          ${renderArmCard('Old Cozy (' + DATA.old_version + ' raw)', r.old_raw)}
-          ${renderArmCard('Current Cozy (' + DATA.current_version + ' raw)', r.cur_raw)}
+          ${renderArmCard('Old Cozy (' + DATA.old_version + ' raw)', r.old_raw, undefined, absent(r, DATA.old_version))}
+          ${renderArmCard('Current Cozy (' + DATA.current_version + ' raw)', r.cur_raw, undefined, absent(r, DATA.current_version))}
           ${renderArmCard('Official / Native PE', r.official_pe, r.official_kept)}
           ${renderArmCard('Qwen-4 PE (Cozy Custom)', r.qwen4_pe, r.qwen4_kept)}
         </div>
@@ -2208,7 +2270,7 @@ function renderArmCard(label, rec, kept) {
   const el = document.getElementById('tab-comfy');
   el.innerHTML = `<div class="filters">
     <select id="comfy-gpu"><option value="">All GPUs (${gpus.length})</option>${gpus.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('')}</select>
-    <select id="comfy-verdict"><option value="">All verdicts</option><option value="loss">Losses only</option><option value="win">Wins only</option></select>
+    <select id="comfy-verdict"><option value="">All verdicts</option><option value="loss">Losses only</option><option value="win">Wins only</option><option value="sizes_differ">Two sizes only</option></select>
   </div><div id="comfy-list"></div>`;
   function draw() {
     const gf = document.getElementById('comfy-gpu').value;
@@ -2219,7 +2281,7 @@ function renderArmCard(label, rec, kept) {
         <div class="card-head">
           <h3>${esc(r.gpu_name)} · ${esc(r.model_name)} — ${esc(r.case_title)}</h3>
           <div>
-            <span class="badge ${r.speed_verdict === 'win' ? 'win' : (r.speed_verdict === 'loss' ? 'loss' : 'neutral')}">${r.speed_verdict.toUpperCase()}${r.speedup_vs_comfy ? ' · ' + r.speedup_vs_comfy + '×' : ''}</span>
+            ${speedBadge(r)}
             ${r.precision_note ? `<span class="badge warn">${esc(r.precision_note)}</span>` : ''}
           </div>
         </div>
@@ -2498,6 +2560,111 @@ mod tests {
             assert!(score.ssim.unwrap() > 0.97);
             assert_eq!(score.copy_paste_detected, Some(copied));
         }
+    }
+
+    /// Which arm is faster is said only of two pictures of one size, and by the files: a record can have the size that was asked for.
+    #[test]
+    fn a_speed_verdict_needs_two_pictures_of_one_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
+        for (case, ours, theirs) in [("same", 32u32, 32), ("larger", 64, 32), ("no_file", 64, 0)] {
+            for (track, size, seconds) in [("cozy", ours, 1.0), ("comfyui", theirs, 2.0)] {
+                let mut rec = base_record(&format!("{track}-{case}"), case, "rc/0.30.0");
+                rec.track = track.to_owned();
+                (rec.warm_median_s, rec.wall_s, rec.execution_s) = (Some(seconds), Some(seconds), Some(seconds));
+                if track == "comfyui" {
+                    (rec.arm, rec.cozy_version) = ("comfyui".to_owned(), None);
+                }
+                if size > 0 {
+                    let png = strassen_media::encode_png_rgb(&vec![90; (size * size * 3) as usize], size, size).unwrap();
+                    let (sha, blob) = cache.put_blob_bytes(&png, "png").unwrap();
+                    (rec.output_sha256, rec.output_blob) = (Some(sha), Some(blob));
+                }
+                cache.put_record(&rec).unwrap();
+            }
+        }
+        // One from before, of another size, whose key sorts behind the new one's.
+        let mut old = cache.get_record("comfyui", "comfyui-same").unwrap().unwrap();
+        let png = strassen_media::encode_png_rgb(&[90; 16 * 16 * 3], 16, 16).unwrap();
+        (old.cache_key, old.created_at) = ("comfyui-same-old".to_owned(), "2026-12-17T00:00:00Z".to_owned());
+        old.output_blob = Some(cache.put_blob_bytes(&png, "png").unwrap().1);
+        cache.put_record(&old).unwrap();
+        // And a newer one that failed.
+        let mut failed = cache.get_record("comfyui", "comfyui-same").unwrap().unwrap();
+        (failed.cache_key, failed.created_at) = ("comfyui-same-retry".to_owned(), "2026-12-19T00:00:00Z".to_owned());
+        (failed.status, failed.warm_median_s, failed.wall_s, failed.execution_s, failed.output_blob) = ("oom".to_owned(), None, None, None, None);
+        cache.put_record(&failed).unwrap();
+        let cfg = BenchReportConfig { current_version: Some("rc/0.30.0".to_owned()), skip_eval: true, ..BenchReportConfig::default() };
+        let summary = generate_report(&cache, &tmp.path().join("report"), &cfg, &BenchScorers::none()).unwrap();
+        assert_eq!((summary.comfy_speed_wins, summary.comfy_speed_losses, summary.comfy_sizes_differ), (1, 0, 2));
+        let data: Value = serde_json::from_slice(&fs::read(&summary.data_json).unwrap()).unwrap();
+        let row = |case: &str| data["comfy_rows"].as_array().unwrap().iter().find(|row| row["case_id"] == case).unwrap().clone();
+        assert_eq!((&row("same")["speed_verdict"], &row("same")["speedup_vs_comfy"]), (&json!("win"), &json!(2.0)));
+        for case in ["larger", "no_file"] {
+            let row = row(case);
+            assert_eq!((&row["speed_verdict"], &row["speedup_vs_comfy"]), (&json!("sizes_differ"), &Value::Null), "{case}");
+            assert_eq!((&row["cozy"]["width"], &row["comfyui"]["width"]), (&json!(64), &json!(32)), "{case}");
+        }
+    }
+
+    /// If the models of an old and a current row read other words, the report says so beside both. A row with a name in place of its label, or
+    /// from before rows kept what was read, stands beside none, nor beside fal.ai's.
+    #[test]
+    fn rows_whose_models_read_other_words_give_no_verdict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
+        let png = strassen_media::encode_png_rgb(&[90; 32 * 32 * 3], 32, 32).unwrap();
+        let blob = cache.put_blob_bytes(&png, "png").unwrap().1;
+        let put = |case: &str, version: Option<&str>, sent: &str, read: Option<&str>| {
+            let mut rec = base_record(&format!("{case}-{}", version.unwrap_or("fal")), case, version.unwrap_or_default());
+            if version.is_none() {
+                (rec.track, rec.arm, rec.cozy_version) = ("fal".to_owned(), "fal".to_owned(), None);
+            }
+            (rec.prompt_sent, rec.output_blob) = (sent.to_owned(), Some(blob.clone()));
+            rec.ref_paths = if case == "text" { vec![] } else { vec![blob.clone()] };
+            if let Some(read) = read {
+                let record = json!({"result": {"prompt": read}});
+                words::keep(&mut rec.metadata, "flux.3-klein/image", sent, &record);
+            }
+            cache.put_record(&rec).unwrap();
+        };
+        let (old, new) = (Some("0.29.0"), Some("0.30.0"));
+        let typed = "Edit <edit:ref1>: a scarf";
+        put("text", old, "a fox", None);
+        put("text", new, "a fox", Some("a fox"));
+        put("same", old, typed, Some("Edit image 1: a scarf"));
+        put("same", new, typed, Some("Edit image 1: a  scarf\n"));
+        put("before", old, typed, None);
+        put("before", new, typed, Some("Edit image 1: a scarf"));
+        put("other", old, typed, Some("Image 1 with a scarf"));
+        put("other", new, typed, Some("Edit image 1: a scarf"));
+        put("names", new, typed, Some(typed));
+        for case in ["same", "names"] {
+            put(case, None, "Edit the input image: a scarf", None);
+        }
+
+        // A run that failed read nothing. It's told of as one, not as set aside.
+        put("failed_before", new, typed, Some("Edit image 1: a scarf"));
+        for (case, version) in [("failed", "0.30.0"), ("failed_before", "0.29.0")] {
+            let mut failed = base_record(&format!("{case}-crash"), case, version);
+            (failed.status, failed.prompt_sent, failed.ref_paths) = ("failed".to_owned(), typed.to_owned(), vec![blob.clone()]);
+            cache.put_record(&failed).unwrap();
+        }
+
+        let cfg = BenchReportConfig { skip_eval: true, ..BenchReportConfig::default() };
+        let summary = generate_report(&cache, &tmp.path().join("report"), &cfg, &BenchScorers::none()).unwrap();
+        let data: Value = serde_json::from_slice(&fs::read(&summary.data_json).unwrap()).unwrap();
+        assert!(data["integrity_warnings"][0].as_str().unwrap().starts_with("excluded 1 `0.30.0` record(s) with no output blob"), "{}", data["integrity_warnings"]);
+        let row = |tab: &str, case: &str| data[tab].as_array().unwrap().iter().find(|row| row["case_id"] == case).cloned().unwrap_or_default();
+        let pair = |case: &str| (row("reg_rows", case)["old_raw"].is_object(), row("reg_rows", case)["cur_raw"].is_object());
+        assert_eq!(["text", "same", "before", "other", "names"].map(pair), [(true, true), (true, true), (false, true), (true, true), (false, false)]);
+        for case in ["text", "same", "before", "failed_before"] {
+            assert!(row("reg_rows", case)["other_words"].is_null(), "{case}");
+        }
+        assert_eq!(row("reg_rows", "other")["other_words"], json!(["Image 1 with a scarf", "Edit image 1: a scarf"]));
+        assert_eq!((row("fal_rows", "same")["cozy"].is_object(), row("fal_rows", "names")["cozy"].is_object()), (true, false));
+        let apart: Vec<_> = data["apart"].as_array().unwrap().iter().map(|row| row["case_id"].as_str().unwrap()).collect();
+        assert_eq!(apart, ["before", "names"]);
     }
 
     #[test]

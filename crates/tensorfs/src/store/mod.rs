@@ -40,7 +40,7 @@ pub use checkpoint::{
 #[doc(hidden)]
 pub use cozytensors::store::records::is_name;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -106,6 +106,12 @@ pub enum Error {
     /// What is left to evict is in use: `incoming` bytes don't fit beside the reserve.
     #[error("admit {}: the disk is full: {} more need room, and it has {} free past its {} reserve; what's left of its models is in use until the work holding it ends", path.display(), gc::size(*incoming), gc::size(free.saturating_sub(*reserve)), gc::size(*reserve))]
     Short { path: PathBuf, incoming: u64, free: u64, reserve: u64 },
+    /// A model's `incoming` bytes would leave less than `leaves` free (`Store::models_leave`).
+    #[error("admit {}: {} of a model don't fit: the disk has {} free, and models leave {} of it free", path.display(), gc::size(*incoming), gc::size(*free), gc::size(*leaves))]
+    Low { path: PathBuf, incoming: u64, free: u64, leaves: u64 },
+    /// A file's `incoming` bytes, no model's, would leave less than `leaves` free (`room_for_files`).
+    #[error("admit {}: the disk is full: {} don't fit, as it has {} free and Cozy leaves {} of it free", path.display(), gc::size(*incoming), gc::size(*free), gc::size(*leaves))]
+    Filled { path: PathBuf, incoming: u64, free: u64, leaves: u64 },
     #[error("TensorFS object {0} is absent (not downloaded locally)")]
     Absent(String),
     #[error("expected {} ({} bytes), got {got}", expected.sha256, expected.length)]
@@ -128,7 +134,7 @@ impl Error {
             Error::Io { source, .. } if source.kind() == io::ErrorKind::WouldBlock => Code::STORE_BUSY,
             Error::StoreBusy { .. } | Error::Reconciling { .. } => Code::STORE_BUSY,
             Error::Io { source, .. } => crate::err::io_code(source),
-            Error::Full { .. } | Error::Short { .. } => Code::CAPACITY_EXHAUSTED,
+            Error::Full { .. } | Error::Short { .. } | Error::Low { .. } | Error::Filled { .. } => Code::CAPACITY_EXHAUSTED,
             Error::Absent(_) => Code::OBJECT_ABSENT,
             Error::Mismatch { .. } => Code::OBJECT_ID_MISMATCH,
             Error::Invalid { .. } => Code::UNKNOWN_FORMAT,
@@ -203,8 +209,22 @@ pub(crate) fn same_family(tag: &str, want: &str) -> bool {
 #[derive(Default, Debug)]
 pub(crate) struct ActiveOps {
     pub(crate) temps: BTreeSet<PathBuf>,
-    pub(crate) partials: BTreeSet<String>,
+    /// Each partial that's open, and the length its room was taken for (0: not yet).
+    pub(crate) partials: BTreeMap<String, u64>,
     pub(crate) claims: HashMap<String, Arc<(Mutex<bool>, Condvar)>>,
+}
+
+/// How this store's models come in (cl-1762).
+#[derive(Default, Debug)]
+pub(crate) struct Models {
+    /// How they share a disk that isn't there for them (`share_disk`).
+    sharing: OnceLock<Sharing>,
+    /// The most they may take in all there (`set_budget`); 0: no limit.
+    budget: AtomicU64,
+    /// The disk's free bytes as last measured, and with them what the models take: together they stay the same as models come and go.
+    measured: Mutex<Option<(u64, u64)>>,
+    /// One at a time asks for its room and takes it, so two never count the same free bytes.
+    door: Mutex<()>,
 }
 
 /// A handle on the store at one root; clones share its single-writer in-process sync, collection,
@@ -224,6 +244,7 @@ pub struct Store {
     active: Arc<Mutex<ActiveOps>>,
     /// What frees the machine's garbage before this store evicts a model (`on_short`).
     reclaim: Arc<OnceLock<Reclaim>>,
+    models: Arc<Models>,
     /// Shared boot-reconciliation gate, durable worker leases, and in-process holds.
     leases: Arc<Mutex<writer::LeaseGate>>,
     /// Lock-free mirror of `WriterState::Reconciling` so `reclaim::sweep` and `Store` checks
@@ -243,6 +264,7 @@ pub(crate) struct Shared {
     uses_lock: Weak<Mutex<()>>,
     active: Weak<Mutex<ActiveOps>>,
     reclaim: Weak<OnceLock<Reclaim>>,
+    models: Weak<Models>,
     leases: Weak<Mutex<writer::LeaseGate>>,
     reconciling: Weak<AtomicBool>,
 }
@@ -257,6 +279,7 @@ impl Shared {
             uses_lock: Arc::downgrade(&store.uses_lock),
             active: Arc::downgrade(&store.active),
             reclaim: Arc::downgrade(&store.reclaim),
+            models: Arc::downgrade(&store.models),
             leases: Arc::downgrade(&store.leases),
             reconciling: Arc::downgrade(&store.reconciling),
         }
@@ -276,6 +299,7 @@ impl Shared {
             uses_lock: self.uses_lock.upgrade()?,
             active: self.active.upgrade()?,
             reclaim: self.reclaim.upgrade()?,
+            models: self.models.upgrade()?,
             leases: self.leases.upgrade()?,
             reconciling: self.reconciling.upgrade()?,
             _owner_lock: self.owner_lock.upgrade()?,
@@ -309,6 +333,14 @@ pub(crate) fn unregister_owner(real: &Path, id: u64) {
     }
 }
 
+/// How the models of a store share a disk that isn't there for them alone (`Store::share_disk`).
+#[derive(Debug)]
+struct Sharing {
+    leaves: u64,
+    old: std::time::Duration,
+    stays: fn(&str) -> bool,
+}
+
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
 struct Reclaim(Box<dyn Fn(u64) -> bool + Send + Sync>);
 
@@ -316,6 +348,17 @@ impl std::fmt::Debug for Reclaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Reclaim")
     }
+}
+
+/// The free bytes of the disk under `root`, and those that no write takes that isn't a model's. The reserve is there so that models leave
+/// room for these; only the last of it stays free of them too, 2% of the disk and at most 1 GiB, for the databases beside them (cl-1522).
+pub fn room_for_files(root: &Path) -> Result<(u64, u64)> {
+    let space = platform::durable::space(root).map_err(platform("measure space", root))?;
+    Ok((space.free, kept_from_files(space.total)))
+}
+
+fn kept_from_files(total: u64) -> u64 {
+    (total / 50).min(1 << 30)
 }
 
 impl Store {
@@ -440,6 +483,7 @@ impl Store {
             uses_lock,
             active,
             reclaim: Arc::default(),
+            models: Arc::default(),
             leases,
             reconciling,
             _owner_lock,
@@ -508,6 +552,86 @@ impl Store {
     /// after it, never waiting on its own. Set once.
     pub fn on_short(&self, reclaim: impl Fn(u64) -> bool + Send + Sync + 'static) {
         let _ = self.reclaim.set(Reclaim(Box::new(reclaim)));
+    }
+
+    /// This store's models share its disk with what else is there (cl-1762): each one fetched leaves `leaves` bytes free, whatever the
+    /// reserve of other writes is (`Store::partial_of_model`), and none makes way for anything but at a person's word. Only
+    /// what nothing used for `old` does, for another model, and what a guess brought and nothing has read yet, unless it `stays`. Set once.
+    pub fn share_disk(&self, leaves: u64, old: std::time::Duration, stays: fn(&str) -> bool) {
+        let _ = self.models.sharing.set(Sharing { leaves, old, stays });
+    }
+
+    /// This store's models may take `most` in all of a disk they share; none: no limit. It moves how much they leave free (`models_leave`),
+    /// so what refuses one, and what makes way for it, is the same.
+    pub fn set_budget(&self, most: Option<u64>) {
+        self.models.budget.store(most.map_or(0, |most| most.max(1)), Ordering::Release);
+    }
+
+    /// `set_budget`'s.
+    pub fn budget(&self) -> Option<u64> {
+        Some(self.models.budget.load(Ordering::Acquire)).filter(|most| *most > 0)
+    }
+
+    /// What a model fetched here leaves free (`share_disk`), and more where its `budget` allows less; 0: no more than any write.
+    pub fn models_leave(&self) -> u64 {
+        self.models.sharing.get().map_or(0, |sharing| sharing.leaves.max(self.past_budget()))
+    }
+
+    /// What's free once this store's models have taken all of their budget. 0: they have none.
+    fn past_budget(&self) -> u64 {
+        const MOVED: u64 = 1 << 30;
+        let Some(budget) = self.budget() else { return 0 };
+        let free = || retention::room_on(&self.root).map(|(free, _)| free);
+        let Ok(mut now) = free() else { return 0 };
+        // What a model takes the disk has no longer free: together they move only by what others write. So it's measured again only once
+        // the disk has moved, not for each object that comes.
+        let mut measured = self.models.measured.lock().unwrap_or_else(PoisonError::into_inner);
+        let together = match *measured {
+            Some((then, together)) if then.abs_diff(now) < MOVED => together,
+            _ => {
+                // A file that takes its room while the others are counted would count twice: counted again, unless the disk never rests.
+                let mut takes = self.takes_now();
+                for _ in 0..3 {
+                    let Ok(after) = free() else { return 0 };
+                    if after.abs_diff(now) < 1 << 20 {
+                        break;
+                    }
+                    (now, takes) = (after, self.takes_now());
+                }
+                let together = now.saturating_add(takes);
+                *measured = Some((now, together));
+                together
+            }
+        };
+        together.saturating_sub(budget)
+    }
+
+    /// The disk this store's objects, downloads under way and derived pages take.
+    fn takes_now(&self) -> u64 {
+        let on_disk = |path: &PathBuf| fs::symlink_metadata(path).map_or(0, |metadata| durable::allocated(&metadata));
+        let under = |path: PathBuf| retention::list(&path).unwrap_or_default();
+        let blobs = under(self.root.join("blobs")).into_iter().flat_map(under).flat_map(under);
+        blobs.chain(under(self.root.join("tmp"))).map(|path| on_disk(&path)).sum::<u64>() + crate::derived::usage_on(&self.root)
+    }
+
+    /// Whether what's called `names` (`org/name@release lane`; none: a run's files), last used at `used`, goes by itself for a model to come.
+    pub fn goes_unasked(&self, names: &BTreeSet<String>, used: std::time::SystemTime) -> bool {
+        self.goes(names, used, false, gc::For::Model)
+    }
+
+    /// The same for `room_for`, of a `guess` or not.
+    fn goes(&self, names: &BTreeSet<String>, used: std::time::SystemTime, guess: bool, room_for: gc::For) -> bool {
+        let Some(sharing) = self.models.sharing.get() else { return true };
+        match room_for {
+            gc::For::Person => true,
+            gc::For::Model => {
+                // Within a budget the longest unused goes, however lately that was.
+                let old = self.budget().is_some() || used.elapsed().is_ok_and(|unused| unused >= sharing.old);
+                let old = old && !names.is_empty();
+                (guess || old) && !names.iter().any(|name| (sharing.stays)(name.split('@').next().unwrap_or_default()))
+            }
+            gc::For::Files => names.is_empty(),
+        }
     }
 
     /// This store as an origin, a directory endpoint's: nothing it holds is cache, so its writes
@@ -581,7 +705,7 @@ impl Store {
         }
         self.ensure_not_reconciling()?;
         let mut collections = self.gc_write();
-        let collected = self.collect_locked(need, older_than)?;
+        let collected = self.collect(need, older_than, false, gc::For::Person)?;
         *collections += 1;
         Ok(collected)
     }
@@ -658,19 +782,20 @@ impl Store {
     }
 
     /// The one door. Bytes written to the [`Admission`] become an object at
-    /// [`Admission::finish`]; with `expect`, any other bytes are refused.
+    /// [`Admission::finish`]; with `expect`, any other bytes are refused. Without, it's a part of a model made here, whose digest is known
+    /// only then: it leaves the disk what any model does. A run's own bytes always come with theirs, or a small disk refuses them.
     #[doc(hidden)]
     pub fn admit(&self, expect: Option<&ObjectRef>) -> Result<Admission> {
         if let Some(expect) = expect {
             self.path(expect)?;
         }
         let incoming = expect.map_or(0, |object| object.length);
-        if incoming == 0 && !self.maintain(0)? {
-            return Err(self.short(0));
+        if incoming == 0 && !self.keeps_free(0, expect.is_none())? && (expect.is_none() || !self.takes(0)?) {
+            return Err(self.short(0, expect.is_none()));
         }
         let (temp, file) = self.temp("put")?;
         if incoming > 0 {
-            if let Err(error) = self.take_room(&file, &temp, incoming, incoming) {
+            if let Err(error) = self.take_room(&file, &temp, incoming, incoming, false) {
                 drop(file);
                 let _ = fs::remove_file(&temp);
                 self.untrack_temp(&temp);
@@ -694,13 +819,25 @@ impl Store {
     /// kill included ([`Partial`]). A second concurrent in-process request for the same digest
     /// falls back to an isolated temp file that leaves nothing behind on drop.
     pub fn partial(&self, object: &ObjectRef) -> Result<Partial> {
+        self.partial_for(object, false)
+    }
+
+    /// `partial` for an object of a model, which leaves free what this store's models do (`models_leave`).
+    pub fn partial_of_model(&self, object: &ObjectRef) -> Result<Partial> {
+        self.partial_for(object, true)
+    }
+
+    /// `model`: it's a model's, and leaves free what those do.
+    fn partial_for(&self, object: &ObjectRef, model: bool) -> Result<Partial> {
         self.path(object)?;
-        let claimed = self
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .partials
-            .insert(object.sha256.clone());
+        let claimed = {
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            let free = !active.partials.contains_key(&object.sha256);
+            if free {
+                active.partials.insert(object.sha256.clone(), 0);
+            }
+            free
+        };
         let (temp, file, mut journal, keep) = if claimed {
             let temp = self.root.join("tmp").join(format!("partial-{}", object.sha256));
             let opened = match OpenOptions::new().read(true).write(true).create_new(true).open(&temp) {
@@ -741,7 +878,14 @@ impl Store {
             None => Vec::new(),
         };
         let incoming = object.length - held.iter().map(|(a, b)| b - a).sum::<u64>();
-        if let Err(error) = self.take_room(&file, &temp, object.length, incoming) {
+        // Asked and taken in one step. What a cut download took is its own still.
+        let door = (model && self.models.sharing.get().is_some()).then(|| self.models.door.lock().unwrap_or_else(PoisonError::into_inner));
+        let leaves = if model { self.models_leave() } else { 0 };
+        let has = file.metadata().map_or(0, |metadata| durable::allocated(&metadata));
+        let taken = self.leaves(object.length.saturating_sub(has).min(incoming), leaves)
+            .and_then(|()| self.take_room(&file, &temp, object.length, incoming, model))
+            .and_then(|()| file.set_len(object.length).map_err(fail("size", &temp)));
+        if let Err(error) = taken {
             drop(file);
             drop(journal);
             if keep {
@@ -752,17 +896,10 @@ impl Store {
             }
             return Err(error);
         }
-        if let Err(error) = file.set_len(object.length) {
-            drop(file);
-            drop(journal);
-            if keep {
-                self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&object.sha256);
-            } else {
-                let _ = fs::remove_file(&temp);
-                self.untrack_temp(&temp);
-            }
-            return Err(fail("size", &temp)(error));
+        if keep {
+            self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.insert(object.sha256.clone(), object.length);
         }
+        drop(door);
         Ok(Partial {
             store: self.clone(),
             object: object.clone(),
@@ -775,13 +912,46 @@ impl Store {
         })
     }
 
+    /// How much of the disk a fetch of `object` has already, which fetching it takes less: one that has it open, be it only to end; and one
+    /// that was cut, whose room may go for something else (`make_room`).
+    pub fn set_aside(&self, object: &ObjectRef) -> (u64, u64) {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let given = self.given(&object.sha256).unwrap_or(0).min(object.length);
+        if active.partials.contains_key(&object.sha256) { (given, 0) } else { (0, given) }
+    }
+
+    /// The bytes the disk has set aside for the partial of `sha256`. None: it has none, or has just got its name (`install`).
+    fn given(&self, sha256: &str) -> Option<u64> {
+        let partial = fs::metadata(self.root.join("tmp").join(format!("partial-{sha256}")));
+        partial.ok().map(|metadata| durable::allocated(&metadata))
+    }
+
+    /// What open partials still take of a disk that can't set their room aside as they begin (`allocate`).
+    fn owed(&self) -> u64 {
+        let open = self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.clone();
+        open.into_iter().filter_map(|(sha256, length)| Some(length.saturating_sub(self.given(&sha256)?))).sum()
+    }
+
+    /// Refuses `incoming` bytes that would leave less than `leaves` free, evicting nothing for them. What is here already goes on.
+    fn leaves(&self, incoming: u64, leaves: u64) -> Result<()> {
+        if leaves == 0 || incoming == 0 {
+            return Ok(());
+        }
+        let free = retention::room_on(&self.root)?.0.saturating_sub(self.owed());
+        match free < leaves.saturating_add(incoming) {
+            true => Err(Error::Low { path: self.root.clone(), incoming, free, leaves }),
+            false => Ok(()),
+        }
+    }
+
     /// `length` bytes of `file` (at `temp`), `incoming` of them new, taken on the disk now, so admissions at once never
     /// count the same free bytes. While the disk can't take them, the cache makes room (`maintain`: idle models least
-    /// recently used first, never one in use) and they're asked again; refused only when nothing more can go.
-    fn take_room(&self, file: &File, temp: &Path, length: u64, incoming: u64) -> Result<()> {
+    /// recently used first, never one in use) and they're asked again; refused only when nothing more can go, and a run's own file, no
+    /// `model`'s, only when the disk is really full (`takes`).
+    fn take_room(&self, file: &File, temp: &Path, length: u64, incoming: u64, model: bool) -> Result<()> {
         for _ in 0..8 {
-            if !self.maintain(incoming)? {
-                return Err(self.short(incoming));
+            if !self.keeps_free(incoming, model)? && (model || !self.takes(incoming)?) {
+                return Err(self.short(incoming, model));
             }
             match allocate(file, length) {
                 Ok(()) => return Ok(()),
@@ -789,14 +959,22 @@ impl Store {
                 Err(error) => return Err(fail("allocate", temp)(error)),
             }
         }
-        Err(self.short(incoming))
+        Err(self.short(incoming, model))
     }
 
-    /// The refusal of `incoming` bytes the cache couldn't make room for, with the disk's numbers.
-    fn short(&self, incoming: u64) -> Error {
-        match retention::room_on(&self.root) {
-            Ok((free, reserve)) => Error::Short { path: self.root.clone(), incoming, free, reserve },
-            Err(_) => Error::Full { op: "admit", path: self.root.clone() },
+    /// Whether the disk has room for `incoming` bytes that are no model's (`room_for_files`).
+    fn takes(&self, incoming: u64) -> Result<bool> {
+        let (free, leaves) = room_for_files(&self.root)?;
+        Ok(free >= leaves.saturating_add(incoming))
+    }
+
+    /// The refusal of `incoming` bytes, a `model`'s or a run's own, that the cache couldn't make room for, with the disk's numbers.
+    fn short(&self, incoming: u64, model: bool) -> Error {
+        let path = self.root.clone();
+        match (retention::room_on(&path), room_for_files(&path)) {
+            (Ok((free, reserve)), _) if model => Error::Short { path, incoming, free, reserve },
+            (_, Ok((free, leaves))) if !model => Error::Filled { path, incoming, free, leaves },
+            _ => Error::Full { op: "admit", path },
         }
     }
 
@@ -838,6 +1016,7 @@ impl Store {
     }
 
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<ObjectRef> { self.put(bytes, None) }
+    /// For a part of a model (`admit`). `WriterHandle`'s, called the same, is for a run's own bytes: it says which they are.
     pub fn put_bytes_pinned(&self, bytes: &[u8]) -> Result<(ObjectRef, StorePin)> { self.put_pinned(bytes, None) }
 
     /// Admits `path` and atomically pins it under `gc_read` (skips opening `path` if `expect` exists).
@@ -1190,7 +1369,7 @@ pub struct Stretch {
     held: Arc<Mutex<Vec<(u64, u64)>>>,
     refused: Refused,
     path: PathBuf,
-    paced: durable::Paced,
+    pub(crate) paced: durable::Paced,
     /// Unflushed contiguous stretch pending write to `.held`.
     pending: Option<(u64, u64)>,
 }
@@ -1232,6 +1411,14 @@ impl Stretch {
             }
         }
         Ok(())
+    }
+
+    /// Returns once the disk has all that this one wrote. Its last write: another begins with nothing of it to wait behind.
+    pub fn finish(&mut self) -> crate::err::Result<()> {
+        let open = self.file.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(file) = open.as_ref() else { return Ok(()) };
+        let finished = self.paced.finish(file);
+        finished.map_err(|error| self.refuse(error))
     }
 
     /// Nothing of the partial is resumed: its files go at once, for a kill that comes before its drop.
@@ -1281,6 +1468,13 @@ impl Partial {
             paced: durable::Paced::default(),
             pending: None,
         }
+    }
+
+    /// As `writer`, for a request of a download: they take turns at the disk.
+    pub(crate) fn writer_of_many(&self) -> Stretch {
+        let mut writer = self.writer();
+        writer.paced = durable::Paced::one_of_many();
+        writer
     }
 
     /// Takes the file from every writer, once the writes under way are done.

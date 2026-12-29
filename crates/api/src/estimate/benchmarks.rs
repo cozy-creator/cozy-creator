@@ -391,8 +391,8 @@ fn same_card(a: &str, b: &str) -> bool {
 /// scaled by its own exponent (`exponents`): as `rows` measure it where they vary in it, else as all the function's rows (`of`)
 /// do, each card, lane, count of pictures and memory budget on its own (Paul 11-18: "we should be able to have more than one [variable]").
 fn nearest<'r>(rows: Vec<&'r Benchmark>, of: &[Benchmark], size: &JobSize, read: Read) -> Option<(&'r Benchmark, f64)> {
-    let Read { value, units } = read;
-    let rows: Vec<&Benchmark> = rows.into_iter().filter(|row| value(row).is_some()).collect();
+    let Read { value, units, times } = read;
+    let rows: Vec<&Benchmark> = rows.into_iter().filter(|row| value(row).is_some() && (!times || size.timed_by(&row.request))).collect();
     let refs = size.refs.unwrap_or(0);
     let unlike = |row: &Benchmark| (switched(size, &row.request), row.request.refs.unwrap_or(0).abs_diff(refs), size.ratio(&row.request).ln().abs());
     let row = *rows.iter().min_by(|a, b| {
@@ -447,14 +447,17 @@ impl Shape {
 struct Read {
     value: fn(&Benchmark) -> Option<f64>,
     units: fn(&JobSize) -> Vec<(String, f64)>,
+    /// It's a time, which a row that lacks a variable of the size asked doesn't give (`JobSize::timed_by`).
+    times: bool,
 }
 
 /// A row's warm time, by every unit; its peak on its card by what is resident and live, never its steps (the reviewer, 11-18: a
 /// Turbo row asked at 40 steps was quoted five times the memory).
-const WARM: Read = Read { value: |row| Some(row.warm_ms as f64), units };
+const WARM: Read = Read { value: |row| Some(row.warm_ms as f64), units, times: true };
 const PEAK: Read = Read {
     value: |row| row.peak_device_bytes.map(|bytes| bytes as f64),
     units: |size| units(size).into_iter().filter(|(name, _)| name != "steps").collect(),
+    times: false,
 };
 
 /// `size`'s variables by name, those above 0: a switch off scales nothing.

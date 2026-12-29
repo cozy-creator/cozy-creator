@@ -57,6 +57,8 @@ class ModelSpecMeta(TypedDict):
 ModelTarget: TypeAlias = Literal[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_in_video",
+    "character/frames",
     "character/look",
     "character/prepare",
     "flux.3-klein/generate",
@@ -64,6 +66,10 @@ ModelTarget: TypeAlias = Literal[
     "flux.3-klein/image",
     "flux.3-klein/quantize",
     "flux.3-klein/upscale",
+    "ideogram-4-6/generate",
+    "ideogram-4-6/image",
+    "ideogram-4-6/quantize",
+    "ltx-2.5/generate",
     "minimax-h3/edit",
     "minimax-h3/fl2va_segment",
     "minimax-h3/generate",
@@ -97,13 +103,17 @@ ModelTarget: TypeAlias = Literal[
     "qwen4/caption",
     "qwen4/quantize",
     "qwen4/write",
+    "relayvsr/quantize",
     "relayvsr/upscale",
+    "seedvr2/quantize",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
 ]
 
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
 CHARACTER_CROP: Final[Literal["character/crop"]] = "character/crop"
+CHARACTER_FIND_IN_VIDEO: Final[Literal["character/find_in_video"]] = "character/find_in_video"
+CHARACTER_FRAMES: Final[Literal["character/frames"]] = "character/frames"
 CHARACTER_LOOK: Final[Literal["character/look"]] = "character/look"
 CHARACTER_PREPARE: Final[Literal["character/prepare"]] = "character/prepare"
 FLUX_3_KLEIN_GENERATE: Final[Literal["flux.3-klein/generate"]] = "flux.3-klein/generate"
@@ -111,6 +121,10 @@ FLUX_3_KLEIN_GENERATE_TURBO: Final[Literal["flux.3-klein/generate_turbo"]] = "fl
 FLUX_3_KLEIN_IMAGE: Final[Literal["flux.3-klein/image"]] = "flux.3-klein/image"
 FLUX_3_KLEIN_QUANTIZE: Final[Literal["flux.3-klein/quantize"]] = "flux.3-klein/quantize"
 FLUX_3_KLEIN_UPSCALE: Final[Literal["flux.3-klein/upscale"]] = "flux.3-klein/upscale"
+IDEOGRAM_4_6_GENERATE: Final[Literal["ideogram-4-6/generate"]] = "ideogram-4-6/generate"
+IDEOGRAM_4_6_IMAGE: Final[Literal["ideogram-4-6/image"]] = "ideogram-4-6/image"
+IDEOGRAM_4_6_QUANTIZE: Final[Literal["ideogram-4-6/quantize"]] = "ideogram-4-6/quantize"
+LTX_2_5_GENERATE: Final[Literal["ltx-2.5/generate"]] = "ltx-2.5/generate"
 MINIMAX_H3_EDIT: Final[Literal["minimax-h3/edit"]] = "minimax-h3/edit"
 MINIMAX_H3_FL2VA_SEGMENT: Final[Literal["minimax-h3/fl2va_segment"]] = "minimax-h3/fl2va_segment"
 MINIMAX_H3_GENERATE: Final[Literal["minimax-h3/generate"]] = "minimax-h3/generate"
@@ -144,13 +158,17 @@ QWEN4_ASK: Final[Literal["qwen4/ask"]] = "qwen4/ask"
 QWEN4_CAPTION: Final[Literal["qwen4/caption"]] = "qwen4/caption"
 QWEN4_QUANTIZE: Final[Literal["qwen4/quantize"]] = "qwen4/quantize"
 QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
+RELAYVSR_QUANTIZE: Final[Literal["relayvsr/quantize"]] = "relayvsr/quantize"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
+SEEDVR2_QUANTIZE: Final[Literal["seedvr2/quantize"]] = "seedvr2/quantize"
 SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
 SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
 
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     BIREFNET_REMOVE_BACKGROUND,
     CHARACTER_CROP,
+    CHARACTER_FIND_IN_VIDEO,
+    CHARACTER_FRAMES,
     CHARACTER_LOOK,
     CHARACTER_PREPARE,
     FLUX_3_KLEIN_GENERATE,
@@ -158,6 +176,10 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     FLUX_3_KLEIN_IMAGE,
     FLUX_3_KLEIN_QUANTIZE,
     FLUX_3_KLEIN_UPSCALE,
+    IDEOGRAM_4_6_GENERATE,
+    IDEOGRAM_4_6_IMAGE,
+    IDEOGRAM_4_6_QUANTIZE,
+    LTX_2_5_GENERATE,
     MINIMAX_H3_EDIT,
     MINIMAX_H3_FL2VA_SEGMENT,
     MINIMAX_H3_GENERATE,
@@ -191,7 +213,9 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     QWEN4_CAPTION,
     QWEN4_QUANTIZE,
     QWEN4_WRITE,
+    RELAYVSR_QUANTIZE,
     RELAYVSR_UPSCALE,
+    SEEDVR2_QUANTIZE,
     SEEDVR2_UPSCALE,
     SEEDVR2_UPSCALE_IMAGE,
 )
@@ -217,6 +241,28 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "runtime": "strassen",
         "output": "image",
         "internal": True,
+        "aliases": (),
+    },
+    CHARACTER_FIND_IN_VIDEO: {
+        "target": CHARACTER_FIND_IN_VIDEO,
+        "package": "character",
+        "function": "find_in_video",
+        "title": "Character",
+        "summary": "Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it.",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": (),
+    },
+    CHARACTER_FRAMES: {
+        "target": CHARACTER_FRAMES,
+        "package": "character",
+        "function": "frames",
+        "title": "Character",
+        "summary": "The pictures that a video shows at some of its seconds, in order.",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
         "aliases": (),
     },
     CHARACTER_LOOK: {
@@ -296,6 +342,50 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("flux-3-klein", "flux3-klein"),
     },
+    IDEOGRAM_4_6_GENERATE: {
+        "target": IDEOGRAM_4_6_GENERATE,
+        "package": "ideogram-4-6",
+        "function": "generate",
+        "title": "Ideogram 4.6",
+        "summary": "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    IDEOGRAM_4_6_IMAGE: {
+        "target": IDEOGRAM_4_6_IMAGE,
+        "package": "ideogram-4-6",
+        "function": "image",
+        "title": "Ideogram 4.6",
+        "summary": "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    IDEOGRAM_4_6_QUANTIZE: {
+        "target": IDEOGRAM_4_6_QUANTIZE,
+        "package": "ideogram-4-6",
+        "function": "quantize",
+        "title": "Ideogram 4.6",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    LTX_2_5_GENERATE: {
+        "target": LTX_2_5_GENERATE,
+        "package": "ltx-2.5",
+        "function": "generate",
+        "title": "LTX 2.5",
+        "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
+        "runtime": "strassen",
+        "output": "video",
+        "internal": False,
+        "aliases": (),
+    },
     MINIMAX_H3_EDIT: {
         "target": MINIMAX_H3_EDIT,
         "package": "minimax-h3",
@@ -323,7 +413,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3",
         "function": "generate",
         "title": "MiniMax H3",
-        "summary": "One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+        "summary": "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -659,6 +749,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("qwen-4",),
     },
+    RELAYVSR_QUANTIZE: {
+        "target": RELAYVSR_QUANTIZE,
+        "package": "relayvsr",
+        "function": "quantize",
+        "title": "RelayVSR",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("relay-vsr",),
+    },
     RELAYVSR_UPSCALE: {
         "target": RELAYVSR_UPSCALE,
         "package": "relayvsr",
@@ -669,6 +770,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "video",
         "internal": False,
         "aliases": ("relay-vsr",),
+    },
+    SEEDVR2_QUANTIZE: {
+        "target": SEEDVR2_QUANTIZE,
+        "package": "seedvr2",
+        "function": "quantize",
+        "title": "SeedVR2 7B",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("seedvr2-7b", "seed-vr2"),
     },
     SEEDVR2_UPSCALE: {
         "target": SEEDVR2_UPSCALE,
@@ -710,6 +822,28 @@ class CharacterCropRequest(TypedDict, total=False):
     y: int
     width: int
     height: int
+    side: int | None
+
+
+class CharacterFindInVideoLookForItem(TypedDict, total=False):
+    looks: str
+    place: bool
+    from_s: float
+    until_s: float
+
+
+class CharacterFindInVideoRequest(TypedDict, total=False):
+    """Request payload for `character/find_in_video`: Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it."""
+
+    video: MediaInput
+    look_for: Sequence[CharacterFindInVideoLookForItem]
+
+
+class CharacterFramesRequest(TypedDict, total=False):
+    """Request payload for `character/frames`: The pictures that a video shows at some of its seconds, in order."""
+
+    video: MediaInput
+    at_s: Sequence[float]
 
 
 class CharacterLookRequest(TypedDict, total=False):
@@ -829,6 +963,62 @@ class Flux3KleinUpscaleRequest(TypedDict, total=False):
     seed: int | None
 
 
+class Ideogram46GenerateEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
+    preserve_interior: bool
+
+
+class Ideogram46GenerateRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing."""
+
+    prompt: PromptInput
+    aspect_ratio: str | None
+    megapixels: float | None
+    seed: int | None
+    steps: int | None
+    edit_frame: None | Ideogram46GenerateEditFrame
+
+
+class Ideogram46ImageEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
+    preserve_interior: bool
+
+
+class Ideogram46ImageRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing."""
+
+    prompt: PromptInput
+    aspect_ratio: str | None
+    megapixels: Literal[1, 2, 4, 8, 16]
+    seed: int | None
+    edit_frame: None | Ideogram46ImageEditFrame
+
+
+class Ideogram46QuantizeRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
+
+
+class Ltx25GenerateRequest(TypedDict, total=False):
+    """Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds."""
+
+    prompt: PromptInput
+    duration_s: float
+    aspect_ratio: str | None
+    resolution: Literal["540p", "720p", "1080p"]
+    seed: int | None
+
+
 class MinimaxH3EditRequest(TypedDict, total=False):
     """Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture."""
 
@@ -840,6 +1030,7 @@ class MinimaxH3EditRequest(TypedDict, total=False):
     duration_s: float | None
     turbo: bool
     quality: Literal["fast", "standard", "full"]
+    composite: Literal["off", "auto", "on"]
     seed: int | None
 
 
@@ -860,6 +1051,11 @@ class MinimaxH3Fl2vaSegmentRequest(TypedDict, total=False):
     latents: bool
 
 
+class MinimaxH3GenerateKeyframesItem(TypedDict, total=False):
+    image: MediaInput
+    at_s: float
+
+
 class MinimaxH3GeneratePickupTake(TypedDict, total=False):
     latents: None | MediaInput
     own: bool
@@ -871,13 +1067,14 @@ class MinimaxH3GeneratePickup(TypedDict, total=False):
 
 
 class MinimaxH3GenerateRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3/generate`: One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
+    """Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
 
     prompt: PromptInput
     duration_s: float
     aspect_ratio: str | None
     first_frame: MediaInput | None
     last_frame: MediaInput | None
+    keyframes: Sequence[MinimaxH3GenerateKeyframesItem]
     turbo: bool
     hear_source_audio: bool
     generate_audio: bool
@@ -994,6 +1191,7 @@ class MinimaxH3UpscaleRequest(TypedDict, total=False):
     prompt: PromptInput
     to: Literal["1080p", "1440p", "2160p"]
     denoise: float
+    seed: int | None
 
 
 class MinimaxH3ImageGenerateEditFrame(TypedDict, total=False):
@@ -1028,6 +1226,7 @@ class OrbitOrbitRequest(TypedDict, total=False):
 
     prompt: PromptInput
     aspect_ratio: str | None
+    quality: Literal["fast", "standard", "full"]
     seed: int | None
 
 
@@ -1102,9 +1301,13 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     aspect_ratio: str | None
     negative_prompt: str | None
     edit_mode: str | None
+    duration_s: float | None
+    generate_audio: bool | None
+    hear_source_audio: bool | None
     checkpoint: str | None
     loras: Sequence[str]
     inferable_params: Sequence[JsonValue]
+    seed: int | None
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):
@@ -1530,6 +1733,15 @@ class Qwen4WriteRequest(TypedDict, total=False):
     draft_policy: str | None
 
 
+class RelayvsrQuantizeRequest(TypedDict, total=False):
+    """Request payload for `relayvsr/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
+
+
 class RelayvsrUpscaleRequest(TypedDict, total=False):
     """Request payload for `relayvsr/upscale`: A video upscaled 4x by RelayVSR, then fitted to `resolution`."""
 
@@ -1538,6 +1750,15 @@ class RelayvsrUpscaleRequest(TypedDict, total=False):
     seed: int
     aspect_ratio: str | None
     window_size: int
+
+
+class Seedvr2QuantizeRequest(TypedDict, total=False):
+    """Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
 
 
 class Seedvr2UpscaleRequest(TypedDict, total=False):
@@ -1632,6 +1853,72 @@ class CharacterModels:
         """Invoke `character/crop`."""
         return self._client.run(
             CHARACTER_CROP,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def find_in_video(
+        self,
+        request: CharacterFindInVideoRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/find_in_video`."""
+        return self._client.run(
+            CHARACTER_FIND_IN_VIDEO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def frames(
+        self,
+        request: CharacterFramesRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/frames`."""
+        return self._client.run(
+            CHARACTER_FRAMES,
             request,
             project=project,
             on=on,
@@ -1870,6 +2157,152 @@ class Flux3KleinModels:
         """Invoke `flux.3-klein/upscale`."""
         return self._client.run(
             FLUX_3_KLEIN_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ideogram46Models:
+    """Typed endpoint helpers for `_/ideogram-4-6`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ideogram46GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/generate`."""
+        return self._client.run(
+            IDEOGRAM_4_6_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Ideogram46ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/image`."""
+        return self._client.run(
+            IDEOGRAM_4_6_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Ideogram46QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/quantize`."""
+        return self._client.run(
+            IDEOGRAM_4_6_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ltx25Models:
+    """Typed endpoint helpers for `_/ltx-2.5`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ltx25GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ltx-2.5/generate`."""
+        return self._client.run(
+            LTX_2_5_GENERATE,
             request,
             project=project,
             on=on,
@@ -3043,6 +3476,39 @@ class RelayvsrModels:
     def __init__(self, client: CozyClient) -> None:
         self._client = client
 
+    def quantize(
+        self,
+        request: RelayvsrQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `relayvsr/quantize`."""
+        return self._client.run(
+            RELAYVSR_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
     def upscale(
         self,
         request: RelayvsrUpscaleRequest,
@@ -3082,6 +3548,39 @@ class Seedvr2Models:
 
     def __init__(self, client: CozyClient) -> None:
         self._client = client
+
+    def quantize(
+        self,
+        request: Seedvr2QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `seedvr2/quantize`."""
+        return self._client.run(
+            SEEDVR2_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
 
     def upscale(
         self,
@@ -3157,6 +3656,8 @@ class CozyModels:
         self.birefnet: Final[BirefnetModels] = BirefnetModels(client)
         self.character: Final[CharacterModels] = CharacterModels(client)
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
+        self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
+        self.ltx_2_5: Final[Ltx25Models] = Ltx25Models(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
@@ -3181,9 +3682,14 @@ __all__: list[str] = [
     "BirefnetModels",
     "BirefnetRemoveBackgroundRequest",
     "CHARACTER_CROP",
+    "CHARACTER_FIND_IN_VIDEO",
+    "CHARACTER_FRAMES",
     "CHARACTER_LOOK",
     "CHARACTER_PREPARE",
     "CharacterCropRequest",
+    "CharacterFindInVideoLookForItem",
+    "CharacterFindInVideoRequest",
+    "CharacterFramesRequest",
     "CharacterLookRequest",
     "CharacterModels",
     "CharacterPrepareRequest",
@@ -3205,6 +3711,18 @@ __all__: list[str] = [
     "Flux3KleinModels",
     "Flux3KleinQuantizeRequest",
     "Flux3KleinUpscaleRequest",
+    "IDEOGRAM_4_6_GENERATE",
+    "IDEOGRAM_4_6_IMAGE",
+    "IDEOGRAM_4_6_QUANTIZE",
+    "Ideogram46GenerateEditFrame",
+    "Ideogram46GenerateRequest",
+    "Ideogram46ImageEditFrame",
+    "Ideogram46ImageRequest",
+    "Ideogram46Models",
+    "Ideogram46QuantizeRequest",
+    "LTX_2_5_GENERATE",
+    "Ltx25GenerateRequest",
+    "Ltx25Models",
     "MINIMAX_H3_EDIT",
     "MINIMAX_H3_FL2VA_SEGMENT",
     "MINIMAX_H3_GENERATE",
@@ -3219,6 +3737,7 @@ __all__: list[str] = [
     "MediaInput",
     "MinimaxH3EditRequest",
     "MinimaxH3Fl2vaSegmentRequest",
+    "MinimaxH3GenerateKeyframesItem",
     "MinimaxH3GeneratePickup",
     "MinimaxH3GeneratePickupTake",
     "MinimaxH3GenerateRequest",
@@ -3321,12 +3840,16 @@ __all__: list[str] = [
     "QwenImage2Models",
     "QwenImage2QuantizeRequest",
     "QwenImage2UpscaleRequest",
+    "RELAYVSR_QUANTIZE",
     "RELAYVSR_UPSCALE",
     "RelayvsrModels",
+    "RelayvsrQuantizeRequest",
     "RelayvsrUpscaleRequest",
+    "SEEDVR2_QUANTIZE",
     "SEEDVR2_UPSCALE",
     "SEEDVR2_UPSCALE_IMAGE",
     "Seedvr2Models",
+    "Seedvr2QuantizeRequest",
     "Seedvr2UpscaleImageRequest",
     "Seedvr2UpscaleRequest",
     "create_models",

@@ -70,6 +70,22 @@ impl HostTensor {
         Self::from_raw(desc, bytes)
     }
 
+    pub fn from_i32(vals: &[i32], shape: impl Into<Vec<usize>>) -> AuthorResult<Self> {
+        let desc = TensorDesc::contiguous(shape, DType::I32);
+        let expected = desc.numel()?;
+        if vals.len() != expected {
+            return Err(bad_shape(
+                "HostTensor::from_i32",
+                format!("len {} != {:?} ({expected})", vals.len(), desc.shape),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(vals.len().saturating_mul(4));
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Self::from_raw(desc, bytes)
+    }
+
     pub fn from_raw(desc: TensorDesc, bytes: Vec<u8>) -> AuthorResult<Self> {
         let expected = desc.byte_len()?;
         if bytes.len() as u64 != expected {
@@ -116,6 +132,32 @@ impl HostTensor {
     #[inline]
     pub fn layout(&self) -> Layout {
         self.desc.layout
+    }
+
+    /// Returns `true` iff every element in this host tensor is finite (no `NaN` or `±Inf`).
+    pub fn is_finite(&self) -> bool {
+        match self.desc.dtype {
+            DType::F32 => self
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&b| (u32::from_le_bytes(b) & 0x7f80_0000) != 0x7f80_0000),
+            DType::Fp16 => self
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|&b| (u16::from_le_bytes(b) & 0x7c00) != 0x7c00),
+            DType::Bf16 => self
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|&b| (u16::from_le_bytes(b) & 0x7f80) != 0x7f80),
+            DType::Fp8E4m3 => self.bytes.iter().all(|&b| (b & 0x7f) != 0x7f),
+            DType::I8 | DType::U8 | DType::I32 | DType::I64 => true,
+        }
     }
     #[inline]
     pub fn bytes(&self) -> &[u8] {
@@ -392,4 +434,55 @@ pub fn checked_max_abs_diff_tensors(lhs: &HostTensor, rhs: &HostTensor) -> Autho
     let a = lhs.to_f32()?;
     let b = rhs.to_f32()?;
     checked_max_abs_diff_f32(&a, &b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_tensor_is_finite_checks_f32_fp16_bf16_and_fp8() {
+        for dt in [DType::F32, DType::Fp16, DType::Bf16] {
+            let ok = HostTensor::from_f32_as(&[0.0, -1.5, 42.25, 1024.0], [4], dt).unwrap();
+            assert!(ok.is_finite(), "finite values must pass for {dt}");
+            let with_nan = HostTensor::from_f32_as(&[0.0, f32::NAN, 1.0, 2.0], [4], dt).unwrap();
+            assert!(!with_nan.is_finite(), "NaN must fail for {dt}");
+            let with_inf =
+                HostTensor::from_f32_as(&[0.0, f32::INFINITY, 1.0, 2.0], [4], dt).unwrap();
+            assert!(!with_inf.is_finite(), "+Inf must fail for {dt}");
+            let with_ninf =
+                HostTensor::from_f32_as(&[0.0, f32::NEG_INFINITY, 1.0, 2.0], [4], dt).unwrap();
+            assert!(!with_ninf.is_finite(), "-Inf must fail for {dt}");
+        }
+        let fp8_ok = HostTensor::from_raw(
+            TensorDesc::contiguous([3], DType::Fp8E4m3),
+            vec![0x00, 0x7e, 0xfe],
+        )
+        .unwrap();
+        assert!(fp8_ok.is_finite());
+        let fp8_nan =
+            HostTensor::from_raw(TensorDesc::contiguous([2], DType::Fp8E4m3), vec![0x00, 0x7f])
+                .unwrap();
+        assert!(!fp8_nan.is_finite());
+        let fp8_neg_nan =
+            HostTensor::from_raw(TensorDesc::contiguous([2], DType::Fp8E4m3), vec![0x00, 0xff])
+                .unwrap();
+        assert!(!fp8_neg_nan.is_finite());
+    }
+
+    #[test]
+    fn from_i32_packs_little_endian_and_validates_shape() {
+        let vals = [-7i32, 0, 42, i32::MAX, i32::MIN, 13];
+        let ht = HostTensor::from_i32(&vals, [2, 3]).unwrap();
+        assert_eq!(ht.shape(), &[2, 3]);
+        assert_eq!(ht.dtype(), DType::I32);
+        assert_eq!(ht.layout(), Layout::Contiguous);
+        let unpacked: Vec<i32> = ht
+            .bytes()
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(unpacked, vals);
+        assert!(HostTensor::from_i32(&vals, [2, 2]).is_err());
+    }
 }

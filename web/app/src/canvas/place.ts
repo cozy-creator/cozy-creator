@@ -1,6 +1,7 @@
 import { ApiError, type Client } from "../api/client"
 import { lost } from "../api/outbox"
 import { projectRetired } from "../api/transport"
+import { listed } from "../api/moving"
 import { hashFile, inLine, sendFile } from "../api/upload"
 import { say } from "../ui/notes"
 import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
@@ -127,11 +128,11 @@ export class Placer {
     let digest: string | undefined
     return async (signal, again) => {
       const [ready, project] = await Promise.all([file, this.project()])
-      return inLine(ready.size, async () => {
-        const known = (digest ??= await hashFile(ready, signal, () => {}))
-        if (again || !this.store.holdsFile(hexOf(known))) await this.reaching(() => sendFile(this.client, ready, known, signal, () => {}, () => {}, project), signal)
+      return listed(ready, project, signal, (signal, told) => inLine(ready.size, async () => {
+        const known = (digest ??= await hashFile(ready, signal, (done) => told("reading", done)))
+        if (again || !this.store.holdsFile(hexOf(known))) await this.reaching(() => sendFile(this.client, ready, known, signal, (done) => told("sending", done), () => {}, project), signal)
         return known
-      }, signal)
+      }, signal))
     }
   }
 

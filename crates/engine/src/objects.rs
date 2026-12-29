@@ -77,6 +77,10 @@ fn refused(code: &'static str, message: impl Into<String>) -> Refused {
         locked: None,
     }
 }
+/// What the project in use waits for, if `error` is that its disk is full. Of its records that leaves no more than that a write failed.
+pub(crate) fn project_full(error: &io::Error) -> Option<String> {
+    (platform::durable::quota_or_space(error) || crate::journal::unwritten(error)).then(crate::reclaim::project_disk_full).flatten()
+}
 impl From<io::Error> for Refused {
     fn from(error: io::Error) -> Self {
         if let Some(locked) = crate::sealed_vault::downcast_locked(&error) {
@@ -86,9 +90,14 @@ impl From<io::Error> for Refused {
                 locked: Some(locked.clone()),
             };
         }
-        // Both are waited out by whoever asked, which says why.
-        let held = crate::project_objects::held_open(&error) || crate::private_io::silent(&error);
-        refused(if held { "file_held" } else { "object_storage_failed" }, error.to_string())
+        // All are waited out by whoever asked, which says why.
+        if crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
+            return refused("file_held", error.to_string());
+        }
+        match project_full(&error) {
+            Some(why) => refused("machine_disk_full", why),
+            None => refused("object_storage_failed", error.to_string()),
+        }
     }
 }
 
@@ -349,7 +358,7 @@ impl WholeStreamUpload {
         objects
             .engine
             .bind_object_sealed(&actor, &object, client_sealed)?;
-        objects.root_current(std::slice::from_ref(&object))?;
+        objects.engine.root_objects(std::slice::from_ref(&object))?;
         Ok(whole(object.length))
     }
 }
@@ -495,13 +504,6 @@ impl Objects {
         }
     }
 
-    fn root_current(&self, objects: &[ObjectRef]) -> io::Result<()> {
-        match crate::private_io::current() {
-            Some(scope) => crate::private_io::retain(&scope, objects),
-            None => self.engine.root_objects(objects),
-        }
-    }
-
     /// Excludes root release while a Write or an acceptance takes references.
     pub(crate) fn guard(&self) -> crate::execution::Custody<'_> {
         self.engine.hold_objects()
@@ -524,7 +526,7 @@ impl Objects {
                     ));
                 }
             }
-            return self.root_current(objects);
+            return self.engine.root_objects(objects);
         }
         let store = self.store()?;
         let mut _pins = Vec::with_capacity(objects.len());
@@ -539,7 +541,7 @@ impl Objects {
             _pins.push(pin);
         }
         after_keep();
-        self.root_current(objects)
+        self.engine.root_objects(objects)
     }
 
     /// Marks outputs as durably saved on the client (`POST /v1/outputs/saved`) so disk-pressure
@@ -609,6 +611,27 @@ impl Objects {
         let _custody = self.guard();
         root(&self.engine, crate::reclaim::TTL, u64::MAX)?;
         Ok(())
+    }
+
+    /// The project in use has deleted the files `gone` for good (cl-1882). What's here of its files only saves its next run some work, and a crop or
+    /// latents of that file go by a name of their own: so all goes but what an unfinished run needs, an output that nobody has yet
+    /// and what may have been used since `since_ms`, by a run that's being sent; the files themselves go in any case but the first. Whether anything of
+    /// what's over was kept, to be looked at again.
+    pub(crate) fn clear_project(&self, since_ms: i64, gone: &[String]) -> io::Result<bool> {
+        let scope = crate::private_io::current().ok_or_else(crate::private_io::denied)?;
+        let _custody = self.guard();
+        let busy = self.engine.forget_objects(&scope, since_ms, gone)?;
+        let keep = root(&self.engine, Duration::ZERO, u64::MAX)?;
+        self.store()?.collect_garbage(u64::MAX, Duration::ZERO).map_err(storage::io_error)?;
+        // Which parts made a file whole (`products`), by its hash.
+        let kept = |list: &Path| {
+            let parts = fs::read(list).ok().and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok()).unwrap_or_default();
+            parts.iter().any(|part| keep.iter().any(|object| part["sha256"] == object.sha256.as_str()))
+        };
+        for list in fs::read_dir(crate::private_io::root(&scope)?.join("parts")).into_iter().flatten().flatten().map(|entry| entry.path()) {
+            if !kept(&list) { fs::remove_file(&list)?; }
+        }
+        Ok(busy)
     }
 
     /// Disk-pressure reclaim: frees at least `short` bytes by evicting ONLY saved outputs,
@@ -1444,14 +1467,7 @@ impl Objects {
         }
 
         let full = |refusal: Refused| match refusal.code {
-            "machine_disk_full" => refused(
-                "machine_disk_full",
-                format!(
-                    "This machine's disk doesn't have room for this {} file.{}",
-                    crate::reclaim::size(length),
-                    crate::reclaim::advice(storage.root(), length)
-                ),
-            ),
+            "machine_disk_full" => refused("machine_disk_full", crate::reclaim::no_room_for_file(storage.root(), length, private.is_some())),
             _ => refusal,
         };
         let open = || {
@@ -1578,7 +1594,7 @@ impl Objects {
         };
         self.engine
             .bind_object_sealed(&upload.actor, &upload.object, false)?;
-        self.root_current(std::slice::from_ref(&upload.object))?;
+        self.engine.root_objects(std::slice::from_ref(&upload.object))?;
         Ok((held, true))
     }
 }
@@ -1738,13 +1754,13 @@ mod pin_regression_tests {
         assert_eq!(store.read(&obj).unwrap(), payload);
 
         // Unroot `obj` (still on disk via `uses/`), then call `Objects::retain` with GC right
-        // between `pin_if_present`/`storage::keep` and `root_current`.
+        // between `pin_if_present`/`storage::keep` and `root_objects`.
         engine.reroot_objects(&[]).unwrap();
         {
             let _custody = objects.guard();
             objects.retain_with_hook(std::slice::from_ref(&obj), || {
                 let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
-            }).expect("retain must survive GC before root_current");
+            }).expect("retain must survive GC before root_objects");
         }
         let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
         assert_eq!(store.read(&obj).unwrap(), payload);

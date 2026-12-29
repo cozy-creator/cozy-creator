@@ -109,6 +109,7 @@ dependencies = [
  "cozy-model-catalog",
  "cozy-plugin-spec",
  "executor-api",
+ "futures-util",
  "hex",
  "idna_adapter",
  "jiff",
@@ -561,6 +562,7 @@ dependencies = [
 name = "character-workflow"
 version = "0.30.0-dev"
 dependencies = [
+ "birefnet",
  "cozy-model-catalog",
  "cozy-plugin-spec",
  "qwen-image-2",
@@ -803,7 +805,9 @@ dependencies = [
  "mimalloc",
  "platform",
  "project-mount",
+ "serde_json",
  "strassen-kernels",
+ "tempfile",
 ]
 
 [[package]]
@@ -880,6 +884,7 @@ dependencies = [
  "cozy-plugin-spec",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -920,6 +925,9 @@ dependencies = [
  "cozy-wasm-host",
  "executor-api",
  "flux-3-klein",
+ "gemma-lm",
+ "ideogram-4-6",
+ "ltx-2-5",
  "minimax-h3",
  "platform",
  "prompt-enhancer",
@@ -1812,6 +1820,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gemma-lm"
+version = "0.30.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-model",
+ "tensorfs",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2078,6 +2097,24 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
+name = "ideogram-4-6"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "qwen-lm",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
+ "tracing",
+]
 
 [[package]]
 name = "idna"
@@ -2460,6 +2497,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "ltx-2-5"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "gemma-lm",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tensorfs",
+]
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2511,15 +2562,12 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax-h3"
 version = "0.30.0-dev"
 dependencies = [
- "base64",
  "cozy-model-catalog",
  "cozy-plugin-spec",
  "qwen-lm",
- "rayon",
  "serde",
  "serde_json",
  "strassen",
- "strassen-components",
  "strassen-media",
  "strassen-model",
  "tempfile",
@@ -3333,6 +3381,7 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
+ "tracing",
 ]
 
 [[package]]
@@ -3671,6 +3720,7 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
+ "tracing",
 ]
 
 [[package]]
@@ -4132,7 +4182,6 @@ dependencies = [
 name = "strassen"
 version = "0.30.0-dev"
 dependencies = [
- "aws-lc-rs",
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",
@@ -4162,6 +4211,8 @@ dependencies = [
  "strassen-media",
  "tempfile",
  "tensorfs",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4200,6 +4251,7 @@ name = "strassen-model"
 version = "0.30.0-dev"
 dependencies = [
  "cozy-plugin-spec",
+ "rayon",
  "serde",
  "serde_json",
  "strassen",

@@ -18,7 +18,6 @@ pub mod callbacks;
 pub mod child;
 pub mod contract;
 pub mod facade;
-pub mod gguf;
 pub mod host_net;
 pub mod host_tensor;
 mod json_schema;
@@ -35,13 +34,18 @@ pub mod pipeline;
 pub mod registry;
 pub mod rope;
 pub mod sampler;
+pub(crate) mod saved_chats;
 pub mod session;
 pub mod text;
 pub mod tile;
 mod tool_calls;
 pub mod weights;
 
-pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore, WeightEncoding};
+pub use crate::adapter::{InferenceProfile, ModelWorkload};
+pub use crate::exec::graph::{
+    AccumulationMask, FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore, WeightEncoding,
+};
+pub use crate::models::DenoiseGeometry;
 pub use callbacks::{NoopCallbacks, RunCallbacks};
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
@@ -54,39 +58,36 @@ pub use contract::{
     WeightContract, check_header_fit, check_lora_fit, default_quantizable,
     derive_weight_contract_from_graphs,
 };
-pub use gguf::{GgufMetadata, GgufMountOptions, GgufValue};
 pub use host_net::HostNet;
 pub use host_tensor::{
     HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
     validate_graph_inputs, validate_graph_inputs_map,
 };
 pub use kv_cache::{
-    KvCache, KvCacheConfig, KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
     KvStorageDType, KvTier,
 };
 pub use llm::{
-    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
+    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, Draft,
     DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
     GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec, InPlaceCursor, Kv,
     KvRows, KvView, LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo,
     MediaKind, MediaLayout, MediaLayoutFn, MediaModel, MediaPiece, MediaPositions,
     MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid, Patches, Penalties,
     Pos, PromptBuilder, Reasoning, Room, RoundCostFn, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
-    TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart, configured_max_context_len,
+    TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart,
 };
 pub use media::{
-    AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
-    CallId, Canvas, EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat,
-    Image, ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec,
-    Prompt, RationalFps, SidecarArtifactSpec, StagedVideo, TensorArtifact, TensorSpace, Text, UnpackedVideo, Video, VideoInfo,
-    VideoReader, VideoSpec, VideoWriter,
+    Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, Bounded, EncodedVideoOutput,
+    HostImage, HostMedia, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode, Images,
+    PixelRange, RationalFps, SidecarArtifactSpec, StagedVideo, UnpackedVideo, Video, VideoSpec,
 };
 pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};
 pub use needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
 pub use net::{
-    AuthorError, AuthorResult, BiasMode, Index, MemoryWeightResolver, Net, State, Value,
+    AuthorError, AuthorResult, Before, BiasMode, CausalConv3d, Index, MemoryWeightResolver, Net, PreNorm, State, Value,
     WeightMeta, WeightResolver, WeightSlot,
 };
 pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
@@ -116,6 +117,9 @@ pub use sampler::{
     apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr,
     step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use saved_chats::leave_a_chat;
+pub use saved_chats::{chats_are_copied, drop_saved_chats, forget_saved_chats, saved_chats_bytes, when_chats_are_copied};
 pub use session::{
     AuthorSession, CompiledForward, ExecReceipt, TargetInfo, WeightInvalidationSummary,
 };

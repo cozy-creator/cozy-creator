@@ -46,7 +46,8 @@ pub enum Kind {
     Capacity,
     /// Calcifer, a machine or the Hub is unreachable.
     Unavailable,
-    /// A bug, never a user condition.
+    /// A bug, never a user condition. And a class that this Cozy doesn't know, as a newer one says it.
+    #[serde(other)]
     Internal,
 }
 

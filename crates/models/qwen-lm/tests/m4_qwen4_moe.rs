@@ -24,7 +24,7 @@ use std::thread::Thread;
 
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
-use strassen::prelude::{
+use strassen::llm::prelude::{
     DraftPolicy, GenerateOptions, Sampling,
 };
 use qwen_lm::qwen4::ple_ngram_hash_exact_u64;
@@ -37,6 +37,7 @@ use qwen_lm::qwen4::{Qwen4Config, Qwen4PleConfig, Qwen4QsaConfig};
 // ============================================================================
 
 mod user_pkg {
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
     use qwen_lm::qwen4;
 
@@ -198,7 +199,6 @@ fn tiny_qwen4_config(has_mtp_draft: bool) -> Qwen4Config {
             conv_kernel: 2,
             dilation: Some(2),
             eos_token_id: 1,
-            image_token_id: None,
             layer_multipliers: vec![3, 5, 7],
             head_offsets: vec![0, 8, 16, 24],
             head_vocab_sizes: vec![8, 8, 8, 8],

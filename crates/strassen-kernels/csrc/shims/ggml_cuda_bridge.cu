@@ -1760,30 +1760,6 @@ STRASSEN_EXPORT int strassen_ggml_gdn(const StrassenGgmlGdnDesc * desc, cudaStre
     });
 }
 
-STRASSEN_EXPORT int strassen_ggml_ssm_conv(const StrassenGgmlSsmConvDesc * desc, cudaStream_t stream) {
-    return guard_ffi([&]() -> int {
-        if (!desc || !desc->src0 || !desc->src1 || !desc->dst) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        switch (desc->nc) {
-            case 2: case 3: case 4: case 5: case 7: case 9: case 15:
-                break;
-            default:
-                return static_cast<int>(cudaErrorNotSupported);
-        }
-        if (desc->nr <= 0 || (desc->nr % 128) != 0 || desc->n_t <= 0 || desc->n_s <= 0) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        if (desc->src0_nb0 != static_cast<int32_t>(sizeof(float))) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        if (desc->bias != nullptr && desc->apply_silu == 0) {
-            return static_cast<int>(cudaErrorNotSupported);
-        }
-        return strassen_ggml::launch_ssm_conv(*desc, stream);
-    });
-}
-
 STRASSEN_EXPORT int strassen_ggml_ssm_conv_state(const StrassenGgmlSsmConvStateDesc * desc, cudaStream_t stream) {
     return guard_ffi([&]() -> int {
         if (!desc || !desc->state || !desc->x || !desc->conv_w || !desc->store || !desc->silu_dst) {

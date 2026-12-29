@@ -5,6 +5,7 @@ use api::machine::LocalPrivateStorage;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use platform::durable::{sealed, Durable};
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     io,
     path::Path,
@@ -59,9 +60,10 @@ fn now_ms() -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
-/// A project's own database, `objects.sqlite3` in its machine area: the object bookkeeping and the payloads its runs' rows in the
-/// machine journal name (`private_journal`). Its verified scope keeps this machine's one connection (`private_io::records`). Other
-/// programs may read the file at any time, and write to it while the project has no unfinished run here (`keep`).
+/// A project's own database, `objects.sqlite3` in its machine area: the object bookkeeping, its runs' plans (`plans`) and the payloads
+/// its runs' rows in the machine journal name (`private_journal`). Its verified scope keeps this machine's one connection
+/// (`private_io::records`). Other programs may read the file at any time, and write to it while the project has no unfinished run here
+/// (`keep`).
 pub(crate) struct Records {
     /// None once its scope closed.
     connection: Mutex<Option<Connection>>,
@@ -94,11 +96,17 @@ impl Records {
             )
             .map_err(failed)?;
         sealed::flushed_by(&connection, &durable).map_err(failed)?;
+        connection.execute_batch(crate::plans::TABLES).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
         crate::private_journal::adopt_files(&mut connection, area)?;
         // From here on a write is one try: whoever has the file open may keep it for as long as it likes, and its run then says so.
         connection.busy_timeout(std::time::Duration::ZERO).map_err(failed)?;
         Ok(Self { connection: Mutex::new(Some(connection)), durable, users: Mutex::default() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable(&self) -> &Durable {
+        &self.durable
     }
 
     /// Leaves its file no room to grow, or gives it room again.
@@ -128,6 +136,14 @@ impl Records {
         }
     }
 
+    /// The project opens and has no unfinished run: its older plans go (`plans::clear`).
+    pub(crate) fn clear_plans(&self) {
+        let open = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Err(error)) = open.as_ref().map(crate::plans::clear) {
+            tracing::warn!("a project's older plans stay for now: {}", crate::private_io::kind(&failed(error)));
+        }
+    }
+
     /// How many units kept the project so far.
     pub(crate) fn turn(&self) -> u64 {
         self.users().1
@@ -151,10 +167,25 @@ impl Records {
     }
 }
 
-/// `work` on the project's database, under its verified scope. What it wrote is on disk when this returns.
+thread_local! {
+    static UNWAITED: Cell<bool> = const { Cell::new(false) };
+}
+/// `work`, none of whose writes to a project's database is waited for here: the next one that is takes them to the disk too.
+pub(crate) fn unwaited<T>(work: impl FnOnce() -> T) -> T {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            UNWAITED.set(self.0);
+        }
+    }
+    let _before = Before(UNWAITED.replace(true));
+    work()
+}
+
+/// `work` on the project's database, under its verified scope. What it wrote is on disk when this returns, but for [`unwaited`].
 pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connection) -> io::Result<T>) -> io::Result<T> {
     let (done, wrote) = with(scope, |_, connection| work(connection))?;
-    if let Some((records, commit)) = wrote {
+    if let Some((records, commit)) = wrote.filter(|_| !UNWAITED.get()) {
         on_disk(&records, commit)?;
     }
     Ok(done)
@@ -254,7 +285,8 @@ pub(crate) fn bind_with_sealed(
 ) -> io::Result<()> {
     conn.execute(
         "INSERT INTO objects(actor,sha256,length,client_sealed) VALUES(?1,?2,?3,?4) \
-         ON CONFLICT(actor,sha256) DO UPDATE SET length=excluded.length, client_sealed=MAX(objects.client_sealed, excluded.client_sealed)",
+         ON CONFLICT(actor,sha256) DO UPDATE SET length=excluded.length, client_sealed=MAX(objects.client_sealed, excluded.client_sealed) \
+         WHERE length<>excluded.length OR client_sealed<excluded.client_sealed",
         params![actor, object.sha256, object.length, i64::from(client_sealed)],
     )
     .map_err(failed)?;
@@ -347,11 +379,16 @@ pub(crate) fn delete_object(
     Ok(DeleteObjectOutcome::Deleted { unreferenced })
 }
 
+/// A use is written down once a minute: a run that waits for room on its disk is asked for every few seconds, its files each time, and
+/// would take the last of that room by it (cl-1522).
+const USE_MS: i64 = 60_000;
+
 pub(crate) fn touch(conn: &Connection, object: &ObjectRef) -> io::Result<()> {
     crate::storage::check_digest("run object", &object.sha256, false)?;
     conn.execute(
-        "INSERT INTO object_uses(sha256,length,used_ms) VALUES(?1,?2,?3) ON CONFLICT(sha256) DO UPDATE SET used_ms=excluded.used_ms",
-        params![object.sha256, object.length, now_ms()],
+        "INSERT INTO object_uses(sha256,length,used_ms) VALUES(?1,?2,?3) \
+         ON CONFLICT(sha256) DO UPDATE SET used_ms=excluded.used_ms WHERE ABS(excluded.used_ms-used_ms)>=?4",
+        params![object.sha256, object.length, now_ms(), USE_MS],
     )
     .map_err(failed)?;
     Ok(())
@@ -436,6 +473,23 @@ pub(crate) fn held(
     Ok(record)
 }
 
+/// The memo held for `actor`'s `computation` goes; the files it named, with their lengths.
+pub(crate) fn drop_memo(conn: &Connection, actor: &str, computation: &str) -> io::Result<Vec<(String, u64)>> {
+    let named = {
+        let mut statement = conn
+            .prepare("SELECT sha256,(SELECT length FROM objects WHERE objects.sha256=named.sha256 LIMIT 1) FROM held_memo_objects named WHERE actor=?1 AND computation=?2")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map(params![actor, computation], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
+            .map_err(failed)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(failed)?
+    };
+    for table in ["held_memos", "held_memo_objects"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE actor=?1 AND computation=?2"), params![actor, computation]).map_err(failed)?;
+    }
+    Ok(named.into_iter().filter_map(|(sha256, length)| Some((sha256, u64::try_from(length?).ok()?))).collect())
+}
+
 /// Every held memo naming `sha256` goes; how many.
 pub(crate) fn drop_naming(conn: &Connection, sha256: &str) -> io::Result<usize> {
     let dropped = conn
@@ -450,6 +504,26 @@ pub(crate) fn drop_naming(conn: &Connection, sha256: &str) -> io::Result<usize> 
     )
     .map_err(failed)?;
     Ok(dropped)
+}
+
+/// Nothing of the project's objects is noted but what its `live` runs name, what's leased and what may have been used since `since_ms`: no more what runs that
+/// are over read, made or left for reuse. Of those `gone` for good (by hash) not even that. Whether a use kept anything.
+pub(crate) fn forget(conn: &mut Connection, since_ms: i64, gone: &[String], live: &HashSet<i64>) -> io::Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let (gone, live) = (serde_json::to_string(gone)?, serde_json::to_string(live)?);
+    tx.execute("DELETE FROM run_objects WHERE execution NOT IN (SELECT value FROM json_each(?1))", [&live]).map_err(failed)?;
+    let named = "SELECT sha256 FROM run_objects UNION SELECT sha256 FROM artifact_leases";
+    // A use may be up to `USE_MS` later than it's noted (`touch`).
+    tx.execute(
+        &format!("DELETE FROM object_uses WHERE sha256 NOT IN ({named}) AND (used_ms<?1 OR sha256 IN (SELECT value FROM json_each(?2)))"),
+        params![since_ms.saturating_sub(USE_MS), gone],
+    )
+    .map_err(failed)?;
+    tx.execute(&format!("DELETE FROM objects WHERE sha256 NOT IN ({named} UNION SELECT sha256 FROM object_uses)"), []).map_err(failed)?;
+    tx.execute_batch("DELETE FROM held_memos; DELETE FROM held_memo_objects;").map_err(failed)?;
+    let kept = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM object_uses WHERE sha256 NOT IN ({named}))"), [], |row| row.get(0)).map_err(failed)?;
+    tx.commit().map_err(failed)?;
+    Ok(kept)
 }
 
 /// What the project needs now: objects used since `since_ms`, those its `live` runs name, and

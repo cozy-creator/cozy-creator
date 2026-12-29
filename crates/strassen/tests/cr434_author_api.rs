@@ -13,7 +13,7 @@
 //!   - Atomic coupled state rollback (`fail_next_commit_on_slot`) + snapshot preservation
 //!   - Constant O(1) live tensors across 1, 2, 30 advances + `#[derive(Bindings)]` + `slice_at` / `write_slice`
 //!   - `NoiseSpec`/`NoiseStream` (all 4 `Rng` + `draw_order`), role-scoped `TextEncode`/`Encoded`,
-//!     immutable artifact handles + `TensorSpace`, `TilePlan` + `req.tile_map`, `preview_available()`,
+//!     immutable media artifact handles, `TilePlan` + `req.tile_map`, `preview_available()`,
 //!     `Pending::reusable()` lineage, `config`/`tokenizer`/`tokenize`/`has_role`/`adapter_set`/`slot_with`/`weight_desc`,
 //!     single `CancelToken` ancestry on `RequestSpec::child()`, and `Child::events()` / `ChildCancelled`.
 
@@ -29,10 +29,8 @@ use std::thread::Thread;
 // or DispatchToken!).
 mod sample_pkg {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
-
-    pub const VIDEO_LATENT_SPACE: TensorSpace =
-        TensorSpace::new("sample-pkg/video-latent@1", DType::F32, 2);
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct DitSlotConfig {
@@ -42,9 +40,12 @@ mod sample_pkg {
 
     #[derive(ModelInputs, Serialize)]
     pub struct Generate {
-        pub prompt: Prompt,
+        pub prompt: String,
+        #[cozy(default)]
+        pub reference: Option<Image>,
         pub seed: Seed,
-        pub size: Canvas,
+        pub width: u32,
+        pub height: u32,
         pub steps: Steps,
         #[cozy(default)]
         pub loras: Loras,
@@ -61,7 +62,7 @@ mod sample_pkg {
                     slot: "edit_lora",
                     strength: 1.0,
                 }
-                .when(!i.prompt.references.is_empty()),
+                .when(i.reference.is_some()),
             )
             .adapter("dit", AdapterUse::Caller(i.loras.clone())))
     }
@@ -137,17 +138,11 @@ mod sample_pkg {
     )]
     async fn generate(req: &mut Request<'_>, input: Generate) -> Result<Image> {
         let cfg: DitSlotConfig = req.config("dit")?;
-        let media: Vec<Media> = input
-            .prompt
-            .references
-            .iter()
-            .cloned()
-            .map(Media::Image)
-            .collect();
+        let media: Vec<Media> = input.reference.into_iter().map(Media::Image).collect();
         let text = req
             .encode_text(
                 "text_encoder",
-                &TextEncode::chat(&STUB_LM, input.prompt.effective()).with_media(&media),
+                &TextEncode::chat(&STUB_LM, &input.prompt).with_media(&media),
             )
             .await?;
         let noise_spec = NoiseSpec::torch_cpu(input.seed, vec![1, cfg.hidden_dim], DType::F32);
@@ -176,7 +171,7 @@ mod sample_pkg {
         input: Tensor<'r>,
         a: Generate,
         b: Generate,
-    ) -> Result<(Vec<Tensor<'r>>, TensorArtifact)> {
+    ) -> Result<(Vec<Tensor<'r>>, Image)> {
         let refs = r
             .reusable()
             .compute_many(&input, |ops, x| {
@@ -199,7 +194,14 @@ mod sample_pkg {
             })
             .await?;
         let _ = (first.await?, enlarged.await?);
-        let exported = r.export(&out, &VIDEO_LATENT_SPACE).await?;
+        let px = r
+            .compute(&out, |ops, z| {
+                let flat = ops.reshape(z, [1, 4])?;
+                let rgb = ops.slice(flat, 1, 0, 3)?;
+                ops.reshape(rgb, [1, 3, 1, 1])
+            })
+            .await?;
+        let exported = r.image(&px, &ImageEncode::png()).await?;
         Ok((refs, exported))
     }
 
@@ -234,16 +236,16 @@ use strassen::author::sampler::{ApgState, apply_guidance_f32, step_dpm_2m_f32, s
 use strassen::author::{
     Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CancelToken,
     CheckpointWeightStore, ChildDispatcher, ChildEvent, Dpm2mState, EncodedHostOutput, HostTensor,
-    OperationId, OperationOutputKind, OperationRegistry, PendingChild, RequestSpec,
-    TextEncoderRole, TextMeta, UniPcState, checked_max_abs_diff_f32,
+    OperationId, OperationOutputKind, OperationRegistry, PendingChild, RequestSpec, StagedVideo,
+    TextEncoderRole, TextMeta, UniPcState, UnpackedVideo, checked_max_abs_diff_f32,
 };
 use strassen::exec::ExecError;
 use strassen::prelude::{
-    Attn, AudioSpec, Bias, Canvas, Children, DType, Grid, Guidance, Guided, HostImage,
+    Attn, Bias, Children, DType, EncodedVideoOutput, Grid, Guidance, Guided, HostImage, HostMedia,
     Image, ImageEncode, Index, Interval, Layout, Loras, Media, NoiseKey, NoiseSpec, NoiseStream,
-    Operation, PixelSpec, Prediction, PredictionKind, Preds, Prompt, RationalFps, Region, Rng,
-    Sampler, SamplerKind, SegKind, SeqLayout, SigmaSpace, TensorDesc, TensorSpace, TextEncode,
-    Tile, TilePlan, TimeEmbed, TokenizeOpts, Truncation, VideoSpec, Window,
+    Operation, Prediction, PredictionKind, Preds, RationalFps, Region, Rng, Sampler, SamplerKind,
+    SegKind, SeqLayout, SigmaSpace, TensorDesc, TextEncode, Tile, TilePlan, TimeEmbed,
+    TokenizeOpts, Truncation, VideoSpec, Window,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -432,19 +434,23 @@ fn sealed_entrypoint_registry_describe_needs_and_dispatch() {
     let parsed = sample_pkg::Generate::from_wire_value(serde_json::json!({
         "prompt": "a red fox",
         "seed": 42,
-        "size": { "width": 64, "height": 64 },
+        "width": 64,
+        "height": 64,
         "steps": 4
     }))
     .expect("ModelInputs wire parse for Generate");
     let sample_pkg::GenerateFields {
         prompt,
+        reference,
         seed,
-        size,
+        width,
+        height,
         steps,
         loras,
     } = parsed.into_fields();
-    assert_eq!(prompt.effective(), "a red fox");
-    assert_eq!((seed, size.width, size.height, steps), (42, 64, 64, 4));
+    assert_eq!(prompt, "a red fox");
+    assert!(reference.is_none());
+    assert_eq!((seed, width, height, steps), (42, 64, 64, 4));
     assert!(loras.is_empty());
 
     // Real schema-derived descriptor (zero type_name placeholders!).
@@ -458,8 +464,8 @@ fn sealed_entrypoint_registry_describe_needs_and_dispatch() {
     assert_ne!(desc.schema_hash, 0);
     assert_eq!(desc.schema_hash, sample_pkg::GENERATE.schema_hash());
     assert!(
-        desc.media_roles.iter().any(|r| r.field == "prompt"),
-        "Prompt field must be classified by trait into media_roles"
+        desc.media_roles.iter().any(|r| r.field == "reference"),
+        "Image field must be classified by trait into media_roles"
     );
 
     // Unified OperationRegistry: one registration feeds BOTH describe() AND sealed dispatch().
@@ -481,7 +487,7 @@ fn sealed_entrypoint_registry_describe_needs_and_dispatch() {
         3
     );
 
-    // Evaluate declared `needs` before Ready: no references -> no edit_lora!
+    // Evaluate declared `needs` before Ready: no reference -> no edit_lora!
     let needs_no_ref = reg
         .evaluate_needs(
             "sample-pkg",
@@ -489,7 +495,8 @@ fn sealed_entrypoint_registry_describe_needs_and_dispatch() {
             serde_json::json!({
                 "prompt": "plain text",
                 "seed": 1,
-                "size": { "width": 64, "height": 64 },
+                "width": 64,
+                "height": 64,
                 "steps": 4
             }),
         )
@@ -530,26 +537,21 @@ fn entrypoint_alias_preservation_and_across_forwards() {
     let exported = with_request(&mut host, |req| {
         block_on(async {
             let x = req
-                .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
+                .import(HostTensor::from_f32(&[1.0, 0.0, -1.0, 0.5], [1, 4])?)
                 .await?;
             let mk = |seed| sample_pkg::Generate {
-                prompt: Prompt::from_text("hi"),
+                prompt: "hi".into(),
+                reference: None,
                 seed,
-                size: Canvas::new(8, 8),
+                width: 8,
+                height: 8,
                 steps: 1,
                 loras: Loras::empty(),
             };
             let (_refs, exported) = sample_pkg::across_forwards(req, x, mk(1), mk(2)).await?;
-            // Re-import the exported TensorArtifact checking exact TensorSpace match!
-            let reimported = req
-                .import_artifact(&exported, &sample_pkg::VIDEO_LATENT_SPACE)
-                .await?;
-            let rb = req.readback(&reimported).await?;
-            assert_eq!(rb.to_f32()?, vec![1.0, 2.0, 3.0, 4.0]);
-
-            // Wrong TensorSpace tag must be refused loudly!
-            const WRONG_SPACE: TensorSpace = TensorSpace::new("other/space@1", DType::F32, 2);
-            assert!(req.import_artifact(&exported, &WRONG_SPACE).await.is_err());
+            let reopened = req.open_image(&exported).await?;
+            assert_eq!(reopened.size(), [1, 1]);
+            assert_eq!(reopened.to_rgb8()?, vec![255, 128, 0]);
 
             Ok::<_, AuthorError>(exported)
         })
@@ -557,9 +559,9 @@ fn entrypoint_alias_preservation_and_across_forwards() {
     .expect("across_forwards must succeed");
 
     // Verify exported artifact handle serializes compactly (no raw bytes in JSON!).
-    assert!(Artifact::artifact_id(&exported).starts_with("tensor-"));
+    assert!(Artifact::artifact_id(&exported).starts_with("img-"));
     let json = serde_json::to_string(&exported).unwrap();
-    assert!(json.contains("sample-pkg/video-latent@1"));
+    assert!(json.contains("content_digest"));
     assert!(json.len() < 512);
 
     // Check `[y, y]` alias backing refcount == 2 directly via host telemetry!
@@ -880,7 +882,6 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
         shift: 3.0,
     };
     let mut host = SessionRequestHost::new(&mut session)
-        .with_host_budget(varena::PinnedHostBudget::with_limit(1024))
         .with_text_role("text_encoder", StubTextRole)
         .with_slot_config("dit", &cfg)
         .unwrap()
@@ -958,13 +959,9 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
                     .is_err()
             );
 
-            // A11: open_image, import_image, image_from_host, video_writer, open_video, audio, text!
+            // A11: open_image, image_from_host, stage_host_image, stage_media, emit_encoded_video!
             let opened = req.open_image(&img_a).await?;
             assert_eq!(opened.size(), [2, 2]);
-            let px_t = req
-                .import_image(&img_a, &PixelSpec::nchw_f32_zero_one())
-                .await?;
-            assert_eq!(px_t.shape(), &[1, 3, 2, 2]);
             let staged_img = req
                 .image_from_host(
                     HostImage::from_rgb8(2, 2, vec![50u8; 12])?,
@@ -973,20 +970,44 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
                 .await?;
             assert_eq!(staged_img.size(), [2, 2]);
 
-            let wave = req
-                .import(HostTensor::from_f32(&[0.1; 16], [1, 16])?)
-                .await?;
-            let audio_art = req.audio(&wave, &AudioSpec::wav(16_000, 1)).await?;
-            let mut vw = req.video_writer(&VideoSpec::mp4(2, 2, RationalFps::new(24, 1)))?;
-            vw.audio(audio_art)?;
-            req.video_append(&mut vw, &px_t)?;
-            let video_art = vw.finish().await?;
-            let vr = req.open_video(&video_art).await?;
-            assert_eq!(vr.len(), 1);
-            assert!(vr.audio().is_some());
+            let raw_ref = req.stage_host_image(HostImage::from_rgb8(2, 2, vec![75u8; 12])?)?;
+            assert_eq!(raw_ref.size(), [2, 2]);
+            assert_eq!(req.open_image(&raw_ref).await?.to_rgb8()?, vec![75u8; 12]);
 
-            let txt_art = req.text("hello world".into())?;
-            assert_eq!(txt_art.char_len(), 11);
+            let aud_media = req.stage_media(HostMedia::AudioPlaceholder {
+                sample_rate: 16_000,
+                channels: 1,
+            })?;
+            assert!(
+                matches!(aud_media, Media::Audio(ref a) if a.sample_rate() == 16_000 && a.channels() == 1)
+            );
+            let vid_media = req.stage_media(HostMedia::VideoRgb8 {
+                width: 2,
+                height: 2,
+                source_fps: RationalFps::new(24, 1),
+                sample_fps: 2.0,
+                frames: vec![vec![1u8; 12], vec![2u8; 12]],
+                frame_times: vec![0.0, 0.5],
+                has_audio: false,
+            })?;
+            assert!(
+                matches!(vid_media, Media::Video { ref video, .. } if video.frame_count() == 2)
+            );
+
+            let video_art = req.emit_encoded_video(EncodedVideoOutput {
+                bytes: vec![0u8; 32],
+                media_type: "video/mp4".into(),
+                width: 2,
+                height: 2,
+                fps: RationalFps::new(24, 1),
+                frame_count: 1,
+                has_audio: true,
+                video_meta: std::collections::BTreeMap::new(),
+                output_meta: std::collections::BTreeMap::new(),
+                model_override: None,
+                sidecars: Vec::new(),
+            })?;
+            assert_eq!((video_art.frame_count(), video_art.has_audio()), (1, true));
 
             // Preview unavailable refuses explicitly (never silent Ok).
             assert!(!req.preview_available());
@@ -2220,8 +2241,7 @@ fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
                 .unwrap()
             };
         // Ground truth x0 = 4.0, eps = 0.0 -> Flow: x(0.8) = 0.8, v = -4.0; VE: x(0.8) = 4.0, eps = 0.0.
-        // Both draw the EXACT SAME noise tensor `z` (identical NoiseStream, slot 0, schedule_index 0, stage 0)
-        // with identical `sig_up` -> `ve_out[i] - flow_out[i]` MUST equal `4.0 - 2.0 == 2.0`!
+        // Both draw the same noise `z`, and put a share of their own of it on the picture, 2.0 and 4.0.
         let flow_out = run_anc(
             SigmaSpace::Flow,
             PredictionKind::Velocity,
@@ -2234,12 +2254,12 @@ fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
             [4.0; 4],
             [0.0; 4],
         );
+        // A flow scales the noise it keeps along with the picture, so more of it is new (Lightricks' and ComfyUI's step).
+        let (new_in_ve, new_in_flow) = (0.390_312_4, 0.445_361_8);
         for i in 0..4 {
-            let diff = ve_out[i] - flow_out[i];
-            assert!(
-                (diff - 2.0).abs() < 1e-4,
-                "EulerAncestral VE - Flow marginal mean diff [{i}] must be 2.0 (4.0 - 2.0), got {diff}"
-            );
+            let z = (ve_out[i] - 4.0) / new_in_ve;
+            let wanted = 2.0 + new_in_flow * z;
+            assert!((flow_out[i] - wanted).abs() < 1e-4, "EulerAncestral in a flow [{i}] must be {wanted} with the noise {z}, got {}", flow_out[i]);
         }
     }
 }
@@ -2485,65 +2505,101 @@ fn delta_d3_seq_segments_key_len_bias_and_data_bound_seq_values() {
 }
 
 #[test]
-fn delta_d3_video_streaming_budget_append_and_on_demand_frames() {
+fn staged_video_spool_lazy_unpack_and_release_unlinks_folder_files() {
+    #[derive(Debug)]
+    struct TestStagedVideo {
+        width: u32,
+        height: u32,
+        frame_count: usize,
+        seed_byte: u8,
+    }
+    impl StagedVideo for TestStagedVideo {
+        fn unpack(&self) -> AuthorResult<UnpackedVideo> {
+            let spec = VideoSpec::mp4(self.width, self.height, RationalFps::new(24, 1));
+            let frame_bytes = (self.width as usize) * (self.height as usize) * 3;
+            let frames: Vec<HostTensor> = (0..self.frame_count)
+                .map(|i| {
+                    HostTensor::from_raw(
+                        TensorDesc::contiguous(
+                            vec![self.height as usize, self.width as usize, 3],
+                            DType::U8,
+                        ),
+                        vec![self.seed_byte.wrapping_add(i as u8); frame_bytes],
+                    )
+                })
+                .collect::<AuthorResult<_>>()?;
+            let frame_times_secs: Vec<f64> = (0..self.frame_count)
+                .map(|i| (i as f64) * 0.5)
+                .collect();
+            Ok(UnpackedVideo {
+                spec,
+                frames,
+                frame_times_secs,
+            })
+        }
+    }
+
     let store = Arc::new(CheckpointWeightStore::new());
     let mut session = cpu_session(store);
-    let budget = varena::PinnedHostBudget::with_limit(256);
-    let mut host = SessionRequestHost::new(&mut session)
-        .with_host_budget(Arc::clone(&budget))
-        .with_video_chunk_bytes(128);
+    let mut host = SessionRequestHost::new(&mut session);
     let folder = tempfile::tempdir().unwrap();
-    host.artifact_store().lock().unwrap().set_folder(Some(folder.path().into()));
+    let files = || std::fs::read_dir(folder.path()).unwrap().count();
+    {
+        let mut art = host.artifact_store().lock().unwrap();
+        art.set_folder(Some(folder.path().into()));
+        art.stage_video(
+            "clip-a",
+            Arc::new(TestStagedVideo {
+                width: 4,
+                height: 2,
+                frame_count: 4,
+                seed_byte: 10,
+            }),
+        )
+        .unwrap();
+        art.stage_video(
+            "clip-b",
+            Arc::new(TestStagedVideo {
+                width: 2,
+                height: 2,
+                frame_count: 2,
+                seed_byte: 90,
+            }),
+        )
+        .unwrap();
+    }
+    assert_eq!(files(), 0, "staged videos must not unpack before first access");
 
-    let (video, win_vals) = with_request(&mut host, |req| {
-        block_on(async {
-            let spec = VideoSpec::mp4(2, 2, RationalFps::new(24, 1));
-            let mut writer = req.video_writer(&spec)?;
+    let video_a = with_request(&mut host, |req| {
+        let va = req.staged_video("clip-a")?;
+        assert_eq!(files(), 1);
+        assert_eq!(req.staged_video("clip-a")?, va);
+        assert_eq!(files(), 1, "repeated staged_video lookup must not create a second spool");
 
-            // Oversized single device frame (1024 B > 256 B budget) is out of RAM.
-            let big = req
-                .import(HostTensor::from_f32(&vec![1.0_f32; 256], [1, 4, 8, 8])?)
-                .await?;
-            let err = writer
-                .append(&big)
-                .expect_err("a frame past the budget");
-            assert_eq!(err.out_of_memory().unwrap().short.memory, strassen::Memory::Ram);
+        let vb = req.staged_video("clip-b")?;
+        assert_eq!((vb.width(), vb.frame_count()), (2, 2));
+        assert_eq!(files(), 2);
 
-            // Stream 6 x 64 B frames (384 B > 256 B budget) using `writer.append(&t)` directly
-            // without borrowing `&mut Request`, plus `req.video_append` delegation.
-            for i in 0..6usize {
-                let frame = req
-                    .import(HostTensor::from_f32(&vec![(i + 1) as f32; 16], [1, 4, 2, 2])?)
-                    .await?;
-                if i % 2 == 0 {
-                    writer.append(&frame)?;
-                } else {
-                    req.video_append(&mut writer, &frame)?;
-                }
-                assert!(budget.used_bytes() <= 128);
-            }
-            let video = writer.finish().await?;
-            assert_eq!(budget.used_bytes(), 0);
+        req.release_staged_videos(&["clip-b"])?;
+        assert_eq!(files(), 1, "releasing clip-a must unlink its spool file immediately");
 
-            // On-demand `VideoReader::frames(2..5)` reads ONLY the 3-frame window (192 B <= 256 B).
-            let mut reader = req.open_video(&video).await?;
-            let win_tensor = reader.frames(2..5).await?;
-            assert_eq!(win_tensor.shape(), &[3, 4, 2, 2]);
-            assert_eq!(budget.used_bytes(), 0);
-            let win_vals = req.readback(&win_tensor).await?.to_f32()?;
-            Ok::<_, AuthorError>((video, win_vals))
-        })
+        let va_again = req.staged_video("clip-a")?;
+        assert_eq!(va_again.content_digest(), va.content_digest());
+        assert_eq!(files(), 2);
+
+        req.release_staged_videos(&[])?;
+        assert_eq!(files(), 0, "releasing all staged videos must unlink every spool file");
+        Ok::<_, AuthorError>(va)
     })
     .unwrap();
 
-    assert_eq!(video.frame_count(), 6);
-    let vid_json = serde_json::to_value(&video).unwrap();
+    assert_eq!((video_a.width(), video_a.height(), video_a.frame_count()), (4, 2, 4));
+    assert_eq!(video_a.frame_times_secs(), vec![0.0, 0.5, 1.0, 1.5]);
+    assert_eq!(video_a.byte_len(), 4 * 4 * 2 * 3);
+    let vid_json = serde_json::to_value(&video_a).unwrap();
     let hex = vid_json["content_digest"].as_str().unwrap();
     assert_eq!(hex.len(), 64);
     assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    assert_eq!(&win_vals[0..16], &vec![3.0_f32; 16]);
-    assert_eq!(&win_vals[16..32], &vec![4.0_f32; 16]);
-    assert_eq!(&win_vals[32..48], &vec![5.0_f32; 16]);
 }
 
 #[test]
@@ -2802,8 +2858,8 @@ fn delta_d3_timestep_embedding_taps_and_poisoned_reacquire() {
         }
 
         #[entrypoint(package = "enhance-probe", enhance = STUB_ENHANCER)]
-        async fn echo_prompt(_req: &mut Request<'_>, p: Prompt) -> Result<String> {
-            Ok(p.effective().to_owned())
+        async fn echo_prompt(_req: &mut Request<'_>, p: String) -> Result<String> {
+            Ok(p)
         }
     }
 
@@ -2816,7 +2872,7 @@ fn delta_d3_timestep_embedding_taps_and_poisoned_reacquire() {
         .unwrap();
     let mut enh_session = cpu_session(Arc::new(CheckpointWeightStore::new()));
     let mut enh_host = SessionRequestHost::new(&mut enh_session);
-    // Notice NO ChildDispatcher is bound and `Prompt::from_text` defaults to `Enhance::Auto` —
+    // Notice NO ChildDispatcher is bound —
     // dispatch MUST execute `echo_prompt` verbatim with zero implicit enhancer call!
     let tok = enh_host.dispatch_token();
     let echoed = with_request(&mut enh_host, |req| {
@@ -2824,7 +2880,7 @@ fn delta_d3_timestep_embedding_taps_and_poisoned_reacquire() {
             &tok,
             enhance_probe_pkg::ECHO_PROMPT,
             req,
-            Prompt::from_text("raw prompt"),
+            "raw prompt".to_owned(),
         ))
     })
     .expect("entrypoint(enhance = ...) must be purely descriptive without implicit enhancer call");

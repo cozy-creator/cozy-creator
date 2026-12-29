@@ -15,11 +15,13 @@ import { fieldsOf } from "../controls"
 import { onlyHere } from "../pageFiles"
 import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
+import { shortFailureSummary } from "../FailedTakePanel"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
+import type { Installing } from "../../panels/machines/activity"
 import { settled } from "../../panels/runs/words"
 import { type NodeState, viewState } from "../StateDot"
-import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
+import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf, whyFailed } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
 
@@ -30,6 +32,8 @@ export interface RunContext {
   /** Its package installing before its run is sent, and on which machine (cl-1218). */
   installing?: Operation
   installingOn?: string
+  /** Its prompt's rewriter coming to a machine first. */
+  rewriter?: Installing
 }
 
 /** Logical geometry remains in CanvasStore/controller even when its display objects are culled. */
@@ -223,6 +227,9 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     }
   } else if (asset?.rendering != null) {
     progress = { phase: "local", machine: "", state: `Rendering ${percentOf(asset.rendering)}%`, time: "", fraction: asset.rendering, cancel: false }
+  } else {
+    const why = store.chatOf(name) ? null : whyFailed(view)
+    if (why) progress = { phase: "failed", machine: "", state: shortFailureSummary(name, why), time: "", cancel: false }
   }
   const pickup = asset?.prefixes?.find((version) => version.number === shown?.number)?.pickup
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)

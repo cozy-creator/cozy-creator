@@ -482,6 +482,7 @@ pub(super) async fn caption_asset(
         stop: Vec::new(),
         priority: ::api::machine::Priority::Interactive,
         allow_rent: true,
+        downloads: Default::default(),
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
 
@@ -538,7 +539,7 @@ struct EnhanceAssetRequest {
     on: Vec<::api::calcifer::On>,
 }
 
-fn resolve_tool_interface(
+pub(super) fn resolve_tool_interface(
     api: &Api,
     tool_id: &str,
 ) -> Option<(String, String, String, ::api::interface::Interface)> {
@@ -766,6 +767,12 @@ pub(super) async fn enhance_asset(
 
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
+    // The page lets go of the rewrite before this one as it asks for this one: once that has given up its turn, its run is being stopped.
+    let turn = asked.speculative.then(|| project.ahead.lock().expect("ahead lock").entry(canonical_name.clone()).or_default().clone());
+    let turn = match turn {
+        Some(turn) => Some(Arc::new(turn.lock_owned().await)),
+        None => None,
+    };
 
     let prompt = PromptFor {
         package: &package,
@@ -785,16 +792,22 @@ pub(super) async fn enhance_asset(
         hub,
         priority: if asked.speculative { ::api::machine::Priority::Batch } else { ::api::machine::Priority::Interactive },
         cancel,
+        turn: turn.clone(),
         ..Default::default()
     };
     let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, asked.force, false)).await.map_err(Refusal)?;
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
+        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,
+        }))),
+        EnhanceOutcome::Unwritten(error) => Ok(Json(json!({
+            "status": "skipped",
+            "model_key": model_key,
+            "note": format!("{} {}", error.message, error.remedy.as_deref().unwrap_or_default()),
         }))),
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {

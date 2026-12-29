@@ -175,7 +175,7 @@ set(KITCHEN_CUDA "${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda")
 set(_ck_sage_units sol_attn sol_attn_preprocess sol_attn_producer sol_attn_vtranspose
     sol_attn_route sol_attn_exact sol_attn_token quant_qk_int8 quant_v_int8 sage_attn_launcher)
 set(_ck_required "${KITCHEN_CUDA}/ops/na3d.cu" "${KITCHEN_CUDA}/ops/adaln.cu"
-    "${KITCHEN_CUDA}/ops/group_norm_pad3d.cu" "${KITCHEN_CUDA}/group_norm_config.h")
+    "${KITCHEN_CUDA}/ops/group_norm_pad3d.cu" "${KITCHEN_CUDA}/ops/quantize_nvfp4.cu" "${KITCHEN_CUDA}/group_norm_config.h")
 if(NOT STRASSEN_SM STREQUAL "103")
     foreach(_u ${_ck_sage_units})
         list(APPEND _ck_required "${KITCHEN_CUDA}/sage_attention/${_u}.cu")
@@ -232,25 +232,21 @@ set(TABLE_DEFINES "")
 
 # 1. sk_exact: IEEE-754 exact custom kernels (NEVER pass --use_fast_math)
 set(EXACT_SOURCES "")
-foreach(_u norm adaln rope residual activation sampling flash_attention window_attention
+foreach(_u norm adaln rope residual activation flash_attention window_attention
     conv1d conv2d conv3d resample elementwise layout
-    gemm_nvfp4 moe moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
+    gemv_nvfp4 moe moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
     flash_attention_fp16acc attention_quantize block_sparse_select block_sparse_merge
     attention_int8_mma attention_int8_fp8_wgmma attention_fp8_tcgen05 quantize_activations
     kv_fp8 qsa_sparse_attention)
     list(APPEND EXACT_SOURCES "${CSRC_DIR}/custom/${_u}.cu")
 endforeach()
-if(NOT STRASSEN_SM MATCHES "^(100|103)$")
-    list(APPEND EXACT_SOURCES "${CSRC_DIR}/custom/gemm_nvfp4_tcgen05.cu")
-    set_property(SOURCE "${CSRC_DIR}/custom/gemm_nvfp4_tcgen05.cu" APPEND PROPERTY COMPILE_DEFINITIONS STRASSEN_NVFP4_SM100_STUB)
-endif()
 if(STRASSEN_SM MATCHES "^(120|121)$")
     list(APPEND EXACT_SOURCES "${CSRC_DIR}/custom/svdquant.cu")
     list(APPEND TABLE_DEFINES HAVE_SVDQUANT)
 endif()
 if(NOT STRASSEN_SM STREQUAL "103")
-    list(APPEND EXACT_SOURCES "${CSRC_DIR}/custom/gemm_w4a8_mma.cu")
-    list(APPEND TABLE_DEFINES HAVE_GEMM_W4A8_MMA)
+    list(APPEND EXACT_SOURCES "${CSRC_DIR}/custom/w4a8_unpack.cu")
+    list(APPEND TABLE_DEFINES HAVE_W4A8_UNPACK)
     set_property(SOURCE "${CSRC_DIR}/custom/attention_int8_mma.cu" APPEND PROPERTY COMPILE_DEFINITIONS STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL)
 endif()
 add_library(sk_exact OBJECT ${EXACT_SOURCES})
@@ -297,9 +293,6 @@ if(NOT STRASSEN_SM STREQUAL "103")
     set_property(SOURCE "${CSRC_DIR}/custom/conv3d_int8_mma.cu" APPEND PROPERTY COMPILE_OPTIONS --use_fast_math --expt-relaxed-constexpr)
     list(APPEND TABLE_DEFINES HAVE_CONV3D_INT8_MMA)
 endif()
-if(STRASSEN_SM MATCHES "^(100|103)$")
-    sk_add_cutlass_unit("${CSRC_DIR}/custom/gemm_nvfp4_tcgen05.cu" STRASSEN_NVFP4_SM100_ENABLE CUTLASS_ENABLE_GDC_FOR_SM100)
-endif()
 if(STRASSEN_SM MATCHES "^(120|121)$")
     sk_add_cutlass_unit("${CSRC_DIR}/custom/gemm_fp8_gated_residual_tma.cu" CUTLASS_ENABLE_GDC_FOR_SM90 CUTLASS_ENABLE_GDC_FOR_SM100)
     list(APPEND TABLE_DEFINES HAVE_GEMM_FP8_GATED_RESIDUAL_TMA)
@@ -342,7 +335,7 @@ if(MSVC)
 endif()
 set(_ck_fast_opts ${_ck_exact_opts} --use_fast_math)
 
-# Omit 0-caller `cutlass_conv3d_fp16.cu` and `cutlass_gemm_int8.cu` (~30% compile time savings; `adapted/gemm_int8_mma.cu` is canonical).
+# `cutlass_gemm_int8.cu` stays out: `adapted/gemm_int8_mma.cu` does its work, and it takes a quarter of the compile time.
 set(_ck_exact_units "${KITCHEN_CUDA}/ops/adaln.cu")
 set(_ck_fast_units "${KITCHEN_CUDA}/ops/na3d.cu" "${KITCHEN_CUDA}/ops/group_norm_pad3d.cu")
 set(_ck_shim_defs STRASSEN_HAVE_COMFY_KITCHEN_NA3D STRASSEN_HAVE_COMFY_KITCHEN_ADALN
@@ -355,6 +348,10 @@ if(NOT STRASSEN_SM STREQUAL "103")
     endforeach()
     list(APPEND _ck_shim_defs STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL)
     list(APPEND TABLE_DEFINES HAVE_COMFY_KITCHEN_SAGE_SOL)
+endif()
+if(STRASSEN_SM MATCHES "^(100|103|120|121)$")
+    list(APPEND _ck_exact_units "${KITCHEN_CUDA}/ops/quantize_nvfp4.cu")
+    list(APPEND _ck_shim_defs STRASSEN_HAVE_COMFY_KITCHEN_NVFP4)
 endif()
 set(_ck_units ${_ck_exact_units} ${_ck_fast_units})
 set_property(SOURCE ${_ck_exact_units} APPEND PROPERTY COMPILE_OPTIONS ${_ck_exact_opts})

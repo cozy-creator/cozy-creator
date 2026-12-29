@@ -1,22 +1,22 @@
 import { useQuery } from "@tanstack/react-query"
 import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
-import type { ClientRun, Machine, Operation, Readied, Run } from "../../api/calcifer"
-import { incompleteFraction, leftWords, shown, span } from "../format"
+import type { ClientRun, Machine, Operation, OperationKind, Readied, Run } from "../../api/calcifer"
+import { incompleteFraction, leftWords, percentOf, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
-import { holdWords } from "./words"
+import { endingWords, fetchesToStart, holdWords } from "./words"
 
-/** One thing a machine is doing: a package installing, weights arriving, a run, a run of another project or of the open one while it's
+/** One thing a machine is doing, or Calcifer with it: an operation (`KINDS`), a run, a run of another project or of the open one while it's
  *  locked (`own`; its state alone), a locked project's run (`locked`: Calcifer says nothing more of it, cl-1130), a run another computer
  *  sent (`client`, as the machine says it, cl-1193), what holds it up with no job (`hold`: an SSH session, a keepalive), or the machine
  *  coming up. */
 export type Doing =
-  | { kind: "install" | "download"; key: string; operation: Operation }
+  | { kind: "operation"; key: string; operation: Operation }
   | { kind: "run"; key: string; run: Run; on?: Operation; gpus?: number[] }
   | { kind: "other"; key: string; state: string; own?: boolean; locked?: boolean; gpus?: number[] }
   | { kind: "client"; key: string; other: ClientRun }
   | { kind: "hold"; key: string; words: string }
-  | { kind: "boot"; key: string; words: string }
+  | { kind: "boot"; key: string; name: string; words: string }
 
 /** Whether `machine` has more than one GPU. */
 export const isMultiGpu = (machine: Machine | undefined): boolean => (machine?.status?.gpus?.length ?? 0) > 1
@@ -211,9 +211,47 @@ export function segmentByGpu<T>(
 /** A package as a box says it: this computer's own without its `local/`, the Hub's own without its `_/`. */
 export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
-/** Human-readable name for a download or install operation, computed once by Calcifer (`operation.display_label`). */
-export const operationName = (operation: Operation) =>
-  operation.display_label || (operation.kind === "download" ? operation.subject : packageWords(operation.subject))
+/** Every kind of operation in its row (cl-1761): its mark, its word, and what it's called to one who may not know what it's about. A kind
+ *  that `OperationKind` gets has none until it's here, which the compiler says. */
+export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "install" | "work"; word: string; nameless: string }> = {
+  download: { mark: "download", word: "Download", nameless: "A model" },
+  install: { mark: "install", word: "Install", nameless: "A package" },
+  result: { mark: "download", word: "Result", nameless: "Another project's result" },
+  send: { mark: "upload", word: "Upload", nameless: "Another project's files" },
+  encrypt: { mark: "install", word: "Encrypting", nameless: "A project" },
+  decrypt: { mark: "install", word: "Decrypting", nameless: "A project" },
+  sync: { mark: "upload", word: "Syncing", nameless: "A project" },
+  publish: { mark: "upload", word: "Publishing", nameless: "A package" },
+  update: { mark: "install", word: "Update", nameless: "Cozy" },
+  remove: { mark: "install", word: "Removed", nameless: "A model" },
+  clear: { mark: "install", word: "Cleared", nameless: "Old results and caches" },
+  import: { mark: "download", word: "File", nameless: "Another project's file" },
+  dataset_pull: { mark: "download", word: "Dataset", nameless: "A dataset" },
+  dataset_push: { mark: "upload", word: "Dataset", nameless: "A dataset" },
+  edit: { mark: "work", word: "Video", nameless: "Another project's video" },
+  other: { mark: "install", word: "Working", nameless: "This machine" },
+}
+
+/** An operation's name, computed once by Calcifer (`operation.display_label`); a result's, its box's where the open project has it. */
+export const operationName = (operation: Operation, boxes?: Map<number, string>) => {
+  if (operation.kind === "result") return boxes?.get(operation.runs[0]) ?? operation.names[0] ?? KINDS.result.nameless
+  return operation.display_label || (operation.kind === "download" || operation.kind === "remove" ? operation.subject : packageWords(operation.subject)) || KINDS[operation.kind].nameless
+}
+
+const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
+/** How far an operation is and whom it's for, its row's line under its name; empty: there's no more to say. */
+export function operationWords(operation: Operation): string {
+  const { kind } = operation
+  // One that's asked for by itself is for nobody else.
+  const whom = operation.project || operation.unnamed ? ` · for ${waitersWords(operation)}` : ""
+  // What no run waits for, as this computer's libraries, says what it's for.
+  if (kind === "download" && (whom || operation.runs.length)) return fetchedWords(operation) + whom
+  if (kind === "install") return sentence(operation.stage || "installing") + whom
+  const share = operation.share == null ? "" : [`${percentOf(operation.share)}%`, operation.eta_s ? leftWords(operation.eta_s) : ""].filter(Boolean).join(" · ")
+  const moved = share || (operation.bytes_total || operation.bytes_done ? fetchedWords(operation) : "")
+  return [moved, sentence(operation.stage ?? ""), kind === "send" && operation.subject ? "ahead of your render" : ""].filter(Boolean).join(" · ")
+}
 
 /** An active speculative preload (`PUT /v1/prepare`): shown in the machine card dropdown
  *  without counting as an active user run or extending the rental's idle timer. */
@@ -243,10 +281,14 @@ function isActiveSpeculativeAhead(item: Readied): boolean {
 
 export const waits = (run: Run) => run.status === "queued" || run.machine_state === "queued"
 
-/** What a machine does that `project`'s views see: what it installs and downloads, whichever runs wait on it (cl-1205, cl-1218), naming
+/** What a machine does that `project`'s views see, and Calcifer with it: what it installs and downloads, whichever runs wait on it (cl-1205, cl-1218), naming
  *  this computer's own runs and that project's (another project's it only counts, and one naming another shown project's isn't here). */
 export const ownActivity = (machine: Machine | undefined, project: string | null | undefined) =>
-  (machine?.status?.activity ?? []).filter((operation) => !operation.project || operation.project === project)
+  [...(machine?.operations ?? []), ...(machine?.status?.activity ?? [])].filter((operation) => !operation.project || operation.project === project)
+
+/** `machine` with the `files` this page is sending, if it's this computer's (cl-1761): Calcifer doesn't know of them, and they're no other's. */
+export const withFiles = (machine: Machine, files: readonly Operation[]): Machine =>
+  machine.kind === "local" && files.length ? { ...machine, operations: [...(machine.operations ?? []), ...files] } : machine
 
 /** Active (user-initiated / non-speculative) installs and downloads visible to `project`. */
 export const activeActivity = (machine: Machine | undefined, project: string | null | undefined) =>
@@ -398,6 +440,9 @@ export const waitsOnOf = (activity: Operation[], run: Run) => {
   return its.find((operation) => operation.kind === "install" && operation.runs.includes(run.number)) ?? waitedOf(its, run)[0]
 }
 
+/** Whether `run` is a job of this computer's own that only brings the model or package `on`: that has a row, which says all of it. */
+export const onlyBrings = (run: Run, on: Operation | undefined) => run.kind === "warm" && !run.project_id && on !== undefined && !run.cancel_requested
+
 /** What a run waiting on `on` names and leads to: that install alone, else every download its progress names. */
 export const namedOf = (activity: Operation[], run: Run, on: Operation | undefined): Operation[] =>
   !on ? [] : on.kind === "install" ? [on] : waitedOf(activity, run).filter((operation) => operation.kind === "download")
@@ -405,7 +450,7 @@ export const namedOf = (activity: Operation[], run: Run, on: Operation | undefin
 /** A run waiting on these, in words: `Waiting for MiniMax H3 to download`, `Waiting for MiniMax H3 and Qwen3 VL to download`,
  *  `Waiting for sdxl to install`. */
 export function waitingWords(on: Operation[]): string {
-  const names = on.map(operationName)
+  const names = on.map((operation) => operationName(operation))
   const listed = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : (names[0] ?? "")
   return `Waiting for ${listed} to ${on[0]?.kind === "install" ? "install" : "download"}`
 }
@@ -436,7 +481,8 @@ export function waitersWords(operation: Operation): string {
   const others = operation.unnamed ?? 0
   const jobs = (n: number) => `${n} job${n === 1 ? "" : "s"}`
   if (!named.length) return jobs(others)
-  const runs = named.length === 1 ? `run ${named[0]}` : `runs ${named.join(", ")}`
+  // This computer's own jobs go by what they're of, a project's runs by their numbers.
+  const runs = operation.project ? `${named.length === 1 ? "run" : "runs"} ${named.join(", ")}` : named.join(", ")
   return others ? `${runs} and ${jobs(others)} more` : runs
 }
 
@@ -452,10 +498,15 @@ export const working = (run: Run, on?: Operation) => run.started_at_ms != null &
  *  `project`'s too while it's `locked` (cl-1099), whose installs and downloads aren't shown. */
 export function doingOf(machine: Machine, project: string | null, locked = false): Doing[] {
   const activity = activeActivity(machine, locked ? null : project)
-  const booting: Doing[] = machine.state === "booting" ? [{ kind: "boot", key: "boot", words: machine.boot ?? "booting" }] : []
+  const booting: Doing[] =
+    machine.state === "booting"
+      ? [{ kind: "boot", key: "boot", name: "Starting up", words: fetchesToStart(machine) ? "" : (machine.boot ?? "booting") }]
+      : machine.state === "ending" && machine.kind === "rental"
+        ? [{ kind: "boot", key: "end", name: "Ending", words: endingWords(machine) }]
+        : []
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
-    .map((operation) => ({ kind: operation.kind as "install" | "download", key: operation.id, operation }))
+    .map((operation) => ({ kind: "operation", key: operation.id, operation }))
   const runs: Doing[] = (machine.status?.runs ?? []).flatMap(({ id = "", state, run, locked: sealed, gpus }, at): Doing[] => {
     const activeGpus = gpus?.length ? gpus : undefined
     if (sealed) return [{ kind: "other", key: `locked ${at}`, state, locked: true, gpus: activeGpus }]
@@ -533,7 +584,8 @@ export function runCancelTarget(run: Run): CancelTarget | null {
 
 /** Unsettled runs owned by `operation` that this client can cancel via Calcifer's run cancel API. */
 export function operationCancelTargets(operation: Operation, doing: Doing[]): CancelTarget[] {
-  if (!operation.runs.length) return []
+  // A result's run has ended.
+  if (!operation.runs.length || (operation.kind !== "download" && operation.kind !== "install")) return []
   const targets: CancelTarget[] = []
   const seen = new Set<string>()
   const opProject = operation.project ?? null
@@ -584,7 +636,7 @@ export function fetchedWords(operation: Operation): string {
   return parts.join(" · ")
 }
 
-export const fractionOf = (operation: Operation) => incompleteFraction(operation.bytes_done, operation.bytes_total)
+export const fractionOf = (operation: Operation) => operation.share != null ? incompleteFraction(operation.share, 1) : incompleteFraction(operation.bytes_done, operation.bytes_total)
 
 /** What `run` waits on, kept by the machines' stream: a box says it while it waits. */
 export function useWaitsOn(run: Run | undefined): Operation | undefined {
@@ -607,9 +659,32 @@ export function installingOf(machines: Machine[], pkg: string | undefined, proje
   return undefined
 }
 
+/** The model of the prompt rewriter that a rewrite of `project` waits for, coming to its machine. */
+export function rewriterOf(machines: Machine[], project: string | null | undefined): Installing | undefined {
+  for (const machine of machines) {
+    const activity = ownActivity(machine, project)
+    for (const { run } of machine.status?.runs ?? []) {
+      if (!run?.project_id || run.project_id !== project || !/(^|\/)prompt-enhancer\//.test(run.target)) continue
+      const operation = waitedOf(activity, run).find((one) => one.kind === "download")
+      if (operation) return { machine: machine.name, operation }
+    }
+  }
+  return undefined
+}
+
 export interface Installing {
   machine: string
   operation: Operation
+}
+
+/** The same, for a box whose prompt is being rewritten: nobody chose that model, so the box names it (cl-1754). */
+export function useRewriter(rewriting: boolean, project: string | null): Installing | undefined {
+  const { client } = useConnection()
+  const { data } = useQuery({
+    ...machinesQuery(client),
+    select: (list) => (rewriting ? rewriterOf(list.machines, project) : undefined),
+  })
+  return data
 }
 
 /** Package `pkg` installing on any machine: a box whose render waits for it before its run is sent says so. */

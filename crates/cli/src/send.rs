@@ -169,6 +169,10 @@ impl<'a> Sender<'a> {
         let digest = tokio::task::spawn_blocking(move || api::digests::of(memo.as_deref(), &at))
             .await
             .map_err(|e| Error::internal("digest", e.to_string()))??;
+        if api::digests::named_for(path).is_some_and(|saved| saved != digest) {
+            let message = format!("{} is damaged: its bytes aren't the ones it was saved with.", path.display());
+            return Err(Error::new(Kind::Validation, "input_damaged", message).remedy("Make it again, or put a sound copy of the file in its place.").next("cozy status --check-files"));
+        }
         let length = std::fs::metadata(path)
             .map_err(|e| unreadable(path, e))?
             .len();

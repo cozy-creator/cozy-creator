@@ -1,9 +1,10 @@
-//! Real-GPU Shipped-Checkpoint & GGUF Interactive Chat / KV-Cache / MTP / Logits-Parity
+//! Real-GPU Shipped-Checkpoint Interactive Chat / KV-Cache / MTP / Logits-Parity
 //! Qualification Runner for `cr-445` (`strassen-model::native_llm` + `qwen-lm`).
 //!
-//! Exercises the real shipped TensorFS `.cozytensors` checkpoints (e.g. `qwen/qwen3.5-9b@0.2.2`,
+//! Exercises real shipped TensorFS `cozytensors/2` checkpoints (e.g. `qwen/qwen3.5-9b@0.2.2`,
 //! `dreamfast/qwen3-vl-4b-heretic-klein@0.2.2`, `llmfan46/qwen3.8-27b-...-mtp-preserved@0.1.1`)
-//! and standalone `.gguf` files (`/tmp/Qwen3.5-0.8B-Q8_0.gguf`, `/tmp/Qwen3-0.6B-Q8_0.gguf`):
+//! and local `.gguf` inputs (auto-imported into a temporary `cozytensors/2` store via
+//! `tensorfs-tools` since runtime raw-`.gguf` mounting is retired):
 //! - 16 GiB VRAM cap multi-turn interactive chat (`set_retain_pinned_within_budget(true)` +
 //!   `settle_request_keep_warm()`) verifying **0 weight reloads between turns**, measurable cold vs
 //!   warm reusable KV+GDN prefix-cache TTFT speedup, and exact greedy token parity vs cold oracle.
@@ -37,17 +38,16 @@ use strassen::author::{
 use strassen::engine::EngineConfig;
 use strassen::exec::expert_slots::SlotLayers;
 use strassen::exec::{CudaExecBackend, LiveBackendConfig};
-use strassen::prelude::{
-    Chat, DraftPolicy, GenerateOptions, Generated, Lm, Part, Reasoning, Request, Sampling, Stream, Turn,
+use strassen::llm::prelude::{
+    Chat, DraftPolicy, GenerateOptions, Generated, Lm, Part, Reasoning, Sampling, Stream, Turn,
     UserPart,
 };
+use strassen::prelude::Request;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
 use strassen_model::author_host::build_engine_budget;
-use strassen_model::native_llm::{
-    MountedNativeLlm, mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
-};
-use tensorfs::store::{Checkpoint, ReadOnlyStore};
+use strassen_model::native_llm::{MountedNativeLlm, mount_cozytensors_llm_into_store};
+use tensorfs::store::{Checkpoint, ReadOnlyStore, StoreWriter};
 
 struct ThreadWake(std::thread::Thread);
 impl Wake for ThreadWake {
@@ -440,11 +440,11 @@ fn ask_together(
         while chats.iter().any(|(.., answer)| answer.is_none()) {
             for (lane, turn, answer) in &mut chats {
                 if answer.is_none() {
-                    pool.with_host_mut(|h| h.swap_lane(lane));
+                    pool.swap_lane(lane);
                     if let Poll::Ready(done) = turn.as_mut().poll(&mut cx) {
                         *answer = Some(done.unwrap());
                     }
-                    pool.with_host_mut(|h| h.swap_lane(lane));
+                    pool.swap_lane(lane);
                 }
             }
         }
@@ -499,7 +499,7 @@ fn ask_with_experts(
         }
         // The longest between two pieces of text.
         let longest = written.windows(2).map(|w| w[1] - w[0]).max();
-        host.session_mut().backend_mut().settle_request_keep_warm();
+        host.session_mut().backend_mut().settle_request_keep_warm(true);
         let mut moved = [0u64; 3];
         for (layer, (copied, picked, bytes)) in expert_copies(host.session()) {
             let (c, p, _) = before.get(&layer).copied().unwrap_or_default();
@@ -574,13 +574,17 @@ struct LogitDumpMeta {
     steps: usize,
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    run()
+}
+
+fn run() -> std::process::ExitCode {
     qwen_lm::register_global_architectures();
     let args = match parse_cli() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("argument error: {e}");
-            std::process::exit(2);
+            return std::process::ExitCode::from(2);
         }
     };
     if let Some(gib) = args.ram_gib {
@@ -594,14 +598,14 @@ fn main() {
                 Ok(e) => (e, true),
                 Err(err) => {
                     eprintln!("Engine::cuda failed: {err}");
-                    std::process::exit(2);
+                    return std::process::ExitCode::from(2);
                 }
             }
         }
         #[cfg(not(feature = "cuda"))]
         {
             eprintln!("built without --features cuda");
-            std::process::exit(2);
+            return std::process::ExitCode::from(2);
         }
     } else {
         (Engine::cpu(SmArch::Sm120), false)
@@ -623,29 +627,120 @@ fn main() {
         (None, None)
     };
 
+    // Keep any temporary GGUF import store alive until `store` (holding `Arc<Checkpoint>`) drops.
+    let _temp_gguf_dir: Option<tempfile::TempDir>;
+    let _temp_gguf_writer: Option<StoreWriter>;
     let store = Arc::new(CheckpointWeightStore::new());
     let (mounted, source_label): (MountedNativeLlm, String) = if let Some(ref gguf) = args.gguf {
-        let m = mount_gguf_llm_into_store(&store, "llm", gguf, args.mmproj.as_deref(), false)
-            .unwrap_or_else(|e| {
-                eprintln!("mount_gguf_llm_into_store failed: {e}");
-                std::process::exit(1);
-            });
-        (m, gguf.display().to_string())
+        eprintln!(
+            "[cr445-shipped-qual] Importing '{}' into temporary cozytensors/2 store via \
+             tensorfs-tools (runtime raw-.gguf mounting is retired; for large checkpoints \
+             pre-import with `tfs import` and pass --tensorfs-store <dir> --checkpoint <spec>)",
+            gguf.display()
+        );
+        let tmp = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("create temporary import directory failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
+        let store_dir = tmp.path().join("store");
+        let scratch_dir = tmp.path().join("tmp");
+        if let Err(e) = std::fs::create_dir_all(&scratch_dir) {
+            eprintln!("create temporary import scratch directory failed: {e}");
+            return std::process::ExitCode::from(1);
+        }
+        let mut writer = match StoreWriter::open_exclusive(&store_dir) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("StoreWriter::open_exclusive failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
+        if let Err(e) = writer.complete_reconciliation(&Default::default(), &Default::default()) {
+            eprintln!("StoreWriter::complete_reconciliation failed: {e}");
+            return std::process::ExitCode::from(1);
+        }
+        let tfs_store = writer.store().clone();
+        let mut sources = vec![gguf.display().to_string()];
+        if let Some(ref mp) = args.mmproj {
+            sources.push(mp.display().to_string());
+        }
+        let req = tensorfs_tools::import::Request {
+            sources: &sources,
+            converter: None,
+            source_variant: None,
+            trained_on: None,
+            to_run: None,
+            archs: &Default::default(),
+            access: &tensorfs_tools::import::Access::default(),
+            tmp: &scratch_dir,
+            progress: &|_, _, _| {},
+            stop: None,
+        };
+        let (header, _) = match tensorfs_tools::import::into_store(&tfs_store, &req, None) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!(
+                    "tensorfs-tools import of '{}' failed: {e}\n\
+                     Hint: pre-import with `tfs import <file.gguf> ...` and run with \
+                     --tensorfs-store <dir> --checkpoint <spec>",
+                    gguf.display()
+                );
+                return std::process::ExitCode::from(1);
+            }
+        };
+        let ck = match tfs_store.checkpoint(&header) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                eprintln!("open imported cozytensors/2 checkpoint failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
+        let m = match mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("mount_cozytensors_llm_into_store failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
+        _temp_gguf_dir = Some(tmp);
+        _temp_gguf_writer = Some(writer);
+        (
+            m,
+            format!(
+                "{} (imported cozytensors/2 sha256={})",
+                gguf.display(),
+                header.sha256
+            ),
+        )
     } else {
-        let tfs = ReadOnlyStore::open(args.tensorfs_store.as_ref().unwrap()).unwrap_or_else(|e| {
-            eprintln!("ReadOnlyStore::open failed: {e}");
-            std::process::exit(1);
-        });
+        _temp_gguf_dir = None;
+        _temp_gguf_writer = None;
+        let tfs = match ReadOnlyStore::open(args.tensorfs_store.as_ref().unwrap()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ReadOnlyStore::open failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
         let spec = args.checkpoint.as_ref().unwrap();
-        let (ck, sha, lane) = open_tensorfs_checkpoint(&tfs, spec).unwrap_or_else(|e| {
-            eprintln!("open_tensorfs_checkpoint failed: {e}");
-            std::process::exit(1);
-        });
+        let (ck, sha, lane) = match open_tensorfs_checkpoint(&tfs, spec) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("open_tensorfs_checkpoint failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
         let ck = Arc::new(ck);
-        let m = mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false).unwrap_or_else(|e| {
-            eprintln!("mount_cozytensors_llm_into_store failed: {e}");
-            std::process::exit(1);
-        });
+        let m = match mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("mount_cozytensors_llm_into_store failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
         (m, format!("{spec} (lane={lane:?}, sha256={sha})"))
     };
 
@@ -678,7 +773,7 @@ fn main() {
             Some(path) => std::fs::write(path, json).unwrap(),
             None => println!("{json}"),
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
     // Optional 32-step per-token F32 logits dump for stock llama.cpp b13235 parity!
@@ -784,7 +879,7 @@ fn main() {
         ))
     })
     .unwrap();
-    host.session_mut().backend_mut().settle_request_keep_warm();
+    host.session_mut().backend_mut().settle_request_keep_warm(true);
 
     let evictions_before_t1 = host.session().stats().pinned_weights_evicted_total;
     let uploads_before_t1 = host.session().stats().pinned_bytes_uploaded_total;
@@ -808,7 +903,7 @@ fn main() {
         ))
     })
     .unwrap();
-    host.session_mut().backend_mut().settle_request_keep_warm();
+    host.session_mut().backend_mut().settle_request_keep_warm(true);
 
     let evictions_after_t1 = host.session().stats().pinned_weights_evicted_total;
     let uploads_after_t1 = host.session().stats().pinned_bytes_uploaded_total;
@@ -833,7 +928,7 @@ fn main() {
         ))
     })
     .unwrap();
-    host.session_mut().backend_mut().settle_request_keep_warm();
+    host.session_mut().backend_mut().settle_request_keep_warm(true);
 
     let evictions_after_t2 = host.session().stats().pinned_weights_evicted_total;
     let uploads_after_t2 = host.session().stats().pinned_bytes_uploaded_total;
@@ -1061,7 +1156,9 @@ fn main() {
         std::fs::write(p, &json).unwrap();
     }
     println!("{json}");
-    if !passed {
-        std::process::exit(1);
+    if passed {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::from(1)
     }
 }

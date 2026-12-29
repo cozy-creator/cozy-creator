@@ -34,15 +34,19 @@ pub(crate) fn whole_ms(engine: &Engine, record: &Execution, memory_limit_bytes: 
         true => vec![],
         false => engine.run_times(&function_key(&invocation.package, &invocation.entrypoint), HISTORY, memory_limit_bytes)?,
     };
+    let size = size_of(record);
     // A started run is its function's first call here when none ran before it (cold), else a later one (warm); its size as its
     // record keeps it, as its runs here are kept. This machine knows no release's rows, so its runs scale in proportion.
-    let size = record
-        .size
-        .clone()
-        .filter(|s| !s.values.is_empty())
-        .unwrap_or_else(|| JobSize::of(&invocation.input));
     let time = estimate::time(&runs, &size, &estimate::Shape::default(), None, !runs.is_empty());
     Ok(time.at(held_width(record)))
+}
+
+/// Its size by its function's own variables, as its record keeps them, else as its input is guessed.
+fn size_of(record: &Execution) -> JobSize {
+    match record.size.clone().filter(|size| !size.values.is_empty()) {
+        Some(size) => JobSize { declared: record.sized, ..size },
+        None => JobSize::of(&record.invocation.input),
+    }
 }
 
 /// A root the machine gives its width as it starts: no count asked, and more than one width.
@@ -255,17 +259,14 @@ fn roots_in_scope(service: &Service, scope: Option<String>) -> io::Result<Vec<Ro
         };
         // Of them, the NFS drive's share of what the downloads it waits on have left (cl-1282).
         let (left, drive) = models.iter().filter_map(|model| on_drive.get(model)).fold((0, 0), |all: (u64, u64), one| (all.0 + one.0, all.1 + one.1));
-        let size = record
-            .size
-            .clone()
-            .filter(|s| !s.values.is_empty())
-            .unwrap_or_else(|| JobSize::of(&invocation.input));
+        let size = size_of(record);
         let queued = v1::Queued {
             run: String::new(),
             function: match private || package.is_empty() {
                 true => String::new(),
                 false => function_key(&package, &invocation.entrypoint),
             },
+            sized: size.declared,
             size,
             chooses: invocation.gpus == 0 && widths.len() > 1,
             widths,

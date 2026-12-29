@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { useConnection } from "../app/Connection"
 import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
+import { plain } from "../panels/common"
 import { follow } from "../panels/follow"
 import { settled } from "../panels/runs/words"
 import { CopyButton } from "../ui/Copyable"
@@ -10,8 +11,10 @@ import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
+import { type Pasted, pastedOf } from "./pasted"
+import { usePastedRanges } from "./usePastedRanges"
 import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
-import { Asks, canWork, Did, LetsWork } from "./ChatWork"
+import { Asks, Changed, Did } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
@@ -29,12 +32,14 @@ const CUT: Record<string, string> = {
   memory: "The GPU ran out of memory here. Ask it to go on, or first close what else uses the GPU.",
 }
 
-/** What turn `id`'s run thinks before it answers, as it comes. Heard to the run's end: its answer comes on another stream, which can be ahead. */
-function useThinking(id: string | undefined, run: number | undefined): string | undefined {
+/** What turn `id`'s run thinks before it answers, as it comes, and what it last warned of, such as why it's slow. Heard to the run's
+ *  end: its answer comes on another stream, which can be ahead. */
+function useThinking(id: string | undefined, run: number | undefined): { thinking?: string; warning?: string } {
   const { client } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
   const [, heard] = useState(0)
+  const [warned, setWarned] = useState<{ id: string; warning: string }>()
   useEffect(() => {
     if (!id || run === undefined || !project) return
     const stop = new AbortController()
@@ -63,6 +68,7 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
         try { event = JSON.parse(data) as RunEvent } catch { return }
         if ("sequence_number" in event) after = Math.max(after, event.sequence_number)
         if (event.type === "run.completed" || event.type === "run.failed" || event.type === "run.canceled") ended = true
+        if (event.type === "run.log" && event.level === "warning") setWarned({ id, warning: plain(event.text) })
         if (event.type !== "reasoning_text.delta") return
         if (event.attempt !== attempt) {
           attempt = event.attempt
@@ -81,7 +87,7 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
       if (timer !== undefined) keep()
     }
   }, [client, store, project, id, run])
-  return id ? store.thoughtOf(id) : undefined
+  return { thinking: id && store.thoughtOf(id), warning: warned?.id === id ? warned?.warning : undefined }
 }
 
 /** `words` laid out as JSON when they are, else as they are. */
@@ -168,9 +174,9 @@ function Aside({ line, text, live, summary, children }: { line: string; text: st
 }
 
 /** Where the model stops reading older messages, what it reads instead, and the files in them it doesn't see any more. */
-function Summary({ text, unseen = [] }: SummaryNow) {
+function Summary({ text, unseen = [], shortOfRam }: SummaryNow & { shortOfRam?: boolean }) {
   const files = unseen.length === 1 ? `one ${unseen[0]!.kind}` : unseen.every((file) => file.kind === unseen[0]!.kind) ? `${unseen.length} ${unseen[0]?.kind}s` : `${unseen.length} files`
-  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}`
+  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}${shortOfRam ? ", as there was too little free RAM for a longer conversation" : ""}`
   return (
     <Aside line={line} text={text} summary>
       {unseen.length > 0 && (
@@ -185,12 +191,12 @@ function Summary({ text, unseen = [] }: SummaryNow) {
 const wordsIn = new Intl.Segmenter(undefined, { granularity: "word" })
 
 /** Older messages being summed up, with how much of that is written. */
-function SummingUp({ view, sum, children }: { view: NodeRecord; sum: SumNow; children?: ReactNode }) {
+function SummingUp({ view, sum, shortOfRam, children }: { view: NodeRecord; sum: SumNow; shortOfRam?: boolean; children?: ReactNode }) {
   const written = useWords(view, sum.run ?? undefined)
   const count = useMemo(() => [...wordsIn.segment(written ?? "")].filter((part) => part.isWordLike).length, [written])
   return (
     <p className="chat-note" data-summing>
-      Summing up the older messages to fit the model…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
+      Summing up the older messages{shortOfRam ? ", as there's too little free RAM for a longer conversation" : " to fit the model"}…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
       {children}
     </p>
   )
@@ -264,7 +270,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   if (spoken.current.id !== live?.id) spoken.current = { id: live?.id }
   if (now !== undefined) spoken.current.words = now
   const words = spoken.current.words
-  const thinking = useThinking(live?.id, live?.run)
+  const { thinking, warning } = useThinking(live?.id, live?.run)
 
   // What has landed is its version's from here.
   useEffect(() => {
@@ -302,7 +308,19 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     look.current = undefined
   }, [said, words, thinking, status, work, sum, line])
 
-  const compose = (text: string) => store.setDraft(name, field.field, text)
+  // What was pasted is told by where it came from (cl-1745), never by comparing words: whatever a paste or a drop brings, but for what was cut,
+  // copied or dragged in here, which is what it was.
+  const pastedNow = () => store.get(name)?.ui.chat?.pasted ?? []
+  const applyComposed = (text: string, parts: Pasted) => {
+    store.setDraft(name, field.field, text)
+    const now = store.get(name)?.ui.chat
+    if (parts.length || now?.pasted?.length) store.patchUi(name, { chat: { ...now, pasted: parts } })
+  }
+  const { containerProps: writeProps, onDraft: compose } = usePastedRanges({
+    getText: inComposer,
+    getPasted: pastedNow,
+    onChange: applyComposed,
+  })
   /** The turn that what's said next goes on from. */
   const from = last && !answered(last) ? turns.find((turn) => turn.id === last.after) : last
   const send = () => {
@@ -310,36 +328,39 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     doing.current++
     atEnd.current = true
     const instead = turns.find((turn) => turn.id === editing?.turn)
-    compose(editing?.typed ?? "")
-    if (editing) store.patchUi(name, { chat: { ...chat, editing: undefined } })
-    if (editing?.message) store.changeMessage(name, editing.message, { text: typed })
-    else if (instead) void store.askAgain(name, instead, typed)
-    else if (behind) store.lineUp(name, typed, behind)
-    else store.ask(name, typed, from)
+    const pasted = chat?.pasted ?? []
+    compose(editing?.typed ?? "", editing?.pasted ?? [])
+    if (editing) store.patchUi(name, { chat: { ...chat, editing: undefined, pasted: editing.pasted } })
+    if (editing?.message) store.changeMessage(name, editing.message, { text: typed, pasted })
+    else if (instead) void store.askAgain(name, instead, typed, pasted)
+    else if (behind) store.lineUp(name, typed, behind, pasted)
+    else store.ask(name, typed, from, undefined, undefined, pasted)
     focusComposer()
   }
   const show = (change: ChatUi) => {
     doing.current++
-    if (editing) compose(editing.typed)
-    store.patchUi(name, { chat: { sent: chat?.sent, line: chat?.line, back: chat?.back, ...change } })
+    if (editing) compose(editing.typed, editing.pasted ?? [])
+    store.patchUi(name, { chat: { sent: chat?.sent, line: chat?.line, back: chat?.back, pasted: editing ? editing.pasted : chat?.pasted, ...change } })
+  }
+  /** Puts the `words` of `what` into the composer to be changed. What was being typed there comes back after. */
+  const composeInstead = (words: string, what: { turn?: string; message?: string }, pasted: Pasted) => {
+    const now = store.get(name)?.ui.chat
+    const was = now?.editing ?? { typed: inComposer(), pasted: now?.pasted }
+    store.patchUi(name, { chat: { ...now, editing: { ...what, typed: was.typed, pasted: was.pasted } } })
+    compose(words, pasted)
+    focusComposer()
   }
   const edit = async (turn: Turn) => {
     const mine = ++doing.current
     const words = turn.asked?.cut ? await store.wordsOf(name, turn) : turn.asked?.text
     if (words === undefined || doing.current !== mine) return
-    const now = store.get(name)?.ui.chat
-    store.patchUi(name, { chat: { ...now, editing: { turn: turn.id, typed: now?.editing?.typed ?? inComposer() } } })
-    compose(words)
-    focusComposer()
+    composeInstead(words, { turn: turn.id }, pastedOf({ text: words, pasted: turn.asked?.pasted }))
   }
   const change = async (message: MessageNow) => {
     const mine = ++doing.current
-    const words = await store.messageOf(name, message)
-    if (words === undefined || doing.current !== mine) return
-    const now = store.get(name)?.ui.chat
-    store.patchUi(name, { chat: { ...now, editing: { message: message.take, typed: now?.editing?.typed ?? inComposer() } } })
-    compose(words)
-    focusComposer()
+    const whole = await store.messageOf(name, message)
+    if (whole === undefined || doing.current !== mine) return
+    composeInstead(whole.text, { message: message.take }, pastedOf(whole))
   }
   /** Lets it go on from `answer`, where its work stopped. */
   const goOn = (answer: string) => (
@@ -351,8 +372,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   )
   const leaveEdit = () => {
     doing.current++
-    if (editing) compose(editing.typed)
-    store.patchUi(name, { chat: { ...chat, editing: undefined } })
+    if (editing) compose(editing.typed, editing.pasted ?? [])
+    store.patchUi(name, { chat: { ...chat, editing: undefined, pasted: editing?.pasted } })
     focusComposer()
   }
 
@@ -374,7 +395,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           focusComposer()
         }}><Icon name="plus" />New conversation</button>
       </div>
-      {settings && <div className="chat-settings canvas-control">{canWork(store.toolFieldsOf(name)) && <LetsWork name={name} view={view} />}<AssetEdit name={name} view={view} editing asked={field} /></div>}
+      {settings && <div className="chat-settings canvas-control"><AssetEdit name={name} view={view} editing asked={field} /></div>}
       <div
         className="chat-said"
         ref={list}
@@ -403,6 +424,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const answer = turn === live ? words : turn.answer
           const thought = turn === live ? thinking : store.thoughtOf(turn.id)
           const own = turn.calls?.filter((call) => call.own) ?? []
+          const before = turns.find((other) => other.id === turn.after)
           const theirs = turn.calls?.filter((call) => !call.own) ?? []
           const working = work?.answer === turn.id ? work : undefined
           let question = index
@@ -410,8 +432,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-went-on={wentOn(turn) || undefined} data-writing={turn === live || undefined}>
-              {turn.summary && <Summary {...turn.summary} />}
-              {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
+              {turn.summary && <Summary {...turn.summary} shortOfRam={before?.shortOfRam} />}
+              {turn.asked?.returned?.length ? <Returns calls={before?.calls} returned={turn.asked.returned} /> : null}
               {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
               <div className="chat-answer">
                 {thought && <Aside line={turn === live && !answer ? "Thinking…" : "Thoughts"} text={thought} live={turn === live && !answer} />}
@@ -424,18 +446,20 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   if (editing) leaveEdit()
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
-                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} shortOfRam={before?.shortOfRam} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && warning && <p className="chat-note" role="status">{warning}</p>}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
                 {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
                 {sum?.answer === turn.id && (
-                  <SummingUp view={view} sum={sum}>
+                  <SummingUp view={view} sum={sum} shortOfRam={turn.shortOfRam}>
                     <button type="button" className="tb canvas-control" title="Stop summing up" disabled={ending === turn.id} onClick={() => endWork(turn.id)}><Icon name="stop" />Stop</button>
                   </SummingUp>
                 )}
                 {turn === last && turn.unsummed && <p className="chat-note">Cozy couldn't sum up the older messages: {turn.unsummed}. It tries again when the conversation is longer.</p>}
                 {turn === last && turn.slow && !sum && <p className="chat-note">This conversation is long for this GPU, so answers can be slow.</p>}
+                {!goesOn && !working && turn !== live && <Changed question={said[question]!.id} />}
                 {turn.ended && !goesOn && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
               </div>
               {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (
@@ -496,7 +520,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             <button type="button" className="tb" onClick={leaveEdit}>Cancel</button>
           </p>
         )}
-        <div className="chat-write">
+        <div className="chat-write" {...writeProps}>
           <MentionText
             asset={name}
             place={field.field}
@@ -506,6 +530,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             placeholder={said.length ? "Reply" : "Message"}
             missing={view.asset?.missing ?? []}
             enterSubmits
+            pasted={pastedNow}
             onDraft={compose}
             onSave={() => void store.save(name)}
             onSubmit={send}

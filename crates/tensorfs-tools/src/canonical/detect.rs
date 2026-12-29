@@ -20,7 +20,7 @@ const LLLITE: &str = "cozy.lllite.control/1";
 const QWEN4_HF: &str = "cozy.qwen4_hf.mm/1";
 
 /// Upstream classes that are one architecture each.
-const CLASSES: [(&str, &str); 25] = [
+const CLASSES: [(&str, &str); 26] = [
     ("AnimaTextConditioner", "cozy.anima.text_conditioner/1"),
     ("AutoencoderKL", COZY_ARCH_AUTOENCODER_KL),
     ("AutoencoderKLFlux2", COZY_ARCH_AUTOENCODER_KL),
@@ -31,10 +31,11 @@ const CLASSES: [(&str, &str); 25] = [
     ("AutoencoderKLWan", "cozy.wan.vae/1"),
     ("BriaFibo2Transformer2DModel", "cozy.fibo_2.dit/1"),
     ("CLIPModel", "cozy.clip_vit.encoder/1"),
-    ("Gemma4ForConditionalGeneration", "cozy.gemma4.lm/1"),
-    ("Gemma4UnifiedForConditionalGeneration", "cozy.gemma4.lm/1"),
+    ("Gemma4ForConditionalGeneration", COZY_ARCH_GEMMA4_LM),
+    ("Gemma4UnifiedForConditionalGeneration", COZY_ARCH_GEMMA4_LM),
     ("HunyuanImage3ForCausalMM", COZY_ARCH_HUNYUAN_IMAGE_3),
-    ("Ideogram46Transformer2DModel", "cozy.ideogram_4_6.dit/1"),
+    ("Ideogram46Transformer2DModel", crate::format::COZY_ARCH_IDEOGRAM_4_6_DIT),
+    ("Ideogram4_6Transformer", crate::format::COZY_ARCH_IDEOGRAM_4_6_DIT),
     ("Ideogram4Transformer2DModel", "cozy.ideogram_4.dit/1"),
     ("Krea2Transformer2DModel", "cozy.krea_2.dit/1"),
     ("LTX2LatentUpsamplerModel", "cozy.ltx_2_5.latent_upsampler/1"),
@@ -48,13 +49,13 @@ const CLASSES: [(&str, &str); 25] = [
     ("QwenImageTransformer2DModel", "cozy.qwen_image.dit/1"),
 ];
 
-/// A language model's name, and the one it has with experts: that's another architecture, which the first one's loader can't run.
+/// A language model's name, and the one it has with experts: that's another architecture.
 const WITH_EXPERTS: [(&str, &str); 5] = [
-    ("cozy.gemma4.lm/1", "cozy.gemma4_moe.lm/1"),
+    (COZY_ARCH_GEMMA4_LM, "cozy.gemma4_moe.lm/1"),
     ("cozy.mistral3.lm/1", "cozy.mistral3_moe.lm/1"),
     (COZY_ARCH_QWEN3_LM, "cozy.qwen3_moe.lm/1"),
     (COZY_ARCH_QWEN3_VL_LM, "cozy.qwen3_vl_moe.lm/1"),
-    (COZY_ARCH_QWEN3_5_LM, "cozy.qwen3_5_moe.lm/1"),
+    (COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_5_MOE_LM),
 ];
 
 /// The architecture whose tensors are named and whose config is written as `arch`'s are: with experts, the one without.

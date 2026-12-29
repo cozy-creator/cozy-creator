@@ -18,6 +18,15 @@ fn renamed_klein_uses_the_same_application_across_releases() {
     }
 }
 
+/// It isn't installed, but one that's here runs (cl-978).
+#[test]
+fn a_renamed_package_that_asks_for_a_newer_cozy_still_has_its_application() {
+    let mut card = renamed("_/flux.3-klein", "_/klein-preview");
+    card["cozy"] = json!(">=9999.0.0");
+    assert_eq!(application(&card), Some("flux_3_klein:app"));
+    assert_eq!(api::interface::lacked_cozy(&card).as_deref(), Some("Cozy 9999.0.0 or newer"));
+}
+
 #[test]
 fn separate_recipe_package_selects_the_same_native_converter() {
     let card = json!({
@@ -56,7 +65,6 @@ fn no_guess_for_ambiguous_unknown_or_ineligible_native_implementations() {
         ("family", "llm"),
         ("family", " flux3-klein "),
         ("release", "broken"),
-        ("cozy", ">=9999.0.0"),
         ("application", "legacy:app"),
     ] {
         let mut doc = base.clone();

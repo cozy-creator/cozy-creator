@@ -5,22 +5,14 @@
 //! `minimaxai/minimax-h3-image-pe`; capping at 1024 px on CPU keeps vision prefill bounded
 //! and reliable with zero GPU lease held.
 
-use std::fs;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use strassen::prelude::Request;
+pub use strassen_model::child_call::SavedChildFile;
+use strassen_model::child_call::{spool_child_bytes, spool_child_bytes_in_dir};
 
 /// Longest-edge cap (pixels) for attached reference images sent to VLM prompt enhancers.
 pub const ENHANCE_IMAGE_MAX_EDGE: u32 = 1024;
-
-/// Saved child input file metadata matching `executor_api::SavedFile`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedChildFile {
-    pub asset_ref: String,
-    pub digest: String,
-    pub media_type: String,
-}
 
 /// Result of inspecting and optionally resizing one attached reference image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,17 +38,11 @@ pub fn decode_rgba_file(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         .map_err(|e| format!("decode staged image {}: {e}", path.display()))
 }
 
-/// Inspect `path` and cap its longest edge to `max_edge` pixels on CPU using `strassen-media`.
-///
-/// - When `max(width, height) <= max_edge`, keeps `original_digest` untouched with zero re-encoding.
-/// - When `max(width, height) > max_edge`, resizes with Lanczos-3 (`fit_resize_rgba8_lanczos`),
-///   encodes PNG, writes `sha256-<hex>` into `spool_dir`, and returns a [`SavedChildFile`] so
-///   `Engine::calls` adopts the resized bytes for the child VLM invocation.
-pub fn cap_image_file(
+fn cap_image_with(
     path: &Path,
     original_digest: &str,
-    spool_dir: &Path,
     max_edge: u32,
+    spool: impl FnOnce(&[u8]) -> Result<SavedChildFile, String>,
 ) -> Result<CappedImage, String> {
     let max_edge = max_edge.max(1);
     let (w, h, rgba) = decode_rgba_file(path)?;
@@ -74,33 +60,48 @@ pub fn cap_image_file(
         .map_err(|e| format!("resize image ({w}x{h}) to max_edge={max_edge}: {e}"))?;
     let png = strassen_media::encode_png_rgba_auto(&resized, dw, dh)
         .map_err(|e| format!("encode resized PNG ({dw}x{dh}): {e}"))?;
-
-    let hex_sha = hex::encode(Sha256::digest(&png));
-    let digest = format!("sha256:{hex_sha}");
-    let spool_path = spool_dir.join(format!("sha256-{hex_sha}"));
-    if !spool_path.exists() {
-        let tmp_path = spool_dir.join(format!(".sha256-{hex_sha}.tmp"));
-        fs::write(&tmp_path, &png)
-            .map_err(|e| format!("write temp resized image {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &spool_path)
-            .map_err(|e| format!("finalize resized image {}: {e}", spool_path.display()))?;
-    }
-
+    let saved = spool(&png)?;
     Ok(CappedImage {
-        digest: digest.clone(),
-        saved: Some(SavedChildFile {
-            asset_ref: digest.clone(),
-            digest,
-            media_type: "image/png".to_owned(),
-        }),
+        digest: saved.digest.clone(),
+        saved: Some(saved),
         original_dims: (w, h),
         final_dims: (dw, dh),
         resized: true,
     })
 }
 
+/// Inspect `path` and cap its longest edge to `max_edge` pixels on CPU using `strassen-media`,
+/// spooling any resized PNG into `spool_dir` via [`spool_child_bytes_in_dir`].
+pub fn cap_image_file(
+    path: &Path,
+    original_digest: &str,
+    spool_dir: &Path,
+    max_edge: u32,
+) -> Result<CappedImage, String> {
+    cap_image_with(path, original_digest, max_edge, |png| {
+        spool_child_bytes_in_dir(spool_dir, png, "image/png").map_err(|e| e.to_string())
+    })
+}
+
+/// Inspect `path` and cap its longest edge to `max_edge` pixels on CPU, spooling any resized PNG
+/// into the request's private call folder via [`spool_child_bytes`].
+pub fn cap_image_for_child(
+    req: &Request<'_>,
+    path: &Path,
+    original_digest: &str,
+    max_edge: u32,
+) -> Result<CappedImage, String> {
+    cap_image_with(path, original_digest, max_edge, |png| {
+        spool_child_bytes(req, png, "image/png").map_err(|e| e.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use sha2::{Digest as _, Sha256};
+
     use super::*;
 
     #[test]

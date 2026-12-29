@@ -26,6 +26,8 @@ use crate::cuda_ffi::{
 use crate::exec::executor::ExecError;
 #[cfg(feature = "cuda")]
 use crate::exec::executor::map_strassen_err;
+#[cfg(feature = "cuda")]
+use crate::{engine::CudaEngineInner, exec::tensor_store::HostBytes};
 
 pub const DEFAULT_PINNED_DMA_SLOT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PINNED_DMA_STAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -64,6 +66,10 @@ pub(crate) struct DmaUploadOutcome {
     pub(crate) stage_bytes: u64,
 }
 
+/// Writes the bytes from an offset on.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) type Maker = dyn Fn(usize, &mut [u8]) -> Result<(), ExecError> + Send + Sync;
+
 /// Where queued bytes come from.
 #[derive(Clone)]
 #[cfg(any(feature = "cuda", test))]
@@ -71,7 +77,7 @@ pub(crate) enum UploadSource {
     File(Arc<File>, u64),
     Bytes(Arc<dyn AsRef<[u8]> + Send + Sync>, usize),
     /// Made by the reader, right in pinned memory: writes the bytes from the given offset on.
-    Made(Arc<dyn Fn(usize, &mut [u8]) + Send + Sync>, usize),
+    Made(Arc<Maker>, usize),
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -104,10 +110,7 @@ impl UploadSource {
                 buf.copy_from_slice(part);
                 Ok(())
             }
-            Self::Made(make, at) => {
-                make(*at, buf);
-                Ok(())
-            }
+            Self::Made(make, at) => make(*at, buf),
         }
     }
 }
@@ -627,6 +630,47 @@ impl DmaRingBackend for CudaDmaOps {
 /// The ring that carries weights to a CUDA card.
 #[cfg(feature = "cuda")]
 pub(crate) type PinnedDmaRing = DmaRing<CudaDmaOps>;
+
+/// Copies that the card makes by itself from page-locked RAM, which stays until it's done with them.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+pub(crate) struct LockedCopies(VecDeque<(SyncEvent, Arc<HostBytes>)>);
+
+#[cfg(feature = "cuda")]
+impl LockedCopies {
+    /// Starts to copy all of `from` to `at` in `dst`, behind what the copying stream has to do. False if `from` isn't
+    /// page-locked.
+    pub(crate) fn start(&mut self, cuda: &CudaEngineInner, dst: &DeviceBuf, at: usize, from: &Arc<HostBytes>) -> Result<bool, ExecError> {
+        let Some(locked) = from.locked() else { return Ok(false) };
+        let failed = |e| map_dma_err("dma_locked", locked.len() as u64, e);
+        let (driver, stream) = (cuda.driver_arc(), cuda.copy_stream());
+        let done = SyncEvent::new(Arc::clone(&driver), cuda.context_handle()).map_err(failed)?;
+        let started = dst.upload_at_from_pinned_async(at, locked, 0, locked.len(), stream).and_then(|()| done.record(stream));
+        if let Err(err) = started {
+            let _ = driver.synchronize_stream(stream);
+            return Err(failed(err));
+        }
+        self.0.push_back((done, Arc::clone(from)));
+        Ok(true)
+    }
+
+    /// Waits until the card is done with all of them.
+    pub(crate) fn finish(&mut self) {
+        for (done, from) in self.0.drain(..) {
+            if let Err(err) = done.synchronize() {
+                tracing::error!("a copy to the card may still run, so its RAM stays: {err}");
+                std::mem::forget(from);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for LockedCopies {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
 
 #[cfg(feature = "cuda")]
 impl PinnedDmaRing {

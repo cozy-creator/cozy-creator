@@ -131,7 +131,7 @@ fn rebind_invalidates_staged_offsets_but_reuses_the_ring() {
         WeightRef::new("model", "projection.weight", 4, WeightEncoding::F32),
         WeightRef::new("model", "projection.bias", 4, WeightEncoding::F32),
     ];
-    let cap = usize::try_from(staged_weights_bytes(&weights).unwrap()).unwrap();
+    let cap = usize::try_from(staged_bytes(&weights, &[]).unwrap()).unwrap();
     backend.cpu_staged.insert(
         slot.slot,
         CpuStagedSlot {
@@ -142,7 +142,7 @@ fn rebind_invalidates_staged_offsets_but_reuses_the_ring() {
         },
     );
     backend.bind_weight_source(Arc::new(Source(AtomicI32::new(2))));
-    backend.weight_h2d(slot, &weights, 8).unwrap();
+    backend.weight_h2d(slot, &weights, &[], 8).unwrap();
     let storage = backend.cpu_staged[&slot.slot].storage.as_ptr();
     backend.bind_weight_source(Arc::new(Source(AtomicI32::new(-3))));
     let read = |i| {
@@ -159,7 +159,7 @@ fn rebind_invalidates_staged_offsets_but_reuses_the_ring() {
         generation: 2,
         ..slot
     };
-    backend.weight_h2d(next, &weights, 8).unwrap();
+    backend.weight_h2d(next, &weights, &[], 8).unwrap();
     let data = resolve_cpu_weight_slice(
         &backend.cpu_pinned,
         &backend.cpu_staged,

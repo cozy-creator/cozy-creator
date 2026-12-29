@@ -60,8 +60,8 @@ pub fn compute_720p_windows(
     let [t, h, w] = size;
     let [r_nt, r_nh, r_nw] = num_windows;
     let scale = ((45.0_f64 * 80.0_f64) / ((h * w).max(1) as f64)).sqrt();
-    let resized_h = (h as f64 * scale).round().max(1.0) as usize;
-    let resized_w = (w as f64 * scale).round().max(1.0) as usize;
+    let resized_h = (h as f64 * scale).round_ties_even().max(1.0) as usize;
+    let resized_w = (w as f64 * scale).round_ties_even().max(1.0) as usize;
     let wh = resized_h.div_ceil(r_nh.max(1)).max(1);
     let ww = resized_w.div_ceil(r_nw.max(1)).max(1);
     let wt = t.min(30).div_ceil(r_nt.max(1)).max(1);
@@ -367,34 +367,23 @@ pub async fn dit_precompute_static<'r>(
 }
 
 /// Device-uploaded window plan tensors for one `(T, H, W)` patch grid.
-struct DeviceWindowPlan<'r> {
-    fwd_rows: Tensor<'r>,
-    inv_rows: Tensor<'r>,
-    cos: Tensor<'r>,
-    sin: Tensor<'r>,
+pub(crate) struct DeviceWindowPlan<'r> {
+    pub(crate) fwd_rows: Tensor<'r>,
+    pub(crate) inv_rows: Tensor<'r>,
+    pub(crate) cos: Tensor<'r>,
+    pub(crate) sin: Tensor<'r>,
     runs: Vec<(usize, usize)>,
     total_windows: usize,
 }
 
-fn i32_host_tensor(vals: &[i32]) -> AuthorResult<HostTensor> {
-    let mut bytes = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    HostTensor::from_raw(
-        TensorDesc::new(vec![vals.len()], DType::I32, Layout::Contiguous),
-        bytes,
-    )
-}
-
-async fn upload_window_plan<'r>(
+pub(crate) async fn upload_window_plan<'r>(
     req: &mut Request<'r>,
     plan: &WindowPlan,
     head_dim: usize,
 ) -> AuthorResult<DeviceWindowPlan<'r>> {
     let l = plan.fwd_rows.len();
-    let fwd_rows = req.import(i32_host_tensor(&plan.fwd_rows)?).await?;
-    let inv_rows = req.import(i32_host_tensor(&plan.inv_rows)?).await?;
+    let fwd_rows = req.import(HostTensor::from_i32(&plan.fwd_rows, [l])?).await?;
+    let inv_rows = req.import(HostTensor::from_i32(&plan.inv_rows, [l])?).await?;
     let cos = req
         .import(HostTensor::from_f32(&plan.cos_f32, [l, head_dim / 2])?)
         .await?;
@@ -411,9 +400,46 @@ async fn upload_window_plan<'r>(
     })
 }
 
-/// Record one `NaMMSRTransformerBlock` (`blocks.{block_idx}`) on `Ops<'g>`.
+/// The most tokens the net takes at once for `frames` of `width` by `height`: a clip goes in pieces of whole latent frames.
+pub(crate) fn most_tokens_at_once(frames: usize, width: usize, height: usize) -> usize {
+    let in_a_frame = (width.div_ceil(16) * height.div_ceil(16)).max(1);
+    // Mirrored up to 4n + 1 frames, of which the first is a latent frame of its own.
+    let latents = (frames.max(1) + 2) / 4 + 1;
+    in_a_frame * latents.min((SEEDVR2_DIT_MAX_PIECE_TOKENS / in_a_frame).max(1))
+}
+
+/// What a block needs on a card at least for so many tokens, beside its weights, with what it reads and leaves, by the planner with
+/// the windows in 8 parts. `a_block_fits_wherever_it_is_let_in` compares them.
+pub(crate) fn least_bytes_of_a_block(tokens: usize) -> u64 {
+    tokens as u64 * 36_200 + (64 << 20)
+}
+
+/// `runs` of `(windows, tokens in each)`, in their order, in groups that have about a `stripes`-th of the tokens each.
+pub(crate) fn windows_in_stripes(runs: &[(usize, usize)], stripes: usize) -> Vec<Vec<(usize, usize)>> {
+    if stripes < 2 {
+        return vec![runs.to_vec()];
+    }
+    let most = runs.iter().map(|&(count, len)| count * len).sum::<usize>().div_ceil(stripes);
+    let (mut groups, mut filled) = (vec![vec![]], 0);
+    for &(mut count, len) in runs {
+        while count > 0 {
+            if filled > 0 && filled + len > most {
+                groups.push(vec![]);
+                filled = 0;
+            }
+            let taken = (most.saturating_sub(filled) / len).clamp(1, count);
+            groups.last_mut().expect("one at least").push((taken, len));
+            filled += taken * len;
+            count -= taken;
+        }
+    }
+    groups
+}
+
+/// Record one `NaMMSRTransformerBlock` (`blocks.{block_idx}`) on `Ops<'g>`. The video's windows, and its tokens in the MLP, go in
+/// `stripes` parts, for a card with little memory.
 #[allow(clippy::too_many_arguments)]
-fn dit_block_ops<'g>(
+pub(crate) fn dit_block_ops<'g>(
     dit: &Ops<'g>,
     block_idx: usize,
     vid: Value<'g>,       // [1, L, D]
@@ -427,6 +453,7 @@ fn dit_block_ops<'g>(
     total_windows: usize,
     cfg: &SeedVr2DitConfig,
     vid_tokens: usize,
+    stripes: usize,
     dtype: DType,
 ) -> AuthorResult<(Value<'g>, Value<'g>)> {
     let d = cfg.vid_dim;
@@ -493,72 +520,70 @@ fn dit_block_ops<'g>(
         )?;
         let tv = attn.reshape(attn.slice(txt_qkv, 2, 2, 1)?, [1, t_txt, h, hd])?;
 
-        // Gather video tokens into length-sorted window order, project QKV, per-head QK-norm, RoPE.
-        let vid_sorted = attn.gather_rows(vid_in, fwd_rows, 1)?;
-        let vid_qkv = attn.reshape(
-            attn.sub("proj_qkv").linear("vid", vid_sorted, 3 * d)?,
-            [1, vid_tokens, 3, h, hd],
-        )?;
-        let vq_n = attn.sub("norm_q").rms_norm_weighted(
-            "vid",
-            attn.reshape(attn.slice(vid_qkv, 2, 0, 1)?, [1, vid_tokens, h, hd])?,
-            eps,
-        )?;
-        let vk_n = attn.sub("norm_k").rms_norm_weighted(
-            "vid",
-            attn.reshape(attn.slice(vid_qkv, 2, 1, 1)?, [1, vid_tokens, h, hd])?,
-            eps,
-        )?;
-        let vv = attn.reshape(attn.slice(vid_qkv, 2, 2, 1)?, [1, vid_tokens, h, hd])?;
-
-        let vq = attn.rope(vq_n, cos, sin, true, 10_000.0)?;
-        let vk = attn.rope(vk_n, cos, sin, true, 10_000.0)?;
-
-        // Equal-length window runs: batch `count` windows of `win_len` tokens + `t_txt` text tokens.
+        // Windows attend by themselves, so with little memory a few at a time are gathered, projected and attended.
         let mut vid_pieces: Vec<Value<'g>> = Vec::with_capacity(runs.len());
         let mut txt_sum_f32: Option<Value<'g>> = None;
-        let mut off = 0usize;
-        for &(count, win_len) in runs {
-            let run_toks = count * win_len;
-            let rq = attn.reshape(attn.slice(vq, 1, off, run_toks)?, [count, win_len, h, hd])?;
-            let rk = attn.reshape(attn.slice(vk, 1, off, run_toks)?, [count, win_len, h, hd])?;
-            let rv = attn.reshape(attn.slice(vv, 1, off, run_toks)?, [count, win_len, h, hd])?;
+        let mut from = 0usize;
+        for runs in windows_in_stripes(runs, stripes) {
+            let tokens: usize = runs.iter().map(|&(count, len)| count * len).sum();
+            let whole = tokens == vid_tokens;
+            let rows = |table, start| if whole { Ok(table) } else { attn.slice(table, 0, start, tokens) };
+            // Video tokens in length-sorted window order, QKV, per-head QK-norm, RoPE.
+            let vid_sorted = attn.gather_rows(vid_in, rows(fwd_rows, from)?, 1)?;
+            let vid_qkv = attn.reshape(attn.sub("proj_qkv").linear("vid", vid_sorted, 3 * d)?, [1, tokens, 3, h, hd])?;
+            let part = |which| attn.reshape(attn.slice(vid_qkv, 2, which, 1)?, [1, tokens, h, hd]);
+            let vq_n = attn.sub("norm_q").rms_norm_weighted("vid", part(0)?, eps)?;
+            let vk_n = attn.sub("norm_k").rms_norm_weighted("vid", part(1)?, eps)?;
+            let vv = part(2)?;
+            let (cos, sin) = (rows(cos, from)?, rows(sin, from)?);
+            let vq = attn.rope(vq_n, cos, sin, true, 10_000.0)?;
+            let vk = attn.rope(vk_n, cos, sin, true, 10_000.0)?;
 
-            let (etq, etk, etv) = if count == 1 {
-                (tq, tk, tv)
-            } else {
-                (
-                    attn.expand(tq, &[count, t_txt, h, hd])?,
-                    attn.expand(tk, &[count, t_txt, h, hd])?,
-                    attn.expand(tv, &[count, t_txt, h, hd])?,
-                )
-            };
-            let cat_q = attn.concat(&[rq, etq], 1)?;
-            let cat_k = attn.concat(&[rk, etk], 1)?;
-            let cat_v = attn.concat(&[rv, etv], 1)?;
+            // Equal-length window runs: batch `count` windows of `win_len` tokens + `t_txt` text tokens.
+            let mut off = 0usize;
+            for (count, win_len) in runs {
+                let run_toks = count * win_len;
+                let rq = attn.reshape(attn.slice(vq, 1, off, run_toks)?, [count, win_len, h, hd])?;
+                let rk = attn.reshape(attn.slice(vk, 1, off, run_toks)?, [count, win_len, h, hd])?;
+                let rv = attn.reshape(attn.slice(vv, 1, off, run_toks)?, [count, win_len, h, hd])?;
 
-            let ao = attn.attention(cat_q, &[(cat_k, cat_v)], &Attn::new(h, h, hd))?;
-            let ov = attn.reshape(attn.slice(ao, 1, 0, win_len)?, [1, run_toks, d])?;
-            vid_pieces.push(ov);
+                let (etq, etk, etv) = if count == 1 {
+                    (tq, tk, tv)
+                } else {
+                    (
+                        attn.expand(tq, &[count, t_txt, h, hd])?,
+                        attn.expand(tk, &[count, t_txt, h, hd])?,
+                        attn.expand(tv, &[count, t_txt, h, hd])?,
+                    )
+                };
+                let cat_q = attn.concat(&[rq, etq], 1)?;
+                let cat_k = attn.concat(&[rk, etk], 1)?;
+                let cat_v = attn.concat(&[rv, etv], 1)?;
 
-            let ot = attn.cast(attn.slice(ao, 1, win_len, t_txt)?, DType::F32)?;
-            for c in 0..count {
-                let w_txt = if count == 1 { ot } else { attn.slice(ot, 0, c, 1)? };
-                txt_sum_f32 = Some(match txt_sum_f32 {
-                    None => w_txt,
-                    Some(acc) => attn.add(acc, w_txt)?,
-                });
+                let ao = attn.attention(cat_q, &[(cat_k, cat_v)], &Attn::new(h, h, hd))?;
+                let ov = attn.reshape(attn.slice(ao, 1, 0, win_len)?, [1, run_toks, d])?;
+                vid_pieces.push(if stripes > 1 { attn.sub("proj_out").linear_bias("vid", ov, d)? } else { ov });
+
+                let ot = attn.cast(attn.slice(ao, 1, win_len, t_txt)?, DType::F32)?;
+                for c in 0..count {
+                    let w_txt = if count == 1 { ot } else { attn.slice(ot, 0, c, 1)? };
+                    txt_sum_f32 = Some(match txt_sum_f32 {
+                        None => w_txt,
+                        Some(acc) => attn.add(acc, w_txt)?,
+                    });
+                }
+                off += run_toks;
             }
-            off += run_toks;
+            from += tokens;
         }
-        debug_assert_eq!(off, vid_tokens);
+        debug_assert_eq!(from, vid_tokens);
 
         let vid_cat = if vid_pieces.len() == 1 {
             vid_pieces[0]
         } else {
             attn.concat(&vid_pieces, 1)?
         };
-        let vid_proj = attn.sub("proj_out").linear_bias("vid", vid_cat, d)?;
+        let vid_proj = if stripes > 1 { vid_cat } else { attn.sub("proj_out").linear_bias("vid", vid_cat, d)? };
         let vid_attn_out = attn.gather_rows(vid_proj, inv_rows, 1)?;
 
         let txt_mean = attn.cast(
@@ -579,12 +604,6 @@ fn dit_block_ops<'g>(
         // 4. MLP pre-norm + AdaSingle(mode="in") -> GELU(tanh) 4× MLP -> AdaSingle(mode="out") + residual.
         let (vm_shift, vm_scale, vm_gate) = ada_param("vid", 1, "mlp")?;
         let (tm_shift, tm_scale, tm_gate) = ada_param("txt", 1, "mlp")?;
-        let vid_m_in = b.modulate(
-            vid,
-            &Mod { shift: Some(vm_shift), scale: vm_scale, rows: Rows::PerBatch },
-            Norm::RMS,
-            eps,
-        )?;
         let txt_m_in = b.modulate(
             txt,
             &Mod { shift: Some(tm_shift), scale: tm_scale, rows: Rows::PerBatch },
@@ -593,8 +612,18 @@ fn dit_block_ops<'g>(
         )?;
 
         let mlp_v = b.sub("mlp").sub("vid");
-        let vm_h = mlp_v.gelu(mlp_v.linear_bias("proj_in", vid_m_in, mlp_h)?)?;
-        let vid_mlp_out = mlp_v.linear_bias("proj_out", vm_h, d)?;
+        // With its norm, which goes straight to 8 bits for `proj_in`: cut behind it, it would be rounded to 16 in between.
+        let of_rows = |x| {
+            let x = b.modulate(x, &Mod { shift: Some(vm_shift), scale: vm_scale, rows: Rows::PerBatch }, Norm::RMS, eps)?;
+            mlp_v.linear_bias("proj_out", mlp_v.gelu(mlp_v.linear_bias("proj_in", x, mlp_h)?)?, d)
+        };
+        let vid_mlp_out = if stripes > 1 {
+            let step = vid_tokens.div_ceil(stripes);
+            let made = (0..vid_tokens).step_by(step).map(|from| of_rows(b.slice(vid, 1, from, step.min(vid_tokens - from))?));
+            b.concat(&made.collect::<AuthorResult<Vec<_>>>()?, 1)?
+        } else {
+            of_rows(vid)?
+        };
 
         let mlp_t = b.sub("mlp").sub("txt");
         let tm_h = mlp_t.gelu(mlp_t.linear_bias("proj_in", txt_m_in, mlp_h)?)?;
@@ -709,6 +738,8 @@ pub async fn dit_denoise_latent<'r>(
         let dev_even = upload_window_plan(req, &plan_even, cfg.head_dim).await?;
         let dev_odd = upload_window_plan(req, &plan_odd, cfg.head_dim).await?;
 
+        let stripes = req.memory_phase(MemoryPhase::PreDenoise { rows: vid_tokens, ffn_dim: cfg.mlp_hidden_dim() }).ffn_row_stripes;
+
         // 1. `vid_in.proj`.
         let d = cfg.vid_dim;
         let mut vid = req
@@ -754,6 +785,7 @@ pub async fn dit_denoise_latent<'r>(
                         total_w,
                         &cfg_b,
                         vid_tokens,
+                        stripes,
                         dtype,
                     )?;
                     Ok(vec![vn, tn])

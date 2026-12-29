@@ -12,7 +12,7 @@ use std::sync::PoisonError;
 use std::time::{Duration, SystemTime};
 
 use super::retention::{list, Use};
-use super::{fail, invalid, is_digest, same_family, Result, Store};
+use super::{fail, invalid, is_digest, same_family, Error, Result, Store};
 use crate::format::{self, is_header, Header, ObjectRef, Tree, HEADER_FORMAT, TREE_FORMAT};
 
 /// What removing one local repository reference did to its cached objects.
@@ -64,6 +64,20 @@ pub struct Evicted {
     pub idle: Duration,
 }
 
+/// What makes a collection: which models may go for it on a disk they share (`Store::goes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum For {
+    /// A person asked for it.
+    Person,
+    /// A model that comes.
+    Model,
+    /// Whatever else is written.
+    Files,
+}
+
+/// What each digest is called (`Store::names`).
+pub(super) type Names = HashMap<String, BTreeSet<String>>;
+
 /// One checkpoint's uses together (`lanes`): last used when any of them was, kept by all.
 pub(super) struct Lane<'a> {
     pub uses: Vec<&'a Use>,
@@ -72,6 +86,16 @@ pub(super) struct Lane<'a> {
 }
 
 impl Lane<'_> {
+    /// All that the refs call it; none: a run's files.
+    pub(super) fn names(&self, names: &Names) -> BTreeSet<String> {
+        self.uses.iter().filter_map(|u| names.get(&u.name)).flatten().cloned().collect()
+    }
+
+    /// One of them, for people.
+    pub(super) fn name(&self, names: &Names) -> String {
+        self.names(names).pop_last().unwrap_or_else(|| format!("cache entry {}", &self.uses[0].name[..12]))
+    }
+
     /// Whether a root of `digest` holds this lane: it names the lane, or an object no other lane
     /// keeps (`count`: how many lanes keep each). A reader of another checkpoint holds the objects
     /// the two share, and those stay, but not this lane: H3's renders held what it shares with
@@ -161,7 +185,8 @@ impl Store {
             }
         }
         keep.extend(other_models.iter().cloned());
-        let uses = self.uses(&keep, true)?;
+        // Removing one is no use of the others: when each was last used stays as it was.
+        let uses = self.uses(&keep, false)?;
         let mut remove_uses = Vec::new();
         for used in uses {
             if own_uses.contains(&used.name) && !other_models.contains(&used.name) {
@@ -196,8 +221,10 @@ impl Store {
     }
 
     /// Retire only caller-proven use keys and object candidates after their verified copy.
-    /// Uses containing an unrequested digest are retained, as are independent refs, header
-    /// roots, live holds, authoritative peer requests and open file readers. A use past the
+    /// A use named for an object is retained if it contains an unrequested digest, as are
+    /// independent refs, header roots, live holds, authoritative peer requests and open file
+    /// readers. Any other use asked for (a run's own of a tree) goes whatever it names: a file
+    /// that's needed elsewhere has another, and would stay for good by this one. A use past the
     /// TTL keeps nothing: only a root kept it from the last collection, and what a root holds
     /// is retained above. A use naming candidates beside nothing but manifests listing only
     /// candidates (a machine's record of a run's held files, `[manifest, files]`) goes with
@@ -236,18 +263,19 @@ impl Store {
         for root in authoritative_keep {
             keep.extend(self.closure(root)?.into_iter().map(|object| object.sha256));
         }
-        let mut retired = RetiredObjects::default();
+        let (mut retired, mut failed) = (RetiredObjects::default(), None);
         let uses = self.uses(&BTreeSet::new(), false)?;
         let mut manifests = BTreeSet::new();
         for used in uses {
             let others: Vec<&String> = used.digests.iter().filter(|digest| !candidates.contains(*digest)).collect();
             let free = !keep.contains(&used.name) && used.digests.iter().all(|digest| !keep.contains(digest));
-            let owned = requested.contains(&used.name) && free && others.is_empty();
+            let owned = requested.contains(&used.name) && !keep.contains(&used.name)
+                && (!candidates.contains(&used.name) || free && others.is_empty());
             let listing = free && others.len() < used.digests.len() && !others.is_empty()
                 && others.iter().all(|digest| self.lists_only(digest, &candidates));
             if owned || listing {
                 self.remove_record(&self.root.join("uses").join(&used.name))?;
-                manifests.extend(others.into_iter().cloned());
+                if listing { manifests.extend(others.into_iter().cloned()); }
                 retired.removed_uses.push(used.name);
             } else {
                 keep.insert(used.name);
@@ -259,31 +287,38 @@ impl Store {
                 retired.retained.push(object.clone());
                 continue;
             }
-            let path = self.path(object)?;
-            match fs::symlink_metadata(&path) {
+            match fs::symlink_metadata(self.path(object)?) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Ok(metadata) if metadata.is_file() && metadata.len() == object.length => (),
-                Ok(_) => {
-                    return Err(invalid(
-                        &path,
-                        "retirement candidate changed type or length",
-                    ));
-                }
-                Err(error) => return Err(fail("stat", &path)(error)),
-            }
-            match self.discard(&object.sha256)? {
-                Some(_) => retired.removed.push(object.clone()),
-                None => retired.retained.push(object.clone()),
+                Ok(metadata) if !metadata.is_file() => retired.retained.push(object.clone()),
+                // What's left of a damaged one, of another length, goes too.
+                _ => match self.discard(&object.sha256) {
+                    Ok(Some(_)) => retired.removed.push(object.clone()),
+                    Ok(None) => retired.retained.push(object.clone()),
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        retired.retained.push(object.clone());
+                    }
+                },
             }
         }
         for manifest in manifests.into_iter().filter(|manifest| !keep.contains(manifest)) {
-            match self.discard(&manifest)? {
+            let removed = self.discard(&manifest).unwrap_or_else(|error| {
+                failed.get_or_insert(error);
+                None
+            });
+            match removed {
                 Some(length) => retired.removed.push(ObjectRef { sha256: manifest, length }),
-                // A reader still has it: kept, said, for the caller to retire again.
+                // A reader still has it, or it can't go: kept, said, for the caller to retire again.
                 None => if let Ok(metadata) = fs::metadata(self.blob(&manifest)?) {
                     retired.retained.push(ObjectRef { sha256: manifest, length: metadata.len() });
                 }
             }
+        }
+        // One that can't go keeps no other. Its path has its hash, which stays out of the log.
+        match failed {
+            Some(Error::Io { op, source, .. }) => tracing::warn!("tensorfs: not every file that nothing needs could be deleted: {op}: {source}"),
+            Some(_) => tracing::warn!("tensorfs: not every file that nothing needs could be deleted"),
+            None => {}
         }
         if !retired.removed.is_empty() {
             self.stamp_eviction()?;
@@ -409,30 +444,26 @@ impl Store {
         Ok(objects)
     }
 
-    /// The caller holds the collection fence for the whole mark and sweep.
-    pub(super) fn collect_locked(&self, need: u64, older_than: Duration) -> Result<Collected> {
-        self.collect(need, older_than, false)
-    }
-
-    /// As `collect_locked`, of the checkpoints only a guess brought (`Store::guess`) alone, least recently used first, as far
+    /// As `collect`, of the checkpoints only a guess brought (`Store::guess`) alone, least recently used first, as far
     /// as `need` asks: they go whether or not they free it all.
-    pub(super) fn collect_guessed(&self, need: u64) -> Result<Collected> {
+    pub(super) fn collect_guessed(&self, need: u64, room_for: For) -> Result<Collected> {
         self.ensure_not_reconciling()?;
         // With none, as on any store no guess has reached, there is nothing to walk for.
         if self.guesses().is_empty() {
             return Ok(Collected::default());
         }
-        self.collect(need, Duration::ZERO, true)
+        self.collect(need, Duration::ZERO, true, room_for)
     }
 
-    fn collect(&self, need: u64, older_than: Duration, guessed_only: bool) -> Result<Collected> {
+    /// The caller holds the collection fence for the whole mark and sweep.
+    pub(super) fn collect(&self, need: u64, older_than: Duration, guessed_only: bool, room_for: For) -> Result<Collected> {
         self.ensure_not_reconciling()?;
         let mut marked = self.roots()?;
         marked.extend(self.leased_digests());
         let mut uses = self.uses(&marked, true)?;
         let objects = self.objects()?;
         let (dropped, lanes) =
-            self.drop_uses(&mut uses, &marked, &objects, need, older_than, guessed_only)?;
+            self.drop_uses(&mut uses, &marked, &objects, need, older_than, guessed_only, room_for)?;
         for kept in uses {
             marked.extend(kept.digests);
             marked.insert(kept.name);
@@ -473,8 +504,8 @@ impl Store {
     /// Removes the lanes `need` asks for from the store and from `uses`, each logged. Least
     /// recently used unused for `older_than` go first, and only when, with unreferenced objects,
     /// they free `need` (`u64::MAX`: every one). A lane a root holds any of stays. What only a
-    /// guess brought (`Store::guess`) goes before any a call read; `guessed_only`: those alone.
-    #[allow(clippy::type_complexity)]
+    /// guess brought (`Store::guess`) goes before any a call read; `guessed_only`: those alone. `room_for`: which may go at all (`Store::goes`).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn drop_uses(
         &self,
         uses: &mut Vec<Use>,
@@ -483,12 +514,14 @@ impl Store {
         need: u64,
         older_than: Duration,
         guessed_only: bool,
+        room_for: For,
     ) -> Result<(BTreeSet<String>, Vec<Evicted>)> {
         let none = (BTreeSet::new(), vec![]);
         let Some(since) = SystemTime::now().checked_sub(older_than).filter(|_| need > 0) else {
             return Ok(none);
         };
         let guessed = self.guesses();
+        let names = self.names();
         let is_guess = |lane: &Lane<'_>| lane.digests.iter().any(|digest| guessed.contains(*digest));
         let mut lanes = lanes(uses);
         lanes.sort_by_key(|lane| !is_guess(lane));
@@ -506,7 +539,7 @@ impl Store {
             if free >= need {
                 break;
             }
-            if *held || lane.used > since || (guessed_only && !is_guess(lane)) {
+            if *held || lane.used > since || (guessed_only && !is_guess(lane)) || !self.goes(&lane.names(&names), lane.used, is_guess(lane), room_for) {
                 continue;
             }
             let mut bytes = 0;
@@ -523,7 +556,18 @@ impl Store {
         if free < need && need != u64::MAX && !guessed_only {
             return Ok(none);
         }
-        let names = if plan.is_empty() { HashMap::new() } else { self.names() };
+        // One that frees next to nothing, as another that stays has its weights too (a newer release), would go for nothing.
+        if room_for == For::Model {
+            let mut going: HashMap<&str, usize> = HashMap::new();
+            plan.iter().flat_map(|(lane, _)| lane.digests.iter().copied()).for_each(|digest| *going.entry(digest).or_default() += 1);
+            plan.retain(|(lane, bytes)| {
+                let for_nothing = *bytes < need / 20 && free - bytes >= need && lane.digests.iter().all(|digest| going[digest] == 1);
+                if for_nothing {
+                    free -= bytes;
+                }
+                !for_nothing
+            });
+        }
         let mut dropped_lanes = vec![];
         for (lane, bytes) in &plan {
             for u in &lane.uses {
@@ -532,8 +576,7 @@ impl Store {
             for digest in lane.digests.iter().filter(|digest| guessed.contains(**digest)) {
                 let _ = fs::remove_file(self.root.join("uses").join(super::retention::GUESSED).join(digest));
             }
-            let name = lane.uses.iter().find_map(|u| names.get(&u.name)).cloned()
-                .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12]));
+            let name = lane.name(&names);
             let idle = lane.used.elapsed().unwrap_or_default();
             let why = if need == u64::MAX { "explicit collection".into() } else { format!("the disk {} short", size(need)) };
             tracing::info!("tensorfs: evicted {name}: {}, idle {} min, {why}", size(*bytes), idle.as_secs() / 60);
@@ -545,16 +588,16 @@ impl Store {
     }
 
     /// Each model lane the refs name, `org/name@release lane`, by its commit's digest and its
-    /// header's: what a use is, for people.
-    pub(super) fn names(&self) -> HashMap<String, String> {
-        let mut names = HashMap::new();
+    /// header's: what a use is, for people. One can have several names.
+    pub(super) fn names(&self) -> Names {
+        let mut names = Names::new();
         for model in self.refs().unwrap_or_default() {
             let lanes = model.releases.iter().flat_map(|r| r.lanes.iter().map(|(lane, tree)| (format!("{}@{} {lane}", model.name, r.version), tree)));
             for (name, tree) in lanes.chain(model.checkpoints.iter().map(|tree| (model.name.clone(), tree))) {
                 if let Some(header) = self.tree(tree).ok().and_then(|t| t.header().ok().map(|(_, h)| h.sha256.clone())) {
-                    names.insert(header, name.clone());
+                    names.entry(header).or_default().insert(name.clone());
                 }
-                names.insert(tree.sha256.clone(), name);
+                names.entry(tree.sha256.clone()).or_default().insert(name);
             }
         }
         names
@@ -601,7 +644,7 @@ impl Store {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(rest) = name.strip_prefix("partial-") else { continue };
             let sha = rest.strip_suffix(".held").unwrap_or(rest);
-            if active.partials.contains(sha) { continue; }
+            if active.partials.contains_key(sha) { continue; }
             if rest.ends_with(".held") { journals.push(entry); } else { data.push(entry); }
         }
         for entry in data {
@@ -629,7 +672,7 @@ impl Store {
         let entries = list(&self.root.join("tmp"))?;
         let (active_partials, active_temps) = {
             let a = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            (a.partials.clone(), a.temps.clone())
+            (a.partials.keys().cloned().collect::<BTreeSet<_>>(), a.temps.clone())
         };
         let (mut swept_partials, mut swept_staging) = (0, 0);
         let mut partial_data = Vec::new();
@@ -930,7 +973,7 @@ mod drop_uses_tests {
         // Request 32 KiB freed: lanes A and B cannot free `shared` because it is root-pinned,
         // so GC MUST NOT overcount `shared` and MUST proceed to evict lane C as well.
         let _gc = store.gc_write();
-        let collected = store.collect_locked(32 << 10, Duration::ZERO).unwrap();
+        let collected = store.collect(32 << 10, Duration::ZERO, false, For::Person).unwrap();
 
         assert!(
             collected.uses.contains(&h_c.sha256),

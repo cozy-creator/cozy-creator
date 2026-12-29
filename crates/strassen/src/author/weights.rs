@@ -11,6 +11,7 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use cozytensors::sha256::Sha256;
 use serde::Deserialize;
 use tensorfs::format::{
     Body, Dtype as CozyDtype, Location, Metadata, Part, Tensor as CozyTensor, Value as CozyValue,
@@ -18,24 +19,23 @@ use tensorfs::format::{
 use tensorfs::store::Checkpoint;
 use tensorfs::ExecLayout;
 
-use crate::author::gguf::{GgufMetadata, GgufMountOptions, parse_gguf_file};
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_into, encode_f32_slice};
 use crate::exec::adapter_cache::{
-    BakedWeightCache, BakedWeightKey, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
-    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, compute_adapter_stack_digest,
+    BakedWeightCache, BakedWeightKey, DenseWeightSpec, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
+    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
     next_source_instance_id,
 };
-use crate::exec::cuda_backend::{WeightByteSource, WeightSpan};
+use crate::exec::cuda_backend::{Nvfp4ScaleFile, WeightByteSource, WeightSpan};
 use crate::exec::executor::ExecError;
-use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef};
+use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef, nvfp4_scales_in_order};
 use crate::kernels::QuantLane;
 use crate::models::BlockGroupKind;
 use crate::raw_weights::{canonical_component_tensor_key, strip_base_layer_alias_key};
 use crate::shape::DimVec;
-use crate::toolkit::diffusion::bf16_bits_to_f32;
-use crate::adapter::{LoraSet, f16_bits_to_f32};
+use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::adapter::{LoraSet, f16_bits_to_f32, f32_to_f16_bits};
 use crate::manifest::{BlockGroupManifest, ExpectedWeight, WeightManifest};
 
 const INT8_ROTATION: u64 = 256;
@@ -407,6 +407,9 @@ pub fn apply_adapter_overlay_bytes(
         return bake_nvfp4_weight_bytes(loras, module_key, base_bytes, out_f, in_f)
             .map_err(AuthorError::Exec);
     }
+    if encoding == WeightEncoding::W4a8 {
+        return bake_weight_bytes(loras, module_key, base_bytes, DenseWeightSpec::new(encoding, out_f, in_f)).map_err(AuthorError::Exec);
+    }
     if !is_dense_encoding(encoding) {
         return Err(AuthorError::InvalidOp {
             op: format!("adapter_overlay({module_key})"),
@@ -457,9 +460,9 @@ fn is_lora_bakeable_encoding(
         return false;
     }
     match encoding {
-        WeightEncoding::Int8 => {
+        WeightEncoding::Int8 | WeightEncoding::W4a8 => {
             k.is_multiple_of(INT8_ROTATION as usize)
-                && WeightEncoding::Int8
+                && encoding
                     .quant_layout(&[n, k])
                     .is_some_and(|layout| layout.bytes == bytes)
         }
@@ -539,7 +542,39 @@ struct PackedPartPlan {
     src_dtype: CozyDtype,
     offset: usize,
     dst_bytes: usize,
-    widen_to_f32: bool,
+    /// `None`: on the card as in the file.
+    change: Option<PartChange>,
+}
+
+/// What the card has otherwise than the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartChange {
+    /// Scales in FP32, whatever the file has them in.
+    WidenToF32,
+    /// NVFP4's scales in cuBLASLt's order, for a weight of `[n, k]`.
+    ScaleOrder { n: usize, k: usize },
+    /// None, but W4A8's levels have to ascend: a LoRA is merged between neighbours.
+    Ascending,
+}
+
+impl PackedPartPlan {
+    /// The part as the card has it, from its bytes in the file.
+    fn changed(&self, change: PartChange, raw: &[u8], ctx: &str) -> Result<Vec<u8>, ExecError> {
+        let mut out = vec![0u8; self.dst_bytes];
+        match change {
+            PartChange::WidenToF32 => widen_scale_to_f32(raw, &self.src_dtype, &mut out, ctx)?,
+            PartChange::ScaleOrder { n, k } => nvfp4_scales_in_order(raw, n, k, &mut out)
+                .map_err(|e| ExecError::Backend { context: format!("{ctx}({})", self.role), detail: e })?,
+            PartChange::Ascending => {
+                out.copy_from_slice(raw);
+                let levels: Vec<f32> = raw.chunks_exact(4).map(|level| f32::from_le_bytes([level[0], level[1], level[2], level[3]])).collect();
+                if !levels.is_sorted_by(|low, high| low < high) {
+                    return Err(ExecError::Unsupported { context: format!("{ctx}({})", self.role), detail: format!("the levels have to ascend, got {levels:?}") });
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone)]
@@ -560,6 +595,13 @@ enum EntrySource {
         offset: u64,
         length: usize,
     },
+    /// Lazy dense-float (`F32`/`F16`/`Bf16`) cast view over an underlying source, converting
+    /// bytes only when the weight is actually loaded (`0 B` host RAM / disk I/O at mount).
+    CastDense {
+        inner: Box<EntrySource>,
+        src_encoding: WeightEncoding,
+        dst_encoding: WeightEncoding,
+    },
 }
 
 #[derive(Clone)]
@@ -573,6 +615,8 @@ struct StoreState {
     slots: BTreeSet<String>,
     slot_revisions: BTreeMap<String, u64>,
     slot_adapter_digests: BTreeMap<String, [u8; 32]>,
+    /// What the adapters do to each weight that they change.
+    weight_adapter_digests: BTreeMap<(String, String), [u8; 32]>,
     entries: BTreeMap<(String, String), WeightEntry>,
     overrides: BTreeMap<(String, String), WeightEntry>,
     adapters: Vec<(String, AdapterOverlay)>,
@@ -658,6 +702,7 @@ impl StoreState {
 
     fn recompute_slot_adapter_digests(&mut self) {
         self.slot_adapter_digests.clear();
+        self.weight_adapter_digests.clear();
         if self.adapters.is_empty() {
             return;
         }
@@ -739,11 +784,13 @@ impl StoreState {
             }
         }
 
-        let mut slot_states: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        let mut changed: BTreeMap<(String, String), [u8; 32]> = BTreeMap::new();
         for (slot, key) in keys {
             let Some(mk) = key.strip_suffix(".weight") else {
                 continue;
             };
+            let mut state = SLOT_ADAPTER_DIGEST_SEEDS;
+            let mut any = false;
             for (ov_idx, (ov_name, ov)) in self.adapters.iter().enumerate() {
                 if ov.is_empty() || !ov.applies_to_slot(slot) {
                     continue;
@@ -752,14 +799,12 @@ impl StoreState {
                 if deltas.is_empty() {
                     continue;
                 }
-                let state = slot_states
-                    .entry(slot.to_owned())
-                    .or_insert(SLOT_ADAPTER_DIGEST_SEEDS);
-                mix_u64_4(state, ov_idx as u64);
-                mix_str_4(state, ov_name);
-                mix_str_4(state, ov.slot.as_deref().unwrap_or("*"));
-                mix_str_4(state, key);
-                mix_u64_4(state, deltas.len() as u64);
+                any = true;
+                mix_u64_4(&mut state, ov_idx as u64);
+                mix_str_4(&mut state, ov_name);
+                mix_str_4(&mut state, ov.slot.as_deref().unwrap_or("*"));
+                mix_str_4(&mut state, key);
+                mix_u64_4(&mut state, deltas.len() as u64);
                 for d in &deltas {
                     let cache_key = (
                         ov_idx,
@@ -768,16 +813,25 @@ impl StoreState {
                     );
                     let payload = delta_hashes[&cache_key];
                     for chunk in payload.as_chunks::<8>().0 {
-                        mix_u64_4(state, u64::from_le_bytes(*chunk));
+                        mix_u64_4(&mut state, u64::from_le_bytes(*chunk));
                     }
                 }
             }
+            if any {
+                changed.insert((slot.to_owned(), key.to_owned()), finalize_digest_256(state));
+            }
         }
 
-        for (slot, state) in slot_states {
-            self.slot_adapter_digests
-                .insert(slot, finalize_digest_256(state));
+        let mut slot_states: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        for ((slot, key), digest) in &changed {
+            let state = slot_states.entry(slot.clone()).or_insert(SLOT_ADAPTER_DIGEST_SEEDS);
+            mix_str_4(state, key);
+            for chunk in digest.as_chunks::<8>().0 {
+                mix_u64_4(state, u64::from_le_bytes(*chunk));
+            }
         }
+        self.slot_adapter_digests = slot_states.into_iter().map(|(slot, state)| (slot, finalize_digest_256(state))).collect();
+        self.weight_adapter_digests = changed;
     }
 }
 
@@ -787,6 +841,7 @@ impl Default for StoreState {
             slots: BTreeSet::new(),
             slot_revisions: BTreeMap::new(),
             slot_adapter_digests: BTreeMap::new(),
+            weight_adapter_digests: BTreeMap::new(),
             entries: BTreeMap::new(),
             overrides: BTreeMap::new(),
             adapters: Vec::new(),
@@ -847,7 +902,7 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
                 ),
             }));
         }
-        if matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4)
+        if matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8)
             && deltas.iter().any(|d| d.dora_magnitude.is_some())
         {
             return Err(AuthorError::Exec(ExecError::Unsupported {
@@ -875,8 +930,80 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
     Ok(())
 }
 
-fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> {
-    match &entry.source {
+fn dense_float_elem_bytes(enc: WeightEncoding) -> Option<u64> {
+    match enc {
+        WeightEncoding::F32 => Some(4),
+        WeightEncoding::F16 | WeightEncoding::Bf16 => Some(2),
+        _ => None,
+    }
+}
+
+fn cast_dense_float_bytes(
+    raw: Vec<u8>,
+    src_encoding: WeightEncoding,
+    dst_encoding: WeightEncoding,
+    ctx: &str,
+) -> Result<Vec<u8>, ExecError> {
+    if src_encoding == dst_encoding {
+        return Ok(raw);
+    }
+    let src_eb = dense_float_elem_bytes(src_encoding).ok_or_else(|| ExecError::Unsupported {
+        context: ctx.to_owned(),
+        detail: format!("cannot lazy-cast non-dense source encoding {src_encoding}"),
+    })? as usize;
+    let dst_eb = dense_float_elem_bytes(dst_encoding).ok_or_else(|| ExecError::Unsupported {
+        context: ctx.to_owned(),
+        detail: format!("cannot lazy-cast to non-dense target encoding {dst_encoding}"),
+    })? as usize;
+    if !raw.len().is_multiple_of(src_eb) {
+        return Err(ExecError::ByteLengthMismatch {
+            context: ctx.to_owned(),
+            expected: raw.len() - (raw.len() % src_eb),
+            actual: raw.len(),
+        });
+    }
+    let count = raw.len() / src_eb;
+    let mut out = Vec::with_capacity(count * dst_eb);
+    match (src_encoding, dst_encoding) {
+        (WeightEncoding::F32, WeightEncoding::F16) => {
+            for &b in raw.as_chunks::<4>().0 {
+                out.extend_from_slice(&f32_to_f16_bits(f32::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        (WeightEncoding::F32, WeightEncoding::Bf16) => {
+            for &b in raw.as_chunks::<4>().0 {
+                out.extend_from_slice(&f32_to_bf16_bits(f32::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        (WeightEncoding::F16, WeightEncoding::Bf16) => {
+            for &b in raw.as_chunks::<2>().0 {
+                let f = f16_bits_to_f32(u16::from_le_bytes(b));
+                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
+            }
+        }
+        (WeightEncoding::Bf16, WeightEncoding::F16) => {
+            for &b in raw.as_chunks::<2>().0 {
+                let f = bf16_bits_to_f32(u16::from_le_bytes(b));
+                out.extend_from_slice(&f32_to_f16_bits(f).to_le_bytes());
+            }
+        }
+        (WeightEncoding::F16, WeightEncoding::F32) => {
+            for &b in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&f16_bits_to_f32(u16::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        (WeightEncoding::Bf16, WeightEncoding::F32) => {
+            for &b in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&bf16_bits_to_f32(u16::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        _ => unreachable!("checked src_encoding != dst_encoding and dense float encodings above"),
+    }
+    Ok(out)
+}
+
+fn load_raw_source(source: &EntrySource, ctx: &str) -> Result<Vec<u8>, ExecError> {
+    match source {
         EntrySource::Inline(b) => Ok((**b).clone()),
         EntrySource::RawLocation {
             checkpoint,
@@ -891,8 +1018,8 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
             for p in parts {
                 let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
                 let dst = &mut packed[p.offset..p.offset + p.dst_bytes];
-                if p.widen_to_f32 {
-                    widen_scale_to_f32(&raw, &p.src_dtype, dst, ctx)?;
+                if let Some(change) = p.change {
+                    dst.copy_from_slice(&p.changed(change, &raw, ctx)?);
                 } else if raw.len() != p.dst_bytes {
                     return Err(ExecError::ByteLengthMismatch {
                         context: format!("{ctx}({})", p.role),
@@ -919,7 +1046,19 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
             })?;
             Ok(buf)
         }
+        EntrySource::CastDense {
+            inner,
+            src_encoding,
+            dst_encoding,
+        } => {
+            let raw = load_raw_source(inner, ctx)?;
+            cast_dense_float_bytes(raw, *src_encoding, *dst_encoding, ctx)
+        }
     }
+}
+
+fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> {
+    load_raw_source(&entry.source, ctx)
 }
 
 /// Host-owned multi-slot TensorFS checkpoint + inline override store implementing BOTH
@@ -1003,6 +1142,40 @@ impl CheckpointWeightStore {
         Ok(Arc::clone(cache().entry(cache_key).or_insert_with(|| Arc::new(file))))
     }
 
+    /// What tells these weights apart from any others, also after they were loaded again: the checkpoints they're in, where, and the
+    /// adapters on them. `None` if some come from elsewhere.
+    pub(crate) fn content(&self) -> Option<[u8; 32]> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !state.overrides.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        let mut say = |bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        say(&state.adapter_digest_256);
+        for ((slot, key), entry) in &state.entries {
+            let (cast, source) = match &entry.source {
+                EntrySource::CastDense { inner, src_encoding, dst_encoding } => (format!("{src_encoding:?} {dst_encoding:?}"), &**inner),
+                source => (String::new(), source),
+            };
+            let (checkpoint, places) = match source {
+                EntrySource::RawLocation { checkpoint, location } => (checkpoint, vec![location]),
+                EntrySource::PackedEncoded { checkpoint, parts, .. } => (checkpoint, parts.iter().map(|part| &part.location).collect()),
+                EntrySource::Inline(_) | EntrySource::FileSlice { .. } | EntrySource::CastDense { .. } => return None,
+            };
+            say(slot.as_bytes());
+            say(key.as_bytes());
+            say(cast.as_bytes());
+            say(checkpoint.id().sha256.as_bytes());
+            for place in places {
+                say([place.chunk, place.offset, place.length].map(u64::to_le_bytes).as_flattened());
+            }
+        }
+        Some(hash.finish())
+    }
+
     #[inline]
     pub fn source_id(&self) -> u64 {
         self.source_id
@@ -1037,6 +1210,11 @@ impl CheckpointWeightStore {
             .unwrap_or_else(|e| e.into_inner())
             .slot_adapter_digests
             .clone()
+    }
+
+    /// A digest for each weight that the adapters change, of what they do to it.
+    pub fn weight_adapter_digests(&self) -> BTreeMap<(String, String), [u8; 32]> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).weight_adapter_digests.clone()
     }
 
     pub fn with_strict_slots(mut self, strict: bool) -> Self {
@@ -1130,6 +1308,178 @@ impl CheckpointWeightStore {
                 .adapters
                 .iter()
                 .any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(&mount.slot));
+            (affects, Arc::clone(&st.baked_cache))
+        };
+        if affects_adapters {
+            cache.invalidate_source(self.source_id);
+        }
+        Ok(self)
+    }
+
+    /// Takes `slot` out with all its weights, so that another checkpoint mounted there finds nothing of the old one.
+    pub fn unmount(&self, slot: &str) {
+        let (affects_adapters, cache) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if !st.slots.remove(slot) {
+                return;
+            }
+            st.entries.retain(|(s, _), _| s != slot);
+            st.overrides.retain(|(s, _), _| s != slot);
+            st.bump_slot_revision(slot);
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            let affects = st.adapters.iter().any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(slot));
+            (affects, Arc::clone(&st.baked_cache))
+        };
+        if affects_adapters {
+            cache.invalidate_source(self.source_id);
+        }
+    }
+
+    /// Convert each dense-float weight of `slot` that `should_convert` to `encoding`, by up to eight threads, and keep it: for
+    /// weights that go to the card again and again. A slot that's rarely read takes [`Self::mount_cast_slot`], which converts at
+    /// each load and keeps nothing.
+    pub fn convert_slot(
+        &self,
+        slot: &str,
+        encoding: WeightEncoding,
+        should_convert: impl Fn(&str) -> bool,
+    ) -> AuthorResult<&Self> {
+        let held: Vec<(String, WeightEntry)> = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.slots.contains(slot) {
+                return Err(AuthorError::UnknownSlot { slot: slot.to_owned() });
+            }
+            let keys: BTreeSet<&String> = (st.entries.keys().chain(st.overrides.keys()))
+                .filter(|(s, _)| s == slot)
+                .map(|(_, key)| key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| Some((key.clone(), st.get(slot, key)?.clone())))
+                .filter(|(key, entry)| {
+                    let from = entry.meta.encoding;
+                    from != encoding && dense_float_elem_bytes(from).is_some() && should_convert(key)
+                })
+                .collect()
+        };
+        let convert = |(key, entry): &(String, WeightEntry)| -> AuthorResult<Vec<u8>> {
+            let (source, from) = match &entry.source {
+                EntrySource::CastDense { inner, src_encoding, .. } => (inner.as_ref(), *src_encoding),
+                source => (source, entry.meta.encoding),
+            };
+            Ok(cast_dense_float_bytes(load_raw_source(source, key)?, from, encoding, key)?)
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(held.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let converted = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        std::iter::from_fn(|| held.get(next.fetch_add(1, Ordering::Relaxed)))
+                            .map(|weight| Ok((weight, convert(weight)?)))
+                            .collect::<AuthorResult<Vec<_>>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect::<AuthorResult<Vec<_>>>()
+        })?;
+        for ((key, entry), bytes) in converted.into_iter().flatten() {
+            let meta = WeightMeta { bytes: bytes.len() as u64, encoding, shape: entry.meta.shape.clone() };
+            self.insert_entry(slot.to_owned(), key.clone(), meta, bytes)?;
+        }
+        Ok(self)
+    }
+
+    /// Mount a lazy dense-float (`F32`/`F16`/`Bf16`) cast view of `src_slot` under `dst_slot`.
+    ///
+    /// For every tensor in `src_slot` where `should_cast(&key)` returns `true` and the weight is
+    /// dense float with `encoding != dst_encoding`, the entry in `dst_slot` wraps the underlying
+    /// source in a lazy `EntrySource::CastDense` (unwrapping any prior `CastDense` to avoid
+    /// double rounding) so zero checkpoint bytes are read and zero host RAM is allocated until the
+    /// weight is actually loaded. Non-matching or already-aligned entries are shared zero-copy.
+    /// Supports both `dst_slot == src_slot` (in-place cast) and `dst_slot != src_slot` (zero-RAM
+    /// fallback slots such as `"vae_bf16"`).
+    pub fn mount_cast_slot(
+        &self,
+        dst_slot: impl Into<String>,
+        src_slot: &str,
+        dst_encoding: WeightEncoding,
+        should_cast: impl Fn(&str) -> bool,
+    ) -> AuthorResult<&Self> {
+        let dst_eb = dense_float_elem_bytes(dst_encoding).ok_or_else(|| AuthorError::InvalidOp {
+            op: "CheckpointWeightStore::mount_cast_slot".into(),
+            detail: format!("unsupported dense target encoding {dst_encoding}"),
+        })?;
+        let dst_slot = dst_slot.into();
+        let (affects_adapters, cache) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut keys: BTreeSet<String> = BTreeSet::new();
+            for (s, k) in st.entries.keys().chain(st.overrides.keys()) {
+                if s == src_slot {
+                    keys.insert(k.clone());
+                }
+            }
+            if keys.is_empty() && !st.slots.contains(src_slot) {
+                return Err(AuthorError::UnknownSlot {
+                    slot: src_slot.to_owned(),
+                });
+            }
+            let mut prepared = Vec::with_capacity(keys.len());
+            for key in keys {
+                let Some(entry) = st.get(src_slot, &key).cloned() else {
+                    continue;
+                };
+                let new_entry = if should_cast(&key)
+                    && let Some(cur_eb) = dense_float_elem_bytes(entry.meta.encoding)
+                {
+                    let (raw_source, raw_encoding) = match entry.source {
+                        EntrySource::CastDense {
+                            inner,
+                            src_encoding,
+                            ..
+                        } => (*inner, src_encoding),
+                        other => (other, entry.meta.encoding),
+                    };
+                    let new_bytes = (entry.meta.bytes / cur_eb) * dst_eb;
+                    let mut meta = entry.meta.clone();
+                    meta.encoding = dst_encoding;
+                    meta.bytes = new_bytes;
+                    let source = if raw_encoding == dst_encoding {
+                        raw_source
+                    } else {
+                        EntrySource::CastDense {
+                            inner: Box::new(raw_source),
+                            src_encoding: raw_encoding,
+                            dst_encoding,
+                        }
+                    };
+                    WeightEntry {
+                        meta,
+                        source,
+                        encoded_meta: None,
+                    }
+                } else {
+                    entry
+                };
+                prepared.push((key, new_entry));
+            }
+            st.slots.insert(dst_slot.clone());
+            for (key, entry) in prepared {
+                let k = (dst_slot.clone(), key);
+                st.overrides.remove(&k);
+                st.entries.insert(k, entry);
+            }
+            st.bump_slot_revision(&dst_slot);
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            if !st.adapters.is_empty() {
+                st.recompute_slot_adapter_digests();
+            }
+            let affects = st
+                .adapters
+                .iter()
+                .any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(&dst_slot));
             (affects, Arc::clone(&st.baked_cache))
         };
         if affects_adapters {
@@ -1259,165 +1609,6 @@ impl CheckpointWeightStore {
         Ok(mounted_tensors)
     }
 
-    /// Mount a standalone GGUF v2/v3 file lazily into `slot`, reading ONLY metadata KVs and the
-    /// tensor directory at mount time and loading exact `FileSlice` tensor payloads on demand.
-    ///
-    /// Supports `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_K` tensors (failing loudly with a typed
-    /// error on any unfiltered unsupported GGML tensor type) and returns the extracted
-    /// [`GgufMetadata`] (architecture parameters, tokenizer vocab/merges/chat_template).
-    pub fn mount_gguf_file(
-        &self,
-        slot: impl Into<String>,
-        path: impl AsRef<Path>,
-        opts: GgufMountOptions,
-    ) -> AuthorResult<GgufMetadata> {
-        self.mount_gguf_file_resolving(slot, path, |_| Ok((opts, ())))
-            .map(|(meta, ())| meta)
-    }
-
-    /// Choose aliases and filters from the parsed header before publishing any tensors.
-    /// Return the selected architecture alongside its metadata without rereading the file.
-    pub fn mount_gguf_file_resolving<T>(
-        &self,
-        slot: impl Into<String>,
-        path: impl AsRef<Path>,
-        resolve: impl FnOnce(&GgufMetadata) -> AuthorResult<(GgufMountOptions, T)>,
-    ) -> AuthorResult<(GgufMetadata, T)> {
-        let path = Arc::new(path.as_ref().to_path_buf());
-        let (meta, tensors) = parse_gguf_file(&path)?;
-        let (opts, selected) = resolve(&meta)?;
-        let meta = self.mount_gguf_parsed(slot.into(), path, meta, tensors, opts)?;
-        Ok((meta, selected))
-    }
-
-    /// Mount a separate `mmproj*.gguf` multimodal vision projector file lazily into `slot`
-    /// (used alongside Qwen3-VL / Qwen3.5 GGUF text models), validating that the file carries
-    /// vision projector metadata (`general.architecture == "clip"` or `clip.*` keys) before
-    /// mutating the store.
-    pub fn mount_gguf_mmproj_file(
-        &self,
-        slot: impl Into<String>,
-        path: impl AsRef<Path>,
-        opts: GgufMountOptions,
-    ) -> AuthorResult<GgufMetadata> {
-        let path = Arc::new(path.as_ref().to_path_buf());
-        let (meta, tensors) = parse_gguf_file(&path)?;
-        let is_mmproj = meta.architecture.eq_ignore_ascii_case("clip")
-            || meta.kv.keys().any(|k| k.starts_with("clip."));
-        if !is_mmproj {
-            return Err(AuthorError::InvalidOp {
-                op: format!(
-                    "CheckpointWeightStore::mount_gguf_mmproj_file('{}')",
-                    path.display()
-                ),
-                detail: format!(
-                    "expected mmproj vision GGUF (general.architecture='clip' or clip.* metadata), got architecture='{}'",
-                    meta.architecture
-                ),
-            });
-        }
-        self.mount_gguf_parsed(slot.into(), path, meta, tensors, opts)
-    }
-
-    fn mount_gguf_parsed(
-        &self,
-        slot: String,
-        path: Arc<PathBuf>,
-        meta: GgufMetadata,
-        tensors: Vec<crate::author::gguf::ParsedGgufTensor>,
-        opts: GgufMountOptions,
-    ) -> AuthorResult<GgufMetadata> {
-        let gguf_file = Arc::new(File::open(path.as_ref()).map_err(|e| {
-            AuthorError::InvalidOp {
-                op: format!("CheckpointWeightStore::mount_gguf_file('{}')", path.display()),
-                detail: format!("open GGUF file: {e}"),
-            }
-        })?);
-        let mut prepared = Vec::with_capacity(tensors.len());
-
-        for t in tensors {
-            if let Some(ref filter) = opts.key_filter
-                && !filter(&t.name)
-            {
-                continue;
-            }
-            let mut logical_keys = vec![t.name.clone()];
-            // Always normalize stock `llama.cpp b13235` split temporal patch embedding kernel
-            // names (`v.patch_embd.weight.1` -> `v.patch_embd.1.weight`) at GGUF import.
-            if t.name == "v.patch_embd.weight.1"
-                && !logical_keys.iter().any(|k| k == "v.patch_embd.1.weight")
-            {
-                logical_keys.push("v.patch_embd.1.weight".to_owned());
-            } else if t.name == "v.patch_embd.weight.0"
-                && !logical_keys.iter().any(|k| k == "v.patch_embd.0.weight")
-            {
-                logical_keys.push("v.patch_embd.0.weight".to_owned());
-            }
-            if let Some(ref mapper) = opts.key_map
-                && let Some(mapped) = mapper(&t.name)
-                && !logical_keys.contains(&mapped)
-            {
-                logical_keys.push(mapped);
-            }
-            if let Some(ref filter) = opts.key_filter {
-                logical_keys.retain(|k| filter(k));
-                if logical_keys.is_empty() {
-                    continue;
-                }
-            }
-            if let Some(ref prefix) = opts.key_prefix {
-                for key in &mut logical_keys {
-                    *key = format!("{prefix}{key}");
-                }
-            }
-            let encoding = t.encoding.ok_or_else(|| AuthorError::InvalidOp {
-                op: format!("CheckpointWeightStore::mount_gguf_file('{}')", path.display()),
-                detail: format!(
-                    "tensor '{}': unsupported GGML type {} ({}); supported GGUF encodings are F32, F16, BF16, Q8_0, and Q4_K",
-                    t.name, t.ggml_type_name, t.ggml_type
-                ),
-            })?;
-            let entry = WeightEntry {
-                meta: WeightMeta::new(t.byte_len as u64, encoding).with_shape(t.shape),
-                source: EntrySource::FileSlice {
-                    path: Arc::clone(&path),
-                    file: Arc::clone(&gguf_file),
-                    offset: t.file_offset,
-                    length: t.byte_len,
-                },
-                encoded_meta: None,
-            };
-            for (idx, logical) in logical_keys.into_iter().enumerate() {
-                prepared.push((logical, entry.clone(), idx == 0));
-            }
-        }
-
-        let (affects_adapters, cache) = {
-            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.slots.insert(slot.clone());
-            for (key, entry, overwrite) in prepared {
-                let k = (slot.clone(), key);
-                if overwrite || !st.entries.contains_key(&k) {
-                    st.entries.insert(k, entry);
-                }
-            }
-            st.bump_slot_revision(&slot);
-            self.revision.fetch_add(1, Ordering::AcqRel);
-            if !st.adapters.is_empty() {
-                st.recompute_slot_adapter_digests();
-            }
-            let affects = st
-                .adapters
-                .iter()
-                .any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(&slot));
-            (affects, Arc::clone(&st.baked_cache))
-        };
-        if affects_adapters {
-            cache.invalidate_source(self.source_id);
-        }
-        Ok(meta)
-    }
-
     /// Return the total number of keys registered under `slot`.
     pub fn slot_key_count(&self, slot: &str) -> usize {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -1451,8 +1642,10 @@ impl CheckpointWeightStore {
         bytes: Vec<u8>,
     ) -> AuthorResult<&Self> {
         let meta = WeightMeta::new(bytes.len() as u64, encoding).with_shape(shape);
-        let slot = slot.into();
-        let key = key.into();
+        self.insert_entry(slot.into(), key.into(), meta, bytes)
+    }
+
+    fn insert_entry(&self, slot: String, key: String, meta: WeightMeta, bytes: Vec<u8>) -> AuthorResult<&Self> {
         let (affects_adapters, cache) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.slots.insert(slot.clone());
@@ -1922,12 +2115,22 @@ impl CheckpointWeightStore {
                 out.push(WeightSpan::ZeroPad(p.offset - cursor));
                 cursor = p.offset;
             }
-            if p.widen_to_f32 {
-                let raw_scale =
-                    read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
-                let mut widened = vec![0u8; p.dst_bytes];
-                widen_scale_to_f32(&raw_scale, &p.src_dtype, &mut widened, ctx)?;
-                out.push(WeightSpan::Inline(widened));
+            // Streamed weights come by here in every step, so what is large is put in order by the ring's readers.
+            if let Some(PartChange::ScaleOrder { n, k }) = p.change {
+                let pieces = self.open_checkpoint_spans(checkpoint, &p.location).and_then(|spans| {
+                    let piece = |span| match span {
+                        WeightSpan::FileSlice { file, offset, length } => Some((file, offset, length)),
+                        _ => None,
+                    };
+                    spans.into_iter().map(piece).collect::<Option<Vec<_>>>()
+                });
+                let Some(scales) = pieces.and_then(|pieces| Nvfp4ScaleFile::new(n, k, pieces)) else {
+                    return Ok(None);
+                };
+                out.push(WeightSpan::Nvfp4Scales(Arc::new(scales)));
+            } else if let Some(change) = p.change {
+                let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
+                out.push(WeightSpan::Inline(p.changed(change, &raw, ctx)?));
             } else {
                 let Some(spans) = self.open_checkpoint_spans(checkpoint, &p.location) else {
                     return Ok(None);
@@ -2093,11 +2296,12 @@ impl<'a> RowTable<'a> {
             }
             EntrySource::RawLocation { checkpoint, location } => (checkpoint, location),
             EntrySource::PackedEncoded { checkpoint, parts, .. }
-                if parts.len() == 1 && parts[0].offset == 0 && !parts[0].widen_to_f32 =>
+                if parts.len() == 1 && parts[0].offset == 0 && parts[0].change.is_none() =>
             {
                 (checkpoint, &parts[0].location)
             }
             EntrySource::PackedEncoded { .. } => return Err(table.refused("is packed from several tensors".into())),
+            EntrySource::CastDense { .. } => return Err(table.refused("is a lazy dense-cast view".into())),
         };
         let mut at = 0;
         for span in checkpoint.header().spans(location) {
@@ -2209,6 +2413,11 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
 }
 
 impl WeightByteSource for CheckpointWeightStore {
+    fn give_ram(&self, bytes: u64) -> u64 {
+        let cache = Arc::clone(&self.state.read().unwrap_or_else(|e| e.into_inner()).baked_cache);
+        cache.give_ram(bytes)
+    }
+
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
         !encoding.is_dense()
     }
@@ -2703,7 +2912,7 @@ fn build_checkpoint_entry(
                 return Ok(Some((main, Vec::new())));
             }
             let (w_enc, allowed): (_, &[&str]) = match layout {
-                ExecLayout::Int8ConvRot => {
+                ExecLayout::Int8ConvRot | ExecLayout::W4a8ConvRot => {
                     if encoding
                         .params
                         .get("rotation_size")
@@ -2711,10 +2920,13 @@ fn build_checkpoint_entry(
                         != Some(INT8_ROTATION)
                     {
                         return Err(refuse(format!(
-                            "int8.convrot requires rotation_size={INT8_ROTATION}"
+                            "{} requires rotation_size={INT8_ROTATION}", encoding.scheme
                         )));
                     }
-                    (WeightEncoding::Int8, &["weight", "scale"])
+                    match layout {
+                        ExecLayout::W4a8ConvRot => (WeightEncoding::W4a8, &["weight", "group_scale", "scale", "codebook"]),
+                        _ => (WeightEncoding::Int8, &["weight", "scale"]),
+                    }
                 }
                 ExecLayout::Fp8Rowwise => {
                     if t.part("weight")
@@ -2794,16 +3006,19 @@ fn plan_packed_parts(
         let p = t
             .part(part.role)
             .ok_or_else(|| refuse(format!("missing encoded part '{}'", part.role)))?;
-        let widen_to_f32 = matches!(
-            (w_enc, part.role),
-            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale")
-                | (WeightEncoding::NvFp4, "scale_2")
-        );
+        let change = match (w_enc, part.role) {
+            (WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::W4a8, "scale") | (WeightEncoding::NvFp4, "scale_2") => {
+                Some(PartChange::WidenToF32)
+            }
+            (WeightEncoding::NvFp4, "scale") => Some(PartChange::ScaleOrder { n, k }),
+            (WeightEncoding::W4a8, "codebook") => Some(PartChange::Ascending),
+            _ => None,
+        };
         out.push(PackedPartPlan {
             role: part.role,
             location: p.at(),
             src_dtype: p.dtype.clone(),
-            widen_to_f32,
+            change,
             offset: usize::try_from(part.offset)
                 .map_err(|_| refuse("offset exceeds usize".into()))?,
             dst_bytes: usize::try_from(part.bytes)
@@ -2984,6 +3199,13 @@ fn collect_op_weights<'a>(
                 out.push((b, vec![*out_channels]));
             }
         }
+        OpKind::CausalConv3d { in_channels, out_channels, kernel: [kt, kh, kw], norm, weight, bias, .. } => {
+            if let Some(norm) = norm {
+                out.extend([&norm.weight, &norm.bias].map(|w| (w, vec![*in_channels])));
+            }
+            out.push((weight, vec![*out_channels, *in_channels, *kt, *kh, *kw]));
+            out.extend(bias.iter().map(|b| (b, vec![*out_channels])));
+        }
         OpKind::Conv1d {
             in_channels,
             out_channels,
@@ -3156,6 +3378,7 @@ pub fn derive_manifest_from_graphs(
             WeightEncoding::Int8 => (DType::Bf16, QuantLane::Int8ConvRot),
             WeightEncoding::Fp8 => (DType::Bf16, QuantLane::Fp8Rowwise),
             WeightEncoding::NvFp4 => (DType::Bf16, QuantLane::Nvfp4),
+            WeightEncoding::W4a8 => (DType::Bf16, QuantLane::W4A8ConvRot),
             _ => (DType::Bf16, QuantLane::Bf16),
         };
         let logical_bytes = shape_v
@@ -3461,6 +3684,28 @@ mod tests {
         }
     }
 
+    /// A weight stays merged when a LoRA for others joins, so the next process has to merge it the same.
+    #[test]
+    fn a_lora_for_other_weights_changes_nothing_in_this_one() {
+        let (rows, cols) = (4usize, 256usize);
+        let wave = |step: usize, size: f32| (0..rows * cols).map(|i| ((i * step % 97) as f32 / 97.0 - 0.5) * size).collect::<Vec<f32>>();
+        let first = rank_one("first", "proj", &wave(7, 0.1)[..cols], &wave(5, 0.1)[..rows], None);
+        let other = rank_one("other", "text.proj", &[1.0], &[1.0], None);
+        let both = Arc::new(LoraSet::clone(&first).with_adapter(other.adapters()[0].clone()));
+        let base = crate::exec::adapter_cache::encode_int8_convrot_packed(&wave(31, 1.0), rows, cols).unwrap();
+        let merged = |set: Option<&Arc<LoraSet>>| {
+            let src = CheckpointWeightStore::new();
+            src.insert_bytes("model", "proj.weight", [rows, cols], WeightEncoding::Int8, base.clone()).unwrap();
+            if let Some(set) = set {
+                src.set_adapters(Arc::clone(set)).unwrap();
+            }
+            src.load_weight_bytes("model", "proj.weight").unwrap()
+        };
+        assert_eq!(merged(Some(&first)), merged(Some(&both)));
+        assert_ne!(merged(Some(&first)), base);
+        assert_eq!(merged(None), base);
+    }
+
     #[test]
     fn a_merge_that_ends_after_the_lora_changed_does_not_reach_later_runs() {
         let src = CheckpointWeightStore::new();
@@ -3664,8 +3909,8 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_mount_accepts_canonical_packed_encodings_and_refuses_w4a8_svdq_plain_quant() {
-        // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4; refuse w4a8.convrot, svdq.nvfp4,
+    fn checkpoint_mount_accepts_canonical_packed_encodings_and_refuses_svdq_plain_quant() {
+        // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4, w4a8.convrot; refuse svdq.nvfp4,
         // and unencoded plain F8_E4M3 / I8 tensors.
         use tensorfs::format::{
             ALIGN, Body as TBody, Component, ComponentV2, Encoding, GROUP_PINNED_SHARED,
@@ -3771,21 +4016,31 @@ mod tests {
             WeightEncoding::NvFp4
         );
 
-        // 2. Refused: w4a8.convrot, svdq.nvfp4, plain Body::Data F8_E4M3, plain Body::Data I8.
-        let w4a8_ck = mk_ck(vec![TTensor {
-            key: "bad.weight".into(),
+        let w4a8_ck = |with_levels: bool| mk_ck(vec![TTensor {
+            key: "d.weight".into(),
             dtype: CozyDtype::BF16,
             shape: vec![4, 256],
             body: TBody::Encoded {
                 encoding: Encoding::w4a8_convrot(256),
-                parts: vec![
+                parts: [
                     mk_part("weight", CozyDtype::I8, &[4, 128], 0),
                     mk_part("group_scale", CozyDtype::F8_E4M3, &[4, 16], ALIGN),
                     mk_part("scale", CozyDtype::F32, &[4], 2 * ALIGN),
-                ],
+                    mk_part("codebook", CozyDtype::F32, &[16], 3 * ALIGN),
+                ][..if with_levels { 4 } else { 3 }]
+                    .to_vec(),
             },
         }]);
-        assert!(CheckpointWeightStore::from_checkpoint("model", w4a8_ck, "model").is_err());
+        let mounted = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(true), "model").unwrap();
+        let meta = mounted.resolve("model", "d.weight").unwrap();
+        assert_eq!((meta.encoding, meta.bytes), (WeightEncoding::W4a8, 512 + 256 + 256 + 256));
+        // This file is all zeros, so its levels don't ascend.
+        let unread = mounted.load_weight_bytes_for_ref(&WeightRef::new("model", "d.weight", meta.bytes, meta.encoding)).unwrap_err().to_string();
+        assert!(unread.contains("ascend"), "{unread}");
+        let refused = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(false), "model").err().unwrap().to_string();
+        assert!(refused.contains("codebook"), "{refused}");
+
+        // 2. Refused: svdq.nvfp4, plain Body::Data F8_E4M3, plain Body::Data I8.
 
         let svdq_ck = mk_ck(vec![TTensor {
             key: "bad.weight".into(),
@@ -4585,6 +4840,8 @@ mod tests {
         for row in 1..n {
             base_w[row * k] = 0.0625;
         }
+        // NVFP4 keeps the scale of the whole weight: no merged value gets larger than the weight's largest was.
+        base_w[(n - 1) * k + 2] = 1.0;
         let mut down_pos = vec![0.0_f32; k];
         down_pos[1] = 1.0;
         let mut down_neg = vec![0.0_f32; k];
@@ -4702,5 +4959,60 @@ mod tests {
             );
             assert_eq!(store.adapter_digest(), digest_both);
         }
+    }
+
+    #[test]
+    fn mount_cast_slot_lazily_casts_without_double_rounding_and_preserves_filtered_keys() {
+        let store = CheckpointWeightStore::new();
+        // `1.0009765625` is representable exactly in F16 (`1 + 2^-10`), whereas BF16 rounds it to `1.0`.
+        // `100_000.0` overflows F16 to `+Inf` (> 65504), whereas BF16 represents it cleanly!
+        let vals = [1.0009765625_f32, -2.5, 100_000.0, 0.125];
+        store.insert_f32("vae", "decoder.conv_in.weight", [4], &vals).unwrap();
+        store.insert_f32("vae", "bn.running_mean", [4], &vals).unwrap();
+
+        // A slot converted once keeps its weights, and gives a view made before it the checkpoint's own.
+        let kept = CheckpointWeightStore::new();
+        kept.insert_f32("vae", "decoder.conv_in.weight", [2, 2], &vals).unwrap();
+        kept.insert_f32("vae", "bn.running_mean", [4], &vals).unwrap();
+        kept.mount_cast_slot("vae_bf16", "vae", WeightEncoding::Bf16, |k| !k.starts_with("bn.")).unwrap();
+        kept.convert_slot("vae", WeightEncoding::F16, |k| !k.starts_with("bn.")).unwrap();
+        let converted = kept.resolve("vae", "decoder.conv_in.weight").unwrap();
+        assert_eq!((converted.encoding, converted.bytes, converted.shape), (WeightEncoding::F16, 8, Some(vec![2, 2])));
+        assert_eq!(kept.read_f32("vae", "decoder.conv_in.weight").unwrap()[0], vals[0]);
+        assert_eq!(kept.resolve("vae", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(kept.read_f32("vae_bf16", "decoder.conv_in.weight").unwrap()[2], 99_840.0);
+        assert!(kept.convert_slot("other", WeightEncoding::F16, |_| true).is_err());
+
+        // Cast primary slot in-place F32 -> F16 (excluding `bn.*`), then build BF16 fallback from it.
+        // Because `mount_cast_slot` unwraps `CastDense`, the BF16 fallback casts directly from raw F32
+        // and recovers `100_000.0` cleanly instead of seeing F16's `+Inf`!
+        store
+            .mount_cast_slot("vae", "vae", WeightEncoding::F16, |k| !k.starts_with("bn."))
+            .unwrap();
+        store
+            .mount_cast_slot("vae_bf16", "vae", WeightEncoding::Bf16, |k| !k.starts_with("bn."))
+            .unwrap();
+
+        let f16_meta = store.resolve("vae", "decoder.conv_in.weight").unwrap();
+        assert_eq!(f16_meta.encoding, WeightEncoding::F16);
+        assert_eq!(f16_meta.bytes, 8);
+        let f16_vals = store.read_f32("vae", "decoder.conv_in.weight").unwrap();
+        assert_eq!(f16_vals[0], 1.0009765625_f32);
+        assert!(f16_vals[2].is_infinite(), "100_000 overflows F16");
+
+        let bf16_meta = store.resolve("vae_bf16", "decoder.conv_in.weight").unwrap();
+        assert_eq!(bf16_meta.encoding, WeightEncoding::Bf16);
+        assert_eq!(bf16_meta.bytes, 8);
+        let bf16_vals = store.read_f32("vae_bf16", "decoder.conv_in.weight").unwrap();
+        assert!(
+            bf16_vals[2].is_finite() && (bf16_vals[2] - 100_000.0).abs() <= 512.0,
+            "BF16 fallback must unwrap CastDense to original F32 (got {})",
+            bf16_vals[2]
+        );
+
+        // Excluded `bn.*` stays F32 in both slots.
+        assert_eq!(store.resolve("vae", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(store.resolve("vae_bf16", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(store.read_f32("vae_bf16", "bn.running_mean").unwrap(), vals);
     }
 }

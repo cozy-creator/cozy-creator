@@ -156,6 +156,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let super::folder::NodeSnapshot { written, heads, seq, lock, walk, .. } = folder.node_snapshot()?;
     let lock = Lock { pending: walk.pending.clone(), walk: walk.walk.clone(), ..Lock::clone(&lock) };
     let etags: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.etag())).collect();
+    let box_ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect();
     let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
     let doc = Doc::of(folder, &written, &lock)?;
     let heads = (*heads).clone();
@@ -199,6 +200,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                         || prev.stand[i] != stand[i]
                         || prev.lock.asset(&doc.assets[i].name) != lock.asset(&doc.assets[i].name)
                         || prev.rows[i].etag.as_deref() != etags.get(&name_key(&doc.assets[i].name)).map(String::as_str)
+                        || prev.rows[i].id != box_ids.get(&name_key(&doc.assets[i].name)).map(String::as_str).unwrap_or("")
                         || lock.asset(&doc.assets[i].name).is_some_and(|held| held.versions.iter().any(|v| !v.clips.is_empty()))
                     {
                         return true;
@@ -236,6 +238,9 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                 prev.rows[i].clone()
             } else {
                 let mut row = row(&reading, i);
+                if row.id.is_empty() {
+                    row.id = box_ids.get(&name_key(&row.name)).cloned().unwrap_or_default();
+                }
                 row.etag = etags.get(&name_key(&row.name)).cloned();
                 row
             };
@@ -297,8 +302,9 @@ impl Model {
     pub(super) fn state(&self, project: &Project, assets: bool) -> ProjectState {
         let mut state = self.head.clone();
         // As it is this moment: it moves no revision, so the model worked out once per revision can't hold it (cl-837).
+        let unsaid = project.unsaid.lock().expect("unsaid lock").as_deref().map(super::lock_unsaid);
         let refused = project.folder.refusal().map(|error| format!("{} {}", error.message, error.remedy.as_deref().unwrap_or_default()));
-        if let Some(why) = refused.or_else(|| project.folder.unsaved().map(|why| super::not_saved(&why))) {
+        if let Some(why) = unsaid.or(refused).or_else(|| project.folder.unsaved().map(|why| super::not_saved(&why))) {
             state.warnings.insert(0, api::calcifer::project::Warning::of_project(why));
         }
         state.busy = *project.walking.lock().expect("walking lock");

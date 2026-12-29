@@ -5,19 +5,14 @@ name: _build-kernels
 #   platform_set: 'linux-x86_64' (rc-dev fast path) | 'all' (cozy-publish: Linux x86_64/aarch64 + Windows x86_64 + macOS aarch64)
 #   sha:          exact commit SHA to checkout
 #
-# Content addressing & zero-rebuild cache:
-#   - Computes `kernel_input_hash` via `scripts/kernel-input-hash.sh` and `schema_hash` via
-#     `strassen-kernels-codegen --print-hash`.
-#   - Checks immutable GitHub prerelease `kernel-blobs-<hash12>` (`--prerelease --latest=false`).
-#   - Verifies Sigstore attestation on `KERNEL-PINS-<hash12>.toml` and checks whether every required
-#     `(target, sm)` entry for `platform_set` is already cached with matching `schema_hash`.
-#   - On HIT: uploads `kernel-pins.toml` artifact directly from `plan` and skips ALL CUDA/Metal jobs.
-#   - On MISS / partial hit (e.g. `linux-x86_64` already cached from `rc-dev`, `cozy-publish` needs
-#     `all`): builds ONLY missing `(target, sm)` blobs (per-SM sidecars, Metal library, and each CUDA
-#     target's `cuda-runtime` bundle of pinned CUDA/cuBLAS/NVRTC/cuDNN libraries), uploads immutable blobs to
-#     `kernel-blobs-<hash12>`, merges + attests `KERNEL-PINS-<hash12>.toml`, and uploads the
-#     `kernel-pins.toml` artifact for callers to bake into `cozy` via `COZY_KERNEL_PINS_FILE`
-#     under code-driven strictness (`dist` / `cozy` release default or `strict-kernel-pins*`).
+# The kernels lie in the release whose program names them: `release` is `rc-<x.y.z>` for the RC's test builds and `v<x.y.z>` for a version, which
+# is a draft until cozy-publish.yaml has put the program beside them. scripts/ci/kernel-release.sh does the work:
+#   - It names kernels by the hash of what they're made from (scripts/kernel-input-hash.sh) and looks for them in `release`, the RCs' releases and the versions'.
+#   - What another release holds is copied as it is. Only what none holds is built.
+#   - `KERNEL-PINS-<hash12>.toml` lists the release's files with checksums and addresses. It is signed here, and goes up last.
+#   - Callers get it as the artifact `kernel-pins.toml` and build it into `cozy` (`COZY_KERNEL_PINS_FILE`, `strict-kernel-pins*`).
+# Without a `release`, as in a dry run, nothing is put anywhere if one holds everything already.
+# rc-dev's runs are only ended by hand while no job with "kernel blobs" in its name goes: keep that name.
 on:
   workflow_call:
     inputs:
@@ -26,6 +21,11 @@ on:
         type: string
         required: false
         default: linux-x86_64
+      release:
+        description: "The release the kernels are for: rc-<x.y.z> or v<x.y.z>. Empty: any that holds them"
+        type: string
+        required: false
+        default: ''
       sha:
         description: "Exact commit SHA to checkout"
         type: string
@@ -46,6 +46,11 @@ on:
           - linux-x86_64
           - all
         default: all
+      release:
+        description: "The release the kernels are for (default: any that holds them, else the newest RC's)"
+        type: string
+        required: false
+        default: ''
       sha:
         description: "Exact commit SHA to checkout (defaults to workflow ref HEAD)"
         type: string
@@ -61,12 +66,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: read
+      # Only who may write sees a draft.
+      contents: write
       actions: read
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
       kernel_input_hash: ${{ steps.plan.outputs.kernel_input_hash }}
       hash12: ${{ steps.plan.outputs.hash12 }}
+      release: ${{ steps.plan.outputs.release }}
       schema_hash: ${{ steps.plan.outputs.schema_hash }}
       abi_version: ${{ steps.plan.outputs.abi_version }}
       pins_artifact_name: ${{ steps.plan.outputs.pins_artifact_name }}
@@ -89,6 +96,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       PLATFORM_SET: ${{ inputs.platform_set }}
+      RELEASE: ${{ inputs.release }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -96,7 +104,7 @@ jobs:
           persist-credentials: false
 
       - id: plan
-        name: Compute kernel input hash, check immutable blob release, and plan missing targets
+        name: Look for this commit's kernels in the releases, and plan what's missing
         shell: bash
         run: |
           set -euo pipefail
@@ -147,7 +155,6 @@ jobs:
             exit 1
           fi
           hash12="${kernel_input_hash:0:12}"
-          release_tag="kernel-blobs-${hash12}"
           pins_artifact_name="kernel-pins-${hash12}-${PLATFORM_SET}"
 
           schema_hash="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-hash)"
@@ -166,85 +173,9 @@ jobs:
           llama_cpp_ref="$(upstream_ref pins.llama_cpp)"
           kernel_repos_hash="$(cat crates/strassen-kernels/UPSTREAM-PINS.toml crates/strassen-kernels/TOOLCHAIN-PINS.toml | sha256sum | cut -c1-16)"
 
-          verify_pins_attestation() {
-            local file="$1" bundle="$2"
-            local verify_json source_ref signer_uri trusted_ref_re
-            trusted_ref_re='^refs/(heads/(master|rc/[0-9]+\.[0-9]+\.[0-9]+)|tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'
-            verify_json="$(gh attestation verify "$file" \
-              --repo "$GITHUB_REPOSITORY" \
-              --bundle "$bundle" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml" \
-              --deny-self-hosted-runners \
-              --format json 2>/dev/null)" || return 1
-            source_ref="$(jq -r '.[0].verificationResult.signature.certificate.sourceRepositoryRef // ""' <<< "$verify_json")"
-            signer_uri="$(jq -r '.[0].verificationResult.signature.certificate.buildSignerURI // ""' <<< "$verify_json")"
-            if [[ ! "$source_ref" =~ $trusted_ref_re ]]; then
-              echo "::warning::untrusted attestation sourceRepositoryRef '${source_ref:-<empty>}' for $file"
-              return 1
-            fi
-            if [ "$signer_uri" != "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml@${source_ref}" ]; then
-              echo "::warning::unexpected attestation buildSignerURI '${signer_uri:-<empty>}' for $file"
-              return 1
-            fi
-            gh attestation verify "$file" \
-              --repo "$GITHUB_REPOSITORY" \
-              --bundle "$bundle" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml" \
-              --source-ref "$source_ref" \
-              --deny-self-hosted-runners >/dev/null
-          }
-
-          verified_pins="none"
-          mkdir -p cached cached_blobs out
-          release_json="$(gh release view "$release_tag" -R "$GITHUB_REPOSITORY" --json isDraft,assets 2>/dev/null || true)"
-          if [ -n "$release_json" ] && [ "$(jq -r '.isDraft' <<< "$release_json")" != "true" ]; then
-            held_assets="$(jq -r '.assets[].name' <<< "$release_json")"
-            pins_file="KERNEL-PINS-${hash12}.toml"
-            bundle_file="${pins_file}.sigstore.jsonl"
-            if grep -qxF "$pins_file" <<< "$held_assets" && grep -qxF "$bundle_file" <<< "$held_assets"; then
-              gh release download "$release_tag" -R "$GITHUB_REPOSITORY" \
-                -p "$pins_file" -p "$bundle_file" -D cached --clobber
-              if verify_pins_attestation "cached/$pins_file" "cached/$bundle_file"; then
-                # Verify every cached blob exists on the release AND matches its attested SHA-256.
-                assets_ok="true"
-                while IFS=$'\t' read -r listed_asset expected_sha; do
-                  [ -n "$listed_asset" ] || continue
-                  if ! grep -qxF "$listed_asset" <<< "$held_assets"; then
-                    echo "::warning::attested $pins_file references missing release asset '$listed_asset'; ignoring cached manifest"
-                    assets_ok="false"
-                    break
-                  fi
-                  gh release download "$release_tag" -R "$GITHUB_REPOSITORY" \
-                    -p "$listed_asset" -D cached_blobs --clobber
-                  actual_sha="$(sha256sum "cached_blobs/$listed_asset" | awk '{print tolower($1)}')"
-                  rm -f "cached_blobs/$listed_asset"
-                  if [ "$actual_sha" != "${expected_sha,,}" ]; then
-                    echo "::warning::cached blob $release_tag/$listed_asset sha256=$actual_sha != attested ${expected_sha,,}; treating as cache miss"
-                    assets_ok="false"
-                    break
-                  fi
-                done < <(awk '
-                  function flush_block() {
-                    if (a != "" && d != "") print a "\t" tolower(d)
-                  }
-                  /^\[\[pin\]\]/ { flush_block(); a=""; d=""; next }
-                  /^asset_name = "/ { sub(/^asset_name = "/, ""); sub(/"$/, ""); a=$0; next }
-                  /^sha256 = "/ { sub(/^sha256 = "/, ""); sub(/"$/, ""); d=$0; next }
-                  END { flush_block() }
-                ' "cached/$pins_file")
-                if [ "$assets_ok" = "true" ]; then
-                  verified_pins="cached/$pins_file"
-                fi
-              else
-                echo "::warning::Sigstore attestation verification failed for $release_tag/$pins_file; treating as cache miss"
-              fi
-            fi
-          fi
-
-          missing_tsv="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
-            --missing-pins "$verified_pins" \
-            --platform-set "$PLATFORM_SET" \
-            --expected-input-hash "$kernel_input_hash")"
+          scripts/ci/kernel-release.sh plan "$RELEASE" "$PLATFORM_SET" out
+          release="$(cat out/release)"
+          missing_tsv="$(cat out/missing.tsv)"
 
           cache_hit="false"
           need_linux="false"
@@ -255,14 +186,9 @@ jobs:
           windows_matrix='[]'
           cuda_runtime_matrix='{"include":[]}'
 
-          if [ -z "$missing_tsv" ] && [ "$verified_pins" != "none" ]; then
-            cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
-              --check-pins "$verified_pins" \
-              --platform-set "$PLATFORM_SET" \
-              --expected-input-hash "$kernel_input_hash"
-            cp "$verified_pins" out/kernel-pins.toml
+          if [ "$(cat out/complete)" = "true" ]; then
             cache_hit="true"
-          else
+          elif [ -n "$missing_tsv" ]; then
             linux_rows=""
             win_rows=""
             runtime_rows=""
@@ -312,6 +238,7 @@ jobs:
             echo "sha=$sha"
             echo "kernel_input_hash=$kernel_input_hash"
             echo "hash12=$hash12"
+            echo "release=$release"
             echo "schema_hash=$schema_hash"
             echo "abi_version=$abi_version"
             echo "pins_artifact_name=$pins_artifact_name"
@@ -335,7 +262,7 @@ jobs:
 
           {
             echo "### Kernel Pins Plan (\`platform_set=$PLATFORM_SET\`)"
-            echo "- \`kernel_input_hash\`: \`$kernel_input_hash\` (\`$release_tag\`)"
+            echo "- \`kernel_input_hash\`: \`$kernel_input_hash\` (\`$release\`)"
             echo "- \`schema_hash\`: \`$schema_hash\` (ABI \`v$abi_version\`)"
             echo "- \`cache_hit\`: \`$cache_hit\` (linux=\`$need_linux\`, windows=\`$need_windows\`, macos=\`$need_macos\`, cuda_runtime=\`$need_cuda_runtime\`)"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -931,10 +858,11 @@ jobs:
     needs: [plan, build-linux, build-windows, build-macos, build-cuda-runtime]
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cache_hit != 'true' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-cuda-runtime.result == 'success' || needs.build-cuda-runtime.result == 'skipped') }}
     concurrency:
-      group: kernel-blobs-${{ needs.plan.outputs.hash12 }}
+      group: kernel-blobs-${{ needs.plan.outputs.release }}-${{ needs.plan.outputs.hash12 }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # 3.4 GB for all systems, and GitHub takes 1.5 to 20 MB a second.
+    timeout-minutes: 120
     permissions:
       contents: write
       attestations: write
@@ -943,8 +871,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       PLATFORM_SET: ${{ inputs.platform_set }}
-      KERNEL_INPUT_HASH: ${{ needs.plan.outputs.kernel_input_hash }}
-      HASH12: ${{ needs.plan.outputs.hash12 }}
+      RELEASE: ${{ needs.plan.outputs.release }}
       SHA: ${{ needs.plan.outputs.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -959,203 +886,24 @@ jobs:
           path: units
           merge-multiple: false
 
-      - id: prepare_pins
-        name: Verify built kernel blobs and assemble KERNEL-PINS manifest before upload
-        shell: bash
+      - name: List what the release will hold
         run: |
-          set -euo pipefail
-          release_tag="kernel-blobs-${HASH12}"
-          pins_file="KERNEL-PINS-${HASH12}.toml"
-          bundle_file="${pins_file}.sigstore.jsonl"
-          base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${release_tag}"
-
-          verify_pins_attestation() {
-            local file="$1" bundle="$2"
-            local verify_json source_ref signer_uri trusted_ref_re
-            trusted_ref_re='^refs/(heads/(master|rc/[0-9]+\.[0-9]+\.[0-9]+)|tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'
-            verify_json="$(gh attestation verify "$file" \
-              --repo "$GITHUB_REPOSITORY" \
-              --bundle "$bundle" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml" \
-              --deny-self-hosted-runners \
-              --format json)"
-            source_ref="$(jq -r '.[0].verificationResult.signature.certificate.sourceRepositoryRef // ""' <<< "$verify_json")"
-            signer_uri="$(jq -r '.[0].verificationResult.signature.certificate.buildSignerURI // ""' <<< "$verify_json")"
-            if [[ ! "$source_ref" =~ $trusted_ref_re ]]; then
-              echo "::error::untrusted base attestation sourceRepositoryRef '${source_ref:-<empty>}' for $file"
-              exit 1
-            fi
-            if [ "$signer_uri" != "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml@${source_ref}" ]; then
-              echo "::error::unexpected base attestation buildSignerURI '${signer_uri:-<empty>}' for $file"
-              exit 1
-            fi
-            gh attestation verify "$file" \
-              --repo "$GITHUB_REPOSITORY" \
-              --bundle "$bundle" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/_build-kernels.yaml" \
-              --source-ref "$source_ref" \
-              --deny-self-hosted-runners >/dev/null
-          }
-
-          release_json="$(gh release view "$release_tag" -R "$GITHUB_REPOSITORY" --json isDraft,assets 2>/dev/null || true)"
-          release_exists="false"
-          is_draft="false"
-          held_assets=""
-          if [ -n "$release_json" ]; then
-            release_exists="true"
-            is_draft="$(jq -r '.isDraft' <<< "$release_json")"
-            held_assets="$(jq -r '.assets[].name' <<< "$release_json")"
-          fi
-
-          # If a published release already holds an attested KERNEL-PINS manifest (e.g. linux-x86_64
-          # published earlier by rc-dev and now extended to all by cozy-publish), verify and use as base.
-          # Draft releases from an interrupted initial publish are treated as empty staging.
-          mkdir -p base out verify_existing
-          : > out/upload_files.list
-          : > out/clobber_files.list
-          base_args=()
-          if [ "$is_draft" != "true" ] && grep -qxF "$pins_file" <<< "$held_assets"; then
-            if ! grep -qxF "$bundle_file" <<< "$held_assets"; then
-              echo "::error::published release $release_tag has $pins_file without Sigstore bundle $bundle_file"
-              exit 1
-            fi
-            gh release download "$release_tag" -R "$GITHUB_REPOSITORY" \
-              -p "$pins_file" -p "$bundle_file" -D base --clobber
-            verify_pins_attestation "base/$pins_file" "base/$bundle_file"
-            base_input_hash="$(awk -F'"' '/^kernel_input_hash = "/ { print $2; exit }' "base/$pins_file")"
-            if [ "$base_input_hash" != "$KERNEL_INPUT_HASH" ]; then
-              echo "::error::attested base $pins_file kernel_input_hash=$base_input_hash != expected $KERNEL_INPUT_HASH"
-              exit 1
-            fi
-            base_args=(--base "base/$pins_file")
-          fi
-
-          add_args=()
-          shopt -s nullglob
-          for unit_dir in units/kernel-unit-*; do
-            [ -d "$unit_dir" ] || continue
-            [ -f "$unit_dir/pin.meta" ] || { echo "::error::missing $unit_dir/pin.meta"; exit 1; }
-            IFS='|' read -r target os arch sm local_name asset_name digest < "$unit_dir/pin.meta"
-            asset_path="$unit_dir/$asset_name"
-            [ -f "$asset_path" ] || { echo "::error::missing built blob $asset_path"; exit 1; }
-            (cd "$unit_dir" && sha256sum --check --strict "${asset_name}.sha256")
-            actual_sha="$(sha256sum "$asset_path" | awk '{print tolower($1)}')"
-            if [ "$actual_sha" != "$digest" ]; then
-              echo "::error::digest mismatch for $asset_name: $actual_sha != $digest"
-              exit 1
-            fi
-
-            attested_sha=""
-            if [ -f "base/$pins_file" ]; then
-              attested_sha="$(awk -v want_target="$target" -v want_sm="$sm" -v want_asset="$asset_name" '
-                function flush_block() {
-                  if (t == want_target && s == want_sm && a == want_asset && d != "") {
-                    print tolower(d)
-                  }
-                }
-                /^\[\[pin\]\]/ { flush_block(); t=""; s=""; a=""; d=""; next }
-                /^target = "/ { sub(/^target = "/, ""); sub(/"$/, ""); t=$0; next }
-                /^sm = "/ { sub(/^sm = "/, ""); sub(/"$/, ""); s=$0; next }
-                /^asset_name = "/ { sub(/^asset_name = "/, ""); sub(/"$/, ""); a=$0; next }
-                /^sha256 = "/ { sub(/^sha256 = "/, ""); sub(/"$/, ""); d=$0; next }
-                END { flush_block() }
-              ' "base/$pins_file" | head -n 1)"
-            fi
-
-            if grep -qxF "$asset_name" <<< "$held_assets"; then
-              if [ -n "$attested_sha" ]; then
-                # Already published and Sigstore-attested: never clobber; verify bytes match attested pin.
-                gh release download "$release_tag" -R "$GITHUB_REPOSITORY" -p "$asset_name" -D verify_existing --clobber
-                existing_sha="$(sha256sum "verify_existing/$asset_name" | awk '{print tolower($1)}')"
-                rm -f "verify_existing/$asset_name"
-                if [ "$existing_sha" != "$attested_sha" ]; then
-                  echo "::error::attested release blob $release_tag/$asset_name sha256=$existing_sha != attested $attested_sha"
-                  exit 1
-                fi
-                echo "Reusing independently attested immutable blob $release_tag/$asset_name (sha256=$existing_sha)"
-                digest="$existing_sha"
-              else
-                # Unattested orphan asset from an interrupted draft or partial publish: safe to replace.
-                echo "::warning::replacing unattested orphan asset $release_tag/$asset_name from an incomplete prior publish"
-                printf '%s\n' "$asset_path" >> out/clobber_files.list
-              fi
-            else
-              printf '%s\n' "$asset_path" >> out/upload_files.list
-            fi
-
-            add_args+=(--add "${target}|${os}|${arch}|${sm}|${local_name}|${asset_name}|${digest}|${base_url}/${asset_name}")
-          done
-
-          cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
-            --merge-pins \
-            --input-hash "$KERNEL_INPUT_HASH" \
-            --out "out/${pins_file}" \
-            "${base_args[@]}" \
-            "${add_args[@]}"
-
-          cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
-            --check-pins "out/${pins_file}" \
-            --platform-set "$PLATFORM_SET" \
-            --expected-input-hash "$KERNEL_INPUT_HASH"
-
-          cp "out/${pins_file}" out/kernel-pins.toml
-          cat "out/${pins_file}"
-          {
-            echo "release_exists=$release_exists"
-            echo "is_draft=$is_draft"
-          } >> "$GITHUB_OUTPUT"
+          mkdir -p units
+          scripts/ci/kernel-release.sh plan "$RELEASE" "$PLATFORM_SET" out units
+          [ ! -s out/missing.tsv ] || { echo "::error::still missing:"; cat out/missing.tsv; exit 1; }
+          cp out/kernel-pins.toml "out/KERNEL-PINS-${{ needs.plan.outputs.hash12 }}.toml"
+          cat out/kernel-pins.toml
 
       - id: attest_pins
-        name: Attest KERNEL-PINS manifest (before uploading blobs)
+        name: Sign the list
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: out/KERNEL-PINS-${{ needs.plan.outputs.hash12 }}.toml
 
-      - name: Upload kernel blobs, attested KERNEL-PINS manifest, and publish release atomically
-        shell: bash
+      - name: Put the kernels into the release, the signed list last
         env:
           BUNDLE: ${{ steps.attest_pins.outputs.bundle-path }}
-          RELEASE_EXISTS: ${{ steps.prepare_pins.outputs.release_exists }}
-          IS_DRAFT: ${{ steps.prepare_pins.outputs.is_draft }}
-        run: |
-          set -euo pipefail
-          release_tag="kernel-blobs-${HASH12}"
-          pins_file="KERNEL-PINS-${HASH12}.toml"
-          bundle_file="${pins_file}.sigstore.jsonl"
-          [ -n "$BUNDLE" ] && [ -f "$BUNDLE" ] || { echo "::error::missing KERNEL-PINS attestation bundle"; exit 1; }
-          jq -c . "$BUNDLE" > "out/${bundle_file}"
-
-          needs_publish="false"
-          if [ "$RELEASE_EXISTS" != "true" ]; then
-            gh release create "$release_tag" -R "$GITHUB_REPOSITORY" \
-              --target "$SHA" \
-              --draft \
-              --prerelease \
-              --latest=false \
-              --title "Immutable kernel blobs ${HASH12}" \
-              --notes "Content-addressed CUDA/Metal kernel sidecars and CUDA runtime bundles for kernel_input_hash=${KERNEL_INPUT_HASH} (cr-404)."
-            needs_publish="true"
-          elif [ "$IS_DRAFT" = "true" ]; then
-            needs_publish="true"
-          fi
-
-          mapfile -t upload_files < out/upload_files.list
-          mapfile -t clobber_files < out/clobber_files.list
-          if [ "${#upload_files[@]}" -gt 0 ]; then
-            gh release upload "$release_tag" -R "$GITHUB_REPOSITORY" -- "${upload_files[@]}"
-          fi
-          if [ "${#clobber_files[@]}" -gt 0 ]; then
-            gh release upload "$release_tag" -R "$GITHUB_REPOSITORY" --clobber -- "${clobber_files[@]}"
-          fi
-          gh release upload "$release_tag" -R "$GITHUB_REPOSITORY" --clobber \
-            "out/${bundle_file}" "out/${pins_file}"
-
-          if [ "$needs_publish" = "true" ]; then
-            gh release edit "$release_tag" -R "$GITHUB_REPOSITORY" \
-              --draft=false \
-              --prerelease \
-              --latest=false
-          fi
+        run: scripts/ci/kernel-release.sh fill "$RELEASE" out "$BUNDLE"
 
       - name: Upload verified kernel-pins.toml artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

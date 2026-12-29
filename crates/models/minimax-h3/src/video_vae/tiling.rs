@@ -3,14 +3,14 @@
 //! `minimax-h3-image`, `p-h3-image`, and `orbit` / Regenerate-2K).
 
 use serde::{Deserialize, Serialize};
-pub use strassen_components::fixture::DeterministicNormalRng;
+pub use strassen::noise::DeterministicNormalRng;
 use strassen_media::tiling as media_tiling;
 pub use strassen_media::tiling::{
     AxisTilePlan, CausalTemporalEncodePlan as TemporalEncodePlan,
     CausalTemporalWindow as TemporalWindow, LatentStats, TileGridPlan, blend_f32, concat_axis_f32,
     f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    stitch_tiles_f32,
 };
 
 use crate::Result;
@@ -122,20 +122,13 @@ pub fn normalize_rgb8_frames_to_ncthw(rgb8: &[u8], frames: usize, height: usize,
         .map_err(Into::into)
 }
 
-pub fn denormalize_ncthw_to_rgb8_frames(ncthw: &[f32], frames: usize, height: usize, width: usize) -> Result<Vec<u8>> {
-    media_tiling::denormalize_ncthw_to_rgb8_frames(ncthw, frames, height, width, PIXEL_MEAN, PIXEL_STD)
-        .map_err(Into::into)
-}
-
-/// Fast Rayon 3×65,536 LUT conversion of contiguous ImageNet BF16 `[1, 3, T, H, W]` bytes to `RGB8`.
-pub fn denormalize_bf16_ncthw_bytes_to_rgb8_frames(
-    raw_bf16: &[u8],
+pub fn denormalize_ncthw_to_rgb8_frames(
+    ncthw: &[f32],
     frames: usize,
     height: usize,
     width: usize,
+    whole: impl Fn(f32) -> f32 + Sync,
 ) -> Result<Vec<u8>> {
-    media_tiling::denormalize_bf16_ncthw_bytes_to_rgb8_frames(
-        raw_bf16, frames, height, width, PIXEL_MEAN, PIXEL_STD,
-    )
-    .map_err(Into::into)
+    media_tiling::denormalize_ncthw_to_rgb8_frames_by(ncthw, frames, height, width, PIXEL_MEAN, PIXEL_STD, whole)
+        .map_err(Into::into)
 }

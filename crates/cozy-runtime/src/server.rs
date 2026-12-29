@@ -34,15 +34,14 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, ReadOnlyStore};
 
 use cozy_plugin_spec::{
-    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities, LlmUnavailable, ModelSpec,
-    RuntimeKind,
+    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities, ImageFormat, LlmUnavailable,
+    ModelSpec, RuntimeKind,
 };
 use crate::host_binding::{
     AppBinding, AppOutputs, BoundSlot, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx,
     RunPolicies, SlotRole, checkpoint_has_any_vae_component, checkpoint_has_bundled_vae,
     is_explicit_vae_slot_name,
 };
-use crate::media_io::ImageFormat;
 use crate::plugin_host::{
     NativeTeEligibility, NativeTeUnavailableReason, PluginRegistry, ResolvedCheckpoint, TeBinding,
     evaluate_te_binding_load, resolve_checkpoint_for_binding,
@@ -740,12 +739,14 @@ impl LoadedConstruction {
                 (weight_bytes, weight_bytes, Vec::new())
             };
         let hidden_dim = self.inferred_hidden_dim();
+        let lane = self.primary_checkpoint.header().component(self.model.component_name()).map_or(QuantLane::Bf16, strassen_model::detect_component_quant_lane);
         let (peak_activation_bytes, min_activation_bytes) = estimate_invoke_activation_working_set(
             geometry,
             hidden_dim,
             total_weight_bytes.max(weight_bytes),
             ranks,
             copies,
+            lane,
         );
         LiveAdmissionSpec {
             total_weight_bytes,
@@ -764,19 +765,20 @@ impl LoadedConstruction {
     /// (e.g. `flux.3-klein/generate` `model` vs `flux.3-klein/image (turbo: false)` `full`), or
     /// bundled-vs-explicit VAE slots backed by the primary checkpoint to share one resident
     /// `Arc<ConstructionWarmCache>` without evicting and reloading the base DiT + VAE (`cl-1499`).
+    /// A `--lora` is a view over the model's checkpoint, in the model's slot: it counts as its base (cr-759).
     fn base_warm_cache_key(&self) -> BaseWarmCacheKey {
-        let primary_sha = self.primary_checkpoint.id().sha256.clone();
+        let primary_sha = self.primary_checkpoint.base_sha256().to_owned();
         let mut base_slots = BTreeSet::new();
         base_slots.insert(("primary".to_owned(), primary_sha.clone()));
         for (slot_name, slot) in &self.slots {
             if !self.slot_is_base_resident(slot_name, slot) || slot.role == SlotRole::Primary {
                 continue;
             }
-            let sha = &slot.checkpoint.id().sha256;
+            let sha = slot.checkpoint.base_sha256();
             // Companion slots pointing to the exact same checkpoint manifest as primary
             // (e.g. explicit `vae` matching a bundled VAE in primary) share identical base
             // weights and must produce the same warm-cache key.
-            if sha == &primary_sha {
+            if sha == primary_sha {
                 continue;
             }
             let canonical_key = if is_explicit_vae_slot_name(slot_name) {
@@ -784,7 +786,7 @@ impl LoadedConstruction {
             } else {
                 slot_leaf_name(slot_name).trim().to_ascii_lowercase()
             };
-            base_slots.insert((canonical_key, sha.clone()));
+            base_slots.insert((canonical_key, sha.to_owned()));
         }
         BaseWarmCacheKey {
             family: self.family(),
@@ -1784,6 +1786,12 @@ impl ExecutorSession {
                 self.on_preview(&preview.request_id, preview.for_ms);
                 Ok(None)
             }
+            Command::GiveBackRam(ram) => {
+                if give_back_ram(ram) {
+                    self.emit_residency_report(writer, true)?;
+                }
+                Ok(None)
+            }
             Command::Release(release) => {
                 self.on_release(&release.constructions);
                 self.emit_residency_report(writer, true)?;
@@ -2045,7 +2053,7 @@ impl ExecutorSession {
     fn on_forget_project(&mut self, project: &str) -> Frame {
         let (stage_memo_dropped, prepared_dropped) = self.worker_state.forget_project(project);
         let mut seen_warm = BTreeSet::new();
-        let mut llm_prefix_dropped = 0usize;
+        let mut llm_prefix_dropped = strassen::author::forget_saved_chats(project);
         for loaded in self.constructions.values() {
             if seen_warm.insert(Arc::as_ptr(&loaded.warm_runner) as usize) {
                 llm_prefix_dropped =
@@ -2660,7 +2668,8 @@ impl ExecutorSession {
         let mut slots = BTreeMap::new();
         let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         let mut primary_slot_name: Option<String> = None;
-        let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
+        let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)> =
+            None;
         let mut text_encoder_weights_fingerprint: Option<String> = None;
         let mut text_encoder_model_name: Option<String> = None;
         let mut text_encoder_explicit = false;
@@ -2694,46 +2703,54 @@ impl ExecutorSession {
                 || slot_lower == "llm"
                 || slot_lower == "clip"
                 || slot_lower.ends_with(".text_encoder");
-            if !binding.snapshot.is_empty() {
-                let te_candidate = if ck.header().component("text_encoder").is_some() {
-                    Some("text_encoder".to_owned())
-                } else if is_explicit_text_encoder_slot {
-                    ck.header()
-                        .component("model")
-                        .or_else(|| ck.header().components().first())
-                        .map(|comp| comp.name.clone())
+            let te_candidate = if ck.header().component("text_encoder").is_some() {
+                Some("text_encoder".to_owned())
+            } else if is_explicit_text_encoder_slot {
+                ck.header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                    .map(|comp| comp.name.clone())
+            } else {
+                None
+            };
+            if let Some(comp_name) = te_candidate {
+                let should_assign = if is_explicit_text_encoder_slot {
+                    !text_encoder_explicit
                 } else {
-                    None
+                    !text_encoder_explicit && text_encoder_binding.is_none()
                 };
-                if let Some(comp_name) = te_candidate {
-                    let should_assign = if is_explicit_text_encoder_slot {
-                        !text_encoder_explicit
+                if should_assign {
+                    text_encoder_weights_fingerprint = ck
+                        .header()
+                        .component(&comp_name)
+                        .filter(|c| !c.tensors.is_empty())
+                        .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
+                    let snapshot_path = if binding.view.is_some() {
+                        PathBuf::from(format!("sha256:{}", ck.id().sha256))
+                    } else if !binding.snapshot.is_empty() {
+                        PathBuf::from(&binding.snapshot)
+                    } else if let Some(ref p) = store_path && p.is_file() {
+                        p.clone()
                     } else {
-                        !text_encoder_explicit && text_encoder_binding.is_none()
+                        PathBuf::from(format!("sha256:{}", ck.id().sha256))
                     };
-                    if should_assign {
-                        text_encoder_weights_fingerprint = ck
-                            .header()
-                            .component(&comp_name)
-                            .filter(|c| !c.tensors.is_empty())
-                            .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
-                        text_encoder_binding = Some((
-                            PathBuf::from(&binding.snapshot),
-                            store_path
-                                .clone()
-                                .or_else(|| self.config.store_root().map(Path::to_path_buf)),
-                            comp_name,
-                        ));
-                        text_encoder_model_name = if !binding.model.trim().is_empty() {
-                            Some(binding.model.clone())
-                        } else if !binding.package.trim().is_empty() {
-                            Some(binding.package.clone())
-                        } else {
-                            None
-                        };
-                        if is_explicit_text_encoder_slot {
-                            text_encoder_explicit = true;
-                        }
+                    text_encoder_binding = Some((
+                        snapshot_path,
+                        store_path
+                            .clone()
+                            .or_else(|| self.config.store_root().map(Path::to_path_buf)),
+                        comp_name,
+                        Arc::clone(&ck),
+                    ));
+                    text_encoder_model_name = if !binding.model.trim().is_empty() {
+                        Some(binding.model.clone())
+                    } else if !binding.package.trim().is_empty() {
+                        Some(binding.package.clone())
+                    } else {
+                        None
+                    };
+                    if is_explicit_text_encoder_slot {
+                        text_encoder_explicit = true;
                     }
                 }
             }
@@ -2976,10 +2993,11 @@ impl ExecutorSession {
             };
         let llm_te = if uses_llm_te {
             let binding = text_encoder_binding
-                .map(|(snapshot, store, component)| TeBinding {
+                .map(|(snapshot, store, component, checkpoint)| TeBinding {
                     snapshot,
                     store,
                     component: Some(component),
+                    checkpoint: Some(checkpoint),
                     weights_fingerprint: text_encoder_weights_fingerprint,
                     model_name: text_encoder_model_name,
                     stage_memo: crate::stage_memo::StageMemoHandle(None),
@@ -3545,7 +3563,7 @@ impl ExecutorSession {
         let request_json = serde_json::to_string(&payload_val)
             .unwrap_or_else(|_| "{}".to_owned());
 
-        let allowed_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
+        let allowed_inputs = executor_api::StagedInputs::from_invoke(&invoke.inputs);
         let deadline = invoke
             .deadline_s
             .filter(|d| d.is_finite() && *d > 0.0)
@@ -3633,7 +3651,7 @@ impl ExecutorSession {
             fallback_call_index: AtomicU64,
             spool: PathBuf,
             request_id: String,
-            allowed_inputs: crate::media_io::StagedInputs,
+            allowed_inputs: executor_api::StagedInputs,
             max_output_bytes: usize,
             grant_artifacts: HashMap<String, strassen::author::ChildByteGrant>,
             granted_inputs: HashMap<String, GrantedBytes>,
@@ -4087,7 +4105,7 @@ impl ExecutorSession {
                 .is_some_and(|dl| *dl > now);
 
         let caller_entrypoint = entrypoint.clone();
-        let backend_allowed_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
+        let backend_allowed_inputs = executor_api::StagedInputs::from_invoke(&invoke.inputs);
         let max_output_read_bytes = usize::try_from(if invoke.max_output_bytes > 0 {
             invoke
                 .max_output_bytes
@@ -4795,6 +4813,12 @@ impl ExecutorSession {
                 && !incoming_owner_ids_by_dev.contains(&(d, oid))
             {
                 incoming_owner_ids_by_dev.push((d, oid));
+            }
+        }
+        for &d in devs {
+            let owners: Vec<u64> = incoming_owner_ids_by_dev.iter().filter(|&&(on, _)| on == d).map(|&(_, owner)| owner).collect();
+            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                mgr.run_begins(&owners);
             }
         }
         let relieved = run_pre_invoke_vram_relief(
@@ -5770,6 +5794,7 @@ impl ExecutorSession {
             self.worker_state
                 .set_worker_incarnation(invoke.worker_incarnation);
         }
+        varena::global_pinned_host_budget().owe(0, 0);
         if let Some(credit_bytes) = invoke.host_ram_credit_bytes {
             self.worker_state.set_host_ram_credit_bytes(credit_bytes);
             self.vram_authority
@@ -5980,6 +6005,7 @@ impl ExecutorSession {
                         0,
                         target_devs.len(),
                         copies,
+                        QuantLane::Bf16,
                     );
                     LiveAdmissionSpec {
                         total_weight_bytes: 0,
@@ -6453,7 +6479,7 @@ impl ExecutorSession {
 
     /// Inspect a `cozy.package.interface/1` document to determine whether `entrypoint`'s
     /// declared result field is a single asset (`image`) or list (`images`).
-    fn resolve_output_schema_for(doc: Option<&Value>, entrypoint: &str) -> OutputSchema {
+    pub(crate) fn resolve_output_schema_for(doc: Option<&Value>, entrypoint: &str) -> OutputSchema {
         let Some(doc) = doc else {
             return OutputSchema::List("images".into());
         };
@@ -6735,6 +6761,7 @@ fn run_prepared_plugin_invoke(
     } = exec;
 
     let req_id = invoke.request_id.clone();
+    let _running = RunningCall::start(&req_id);
     let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
     let slots_view: Vec<BoundSlot<'_>> = owned_slots.iter().map(OwnedBoundSlot::as_bound).collect();
     let binding = AppBinding {
@@ -6747,6 +6774,7 @@ fn run_prepared_plugin_invoke(
         invoke_unbound: &invoke.unbound,
         store_root: store_root.as_deref(),
         invoke_sources: &invoke.sources,
+        invoke_strengths: &invoke.strengths,
         invoke_store: invoke.store.as_deref(),
         object_fetcher: Some(active_fetcher as Arc<dyn ObjectFetcher>),
     };
@@ -7315,6 +7343,10 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
                 message: msg.clone(),
             }
         }
+        Error::Config(ref msg) if msg.starts_with(strassen::AuthorError::REFUSED) => InvokeError::Categorized {
+            code: strassen::AuthorError::REFUSED,
+            message: msg.trim_start_matches(strassen::AuthorError::REFUSED).trim_start_matches(": ").to_owned(),
+        },
         Error::Config(ref msg) if msg.starts_with(CONTEXT_LENGTH_EXCEEDED) => {
             InvokeError::Categorized {
                 code: CONTEXT_LENGTH_EXCEEDED,
@@ -7422,7 +7454,7 @@ fn invoke_error_to_frame(
                 return Ok(typed_invoke_refusal(request_id, code, message, t0));
             }
             // The request's own doing, said in its words alone.
-            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED) {
+            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED | strassen::AuthorError::REFUSED) {
                 return Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -9113,7 +9145,7 @@ fn write_invoke_outputs_with_format(
     seed: u64,
     images: &[GeneratedImage],
     format: ImageFormat,
-    references: &[crate::media_io::BoundReference],
+    references: &[crate::host_binding::BoundReference],
     extra_doc_fields: &BTreeMap<String, Value>,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     if !invoke.spool.as_os_str().is_empty() {
@@ -9262,14 +9294,16 @@ fn write_plugin_spool_outputs(
             let mut doc = document.clone();
             let mut outputs = Vec::with_capacity(images.len());
             for (idx, (name, image)) in images.iter().enumerate() {
-                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"));
-                }
+                // `image`, or `frames[2]` in a list.
+                let place = format!("/{}", name.replace('[', "/").replace(']', ""));
+                let named = !name.is_empty() && place[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'/');
+                let place = doc.pointer_mut(&place).filter(|_| named)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"))?;
                 let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
                 let media_type = image.artifact.format.media_type();
                 let size = image.bytes.len() as u64;
                 let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &image.bytes)?;
-                doc[name.as_str()] = json!({
+                *place = json!({
                     "asset_ref": asset_ref, "kind": "image", "media_type": media_type,
                     "width": image.artifact.width, "height": image.artifact.height,
                     "digest": format!("sha256:{}", hex_digest(&image.bytes)), "length": size,
@@ -10130,7 +10164,7 @@ struct Places(Arc<Mutex<BTreeMap<String, std::sync::Weak<ConstructionWarmCache>>
 
 impl Places {
     fn resident(&self, authority: &GpuMemoryAuthority, session_devs: &[i32]) -> Vec<ResidentModel> {
-        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool)> = BTreeMap::new();
+        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool, Option<u64>, u64)> = BTreeMap::new();
 
         // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
         for ctx in authority.device_contexts() {
@@ -10143,7 +10177,7 @@ impl Places {
                     ModelResidencyTier::HostRam => ResidencyTier::Ram,
                     ModelResidencyTier::Cold => ResidencyTier::Cold,
                 };
-                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram));
+                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram, None, 0));
             }
         }
 
@@ -10172,17 +10206,20 @@ impl Places {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                entries.insert((gpu, name.clone()), (tier, cache.holds_ram()));
+                let vram_bytes = cache.with_runner(|runner| crate::warm_cache::WarmCacheValue::weight_vram_bytes(runner, dev)).flatten();
+                entries.insert((gpu, name.clone()), (tier, cache.holds_ram(), vram_bytes, Arc::as_ptr(&cache) as usize as u64));
             }
         }
 
         entries
             .into_iter()
-            .map(|((gpu, construction), (tier, holds_ram))| ResidentModel {
+            .map(|((gpu, construction), (tier, holds_ram, vram_bytes, session))| ResidentModel {
                 construction,
                 gpu,
                 tier,
                 holds_ram,
+                vram_bytes,
+                session,
                 ..ResidentModel::default()
             })
             .collect()
@@ -10277,6 +10314,7 @@ fn build_residency_report_frame(
             resident_models,
             quiescent,
             varena_poisoned,
+            saved_chats_bytes: strassen::author::saved_chats_bytes(),
         }],
         hello: Hello { gpu_uuid: gpu.0, worker_incarnation: inc, ..Hello::default() },
         ..Frame::default()
@@ -10655,6 +10693,90 @@ fn is_nccl_cuda_error_message(msg: &str) -> bool {
         || lower.contains("ncclunhandledcudaerror")
 }
 
+/// Saved chats go at once, and the next step gives back the rest, between two steps of what runs. Whether some went: a worker where
+/// nothing runs says so itself.
+fn give_back_ram(ram: executor_api::GiveBackRam) -> bool {
+    let [bytes, needed] = [ram.bytes, ram.needed].map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+    let budget = varena::global_pinned_host_budget();
+    budget.owe(bytes, needed);
+    let freed = strassen::author::drop_saved_chats(bytes);
+    budget.gave_back(freed);
+    freed > 0
+}
+
+/// Until it drops, the Engine hears of the RAM that copies of chats take once they were made, as no call's end tells it.
+struct TellsCopies;
+
+impl TellsCopies {
+    fn through(sink: Arc<dyn FrameSink>, worker_state: Arc<WorkerState>, device: i32, places: Places) -> Self {
+        strassen::author::when_chats_are_copied(Some(Arc::new(move || {
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            ActiveYieldRegistry::emit_residency_to_sink(&worker_state, device, &places, &sink, idle);
+        })));
+        Self
+    }
+}
+
+impl Drop for TellsCopies {
+    fn drop(&mut self) {
+        strassen::author::when_chats_are_copied(None);
+    }
+}
+
+/// Until it drops, the calls are told once each that they go on much slower for want of RAM.
+struct TellsSlower;
+
+impl TellsSlower {
+    fn through(sink: Arc<dyn FrameSink>) -> Self {
+        varena::when_runs_slow_down(Some(Arc::new(move || {
+            // Sent without the lock: while the pipe is full, no call could begin or end.
+            let untold: Vec<String> = {
+                let mut calls = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+                calls.iter_mut().filter_map(|(call, told)| (!std::mem::replace(told, true)).then(|| call.clone())).collect()
+            };
+            for request_id in untold {
+                let frame = Frame {
+                    event: Some(Event::Progress),
+                    request_id,
+                    kind: Kind::Log,
+                    name: "Other programs need this computer's RAM, so this goes on much slower.".into(),
+                    value: json!("warning"),
+                    ..Frame::default()
+                };
+                if let Ok(frame) = serde_json::to_value(&frame) {
+                    let _ = sink.send_frame(&frame);
+                }
+            }
+        })));
+        Self
+    }
+}
+
+impl Drop for TellsSlower {
+    fn drop(&mut self) {
+        varena::when_runs_slow_down(None);
+    }
+}
+
+/// The calls that run in this process now, and whether each was told that it's slower for want of RAM.
+static RUNNING_CALLS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// One of them, until it drops.
+struct RunningCall(String);
+
+impl RunningCall {
+    fn start(id: &str) -> Self {
+        RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned(), false);
+        Self(id.to_owned())
+    }
+}
+
+impl Drop for RunningCall {
+    fn drop(&mut self) {
+        RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
 /// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`,
 /// and `Command::AbortNcclComm` out-of-band so active invokes never block control frames (`cr-497`).
@@ -10682,7 +10804,10 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let yield_reg = session.yield_registry();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
-    let (llm_yield_sink, state_sink) = (yield_sink.clone(), yield_sink.clone());
+    let (llm_yield_sink, state_sink, ram_sink) = (yield_sink.clone(), yield_sink.clone(), yield_sink.clone());
+    let (places, device) = (session.places.clone(), first_device_ordinal(&session.devices).unwrap_or(0));
+    let _tells = yield_sink.clone().map(TellsSlower::through);
+    let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10753,6 +10878,20 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     &yield_cmd.request_id,
                                     yield_cmd.attempt_id,
                                 );
+                            }
+                            Ok(Command::GiveBackRam(ram)) => {
+                                if give_back_ram(ram) && let Some(sink) = &ram_sink {
+                                    let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                                    ActiveYieldRegistry::emit_residency_to_sink(&reader_worker_state, device, &places, sink, idle);
+                                }
+                            }
+                            Ok(Command::ForgetProject(forget)) => {
+                                // At once: the command itself waits for the call that runs. It clears what that one still has.
+                                strassen::author::forget_saved_chats(&forget.project);
+                                reader_worker_state.forget_project(&forget.project);
+                                if tx.send(ReaderMsg::Command(Command::ForgetProject(forget))).is_err() {
+                                    break;
+                                }
                             }
                             Ok(Command::AbortNcclComm(abort)) => {
                                 if abort.worker_incarnation == 0
@@ -11628,7 +11767,8 @@ fn open_binding_checkpoint(
                     .map_err(|e| Error::Weights(format!("{slot_ctx}: decode view own base64: {e}")))
             })
             .collect::<Result<Vec<_>>>()?;
-        return store.view(&header_bytes, &own).map_err(|e| match e {
+        let opened = store.view(&header_bytes, &own).map(|ck| if view.base.is_empty() { ck } else { ck.over(&view.base) });
+        return opened.map_err(|e| match e {
             tensorfs::store::Error::Absent(sha) => Error::Weights(format!(
                 "{slot_ctx}: checkpoint view object is not downloaded locally in store {:?} \
                  (TensorFS object {sha} is absent — check that this model slot was fetched)",
@@ -11745,7 +11885,7 @@ fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, String> {
 
 fn input_not_staged_invoke_frame(
     request_id: String,
-    err: &crate::media_io::StagedInputError,
+    err: &executor_api::StagedInputError,
     t0: Instant,
 ) -> Frame {
     Frame {
@@ -12134,6 +12274,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -12502,7 +12643,202 @@ mod tests {
         assert_eq!(te.binding.snapshot, klein_path);
         assert_eq!(te.binding.store.as_deref(), Some(store_root.as_path()));
         assert_eq!(te.binding.component.as_deref(), Some("text_encoder"));
+        assert!(te.binding.checkpoint.is_some());
         assert!(te.unservable.is_some());
+    }
+
+    #[test]
+    fn on_load_inline_view_ignores_conflicting_snapshot_and_store_file_binds_te() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("tfs-store");
+        let _store = Store::shared(&store_root).unwrap();
+        let header_cbor = build_synthetic_klein_with_text_encoder_header_cbor();
+        let expected_sha = tensorfs::format::ObjectRef::of(&header_cbor).sha256;
+        let klein_file = dir.path().join("klein-via-store.cozytensors");
+        fs::write(&klein_file, &header_cbor).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 24 * 1024 * 1024 * 1024,
+            root: Some(store_root.clone()),
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    package_interface: Default::default(),
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        // 1. Inline `view: Some(...)` with a stale/conflicting `.gguf` `snapshot` MUST bind the
+        //    exact view checkpoint and canonicalize `te.binding.snapshot` to `sha256:<view_sha>`
+        //    so the conflicting snapshot never leaks into `stage_memo` keys or logs.
+        let view_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "klein-inline-view".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![Binding {
+                    model: "flux3-klein".into(),
+                    snapshot: "/tmp/stale-conflicting.gguf".into(),
+                    store: store_root.to_string_lossy().into_owned(),
+                    view: Some(executor_api::View {
+                        header: base64::engine::general_purpose::STANDARD.encode(&header_cbor),
+                        own: Vec::new(),
+                        base: String::new(),
+                    }),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(view_reply.ok, "inline view Load failed: {:?}", view_reply.detail);
+        let view_te = session
+            .constructions
+            .get("klein-inline-view")
+            .unwrap()
+            .llm_te
+            .as_ref()
+            .expect("inline view must bind LLM text encoder");
+        assert_eq!(
+            view_te.binding.snapshot,
+            PathBuf::from(format!("sha256:{expected_sha}"))
+        );
+        assert_eq!(
+            view_te
+                .binding
+                .checkpoint
+                .as_ref()
+                .map(|ck| ck.id().sha256.as_str()),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(view_te.binding.component.as_deref(), Some("text_encoder"));
+        assert!(view_te.binding.weights_fingerprint.is_some());
+        assert_eq!(view_te.binding.model_name.as_deref(), Some("flux3-klein"));
+
+        // 2. Thin `.cozytensors` file passed via `binding.store` with empty `binding.snapshot`
+        //    MUST still populate `TeBinding.checkpoint`, `snapshot`, `weights_fingerprint`, and `model_name`.
+        let store_file_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "klein-store-file".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![Binding {
+                    model: "flux3-klein-file".into(),
+                    snapshot: String::new(),
+                    store: klein_file.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(
+            store_file_reply.ok,
+            "thin store-file Load failed: {:?}",
+            store_file_reply.detail
+        );
+        let file_te = session
+            .constructions
+            .get("klein-store-file")
+            .unwrap()
+            .llm_te
+            .as_ref()
+            .expect("thin .cozytensors file bound via store must bind LLM text encoder");
+        assert_eq!(file_te.binding.snapshot, klein_file);
+        assert_eq!(
+            file_te
+                .binding
+                .checkpoint
+                .as_ref()
+                .map(|ck| ck.id().sha256.as_str()),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(file_te.binding.component.as_deref(), Some("text_encoder"));
+        assert!(file_te.binding.weights_fingerprint.is_some());
+        assert_eq!(file_te.binding.model_name.as_deref(), Some("flux3-klein-file"));
+    }
+
+    #[test]
+    fn a_lora_shares_the_session_of_its_model() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let _store = Store::shared(&root).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig { default_vram_bytes: 24 << 30, root: Some(root.clone()), ..ServerConfig::default() });
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "flux_3_klein:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+
+        let (own, other) = (build_synthetic_klein_base_header_cbor(), build_synthetic_klein_with_text_encoder_header_cbor());
+        let id = |header: &[u8]| format!("sha256:{}", tensorfs::format::ObjectRef::of(header).sha256);
+        // As the engine composes one: the model's tensors under a header that differs with each LoRA and strength.
+        let view = |lora: &str, base: String| {
+            let mut header = tensorfs::format::Header::from_cbor(&own).unwrap();
+            header.metadata.insert("lora".into(), lora.into());
+            executor_api::View { header: base64::engine::general_purpose::STANDARD.encode(header.to_cbor().unwrap()), own: vec![], base }
+        };
+        let mut load = |name: &str, snapshot: Option<&[u8]>, view: Option<executor_api::View>| {
+            let file = dir.path().join(format!("{name}.cozytensors"));
+            if let Some(header) = snapshot {
+                fs::write(&file, header).unwrap();
+            }
+            let model = Binding {
+                model_binding_path: "generate.models.model".into(),
+                application: "flux_3_klein:app".into(),
+                snapshot: if snapshot.is_some() { file.to_string_lossy().into_owned() } else { String::new() },
+                store: root.to_string_lossy().into_owned(),
+                view,
+                ..Default::default()
+            };
+            let load = Load {
+                construction: name.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![model],
+                attention_pin: String::new(),
+                store_leases: vec![],
+            };
+            let reply = session.handle_command(Command::Load(Box::new(load))).unwrap();
+            assert!(reply.ok, "{name}: {:?}", reply.detail);
+        };
+        load("model", Some(&own), None);
+        load("lora a", None, Some(view("a", id(&own))));
+        load("lora b", None, Some(view("b", id(&own))));
+        load("another model", Some(&other), None);
+        load("its lora", None, Some(view("a", id(&other))));
+        // Without a base it counts as a model of its own.
+        load("no base", None, Some(view("c", String::new())));
+
+        let shares = |a: &str, b: &str| Arc::ptr_eq(&session.constructions[a].warm_runner, &session.constructions[b].warm_runner);
+        assert!(shares("model", "lora a") && shares("model", "lora b"));
+        for (a, b) in [("model", "another model"), ("model", "its lora"), ("model", "no base"), ("lora a", "no base")] {
+            assert!(!shares(a, b), "{a} and {b}");
+        }
+        assert!(shares("another model", "its lora"));
+
+        let told: BTreeMap<_, _> = session.places.resident(&session.vram_authority, &[0]).into_iter().map(|model| (model.construction, model.session)).collect();
+        assert!(told["model"] != 0 && told["model"] == told["lora a"] && told["model"] != told["another model"], "{told:?}");
     }
 
     #[test]
@@ -12582,6 +12918,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -13724,6 +14061,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::from([(
                 "image.models.full".into(),
                 ("unbound".into(), "not needed for turbo".into()),
@@ -13863,6 +14201,12 @@ mod tests {
             long.message,
             "the conversation is 50000 tokens and this model reads at most 40960 on this GPU. Start a new one."
         );
+
+        // A function's own no comes out as a refusal of the request, in the function's words alone.
+        let no = strassen_model::ModelError::InvalidInput(format!("{}: Describe the new Look.", strassen::AuthorError::REFUSED));
+        let no = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(no));
+        let no = invoke_error_to_frame(no, "req-no".into(), "_/character", 0, 0, t0).unwrap().outcome.unwrap();
+        assert_eq!([&no.terminal, &no.origin, &no.code, &no.message], ["refused", "request", "request_refused", "Describe the new Look."]);
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.
         let llm_frame = invoke_error_to_frame(
@@ -14677,6 +15021,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::from([("edit_lora".into(), edit_manifest.clone())]),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -16638,6 +16983,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             invoke_unbound: &empty_unbound,
             store_root: Some(store_dir.as_path()),
             invoke_sources: &invoke_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: Some(store_dir.as_path()),
             object_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>),
         };
@@ -16712,6 +17058,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         )]);
         let bind_no_fetcher = AppBinding {
             invoke_sources: &absent_sources,
+            invoke_strengths: &BTreeMap::new(),
             object_fetcher: None,
             ..bind_with_fetcher
         };

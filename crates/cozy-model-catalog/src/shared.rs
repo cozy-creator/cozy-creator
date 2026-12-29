@@ -4,32 +4,10 @@ use cozy_plugin_spec::{
     ConcurrencyMode, EntrypointSpec, ModelInputs, OutputKind, RetiredFieldSpec, SlotKind,
     SlotSpec, WeightsOutputSpec, entrypoint_spec,
 };
-use serde::{Deserialize, Serialize};
+pub use cozy_plugin_spec::EditFrame;
 
 /// The language models that run: `qwen-lm` has a loader for each and no other (its `ARCHITECTURES`), and every chat package runs them all.
-pub const LANGUAGE_MODELS: &[&str] = &["cozy.qwen3.lm/1", "cozy.qwen3_vl.lm/1", "cozy.qwen3_5.lm/1", "cozy.qwen4.lm/1"];
-
-/// Normalized `[0, 1]` crop/outpaint rectangle for localized in-place editing (`<edit:name>`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EditFrame {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-    /// Workflow (1) Pure Outpainting flag (Owner decision 2026-12-25 / `cr-584`):
-    /// when `true` on a single-image outpaint, strictly preserve the source overlap interior and
-    /// only extend outpaint margins. Defaults to `false` (Workflow (2): edit freely across the
-    /// expanded canvas with zero interior locking).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub preserve_interior: bool,
-}
-
-impl EditFrame {
-    #[inline]
-    pub const fn to_rect(&self) -> [f64; 4] {
-        [self.x, self.y, self.w, self.h]
-    }
-}
+pub const LANGUAGE_MODELS: &[&str] = &["cozy.qwen3.lm/1", "cozy.qwen3_vl.lm/1", "cozy.qwen3_5.lm/1", "cozy.qwen3_5_moe.lm/1", "cozy.qwen4.lm/1"];
 
 /// Canonical `type_json` override for `Option<EditFrame>` fields across image model catalogs.
 pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"},{\"default\":false,\"name\":\"preserve_interior\",\"type\":\"bool\",\"wire\":\"optional\"}],\"name\":\"EditFrame\"}]}";

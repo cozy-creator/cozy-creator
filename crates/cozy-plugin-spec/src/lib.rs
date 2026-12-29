@@ -11,7 +11,10 @@
 
 pub mod assets;
 mod error;
+pub mod h3_sections;
 mod output;
+pub mod ph3_upsampler;
+mod prompt_form;
 mod spec;
 mod traits;
 mod types;
@@ -30,6 +33,7 @@ pub use crate::output::{
     AudioArtifact, ImageArtifact, ModelOutput, OutputArtifact, OutputKind, TextArtifact,
     VideoArtifact,
 };
+pub use crate::prompt_form::PromptForm;
 pub use crate::spec::{
     AcceleratorBackend, BACKENDS_ALL, BACKENDS_CPU, BACKENDS_CUDA, BACKENDS_CUDA_CPU,
     BACKENDS_CUDA_METAL, BACKENDS_METAL, BACKENDS_METAL_CPU, BACKENDS_NONE, CallSpec, CanvasPolicy,
@@ -44,6 +48,6 @@ pub use crate::traits::{
     __private, FlattenInputs, InputFieldSchema, ModelChoice, ModelInputs, RuntimeFieldSpec,
 };
 pub use crate::types::{
-    AspectRatio, CanvasInput, ImageFormat, MediaKind, PromptInput, PromptReference,
+    AspectRatio, CanvasInput, EditFrame, ImageFormat, MediaKind, PromptInput, PromptReference,
     ResolvedStagedMedia, StagedInputs, StagedMedia, with_deferred_unstageable_media,
 };

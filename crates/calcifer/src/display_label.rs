@@ -89,6 +89,7 @@ pub(crate) fn format_repo_label(repo_name: &str, trim_tuning_suffix: bool) -> St
                 "i2v" => "I2V".to_owned(),
                 "vfx" => "VFX".to_owned(),
                 "sdxl" => "SDXL".to_owned(),
+                "xl" => "XL".to_owned(),
                 "rmbg" => "RMBG".to_owned(),
                 "vsr" => "VSR".to_owned(),
                 "seedvr2" => "SeedVR2".to_owned(),
@@ -412,7 +413,7 @@ pub(crate) fn for_operation(
     {
         return disambiguate_component_label(speculative_label.to_owned(), components);
     }
-    if kind == "download" {
+    if matches!(kind, "download" | "remove") {
         let base = human_model_label("", subject, packages);
         return disambiguate_component_label(base, components);
     }

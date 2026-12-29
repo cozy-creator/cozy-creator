@@ -48,20 +48,19 @@ jobs:
               ;;
           esac
 
-  check:
-    name: Web build, route contracts, invariants & Rust workspace (default + cuda)
+  # On its own, as it reads a private repository: without its key this fails, and hides none of the checks below.
+  hub-routes:
+    name: TensorHub's route contract
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - id: hub_contract
         name: Select the source cohort's Hub contract
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
           set -euo pipefail
           echo "ref=$(cat ci/hub-ref)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         with:
           repository: cozy-creator/tensorhub
           ref: ${{ steps.hub_contract.outputs.ref }}
@@ -70,12 +69,18 @@ jobs:
           sparse-checkout: api/openapi.yaml
           sparse-checkout-cone-mode: false
           path: .tensorhub
-      - name: Verify Hub, Machine & Web route contracts
+      - name: Verify the routes and fields api::hub reads
+        run: scripts/hub-routes.sh .tensorhub/api/openapi.yaml
+
+  check:
+    name: Web build, machine & web routes, invariants & Rust workspace (default + cuda)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Verify Machine & Web route contracts
         run: |
           set -euo pipefail
-          if [ -f .tensorhub/api/openapi.yaml ]; then
-            scripts/hub-routes.sh .tensorhub/api/openapi.yaml
-          fi
           scripts/machine-routes.sh
           scripts/web-routes.sh
       - name: Verify pinned GitHub Actions, memory safety, CUDA alloc, errexit & PTX invariants
@@ -115,6 +120,10 @@ jobs:
           install: false
       - name: Build web/app (with cross-OS case-sensitivity guard)
         run: bash web/build.sh
+      - name: Test web/app
+        # As unit-tests: not on feature -> rc/* PRs, whose check is build + lint.
+        if: github.event_name != 'pull_request' || github.base_ref == 'master'
+        run: pnpm --dir web/app test
       - name: Typecheck web/journeys
         run: |
           set -euo pipefail
@@ -145,7 +154,11 @@ jobs:
     # run on pushes to rc/* and master, RC/hotfix -> master PRs, merge_group, and workflow_dispatch.
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/'))) || (github.event_name == 'pull_request' && github.base_ref == 'master')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
+    env:
+      # With debug info one rustc takes all of the runner's 16 GB on Calcifer's tests, and the runner is ended (cl-1877). A panic names its line without it.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     strategy:
       fail-fast: false
       matrix:
@@ -183,7 +196,7 @@ jobs:
               -p relayvsr -p seedvr2
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
+      - uses: ./.github/actions/ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: unit-tests-${{ matrix.shard }}

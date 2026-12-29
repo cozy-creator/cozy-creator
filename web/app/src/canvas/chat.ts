@@ -1,4 +1,5 @@
 import type { Called, ErrorBody, MessageNow, Question, SummaryNow, SumNow, Tool, ToolField } from "../api/calcifer"
+import type { Pasted } from "./pasted"
 import type { NodeRecord } from "./state"
 
 // A chat (cl-1462): a box whose tool reads `messages`. Each of its versions is one turn, the question and its answer, and goes on from the
@@ -25,7 +26,9 @@ export interface ChatUi {
   readonly line?: readonly MessageNow[]
   readonly back?: readonly string[]
   /** The turn whose question, or the message in line, being written again in the composer, and what was being typed there. */
-  readonly editing?: { readonly turn?: string; readonly message?: string; readonly typed: string }
+  readonly editing?: { readonly turn?: string; readonly message?: string; readonly typed: string; readonly pasted?: Pasted }
+  /** What of the words in the composer was pasted. */
+  readonly pasted?: Pasted
 }
 
 export interface Turn {
@@ -42,6 +45,8 @@ export interface Turn {
   unsummed?: string
   /** The GPU that answered had no room for all of it, and it isn't summed up. */
   slow?: boolean
+  /** With more free RAM it could get longer before it's summed up. */
+  shortOfRam?: boolean
   /** Once it landed. */
   number?: number
   answer?: string
@@ -67,10 +72,6 @@ export const answered = (turn: Turn): boolean => turn.number !== undefined && (!
 /** Whether the chat went on to `turn` by itself, from what its last answer's calls did (cl-1486): no one asked it. */
 export const wentOn = (turn: Turn): boolean => turn.after !== undefined && !turn.asked?.text.trim() && !turn.asked?.files?.length && !turn.asked?.returned?.length
 
-/** The functions of Cozy's a chat's `tools` lists, by name; the others in it are its app's, written out. */
-export const ownFunctions = (tools: unknown): string[] =>
-  ((tools as { functions?: unknown[] } | null | undefined)?.functions ?? []).filter((one): one is string => typeof one === "string")
-
 /** The question field of a tool that holds a conversation. */
 export const chatField = (tool: Tool | undefined): ToolField | undefined =>
   tool?.fields.some((field) => field.role === "chat_history" || (field.field === "messages" && field.type === "group" && field.list))
@@ -92,6 +93,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
         summary: version.summary ?? undefined,
         unsummed: version.unsummed ?? undefined,
         slow: version.slow || undefined,
+        shortOfRam: version.short_of_ram || undefined,
         number: version.number,
         answer: version.main?.text ?? undefined,
         calls: version.calls?.length ? version.calls : undefined,

@@ -79,10 +79,23 @@ function normalizeQuietOrQueued(
   return { kind: "queued", takes, watchTakeId, askSeq, canceling, suppressedTakes }
 }
 
-export function addOptimisticTake(render: RenderOverlay, takeId: string, characterLook?: string): RenderOverlay {
+export function addOptimisticTake(
+  render: RenderOverlay,
+  takeId: string,
+  characterLook?: string,
+  createdAt?: number,
+): RenderOverlay {
   const existing = render.kind === "queued" || render.kind === "streaming" ? render.takes : []
   if (existing.some((t) => t.id === takeId)) return render
-  const takes = [...existing, { id: takeId, ackSeq: null, ...(characterLook ? { characterLook } : {}) }]
+  const takes = [
+    ...existing,
+    {
+      id: takeId,
+      ackSeq: null,
+      ...(characterLook ? { characterLook } : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
+    },
+  ]
   const suppressed = withoutSuppressed(render.suppressedTakes, takeId)
   if (render.kind === "streaming") return { ...render, takes, suppressedTakes: suppressed }
   return {
@@ -97,12 +110,20 @@ export function addOptimisticTake(render: RenderOverlay, takeId: string, charact
 
 export function startRenderOverlay(
   render: RenderOverlay,
-  opts: { takeId?: string; watchTakeId?: string; characterLook?: string },
+  opts: { takeId?: string; watchTakeId?: string; characterLook?: string; createdAt?: number },
 ): RenderOverlay {
   const existing = render.kind === "queued" || render.kind === "streaming" ? render.takes : []
   const takes =
     opts.takeId && !existing.some((t) => t.id === opts.takeId)
-      ? [...existing, { id: opts.takeId, ackSeq: null, ...(opts.characterLook ? { characterLook: opts.characterLook } : {}) }]
+      ? [
+          ...existing,
+          {
+            id: opts.takeId,
+            ackSeq: null,
+            ...(opts.characterLook ? { characterLook: opts.characterLook } : {}),
+            ...(opts.createdAt !== undefined ? { createdAt: opts.createdAt } : {}),
+          },
+        ]
       : existing
   const suppressed = opts.takeId ? withoutSuppressed(render.suppressedTakes, opts.takeId) : render.suppressedTakes
   const watch = opts.watchTakeId !== undefined ? opts.watchTakeId : render.kind === "queued" || render.kind === "streaming" ? render.watchTakeId : undefined
@@ -278,7 +299,8 @@ export function reconcileRenderFromRun(
     currentRunNumber?: number
   },
 ): { render: RenderOverlay; nextRun?: Run; updateRun: boolean } {
-  const terminal = run.status === "canceled" || run.status === "failed"
+  // One that no machine took goes back to where it waited (cl-1799): its take is still the one that's looked at.
+  const terminal = run.status === "canceled" || (run.status === "failed" && run.reason?.code !== "render_unsent")
   let nextRender = render
   if (opts.watchedRun === run.number && terminal) {
     nextRender = clearWatchOverlay(nextRender)

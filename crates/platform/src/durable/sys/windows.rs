@@ -60,6 +60,10 @@ pub(in crate::durable) fn pace_range(
     Ok(())
 }
 
+pub(in crate::durable) fn wait_range(_file: &File, _range: (u64, u64)) -> io::Result<()> {
+    Ok(())
+}
+
 pub(in crate::durable) fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
@@ -304,11 +308,17 @@ fn keep_cursor(
     done
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     // A directory has nothing to flush on Windows: NTFS journals its entries.
     if !path.is_dir() {
         OpenOptions::new().write(true).open(path)?.sync_data()?;
     }
+    Ok(())
+}
+
+/// `ordered` has flushed its bytes. NTFS journals its name, which nobody waits for, as nowhere here.
+pub(in crate::durable) fn for_good(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 

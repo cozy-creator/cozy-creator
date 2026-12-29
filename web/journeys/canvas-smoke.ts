@@ -10,7 +10,7 @@ import {
   VIDEO_TOOL,
   waitForCanvasReady,
 } from "./harness"
-import { buildVideoShotYaml, toolMatches } from "./video-verify"
+import { AS_WRITTEN, buildVideoShotYaml, toolMatches } from "./video-verify"
 
 type Run = {
   id: string
@@ -66,7 +66,7 @@ test("Canvas smoke renders a video in a new encrypted project and plays its firs
     console.log(`Scratch ${dir} on ${machine}`)
     requireMachine(dir, machine)
     // Disable speculative rewriting. Only the explicitly pinned video render should run.
-    runCozy(["apply", "-f", "-"], dir, buildVideoShotYaml("shot", VIDEO_TOOL, "", randomInt(1, 2147483647)).yaml)
+    runCozy(["apply", "-f", "-"], dir, `${buildVideoShotYaml("shot", VIDEO_TOOL, "", randomInt(1, 2147483647)).yaml}${AS_WRITTEN}`)
     await page.goto(scratch.url)
     await waitForCanvasReady(page)
     await expect.poll(() => readInspection(page, (i) => i.names())).toEqual(["shot"])
@@ -80,8 +80,6 @@ test("Canvas smoke renders a video in a new encrypted project and plays its firs
     if (!point) throw new Error("Video card is missing")
     await page.mouse.dblclick(point.x, point.y)
     const focus = page.locator('section.focus-viewport[data-focused-asset="shot"]')
-    await focus.getByRole("button", { name: "Off (Raw)", exact: true }).click()
-    await expect(focus.locator('[data-prep-status="off"]')).toBeVisible()
     const prompt = focus.locator('[contenteditable][data-field="prompt"]')
     const words = "Ocean waves break against red lighthouse rocks. The camera pans slowly with the spray as the surf roars."
     await prompt.click()

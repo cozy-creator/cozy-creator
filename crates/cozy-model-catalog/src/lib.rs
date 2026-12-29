@@ -96,10 +96,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_14_unique_builtin_models() {
-        assert_eq!(CATALOG.len(), 14);
-        assert_eq!(ALL_SPECS.len(), 14);
-        assert_eq!(strassen_specs().count(), 11);
+    fn catalog_contains_all_16_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 16);
+        assert_eq!(ALL_SPECS.len(), 16);
+        assert_eq!(strassen_specs().count(), 13);
         assert_eq!(llm_specs().count(), 3);
 
         let mut ids = HashSet::new();
@@ -198,6 +198,21 @@ mod tests {
             (16, 64, 4096)
         );
         assert_eq!((canvas.max_mp, canvas.default_mp), (4.0, 4.0));
+        assert!(
+            !spec
+                .recipes
+                .iter()
+                .any(|r| r.name == "svdq_nvfp4" || r.lane == "svdq-nvfp4"),
+            "dead Python svdq_nvfp4 recipe must be removed (cr-709)"
+        );
+        let quant_ep = spec.entrypoint("quantize").expect("quantize entrypoint");
+        assert!(
+            !quant_ep
+                .weights_outputs
+                .iter()
+                .any(|w| w.output_id == "svdq-nvfp4"),
+            "dead svdq-nvfp4 weights_output must be removed (cr-709)"
+        );
         let recipe = spec.recipes.iter().find(|r| r.name == "nvfp4").unwrap();
         assert_eq!(recipe.plan.components, ["transformer", "text_encoder"]);
         assert_eq!(recipe.plan.encoding, "int8.convrot");
@@ -215,6 +230,14 @@ mod tests {
         assert_eq!(
             find_spec("flux-3-klein").map(|s| s.id),
             Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find_spec("ideogram-4.6").map(|s| s.id),
+            Some("_/ideogram-4-6")
+        );
+        assert_eq!(
+            find_spec_by_application("ideogram_4_6:app").map(|s| s.id),
+            Some("_/ideogram-4-6")
         );
         assert_eq!(
             find_spec("_/flux.3-klein@0.13.2").map(|s| s.id),
@@ -437,6 +460,29 @@ mod tests {
         assert!(!h3_edit_default.generate_audio);
         assert_eq!(h3_edit_default.edit, models::minimax_h3::H3EditMode::VfxEdit);
         assert_eq!(h3_edit_default.quality, models::minimax_h3::H3Quality::Standard);
+        assert_eq!(h3_edit_default.composite, models::minimax_h3::VideoCompositeMode::Off);
+
+        for (raw, expected) in [
+            ("off", models::minimax_h3::VideoCompositeMode::Off),
+            ("auto", models::minimax_h3::VideoCompositeMode::Auto),
+            ("on", models::minimax_h3::VideoCompositeMode::On),
+        ] {
+            let parsed = models::minimax_h3::EditInput::from_wire_value(json!({
+                "plate": "sha256:plate0",
+                "prompt": "Swap the jacket to leather.",
+                "composite": raw
+            }))
+            .expect("minimax-h3/edit accepts valid composite mode");
+            assert_eq!(parsed.composite, expected);
+        }
+        assert!(
+            models::minimax_h3::EditInput::from_wire_value(json!({
+                "plate": "sha256:plate0",
+                "prompt": "Swap the jacket to leather.",
+                "composite": "invalid_mode"
+            }))
+            .is_err()
+        );
 
         let h3_edit_alias = models::minimax_h3::EditInput::from_wire_value(json!({
             "plate": "sha256:plate0",
@@ -720,11 +766,349 @@ mod tests {
             quantize_count >= 8,
             "expected at least 8 built-in quantize entrypoints, found {quantize_count}"
         );
-        for flagship in ["_/qwen-image-2", "_/p-h3-image", "_/minimax-h3-image", "_/qwen4", "_/flux.3-klein"] {
+        for flagship in ["_/qwen-image-2", "_/p-h3-image", "_/minimax-h3-image", "_/qwen4", "_/flux.3-klein", "_/seedvr2", "_/relayvsr"] {
             let spec = find_spec(flagship).expect("flagship spec");
             let caps = spec.entrypoint_capabilities("quantize");
             assert!(caps.ephemeral_outputs, "{flagship}/quantize must be ephemeral");
             assert_eq!(caps.concurrency, ConcurrencyMode::Exclusive, "{flagship}/quantize must be exclusive");
         }
+    }
+
+    #[test]
+    fn minimax_h3_image_recipes_preserve_vae_decoder_and_expose_optional_vae_slot() {
+        let spec = &models::minimax_h3_image::SPEC;
+        let doc = spec.to_package_manifest_json();
+        let emitted_recipes = doc["recipes"].as_array().expect("minimax-h3-image manifest recipes");
+        for lane in ["int8", "nvfp4"] {
+            let recipe = spec
+                .recipes
+                .iter()
+                .find(|r| r.lane == lane)
+                .unwrap_or_else(|| panic!("missing minimax-h3-image `{lane}` recipe"));
+            assert_eq!(
+                recipe.plan.components,
+                &["transformer"],
+                "minimax-h3-image `{lane}` recipe must not quantize `vae_decoder` (cr-666)"
+            );
+            assert!(
+                recipe
+                    .plan
+                    .include
+                    .iter()
+                    .all(|pat| !pat.starts_with("vae_decoder.")),
+                "minimax-h3-image `{lane}` recipe must exclude `vae_decoder.*` patterns"
+            );
+            let emitted = emitted_recipes
+                .iter()
+                .find(|r| r["lane"] == lane)
+                .unwrap_or_else(|| panic!("missing emitted `{lane}` recipe"));
+            assert_eq!(emitted["plan"]["components"], json!(["transformer"]));
+            let canonical_plan = serde_json::to_string(&emitted["plan"]).unwrap();
+            assert!(!canonical_plan.contains("vae_decoder"), "{lane} canonical plan leaked vae_decoder: {canonical_plan}");
+        }
+        let nvfp4 = spec.recipes.iter().find(|r| r.lane == "nvfp4").expect("nvfp4 recipe");
+        for blk in 0..=2 {
+            let pat = format!("transformer.transformer_blocks.{blk}.ff.net.2.weight");
+            assert!(
+                nvfp4
+                    .plan
+                    .encodings
+                    .iter()
+                    .any(|&(p, e)| p == pat && e == "int8.convrot"),
+                "minimax-h3-image nvfp4 recipe must protect {pat} in int8.convrot (cr-709)"
+            );
+        }
+
+        let generate = spec.entrypoint("generate").expect("generate entrypoint");
+        let slots = generate.slots.expect("minimax-h3-image/generate slots");
+        let vae = slots
+            .iter()
+            .find(|s| s.name == "vae")
+            .expect("minimax-h3-image/generate must expose optional companion `vae` slot");
+        assert!(!vae.required, "companion `vae` slot must be optional");
+        assert_eq!(vae.default_ref, None, "companion `vae` slot must have no forced default_ref");
+        assert_eq!(vae.components, &["vae_decoder"]);
+
+        let primary_slots: Vec<&str> = slots
+            .iter()
+            .filter(|s| s.required && s.primary == Some(true))
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(primary_slots, vec!["model"]);
+    }
+
+    #[test]
+    fn qwen_image_2_canvas_recommended_steps_and_strict_quant_recipes() {
+        let spec = &models::qwen_image_2::SPEC;
+        let canvas = spec.canvas.expect("qwen-image-2 canvas policy");
+        assert_eq!(
+            (canvas.grid, canvas.min_side, canvas.max_side, canvas.max_mp, canvas.default_mp),
+            (32, 64, 8192, 16.0, 4.0)
+        );
+        let rec = spec
+            .prompting
+            .recommended
+            .expect("qwen-image-2 recommended defaults");
+        assert_eq!(rec.steps, Some(40));
+
+        let recipe_names: Vec<&str> = spec.recipes.iter().map(|r| r.name).collect();
+        assert_eq!(recipe_names, ["int8", "w4a8"]);
+        for recipe in spec.recipes {
+            assert!(
+                recipe.calibrate.is_none(),
+                "qwen-image-2 recipe {} must not reference Python calibrator",
+                recipe.name
+            );
+            assert!(
+                recipe
+                    .plan
+                    .include
+                    .contains(&"text_encoder.blk.*.attn_[qkv].weight")
+                    && recipe
+                        .plan
+                        .include
+                        .contains(&"text_encoder.blk.*.attn_output.weight"),
+                "qwen-image-2 recipe {} must tighten TE attention include globs",
+                recipe.name
+            );
+            assert!(
+                !recipe
+                    .plan
+                    .include
+                    .contains(&"text_encoder.blk.*.attn_[qkvo]*.weight"),
+                "qwen-image-2 recipe {} must not use loose attn_[qkvo]* glob",
+                recipe.name
+            );
+        }
+
+        let quantize_ep = spec.entrypoint("quantize").expect("quantize entrypoint");
+        assert_eq!(quantize_ep.export, None, "non-calibrated quantize uses default export");
+        assert_eq!(quantize_ep.accelerator, Some(false), "CPU quantize does not require GPU");
+        let slot_names: Vec<&str> = quantize_ep
+            .slots
+            .expect("quantize slots")
+            .iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(slot_names, ["source"]);
+        let out_ids: Vec<&str> = quantize_ep
+            .weights_outputs
+            .iter()
+            .map(|w| w.output_id)
+            .collect();
+        assert_eq!(out_ids, ["int8", "w4a8"]);
+
+        let ideogram = models::ideogram_4_6::SPEC.recipes;
+        assert_eq!(ideogram.len(), 2);
+        assert!(ideogram.iter().all(|recipe| recipe.plan.components == ["transformer"]));
+    }
+
+    #[test]
+    fn ph3_canvas_policy_and_upsampler_match_audit3() {
+        // Item 8: P-H3-Image CanvasPolicy matches actual 32 px grid / 256..=8192 / 16 MP spec.
+        assert_eq!(
+            models::p_h3_image::SPEC.canvas,
+            Some(cozy_plugin_spec::CanvasPolicy {
+                grid: 32,
+                min_side: 256,
+                max_side: 8192,
+                max_mp: 16.0,
+                default_mp: 4.0,
+            })
+        );
+
+        // Item 5: P-H3-Image native upsampler uses inline MediaHeaderPrefix + Ph3Upsampler validation.
+        let nr = models::p_h3_image::SPEC
+            .prompting
+            .native_rewriter
+            .expect("p-h3-image native rewriter");
+        assert_eq!(
+            nr.user_i2i,
+            cozy_plugin_spec::NativeUserFormat::MediaHeaderPrefix {
+                item_template: "<Picture {n}>: <__media__>",
+                draft_prefix: Some("Edit <Picture 1>. "),
+            }
+        );
+        assert_eq!(nr.unwrap, cozy_plugin_spec::NativeOutputUnwrapSpec::Ph3Upsampler);
+    }
+
+    #[test]
+    fn seedvr2_and_relayvsr_recipes_restrict_quantization_to_transformer_block_linears() {
+        // SeedVR2 upscale_image keeps "adain" color correction default.
+        let img_in = models::seedvr2::UpscaleImageInput::from_wire_value(json!({
+            "image": "sha256:abc123"
+        }))
+        .expect("seedvr2 upscale_image defaults");
+        assert_eq!(img_in.color_correction, "adain");
+
+        // Minimal fnmatch-compatible glob matcher (`*`, `[...]`) matching `tensorfs_tools::quantize::glob_match`.
+        fn glob_match(pat: &str, text: &str) -> bool {
+            let p: Vec<char> = pat.chars().collect();
+            let t: Vec<char> = text.chars().collect();
+            fn rec(p: &[char], t: &[char]) -> bool {
+                if p.is_empty() {
+                    return t.is_empty();
+                }
+                if p[0] == '*' {
+                    return rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..]));
+                }
+                if t.is_empty() {
+                    return false;
+                }
+                if p[0] == '['
+                    && let Some(end) = p[1..].iter().position(|&c| c == ']')
+                {
+                    let cls = &p[1..1 + end];
+                    return cls.contains(&t[0]) && rec(&p[2 + end..], &t[1..]);
+                }
+                p[0] == t[0] && rec(&p[1..], &t[1..])
+            }
+            rec(&p, &t)
+        }
+        let matches_recipe = |r: &cozy_plugin_spec::RecipeSpec, comp: &str, key: &str| {
+            r.plan.components.contains(&comp)
+                && r.plan
+                    .include
+                    .iter()
+                    .any(|pat| glob_match(pat, &format!("{comp}.{key}")))
+        };
+
+        // SeedVR2: ONLY `dit` block attention & MLP linear weights are quantized.
+        assert_eq!(models::seedvr2::SPEC.recipes.len(), 2);
+        for recipe in models::seedvr2::SPEC.recipes {
+            assert_eq!(recipe.plan.components, ["dit"]);
+            for included in [
+                "blocks.0.attn.proj_qkv.vid.weight",
+                "blocks.0.attn.proj_qkv.txt.weight",
+                "blocks.35.attn.proj_out.vid.weight",
+                "blocks.35.attn.proj_out.txt.weight",
+                "blocks.12.mlp.vid.proj_in.weight",
+                "blocks.12.mlp.vid.proj_out.weight",
+                "blocks.12.mlp.txt.proj_in.weight",
+                "blocks.12.mlp.txt.proj_out.weight",
+            ] {
+                assert!(
+                    matches_recipe(recipe, "dit", included),
+                    "seedvr2/{} must include dit.{included}",
+                    recipe.name
+                );
+            }
+            for (comp, protected) in [
+                ("vae", "encoder.conv_in.weight"),
+                ("vae", "decoder.mid_block.attentions.0.to_q.weight"),
+                ("conditioning", "positive"),
+                ("dit", "emb_in.proj_in.weight"),
+                ("dit", "emb_in.proj_out.weight"),
+                ("dit", "txt_in.weight"),
+                ("dit", "vid_in.proj.weight"),
+                ("dit", "vid_out.proj.weight"),
+                ("dit", "blocks.0.ada.vid.attn_scale"),
+                ("dit", "blocks.0.attn.norm_q.vid.weight"),
+                ("dit", "blocks.0.attn.proj_out.vid.bias"),
+                ("dit", "blocks.0.mlp.vid.proj_in.bias"),
+            ] {
+                assert!(
+                    !matches_recipe(recipe, comp, protected),
+                    "seedvr2/{} must NOT quantize {comp}.{protected}",
+                    recipe.name
+                );
+            }
+        }
+
+        // RelayVSR: ONLY `wan` block attn1/attn2 & ffn linear weights are quantized.
+        assert_eq!(models::relayvsr::SPEC.recipes.len(), 2);
+        for recipe in models::relayvsr::SPEC.recipes {
+            assert_eq!(recipe.plan.components, ["wan"]);
+            for included in [
+                "blocks.0.attn1.to_q.weight",
+                "blocks.0.attn1.to_k.weight",
+                "blocks.0.attn1.to_v.weight",
+                "blocks.0.attn1.to_out.0.weight",
+                "blocks.29.attn2.to_q.weight",
+                "blocks.29.attn2.to_k.weight",
+                "blocks.29.attn2.to_v.weight",
+                "blocks.29.attn2.to_out.0.weight",
+                "blocks.15.ffn.net.0.proj.weight",
+                "blocks.15.ffn.net.2.weight",
+            ] {
+                assert!(
+                    matches_recipe(recipe, "wan", included),
+                    "relayvsr/{} must include wan.{included}",
+                    recipe.name
+                );
+            }
+            for (comp, protected) in [
+                ("flash", "blocks.0.attn.to_q.weight"),
+                ("flash", "lr_encoder.0.weight"),
+                ("wan", "prompt_embeds"),
+                ("wan", "patch_embedding.weight"),
+                ("wan", "condition_embedder.time_embedder.linear_1.weight"),
+                ("wan", "condition_embedder.time_proj.weight"),
+                ("wan", "condition_embedder.text_embedder.linear_1.weight"),
+                ("wan", "lq_proj.conv1.weight"),
+                ("wan", "lq_proj.out_proj.weight"),
+                ("wan", "scale_shift_table"),
+                ("wan", "blocks.0.scale_shift_table"),
+                ("wan", "blocks.0.norm2.weight"),
+                ("wan", "blocks.0.attn1.norm_q.weight"),
+                ("wan", "blocks.0.attn1.to_q.bias"),
+                ("wan", "proj_out.weight"),
+            ] {
+                assert!(
+                    !matches_recipe(recipe, comp, protected),
+                    "relayvsr/{} must NOT quantize {comp}.{protected}",
+                    recipe.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_comes_whole_and_both_language_models_have_two_recipes() {
+        for id in ["_/qwen4", "_/qwen3.5"] {
+            let spec = find_spec(id).unwrap_or_else(|| panic!("missing spec {id}"));
+            // A slot that names `model` alone leaves out what reads Qwen4's pictures.
+            let whole = spec.entrypoints.iter().filter_map(|e| e.slots).flatten().all(|slot| slot.components.is_empty() && slot.component_use.is_empty());
+            assert_eq!(whole, id == "_/qwen4");
+            assert_eq!(spec.recipes.iter().map(|recipe| recipe.name).collect::<Vec<_>>(), ["q8_0", "q4_k"], "{id}");
+        }
+    }
+
+    /// Of every model. A recipe that runs code of its own, a hook or a calibrator, has none.
+    #[test]
+    fn a_recipes_fingerprint_is_the_sha256_of_its_plan() {
+        use sha2::{Digest, Sha256};
+
+        fn sorted(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let mut entries: Vec<_> = map.iter().map(|(key, value)| (key.clone(), sorted(value))).collect();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    serde_json::Value::Object(entries.into_iter().collect())
+                }
+                serde_json::Value::Array(items) => items.iter().map(sorted).collect(),
+                other => other.clone(),
+            }
+        }
+
+        let (mut checked, mut wrong) = (0, vec![]);
+        for spec in ALL_SPECS {
+            let doc = spec.to_package_manifest_json();
+            for recipe in doc["recipes"].as_array().into_iter().flatten() {
+                let plan = &recipe["plan"];
+                let expected = if plan.get("hook").is_some() || recipe.get("calibrate").is_some() {
+                    String::new()
+                } else {
+                    let digest = Sha256::digest(sorted(plan).to_string());
+                    format!("sha256:{}", digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+                };
+                checked += 1;
+                if recipe["fingerprint"] != expected.as_str() {
+                    wrong.push(format!("{} {}: {expected}", spec.id, recipe["name"]));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "these recipes need another fingerprint:\n{}", wrong.join("\n"));
+        assert!(checked >= 20, "only {checked} recipes");
     }
 }

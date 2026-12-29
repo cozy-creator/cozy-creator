@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::common::{
@@ -502,8 +503,8 @@ pub fn smart_resize(
     }
 
     let f = f64::from(factor);
-    let mut h_bar = ((h / f).round() as u64 * u64::from(factor)).max(u64::from(factor));
-    let mut w_bar = ((w / f).round() as u64 * u64::from(factor)).max(u64::from(factor));
+    let mut h_bar = ((h / f).round_ties_even() as u64 * u64::from(factor)).max(u64::from(factor));
+    let mut w_bar = ((w / f).round_ties_even() as u64 * u64::from(factor)).max(u64::from(factor));
 
     if h_bar * w_bar > max_pixels {
         let beta = ((h * w) / (max_pixels as f64)).sqrt();
@@ -595,15 +596,25 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         // (e.g. 24 frames @ 24 fps -> [0, 12]; 25 frames -> [0, 12] + [24, 24]) WITHOUT double-
         // subsampling clips whose `frame_times` are already pre-sampled sparser than `1/eff_sample_fps`
         // (e.g. 64 pre-sampled frames spanning a 300s 24-fps clip).
+        let t0 = m.frame_times[0];
         let target_dt = 1.0 / eff_sample_fps;
         let mut idx_out = vec![0u32];
-        let mut ts_out = vec![m.frame_times[0]];
-        let mut next_t = m.frame_times[0] + target_dt;
+        let mut ts_out = vec![t0];
+        let mut grid_k: u64 = 1;
+        let mut next_t = t0 + target_dt;
         for (i, &t) in m.frame_times.iter().enumerate().skip(1) {
             if t + 1e-6 >= next_t {
                 idx_out.push(i as u32);
                 ts_out.push(t);
-                next_t = (next_t + target_dt).max(t + target_dt);
+                // Advance on the fixed target-FPS grid (never re-anchoring to `t`) so non-divisor
+                // source frame rates (e.g. 25 fps @ 2 fps) do not accumulate drift over long clips.
+                let steps = (((t + 1e-6) - t0) / target_dt).floor();
+                grid_k = if steps.is_finite() && steps >= 0.0 && steps < (u64::MAX as f64) {
+                    (steps as u64).saturating_add(1).max(grid_k.saturating_add(1))
+                } else {
+                    grid_k.saturating_add(1)
+                };
+                next_t = t0 + (grid_k as f64) * target_dt;
             }
         }
         (idx_out, ts_out)
@@ -1003,6 +1014,15 @@ fn patch_embed<'g>(
 /// Qwen3-VL vision encoder tower (`MediaFn`, exact port of `tools/mtmd/models/qwen3vl.cpp`).
 pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
     let c = o.config::<VisionConfigEnvelope>()?.into_vision();
+    vision_tower_with_config(o, &c, a)
+}
+
+#[doc(hidden)]
+pub fn vision_tower_with_config<'g>(
+    o: &Ops<'g>,
+    c: &Qwen3VlVisionConfig,
+    a: &Patches<'g>,
+) -> AuthorResult<MediaRows<'g>> {
     c.validate()?;
 
     let n_pairs = a.grid.temporal as usize;
@@ -1176,36 +1196,9 @@ fn prepend_mask_for_missing_ids<'g>(
     Err(AuthorError::Unsupported {
         op: "qwen3_vl::prepend_mask_for_missing_ids".into(),
         detail: format!(
-            "missing_low_vocab_ids={missing_low_vocab_ids} requires a `-inf` fill/mask weight ('output.low_vocab_mask.weight') or host mask application via apply_missing_low_vocab_mask_f32"
+            "missing_low_vocab_ids={missing_low_vocab_ids} requires a `-inf` fill/mask weight ('output.low_vocab_mask.weight')"
         ),
     })
-}
-
-/// Host reference helper prepending `f32::NEG_INFINITY` for `0..missing_low_vocab_ids` per row
-/// (`llama.cpp` `src/models/qwen3vl.cpp:170-188`).
-pub fn apply_missing_low_vocab_mask_f32(
-    raw_logits: &[f32],
-    rows: usize,
-    eff_vocab: usize,
-    missing_low_vocab_ids: usize,
-) -> AuthorResult<Vec<f32>> {
-    if raw_logits.len() != rows * eff_vocab {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen3_vl::apply_missing_low_vocab_mask_f32".into(),
-            detail: format!(
-                "raw_logits len {} != rows({rows}) * eff_vocab({eff_vocab})",
-                raw_logits.len()
-            ),
-        });
-    }
-    let full_vocab = missing_low_vocab_ids + eff_vocab;
-    let mut out = vec![f32::NEG_INFINITY; rows * full_vocab];
-    for r in 0..rows {
-        let src = &raw_logits[r * eff_vocab..(r + 1) * eff_vocab];
-        let dst = &mut out[r * full_vocab + missing_low_vocab_ids..(r + 1) * full_vocab];
-        dst.copy_from_slice(src);
-    }
-    Ok(out)
 }
 
 /// Qwen3-VL text decoder forward (`ForwardFn`, exact port of `src/models/qwen3vl.cpp`).
@@ -1402,6 +1395,16 @@ mod tests {
         assert_eq!(
             smart_resize(256, 256, 32, 4096, 1_003_520).unwrap(),
             (256, 256)
+        );
+        // cr-672 [P2-6]: Ties-to-even rounding (`720 / 32 = 22.5 -> 22 * 32 = 704`, matching
+        // Python `round()` / HF `Qwen2VLImageProcessor` & `llama.cpp` `mtmd-image.cpp`).
+        assert_eq!(
+            smart_resize(1280, 720, 32, 65_536, 16_777_216).unwrap(),
+            (1280, 704)
+        );
+        assert_eq!(
+            smart_resize(720, 1280, 32, 65_536, 16_777_216).unwrap(),
+            (704, 1280)
         );
         // Large 4096x2048 downscales below max_pixels keeping multiples of 32.
         let (h, w) = smart_resize(2048, 4096, 32, 4096, 1_003_520).unwrap();
@@ -1614,16 +1617,9 @@ mod tests {
     }
 
     #[test]
-    fn hf_hidden_state_tap_and_missing_low_vocab_mask_match_spec() {
+    fn hf_hidden_state_tap_matches_spec() {
         assert_eq!(hf_hidden_state_to_tap(0), Tap::Embedding);
         assert_eq!(hf_hidden_state_to_tap(4), Tap::BlockOut(3));
-
-        // Qwen3-VL missing low vocab IDs mask prepends `-inf` before valid logits.
-        let masked = apply_missing_low_vocab_mask_f32(&[1.5, -2.0, 0.25], 1, 3, 2).unwrap();
-        assert_eq!(masked.len(), 5);
-        assert!(masked[0].is_infinite() && masked[0].is_sign_negative());
-        assert!(masked[1].is_infinite() && masked[1].is_sign_negative());
-        assert_eq!(&masked[2..5], &[1.5, -2.0, 0.25]);
     }
 
     #[test]
@@ -1773,6 +1769,43 @@ mod tests {
                     if key.contains("incomplete split 4D vision patch embedding pair")
             ),
             "expected MissingWeight for incomplete pair, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn sample_video_pairs_advances_on_fixed_grid_without_fps_drift_on_25fps_at_2fps() {
+        // 60 seconds at 25 fps (1500 frames) sampled at 2 fps:
+        // Non-divisor rate (`25 / 2 = 12.5`) previously drifted to stride 13 (1.923 fps -> 58 pairs).
+        // Fixed-grid advancement selects exact alternating frames 0, 13, 25, 38, 50, ... -> 120 frames (60 pairs).
+        let frames = 60 * 25;
+        let clip_25 = MediaInfo {
+            kind: MediaKind::Video,
+            width: 128,
+            height: 128,
+            frames,
+            fps: 25.0,
+            sample_fps: Some(2.0),
+            frame_times: (0..frames).map(|i| f64::from(i) / 25.0).collect(),
+            samples: 0,
+            sample_rate: 0,
+            channels: 3,
+        };
+        let pairs = sample_video_pairs(&clip_25, 2.0).unwrap();
+        assert_eq!(
+            pairs.len(),
+            60,
+            "60s @ 25 fps sampled at 2 fps must yield exact 60 pairs (120 frames), got {}",
+            pairs.len()
+        );
+        assert_eq!((pairs[0].frame_0, pairs[0].frame_1), (0, 13));
+        assert_eq!((pairs[1].frame_0, pairs[1].frame_1), (25, 38));
+        assert_eq!((pairs[2].frame_0, pairs[2].frame_1), (50, 63));
+        let last = pairs.last().unwrap();
+        assert_eq!((last.frame_0, last.frame_1), (1475, 1488));
+        assert!(
+            (last.time_0 - 59.0).abs() < 1e-9 && (last.time_1 - 59.52).abs() < 1e-9,
+            "final pair must track 59.0s..59.52s without cumulative drift, got {:?}",
+            last
         );
     }
 }

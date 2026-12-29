@@ -37,7 +37,6 @@ int launch_fattn_vec_d256(const StrassenGgmlFattnVecDesc & desc, int parallel_bl
 
 // Gated Delta Net & SSM Conv (`gdn_ssm_inst.cu`, wraps upstream `gated_delta_net.cu` + `ssm-conv.cu`)
 int launch_gdn(const StrassenGgmlGdnDesc & desc, cudaStream_t stream);
-int launch_ssm_conv(const StrassenGgmlSsmConvDesc & desc, cudaStream_t stream);
 int launch_ssm_conv_state(const StrassenGgmlSsmConvStateDesc & desc, cudaStream_t stream);
 
 // Top-K MoE & RoPE / M-RoPE (`moe_rope_inst.cu`, wraps upstream `topk-moe.cu` + `rope.cu`)

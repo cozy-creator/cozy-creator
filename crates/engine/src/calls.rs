@@ -602,12 +602,21 @@ impl Calls {
             .map_or(Some(crate::access::Ready::Yes), |runs| runs.source_ready(key))
     }
 
-    /// The preparing runs of run `id`'s project, or of none, that nothing here prepares are taken up (`runs::resume_scope`).
-    pub(crate) fn resume_beside(&self, engine: &Engine, id: &str) -> io::Result<()> {
+    /// The preparing runs of run `id`'s project, or of none, that nothing here prepares are taken up (`runs::resume_scope`). What a project's
+    /// asked for is in its folder, which only its own thread asks. If that can't read it now, the project is opened anew by who next asks
+    /// for it, which takes them up.
+    pub(crate) fn resume_beside(&self, engine: &Arc<Engine>, id: &str) -> io::Result<()> {
         let Some(runs) = self.runs.upgrade() else { return Ok(()) };
-        let scope = engine.private_storage(id)?;
-        let project = scope.as_ref().map(|scope| scope.project_id.clone());
-        crate::private_io::within(scope, || crate::runs::resume_scope(&runs, project.as_deref()))
+        let Some(scope) = engine.private_storage(id)? else { return crate::runs::resume_scope(&runs, None) };
+        let (runs, project, id) = (Arc::downgrade(&runs), scope.project_id.clone(), id.to_owned());
+        engine.later_in(scope, move |engine| {
+            let Some(runs) = runs.upgrade() else { return };
+            if let Err(error) = crate::runs::resume_scope(&runs, Some(&project)) {
+                tracing::warn!("a run that waited isn't prepared again yet: {}", crate::private_io::kind(&error));
+            }
+            if engine.left_preparing(&id) { crate::private_io::opens_anew(engine, &project); }
+        });
+        Ok(())
     }
 
     pub(crate) fn tensorfs(&self, id: &str) -> Option<api::machine::TensorFSOptions> {
@@ -642,21 +651,17 @@ impl Calls {
         held: &HeldGeneration,
         document: &Value,
         spool: &Path,
+        installed: &[crate::journal::Installation],
     ) -> Caller {
         let key = self.run_key(&record.id);
         let submission = record.submission.as_ref();
         let actor = submission.map(|s| s.actor.clone()).unwrap_or_default();
-        let installed = self
-            .service
-            .upgrade()
-            .and_then(|s| s.engine.installations(&actor).ok())
-            .unwrap_or_default();
         let callables = invocables(
             &held.record,
             &record.invocation.module,
             document,
             Some(record.invocation.entrypoint.as_str()),
-            &installed,
+            installed,
         )
         .1;
         let parent = Arc::new(Parent {
@@ -2632,6 +2637,7 @@ fn record_call(
         "attempt": record.attempt.max(1), "module": call.module, "export": call.function,
         "label": call.label, "status": status, "error_code": error_code, "error": error,
         "called_unix_ms": record.accepted_at_ms, "finished_unix_ms": record.finished_at_ms,
+        "starting_unix_ms": record.starting_at_ms, "started_unix_ms": record.started_at_ms, "fetched": record.fetched,
         "measurements": measurements, "computation_digest": record.memo.computation,
         "memoized": record.memo.memoized, "unmemoized": record.memo.unmemoized,
         "memo_basis": record.memo.basis,
@@ -3028,6 +3034,52 @@ mod wasm_invocable_tests {
         .expect_err("multi-GPU gang parent must still refuse single-rank release");
         assert_eq!(gang_err.0, "gpu_release_refused");
         assert!(gang_err.1.contains("multi-GPU"));
+    }
+
+    /// How long a run of 54 s only waited for its calls, by their records in its log: each its request, who called it, when it was asked,
+    /// started and ended, and when its weights came, in seconds from the run's start.
+    #[test]
+    fn a_run_says_how_long_it_only_waited_for_its_calls() {
+        type Each<'a> = (&'a str, &'a str, [u64; 3], Option<(u64, u64)>);
+        let waited_s = |calls: &[Each]| {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::open(&dir.path().join("execution"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+            let invocation = crate::journal::Invocation { package: "_/character".into(), entrypoint: "find_in_video".into(), ..Default::default() };
+            let asked = crate::journal::Accepting { id: "run", digest: "sha256:run", invocation, objects: &[], spec: b"{}" };
+            let root = engine.accept_runs("actor", vec![asked], false).unwrap().pop().unwrap().unwrap().0;
+            assert!(engine.claim_for_test(&root.id).unwrap());
+            let at = |s: u64| 1_000_000 + s * 1_000;
+            for (index, &(request, by, [called, started, ended], fetched)) in calls.iter().enumerate() {
+                let parent = Parent {
+                    key: RunKey::new(None, &root.id), id: root.id.clone(), request: by.into(), actor: "actor".into(), spool: PathBuf::new(), callables: HashMap::new(),
+                    pure: false, pure_callables: Default::default(), inputs: vec![], calls: Mutex::new(CallTable::default()),
+                };
+                let call = ChildCall {
+                    child: String::new(), module: "_/qwen4".into(), function: "ask".into(), label: "ask".into(), recorded: false, request: request.into(), settled: None,
+                    progress: (0, None),
+                };
+                let record = Execution {
+                    id: format!("{}", 1_000_000_000_000 + index as u64), state: State::Completed, accepted_at_ms: at(called), starting_at_ms: at(started), started_at_ms: at(started),
+                    finished_at_ms: at(ended), fetched: fetched.map(|(from, to)| (at(from), at(to))), ..root.clone()
+                };
+                assert!(record_call(&engine, &parent, index as u64, &call, &record));
+            }
+            let result = crate::journal::ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+            engine.finish(&root.id, crate::journal::Outcome::Completed(result)).unwrap();
+            let ended = Execution { started_at_ms: at(0), finished_at_ms: at(54), ..engine.get(&root.id).unwrap() };
+            engine.waited(&ended).unwrap() / 1_000
+        };
+        // `character/find_in_video`'s first run on a machine: 38 s for Qwen4's download, then 2 for BiRefNet's.
+        let first: [Each; 5] =
+            [("r/0", "r", [0, 0, 2], None), ("r/1", "r", [2, 40, 48], Some((3, 40))), ("r/2", "r", [48, 48, 49], None), ("r/3", "r", [49, 49, 50], None), ("r/4", "r", [50, 52, 54], None)];
+        assert_eq!(waited_s(&first), 40);
+        // Another call computes until 30 of the 40 s.
+        assert_eq!(waited_s(&[("r/0", "r", [2, 2, 30], None), ("r/1", "r", [2, 40, 48], None)]), 10);
+        // Its weights come after it has started.
+        assert_eq!(waited_s(&[("r/0", "r", [2, 4, 48], Some((10, 40)))]), 32);
+        // The call that waits was made by one that only waits for it.
+        assert_eq!(waited_s(&[("r/0/0", "r/0", [3, 40, 48], None), ("r/0", "r", [2, 2, 50], None)]), 37);
+        assert_eq!(waited_s(&[]), 0);
     }
 
     #[test]
@@ -3492,9 +3544,34 @@ mod cl1495_fast_package_calls_tests {
                         "module": "fast_demo",
                         "export": "echo",
                         "schema_hash": "1122334455667788",
-                        "request": { "fields": [{ "name": "text", "type": "str" }] },
+                        "request": { "fields": [
+                            { "name": "text", "type": "str" },
+                            { "name": "prompt", "wire": "optional", "default": "", "type": { "prompt": {
+                                "kinds": ["image"], "labels": [{ "as": "image {n}" }], "promote_edit_to_front": true
+                            } } }
+                        ] },
                         "result": { "fields": [{ "name": "reply", "type": "str" }] },
                         "models": []
+                    },
+                    {
+                        "name": "edit",
+                        "module": "fast_demo",
+                        "export": "edit",
+                        "schema_hash": "3344556677889900",
+                        "request": { "fields": [{ "name": "prompt", "type": { "prompt": { "kinds": ["image"] } } }] },
+                        "result": { "fields": [] },
+                        "models": [],
+                        "estimate": { "size": { "read": "sum(request.prompt.references.map(r, megapixels(r.file)))" } }
+                    },
+                    {
+                        "name": "film",
+                        "module": "fast_demo",
+                        "export": "film",
+                        "schema_hash": "4455667788990011",
+                        "request": { "fields": [{ "name": "seconds", "type": "float" }] },
+                        "result": { "fields": [] },
+                        "models": [],
+                        "estimate": { "size": { "seconds": "request.seconds" }, "ms": "size.seconds * 1000.0" }
                     }
                 ]
             });
@@ -3574,7 +3651,7 @@ mod cl1495_fast_package_calls_tests {
 
             let held = service.catalog.resolve(gen_id).unwrap();
             let spool = root.join("parent-spool");
-            let caller = calls.caller(&parent_rec, &held, &iface, &spool);
+            let caller = calls.caller(&parent_rec, &held, &iface, &spool, &service.engine.installations("actor").unwrap());
             let parent = Arc::clone(&caller.parent);
             Self {
                 _dir: dir,
@@ -3608,7 +3685,7 @@ mod cl1495_fast_package_calls_tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 if let Ok(rec) = self.service.engine.get(child_id) {
-                    if rec.state == State::Queued && rec.waiting.is_none() {
+                    if rec.state == State::Queued && rec.waiting_reason.as_deref() != Some(crate::journal::PREPARING) {
                         return rec;
                     }
                     if rec.state.terminal() {
@@ -3625,6 +3702,50 @@ mod cl1495_fast_package_calls_tests {
             self.calls.stop(&self.service.engine);
             let _ = self.service.force_stop();
         }
+    }
+
+    /// What a package calls hears its pictures by its own labels, however the caller's prompt names them (cl-1807).
+    #[test]
+    fn a_called_model_hears_pictures_by_its_labels() {
+        let fx = FastCallFixture::new();
+        let Some(Request::ChildCall(mut call)) = fx.child_call_frame(1, 0, "").request else { unreachable!() };
+        let prompt = json!({"text": "<edit:falls> at night, with the boat of <Red_Boat>.", "references": [{"key": "red-boat"}, {"name": "falls"}]});
+        call.payload = json!({"payload": {"text": "", "prompt": prompt}, "models": {}}).to_string();
+        let (child, _) = fx.calls.admit_child_call(&fx.parent, &call).unwrap();
+        let called = fx.wait_child_ready(&child);
+        let heard = &called.invocation.input["prompt"];
+        assert_eq!(heard["text"], "image 1 at night, with the boat of image 2.", "{:?} {:?}", called.state, called.failure);
+        assert_eq!(heard["references"], json!([{"key": "falls", "role": "edit"}, {"key": "red-boat"}]));
+        fx.stop();
+    }
+
+    /// A called model's picture is measured from the file its caller passed, and its time kept by that size (cl-1808).
+    #[test]
+    fn a_called_models_pictures_are_measured() {
+        let fx = FastCallFixture::new();
+        let mut photo = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        photo.extend([4000u32.to_be_bytes(), 3000u32.to_be_bytes()].concat());
+        photo.extend(b"\x08\x02\0\0\0\0\0\0\0\0\0\0\0IEND\xaeB`\x82");
+        let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&photo));
+        std::fs::create_dir_all(&fx.parent.spool).unwrap();
+        std::fs::write(fx.parent.spool.join("image-0"), &photo).unwrap();
+        let Some(Request::ChildCall(mut call)) = fx.child_call_frame(1, 0, "").request else { unreachable!() };
+        (call.export, call.schema_hash) = ("edit".into(), "3344556677889900".into());
+        call.saved = vec![executor_api::SavedFile { asset_ref: "attempt:parent/image/0".into(), digest: digest.clone(), media_type: "image/png".into() }];
+        let prompt = json!({"text": "A hat", "references": [{"key": "cat", "type": "image", "role": "edit", "file": digest}]});
+        call.payload = json!({"payload": {"prompt": prompt}, "models": {}}).to_string();
+        let (child, _) = fx.calls.admit_child_call(&fx.parent, &call).unwrap();
+        let called = fx.wait_child_ready(&child);
+        assert_eq!(called.size.and_then(|size| size.get("read")), Some(12.0), "{:?} {:?}", called.state, called.failure);
+        assert!(called.sized);
+        // One with a formula of its own isn't timed by its size alone.
+        let Some(Request::ChildCall(mut call)) = fx.child_call_frame(2, 1, "").request else { unreachable!() };
+        (call.export, call.schema_hash) = ("film".into(), "4455667788990011".into());
+        call.payload = json!({"payload": {"seconds": 15.0}, "models": {}}).to_string();
+        let (child, _) = fx.calls.admit_child_call(&fx.parent, &call).unwrap();
+        let called = fx.wait_child_ready(&child);
+        assert_eq!((called.size.and_then(|size| size.get("seconds")), called.sized), (Some(15.0), false), "{:?} {:?}", called.state, called.failure);
+        fx.stop();
     }
 
     #[test]
@@ -3842,7 +3963,7 @@ mod cl1495_fast_package_calls_tests {
     }
 
     #[test]
-    fn cl1495_fifty_sequential_child_calls_sub_5ms_median_latency_and_zero_sync_writes() {
+    fn cl1495_fifty_sequential_child_calls_wait_for_no_clock_and_write_nothing_synchronously() {
         let fx = FastCallFixture::new();
         let sync_before = fx.service.engine.sync_sqlite_writes();
 
@@ -3874,7 +3995,7 @@ mod cl1495_fast_package_calls_tests {
                         }
                     }
                 }
-                epoch = engine_bg.wait_activity(epoch, Some(Duration::from_millis(5)));
+                epoch = engine_bg.wait_activity(epoch, None);
             }
         });
 
@@ -3890,11 +4011,12 @@ mod cl1495_fast_package_calls_tests {
                 progress_label: format!("echo-{i}"),
                 saved: vec![],
             };
-            let t0 = Instant::now();
+            let (t0, before) = (Instant::now(), fx.service.engine.activity_epoch());
             let rx = fx
                 .calls
                 .call_direct(&fx.parent, i + 1, &call)
                 .expect("call_direct ok");
+            assert!(fx.service.engine.activity_epoch() > before, "call {i} wakes nobody, and nobody looks again by the clock");
             let ans = rx.blocking_recv().expect("oneshot completion");
             let dt = t0.elapsed();
             assert!(ans.ok && ans.state == "succeeded", "call {i} failed: {ans:?}");
@@ -3914,10 +4036,6 @@ mod cl1495_fast_package_calls_tests {
             "cl-1495 50 sequential child calls: median={:.3}ms, p95={:.3}ms",
             median.as_secs_f64() * 1000.0,
             p95.as_secs_f64() * 1000.0,
-        );
-        assert!(
-            median < Duration::from_millis(5),
-            "median child call dispatch latency must be < 5 ms, got {median:?} (p95={p95:?})"
         );
         assert_eq!(
             fx.service.engine.sync_sqlite_writes(),

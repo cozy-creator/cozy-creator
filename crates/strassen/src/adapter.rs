@@ -1047,7 +1047,8 @@ impl AttentionPolicy {
     /// - When pinning a sparse backend (`BlockSparseInt8Mma | BlockSparseInt8Fp8Wgmma | BlockSparseFp8Tcgen05`),
     ///   preserves the hybrid dense warmup schedule (`dense_first_steps` / `dense_last_steps`).
     /// - When pinning a non-sparse dense backend, clears `dense_first_steps` and `dense_last_steps`
-    ///   to `0` so explicit dense pins NEVER flip backends mid-denoise.
+    ///   to `0` and sets `dense_step_backend = backend` so explicit dense pins NEVER flip backends
+    ///   mid-denoise or fall back to a stale lossy `dense_step_backend`.
     /// - When pinning a 16-bit lossless backend (`Auto`, `Cudnn`, `FlashAttention`, `Fp16Accum`),
     ///   also sets `exact_backend = backend` so exact/outlier layers honor the explicit pin, while
     ///   lossy pins preserve `exact_backend` so exact layers are never quantized.
@@ -1059,6 +1060,7 @@ impl AttentionPolicy {
         if !backend.is_sparse() {
             self.dense_first_steps = 0;
             self.dense_last_steps = 0;
+            self.dense_step_backend = backend;
         }
         if !backend.is_lossy() {
             self.exact_backend = backend;
@@ -1227,55 +1229,6 @@ impl AttentionPolicy {
         }
 
         Ok(self.backend)
-    }
-}
-
-/// Rounding mode for native CUDA quantized-lane LoRA/LoKr baking (`strassen_lora_bake.cu`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum QuantBakeRounding {
-    /// Deterministic round-to-nearest-even.
-    Nearest,
-    /// Deterministic error-feedback rounding (32-column runs for `fp8.rowwise`/`int8.convrot`,
-    /// 16-element blocks for `nvfp4`) — preserves small sub-half-ULP LoRA updates deterministically.
-    #[default]
-    Feedback,
-    /// Counter-based Philox stochastic rounding (deterministic per `(seed, element_index)`).
-    Stochastic,
-}
-
-impl QuantBakeRounding {
-    #[inline]
-    pub const fn to_abi(self) -> i32 {
-        match self {
-            Self::Nearest => 0,
-            Self::Feedback => 1,
-            Self::Stochastic => 2,
-        }
-    }
-}
-
-/// Scale-grid update policy for native CUDA quantized-lane LoRA/LoKr baking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum QuantBakeGrid {
-    /// Recompute exact per-row (`fp8.rowwise`/`int8.convrot`) or per-16-block (`nvfp4`) scales.
-    #[default]
-    Refit,
-    /// Keep existing row scales (`fp8.rowwise`/`int8.convrot`) or grow `nvfp4` block scales only
-    /// where baked values exceed `E2M1_OUTGROWN = 7/6` of the block's max.
-    Keep,
-}
-
-impl QuantBakeGrid {
-    #[inline]
-    pub const fn to_abi(self) -> i32 {
-        match self {
-            Self::Refit => 0,
-            Self::Keep => 1,
-        }
     }
 }
 
@@ -4408,6 +4361,7 @@ mod tests {
                 .unwrap();
             assert_eq!(pinned.dense_first_steps, 0, "dense pin {dense_pin:?} must clear dense_first_steps");
             assert_eq!(pinned.dense_last_steps, 0, "dense pin {dense_pin:?} must clear dense_last_steps");
+            assert_eq!(pinned.dense_step_backend, dense_pin, "dense pin {dense_pin:?} must update dense_step_backend");
             assert_eq!(pinned.min_seq_len, 0, "dense pin {dense_pin:?} must clear min_seq_len");
             for step in 0..8 {
                 assert_eq!(

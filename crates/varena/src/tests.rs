@@ -18,7 +18,7 @@ use crate::manager::{
     WorkingScope,
 };
 use crate::regime::{
-    ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeInput,
+    DRIVER_ROOM_BYTES, ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeInput,
     measured_usable_vram_bytes, select_regime,
 };
 use crate::scratch::ScratchArena;
@@ -243,6 +243,47 @@ fn four_rung_reclaim_ordering_and_off_lock_invariants() {
     assert!(host_store.lock().unwrap().contains_key(&[0xAB; 32]));
     assert_eq!(region.state(), RegionState::Unmapped);
     assert_eq!(arena.mapped_bytes(), 0);
+}
+
+/// cr-745: a picture model that nobody has used for an hour gives before the language model that has just answered, whichever was loaded first.
+#[test]
+fn the_model_used_longest_ago_gives_first() {
+    struct Idle(u64, usize, Arc<Mutex<Vec<u64>>>);
+    impl ReclaimHook for Idle {
+        fn name(&self) -> &str { "idle model" }
+        fn priority(&self) -> HookPriority { HookPriority::WarmCache }
+        fn owner_id(&self) -> Option<u64> { Some(self.0) }
+        fn reclaimable_bytes(&self) -> usize { self.1 }
+        fn reclaim(&self, _: usize) -> usize {
+            self.2.lock().unwrap().push(self.0);
+            0
+        }
+    }
+    let mgr = GpuMemoryManager::with_backend_and_reserve(Arc::new(MockBackend::new(0, 64 * MIB, 0)), 0);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let loads = |id| mgr.register_hook(Arc::new(Idle(id, 1 << id, Arc::clone(&asked))));
+    let order = || {
+        asked.lock().unwrap().clear();
+        mgr.reclaim(MIB).unwrap();
+        std::mem::take(&mut *asked.lock().unwrap())
+    };
+    let _held = [1, 2, 3].map(loads);
+    assert_eq!((order(), mgr.idle_bytes_beside_run()), (vec![1, 2, 3], 0), "as they were loaded, and nothing has run");
+    mgr.run_begins(&[1]);
+    assert_eq!((order(), mgr.idle_bytes_beside_run()), (vec![2, 3, 1], 0b1100));
+    let _new = loads(4);
+    assert_eq!(mgr.idle_bytes_beside_run(), 0b1100, "what the run loads is its own");
+    // A text encoder and its transformer: neither counts as another's.
+    mgr.run_begins(&[2, 4]);
+    assert_eq!((order(), mgr.idle_bytes_beside_run()), (vec![3, 1, 2, 4], 0b1010));
+    // One without an owner, that a run has loaded and the next run of the same model uses again.
+    let encoder = FnReclaimHook::new("text encoder", HookPriority::WarmCache, |_| 0).that_runs_with(Some(2)).with_reclaimable(|| 1 << 8);
+    assert_eq!(encoder.owner_id(), None);
+    let _encoder = mgr.register_hook(Arc::new(encoder));
+    mgr.run_begins(&[2, 4]);
+    assert_eq!(mgr.idle_bytes_beside_run(), 0b1010);
+    mgr.run_begins(&[1]);
+    assert_eq!(mgr.idle_bytes_beside_run(), 0b1_0001_1100, "another model's run");
 }
 
 #[test]
@@ -2897,6 +2938,53 @@ fn finding4_and_finding9_warm_lease_release_and_continuous_ensure_mapped_leased(
     }
 }
 
+/// Captured graphs and kernels' code take from the slack what the driver doesn't need, so a plan that fits goes on fitting. What
+/// is more than that lowers the ceiling, and the driver's room is what is free, or what a cap leaves.
+#[test]
+fn graphs_and_code_lie_in_the_slack_but_for_the_drivers_room() {
+    let backend = Arc::new(PreexistingExternalBackend::new(24 * GIB, 250 * MIB, 8 * GIB));
+    let mgr = GpuMemoryManager::with_backend(backend.clone());
+    mgr.record_baseline_overhead(250 * MIB);
+    let fits = 16 * GIB - MEASURED_BASELINE_SLACK_BYTES - 250 * MIB;
+    assert_eq!(mgr.usable_capacity_bytes(), fits);
+    let model = mgr.alloc_persistent(fits - 100 * MIB, 1).unwrap();
+    let unused = mgr.usable_capacity_bytes() - mgr.tracked_resident_bytes();
+    assert!(unused >= 90 * MIB);
+
+    let holds = MEASURED_BASELINE_SLACK_BYTES - DRIVER_ROOM_BYTES;
+    backend.inner.set_extra_driver_used_bytes(holds);
+    mgr.debit_external_vram(ExternalVramKind::GraphExec, 7, (holds - 8 * MIB) as u64);
+    mgr.debit_external_vram(ExternalVramKind::ModuleCode, 7, 8 * MIB as u64);
+    assert_eq!(mgr.usable_capacity_bytes(), fits, "they lie in the slack");
+    assert_eq!(mgr.driver_room_bytes() - unused, DRIVER_ROOM_BYTES, "beside a full plan the driver keeps its room");
+    // Then no more graphs where the plan needs the rest again, but some where it leaves more than the driver needs.
+    assert_eq!(mgr.room_for_graphs(), unused - DRIVER_ROOM_BYTES);
+    // On a card that is shared as well, a user's own, where what is really free decides beside the ceiling.
+    for shared in [false, true] {
+        mgr.set_shared(shared);
+        assert_eq!(mgr.free_bytes(), unused);
+        let more = mgr.alloc_persistent(unused - 50 * MIB, 1).unwrap();
+        assert_eq!(mgr.room_for_graphs(), 0);
+        mgr.free_persistent(more, 1).unwrap();
+        mgr.trim_fast().unwrap();
+    }
+    mgr.set_shared(false);
+    mgr.free_persistent(model, 1).unwrap();
+    mgr.trim_fast().unwrap();
+    assert_eq!(mgr.tracked_resident_bytes(), 0);
+
+    backend.inner.set_extra_driver_used_bytes(holds + 100 * MIB);
+    mgr.debit_external_vram(ExternalVramKind::GraphExec, 7, (holds + 92 * MIB) as u64);
+    assert_eq!(mgr.usable_capacity_bytes(), fits - 100 * MIB, "the slack holds no more");
+    assert_eq!(mgr.driver_room_bytes() - mgr.usable_capacity_bytes(), DRIVER_ROOM_BYTES);
+
+    mgr.set_vram_cap(Some(6 * GIB));
+    assert_eq!(mgr.driver_room_bytes(), 6 * GIB - 250 * MIB - holds - 100 * MIB, "a cap counts what is Cozy's own");
+    mgr.credit_external_vram(ExternalVramKind::GraphExec, 7);
+    mgr.credit_external_vram(ExternalVramKind::ModuleCode, 7);
+    assert_eq!(mgr.usable_capacity_bytes(), 6 * GIB - MEASURED_BASELINE_SLACK_BYTES - 250 * MIB);
+}
+
 #[test]
 fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_external_exit() {
     // 1. Dedicated 24 GiB GPU with a pre-existing external process holding 8 GiB at `open()`:
@@ -3566,6 +3654,7 @@ fn full_resident_32_blocks_zero_evictions_cold_and_warm_even_after_external_vram
     backend.set_extra_driver_used_bytes(56 * MIB);
     assert_eq!(mgr.free_bytes(), 40 * MIB);
     assert_eq!(mgr.usable_capacity_bytes(), 40 * MIB);
+    assert_eq!(mgr.model_ceiling_bytes(), total_vram, "it can leave again");
 
     // 2. External consumer exits (frees 56 MiB in CUDA) without explicitly notifying `varena`.
     backend.set_extra_driver_used_bytes(0);

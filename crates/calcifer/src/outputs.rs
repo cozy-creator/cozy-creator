@@ -9,11 +9,11 @@
 //! is no export's: `bring` fetches it when something needs it; a local run's lands as any output does (cl-1046). `serve` answers
 //! `GET /v1/runs/{id}/outputs/{name}` from the exported file.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read as _, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -27,7 +27,7 @@ use axum::{
 };
 use futures_util::StreamExt as _;
 use ::api::{
-    calcifer::{Event, MachineState},
+    calcifer::{Event, MachineState, goes::{FILM, LATENTS}},
     error::Kind,
     ids::{Digest, RunId},
     machine as v1,
@@ -75,10 +75,13 @@ pub(crate) struct Exports {
     runs: Mutex<HashMap<RunId, Arc<Notify>>>,
     /// Where a revision extends the one before it, by run, item id and revision.
     appended: Mutex<HashMap<(RunId, String, u64), u64>>,
-    /// Orders replacing a file and recording it against `serve` reading both.
-    placing: Mutex<()>,
+    /// The outputs whose saved file a later version takes the place of now: `serve` waits for these, and for no other.
+    replacing: Mutex<HashSet<Key>>,
+    replaced: Condvar,
     /// The bytes in place of each export in flight, by run, output and index, and its length.
-    moving: Mutex<HashMap<(RunId, String, u32), (Arc<AtomicU64>, u64)>>,
+    moving: Mutex<HashMap<Key, (Arc<AtomicU64>, u64)>>,
+    /// Told as one of `moving` goes.
+    moved: Notify,
     /// Each run's result coming here, as its record says it: the bytes in place of its exports in flight over their last seconds.
     arriving: Mutex<HashMap<RunId, (String, std::collections::VecDeque<(Instant, u64)>)>>,
     /// Each machine's bytes a second into here, as its last exports of a MiB or more came (cl-921: a run's time left counts its results).
@@ -86,7 +89,87 @@ pub(crate) struct Exports {
     /// Each exporter's task: a lock stops it cleanly after its write batch in flight, leaving outputs owed (`cl-1374`).
     tasks: Mutex<HashMap<RunId, tokio::task::AbortHandle>>,
     /// Terminal remote runs whose artifacts Calcifer already marked saved (`POST /v1/outputs/saved`).
-    purged: Mutex<std::collections::HashSet<RunId>>,
+    /// By the id its machine knows the run by.
+    purged: Mutex<std::collections::HashSet<String>>,
+}
+
+/// An output, by its run, name and index.
+type Key = (RunId, String, u32);
+
+/// As long as it lives, who reads this output's row and its file waits.
+struct Replacing<'a>(&'a Exports, Key);
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.replacing).remove(&self.1);
+        self.0.replaced.notify_all();
+    }
+}
+
+/// Says as it goes that a machine may have changed.
+struct Tells<'a>(&'a Calcifer);
+
+impl Drop for Tells<'_> {
+    fn drop(&mut self) { self.0.machine_changed(); }
+}
+
+/// An output on its way here, listed in `Exports::moving` until this goes, also when what fetches it is dropped. There's one of it at a time:
+/// two would write into one `.part`.
+struct Coming<'a> {
+    exports: &'a Exports,
+    key: Key,
+    bytes: Arc<AtomicU64>,
+}
+
+impl Exports {
+    /// The turn of output `key` to come here, and whether another's was waited for, which may have brought it.
+    async fn coming(&self, key: Key, length: u64, bytes: Arc<AtomicU64>) -> (Coming<'_>, bool) {
+        let mut waited = false;
+        loop {
+            // Heard from before it's looked at.
+            let gone = self.moved.notified();
+            tokio::pin!(gone);
+            gone.as_mut().enable();
+            if let std::collections::hash_map::Entry::Vacant(free) = lock(&self.moving).entry(key.clone()) {
+                free.insert((bytes.clone(), length));
+                return (Coming { exports: self, key, bytes }, waited);
+            }
+            waited = true;
+            gone.await;
+        }
+    }
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        let last = {
+            let mut moving = lock(&self.exports.moving);
+            moving.remove(&self.key);
+            !moving.keys().any(|(id, ..)| *id == self.key.0)
+        };
+        if last { lock(&self.exports.arriving).remove(&self.key.0); }
+        self.exports.moved.notify_waiters();
+    }
+}
+
+impl Exports {
+    fn replace(&self, key: Key) -> Replacing<'_> {
+        lock(&self.replacing).insert(key.clone());
+        Replacing(self, key)
+    }
+
+    /// Whether whoever serves a file can do that now, whichever it is.
+    #[cfg(test)]
+    pub(crate) fn serves(&self) -> bool {
+        self.replacing.try_lock().is_ok_and(|replacing| replacing.is_empty())
+    }
+
+    /// `read` of `key`'s row and its file, while neither is replaced.
+    pub(crate) fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
+        let replacing = lock(&self.replacing);
+        let _none_begins = self.replaced.wait_while(replacing, |replacing| replacing.contains(key)).unwrap_or_else(|e| e.into_inner());
+        read()
+    }
 }
 
 /// What a run's results coming here are called, as its progress says them.
@@ -131,11 +214,10 @@ fn export_warning(run: &RunRow, detail: impl std::fmt::Display) {
 impl Calcifer {
     pub(super) fn retire_exports(&self, ids:&std::collections::HashSet<String>) {
         lock(&self.exports.appended).retain(|(id,..),_|!ids.contains(id.as_str()));
-        lock(&self.exports.moving).retain(|(id,..),_|!ids.contains(id.as_str()));
         lock(&self.exports.arriving).retain(|id,_|!ids.contains(id.as_str()));
         lock(&self.exports.runs).retain(|id,wake| { if ids.contains(id.as_str()) { wake.notify_waiters(); false } else { true } });
         lock(&self.exports.tasks).retain(|id, task| { if ids.contains(id.as_str()) { task.abort(); false } else { true } });
-        lock(&self.exports.purged).retain(|id| !ids.contains(id.as_str()));
+        lock(&self.exports.purged).retain(|id| !ids.contains(crate::store::calcifer_id(id)));
     }
 
     /// Starts an exporter for each run that owes one, then for each run whose outputs change.
@@ -235,7 +317,8 @@ impl Calcifer {
         let Ok(run) = self.record(&row) else { return Ok(()) };
         for item in run.output.iter().filter(|item| item.stays && item.path.is_none()) {
             let Some(sha256) = &item.sha256 else { continue };
-            if let Err(why) = crate::project::stays(project, &sha256.to_string(), machine, item.length) {
+            let name = file_name(run.number, &item.name, item.index, &item.media_type);
+            if let Err(why) = crate::project::stays(project, &sha256.to_string(), machine, item.length, &name) {
                 export_warning(&row, format_args!("output {} not in its project lock: {why}", item.name));
             }
         }
@@ -249,10 +332,21 @@ impl Calcifer {
         }
     }
 
+    /// How much of what stays on `machine`, or is on its way from it, has come in the try that goes now. 0: none goes.
+    pub(crate) fn come(&self, digest: &str, machine: &str) -> u64 {
+        let Ok(Some((run, item))) = self.making_scoped(digest, machine) else { return 0 };
+        lock(&self.exports.moving).get(&(run.id, item.name, item.index)).map_or(0, |(bytes, _)| bytes.load(Ordering::Relaxed))
+    }
+
     /// Whether `machine` still has what stays on it, a byte of it read as `bring` reads it, or it's on its way here. Only its saying
     /// it holds that no more is a no: one out of reach may have it yet.
     pub(crate) async fn still_holds(&self, digest: &str, machine: &str) -> bool {
-        let Ok(Some((run, item))) = self.making_scoped(digest, machine) else { return false };
+        let (run, item) = match self.making_scoped(digest, machine) {
+            Ok(Some(made)) => made,
+            Ok(None) => return false,
+            // Not known now: whoever fetches it hears why.
+            Err(_) => return true,
+        };
         // Its export going: `bring` waits for it, so a reader bound now has it (cl-815).
         let owed = self.row_store(&run).and_then(|store|store.outputs_to_export(run.id.as_str())).unwrap_or_default();
         if owed.iter().any(|owed| owed.name == item.name && owed.index == item.index) {
@@ -274,21 +368,33 @@ impl Calcifer {
     }
 
     /// What stays on `machine` brought here now, because something needs it, as an export brings an output: its project's `files/`
-    /// holds it after. A machine out of reach is tried again; Err says why it can't be had.
+    /// holds it after. A machine out of reach is tried again; Err says why it can't be had. A lock ends it wherever it is, its waits too: what
+    /// has come stays as its `.part`.
     pub(crate) async fn bring(&self, digest: &str, machine: &str) -> Result<(), String> {
         let made = self.making_scoped(digest, machine).map_err(|e| e.to_string())?;
         let Some((run, item)) = made else {
             return Err(format!("Cozy doesn't know which run on {machine} made it"));
         };
+        let Some(owner) = self.row_owner(&run).map_err(|e| e.to_string())? else { return self.brought(&run, &item).await };
+        let brought = tokio::select! {
+            brought = self.brought(&run, &item) => brought,
+            () = owner.closes() => Err("its project was closed".into()),
+        };
+        // A lock that found its `.part` open tries again.
+        crate::project::vault::work_ended(owner.root());
+        brought
+    }
+
+    async fn brought(&self, run: &RunRow, item: &OutputRow) -> Result<(), String> {
         // On its way here already: that export's landing, and no second read of it.
         let mut events = self.subscribe();
         let mut exporting = false;
-        while (self.row_store(&run).and_then(|store|store.outputs_to_export(run.id.as_str())).map_err(|e| e.to_string())?.iter()).any(|owed| owed.name == item.name && owed.index == item.index) {
+        while (self.row_store(run).and_then(|store|store.outputs_to_export(run.id.as_str())).map_err(|e| e.to_string())?.iter()).any(|owed| owed.name == item.name && owed.index == item.index) {
             exporting = true;
             Calcifer::moved(&mut events, &run.id).await;
         }
         if exporting {
-            let now = self.row_store(&run).and_then(|store|store.output(run.id.as_str(), &item.name, item.index)).map_err(|e| e.to_string())?;
+            let now = self.row_store(run).and_then(|store|store.output(run.id.as_str(), &item.name, item.index)).map_err(|e| e.to_string())?;
             return match now.and_then(|now| now.export_error) {
                 Some(why) => Err(why),
                 None => Ok(()),
@@ -300,10 +406,11 @@ impl Calcifer {
             machines.local_up().await.map_err(|e| e.into_message())?;
         }
         let mut backoff = tensorfs::fetch::Backoff::background();
+        let (came, mut most) = (Arc::new(AtomicU64::new(0)), 0);
         loop {
             let mut changed = None;
-            let done = match self.reach(&run, &mut changed).await {
-                Ok(link) => self.export_item(&run, &item, &link, changed).await,
+            let done = match self.reach(run, &mut changed).await {
+                Ok(link) => self.export_item(run, item, &link, changed, came.clone()).await,
                 Err(failure) => Err(failure),
             };
             let why = match done {
@@ -312,10 +419,32 @@ impl Calcifer {
                 Err(Failure::Lost { why: message, .. } | Failure::Refused(message)) => return Err(message),
                 Err(Failure::Again(message) | Failure::Unstored(message) | Failure::Wrong(message)) => message,
             };
-            let Some((wait, said)) = backoff.again(&why, false, None) else { return Err(why) };
-            if !private_run(&run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
+            // However slow and broken the way is, it goes on as long as some of the file comes.
+            let now = came.load(Ordering::Relaxed);
+            let Some((wait, said)) = backoff.again(&why, now > most, None) else { return Err(why) };
+            most = most.max(now);
+            if !private_run(run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// What finished run `id` of `owner`'s project made and its computer kept comes here now, each output tried once and none that's `lost`.
+    /// Whether any came, and whether another try can bring more.
+    pub(crate) async fn fetch_kept(&self, owner: &crate::project::RunOwner, id: &str, lost: &Mutex<crate::elsewhere::Lost>) -> (bool, bool) {
+        let read = owner.store().and_then(|store| Ok(store.run(id)?.zip(Some(store.outputs_kept_there(id)?))));
+        let Ok(Some((run, items))) = read else { return (false, false) };
+        let (mut came, mut more) = (false, false);
+        for item in items {
+            let key = (id.to_owned(), item.name.clone(), item.index);
+            if lock(lost).contains(&key) { continue; }
+            let fetched = async { self.export_item(&run, &item, &self.reach(&run, &mut None).await?, None, Arc::default()).await };
+            match fetched.await {
+                Ok(()) => came = true,
+                Err(Failure::Lost { .. } | Failure::Refused(_) | Failure::Wrong(_)) => { lock(lost).insert(key); }
+                Err(_) => more = true,
+            }
+        }
+        (came, more)
     }
 
     /// Exports the run's outputs, each at its newest revision, until none is left: up to `LANES`
@@ -325,10 +454,11 @@ impl Calcifer {
         let mut pause = Pause::default();
         let mut wrong: HashMap<(String, u32, u64), u32> = HashMap::new();
         loop {
-            if self.waits_for_folder(id) { return; }
+            if self.waits_for_folder(id) { return self.export_ends(id, wake); }
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
+                    if let Err(e) = self.only_its_film(id) { warn!("a film that's no part of its run stays in its project: {e}"); }
                     self.mark_remote_outputs_saved(id);
                     return self.release_run(id);
                 }
@@ -366,7 +496,7 @@ impl Calcifer {
             let exported = match reached {
                 Ok(link) => {
                     let exports = (items.iter())
-                        .map(|item| self.export_item(&run, item, &link, changed.clone()));
+                        .map(|item| self.export_item(&run, item, &link, changed.clone(), Arc::default()));
                     futures_util::future::join_all(exports).await
                 }
                 Err(failure) => items.iter().map(|_| Err(failure.clone())).collect(),
@@ -375,7 +505,8 @@ impl Calcifer {
             for (item, exported) in items.iter().zip(exported) {
                 let (name, index, rev) = (&item.name, item.index, item.rev);
                 let exported = match exported {
-                    Err(Failure::Refused(message)) if run.state == RunState::Settled => {
+                    // Queued with something to come: a go of several that has ended there.
+                    Err(Failure::Refused(message)) if matches!(run.state, RunState::Settled | RunState::Queued) => {
                         let machine = run.machine.as_deref().unwrap_or("the machine");
                         Err(Failure::Lost { code: "output_refused", why: format!("{machine} refused to send it ({message})") })
                     }
@@ -394,7 +525,7 @@ impl Calcifer {
                     Err(Failure::Lost { code, why: reason }) => {
                         export_warning(&run, format_args!("output {name} revision {rev} not exported: {reason}"));
                         if let Ok(out_dir) = crate::project::vault::resolve_path(&run.out_dir) {
-                            let dest = out_dir.join(file_name(run.number, name, index, &item.media_type));
+                            let dest = out_dir.join(file_name(run.number, called(name), index, &item.media_type));
                             remove(&suffixed(&dest, ".part"));
                             remove(&suffixed(&dest, HELD));
                             remove(&suffixed(&dest, LINKED));
@@ -407,6 +538,8 @@ impl Calcifer {
                                 again = true;
                             }
                         }
+                        // What a go of several made and lost costs that go, or nothing: `went_home` says so.
+                        if [FILM, LATENTS].contains(&name.as_str()) { continue }
                         // Its run never reads completed with an output that isn't saved (cl-1060), typed by why.
                         let lost = ::api::calcifer::Reason { code: code.into(), message: format!("output {name} wasn't saved: {reason}"), ..Default::default() };
                         if let Ok(events) = self.with_run_store(id.as_str(), |store| store.outputs_not_saved(id.as_str(), &lost)) { self.publish(id, events); }
@@ -437,6 +570,14 @@ impl Calcifer {
                 false => pause.reset(),
             }
         }
+    }
+
+    /// The run's exporter that `wake` wakes ends: the next `export` starts another. Not the one that took its place.
+    fn export_ends(&self, id: &RunId, wake: &Notify) {
+        let mut runs = lock(&self.exports.runs);
+        if !runs.get(id).is_some_and(|its| std::ptr::eq(Arc::as_ptr(its), wake)) { return; }
+        runs.remove(id);
+        lock(&self.exports.tasks).remove(id);
     }
 
     /// The run and its first `LANES` outputs to export; none ends the exporter, under the lock
@@ -471,6 +612,16 @@ impl Calcifer {
         next
     }
 
+    /// Of a run of several goes that has ended, and of which nothing comes any more, its project has the film that its record has, and no other:
+    /// none that landed just as the run ended without it, nor an earlier one that was still to go when this computer went down.
+    fn only_its_film(&self, id: &RunId) -> Result<(), Error> {
+        let Some(row) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?.filter(|row| row.state == RunState::Settled) else { return Ok(()) };
+        let (Some(project), Some(goes)) = (crate::project::of_landing(&row.out_dir), self.prompt(&row)?.goes) else { return Ok(()) };
+        let film = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), "video", 0))?.map(|film| film.digest);
+        let earlier = goes.made.into_iter().map(|made| made.film.digest).collect();
+        tokio::task::block_in_place(|| crate::project::only_film(project, id, film.as_deref(), earlier)).map_err(Error::Refused)
+    }
+
     /// On non-local machines, marks a settled run's durably exported outputs as saved
     /// (`POST /v1/outputs/saved`) once all non-`stays` outputs have landed locally with verified
     /// digests. Outputs, inputs, prompts, and run records stay encrypted on the worker until the
@@ -483,19 +634,18 @@ impl Calcifer {
         if row.state != RunState::Settled {
             return;
         }
-        let Some(machine_name) = row.machine.as_deref() else {
-            return;
-        };
-        if machine_name == "local" {
-            return;
-        }
         let Ok(record) = self.record(&row) else {
             return;
         };
         let marks = saved_marks(&row, record);
-        if marks.is_empty() {
+        self.mark_saved(row, marks);
+    }
+
+    /// Tells the machine of `row` that `marks`, of its attempt now, are saved here: once for each attempt.
+    pub(super) fn mark_saved(&self, row: RunRow, marks: Vec<v1::SavedOutputMark>) {
+        let Some(machine_name) = row.machine.as_deref().filter(|name| *name != "local" && !marks.is_empty()) else {
             return;
-        }
+        };
         let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
             return;
         };
@@ -507,7 +657,7 @@ impl Calcifer {
             if marked.len() > 4096 {
                 marked.clear();
             }
-            if !marked.insert(id.clone()) {
+            if !marked.insert(row.sent_id().as_str().to_owned()) {
                 return;
             }
         }
@@ -515,13 +665,13 @@ impl Calcifer {
             .row_owner(&row)
             .ok()
             .flatten()
-            .map(|owner| (owner.project_id().to_owned(), owner.root().to_owned()));
+            .map(|owner| owner.located());
         let machine_owned = machine_name.to_owned();
         let req = v1::SavedOutputsRequest { outputs: marks };
         self.spawn_task(async move {
             let scoped_link = match owner {
-                Some((project_id, root)) => {
-                    match crate::private_io::existing_run_link(&project_id, &root, &machine_owned, &link).await {
+                Some(project) => {
+                    match crate::private_io::existing_run_link(&project, &machine_owned, &link).await {
                         Ok(scoped) => scoped,
                         Err(error) => {
                             export_warning(&row, format_args!("marking remote outputs saved skipped: {}", error.message));
@@ -540,7 +690,7 @@ impl Calcifer {
     /// Purges a settled local run's duplicate rows and scratch from the in-process engine's
     /// `executions.sqlite3` once all outputs have landed locally (`cl-1331`). Skips remote
     /// machines (which keep encrypted vault outputs per `cl-1357`).
-    pub(crate) fn purge_local_settled_run(&self, row: &RunRow, project: Option<(String, PathBuf)>) {
+    pub(crate) fn purge_local_settled_run(&self, row: &RunRow, project: Option<crate::project::Located>) {
         if row.state != RunState::Settled || row.machine.as_deref() != Some("local") {
             return;
         }
@@ -555,15 +705,15 @@ impl Calcifer {
             if purged.len() > 4096 {
                 purged.clear();
             }
-            if !purged.insert(row.id.clone()) {
+            if !purged.insert(row.sent_id().as_str().to_owned()) {
                 return;
             }
         }
         let sent_id = row.sent_id();
         self.spawn_task(async move {
             let scoped_link = match project {
-                Some((project_id, root)) => {
-                    match crate::private_io::existing_run_link(&project_id, &root, "local", &link).await {
+                Some(project) => {
+                    match crate::private_io::existing_run_link(&project, "local", &link).await {
                         Ok(l) => l,
                         Err(_) => return,
                     }
@@ -634,20 +784,25 @@ impl Calcifer {
             if run.owner!=owner.project_id() { return Err(Failure::Refused("it was copied from another project's history".into())); }
             // Not proven yet (a new view after an unlock, a machine restarting, its namespace sealed by a lock): asked again,
             // proven afresh, never a loss (cl-1060).
-            return crate::private_io::existing_run_link(owner.project_id(),owner.root(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
+            return crate::private_io::existing_run_link(&owner.located(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
         }
         Ok(link)
     }
 
     /// Makes the item's file (a directory for a tree) this revision's bytes. A newer revision
-    /// stops it; so does its machine's end (`changed` tells of it), which loses it.
+    /// stops it; so does its machine's end (`changed` tells of it), which loses it. `came`: how much of it is here.
     async fn export_item(
         &self,
         run: &RunRow,
         item: &OutputRow,
         link: &Link,
         mut changed: Option<watch::Receiver<()>>,
+        came: Arc<AtomicU64>,
     ) -> Result<(), Failure> {
+        // Let go after `coming`, however this ends: its row in the machine's queue (`results_from`) is gone then, which a view that found it hears.
+        let tells = run.machine.as_deref().is_some_and(|on| !on.eq_ignore_ascii_case("local")).then(|| Tells(self));
+        let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length, came).await;
+        if waited && crate::project::of_landing(&run.out_dir).is_some_and(|project| crate::project::has_file(project, &item.digest)) { return Ok(()); }
         let mut events = self.subscribe();
         let superseded = || -> Result<bool, Failure> {
             let now = self.row_store(&run).and_then(|store|store.output(run.id.as_str(), &item.name, item.index))?;
@@ -659,7 +814,7 @@ impl Calcifer {
         let began = Instant::now();
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = item.length, phase = "output_export", state = "begin"); }
-        let name = file_name(run.number, &item.name, item.index, &item.media_type);
+        let name = file_name(run.number, called(&item.name), item.index, &item.media_type);
         // Its project, whose read each write batch holds (cl-1060): a lock and a write never interleave.
         let gate = self.row_owner(run).map_err(|_| Failure::Again("the project isn't open right now".into()))?;
         let resolved = |path: &Path| crate::project::vault::resolve_path(path).map_err(|error| Failure::Again(error.into_message()));
@@ -668,13 +823,12 @@ impl Calcifer {
         // Read by the id its machine knows this attempt by: a run sent again (moved, retried) is `<id>~<attempt>` there (cl-1116).
         let target = machine_client::OutputAt {
             run: run.sent_id(),
-            output: item.name.clone(),
-            index: item.index,
+            // What a go of a run of several left to go on from is its latents there.
+            output: if item.name == LATENTS { "latents".into() } else { called(&item.name).to_owned() },
+            index: if item.name == LATENTS { 0 } else { item.index },
             member: String::new(),
         };
-        let moved = Arc::new(AtomicU64::new(0));
-        let key = (run.id.clone(), item.name.clone(), item.index);
-        lock(&self.exports.moving).insert(key.clone(), (moved.clone(), item.length));
+        let moved = coming.bytes.clone();
         let there = || self.still_there(run.id.as_str()).map_err(|_| Failure::Again("its project's folder was moved".into()));
         let work = async {
             there()?;
@@ -730,7 +884,12 @@ impl Calcifer {
             let measured = self.measured(item, &staged).await;
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
             // It waits on its project's turn and the store's commit: off the async workers, which answer the page.
-            tokio::task::block_in_place(|| there().and_then(|()| self.land(run, item, &staged, &dest, measured.as_ref())))?;
+            tokio::task::block_in_place(|| {
+                there()?;
+                // The file it takes the place of is all there is of a run that ended without this one.
+                if superseded()? { return Err(Failure::Superseded); }
+                self.land(run, item, &staged, &dest, measured.as_ref())
+            })?;
             // What a copy cut off earlier left, when this one was linked.
             remove(&suffixed(&dest, ".part"));
             remove(&suffixed(&dest, HELD));
@@ -749,6 +908,7 @@ impl Calcifer {
                     let ended = matches!(self.row_store(run).and_then(|store|store.run(run.id.as_str())), Ok(Some(now)) if now.state == crate::store::State::Settled);
                     if ended && let Some(progress) = self.arriving(&run.id) {
                         let _ = self.events.send((run.id.clone(), Event::Arriving { progress }));
+                        self.machine_changed();
                     }
                     continue;
                 }
@@ -784,7 +944,8 @@ impl Calcifer {
                 _ => {}
             }
         };
-        lock(&self.exports.moving).remove(&key);
+        drop(coming);
+        drop(tells);
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -794,9 +955,6 @@ impl Calcifer {
                 let rate = rates.entry(machine.clone()).or_insert(bytes / seconds);
                 *rate = 0.5 * *rate + 0.5 * bytes / seconds;
             }
-        }
-        if !lock(&self.exports.moving).keys().any(|(id, ..)| *id == run.id) {
-            lock(&self.exports.arriving).remove(&run.id);
         }
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = moved.load(Ordering::Relaxed), phase = "output_export", state = "end",
@@ -844,12 +1002,32 @@ impl Calcifer {
         })
     }
 
+    /// The runs that have ended on `machine`, not this computer's own, and whose results are on their way here, with how far those are.
+    pub(crate) fn results_from(&self, machine: &str) -> Vec<(RunRow, ::api::calcifer::Progress)> {
+        if machine.eq_ignore_ascii_case("local") {
+            return vec![];
+        }
+        let runs: std::collections::HashSet<RunId> = lock(&self.exports.moving).keys().map(|(id, ..)| id.clone()).collect();
+        let mut coming: Vec<_> = (runs.into_iter())
+            .filter_map(|id| self.run_store_by(id.as_str(), crate::project::RunOwner::try_store).and_then(|store| store.run(id.as_str())).ok().flatten())
+            .filter(|run| run.state == crate::store::State::Settled && run.machine.as_deref().is_some_and(|on| self.machine_name_now(on) == machine))
+            .filter_map(|run| self.arriving(&run.id).map(|progress| (run, progress)))
+            .collect();
+        coming.sort_by_key(|(run, _)| run.settled_at_ms);
+        coming
+    }
+
     /// What's measured of a revision about to land, a picture, video or sound, once, as its project measures its files: the run's record
     /// and its project both say it from the moment it lands. Nothing with no ffprobe here, or of what it doesn't read.
     async fn measured(&self, item: &OutputRow, staged: &Path) -> Option<crate::project::Facts> {
         let machines = self.machines()?;
         let (tools, staged, media_type) = (machines.hubs.home().tools(), staged.to_owned(), item.media_type.clone());
         tokio::task::spawn_blocking(move || crate::project::measured(&tools, &staged, &media_type)).await.ok().flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lands(&self, run: &RunRow, item: &OutputRow, staged: &Path, dest: &Path) {
+        self.land(run, item, staged, dest, None).unwrap_or_else(|why| panic!("{why:?}"));
     }
 
     /// Puts the staged bytes in the item's place and records them, one step as `serve` sees it: its project's file measured before it's
@@ -867,8 +1045,9 @@ impl Calcifer {
         let unplaced =
             |e: std::io::Error| Failure::Again(format!("couldn't save {}: {e}", dest.display()));
         let timings = {
-            let _placing = lock(&self.exports.placing);
-            let lock_ms = began.elapsed().as_secs_f64() * 1000.0;
+            // The first time no row names a file of it yet, so nobody can read the wrong one. One output lands once at a time (`Coming`).
+            // A go's film has none, but takes the place of the one before it.
+            let _replacing = (item.exported_rev.is_some() || item.name == FILM).then(|| self.exports.replace((run.id.clone(), called(&item.name).to_owned(), item.index)));
             let rename_began = Instant::now();
             if let Err(e) = std::fs::rename(staged, dest) {
                 // A directory is not replaced by a rename: the old one moves aside first.
@@ -883,29 +1062,26 @@ impl Calcifer {
                 }
             }
             let rename_ms = rename_began.elapsed().as_secs_f64() * 1000.0;
-            // Its bytes reached the disk before its name (`check`): the name is durable soon, and no landing waits on everyone's write-back.
-            if let Some(directory) = dest.parent() {
-                platform::durable::soon(directory);
-            }
+            // Its bytes reached the disk before its name (`check`). The name it keeps is flushed below.
             let (id, name, index, rev) = (run.id.as_str(), &item.name, item.index, item.rev);
             let project_began = Instant::now();
-            let mut unlisted = None;
+            let (mut unlisted, mut replaced) = (None, vec![]);
             let kept = match crate::project::of_landing(&run.out_dir).filter(|_| item.media_type != tree::MEDIA) {
                 Some(project) => {
-                    let made = crate::project::Landed { run_id: &run.id, run: run.number, target: &run.target, output: name, index, digest: &item.digest, measured };
+                    let made = crate::project::Landed { run_id: &run.id, run: run.number, target: &run.target, output: called(name), index, digest: &item.digest, measured };
                     match crate::project::landed(project, &made, dest) {
-                        Ok((kept, said)) => {
-                            unlisted = said;
+                        Ok((kept, earlier, said)) => {
+                            (unlisted, replaced) = (said, earlier);
                             kept
                         }
                         // The file stands where it landed if `files/` itself can't take it.
                         Err(why) => {
                             unlisted = Some(format!("{name} is in .runs/, but the project couldn't keep it: {why}"));
-                            dest.to_owned()
+                            Some(dest.to_owned())
                         }
                     }
                 }
-                None => dest.to_owned(),
+                None => Some(dest.to_owned()),
             };
             let project_ms = project_began.elapsed().as_secs_f64() * 1000.0;
             let store_began = Instant::now();
@@ -914,29 +1090,65 @@ impl Calcifer {
                 height: facts.height as u32,
                 duration_ms: facts.lasts_ms(),
             });
-            let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, &kept, measured))?;
+            // Whichever way it came, linked, fetched or copied, a power loss could still take the file or its name. The row says that it's
+            // saved: nothing fetches it again then, and its machine drops its own.
+            #[cfg(test)]
+            listed_now(&run.id);
+            if let Some(kept) = &kept {
+                platform::durable::for_good(kept).map_err(|e| match e.kind() {
+                    // Its project let go of it since: tried again, it lands, or nobody claims it.
+                    std::io::ErrorKind::NotFound => Failure::Again("it went as it was saved".into()),
+                    // The file stays: it may be an earlier take's of the same bytes.
+                    _ => Failure::Unstored(e.to_string()),
+                })?;
+                if let Some(project) = crate::project::of_landing(&run.out_dir) { crate::project::flushed(project, kept); }
+            }
+            // Claimed by nobody, it's gone, and this ends its export.
+            let kept = kept.as_deref().unwrap_or(dest);
+            let recorded = self.with_run_store(id, |store| store.exported(id, name, index, rev, kept, measured))?;
+            // What was there goes only once the run's record has the new one. If it hasn't, the new one goes as the run ends (`only_its_film`).
+            let (mut events, before) = recorded.unwrap_or_else(|| {
+                replaced.clear();
+                Default::default()
+            });
+            replaced.extend(before);
             if let Some(said) = unlisted {
                 export_warning(run, &said);
                 events.extend(self.with_run_store(id, |store| store.warned(id, &::api::calcifer::Warning { code: "output_unlisted".to_owned(), message: said }))?);
             }
+            if let Some(Err(why)) = crate::project::of_landing(&run.out_dir).map(|project| crate::project::drop_replaced(project, &replaced)) {
+                export_warning(run, format_args!("an earlier {name} stays in files/: {}", why.code));
+            }
             let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
             let publish_began = Instant::now();
             self.publish(&run.id, events);
+            self.found_late(run);
             (
-                lock_ms,
                 rename_ms,
                 project_ms,
                 store_ms,
                 publish_began.elapsed().as_secs_f64() * 1000.0,
             )
         };
-        let (lock_ms, rename_ms, project_ms, store_ms, publish_ms) = timings;
+        let (rename_ms, project_ms, store_ms, publish_ms) = timings;
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
-            phase = "output_land", lock_ms, rename_ms, project_ms, store_ms, publish_ms,
+            phase = "output_land", rename_ms, project_ms, store_ms, publish_ms,
             elapsed_ms = began.elapsed().as_secs_f64() * 1000.0); }
         remove(&old);
         Ok(())
     }
+}
+
+/// What a test does once a run's file is in its project, before it's flushed.
+#[cfg(test)]
+type Then = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+pub(crate) static LISTED: Mutex<Vec<(RunId, Then)>> = Mutex::new(vec![]);
+
+#[cfg(test)]
+fn listed_now(id: &RunId) {
+    let then = lock(&LISTED).extract_if(.., |(run, _)| run == id).next();
+    if let Some((_, then)) = then { then() }
 }
 
 /// Which item of a list output; 0 (the default) for a single output. A folder's `member`: one of its files, by its tree path.
@@ -967,7 +1179,7 @@ pub(crate) struct OutputPath {
 pub(crate) fn saved_marks(row: &RunRow, record: ::api::calcifer::Run) -> Vec<v1::SavedOutputMark> {
     let ephemeral = row.project_root.is_none() || is_ephemeral_target(&row.target);
     let here = |path: PathBuf| crate::project::vault::resolve_path(&path).is_ok_and(|path| path.exists());
-    let saved = record.output.into_iter().filter_map(|output| {
+    let saved = record.output.into_iter().filter(|output| output.name != LATENTS).filter_map(|output| {
         let digest = output.sha256?.to_string();
         (ephemeral || here(output.path?)).then(|| v1::SavedOutputMark { digest, run_id: row.sent_id().as_str().to_owned(), output: output.name })
     });
@@ -992,10 +1204,9 @@ pub(crate) async fn serve(
     let readable = crate::project::vault::readable_token(&row.out_dir);
     let _open = api.calcifer.row_owner(&row)?;
     let number = api.calcifer.run_name(&row);
-    let (item, file, landed_folder) = {
-        // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
-        let store = api.calcifer.row_store(&row)?;
-        let _placing = lock(&api.calcifer.exports.placing);
+    // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
+    let store = api.calcifer.row_store(&row)?;
+    let (item, file, landed_folder) = api.calcifer.exports.settled(&(row.id.clone(), name.clone(), index), || {
         let item = store.output(row.id.as_str(), name, index)?;
         let item = item.ok_or_else(|| {
             let message = format!("Run {number} has no result {name} at index {index}.");
@@ -1009,8 +1220,9 @@ pub(crate) async fn serve(
             })?), None),
             _ => (None, None),
         };
-        (item, file, landed_folder)
-    };
+        Ok::<_, Refusal>((item, file, landed_folder))
+    })?;
+    drop(store);
     if let Some(dir) = landed_folder {
         return folder(&dir, member.as_deref(), &number, &name, &headers, pieces).await.map(|response| protect(response, readable));
     }
@@ -1108,6 +1320,11 @@ async fn folder(dir: &Path, member: Option<&str>, number: &str, name: &str, head
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     crate::files::send(file, len, &media_type, &etag, headers, pieces).map_err(|e| api::refuse(Kind::Internal, "output_unreadable", e.to_string()))
+}
+
+/// What output `name` is called on its machine and as a file here: a go's film is the run's video.
+fn called(name: &str) -> &str {
+    if name == FILM { "video" } else { name }
 }
 
 /// The item's name in its run's output directory (`api::calcifer::output_file_name`).
@@ -1356,7 +1573,7 @@ async fn resume_file_from_vault_objects(
             gate,
         )
         .await?;
-        match check(&part, item.length, &item.digest).await {
+        match check(&part, item.length, &item.digest, None).await {
             Ok(()) => return Ok(Some(part)),
             Err(Failure::Wrong(_)) if in_place > 0 => {
                 remove(&journal);
@@ -1385,6 +1602,8 @@ async fn resume_tree_from_vault_objects(
     else {
         return Ok(None);
     };
+    // Each try begins with nothing.
+    moved.store(0, Ordering::Relaxed);
     let (stage, manifest) = (suffixed(dest, ".part"), suffixed(dest, ".manifest.part"));
     let unwritable =
         |e: std::io::Error| Failure::Again(format!("couldn't write {}: {e}", stage.display()));
@@ -1411,7 +1630,7 @@ async fn resume_tree_from_vault_objects(
         gate,
     )
     .await?;
-    check(&manifest, item.length, &item.digest).await?;
+    check(&manifest, item.length, &item.digest, None).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1453,7 +1672,7 @@ async fn resume_tree_from_vault_objects(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest).await?;
+            check(&file, length, &digest, None).await?;
             continue;
         }
         let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
@@ -1469,7 +1688,7 @@ async fn resume_tree_from_vault_objects(
             gate,
         )
         .await?;
-        check(&file, length, &digest).await?;
+        check(&file, length, &digest, None).await?;
         read.insert(digest, file);
     }
     Ok(Some(stage))
@@ -1486,6 +1705,9 @@ async fn batch(gate: &Option<crate::project::RunOwner>) -> Result<Option<crate::
 
 /// The revision's file on this computer under a second name beside `dest`. Never `.part`: that one is written into, and this file is the store's.
 const LINKED: &str = ".linked";
+/// Every file is fetched, as one of a rented machine is.
+#[cfg(test)]
+pub(crate) static NO_LINKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// None where it can't have one: it's read then, with what an earlier attempt left in `.part`.
 async fn link_file(
@@ -1496,6 +1718,10 @@ async fn link_file(
     moved: &Arc<AtomicU64>,
     gate: &Option<crate::project::RunOwner>,
 ) -> Result<Option<PathBuf>, Failure> {
+    #[cfg(test)]
+    if NO_LINKS.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let linked = suffixed(dest, LINKED);
     let _batch = batch(gate).await.map_err(Failure::Again)?;
     remove(&linked);
@@ -1524,9 +1750,8 @@ async fn fetch_file(
     let (part, journal) = (suffixed(dest, ".part"), suffixed(dest, HELD));
     let follows = item.exported_rev.is_some_and(|held| held + 1 == item.rev);
     let mut from = appended.filter(|_| follows).unwrap_or(0);
-    // Fast single-shot path for fresh outputs <= SMALL_OUTPUT_BYTES: stream directly into `.part`
-    // while hashing SHA-256 in memory, avoiding `set_len` zero-block pre-allocation, `.part.held`
-    // journaling, and a full FUSE re-read in `check()`.
+    // Fast single-shot path for fresh outputs <= SMALL_OUTPUT_BYTES: stream directly into `.part`,
+    // avoiding `set_len` zero-block pre-allocation and `.part.held` journaling.
     if from == 0 && item.length <= SMALL_OUTPUT_BYTES {
         match fetch_file_single_shot(link, target, item, &part, moved, gate).await {
             Ok(part) => return Ok(part),
@@ -1564,7 +1789,7 @@ async fn fetch_file(
             elapsed_ms = prepare_began.elapsed().as_secs_f64() * 1000.0); }
         moved.store(in_place, Ordering::Relaxed);
         fetch(link, target, item.rev, &held, item.length, &part, Some(&journal), moved, gate).await?;
-        match check(&part, item.length, &item.digest).await {
+        match check(&part, item.length, &item.digest, None).await {
             Ok(()) => return Ok(part),
             // What was in place before (an earlier attempt's, the revision this one extends) was
             // not this revision's: read whole once more.
@@ -1581,9 +1806,8 @@ async fn fetch_file(
 }
 
 /// Downloads an output of `<= SMALL_OUTPUT_BYTES` in a single HTTP/2 GET over the warm control
-/// connection, hashing SHA-256 incrementally in RAM and syncing durability once on the open file
-/// handle — eliminating `.part.held` writes, `set_len` zero-encryption on `securefs`, and a full
-/// post-download FUSE re-read.
+/// connection, without `.part.held` writes or `set_len` zero-encryption on `securefs`. What counts is
+/// what the file then holds (`check`), never what came: a file is finished only by its own bytes.
 async fn fetch_file_single_shot(
     link: &Link,
     target: &machine_client::OutputAt,
@@ -1618,16 +1842,11 @@ async fn fetch_file_single_shot(
         Failure::Again(format!("couldn't write {}: {e}", part.display()))
     };
     let open_batch = batch(gate).await.map_err(Failure::Again)?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(part)
-        .await
-        .map_err(unwritable)?;
+    // Never the file an earlier attempt may still be writing into.
+    remove(part);
+    let mut file = tokio::fs::OpenOptions::new().create_new(true).write(true).open(part).await.map_err(unwritable)?;
     drop(open_batch);
 
-    let mut hasher = Sha256::new();
     let mut done = 0u64;
     let write_chunk = (WRITE_BUFFER_BYTES * 2).min(1 << 20);
     let mut buffered = Vec::with_capacity(usize::try_from(item.length).unwrap_or(write_chunk).min(write_chunk));
@@ -1643,7 +1862,6 @@ async fn fetch_file_single_shot(
         };
         let remaining = usize::try_from(item.length - done - buffered.len() as u64).unwrap_or(usize::MAX);
         let data = &data[..data.len().min(remaining)];
-        hasher.update(data);
         buffered.extend_from_slice(data);
         let reached_end = done + buffered.len() as u64 >= item.length;
         if buffered.is_empty()
@@ -1666,30 +1884,13 @@ async fn fetch_file_single_shot(
         moved.fetch_add(wrote, Ordering::Relaxed);
     }
 
-    let got = Digest::from_bytes(hasher.finalize().into()).to_string();
-    if done != item.length || got != item.digest {
-        drop(file);
+    drop(file);
+    let check_began = Instant::now();
+    let read = batch(gate).await.map_err(Failure::Again)?;
+    if let Err(failure) = check(part, item.length, &item.digest, read).await {
         remove(part);
-        return Err(Failure::Wrong(format!(
-            "got {done} bytes with digest {got}, not {} with {}",
-            item.length, item.digest
-        )));
+        return Err(failure);
     }
-
-    let sync_began = Instant::now();
-    let std_file = file.into_std().await;
-    let sync_batch = batch(gate).await.map_err(Failure::Again)?;
-    blocking({
-        let part = part.to_owned();
-        move || {
-            // Keep the vault read lease alive for the full duration of the blocking sync even if
-            // the caller cancels the outer future mid-sync.
-            let _sync_batch = sync_batch;
-            Ok(stored(&std_file, &part))
-        }
-    })
-    .await
-    .map_err(unwritable)??;
     if !private {
         info!(
             run = %target.run,
@@ -1700,7 +1901,7 @@ async fn fetch_file_single_shot(
             bytes = done,
             headers_ms,
             file_write_ms,
-            sync_ms = sync_began.elapsed().as_secs_f64() * 1000.0,
+            check_ms = check_began.elapsed().as_secs_f64() * 1000.0,
             elapsed_ms = began.elapsed().as_secs_f64() * 1000.0,
         );
     }
@@ -1717,6 +1918,8 @@ async fn fetch_tree(
     moved: &Arc<AtomicU64>,
     gate: &Option<crate::project::RunOwner>,
 ) -> Result<PathBuf, Failure> {
+    // Each try begins with nothing.
+    moved.store(0, Ordering::Relaxed);
     let (stage, manifest) = (suffixed(dest, ".part"), suffixed(dest, ".manifest.part"));
     let unwritable =
         |e: std::io::Error| Failure::Again(format!("couldn't write {}: {e}", stage.display()));
@@ -1734,7 +1937,7 @@ async fn fetch_tree(
     prepared.await.map_err(unwritable)?;
     drop(preparing);
     fetch(link, target, item.rev, &[], item.length, &manifest, None, moved, gate).await?;
-    check(&manifest, item.length, &item.digest).await?;
+    check(&manifest, item.length, &item.digest, None).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1774,7 +1977,7 @@ async fn fetch_tree(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest).await?;
+            check(&file, length, &digest, None).await?;
             continue;
         }
         let member = machine_client::OutputAt {
@@ -1782,7 +1985,7 @@ async fn fetch_tree(
             ..target.clone()
         };
         fetch(link, &member, item.rev, &[], length, &file, None, moved, gate).await?;
-        check(&file, length, &digest).await?;
+        check(&file, length, &digest, None).await?;
         read.insert(digest, file);
     }
     Ok(stage)
@@ -1861,13 +2064,15 @@ fn unstored(path: &Path, error: std::io::Error) -> Failure {
     Failure::Unstored(error.to_string())
 }
 
-/// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
-async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
+/// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is. `read` is held until the file is
+/// closed, though whoever asked goes meanwhile.
+async fn check(path: &Path, length: u64, digest: &str, read: Option<crate::project::vault::Read>) -> Result<(), Failure> {
     let private = private_path(path);
     let (path, digest) = (path.to_owned(), digest.to_owned());
     let reported_path = path.clone();
     let queued = Instant::now();
     let checked = blocking(move || {
+        let _read = read;
         let blocking_queue_ms = queued.elapsed().as_secs_f64() * 1000.0;
         let hash_began = Instant::now();
         let mut file = std::fs::OpenOptions::new()
@@ -2161,6 +2366,36 @@ mod security_tests {
         assert!(measured.is_none(), "a downloaded playlist is not measured as a media file");
     }
 
+    /// A result is on its way once its run has ended, until then the run says what it does; and only from another machine (cl-1761).
+    #[tokio::test]
+    async fn a_result_comes_home_once_its_run_has_ended() {
+        use crate::{Calcifer, store::{self, NewRun, RunJournal as _}};
+        use ::api::{calcifer::{MachineKind, MachineState, OperationKind}, ids::RunId, machine as v1};
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        for (byte, machine, kind) in [(1, "pod", MachineKind::Rental), (2, "local", MachineKind::Local)] {
+            calcifer.store.put_machine(&store::MachineRow {
+                name: machine.into(), kind, trust: store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+                key: dir.path().join("key"), state: MachineState::Ready, served: true, reason: None, tier: None,
+            }).unwrap();
+            let id = RunId::mint([byte; 12]);
+            calcifer.store.submit(machine, machine, NewRun {
+                project: None, id: id.clone(), kind: ::api::calcifer::Kind::Call, target: "ltx-2.5/generate".into(),
+                hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(machine),
+                warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: store::Task::None,
+            }).unwrap();
+            assert!(calcifer.store.place(id.as_str(), machine).unwrap() && calcifer.store.mark_sent(id.as_str(), machine).unwrap());
+            calcifer.store.accept(id.as_str(), machine, &v1::RunState { id: id.to_string(), number: byte.into(), state: "running".into(), ..Default::default() }).unwrap();
+            let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(12));
+            crate::lock(&calcifer.exports.moving).insert((id.clone(), "video".into(), 0), (moved, 40));
+            assert!(calcifer.operations_with(machine, &[]).is_empty());
+            calcifer.store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), ..Default::default() }, 1).unwrap();
+        }
+        let coming = calcifer.operations_with("pod", &[]);
+        assert_eq!((coming.len(), coming[0].kind, coming[0].bytes_done, coming[0].bytes_total), (1, OperationKind::Result, 12, 40));
+        assert!(calcifer.operations_with("local", &[]).is_empty());
+    }
+
     #[test]
     fn ephemeral_targets_identified_for_auto_save() {
         assert!(super::is_ephemeral_target("_/qwen4/ask"));
@@ -2239,7 +2474,7 @@ mod security_tests {
         )
         .await
         .expect("resume from vault objects succeeds");
-        super::check(&part, payload.len() as u64, &digest)
+        super::check(&part, payload.len() as u64, &digest, None)
             .await
             .expect("resumed bytes match SHA-256");
         assert_eq!(std::fs::read(&part).unwrap(), payload);
@@ -2285,9 +2520,33 @@ mod security_tests {
         )
         .await
         .expect("multi-part resume succeeds");
-        super::check(&part2, combined.len() as u64, &whole_digest)
+        super::check(&part2, combined.len() as u64, &whole_digest, None)
             .await
             .expect("multi-part bytes match SHA-256");
         assert_eq!(std::fs::read(&part2).unwrap(), combined);
+    }
+}
+
+#[cfg(test)]
+mod replacing_tests {
+    use super::*;
+
+    /// cl-1764: who reads an output waits as long as that one is replaced, and for no other.
+    #[test]
+    fn a_reader_waits_only_for_its_own_output() {
+        let exports = Exports::default();
+        let key = |index| (RunId::mint([7; 12]), "image".to_owned(), index);
+        let replacing = exports.replace(key(1));
+        assert!(exports.settled(&key(2), || true));
+        let (reads, read) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| exports.settled(&key(1), || reads.send(()).unwrap()));
+            assert!(read.recv_timeout(Duration::from_millis(200)).is_err(), "it was read while it's replaced");
+            // Others go on while one waits.
+            assert!(exports.settled(&key(2), || true));
+            drop(replacing);
+            read.recv_timeout(Duration::from_secs(20)).expect("nobody woke who waits for it");
+        });
+        assert!(lock(&exports.replacing).is_empty());
     }
 }

@@ -2,7 +2,7 @@
 //! known to take, its bar: this machine's runs of it, else runs on other machines of its card, else its release's benchmarks (cl-1024:
 //! of its card, else another's scaled to it as their benchmarks compare; local code's: its source's, cl-1161); at its lane and size (megapixels and steps as its time left reads them, and frames, tokens and media
 //! duration asked), never from a run itself slow or slowed (a GPU held back for heat or a host's power limit, a Runtime without its
-//! kernels). A run whose bar has stages is timed from its first one, so a cold start's load is no slowness, and what a run spends downloading weights is never counted. Far is 1.4× the bar and 20 s more: said once, as soon as its
+//! kernels). A run whose bar has stages is timed from its first one, so what comes before is no slowness, and what a run spends downloading weights is never counted. Loading a model is: it's in the stages, and the runs of a bar mostly loaded theirs too (`counts`). Far is 1.4× the bar and 20 s more: said once, as soon as its
 //! time so far is and a cause is known (`tick`), else at its end with what its record measured.
 use ::api::{
     calcifer::{EtaBasis, Kind, Status, Warning},
@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::{Calcifer, RunId, eta, lock, project::fit, store::{self, RunJournal}};
 
-pub(crate) const SLOW_RUN: &str = "slow_run";
+const SLOW_RUN: &str = "slow_run";
 const SLOWER: f64 = 1.4;
 const LONGER_MS: f64 = 20_000.0;
 /// A GPU busy this long in a call, held back for heat or at its host's power limit more than this share of it, was slowed
@@ -111,6 +111,13 @@ fn downloading_ms(entered: &[(String, i64)], from_ms: i64, to_ms: i64) -> f64 {
         .sum()
 }
 
+/// Whether an ended run's phases count here: its record says how its kernels ran. A warm run's says nothing of them, nor does one's that
+/// only calls others. Beside those, a run that loads its models anew would look slow, as the load is in its stages (cl-1828).
+fn counts(outcome: &v1::Outcome) -> bool {
+    let measured: Option<Value> = outcome.measurements.as_ref().and_then(|own| serde_json::from_str(own.get()).ok());
+    measured.is_some_and(|own| own.get("execution").is_none_or(|execution| !execution.is_null()))
+}
+
 /// How many times its bar `took_ms` is, when far past it.
 fn far(took_ms: f64, bar_ms: f64) -> Option<f64> {
     (bar_ms > 0.0 && took_ms > SLOWER * bar_ms && took_ms - bar_ms > LONGER_MS).then(|| took_ms / bar_ms)
@@ -139,8 +146,8 @@ impl Calcifer {
             .filter(|other| !other.warnings.iter().any(|warning| SLOWED.contains(&warning.code.as_str())))
             .filter(|other| asked.as_much(&eta::Asked::of(&other.spec)))
             .filter_map(|other| {
-                let outcome = other.outcome.as_ref()?;
-                let took = eta::Took::of(other.machine.as_deref()?, &outcome.gpu, other.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), None)?;
+                let outcome = other.outcome.as_ref().filter(|outcome| counts(outcome))?;
+                let took = eta::Took::of(other.machine.as_deref()?, other.started_at_ms?, outcome, None)?;
                 Some((took, Extent::of(&input(other))))
             })
             .unzip();
@@ -248,11 +255,10 @@ impl Calcifer {
         let Some(bar) = lock(&self.live).get(id).and_then(|live| live.bar.clone()) else { return };
         let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else { return };
         let (Some(machine), Some(started)) = (row.machine.clone(), row.started_at_ms) else { return };
-        let took = (outcome.measurements.as_ref())
-            .and_then(|measured| eta::Took::of(&machine, &outcome.gpu, started, outcome.execution_ms, measured.get(), None));
+        let took = counts(outcome).then(|| eta::Took::of(&machine, started, outcome, None)).flatten();
         let (staged, took_ms) = match (&took, bar.lead_ms) {
             (Some(took), Some(_)) if !took.stages.is_empty() => (true, took.total_ms() - took.lead_ms),
-            _ => (false, outcome.execution_ms as f64),
+            _ => (false, outcome.execution_ms.saturating_sub(outcome.waited_ms) as f64),
         };
         // Less what it spent downloading weights in that time: timed from its first stage, what came before is out already.
         let entered = lock(&self.live).get(id).map(|live| live.entered.clone()).unwrap_or_default();
@@ -368,5 +374,31 @@ fn likely(causes: &[String]) -> String {
     match causes {
         [] => ". Cozy found no cause in its record.".into(),
         causes => format!(". Likely cause: {}.", causes.join("; ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::follow_tests::accept_test_run;
+
+    /// SeedVR2 on one photo three times: the next is compared with the first, which loaded its model, and not with the warm ones.
+    #[tokio::test]
+    async fn a_run_is_compared_with_those_that_loaded_their_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let store = calcifer.maintenance_store();
+        for (byte, execution_ms, execution) in [(1, 9_734, json!({"degree": 1})), (2, 7_114, Value::Null), (3, 7_082, Value::Null)] {
+            let id = accept_test_run(&calcifer, dir.path(), byte, &format!("k-{byte}"));
+            let began = v1::RunState { id: id.to_string(), number: 1, state: "running".into(), started_at_ms: store::now_ms() as u64, ..Default::default() };
+            store.accept(id.as_str(), "pod-test", &began).unwrap();
+            let measurements = v1::Json::parse(&json!({ "execution": execution }).to_string()).ok();
+            store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), execution_ms, measurements, ..Default::default() }, 1).unwrap();
+        }
+        let next = accept_test_run(&calcifer, dir.path(), 4, "k-next");
+        let bar = calcifer.bar(&store.run(next.as_str()).unwrap().unwrap(), "pod-test").unwrap();
+        assert_eq!(bar.total_ms, 9_734.0);
     }
 }

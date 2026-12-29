@@ -357,13 +357,13 @@ export class Scene {
     )
     const namesDep = usesNames ? store.names.get() : 0
     const k0 = view, k1 = tools, k2 = runContext?.run, k3 = runContext?.machine, k4 = runContext?.on,
-      k5 = runContext?.installing, k6 = second, k7 = namesDep, k8 = due
-    const stale = key.length !== 9
+      k5 = runContext?.installing, k6 = second, k7 = namesDep, k8 = due, k9 = runContext?.rewriter?.operation
+    const stale = key.length !== 10
       || key[0] !== k0 || key[1] !== k1 || key[2] !== k2 || key[3] !== k3
-      || key[4] !== k4 || key[5] !== k5 || key[6] !== k6 || key[7] !== k7 || key[8] !== k8
+      || key[4] !== k4 || key[5] !== k5 || key[6] !== k6 || key[7] !== k7 || key[8] !== k8 || key[9] !== k9
     if (stale || !held.show) {
       key[0] = k0; key[1] = k1; key[2] = k2; key[3] = k3
-      key[4] = k4; key[5] = k5; key[6] = k6; key[7] = k7; key[8] = k8
+      key[4] = k4; key[5] = k5; key[6] = k6; key[7] = k7; key[8] = k8; key[9] = k9
       held.show = present(store, scene)
       const nowUsesNames = Boolean(
         held.show.entity
@@ -511,7 +511,7 @@ function paletteOf(): Palette {
   return {
     card: num("--card", "#17181b"), well: num("--well", "#0a0a0b"), line: num("--line", "#2b2d32"), ink: num("--ink", "#e8e6e1"), mute: num("--mute", "#a3a5ac"),
     select: num("--select", "#0d99ff"),
-    queued: num("--state-queued", "#9a9ca3"), running: num("--state-running", "#5aa9ff"), unseen: num("--state-unseen", "#4ade80"), failed: num("--state-failed", "#f0625d"),
+    queued: num("--state-queued", "#9a9ca3"), paused: num("--state-queued", "#9a9ca3"), running: num("--state-running", "#5aa9ff"), unseen: num("--state-unseen", "#4ade80"), failed: num("--state-failed", "#f0625d"),
     ember: num("--ember", "#ff8a3d"), ember2: num("--ember2", "#ffb37d"), slot: num("--ood", "#e6c14b"),
     line2: num("--line2", "#3a3d44"), mark: mark.toNumber(), markAlpha: mark.alpha, mark2: mark2.toNumber(), mark2Alpha: mark2.alpha,
     box: num("--box", "#202226"), edge: edge.toNumber(), edgeAlpha: edge.alpha, shade: shade.toNumber(), shadeAlpha: shade.alpha,

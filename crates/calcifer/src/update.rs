@@ -439,7 +439,7 @@ impl Machines {
             agreed: None,
             stays: vec![],
             placed: false,
-            prompt: Default::default(),
+            prompt: Default::default(), goes: None,
             on: On::Machine(m.name.clone()),
             hub,
             kind: wire::Kind::Update,
@@ -564,6 +564,7 @@ impl Machines {
                     code: "update_unapplied".into(),
                     message: format!("{name} updated, but Cozy couldn't verify its status: {error}"),
                     origin: "machine".into(), detail: String::new(), next: Vec::new(),
+                    ..Default::default()
                 });
                 return outcome;
             }

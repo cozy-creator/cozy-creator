@@ -11,7 +11,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use strassen::DType;
 use strassen::adapter::SafetensorsArchive;
-use strassen_media::fit::{DeliveredFrameSlicer, FrameGrid};
+use strassen_media::fit::FrameGrid;
 pub use strassen_media::rational::Rational;
 use strassen_model::encode_f32_safetensors;
 
@@ -772,52 +772,8 @@ pub fn unprotect_carried(
     Ok(moved_suf + moved_ctx)
 }
 
-/// Streaming frame-chunk delivery slicer matching `continuation.py::DeliveredFrames`.
-#[derive(Debug, Clone)]
-pub struct DeliveredFrames {
-    pub plan: ContinuationPlan,
-    pub seen: u32,
-    pub delivered: u32,
-}
-
-impl DeliveredFrames {
-    pub fn new(plan: ContinuationPlan) -> Self {
-        Self {
-            plan,
-            seen: 0,
-            delivered: 0,
-        }
-    }
-
-    fn slicer(&self) -> DeliveredFrameSlicer {
-        DeliveredFrameSlicer {
-            prefix_frames: self.plan.prefix_frames(),
-            delivery_end: self.plan.delivery_end(),
-            sample_frames: self.plan.sample_frames(),
-            seen: self.seen,
-            delivered: self.delivered,
-        }
-    }
-
-    pub fn push_range(&mut self, chunk_frames: u32) -> std::ops::Range<usize> {
-        let mut slicer = self.slicer();
-        let range = slicer.push_range(chunk_frames);
-        self.seen = slicer.seen;
-        self.delivered = slicer.delivered;
-        range
-    }
-
-    pub fn finish(&self) -> Result<u32> {
-        self.slicer().finish().map_err(|_| {
-            refuse_continuation(
-                "completed continuation decode differs from its sampled/delivered frame plan",
-            )
-        })
-    }
-}
-
 // ============================================================================
-// `RetakePlan` & Shot-Change Detection (`retake.py`)
+// `RetakePlan` (`retake.py`)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -999,12 +955,6 @@ impl RetakePlan {
     }
 }
 
-/// Detect shot-change frame indices via `strassen_media::mux::detect_shot_cuts`.
-pub fn detect_shot_changes(frames: &[&[u8]], height: usize, width: usize) -> Result<Vec<usize>> {
-    strassen_media::mux::detect_shot_cuts(frames, width as u32, height as u32)
-        .map_err(|e| refuse_continuation(e.to_string()))
-}
-
 pub const CONTINUATION_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 
 #[cfg(test)]
@@ -1055,15 +1005,6 @@ mod tests {
             total_samples.abs_diff(expected_samples) <= 800,
             "10-segment cumulative A/V drift exceeded 1 tick: got {total_samples} vs expected {expected_samples}"
         );
-
-        let sample_total = seg_next.sample_frames();
-        let expected_delivered = seg_next.delivered_frames();
-        let mut del = DeliveredFrames::new(seg_next);
-        let r0 = del.push_range(30);
-        assert_eq!(r0, 22..30, "first 22 carried frames must not be re-delivered");
-        let r1 = del.push_range(sample_total - 30);
-        assert_eq!(r1.len() + r0.len(), expected_delivered as usize);
-        assert_eq!(del.finish().unwrap(), expected_delivered);
 
         let retake = RetakePlan::plan(120, 240, 362, false, None).unwrap();
         let segs = retake.segment_plans(true).unwrap();

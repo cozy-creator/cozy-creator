@@ -134,7 +134,7 @@ impl Call<'_> {
             agreed: None,
             stays: api::calcifer::tool::stays(self.callable),
             placed: false,
-            prompt: Default::default(),
+            prompt: Default::default(), goes: None,
             on,
             hub: hub.to_owned(),
             kind,

@@ -33,6 +33,7 @@ pub mod param_inference;
 pub mod prerelease;
 pub mod registry;
 pub mod release;
+pub mod room;
 pub mod sidecars;
 pub mod stage;
 pub mod target;

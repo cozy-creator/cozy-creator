@@ -1011,6 +1011,7 @@ code {
 .run-face a.face-leads {
   color: var(--ember2);
   text-decoration: none;
+  pointer-events: auto;
 }
 .run-face a.face-leads:hover {
   text-decoration: underline;
@@ -1157,7 +1158,8 @@ code {
   height: 10px;
   border-radius: 50%;
 }
-.state-dot.queued {
+.state-dot.queued,
+.state-dot.paused {
   background: var(--state-queued);
 }
 .state-dot.running {
@@ -1285,73 +1287,6 @@ video.preview.on {
   min-height: 0;
   /* In line with the words of what it was asked, in their bordered field above. */
   padding: 4px 31px 12px;
-}
-/* A draft that goes on from a take says so across the top of its frame (cl-951): the kept part's last frame, what's kept and redone, and Cancel. */
-.lead-in {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 56px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--card);
-}
-/* Its words start under it; the pictures behind them still fill the frame. */
-.media:has(.lead-in) .in-frame {
-  padding-top: 56px;
-}
-.lead-in-frame {
-  position: relative;
-  flex: none;
-  height: 44px;
-  overflow: hidden;
-  border-radius: 4px;
-  background: var(--well);
-}
-.lead-in-frame img.strip {
-  position: absolute;
-  top: 0;
-  left: 0;
-  height: 100%;
-}
-.lead-in-words {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.lead-in-words b {
-  overflow: hidden;
-  font-size: var(--body);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.lead-in-line {
-  display: flex;
-  gap: 2px;
-  height: 6px;
-}
-.lead-in-line .kept {
-  flex: var(--kept) 0 0;
-  border-radius: 3px;
-  background: var(--mute);
-}
-.lead-in-line .new {
-  flex: var(--new) 0 0;
-  border-radius: 3px;
-  background: var(--ember);
-}
-.lead-in-gone {
-  flex: none;
-  color: var(--warn, var(--ember));
-  font-size: var(--body);
 }
 /* A take that went on from another box's, on its tile: as its tool's name is. */
 .in-frame .mention-text {
@@ -1943,6 +1878,72 @@ video.preview.on {
 }
 .status.new-notice .on-new .row {
   padding-right: 40px;
+}
+/* A render its disk has no room for (cl-1762): why and a rental on the left, the models that can go on the right. */
+.status.no-room {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  color: var(--ink);
+  font-size: var(--body);
+  line-height: 1.4;
+}
+.status.no-room > div {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+.status.no-room > div + div {
+  flex-grow: 1.5;
+}
+.status.no-room p {
+  margin: 0 0 4px;
+}
+.status.no-room p.muted {
+  font-size: var(--small);
+}
+input.budget {
+  width: auto;
+  padding: 2px 6px;
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  text-align: right;
+}
+.status.no-room .ways {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.status.no-room p + .ways,
+.status.no-room p + .on-new {
+  margin: 4px 0;
+}
+.status.no-room .heldrow {
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: 3px 0;
+}
+.status.no-room .nm {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status.no-room .what,
+.status.no-room .size {
+  white-space: nowrap;
+}
+.status.no-room .what {
+  color: var(--mute);
+}
+.status.no-room .what.ood {
+  color: var(--ood);
 }
 /* A notice's ✕, top right, clear of its first line. */
 .in-place-close {
@@ -2800,6 +2801,37 @@ button:disabled {
 .heldrow small.warn {
   flex-basis: 100%;
   color: var(--ood);
+}
+/* A tool to install: what it is, a line each, beside its button. */
+.toolrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px;
+}
+.toolrow > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.toolrow small {
+  color: var(--faint);
+  font-size: var(--small);
+}
+.toolrow small:not(.nm + small) {
+  display: block;
+}
+.toolrow .state {
+  color: var(--ink);
+}
+.toolrow > .confirm-wrap {
+  flex: 0 0 100%;
+}
+.toolrow > button,
+.toolrow > .pill {
+  flex: none;
+  width: auto;
 }
 .runrow.trying {
   display: flex;
@@ -4345,7 +4377,8 @@ p.warn.slow {
   width: calc(15px * var(--ui));
   height: calc(15px * var(--ui));
 }
-.mark.download {
+.mark.download,
+.mark.upload {
   color: #2f8fe0;
   animation: glow 1.4s ease-in-out infinite;
 }
@@ -4474,7 +4507,8 @@ p.warn.slow {
   margin: 0 1px;
   opacity: 0.5;
 }
-.activity .doing .row-cancel {
+.activity .doing .row-cancel,
+.qrow .row-cancel {
   width: 28px;
   height: 28px;
   padding: 0;
@@ -4492,7 +4526,9 @@ p.warn.slow {
   transition: background 120ms ease, color 120ms ease;
 }
 .activity .doing .row-cancel:hover,
-.activity .doing .row-cancel:focus-visible {
+.activity .doing .row-cancel:focus-visible,
+.qrow .row-cancel:hover,
+.qrow .row-cancel:focus-visible {
   background: color-mix(in srgb, var(--bad) 16%, transparent);
   color: var(--bad);
 }

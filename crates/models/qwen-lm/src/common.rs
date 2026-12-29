@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 use strassen_model::native_llm::GGUF_VALUES;
 
@@ -90,10 +92,14 @@ pub(crate) fn opt_usize_checked(obj: &JsonObj, key: &str, op: &str) -> AuthorRes
     }
 }
 
+pub(crate) fn opt_u64(obj: &JsonObj, key: &str) -> Option<u64> {
+    let v = obj.get(key)?;
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+}
+
 pub(crate) fn opt_usize(obj: &JsonObj, key: &str) -> Option<usize> {
-    obj.get(key)
-        .and_then(Json::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
+    opt_u64(obj, key).and_then(|v| usize::try_from(v).ok())
 }
 
 pub(crate) fn opt_u32(obj: &JsonObj, key: &str) -> Option<u32> {
@@ -111,6 +117,18 @@ pub(crate) fn opt_bool(obj: &JsonObj, key: &str) -> Option<bool> {
 
 pub(crate) fn opt_f32(obj: &JsonObj, key: &str) -> Option<f32> {
     obj.get(key).and_then(Json::as_f64).map(|v| v as f32)
+}
+
+pub(crate) fn opt_f32_3(obj: &JsonObj, key: &str) -> Option<[f32; 3]> {
+    let arr = obj
+        .get(key)
+        .and_then(Json::as_array)
+        .filter(|a| a.len() == 3)?;
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
 }
 
 pub(crate) fn opt_u64_vec(obj: &JsonObj, key: &str) -> Vec<u64> {
@@ -280,6 +298,71 @@ pub(crate) fn swiglu<'g>(
     hidden_size: usize,
 ) -> AuthorResult<Value<'g>> {
     swiglu_named(b, x, "ffn_gate", "ffn_up", "ffn_down", intermediate_size, hidden_size)
+}
+
+/// A layer's mixture of experts, the same in Qwen3.5 and Qwen4.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoeConfig {
+    pub experts: usize,
+    /// How many of them compute each token.
+    pub top_k: usize,
+    /// An expert's SwiGLU width.
+    pub hidden: usize,
+    /// The width of the expert that computes every token (`0`: there is none).
+    pub shared_hidden: usize,
+    /// Whether the weights of a token's experts are scaled to add up to 1.
+    pub renorm: bool,
+}
+
+/// The experts that a softmax router picks, and one shared SwiGLU expert under a sigmoid gate a token. The routed ones are three
+/// banks `[E, out, in]`, or a matrix each.
+pub(crate) fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, d: usize, c: &MoeConfig) -> AuthorResult<Value<'g>> {
+    let packed = b.has_weight("ffn_up_exps.weight");
+    let (gate_proj, up_proj, down_proj) = if packed {
+        ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
+    } else {
+        ("ffn_gate", "ffn_up", "ffn_down")
+    };
+    let routed = b.moe(
+        "",
+        x,
+        &Moe {
+            experts: c.experts,
+            top_k: c.top_k,
+            shared: 0,
+            hidden: c.hidden,
+            act: FfnAct::SwiGlu,
+            router: Router {
+                dtype: DType::F32,
+                score: RouterScore::Softmax,
+                renorm: c.renorm,
+                combine: DType::F32,
+            },
+            keys: MoeKeys {
+                router: "ffn_gate_inp".to_owned(),
+                expert_prefix: "experts".to_owned(),
+                shared_prefix: None,
+                gate_proj: gate_proj.to_owned(),
+                up_proj: up_proj.to_owned(),
+                down_proj: down_proj.to_owned(),
+                packed_experts: packed,
+            },
+        },
+    )?;
+    if c.shared_hidden == 0 || !b.has_weight("ffn_up_shexp.weight") {
+        return Ok(routed);
+    }
+    let shared = swiglu_named(b, x, "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", c.shared_hidden, d)?;
+    if !b.has_weight("ffn_gate_inp_shexp.weight") {
+        return b.add(routed, shared);
+    }
+    // One stream, added to under a gate per token.
+    let x_shape = b.shape(x)?;
+    let gate = b.linear("ffn_gate_inp_shexp", x, 1)?;
+    let n = x_shape.iter().product::<usize>() / d;
+    let (routed, shared) = (b.reshape(routed, [n, 1, d])?, b.reshape(shared, [n, d])?);
+    let out = b.gated_stream_add(routed, shared, b.reshape(gate, [n, 1])?, 1.0)?;
+    b.reshape(out, x_shape)
 }
 
 /// Resolve post-attention RMSNorm key across HF and GGUF Qwen3.5/Qwen4 conventions.

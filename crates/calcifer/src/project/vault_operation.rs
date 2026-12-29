@@ -1,8 +1,8 @@
 //! A vault mutation is received once and observed over a reconnectable private SSE stream.
 //! The durable receipt holds only an opaque ID, a binding digest and state. Credentials,
 //! filenames, progress and recovery secrets never enter that receipt or the global stream.
-use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant, SystemTime}};
-use api::{calcifer::project::{VaultAsk, VaultChanged, VaultEvent}, error::{Error, Kind}};
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, PoisonError, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant, SystemTime}};
+use api::{calcifer::{OperationKind, project::{VaultAsk, VaultChanged, VaultEvent}}, error::{Error, Kind}};
 use axum::{Extension, body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}}};
 use futures_util::StreamExt as _;
 use rusqlite::OptionalExtension as _;
@@ -57,8 +57,8 @@ fn binding(named: &str, ask: &VaultAsk) -> String {
 /// tombstones remain so a delayed retry can never perform the mutation twice. When the next one expires, for the vault clock.
 pub(super) fn expire() -> Option<SystemTime> {
     let mut next = None;
-    OPERATIONS.lock().expect("vault operations").retain(|_, operation| {
-        let ends = operation.finished.lock().expect("vault result age").and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS.load(Ordering::Relaxed)));
+    OPERATIONS.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, operation| {
+        let ends = operation.finished.lock().unwrap_or_else(PoisonError::into_inner).and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS.load(Ordering::Relaxed)));
         let keep = ends.is_none_or(|ends| ends > SystemTime::now());
         if keep { next = next.into_iter().chain(ends).min(); } else { retire(operation); }
         keep
@@ -123,6 +123,7 @@ pub(super) async fn acknowledge(Path((named, id)): Path<(String, String)>) -> Re
 
 pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(String, String)>, Extension(lease): Extension<crate::api::MutationLease>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     if !valid_id(&id) { return Err(Refusal(Error::new(Kind::Usage, "vault_operation_id", "Use a unique operation ID of 16 to 128 letters, numbers, dashes or underscores."))); }
+    super::vault::stay_in_ram();
     let ask = super::vault::ScrubAsk(parse(&body?)?);
     if !matches!(ask.action.as_str(), "encrypt" | "unlock" | "lock" | "decrypt" | "passphrase" | "recovery" | "rotate") {
         return Err(Refusal(Error::new(Kind::Usage, "vault_action", "Cozy doesn't know that lock action.")));
@@ -150,9 +151,10 @@ pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(
         tokio::spawn(async move {
             // The HTTP handler can return its ACK now; shutdown must still wait
             // for this exact admitted mutation, including final receipt storage.
-            let _lease = lease;
             let completed = worker.clone();
-            let result = tokio::task::spawn_blocking(move || perform(&api, &id, &worker, ask)).await;
+            let at = api.clone();
+            let result = tokio::task::spawn_blocking(move || perform(&at, &id, &worker, ask)).await;
+            let unlocked = completed.action == "unlock" && matches!(result, Ok(Ok(_)));
             let mut event = match result {
                 Ok(Ok(changed)) => VaultEvent::Completed { changed },
                 Ok(Err(error)) => VaultEvent::Failed { error },
@@ -168,6 +170,9 @@ pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(
             }
             // The clock lets go of the reply once its lifetime is up, if no one acknowledged it first.
             super::vault::wake_clock();
+            drop(lease);
+            let root = completed.root.lock().expect("vault operation root").clone().filter(|_| unlocked);
+            if let Some(root) = root { super::resume_unlocked(&api, &root).await; }
         });
     }
     let mut receiver = operation.events.subscribe();
@@ -233,6 +238,13 @@ fn perform(api: &Arc<Api>, id: &str, operation: &Operation, mut ask: super::vaul
     let root = super::vault::location(api, &operation.named)?;
     *operation.root.lock().expect("vault operation root") = Some(root.clone());
     let mut progress = Progress::with_operation(operation.events.clone(), id.to_owned(), operation.binding.clone());
+    // Everybody's view reads this one: that a project is, and neither which nor how far.
+    let kind = match operation.action.as_str() {
+        "encrypt" | "rotate" => Some(OperationKind::Encrypt),
+        "decrypt" => Some(OperationKind::Decrypt),
+        _ => None,
+    };
+    let _listed = kind.map(|kind| api.calcifer.listed("local", None, kind, "", 0));
     let result = super::vault::operate(api, &root, &mut ask, &mut progress);
     let result = if ask.action == "lock" { result.and_then(|changed| super::vault::once_locked(&root, changed)) } else { result };
     *operation.readable.lock().expect("vault result authority") = progress.readable;

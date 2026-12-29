@@ -1,16 +1,16 @@
 //! A box's prompt is what a person or an agent wrote. Its rewrite is the rewriter's: shown, never edited, and skipped when they say so (cl-1476).
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use api::machine as v1;
+use api::{calcifer::{On, Run, SubmitRun, project::JobState}, error::{Error, Kind}, machine as v1};
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
+    Project, apply, assets, db, folder, format::{self, Doc}, host::{Host, Member}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
     vault::{locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, start_tests::until}, vlm_routes,
 };
-use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, Task}};
+use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, RunRow, Task}};
 
 const TOOL: &str = "minimax-h3/generate";
 const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
@@ -34,11 +34,15 @@ async fn node(api: &Arc<Api>, project: &Project) -> Value {
 }
 
 /// A rewrite of the box `shot` as it is now, saved as a render and the page save one.
-fn rewritten(project: &Project) {
+fn rewritten(project: &Project) { rewritten_from(project, |basis| basis) }
+
+/// The same, saved as written from what `saved` makes of the box's basis.
+fn rewritten_from(project: &Project, saved: impl Fn(String) -> String) {
     let (doc, lock) = (Doc::load(&project.folder).unwrap(), project.folder.lock().unwrap());
-    let basis = doc.stand(&lock)[doc.find("shot").unwrap()].basis.clone();
-    let entry = format::EnhancedPrompt { prompt: Some(REWRITTEN.into()), active: true, basis: basis.clone(), rewriter: Some("qwen4".into()), ..Default::default() };
-    assert!(vlm_routes::persist_enhanced_prompt(&project.folder, "shot", TOOL, basis.as_deref(), entry).unwrap());
+    let now = doc.stand(&lock)[doc.find("shot").unwrap()].basis.clone();
+    let basis = now.clone().map(saved);
+    let entry = format::EnhancedPrompt { prompt: Some(REWRITTEN.into()), active: true, basis, rewriter: Some("qwen4".into()), ..Default::default() };
+    assert!(vlm_routes::persist_enhanced_prompt(&project.folder, "shot", TOOL, now.as_deref(), entry).unwrap());
 }
 
 /// `cozy run show --full` of an encrypted project's ended run that nothing else has open: it has the words the person typed.
@@ -121,6 +125,29 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
     });
 }
 
+/// A rewrite is written for a length and for sound or none. One written for silence isn't sent once the sound is on: another is asked for (cr-675).
+/// One that an earlier build saved doesn't say what it was written for, and still goes.
+#[test]
+fn a_rewrite_written_for_silence_isnt_sent_with_sound() {
+    deep(async {
+        for (sound, earlier, sent) in [(false, false, true), (true, false, false), (true, true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS, "generate_audio": false}, "rewriter": "qwen4"})).await;
+            rewritten_from(&project, |basis| if earlier { basis.split_once('+').unwrap().0.to_owned() } else { basis });
+            applied(&api, &project, json!({"rev": node(&api, &project).await["rev"], TOOL: {"generate_audio": sound}})).await;
+            let ask = serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap();
+            super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let said = format!("sound {sound}, saved by an earlier build {earlier}");
+            let ran = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await;
+            let (target, payload) = ran.unwrap_or_else(|_| panic!("no run was recorded: {said}"));
+            assert!(target.contains(if sent { TOOL } else { "prompt-enhancer/enhance" }), "{said}: {target}");
+            assert_eq!(payload.to_string().contains(REWRITTEN), sent, "{said}: {payload}");
+            api.down().await.unwrap();
+        }
+    });
+}
+
 /// Renders `shot`, joining what is going already (`cozy render`), with `more` said of it.
 async fn asked(api: &Arc<Api>, project: &Project, more: Value) -> Result<api::calcifer::project::Asked, api::error::Error> {
     let mut ask = json!({"names": ["shot"], "on": ["rental"], "join": true});
@@ -194,6 +221,32 @@ fn a_render_asked_again_joins_only_its_own_take() {
         assert!(refused.message.starts_with("rewriter is off, qwen4, native or null, not \"qwen/qwen3.5-9b\""), "{}", refused.message);
         assert!(asked(&api, &project, json!({"rewriter": "official"})).await.is_ok());
         assert!(asked(&api, &project, json!({"rewriter": "acme/my-enhancer/enhance"})).await.is_ok());
+        api.down().await.unwrap();
+    });
+}
+
+/// A picture approved by its hash is on the disk before its box names it: refused there, it isn't approved.
+#[cfg(unix)]
+#[test]
+fn a_picture_approved_by_its_hash_is_on_the_disk() {
+    use std::os::unix::fs::PermissionsExt as _;
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        landed(&project, "Performer", 2, "c");
+        let (path, hash) = (format!("files/{}.png", "c".repeat(64)), "c".repeat(64));
+        let at = project.folder.dir.join(&path);
+        let approve = async || super::approve(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"name": "Performer", "version": hash}).to_string()))).await;
+        project.folder.unsure().insert(path);
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Nothing is refused to root.
+        if std::fs::File::open(&at).is_err() {
+            let refused = approve().await.map(drop).unwrap_err().0;
+            assert!(refused.message.contains("Permission denied"), "{refused:?}");
+        }
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(approve().await.map_err(|refused| refused.0).unwrap().number, 2);
+        assert!(project.folder.unsure().is_empty());
         api.down().await.unwrap();
     });
 }
@@ -689,9 +742,9 @@ fn a_shot_of_a_picture_described_anew_is_another() {
 async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
     let decided = async {
         loop {
-            let mut walk = project.folder.walk_now().unwrap();
+            let walk = project.folder.walk_now().unwrap();
             let owed = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|owed| owed.key == take);
-            let pending = walk.pending.remove(take);
+            let pending = walk.pending.get(take).cloned();
             if !owed && pending.as_ref().is_none_or(|pending| pending.run > 0) {
                 return pending;
             }
@@ -701,18 +754,17 @@ async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
     tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the take was neither sent nor dropped")
 }
 
-/// Waits until `take` had its turn: those of one turn are sent together, so one that comes with it would wait for its rewrite too.
-async fn had_its_turn(project: &Project, take: &str) {
-    let turn = async {
-        while !project.walker.lock().unwrap().graph.job(take).is_some_and(|job| job.state == super::walker::State::Going) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), turn).await.expect("the take has no turn")
-}
-
 async fn sent(project: &Project, take: &str) -> folder::Pending {
     decided(project, take).await.expect("the take wasn't sent")
+}
+
+/// The rewrite `run` ends on its machine with `end`.
+pub(super) fn rewrite_ends(api: &Arc<Api>, store: &super::ProjectStore, run: &RunRow, end: Result<Value, Error>) {
+    store.place(run.id.as_str(), "rental").unwrap();
+    store.mark_sent(run.id.as_str(), "rental").unwrap();
+    let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+    store.accept(run.id.as_str(), "rental", &running).unwrap();
+    api.calcifer.ended_here(&run.id, end);
 }
 
 /// Ends each rewrite that is asked for until `take` is sent.
@@ -724,11 +776,7 @@ async fn sent_rewritten(api: &Arc<Api>, project: &Project, take: &str) -> folder
             let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
             for run in runs.into_iter().filter(|run| run.status.is_none() && run.target.contains("prompt-enhancer")) {
                 if ended.insert(run.number) {
-                    store.place(run.id.as_str(), "rental").unwrap();
-                    store.mark_sent(run.id.as_str(), "rental").unwrap();
-                    let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
-                    store.accept(run.id.as_str(), "rental", &running).unwrap();
-                    api.calcifer.ended_here(&run.id, Ok(json!({"text": REWRITTEN})));
+                    rewrite_ends(api, &store, &run, Ok(json!({"prompt": REWRITTEN})));
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -775,9 +823,6 @@ fn takes_are_numbered_in_the_order_asked() {
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
         // Two wait for a rewrite nobody makes. The third skips it.
         let waiting = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
-        for take in &waiting {
-            had_its_turn(&project, take).await;
-        }
         let ahead = asked(&api, &project, json!({"seeds": [103], "no_enhance": true})).await.unwrap().takes.remove(0);
         let pending = sent(&project, &ahead).await;
         assert_eq!((pending.version.number, pending.version.seed), (3, Some(103)));
@@ -799,6 +844,104 @@ fn takes_are_numbered_in_the_order_asked() {
         let lock = project.folder.lock().unwrap();
         let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed)).collect();
         assert_eq!(listed, [(3, Some(103)), (4, Some(104))]);
+        api.down().await.unwrap();
+    });
+}
+
+/// The boxes `shot`, which waits for its rewrite, and `plain`, which takes none, rendered at once.
+async fn two_boxes(api: &Arc<Api>, project: &Project) {
+    let nodes = json!({"shot": {TOOL: {"prompt": WORDS}, "rewriter": "qwen4"}, "plain": {TOOL: {"prompt": WORDS}, "rewriter": "off"}});
+    let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+    assert!(applied.errors.is_empty(), "{applied:?}");
+    asked(api, project, json!({"names": ["shot", "plain"]})).await.unwrap();
+}
+
+/// Of two boxes rendered at once, the one that takes no rewrite is sent while the other still waits for its, and says so (cl-1714). That one goes
+/// with the new words once they're made, with those typed if they can't be, and not at all if it's stopped.
+#[test]
+fn a_take_that_is_ready_waits_for_no_rewrite() {
+    deep(async {
+        for (end, words) in [
+            (Some(Ok(json!({"prompt": REWRITTEN}))), Some(REWRITTEN)),
+            (Some(Err(Error::new(Kind::Conflict, "refused", "It can't be rewritten."))), Some(WORDS)),
+            (None, None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            two_boxes(&api, &project).await;
+            until("sent", || project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "plain" && pending.run > 0)).await;
+            let says = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().map(|item| (item.name, item.rewriting)).collect::<BTreeMap<_, _>>();
+            until("said", || says() == BTreeMap::from([("plain".into(), false), ("shot".into(), true)])).await;
+
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let rewrite = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().find(|run| run.target.contains("prompt-enhancer"));
+            until("asked for", || rewrite().is_some()).await;
+            let walk = project.folder.walk_now().unwrap();
+            let waits = walk.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.asset == "shot").unwrap();
+            match end {
+                Some(end) => rewrite_ends(&api, &store, &rewrite().unwrap(), end),
+                None => {
+                    // Its walk hears of the stop once this is saved, and lets go of the take after that (cl-1767).
+                    let said = project.folder.act(|| {
+                        super::cancelled(&api, &project, &["shot".into()], &[], &|_| "canceled".into()).map_err(|refusal| refusal.0)?;
+                        let rows: Vec<_> = project.jobs.board().jobs.into_iter().filter(|job| job.asset == "shot").map(|job| job.state).collect();
+                        Ok((rows, says().contains_key("shot")))
+                    }).unwrap();
+                    assert_eq!(said, (vec![JobState::Canceled], false));
+                }
+            }
+            let went = decided(&project, &waits.key).await.map(|pending| store.run_by_number(pending.run).unwrap().unwrap());
+            let sent = went.map(|run| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"].clone());
+            assert_eq!(sent, words.map(|words| json!(words)));
+            until("ended", || rewrite().unwrap().status.is_some()).await;
+            assert!(says().values().all(|rewriting| !rewriting));
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// A rewrite that can't be in line yet, as its machine moves to another Cozy first, holds up no take that's ready.
+#[test]
+fn a_rewrite_whose_machine_is_updated_first_holds_up_no_take() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        api.machines.record_test_frame("rental", v1::StatusFrame { node: v1::NodeStatus { version: api::VERSION.into(), ..Default::default() }, ..Default::default() });
+        api.calcifer.maintenance_store().submit(&format!("{}rental", crate::rc::BOOT_MOVE), "", NewRun {
+            project: None, id: api::ids::RunId::mint([7; 12]), kind: api::calcifer::Kind::Update, target: String::new(), hub: None, machine: Some("rental".into()), pinned: true,
+            spec: v1::RunSpec::default(), out_dir: std::path::PathBuf::new(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: Task::None,
+        }).unwrap();
+        two_boxes(&api, &project).await;
+        until("sent", || project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "plain" && pending.run > 0)).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        assert!(store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.iter().all(|run| !run.target.contains("prompt-enhancer")));
+        api.down().await.unwrap();
+    });
+}
+
+/// Runs that go to a machine at once go together. Those that wait for their rewrites hold up none that's ready: they go together after it, without one
+/// that's stopped meanwhile.
+#[test]
+fn rewritten_takes_go_together() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let on = On::Machine("rental".into());
+        let run = SubmitRun {
+            project: Some(project.id.clone()), on: on.clone(), hub: String::new(), kind: api::calcifer::Kind::Call, target: TOOL.into(), spec: v1::RunSpec::default(), inputs: vec![],
+            held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(), goes: None,
+        };
+        let together = Host::for_project(&api, &project.id).together(&project, on);
+        let [first, second, third, fourth, stopped] = [(); 5].map(|()| together.member());
+        for waits in [&third, &fourth, &stopped] {
+            waits.awaits_rewrite();
+        }
+        let send = |member: Member, key: &'static str| { let run = run.clone(); async move { member.submit(key, run).await.unwrap() } };
+        let (first, _) = tokio::join!(send(first, "first"), send(second, "second"));
+        let (third, ..) = tokio::join!(send(third, "third"), send(fourth, "fourth"), async { drop(stopped) });
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let with = |run: Run| store.batched(run.id.as_str()).unwrap().into_iter().map(|run| run.number).collect::<Vec<_>>();
+        assert_eq!((with(first), with(third)), (vec![1, 2], vec![3, 4]));
         api.down().await.unwrap();
     });
 }
@@ -845,6 +988,162 @@ fn a_box_renders_with_its_own_seed_after_another() {
             assert!(numbers.len() == 3 && numbers.iter().all(|number| *number > 2), "{numbers:?}");
             api.down().await.unwrap();
         }
+    });
+}
+
+/// A take with a set seed isn't made twice, but asked for once its file is gone it's made again (cl-1862). One a machine keeps isn't gone.
+#[test]
+fn a_take_whose_file_is_gone_is_made_again_when_asked() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        lands(&api, &project, &first).await;
+        let kept = |machine: &str| {
+            project.folder.update_lock(|lock| {
+                let sha256 = lock.asset("shot").unwrap().version(1).unwrap().main().unwrap().clone();
+                lock.files.get_mut(&sha256).unwrap().machine = machine.into();
+            }).unwrap();
+        };
+        kept("studio");
+        for take in asked(&api, &project, json!({})).await.unwrap().takes {
+            assert!(decided(&project, &take).await.is_none(), "a machine has it");
+        }
+        kept("");
+        let again = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        assert_eq!(sent(&project, &again).await.version.number, 2);
+        api.down().await.unwrap();
+    });
+}
+
+/// What a box is told whose picture's file is gone helps: a take it names by number, or an approved one, isn't replaced by a newer one.
+#[test]
+fn what_brings_a_gone_file_back_goes_by_the_take_thats_read() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        lands(&api, &project, &first).await;
+        let kept = |machine: &str| {
+            project.folder.update_lock(|lock| {
+                let sha256 = lock.asset("shot").unwrap().version(1).unwrap().main().unwrap().clone();
+                lock.files.get_mut(&sha256).unwrap().machine = machine.into();
+            }).unwrap();
+        };
+        let helps = async |name: &str, words: &str| {
+            let body = json!({"nodes": {name: {TOOL: {"prompt": words}, "rewriter": "off"}}}).to_string();
+            let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body))).await.unwrap().0;
+            assert!(applied.errors.is_empty(), "{applied:?}");
+            asked(&api, &project, json!({"names": [name]})).await.unwrap();
+            let failed = || project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone());
+            until("refused", || failed().is_some()).await;
+            let error = failed().unwrap().error;
+            assert_eq!(error.code, "file_missing", "{error:?}");
+            error.remedy.clone().unwrap()
+        };
+        kept("");
+        let newest = helps("newest", "<shot> comes alive.").await;
+        assert!(newest.starts_with("Render shot again, take shot out of newest"), "{newest}");
+        let numbered = helps("numbered", "<shot.1> comes alive.").await;
+        assert!(numbered.starts_with("Render shot again and use the new one in numbered, take shot.1 out"), "{numbered}");
+        kept("studio");
+        let pin = Bytes::from(json!({"name": "shot", "version": "1"}).to_string());
+        super::approve(State(api.clone()), Path(project.id.clone()), Ok(pin)).await.map_err(|refused| refused.0).unwrap();
+        kept("");
+        let approved = helps("approved", "<shot> comes alive.").await;
+        assert!(approved.starts_with("Render shot again and approve the new one"), "{approved}");
+        api.down().await.unwrap();
+    });
+}
+
+/// Which machines a render may go to can't be read at its turn: it ends, and its box says that and what helps. It neither waits without a word
+/// nor goes somewhere else (cl-1833).
+#[test]
+fn a_render_whose_machines_cant_be_read_says_so() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        let body = json!({"nodes": {"after": {TOOL: {"prompt": "<shot> comes alive."}, "rewriter": "off"}}}).to_string();
+        assert!(apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body))).await.unwrap().0.errors.is_empty());
+        asked(&api, &project, json!({"names": ["after"], "on": []})).await.unwrap();
+        let set = |value: &str| {
+            let db = rusqlite::Connection::open(project.folder.dir.join(db::DB)).unwrap();
+            assert_eq!(db.execute("UPDATE meta SET value = ?1 WHERE key = 'machines'", [value]).unwrap(), 1);
+        };
+        set("rental");
+        lands(&api, &project, &first).await;
+        let failed = || project.folder.lock().unwrap().asset("after").and_then(|held| held.failed.clone());
+        until("said", || failed().is_some()).await;
+        let error = failed().unwrap().error;
+        assert_eq!(error.code, "project_machines", "{error:?}");
+        assert!(error.remedy.is_some(), "{error:?}");
+        assert!(project.folder.walk_now().unwrap().walk.asks.iter().all(|ask| ask.takes.is_empty()));
+        api.down().await.unwrap();
+    });
+}
+
+/// An older take that's lost is told as itself, not as one of its box that still waits. One whose version is listed isn't lost (cl-1833).
+#[test]
+fn each_take_of_a_box_is_told_as_itself() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        // Two wait for a rewrite nobody makes.
+        let waiting = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
+        let states = || project.jobs.board().jobs.into_iter().map(|job| (job.id, job.state)).collect::<BTreeMap<_, _>>();
+        until("waiting", || waiting.iter().all(|take| states().contains_key(take))).await;
+        let sent_without_a_run = |listed: bool| {
+            let key = super::new_key();
+            let version = folder::Version { id: key.clone(), number: if listed { 7 } else { 8 }, ..Default::default() };
+            let pending = json!({"job": key, "ask": "gone", "asset": "shot", "version": version, "target": folder::Target::default(), "run": 42});
+            project.folder.update_lock(|lock| {
+                if listed { lock.asset_mut("shot", "video").list(version.clone()); }
+                lock.pending.insert(key.clone(), serde_json::from_value(pending.clone()).unwrap());
+            }).unwrap();
+            project.asked.notify_one();
+            key
+        };
+        let gone = |key: &str| !project.folder.walk_now().unwrap().pending.contains_key(key);
+        let failed = || project.folder.lock().unwrap().asset("shot").unwrap().failed.clone().map(|failed| failed.error.code.clone());
+        let made = sent_without_a_run(true);
+        until("made", || gone(&made)).await;
+        assert_eq!((failed(), states().get(&made)), (None, None), "its version says what became of it");
+        let lost = sent_without_a_run(false);
+        until("lost", || gone(&lost)).await;
+        until("said", || states().get(&lost) == Some(&JobState::Failed)).await;
+        assert_eq!(failed().as_deref(), Some("render_lost"));
+        let states = states();
+        assert!(waiting.iter().all(|take| states.get(take) == Some(&JobState::Waiting)), "{states:?}");
+        api.down().await.unwrap();
+    });
+}
+
+/// A take that another computer's version took the number of meanwhile lands with the next one, and its row on the board is still its own.
+#[test]
+fn a_take_that_lands_with_another_number_ends_as_itself() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let take = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        let number = sent(&project, &take).await.version.number;
+        project.folder.update_lock(|lock| {
+            lock.asset_mut("shot", "video").list(folder::Version { id: super::new_key(), number, ..Default::default() });
+        }).unwrap();
+        lands(&api, &project, &take).await;
+        let ended = || project.jobs.board().jobs.into_iter().filter(|job| job.state == JobState::Done).collect::<Vec<_>>();
+        until("told", || !ended().is_empty()).await;
+        assert_eq!(ended().into_iter().map(|job| (job.id, job.number)).collect::<Vec<_>>(), [(take, Some(number + 1))]);
+        api.down().await.unwrap();
     });
 }
 
@@ -904,8 +1203,6 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         let (api, project, _) = stage(root.path()).await;
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
         let queued = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
-        // It waits for its rewrite.
-        had_its_turn(&project, &queued).await;
         assert!(first_run(&api, &project).await.0.contains("prompt-enhancer"));
         let going = asked(&api, &project, json!({"seeds": [102], "no_enhance": true})).await.unwrap().takes.remove(0);
         sent(&project, &going).await;

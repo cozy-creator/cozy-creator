@@ -5,8 +5,8 @@
 //! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `varena`, `serde`,
 //!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
 //!   model-crate dependency!**
-//! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`InvocationEnv`],
-//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
+//! - Exposes declarative [`TypedEntrypointPackage`], [`child_call`], [`HostAuthorSession`],
+//!   [`InvocationEnv`], [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -14,6 +14,7 @@
 pub mod adapters;
 pub mod author_host;
 pub mod boundary;
+pub mod child_call;
 pub mod ctx;
 pub mod diffusion;
 pub mod entrypoint_pkg;
@@ -23,114 +24,107 @@ pub mod geometry;
 pub mod llm_arch;
 pub mod llm_entrypoint;
 pub mod llm_worker;
-pub mod media;
 pub mod native_llm;
 pub mod prepare;
+pub mod staged_media;
 pub mod step_checkpoint;
 pub mod text_encoder;
 pub mod tiled_vae;
 pub mod weights;
 
 pub use crate::adapters::{
-    AdapterStackCache, ComposedCheckpointLora, LoadedComposedPddAdapters, LoadedPddOverlay,
-    PDD_HEADS_KEY, PDD_SLOT, PddPlan, PeftParseOptions, assemble_lokr_factor,
-    checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32, decode_checkpoint_tensor_i32,
-    encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
-    load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
-    load_peft_lora_from_checkpoint, parse_checkpoint_peft_lora, read_pdd_plan,
-    safetensors_read_i32,
+    LoadedComposedPddAdapters, LoadedPddOverlay, LoraRowTransform, PDD_HEADS_KEY, PDD_SLOT,
+    PddPlan, PeftParseOptions, assemble_lokr_factor, checkpoint_has_pdd_markers,
+    decode_checkpoint_tensor_f32, encode_f32_safetensors, inject_exact_trigger_token,
+    load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint, load_safetensors_5d_latents_f32,
+    parse_checkpoint_peft_lora, parse_checkpoint_peft_lora_with_transforms,
+    parse_safetensors_peft_lora, read_checkpoint_component_alphas, read_pdd_plan,
+    validate_lora_adapter_against_component,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
     VramHighWaterMonitor,
 };
 pub use crate::ctx::{
-    BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
-    EmittedVideo, ExecOutcome, InvocationEnv, InvokeMeta, LocalRunHarness, NoopProgressSink,
-    PreviewFrame, RecordingProgressSink, RunArtifactMeta, RunProgressSink, UlyssesContext,
-    VramReliever,
+    BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, ExecOutcome, InvocationEnv,
+    InvokeMeta, LocalRunHarness, NoopProgressSink, PreviewFrame, RecordingProgressSink,
+    RunArtifactMeta, RunProgressSink, UlyssesContext, VramReliever,
 };
-pub use crate::exec_core::{ExecHostCore, IdleReclaimReport, ResidencyAtomics};
+pub use crate::exec_core::IdleReclaimReport;
 pub use crate::diffusion::{
-    FlowOutpaintDevice, ImageRefPrepPolicy, OUTPAINT_LATENT_CLAMP_FRACTION,
-    PreparedImageRefRgba, PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING,
-    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, SupportedPolicies,
-    apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
-    concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
-    enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
-    is_vram_oom_error, outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
+    FlowOutpaintDevice, ImageDitEditFinish, ImageRefPrepPolicy, PreparedImageRefRgba,
+    PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
+    SupportedPolicies, apply_flow_outpaint_preds, apply_flow_outpaint_velocity,
+    attach_flow_outpaint_tables, build_rgb8_spatial_guides, bytes_to_vae_bf16_nchw,
+    bytes_to_vae_f16_nchw, canonical_f32_bits, compress_staged_ref_latents,
+    compute_aspect_snapped_size, concat_optional_tensors, decoded_host_tensor_to_rgba8,
+    detect_component_quant_lane, encode_image_dit_prompt, estimate_reference_tokens,
+    finish_image_dit_edit_rgb8, finish_image_dit_edit_rgba8, finish_rgba8_webp_output,
+    import_rope_pair, is_vram_oom_error, log_spatial_prune_stats,
     prepare_flow_outpaint_from_device, prepare_flow_outpaint_from_host,
-    prepare_image_reference_rgba, prepare_staged_image_references,
-    reference_conditioned_noise_stream, reference_conditioned_seed,
-    reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
-    resolve_image_attention_policy_for_lane, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
-    validate_author_request_policy, validate_quant_policy, validate_text_hidden_seq,
+    prepare_image_reference_rgba, prepare_staged_image_references, readback_tensor_bf16_bytes,
+    reference_conditioned_seed, reference_conditioned_torch_cpu_noise, resize_rgba8_and_white_rgb8,
+    resolve_dense_attention_with_outliers, resolve_image_attention_policy_for_lane,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, validate_author_request_policy,
+    validate_quant_policy, validate_text_hidden_seq,
 };
 pub use crate::boundary::{
     BoundaryOverrides, BoundaryWirePolicy, PreparedBoundaryState, PreparedInput, TypedInput,
-    TypedPrepareCtx, decode_boundary_request, resolve_boundary_staged,
+    TypedPrepareCtx, decode_boundary_request,
 };
 pub use crate::entrypoint_pkg::{
-    CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPackage,
-    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn,
-    PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn, ResolvedRequestAdapters,
-    SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
-    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec, slot_config_extractor,
+    CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPrepareHints,
+    EntrypointSlotMount, HeldAdapters, ImageDitPrepareSummary, MountPlanFn, PrepareMeta,
+    ResolveRequestAdaptersFn, ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind,
+    StagedMediaRegistration, StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn,
+    WarmSessionKeySpec, slot_config_extractor, vae_slot_mount,
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
-    DEFAULT_VIDEO_SAMPLE_FPS, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
-    LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts,
-    MountedLlmRuntime, ParsedLlmConfig, register_global_llm_arch, register_global_llm_archs,
+    DEFAULT_VIDEO_SAMPLE_FPS, LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap,
+    MountedArchFacts, ParsedLlmConfig, register_global_llm_archs,
     register_global_prompt_asset_loader, with_global_llm_arch_registry,
 };
 pub use crate::llm_entrypoint::{
-    BatchCompletionSummary, DEFAULT_CAPTION_PROMPT, DEFAULT_LLM_MODEL_SLOT, DEFAULT_MAX_TOKENS,
-    LlmAskRequest, LlmPromptTurnRequest, LlmResolvedPlan,
-    MEDIA_MARKER, PlanMessage, PlanPart, PlanRole, TextBatchOutput, TextOutput,
-    VideoSamplingParams, aggregate_finish_reason, build_llm_ask_plan, build_llm_mount_plan,
-    build_llm_prompt_turn_plan, finalize_llm_hints, llm_package, opened, parse_draft_policy,
+    DEFAULT_CAPTION_PROMPT, DEFAULT_MAX_TOKENS, LlmAskRequest, LlmPromptTurnRequest,
+    LlmResolvedPlan, PlanMessage, PlanPart, PlanRole, TextBatchOutput, TextOutput,
+    VideoSamplingParams, build_llm_ask_plan, build_llm_prompt_turn_plan, llm_package, opened,
     placed, prepare_llm_ask_hints, prepare_llm_prompt_turn_hints, run_llm_batch_entrypoint,
-    run_llm_plan, run_llm_text_entrypoint, stop_reason_wire, summarize_batch_completion,
-    usage_wire_json, user_message, validate_llm_before_load,
+    run_llm_text_entrypoint, user_message,
 };
 pub use crate::llm_worker::{
     Heard, LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,
 };
-pub use crate::error::{ModelError, Result};
+pub use crate::error::{ModelError, Result, __config_err, media_err};
 pub use crate::geometry::{
-    CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
-    ResolvedBaseCanvas, active_primary_edit_frame, apply_primary_edit_frame_rgb,
-    author_edit_frame, patch_token_count, prepare_conditioned_edit_frame_rgb,
-    prepare_conditioned_edit_frame_rgb_with_fill, prepare_conditioned_edit_frame_rgba,
-    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgb_as_rgba8,
-    preserve_outpaint_rgba8,
+    ImageCanvasSpec, InPlaceEditSnapback, ResolvedBaseCanvas, active_primary_edit_frame,
+    catalog_edit_frame, crop_rgba8_box, should_apply_in_place_edit_snapback,
 };
-pub use crate::media::{
-    MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,
-    parse_quality_profile, parse_sha256_bytes, resolve_attention_policy_with_override,
-    resolve_sparse_attention_policy_with_override, resolve_work_dir, staged_media_digest,
-    validate_time_range,
+pub use crate::staged_media::{
+    ProbedVideoUpscaleSource, VideoUpscaleMuxConfig, VideoUpscalePrepare, VideoUpscaleSource,
+    decode_staged_video_rgb8, decode_video_range_resampled_rgb8, emit_mp4_video,
+    probe_video_resampled_frame_count, probe_video_upscale_prepare, resolve_work_dir,
+    run_streaming_video_mp4, staged_media_digest,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
     PlannedImageDitGeometry, ResolvedImageRef, StagedImageReferenceBatch, check_retired_fields,
-    image_dit_package, normalize_reference_maps, normalize_request_for_spec,
-    plan_image_dit_geometry, resolve_prepared_or, resolved_ref_digests, stage_image_references,
+    image_dit_package, plan_image_dit_geometry, resolve_prepared_or, stage_image_references,
 };
 pub use crate::step_checkpoint::{
     FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    checked_grid_area, expect_flow_outpaint_host, validate_ref_grids_tokens,
+    checked_grid_area, expect_flow_outpaint_host, validate_compressed_ref_grids_and_offset,
 };
 pub use crate::text_encoder::{
-    ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
-    TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
+    NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
+    TextEncodeVideoClip, TextEncoderService,
 };
 pub use crate::tiled_vae::{
     DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
-    SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry,
-    decode_tiled_distributed, feather_1d, probe_and_prepare_vram, stitch_host_tiles,
+    DistributedMp4Sink, FramesOfClip, SpatialBlendMode, TiledVaeEncodePlan, TiledVaeOomPolicy,
+    TiledVaePlan, decode_spatial_tiled_with_oom_retry, decode_tiled_distributed,
+    decode_tiled_distributed_to_mp4, encode_causal_3d_tiled, frames_of_whole,
+    probe_and_prepare_vram,
 };
 /// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
 /// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).
@@ -141,11 +135,11 @@ pub const SPOOL_DIR_RESOURCE_KEY: &str = "__cozy_spool_dir__";
 pub const STAGED_INPUTS_RESOURCE_KEY: &str = "__cozy_staged_inputs__";
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
-    BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,
-    INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
-    VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
-    WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
-    load_checkpoint_tokenizer, prefetch_checkpoint_needs,
+    BoundWeightSlot, HostLatentMemo, INVOKE_STRENGTHS_RESOURCE_KEY, INVOKE_UNBOUND_RESOURCE_KEY, LORAS_RESOURCE_KEY,
+    LazyResource, OUTLIER_QK_LAYERS_RESOURCE_KEY, QUANT_POLICY_RESOURCE_KEY, VARIANT_NAME_RESOURCE_KEY,
+    VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
+    align_checkpoint_tensors_on_store, component_config_of_arch, detect_outlier_qk_norm_layers,
+    mount_encoded_conv3d_on_store, parse_v2_component_config, prefetch_checkpoint_needs,
     serialize_component_tensors_to_safetensors,
 };
 
@@ -166,6 +160,7 @@ mod tests {
     };
     use strassen::{StepYieldGate, YieldWaitOutcome};
 
+    use crate::prepare::normalize_request_for_spec;
     use super::*;
 
     #[derive(ModelInputs)]
@@ -218,7 +213,7 @@ mod tests {
         id: "_/dummy-standalone",
         aliases: &["dummy-standalone"],
         title: "Dummy Standalone Entrypoint Package",
-        summary: "Proves #[entrypoint] + EntrypointPackage executes with ZERO cozy-runtime dependency",
+        summary: "Proves #[entrypoint] + TypedEntrypointPackage executes with ZERO cozy-runtime dependency",
         runtime: RuntimeKind::Strassen,
         family: "dummy-standalone",
         application: "dummy:app",
@@ -227,7 +222,7 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec {
-            dialect: "plain",
+            form: Some(cozy_plugin_spec::PromptForm::Words),
             edit_first: false,
             ..PromptingSpec::NONE
         },
@@ -262,23 +257,8 @@ mod tests {
 
     #[test]
     fn standalone_entrypoint_package_runs_with_yield_gate_and_raii_artifact_cleanup() {
-        let pkg = EntrypointPackage {
-            spec: &DUMMY_SPEC,
-            companion_specs: &[],
-            companion_slots: &[],
-            entrypoints: &[&GENERATE_REGISTRATION],
-            workload: None,
-            resolve_alias: None,
-            wire_fields: None,
-            prepare: |_ep, payload, _meta, _staged| {
-                let norm = normalize_request_for_spec(&DUMMY_SPEC, "generate", payload)?;
-                Ok(EntrypointPrepareHints::new("generate", norm))
-            },
-            mount_plan: None,
-            validate_before_load: None,
-            is_excluded_adapter_slot: None,
-            resolve_request_adapters: None,
-        };
+        let pkg = TypedEntrypointPackage::new(&DUMMY_SPEC)
+            .with_default_entrypoint(&GENERATE_REGISTRATION);
         let registry = pkg.build_registry().unwrap();
         let gate = StepYieldGate::new_arc();
         let handle = gate.request_yield();
@@ -391,6 +371,8 @@ mod tests {
         assert!(env.is_ulysses_follower());
         assert_eq!((env.ulysses_world_size(), env.ulysses_rank()), (2, 1));
         assert!(env.process_group().is_some());
+
+        use crate::ctx::{BinaryPacketReader, BinaryPacketWriter};
 
         let f32s = [0.0f32, -0.0f32, 1.5f32, f32::MIN_POSITIVE];
         let f64s = [f64::INFINITY, -f64::INFINITY, std::f64::consts::PI];

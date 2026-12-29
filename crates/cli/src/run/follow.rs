@@ -17,7 +17,7 @@ use api::names::shown;
 use api::{
     calcifer::{
         Adjustment, EtaBasis, Event, Heard, Machine, MachineState, NoteLevel, On, OutputItem, Progress, Run, RunQuote,
-        RunRequest, Stalled, Status, Submitted,
+        RunRequest, Stalled, Status, Submitted, project::NO_BUDGET,
     },
     error::{Error, Kind},
 };
@@ -47,7 +47,12 @@ pub(crate) async fn submit_request(ctx: &Context, ask: &mut RunRequest, key: &st
         Some(project) => crate::calcifer_client::path(&["v1", "projects", project, "runs", "submit"]),
         None => "/v1/runs".into(),
     };
-    let submitted: Submitted = calcifer.post(&route, &*ask, Some(key)).await?;
+    let submitted: Submitted = loop {
+        match calcifer.post(&route, &*ask, Some(key)).await {
+            Err(unset) if unset.code == NO_BUDGET && output::can_ask(ctx) => crate::settings::budget(&calcifer, unset).await?,
+            submitted => break submitted?,
+        }
+    };
     for note in &submitted.notes {
         match note.level {
             NoteLevel::Info => output::say(ctx, &note.message),
@@ -130,12 +135,13 @@ pub(crate) fn mint_key() -> String {
 /// Exit code when following detaches on SIGINT/SIGTERM while the run or its outputs continue.
 pub(crate) const UNFOLLOWED: u8 = api::error::exit_code::UNFOLLOWED as u8;
 
-/// 0 for a run that completed and saved its outputs, 1 for one that failed or was canceled,
+/// 0 for a run that completed and saved its outputs, 1 for one that failed, was canceled or made less than it was asked for,
 /// 3 (`UNFOLLOWED`) when detached while still running or saving outputs (matching `machine rent`).
 /// A run that makes no progress is followed on, its warning shown (cl-977): only its end, or
 /// Ctrl-C/SIGTERM, ends the following.
 pub(crate) fn exit_code(run: &Run) -> ExitCode {
     match run.status {
+        Status::Completed if !owed(run) && run.short() => ExitCode::FAILURE,
         Status::Completed if !owed(run) => ExitCode::SUCCESS,
         Status::Completed => ExitCode::from(UNFOLLOWED),
         Status::Failed | Status::Canceled => ExitCode::FAILURE,
@@ -918,7 +924,7 @@ impl View {
                 bar.set_length(0);
                 bar.set_message(shown(text));
             }
-            None if self.shown.0 != text => {
+            None if begins(&self.shown.0) != begins(text) => {
                 self.shown = (text.to_owned(), -1, 0);
                 anstream::eprintln!("  {}", shown(text));
             }
@@ -1002,7 +1008,8 @@ impl View {
                 }
             }
             None => {
-                let tenth = fraction.map_or(-1, |f| (f * 10.0) as i64);
+                let waited = (progress.to_fetch > 0).then(|| progress.fetched as f64 / progress.to_fetch as f64);
+                let tenth = fraction.or(waited).map_or(-1, |f| (f * 10.0) as i64);
                 let minutes = still(&progress).map_or(0, |still| still / 60);
                 if self.shown.0 != progress.stage || tenth > self.shown.1 || minutes > self.shown.2 {
                     self.shown = (progress.stage.clone(), tenth, minutes);
@@ -1087,6 +1094,12 @@ impl View {
     }
 }
 
+/// `text` less how far its download is: off a terminal that's said as it begins, not at each step.
+fn begins(text: &str) -> &str {
+    let counted = text.strip_prefix("downloading ").and_then(|_| text.find(": "));
+    counted.map_or(text, |end| &text[..end])
+}
+
 /// Where a run is: its stage, its steps of their total and their times, and its bytes of theirs;
 /// a stage that counts neither, the fraction it says. A stage's first step carries its setup: its
 /// time is said as the first's, never as the pace.
@@ -1108,6 +1121,9 @@ pub(crate) fn said(progress: &Progress) -> String {
         } else {
             let _ = write!(text, " {}", output::bytes(done));
         }
+    }
+    if !progress.waiting_on.is_empty() && progress.to_fetch > 0 {
+        let _ = write!(text, " {}", output::byte_progress(progress.fetched, progress.to_fetch, "/"));
     }
     let (last, steady) = (progress.step_ms, progress.step_steady_ms);
     let _ = match (last > 0.0, progress.completed, steady > 0.0) {
@@ -1171,6 +1187,14 @@ fn took(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_the_same_while_its_download_goes_on() {
+        let at = |bytes: &str| format!("downloading qwen4 to rewrite your prompt: {bytes} of 40GB");
+        assert_eq!(super::begins(&at("1GB")), super::begins(&at("12GB")));
+        assert_ne!(super::begins("waiting for Qwen4 to rewrite your prompt"), super::begins(&at("1GB")));
+        assert_eq!(super::begins("queued: 2nd in line"), "queued: 2nd in line");
+    }
 
     fn run_with_status(status: &str) -> Run {
         serde_json::from_value(serde_json::json!({

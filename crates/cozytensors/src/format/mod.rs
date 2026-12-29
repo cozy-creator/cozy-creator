@@ -63,6 +63,8 @@ pub const V2_REQUIRED_ERROR: &str = "checkpoint requires cozytensors/2 (run tfs 
 /// Built-in Cozy `cozytensors/2` architecture tags (`cozy.*` namespace; `cozytensors/2` remains
 /// open to any valid third-party `<namespace>/<major>` tag such as `"alice/my_dit/1"`).
 pub const COZY_ARCH_FLUX3_KLEIN_DIT: &str = "cozy.flux_3_klein.dit/1";
+pub const COZY_ARCH_IDEOGRAM_4_6_DIT: &str = "cozy.ideogram_4_6.dit/1";
+pub const COZY_ARCH_LTX_2_5_DIT: &str = "cozy.ltx_2_5.dit/1";
 pub const COZY_ARCH_QWEN_IMAGE_2_DIT: &str = "cozy.qwen_image_2.dit/1";
 pub const COZY_ARCH_MINIMAX_H3_DIT: &str = "cozy.minimax_h3.dit/1";
 pub const COZY_ARCH_MINIMAX_H3_IMAGE_DIT: &str = "cozy.minimax_h3_image.dit/1";
@@ -83,7 +85,10 @@ pub const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
 pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
 pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
 pub const COZY_ARCH_QWEN3_5_LM: &str = "cozy.qwen3_5.lm/1";
+/// Qwen3.5 and 3.6 with a mixture of experts in every layer.
+pub const COZY_ARCH_QWEN3_5_MOE_LM: &str = "cozy.qwen3_5_moe.lm/1";
 pub const COZY_ARCH_QWEN4_LM: &str = "cozy.qwen4.lm/1";
+pub const COZY_ARCH_GEMMA4_LM: &str = "cozy.gemma4.lm/1";
 pub const COZY_ARCH_LORA: &str = "cozy.lora/1";
 pub const COZY_ARCH_TOKENIZER: &str = "cozy.tokenizer/1";
 pub const COZY_ARCH_SCHEDULER: &str = "cozy.scheduler/1";

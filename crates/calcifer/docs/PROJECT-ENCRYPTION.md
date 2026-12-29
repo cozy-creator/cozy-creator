@@ -64,6 +64,16 @@ The receipt is written before the stage. It then records that the replacement wa
 Hosted encrypted backup is not implemented in this local phase. Copy the backing and keybag
 while locked when you need a ciphertext backup.
 
+## What the system and other programs keep
+
+Cozy doesn't prevent these. With the whole disk encrypted (LUKS, FileVault, BitLocker), none of them can be read while the computer is off.
+
+- **A shell's history** keeps each command as you typed it, with the prompt in it. Put the prompt into a file in the unlocked project instead and name the file: `cozy run minimax-h3/generate --input shot.yaml`. Or write it into a box on the page.
+- **A file manager or viewer** can keep thumbnails, names and a list of recent files of its own for what you open in the unlocked project.
+- **Swap, hibernation and sleep:** swap and hibernation write the memory of running programs to the disk (macOS encrypts its swap), and when the computer goes to sleep, NVIDIA's driver can save the card's memory to a file.
+- **A deleted original:** after `cozy vault encrypt`, special tools can still read the unencrypted files until the disk reuses their space. A normal browser window in which the project was open before keeps pictures in its cache: clear that browser's cache and its data for Cozy.
+- **A computer you joined** forgets the runs it made before the project was encrypted. That begins right after encrypting, or once it answers while the project is open. `cozy vault status` names the runs that are still there. A computer that you removed, or removed and joined again, can't be asked any more. It needs the same Cozy as this computer, or a newer one. What its runs worked out on the way, such as an encoded prompt (numbers, not words), and pictures sent ahead for a box that was never rendered can stay there longer.
+
 ## Turning encryption off
 
 Unlock the project, then decrypt it in place:
@@ -115,5 +125,4 @@ use the normal browser module path.
 Only kernel IPC sockets use an owner-protected temporary endpoint: the encrypted regular-file
 provider cannot host them, and their message bytes are not stored in the socket inode.
 Unsupported private local model-file imports and warm sets refuse shared-cache operations.
-Already-trusted remote workers retain ordinary plaintext execution/scratch over pinned TLS;
-they receive neither the local project storage key nor recovery secret.
+An encrypted project's runs go only to this computer and to machines your account rents, never to a computer you joined. On a rental its records and results are encrypted, and its working files are in memory only; one that could write its memory to its disk takes no such run. A rental receives neither the project's storage key nor its recovery secret.

@@ -1,6 +1,6 @@
 [package]
 name = "ltx-2-5"
-description = "LTX-2.5 22B asymmetric dual-stream audio-video DiT (4091-tensor LTX2VideoTransformer3DModel, 3D/1D split RoPE, per-frame AdaLN, CUDA/cuBLASLt/varena runner)"
+description = "LTX 2.5 by Lightricks: video with sound from text, computed together by a transformer of 22 billion parameters"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,24 +13,17 @@ path = "src/lib.rs"
 
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM streaming GPU runner.
-cuda = ["strassen/cuda", "strassen-components/cuda", "strassen-model/cuda"]
+cuda = ["strassen/cuda", "strassen-model/cuda", "gemma-lm/cuda"]
 
 [dependencies]
-cozy-model-catalog = { workspace = true }
-cozy-plugin-spec = { workspace = true }
-strassen = { path = "../../strassen" }
-strassen-components.workspace = true
-strassen-media.workspace = true
-strassen-model = { workspace = true }
+cozy-model-catalog.workspace = true
+gemma-lm = { path = "../gemma-lm" }
 serde.workspace = true
 serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
 tensorfs = { workspace = true, default-features = false }
-thiserror.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

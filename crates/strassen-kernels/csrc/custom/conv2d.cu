@@ -322,53 +322,6 @@ STRASSEN_EXPORT int im2col_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-STRASSEN_EXPORT int im2col_f16(
-    const void* x,
-    void* col,
-    int batch,
-    int c_in,
-    int h_in,
-    int w_in,
-    int k_h,
-    int k_w,
-    int pad_h,
-    int pad_w,
-    int stride_h,
-    int stride_w,
-    int h_out_start,
-    int strip_h,
-    cudaStream_t stream) {
-    if (batch <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || k_h <= 0 || k_w <= 0
-        || stride_h <= 0 || stride_w <= 0 || strip_h <= 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const int w_out = (w_in + 2 * pad_w - k_w) / stride_w + 1;
-    if (w_out <= 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const int64_t total =
-        static_cast<int64_t>(batch) * strip_h * w_out * c_in * k_h * k_w;
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    im2col_kernel<__half><<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __half*>(x),
-        static_cast<__half*>(col),
-        batch,
-        c_in,
-        h_in,
-        w_in,
-        k_h,
-        k_w,
-        pad_h,
-        pad_w,
-        stride_h,
-        stride_w,
-        w_out,
-        h_out_start,
-        strip_h);
-    return static_cast<int>(cudaGetLastError());
-}
-
 STRASSEN_EXPORT int im2col_f32(
     const void* x,
     void* col,

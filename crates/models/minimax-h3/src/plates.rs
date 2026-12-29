@@ -1,23 +1,18 @@
-//! Video-Edit Plate LoRAs (all 5 modes), Orbit `orb360`, and MiniMax-H3
-//! LoRA / DoRA / LoKr / AdaLN-Curve remapping & stacking (`xs-238` Track B).
-//!
-//! Uses [`strassen::adapter::SafetensorsArchive`], [`strassen::adapter::LokrLayer`], and
-//! [`strassen_model::adapters`] directly — zero raw safetensors `serde_json` header parsing or
-//! duplicated LoKr/DoRA baking math.
+//! Video-Edit Plate LoRAs (all 5 modes), Orbit `orb360`, and MiniMax-H3 `h3.lora.json`
+//! key-remapping over shared [`strassen_model::adapters`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, SafetensorsArchive,
-    canonicalize_module_key_with_prefixes,
+    LoraAdapter, LoraFormat, LoraSet, LoraTensorRole, ParsedLoraKey, SafetensorsArchive,
+    canonicalize_module_key_with_prefixes, parse_lora_key_with_prefixes,
 };
 use strassen_model::{
-    assemble_lokr_factor, decode_checkpoint_tensor_f32, decode_checkpoint_tensor_i32,
-    inject_exact_trigger_token, safetensors_read_i32,
+    LoraRowTransform, PeftParseOptions, decode_checkpoint_tensor_f32, inject_exact_trigger_token,
+    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora,
+    read_checkpoint_component_alphas,
 };
-
-pub use strassen::adapter::{LokrFactor, LokrLayer as H3LokrLayer};
 
 use crate::{H3_MODALITY_NUM, MinimaxH3Error, MinimaxH3Variant, Result};
 
@@ -36,9 +31,6 @@ pub const H3_ORB360_TRIGGER: &str = "ORB360_CW";
 pub const H3_ORB360_DEFAULT_STRENGTH: f32 = 1.0;
 pub const H3_ORB360_DURATION_S: u32 = 15;
 pub const H3_ORB360_ALIGNED_FRAMES: u32 = 362;
-
-pub const H3_ADALN_CURVE_POINTS: usize = 1025;
-pub const H3_ADALN_CURVE_DIM: usize = 8;
 
 /// Built-in MiniMax-H3 video-edit plate modes (`packages/minimax-h3/h3.py::EDITS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -213,71 +205,8 @@ pub fn inject_plate_trigger(prompt: &str, mode: PlateMode) -> String {
 }
 
 // ============================================================================
-// Thin `SafetensorsArchive` Key-Index Shim for `pdd.rs` Compatibility
-// ============================================================================
-
-/// Key-set view over a validated [`SafetensorsArchive`] (kept strictly for `pdd.rs` trunk-prefix
-/// probing with zero raw JSON header parsing).
-pub(crate) struct ParsedSafetensors {
-    pub(crate) entries: BTreeMap<String, ()>,
-}
-
-impl ParsedSafetensors {
-    pub(crate) fn parse(name: &str, bytes: &[u8]) -> Result<Self> {
-        let archive = SafetensorsArchive::from_bytes(bytes)
-            .map_err(|e| MinimaxH3Error::Config(format!("invalid safetensors {name:?}: {e}")))?;
-        Ok(Self {
-            entries: archive.names().map(|k| (k.to_owned(), ())).collect(),
-        })
-    }
-}
-
-// ============================================================================
 // MiniMax-H3 Key Remapping (`h3.lora.json` parity)
 // ============================================================================
-
-/// Logical tensor role inside an H3 adapter checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum H3AdapterRole {
-    LoraDown,
-    LoraUp,
-    Alpha,
-    DoraMagnitude,
-    LokrW1,
-    LokrW2,
-    LokrW1A,
-    LokrW1B,
-    LokrW2A,
-    LokrW2B,
-    LokrRows,
-    AdalnCurveTable,
-}
-
-/// Structural mapping from one source module path onto canonical MiniMax-H3 DiT target(s),
-/// matching `crates/tensorfs-tools/converters/h3.lora.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum H3ModuleMapping {
-    Direct(String),
-    QkvSplit {
-        to_q: String,
-        to_k: String,
-        to_v: String,
-    },
-    SwiGluHalfSwap(String),
-    AdalnCurve {
-        block_index: usize,
-    },
-}
-
-/// Parsed raw adapter key with canonical H3 mapping metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedH3AdapterKey {
-    pub raw_module: String,
-    pub mapping: H3ModuleMapping,
-    pub role: H3AdapterRole,
-    pub format: LoraFormat,
-    pub adapter_slot: Option<String>,
-}
 
 /// Model-specific wrapper prefixes stripped from MiniMax-H3 plate and Orbit LoRA keys.
 pub const H3_PLATE_STRIP_PREFIXES: &[&str] = &[
@@ -289,40 +218,18 @@ pub const H3_PLATE_STRIP_PREFIXES: &[&str] = &[
     "orb360.",
 ];
 
-const WRAPPER_PREFIXES: &[(&str, bool)] = &[
-    ("base_model.model.", false),
-    ("plates.minimax_h3.", true),
-    ("plates.minimax-h3.", true),
-    ("minimax_plate.", true),
-    ("h3_plate.", true),
-    ("plate.", true),
-    ("orb360.", false),
-    ("fl2va_turbo.", false),
-    ("ref2va_turbo.", false),
-    ("fl2va_regenerate.", false),
-    ("transformer_ref.", false),
-    ("transformer.", false),
-    ("diffusion_model.", false),
-    ("unet.", false),
-    ("model.", false),
+const H3_ADAPTER_STRIP_PREFIXES: &[&str] = &[
+    "plates.minimax_h3.",
+    "plates.minimax-h3.",
+    "minimax_plate.",
+    "h3_plate.",
+    "plate.",
+    "orb360.",
+    "fl2va_turbo.",
+    "ref2va_turbo.",
+    "fl2va_regenerate.",
+    "transformer_ref.",
 ];
-
-/// Strip H3 / PEFT / ComfyUI / Kohya wrapper prefixes from a module path.
-pub fn strip_h3_wrapper_prefixes(raw: &str) -> (&str, bool) {
-    let mut s = raw.trim();
-    if let Some(r) = s.strip_suffix(".weight") {
-        s = r;
-    }
-    let mut is_plate = false;
-    while let Some((rest, plate_flag)) = WRAPPER_PREFIXES
-        .iter()
-        .find_map(|&(pfx, flag)| s.strip_prefix(pfx).map(|r| (r, flag)))
-    {
-        is_plate |= plate_flag;
-        s = rest;
-    }
-    (s, is_plate)
-}
 
 fn split_indexed<'a>(s: &'a str, prefix: &str, sep: char) -> Option<(usize, &'a str)> {
     let rem = s.strip_prefix(prefix)?;
@@ -330,222 +237,223 @@ fn split_indexed<'a>(s: &'a str, prefix: &str, sep: char) -> Option<(usize, &'a 
     Some((idx_s.parse::<usize>().ok()?, leaf))
 }
 
-/// Map a stripped H3 module path (PEFT, Diffusers, ComfyUI `diffusion_model.`, or Kohya `lora_unet_`)
-/// to its canonical MiniMax-H3 target module(s) and row-transform semantics (`h3.lora.json`).
-pub fn remap_h3_module_path(raw_module: &str) -> H3ModuleMapping {
-    let (stripped, _) = strip_h3_wrapper_prefixes(raw_module);
-
-    if let Some(rest) = stripped
-        .strip_prefix("lora_unet_")
-        .or_else(|| stripped.strip_prefix("lora_transformer_"))
-    {
-        if rest == "audio_patch_proj" {
-            return H3ModuleMapping::Direct("audio_proj_in".into());
-        }
-        if rest == "final_layer_audio_out" {
-            return H3ModuleMapping::Direct("audio_proj_out".into());
-        }
-        if let Some((idx, leaf)) = split_indexed(rest, "blocks_", '_') {
-            return map_foreign_block_leaf("transformer_blocks", idx, leaf);
-        }
-        if let Some((idx, leaf)) = split_indexed(rest, "token_refiner_blocks_", '_') {
-            return map_foreign_block_leaf("token_refiner.refiner_blocks", idx, leaf);
-        }
-        if let Some((idx, leaf)) = split_indexed(rest, "transformer_blocks_", '_') {
-            return map_canonical_underscored_leaf("transformer_blocks", idx, leaf);
-        }
-        return H3ModuleMapping::Direct(rest.to_owned());
-    }
-
-    if stripped == "audio_patch_proj" {
-        return H3ModuleMapping::Direct("audio_proj_in".into());
-    }
-    if stripped == "final_layer.audio_out" {
-        return H3ModuleMapping::Direct("audio_proj_out".into());
-    }
-    if let Some((idx, leaf)) = split_indexed(stripped, "token_refiner.blocks.", '.') {
-        return map_foreign_block_leaf("token_refiner.refiner_blocks", idx, leaf);
-    }
-    if let Some((idx, leaf)) = split_indexed(stripped, "blocks.", '.') {
-        return map_foreign_block_leaf("transformer_blocks", idx, leaf);
-    }
-    if let Some((idx, "adaln_curve")) = split_indexed(stripped, "transformer_blocks.", '.') {
-        return H3ModuleMapping::AdalnCurve { block_index: idx };
-    }
-    H3ModuleMapping::Direct(stripped.to_owned())
-}
-
-fn map_foreign_block_leaf(prefix: &str, idx: usize, leaf: &str) -> H3ModuleMapping {
+fn map_foreign_block_leaf(prefix: &str, idx: usize, leaf: &str) -> LoraRowTransform {
     match leaf {
-        "attn.qkv_proj" | "attn_qkv_proj" => H3ModuleMapping::QkvSplit {
-            to_q: format!("{prefix}.{idx}.attn.to_q"),
-            to_k: format!("{prefix}.{idx}.attn.to_k"),
-            to_v: format!("{prefix}.{idx}.attn.to_v"),
-        },
+        "attn.qkv_proj" | "attn_qkv_proj" => LoraRowTransform::SplitChunks(vec![
+            format!("{prefix}.{idx}.attn.to_q"),
+            format!("{prefix}.{idx}.attn.to_k"),
+            format!("{prefix}.{idx}.attn.to_v"),
+        ]),
         "attn.out_proj" | "attn_out_proj" => {
-            H3ModuleMapping::Direct(format!("{prefix}.{idx}.attn.to_out.0"))
+            LoraRowTransform::Direct(format!("{prefix}.{idx}.attn.to_out.0"))
         }
         "mlp.fc1" | "mlp_fc1" => {
-            H3ModuleMapping::SwiGluHalfSwap(format!("{prefix}.{idx}.ff.net.0.proj"))
+            LoraRowTransform::SwapHalves(format!("{prefix}.{idx}.ff.net.0.proj"))
         }
-        "mlp.fc2" | "mlp_fc2" => H3ModuleMapping::Direct(format!("{prefix}.{idx}.ff.net.2")),
-        "adaln_curve" if prefix == "transformer_blocks" => {
-            H3ModuleMapping::AdalnCurve { block_index: idx }
+        "mlp.fc2" | "mlp_fc2" => LoraRowTransform::Direct(format!("{prefix}.{idx}.ff.net.2")),
+        "adaln_proj_linear" if prefix == "transformer_blocks" => {
+            LoraRowTransform::Direct(format!("{prefix}.{idx}.adaln_proj.linear"))
         }
-        other => H3ModuleMapping::Direct(format!("{prefix}.{idx}.{other}")),
+        other => LoraRowTransform::Direct(format!("{prefix}.{idx}.{other}")),
     }
 }
 
-fn map_canonical_underscored_leaf(prefix: &str, idx: usize, leaf: &str) -> H3ModuleMapping {
+fn map_canonical_underscored_leaf(prefix: &str, idx: usize, leaf: &str) -> LoraRowTransform {
     match leaf {
-        "attn_to_q" => H3ModuleMapping::Direct(format!("{prefix}.{idx}.attn.to_q")),
-        "attn_to_k" => H3ModuleMapping::Direct(format!("{prefix}.{idx}.attn.to_k")),
-        "attn_to_v" => H3ModuleMapping::Direct(format!("{prefix}.{idx}.attn.to_v")),
-        "attn_to_out_0" => H3ModuleMapping::Direct(format!("{prefix}.{idx}.attn.to_out.0")),
-        "ff_net_0_proj" => H3ModuleMapping::Direct(format!("{prefix}.{idx}.ff.net.0.proj")),
-        "ff_net_2" => H3ModuleMapping::Direct(format!("{prefix}.{idx}.ff.net.2")),
+        "attn_to_q" => LoraRowTransform::Direct(format!("{prefix}.{idx}.attn.to_q")),
+        "attn_to_k" => LoraRowTransform::Direct(format!("{prefix}.{idx}.attn.to_k")),
+        "attn_to_v" => LoraRowTransform::Direct(format!("{prefix}.{idx}.attn.to_v")),
+        "attn_to_out_0" => LoraRowTransform::Direct(format!("{prefix}.{idx}.attn.to_out.0")),
+        "ff_net_0_proj" => LoraRowTransform::Direct(format!("{prefix}.{idx}.ff.net.0.proj")),
+        "ff_net_2" => LoraRowTransform::Direct(format!("{prefix}.{idx}.ff.net.2")),
         _ => map_foreign_block_leaf(prefix, idx, leaf),
     }
 }
 
-/// Parse one raw safetensors key into a normalized [`ParsedH3AdapterKey`].
-pub fn parse_h3_adapter_key(raw_key: &str) -> Option<ParsedH3AdapterKey> {
-    let key = raw_key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    let (_, is_plate) = strip_h3_wrapper_prefixes(key);
-    let is_diffusers = key.starts_with("transformer.")
-        || key.starts_with("transformer_ref.")
-        || key.starts_with("unet.");
-
-    let (raw_prefix, role, adapter_slot, base_fmt, is_curve_factor) = parse_h3_role_suffix(key)?;
-    if raw_prefix.is_empty() {
-        return None;
-    }
-    let mapping = if is_curve_factor {
-        remap_h3_curve_path(raw_prefix).unwrap_or_else(|| remap_h3_module_path(raw_prefix))
-    } else {
-        remap_h3_module_path(raw_prefix)
-    };
-    let format = if matches!(base_fmt, LoraFormat::Dora | LoraFormat::LycorisLokr) {
-        base_fmt
-    } else if is_plate {
-        LoraFormat::StandardLora
-    } else if is_diffusers {
-        LoraFormat::DiffusersLora
-    } else {
-        base_fmt
-    };
-    Some(ParsedH3AdapterKey {
-        raw_module: raw_prefix.to_owned(),
-        mapping,
-        role,
-        format,
-        adapter_slot,
-    })
-}
-
-fn remap_h3_curve_path(raw_module: &str) -> Option<H3ModuleMapping> {
-    let (stripped, _) = strip_h3_wrapper_prefixes(raw_module);
-    if let Some(rest) = stripped
+/// Map a stripped H3 module path (PEFT, Diffusers, ComfyUI `diffusion_model.`, or Kohya
+/// `lora_unet_`) to its canonical MiniMax-H3 target module(s) and [`LoraRowTransform`] rules
+/// matching `crates/tensorfs-tools/converters/h3.lora.json`.
+pub fn remap_h3_module_path(raw_module: &str) -> LoraRowTransform {
+    let stripped = canonicalize_module_key_with_prefixes(raw_module, H3_ADAPTER_STRIP_PREFIXES);
+    let s = stripped
         .strip_prefix("lora_unet_")
         .or_else(|| stripped.strip_prefix("lora_transformer_"))
-        && let Some((idx, leaf)) = split_indexed(rest, "blocks_", '_')
-            .or_else(|| split_indexed(rest, "transformer_blocks_", '_'))
-        && matches!(leaf, "adaln_curve" | "adaln_proj_linear" | "adaln_proj")
-    {
-        return Some(H3ModuleMapping::AdalnCurve { block_index: idx });
+        .unwrap_or(stripped.as_str());
+
+    match s {
+        "video_patch_proj" => LoraRowTransform::Direct("proj_in".into()),
+        "final_layer.video_out" | "final_layer_video_out" => LoraRowTransform::Direct("proj_out".into()),
+        "audio_patch_proj" => LoraRowTransform::Direct("audio_proj_in".into()),
+        "final_layer.audio_out" | "final_layer_audio_out" => {
+            LoraRowTransform::Direct("audio_proj_out".into())
+        }
+        _ => {
+            if let Some((idx, leaf)) = split_indexed(s, "token_refiner.blocks.", '.')
+                .or_else(|| split_indexed(s, "token_refiner_blocks_", '_'))
+            {
+                map_foreign_block_leaf("token_refiner.refiner_blocks", idx, leaf)
+            } else if let Some((idx, leaf)) = split_indexed(s, "blocks.", '.')
+                .or_else(|| split_indexed(s, "blocks_", '_'))
+            {
+                map_foreign_block_leaf("transformer_blocks", idx, leaf)
+            } else if let Some((idx, leaf)) = split_indexed(s, "transformer_blocks_", '_') {
+                map_canonical_underscored_leaf("transformer_blocks", idx, leaf)
+            } else {
+                LoraRowTransform::Direct(s.to_owned())
+            }
+        }
     }
-    if let Some((idx, leaf)) = split_indexed(stripped, "transformer_blocks.", '.')
-        .or_else(|| split_indexed(stripped, "blocks.", '.'))
-        && matches!(leaf, "adaln_curve" | "adaln_proj.linear" | "adaln_proj")
-    {
-        return Some(H3ModuleMapping::AdalnCurve { block_index: idx });
-    }
-    None
 }
 
-const SLOTTED_ROLE_MARKERS: &[(&str, H3AdapterRole, LoraFormat, bool)] = &[
-    (".lora_A.", H3AdapterRole::LoraDown, LoraFormat::StandardLora, false),
-    (".lora_B.", H3AdapterRole::LoraUp, LoraFormat::StandardLora, false),
-    (".lora_down.", H3AdapterRole::LoraDown, LoraFormat::StandardLora, false),
-    (".lora_up.", H3AdapterRole::LoraUp, LoraFormat::StandardLora, false),
-    (".curve_A.", H3AdapterRole::LoraDown, LoraFormat::StandardLora, true),
-    (".curve_B.", H3AdapterRole::LoraUp, LoraFormat::StandardLora, true),
-    (".lora_magnitude_vector.", H3AdapterRole::DoraMagnitude, LoraFormat::Dora, false),
-];
+/// Parse one raw H3 adapter tensor key (LoRA, DoRA, LoKr, LoHa) via [`parse_lora_key_with_prefixes`].
+///
+/// Retains LyCORIS roles (`Lokr*`/`Hada*`) so pre-scans never silently skip unsupported runtime
+/// adapters before [`parse_checkpoint_peft_lora_with_transforms`] / [`parse_safetensors_peft_lora`]
+/// can fail loudly.
+pub fn parse_h3_adapter_key(raw_key: &str) -> Option<ParsedLoraKey> {
+    parse_lora_key_with_prefixes(raw_key, H3_ADAPTER_STRIP_PREFIXES)
+}
 
-const DIRECT_ROLE_SUFFIXES: &[(&str, H3AdapterRole, LoraFormat, bool)] = &[
-    (".lora.down.weight", H3AdapterRole::LoraDown, LoraFormat::DiffusersLora, false),
-    (".lora.up.weight", H3AdapterRole::LoraUp, LoraFormat::DiffusersLora, false),
-    (".lora_down", H3AdapterRole::LoraDown, LoraFormat::StandardLora, false),
-    (".lora_up", H3AdapterRole::LoraUp, LoraFormat::StandardLora, false),
-    (".curve_A", H3AdapterRole::LoraDown, LoraFormat::StandardLora, true),
-    (".curve_B", H3AdapterRole::LoraUp, LoraFormat::StandardLora, true),
-    (".lora_alpha", H3AdapterRole::Alpha, LoraFormat::StandardLora, false),
-    (".alpha", H3AdapterRole::Alpha, LoraFormat::StandardLora, false),
-    (".lora_magnitude_vector", H3AdapterRole::DoraMagnitude, LoraFormat::Dora, false),
-    (".dora_scale", H3AdapterRole::DoraMagnitude, LoraFormat::Dora, false),
-    (".lokr_w1_a.weight", H3AdapterRole::LokrW1A, LoraFormat::LycorisLokr, false),
-    (".lokr_w1_b.weight", H3AdapterRole::LokrW1B, LoraFormat::LycorisLokr, false),
-    (".lokr_w2_a.weight", H3AdapterRole::LokrW2A, LoraFormat::LycorisLokr, false),
-    (".lokr_w2_b.weight", H3AdapterRole::LokrW2B, LoraFormat::LycorisLokr, false),
-    (".lokr_w1.weight", H3AdapterRole::LokrW1, LoraFormat::LycorisLokr, false),
-    (".lokr_w2.weight", H3AdapterRole::LokrW2, LoraFormat::LycorisLokr, false),
-    (".lokr_w1_a", H3AdapterRole::LokrW1A, LoraFormat::LycorisLokr, false),
-    (".lokr_w1_b", H3AdapterRole::LokrW1B, LoraFormat::LycorisLokr, false),
-    (".lokr_w2_a", H3AdapterRole::LokrW2A, LoraFormat::LycorisLokr, false),
-    (".lokr_w2_b", H3AdapterRole::LokrW2B, LoraFormat::LycorisLokr, false),
-    (".lokr_w1", H3AdapterRole::LokrW1, LoraFormat::LycorisLokr, false),
-    (".lokr_w2", H3AdapterRole::LokrW2, LoraFormat::LycorisLokr, false),
-    (".lokr_rows", H3AdapterRole::LokrRows, LoraFormat::LycorisLokr, false),
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurveRole {
+    Down,
+    Up,
+    Alpha,
+    Table,
+}
 
-fn parse_h3_role_suffix(
-    key: &str,
-) -> Option<(&str, H3AdapterRole, Option<String>, LoraFormat, bool)> {
-    for &(marker, role, fmt, is_curve) in SLOTTED_ROLE_MARKERS {
-        if let Some((prefix, rest)) = key.rsplit_once(marker) {
+fn remap_h3_curve_block(raw_module: &str) -> Option<(usize, bool)> {
+    let stripped = canonicalize_module_key_with_prefixes(raw_module, H3_ADAPTER_STRIP_PREFIXES);
+    let s = stripped
+        .strip_prefix("lora_unet_")
+        .or_else(|| stripped.strip_prefix("lora_transformer_"))
+        .unwrap_or(stripped.as_str());
+    let (idx, leaf) = split_indexed(s, "transformer_blocks.", '.')
+        .or_else(|| split_indexed(s, "blocks.", '.'))
+        .or_else(|| split_indexed(s, "transformer_blocks_", '_'))
+        .or_else(|| split_indexed(s, "blocks_", '_'))?;
+    match leaf {
+        "adaln_curve" => Some((idx, true)),
+        "adaln_proj.linear" | "adaln_proj_linear" | "adaln_proj" => Some((idx, false)),
+        _ => None,
+    }
+}
+
+fn is_shared_curve_table_key(eff_key: &str) -> bool {
+    eff_key == "adaln_t_table" || eff_key.ends_with(".adaln_t_table")
+}
+
+/// Parse a per-module AdaLN curve `.table` key (explicitly ignoring baked `adaln_proj.table`).
+fn parse_curve_table_block(eff_key: &str) -> Option<usize> {
+    let prefix = eff_key.strip_suffix(".table")?;
+    let is_curve_stem = prefix.ends_with(".adaln_curve")
+        || prefix.ends_with(".adaln_proj.linear")
+        || prefix.ends_with("_adaln_curve")
+        || prefix.ends_with("_adaln_proj_linear");
+    is_curve_stem
+        .then(|| remap_h3_curve_block(prefix).map(|(idx, _)| idx))
+        .flatten()
+}
+
+fn parse_explicit_curve_factor(eff_key: &str) -> Option<(&str, CurveRole, Option<String>)> {
+    for (marker, role) in [(".curve_A.", CurveRole::Down), (".curve_B.", CurveRole::Up)] {
+        if let Some((prefix, rest)) = eff_key.rsplit_once(marker) {
             if rest == "weight" {
-                return Some((prefix, role, None, fmt, is_curve));
+                return Some((prefix, role, None));
             }
             if let Some(slot) = rest.strip_suffix(".weight")
                 && !slot.is_empty()
                 && !slot.contains('.')
             {
-                return Some((prefix, role, Some(slot.to_owned()), fmt, is_curve));
-            }
-            if !rest.is_empty() && !rest.contains('.') && role == H3AdapterRole::DoraMagnitude {
-                return Some((prefix, role, Some(rest.to_owned()), fmt, is_curve));
+                return Some((prefix, role, Some(slot.to_owned())));
             }
         }
     }
-    for &(suffix, role, fmt, is_curve) in DIRECT_ROLE_SUFFIXES {
-        if let Some(prefix) = key.strip_suffix(suffix) {
-            return Some((prefix, role, None, fmt, is_curve));
+    [(".curve_A", CurveRole::Down), (".curve_B", CurveRole::Up)]
+        .into_iter()
+        .find_map(|(sfx, role)| eff_key.strip_suffix(sfx).map(|p| (p, role, None)))
+}
+
+/// Returns `true` when `raw_key` is a MiniMax-H3 AdaLN curve tensor (shared `adaln_t_table`,
+/// per-module curve `.table`, or `.curve_A`/`.curve_B`), excluding baked `adaln_proj.table` tables.
+pub fn is_h3_curve_tensor_key(raw_key: &str) -> bool {
+    let k = raw_key.trim();
+    is_shared_curve_table_key(k)
+        || parse_curve_table_block(k).is_some()
+        || parse_explicit_curve_factor(k).is_some()
+}
+
+/// Select the checkpoint component carrying MiniMax-H3 adapter tensors (PEFT, Diffusers,
+/// ComfyUI, Kohya, Plate, ORB360, LoKr, or AdaLN curve).
+pub fn select_h3_adapter_component(checkpoint: &tensorfs::store::Checkpoint) -> Option<&str> {
+    const PREFERRED: &[&str] = &[
+        "lora",
+        "plate",
+        "orb360",
+        "adapter",
+        "transformer_ref",
+        "transformer",
+        "model",
+    ];
+    let has_adapter = |c: &tensorfs::format::Component| {
+        c.tensors
+            .iter()
+            .any(|t| parse_h3_adapter_key(&t.key).is_some() || is_h3_curve_tensor_key(&t.key))
+    };
+    PREFERRED
+        .iter()
+        .find_map(|name| checkpoint.component(name).ok().filter(|c| has_adapter(c)))
+        .or_else(|| checkpoint.components().iter().find(|c| has_adapter(c)))
+        .map(|c| c.name.as_str())
+}
+
+fn strip_h3_key_prefix<'a>(key: &'a str, prefix: Option<&str>) -> Option<&'a str> {
+    match prefix {
+        Some(p) if !p.is_empty() => key.strip_prefix(p),
+        _ => Some(key),
+    }
+}
+
+fn is_h3_curve_target(
+    raw_mod: &str,
+    has_shared_table: bool,
+    per_block_tables: &BTreeSet<usize>,
+) -> Option<usize> {
+    let (idx, always) = remap_h3_curve_block(raw_mod)?;
+    (always || has_shared_table || per_block_tables.contains(&idx)).then_some(idx)
+}
+
+fn scan_h3_curve_presence<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    component_prefix: Option<&str>,
+) -> (bool, BTreeSet<usize>, bool) {
+    let (mut has_shared, mut per_block, mut any_curve) = (false, BTreeSet::new(), false);
+    for raw_key in keys {
+        let Some(eff) = strip_h3_key_prefix(raw_key.trim(), component_prefix) else {
+            continue;
+        };
+        if is_shared_curve_table_key(eff) {
+            has_shared = true;
+            any_curve = true;
+        } else if let Some(idx) = parse_curve_table_block(eff) {
+            per_block.insert(idx);
+            any_curve = true;
+        } else if parse_explicit_curve_factor(eff).is_some()
+            || parse_lora_key_with_prefixes(eff, H3_ADAPTER_STRIP_PREFIXES)
+                .is_some_and(|p| remap_h3_curve_block(&p.target_module).is_some_and(|(_, a)| a))
+        {
+            any_curve = true;
         }
     }
-    if let Some(prefix) = key.strip_suffix(".table")
-        && (prefix.ends_with(".adaln_curve") || prefix.ends_with(".adaln_proj.linear"))
-    {
-        return Some((
-            prefix,
-            H3AdapterRole::AdalnCurveTable,
-            None,
-            LoraFormat::StandardLora,
-            true,
-        ));
-    }
-    None
+    (has_shared, per_block, any_curve)
 }
 
 // ============================================================================
-// AdaLN Curve Delta (`Open-H3-Regenerate-2K` / LMS Sharp `CurveAdapter`)
+// AdaLN Curve Delta (`Open-H3-Regenerate-2K` / `h3.lora.json` `adaln_curve`)
 // ============================================================================
 
 /// Per-block AdaLN curve branch (`transformer_blocks.{block_index}.adaln_curve`):
-/// `delta(t) = strength * (lora_b @ (lora_a @ lerp(table, t)))` of shape `[3 * 6 * hidden_size]`.
+/// `delta(t) = strength * scale * (lora_b @ (lora_a @ lerp(table, t)))` of shape `[3 * 6 * hidden_size]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3AdalnCurveDelta {
     pub block_index: usize,
@@ -572,76 +480,26 @@ impl H3AdalnCurveDelta {
         lora_b: Vec<f32>,
         scale: f32,
     ) -> Result<Self> {
-        let out_width = 18usize.checked_mul(hidden_size).ok_or_else(|| {
-            MinimaxH3Error::Config(format!("AdaLN curve hidden_size {hidden_size} overflows"))
-        })?;
-        let exp_table = points
-            .checked_mul(curve_dim)
-            .ok_or_else(|| MinimaxH3Error::Config("AdaLN curve table size overflow".into()))?;
-        let exp_a = rank
-            .checked_mul(curve_dim)
-            .ok_or_else(|| MinimaxH3Error::Config("AdaLN curve lora_A size overflow".into()))?;
-        let exp_b = out_width
-            .checked_mul(rank)
-            .ok_or_else(|| MinimaxH3Error::Config("AdaLN curve lora_B size overflow".into()))?;
-        if points < 2
-            || curve_dim == 0
-            || rank == 0
-            || hidden_size == 0
-            || !scale.is_finite()
-            || table.len() != exp_table
-            || lora_a.len() != exp_a
-            || lora_b.len() != exp_b
-        {
+        let valid = points >= 2
+            && curve_dim > 0
+            && rank > 0
+            && hidden_size > 0
+            && scale.is_finite()
+            && points.checked_mul(curve_dim) == Some(table.len())
+            && rank.checked_mul(curve_dim) == Some(lora_a.len())
+            && 18usize
+                .checked_mul(hidden_size)
+                .and_then(|w| w.checked_mul(rank))
+                == Some(lora_b.len());
+        if !valid {
             return Err(MinimaxH3Error::Config(format!(
                 "invalid AdaLN curve block={block_index} hidden={hidden_size} rank={rank} points={points} curve_dim={curve_dim}"
             )));
         }
-        Ok(Self {
-            block_index,
-            hidden_size,
-            rank,
-            curve_dim,
-            points,
-            table,
-            lora_a,
-            lora_b,
-            scale,
-        })
+        Ok(Self { block_index, hidden_size, rank, curve_dim, points, table, lora_a, lora_b, scale })
     }
 
-    pub fn curve_coordinates(&self, timestep: f32) -> Vec<f32> {
-        let pos = timestep.clamp(0.0, 1.0) * ((self.points - 1) as f32);
-        let low = (pos.floor() as usize).min(self.points - 2);
-        let frac = pos - (low as f32);
-        let row0 = &self.table[low * self.curve_dim..(low + 1) * self.curve_dim];
-        let row1 = &self.table[(low + 1) * self.curve_dim..(low + 2) * self.curve_dim];
-        row0.iter()
-            .zip(row1.iter())
-            .map(|(&a, &b)| a + frac * (b - a))
-            .collect()
-    }
-
-    pub fn eval_block_delta(&self, timestep: f32, strength: f32) -> Vec<f32> {
-        let coords = self.curve_coordinates(timestep);
-        let mid: Vec<f32> = self
-            .lora_a
-            .chunks_exact(self.curve_dim)
-            .map(|a_row| a_row.iter().zip(&coords).map(|(&a, &c)| a * c).sum())
-            .collect();
-        let eff = self.scale * strength;
-        self.lora_b
-            .chunks_exact(self.rank)
-            .map(|b_row| b_row.iter().zip(&mid).map(|(&b, &m)| b * m).sum::<f32>() * eff)
-            .collect()
-    }
-
-    pub fn eval_modality_delta(
-        &self,
-        timestep: f32,
-        token_tag: u8,
-        strength: f32,
-    ) -> Result<Vec<f32>> {
+    pub fn eval_modality_delta(&self, timestep: f32, token_tag: u8, strength: f32) -> Result<Vec<f32>> {
         if !timestep.is_finite() {
             return Err(MinimaxH3Error::Schedule(format!(
                 "AdaLN curve refuses non-finite timestep {timestep}"
@@ -652,15 +510,119 @@ impl H3AdalnCurveDelta {
                 "invalid AdaLN curve strength={strength} or modality tag={token_tag}"
             )));
         }
-        let full = self.eval_block_delta(timestep, strength);
+        let pos = timestep.clamp(0.0, 1.0) * ((self.points - 1) as f32);
+        let low = (pos.floor() as usize).min(self.points - 2);
+        let frac = pos - (low as f32);
+        let r0 = &self.table[low * self.curve_dim..(low + 1) * self.curve_dim];
+        let r1 = &self.table[(low + 1) * self.curve_dim..(low + 2) * self.curve_dim];
+        let coords: Vec<f32> = r0.iter().zip(r1).map(|(&a, &b)| a + frac * (b - a)).collect();
+        let mid: Vec<f32> = self
+            .lora_a
+            .chunks_exact(self.curve_dim)
+            .map(|row| row.iter().zip(&coords).map(|(&a, &c)| a * c).sum())
+            .collect();
+        let eff = self.scale * strength;
         let stride = 6 * self.hidden_size;
         let start = usize::from(token_tag) * stride;
-        Ok(full[start..start + stride].to_vec())
+        Ok(self.lora_b[start * self.rank..(start + stride) * self.rank]
+            .chunks_exact(self.rank)
+            .map(|row| row.iter().zip(&mid).map(|(&b, &m)| b * m).sum::<f32>() * eff)
+            .collect())
+    }
+}
+
+/// Composed per-block AdaLN curve deltas extracted from an [`H3AdapterStack`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct H3AdalnCurveStack {
+    entries: Vec<(String, f32, BTreeMap<usize, H3AdalnCurveDelta>)>,
+}
+
+impl H3AdalnCurveStack {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn block_indices(&self) -> BTreeSet<usize> {
+        self.entries.iter().flat_map(|(_, _, c)| c.keys().copied()).collect()
+    }
+
+    /// Count distinct AdaLN curve blocks contributed by `adapter_name` and return its strength.
+    pub fn targets_for(&self, adapter_name: &str) -> (usize, Option<f32>) {
+        let mut blocks = BTreeSet::new();
+        let mut strength = None;
+        for (name, s, curves) in &self.entries {
+            if name == adapter_name {
+                strength = Some(*s);
+                blocks.extend(curves.keys().copied());
+            }
+        }
+        (blocks.len(), strength)
+    }
+
+    pub fn validate_against_model(&self, num_layers: usize, hidden_size: usize) -> Result<()> {
+        for (_, _, curves) in &self.entries {
+            for (&block_index, curve) in curves {
+                if block_index >= num_layers {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "AdaLN curve targets block {block_index}, out of bounds for {num_layers}-layer MiniMax-H3"
+                    )));
+                }
+                if curve.hidden_size != hidden_size {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "AdaLN curve block {block_index} hidden_size {} != model hidden_size {hidden_size}",
+                        curve.hidden_size
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn eval_delta(&self, block_index: usize, timestep: f32, token_tag: u8) -> Result<Option<Vec<f32>>> {
+        let mut acc: Option<Vec<f32>> = None;
+        for (_, strength, curves) in &self.entries {
+            if *strength == 0.0 {
+                continue;
+            }
+            if let Some(curve) = curves.get(&block_index) {
+                let d = curve.eval_modality_delta(timestep, token_tag, *strength)?;
+                match &mut acc {
+                    Some(sum) if sum.len() != d.len() => {
+                        return Err(MinimaxH3Error::Config(format!(
+                            "conflicting AdaLN curve hidden widths for block {block_index}: {} vs {}",
+                            sum.len(),
+                            d.len()
+                        )));
+                    }
+                    Some(sum) => sum.iter_mut().zip(&d).for_each(|(s, v)| *s += *v),
+                    None => acc = Some(d),
+                }
+            }
+        }
+        Ok(acc)
+    }
+}
+
+/// Complete runtime decomposition of an [`H3AdapterStack`], preserving low-rank [`LoraSet`] and
+/// active per-block AdaLN curve deltas without silent drops.
+#[derive(Debug, Clone, Default)]
+pub struct H3ResolvedAdapterStack {
+    pub lora_set: LoraSet,
+    pub adaln_curves: H3AdalnCurveStack,
+}
+
+impl H3ResolvedAdapterStack {
+    pub fn has_adaln_curves(&self) -> bool {
+        !self.adaln_curves.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lora_set.is_empty() && self.adaln_curves.is_empty()
     }
 }
 
 // ============================================================================
-// H3 Adapter Stack & Unified Loader (`SafetensorsArchive` + TensorFS Streaming)
+// H3 Adapter Stack & Thin Loaders over `strassen_model::adapters`
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -679,11 +641,11 @@ pub struct H3LoadedAdapter {
     pub kind: H3AdapterKind,
     pub strength: f32,
     pub adapter: LoraAdapter,
-    pub lokr_layers: BTreeMap<String, Vec<H3LokrLayer>>,
     pub adaln_curves: BTreeMap<usize, H3AdalnCurveDelta>,
 }
 
-/// Ordered stack of MiniMax-H3 adapters composing deterministically onto [`LoraSet`].
+/// Ordered stack of MiniMax-H3 adapters composing deterministically onto [`H3ResolvedAdapterStack`]
+/// / [`LoraSet`].
 #[derive(Debug, Clone, Default)]
 pub struct H3AdapterStack {
     entries: Vec<H3LoadedAdapter>,
@@ -711,7 +673,6 @@ impl H3AdapterStack {
             kind,
             strength,
             adapter,
-            lokr_layers: BTreeMap::new(),
             adaln_curves: BTreeMap::new(),
         });
     }
@@ -733,51 +694,241 @@ impl H3AdapterStack {
         &self.entries
     }
 
-    /// Consumes the stack: its adapters are too large to copy.
-    pub fn into_lora_set(self) -> LoraSet {
-        let mut set = LoraSet::empty();
-        for entry in self.entries {
-            set.push(entry.adapter);
-        }
-        set
+    /// Returns `true` if any active (non-zero strength) entry carries per-block AdaLN curves.
+    pub fn has_adaln_curves(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.strength != 0.0 && !e.adaln_curves.is_empty())
     }
 
-    pub fn adaln_curve_delta(
-        &self,
-        block_index: usize,
-        timestep: f32,
-        token_tag: u8,
-    ) -> Result<Option<Vec<f32>>> {
-        let mut acc: Option<Vec<f32>> = None;
-        for entry in &self.entries {
-            if entry.strength == 0.0 {
-                continue;
+    /// Consumes the stack into its complete [`H3ResolvedAdapterStack`], retaining linear
+    /// [`LoraSet`] and active `adaln_curves` without silent drops (`cr-712`).
+    pub fn into_parts(self) -> H3ResolvedAdapterStack {
+        let mut lora_set = LoraSet::empty();
+        let mut curve_entries = Vec::new();
+        for entry in self.entries {
+            if entry.strength != 0.0 && !entry.adaln_curves.is_empty() {
+                curve_entries.push((entry.name.clone(), entry.strength, entry.adaln_curves));
             }
-            if let Some(curve) = entry.adaln_curves.get(&block_index) {
-                let d = curve.eval_modality_delta(timestep, token_tag, entry.strength)?;
-                match &mut acc {
-                    Some(sum) if sum.len() != d.len() => {
-                        return Err(MinimaxH3Error::Config(format!(
-                            "conflicting AdaLN curve hidden widths for block {block_index}: {} vs {}",
-                            sum.len(),
-                            d.len()
-                        )));
-                    }
-                    Some(sum) => {
-                        for (s, v) in sum.iter_mut().zip(d.iter()) {
-                            *s += v;
-                        }
-                    }
-                    None => acc = Some(d),
-                }
+            if !entry.adapter.is_empty() {
+                lora_set.push(entry.adapter);
             }
         }
-        Ok(acc)
+        H3ResolvedAdapterStack {
+            lora_set,
+            adaln_curves: H3AdalnCurveStack {
+                entries: curve_entries,
+            },
+        }
+    }
+
+    /// Consumes a purely linear LoRA/DoRA stack into [`LoraSet`].
+    ///
+    /// Refuses to silently drop active `adaln_curves`; callers that support or explicitly
+    /// inspect curve overlays must use [`Self::into_parts`] (`cr-712`).
+    pub fn into_lora_set(self) -> Result<LoraSet> {
+        let parts = self.into_parts();
+        if parts.has_adaln_curves() {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3AdapterStack::into_lora_set() refuses to drop active {} AdaLN curve block(s); use into_parts()",
+                parts.adaln_curves.block_indices().len()
+            )));
+        }
+        Ok(parts.lora_set)
     }
 }
 
-/// Load a MiniMax-H3 adapter (PEFT, Diffusers, Kohya, ComfyUI, Plate, `orb360`, DoRA, LoKr, or
-/// AdaLN curve) from `.safetensors` bytes via [`SafetensorsArchive`].
+#[allow(clippy::too_many_arguments)]
+fn extract_h3_adaln_curves<K>(
+    name: &str,
+    component_prefix: Option<&str>,
+    comp_alpha: Option<f32>,
+    module_alphas: &BTreeMap<String, f32>,
+    items: &[(K, &str)],
+    has_shared_table: bool,
+    per_block_tables: &BTreeSet<usize>,
+    read_f32: &dyn Fn(&K) -> Result<(Vec<usize>, Vec<f32>)>,
+) -> Result<BTreeMap<usize, H3AdalnCurveDelta>> {
+    #[derive(Default)]
+    struct PartialCurve {
+        adapter_slot: Option<Option<String>>,
+        down: Option<(Vec<usize>, Vec<f32>)>,
+        up: Option<(Vec<usize>, Vec<f32>)>,
+        alpha: Option<f32>,
+        table: Option<(Vec<usize>, Vec<f32>)>,
+    }
+
+    let mut partials: BTreeMap<usize, PartialCurve> = BTreeMap::new();
+    let mut seen_roles: BTreeMap<(usize, u8), ()> = BTreeMap::new();
+    let mut shared_table: Option<(Vec<usize>, Vec<f32>)> = None;
+
+    for (handle, raw_key) in items {
+        let Some(eff) = strip_h3_key_prefix(raw_key.trim(), component_prefix) else {
+            continue;
+        };
+        if is_shared_curve_table_key(eff) {
+            let (shape, vals) = read_f32(handle)?;
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "H3 adapter {name:?} key {raw_key:?}: contains non-finite value"
+                )));
+            }
+            shared_table = Some((shape, vals));
+            continue;
+        }
+        let (block_idx, role, slot) = if let Some(block_idx) = parse_curve_table_block(eff) {
+            (block_idx, CurveRole::Table, None)
+        } else if let Some((prefix, role, slot)) = parse_explicit_curve_factor(eff) {
+            let (block_idx, _) = remap_h3_curve_block(prefix).ok_or_else(|| {
+                MinimaxH3Error::Config(format!(
+                    "H3 adapter {name:?} curve key {raw_key:?} does not target an AdaLN block"
+                ))
+            })?;
+            (block_idx, role, slot)
+        } else if let Some(parsed) = parse_lora_key_with_prefixes(eff, H3_ADAPTER_STRIP_PREFIXES) {
+            let Some(block_idx) =
+                is_h3_curve_target(&parsed.target_module, has_shared_table, per_block_tables)
+            else {
+                continue;
+            };
+            match parsed.role {
+                LoraTensorRole::Down => (block_idx, CurveRole::Down, parsed.adapter_slot),
+                LoraTensorRole::Up => (block_idx, CurveRole::Up, parsed.adapter_slot),
+                LoraTensorRole::Alpha => (block_idx, CurveRole::Alpha, None),
+                LoraTensorRole::DoraMagnitude => {
+                    return Err(MinimaxH3Error::Strassen(strassen::Error::Unsupported(
+                        format!(
+                            "H3 adapter {name:?} curve {raw_key:?}: DoRA magnitude is unsupported on AdaLN curves"
+                        ),
+                    )));
+                }
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+
+        let role_tag = match role {
+            CurveRole::Down => 0u8,
+            CurveRole::Up => 1,
+            CurveRole::Alpha => 2,
+            CurveRole::Table => 3,
+        };
+        if seen_roles.insert((block_idx, role_tag), ()).is_some() {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3 adapter {name:?} AdaLN curve block {block_idx} has duplicate {role:?} tensor {raw_key:?}"
+            )));
+        }
+        let entry = partials.entry(block_idx).or_default();
+        // Module-level `Alpha` and `Table` metadata tensors are unslotted and exempt from PEFT
+        // `adapter_slot` conflict checks (`cr-712`).
+        if matches!(role, CurveRole::Down | CurveRole::Up) {
+            match &entry.adapter_slot {
+                None => entry.adapter_slot = Some(slot),
+                Some(prev) if prev != &slot => {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} AdaLN curve block {block_idx} has conflicting PEFT adapter slots {prev:?} vs {slot:?} (tensor {raw_key:?})"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        let (shape, vals) = read_f32(handle)?;
+        if vals.iter().any(|v| !v.is_finite()) {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3 adapter {name:?} key {raw_key:?}: contains non-finite value"
+            )));
+        }
+        match role {
+            CurveRole::Down => entry.down = Some((shape, vals)),
+            CurveRole::Up => entry.up = Some((shape, vals)),
+            CurveRole::Alpha => {
+                if vals.len() != 1 {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} key {raw_key:?}: expected scalar alpha, got {} elems",
+                        vals.len()
+                    )));
+                }
+                entry.alpha = Some(vals[0]);
+            }
+            CurveRole::Table => entry.table = Some((shape, vals)),
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (block_idx, p) in partials {
+        let (a_shape, a_vals) = p.down.ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "H3 adapter {name:?} AdaLN curve block {block_idx} missing lora_A / curve_A"
+            ))
+        })?;
+        let (b_shape, b_vals) = p.up.ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "H3 adapter {name:?} AdaLN curve block {block_idx} missing lora_B / curve_B"
+            ))
+        })?;
+        let (t_shape, t_vals) = p
+            .table
+            .or_else(|| shared_table.clone())
+            .ok_or_else(|| {
+                MinimaxH3Error::Config(format!(
+                    "H3 adapter {name:?} AdaLN curve block {block_idx} missing .table (or shared adaln_t_table)"
+                ))
+            })?;
+        if a_shape.len() != 2
+            || b_shape.len() != 2
+            || t_shape.len() != 2
+            || a_shape[0] == 0
+            || a_shape[1] == 0
+            || a_shape[0] != b_shape[1]
+            || t_shape[1] != a_shape[1]
+            || b_shape[0] == 0
+            || !b_shape[0].is_multiple_of(18)
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3 adapter {name:?} AdaLN curve block {block_idx} shape mismatch: A={a_shape:?} B={b_shape:?} table={t_shape:?}"
+            )));
+        }
+        let (rank, curve_dim, hidden_size) = (a_shape[0], a_shape[1], b_shape[0] / 18);
+        let cfg_alpha = module_alphas
+            .get(&format!("transformer_blocks.{block_idx}.adaln_curve"))
+            .copied()
+            .or(comp_alpha);
+        let scale = p.alpha.or(cfg_alpha).map_or(1.0, |a| a / (rank as f32));
+        out.insert(
+            block_idx,
+            H3AdalnCurveDelta::new(
+                block_idx,
+                hidden_size,
+                rank,
+                t_shape[0],
+                curve_dim,
+                t_vals,
+                a_vals,
+                b_vals,
+                scale,
+            )?,
+        );
+    }
+    Ok(out)
+}
+
+fn h3_parse_opts<'a>(
+    component: Option<&'a str>,
+    key_prefix: Option<&'a str>,
+    label: &'a str,
+) -> PeftParseOptions<'a> {
+    PeftParseOptions {
+        component,
+        key_prefix,
+        strip_prefixes: H3_ADAPTER_STRIP_PREFIXES,
+        label,
+        ..Default::default()
+    }
+}
+
+/// Load a MiniMax-H3 adapter (PEFT, Diffusers, Kohya, ComfyUI, Plate, `orb360`, DoRA, or AdaLN
+/// curve) from `.safetensors` bytes via [`parse_safetensors_peft_lora`].
 pub fn load_h3_adapter_safetensors(
     name: impl Into<String>,
     kind: H3AdapterKind,
@@ -796,27 +947,126 @@ pub fn load_h3_adapter_safetensors_prefixed(
     component_prefix: Option<&str>,
 ) -> Result<H3LoadedAdapter> {
     let name = name.into();
-    if !strength.is_finite() {
-        return Err(MinimaxH3Error::Config(format!(
-            "H3 adapter {name:?} strength {strength} must be finite"
-        )));
-    }
     let archive = SafetensorsArchive::from_bytes(bytes)
         .map_err(|e| MinimaxH3Error::Config(format!("invalid safetensors {name:?}: {e}")))?;
-    let keys: Vec<String> = archive.names().map(str::to_owned).collect();
-    load_h3_adapter_from_source(
+    let (has_shared, per_block, has_any_curve) =
+        scan_h3_curve_presence(archive.names(), component_prefix);
+    let opts = h3_parse_opts(None, component_prefix, "H3 adapter");
+    let adapter = parse_safetensors_peft_lora(&name, bytes, strength, &opts, |raw_mod| {
+        if is_h3_curve_target(raw_mod, has_shared, &per_block).is_some() {
+            LoraRowTransform::Skip
+        } else {
+            remap_h3_module_path(raw_mod)
+        }
+    })?
+    .unwrap_or_else(|| {
+        LoraAdapter::from_layers(name.clone(), LoraFormat::StandardLora, strength, Vec::new())
+    });
+    let adaln_curves = if has_any_curve {
+        let items: Vec<(&str, &str)> = archive.names().map(|k| (k, k)).collect();
+        let empty_alphas = BTreeMap::new();
+        extract_h3_adaln_curves(
+            &name,
+            component_prefix,
+            None,
+            &empty_alphas,
+            &items,
+            has_shared,
+            &per_block,
+            &|&key| Ok(archive.read_f32(key).map(|(s, v)| (s.to_vec(), v))?),
+        )?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(H3LoadedAdapter {
         name,
         kind,
         strength,
-        component_prefix,
-        &keys,
-        &|key| Ok(archive.read_f32(key).map(|(s, v)| (s.to_vec(), v))?),
-        &|key| Ok(safetensors_read_i32(&archive, key)?),
-    )
+        adapter,
+        adaln_curves,
+    })
 }
 
-/// Stream-decode an H3 adapter directly from a TensorFS `Checkpoint` component without materializing
-/// an intermediate safetensors buffer.
+fn load_h3_adapter_from_checkpoint_inner(
+    name: String,
+    kind: H3AdapterKind,
+    checkpoint: &tensorfs::store::Checkpoint,
+    comp_name: Option<&str>,
+    strength: f32,
+    component_prefix: Option<&str>,
+    label: &str,
+) -> Result<H3LoadedAdapter> {
+    let components: Vec<&tensorfs::format::Component> = match comp_name {
+        Some(c) => vec![
+            checkpoint
+                .component(c)
+                .map_err(|e| MinimaxH3Error::Config(format!("missing `{c}` component: {e}")))?,
+        ],
+        None => checkpoint.components().iter().collect(),
+    };
+    let items: Vec<((&str, &tensorfs::format::Tensor), &str)> = components
+        .iter()
+        .flat_map(|c| c.tensors.iter().map(move |t| ((c.name.as_str(), t), t.key.as_str())))
+        .collect();
+    let (has_shared, per_block, has_any_curve) =
+        scan_h3_curve_presence(items.iter().map(|(_, k)| *k), component_prefix);
+    let opts = h3_parse_opts(comp_name, component_prefix, label);
+    let adapter = parse_checkpoint_peft_lora_with_transforms(
+        &name,
+        checkpoint,
+        strength,
+        &opts,
+        |raw_mod| {
+            if is_h3_curve_target(raw_mod, has_shared, &per_block).is_some() {
+                LoraRowTransform::Skip
+            } else {
+                remap_h3_module_path(raw_mod)
+            }
+        },
+    )?
+    .unwrap_or_else(|| {
+        LoraAdapter::from_layers(name.clone(), LoraFormat::StandardLora, strength, Vec::new())
+    });
+    let adaln_curves = if has_any_curve {
+        let (comp_alpha, module_alphas) = read_checkpoint_component_alphas(
+            checkpoint,
+            comp_name,
+            H3_ADAPTER_STRIP_PREFIXES,
+            |_comp, raw_mod| {
+                remap_h3_curve_block(raw_mod)
+                    .map(|(idx, _)| format!("transformer_blocks.{idx}.adaln_curve"))
+                    .unwrap_or_default()
+            },
+        )?;
+        extract_h3_adaln_curves(
+            &name,
+            component_prefix,
+            comp_alpha,
+            &module_alphas,
+            &items,
+            has_shared,
+            &per_block,
+            &|&(cname, t)| {
+                let raw = checkpoint
+                    .read(cname, &t.key)
+                    .map_err(|e| MinimaxH3Error::Config(format!("read {cname}.{}: {e}", t.key)))?;
+                Ok(decode_checkpoint_tensor_f32(&t.key, &t.dtype, &t.shape, &raw)?)
+            },
+        )?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(H3LoadedAdapter {
+        name,
+        kind,
+        strength,
+        adapter,
+        adaln_curves,
+    })
+}
+
+/// Stream-decode an H3 adapter directly from a TensorFS `Checkpoint` component via
+/// [`parse_checkpoint_peft_lora_with_transforms`] without materializing a safetensors buffer.
 pub fn load_h3_adapter_from_checkpoint(
     name: impl Into<String>,
     kind: H3AdapterKind,
@@ -825,499 +1075,37 @@ pub fn load_h3_adapter_from_checkpoint(
     strength: f32,
     component_prefix: Option<&str>,
 ) -> Result<H3LoadedAdapter> {
-    let name = name.into();
-    if !strength.is_finite() {
-        return Err(MinimaxH3Error::Config(format!(
-            "H3 adapter {name:?} strength {strength} must be finite"
-        )));
-    }
-    let comp = checkpoint
-        .component(comp_name)
-        .map_err(|e| MinimaxH3Error::Config(format!("missing `{comp_name}` component: {e}")))?;
-    let keys: Vec<String> = comp.tensors.iter().map(|t| t.key.clone()).collect();
-    let meta: BTreeMap<&str, &tensorfs::format::Tensor> =
-        comp.tensors.iter().map(|t| (t.key.as_str(), t)).collect();
-    let read_f32 = |key: &str| -> Result<(Vec<usize>, Vec<f32>)> {
-        let t = meta
-            .get(key)
-            .copied()
-            .ok_or_else(|| MinimaxH3Error::Config(format!("missing tensor {comp_name}.{key}")))?;
-        let raw = checkpoint
-            .read(comp_name, key)
-            .map_err(|e| MinimaxH3Error::Config(format!("read {comp_name}.{key}: {e}")))?;
-        Ok(decode_checkpoint_tensor_f32(key, &t.dtype, &t.shape, &raw)?)
-    };
-    let read_i32 = |key: &str| -> Result<(Vec<usize>, Vec<i32>)> {
-        let t = meta
-            .get(key)
-            .copied()
-            .ok_or_else(|| MinimaxH3Error::Config(format!("missing tensor {comp_name}.{key}")))?;
-        let raw = checkpoint
-            .read(comp_name, key)
-            .map_err(|e| MinimaxH3Error::Config(format!("read {comp_name}.{key}: {e}")))?;
-        Ok(decode_checkpoint_tensor_i32(key, &t.dtype, &t.shape, &raw)?)
-    };
-    load_h3_adapter_from_source(
-        name,
+    load_h3_adapter_from_checkpoint_inner(
+        name.into(),
         kind,
+        checkpoint,
+        Some(comp_name),
         strength,
         component_prefix,
-        &keys,
-        &read_f32,
-        &read_i32,
+        "H3 adapter",
     )
 }
 
-fn swap_halves<T: Clone>(slice: &[T]) -> Vec<T> {
-    let half = slice.len() / 2;
-    let mut out = Vec::with_capacity(slice.len());
-    out.extend_from_slice(&slice[half..]);
-    out.extend_from_slice(&slice[..half]);
-    out
-}
-
-fn load_h3_adapter_from_source(
-    name: String,
+/// Stream-decode an H3 adapter across all components of a TensorFS `Checkpoint` (used by
+/// `BoundH3Plate::push`).
+pub(crate) fn load_h3_adapter_from_checkpoint_all(
+    name: impl Into<String>,
     kind: H3AdapterKind,
+    checkpoint: &tensorfs::store::Checkpoint,
     strength: f32,
-    component_prefix: Option<&str>,
-    keys: &[String],
-    read_f32: &(dyn Fn(&str) -> Result<(Vec<usize>, Vec<f32>)> + Sync),
-    read_i32: &(dyn Fn(&str) -> Result<(Vec<usize>, Vec<i32>)> + Sync),
+    label: &str,
 ) -> Result<H3LoadedAdapter> {
-    struct PartialEntry {
-        mapping: H3ModuleMapping,
-        format: LoraFormat,
-        adapter_slot: Option<Option<String>>,
-        down: Option<(Vec<usize>, Vec<f32>)>,
-        up: Option<(Vec<usize>, Vec<f32>)>,
-        alpha: Option<f32>,
-        dora: Option<(Vec<usize>, Vec<f32>)>,
-        lokr_w1: Option<(Vec<usize>, Vec<f32>)>,
-        lokr_w2: Option<(Vec<usize>, Vec<f32>)>,
-        lokr_w1_a: Option<(Vec<usize>, Vec<f32>)>,
-        lokr_w1_b: Option<(Vec<usize>, Vec<f32>)>,
-        lokr_w2_a: Option<(Vec<usize>, Vec<f32>)>,
-        lokr_w2_b: Option<(Vec<usize>, Vec<f32>)>,
-        lokr_rows: Option<Vec<usize>>,
-        curve_table: Option<(Vec<usize>, Vec<f32>)>,
-    }
-    enum DecodeJob<'a> {
-        SharedCurveTable(&'a str),
-        LokrRows { key: &'a str, raw_module: String },
-        FloatRole { key: &'a str, raw_module: String, role: H3AdapterRole },
-    }
-    enum DecodedPayload {
-        SharedCurveTable(Vec<usize>, Vec<f32>),
-        LokrRows { raw_module: String, rows: Vec<usize> },
-        FloatRole { raw_module: String, role: H3AdapterRole, shape: Vec<usize>, vals: Vec<f32> },
-    }
-
-    let mut partials: BTreeMap<String, PartialEntry> = BTreeMap::new();
-    let mut shared_curve_table: Option<(Vec<usize>, Vec<f32>)> = None;
-    let mut overall_format = LoraFormat::StandardLora;
-    let mut jobs: Vec<DecodeJob<'_>> = Vec::new();
-
-    for key in keys {
-        let effective_key = match component_prefix {
-            Some(prefix) if !prefix.is_empty() => match key.strip_prefix(prefix) {
-                Some(stripped) => stripped,
-                None => continue,
-            },
-            _ => key.as_str(),
-        };
-        if effective_key == "adaln_t_table" || effective_key.ends_with(".adaln_t_table") {
-            jobs.push(DecodeJob::SharedCurveTable(key.as_str()));
-            continue;
-        }
-        let Some(info) = parse_h3_adapter_key(effective_key) else {
-            continue;
-        };
-        let entry = partials
-            .entry(info.raw_module.clone())
-            .or_insert_with(|| PartialEntry {
-                mapping: info.mapping.clone(),
-                format: info.format,
-                adapter_slot: None,
-                down: None,
-                up: None,
-                alpha: None,
-                dora: None,
-                lokr_w1: None,
-                lokr_w2: None,
-                lokr_w1_a: None,
-                lokr_w1_b: None,
-                lokr_w2_a: None,
-                lokr_w2_b: None,
-                lokr_rows: None,
-                curve_table: None,
-            });
-        if matches!(info.mapping, H3ModuleMapping::AdalnCurve { .. }) {
-            entry.mapping = info.mapping.clone();
-        }
-        if info.role != H3AdapterRole::Alpha {
-            match &entry.adapter_slot {
-                None => entry.adapter_slot = Some(info.adapter_slot.clone()),
-                Some(prev) if prev != &info.adapter_slot => {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} module {:?} has conflicting PEFT adapter slots {prev:?} vs {:?} (tensor {key:?})",
-                        info.raw_module, info.adapter_slot
-                    )));
-                }
-                Some(_) => {}
-            }
-        }
-        if matches!(info.format, LoraFormat::Dora | LoraFormat::LycorisLokr) {
-            entry.format = info.format;
-        }
-        if overall_format == LoraFormat::StandardLora {
-            overall_format = info.format;
-        }
-        match info.role {
-            H3AdapterRole::LokrRows => jobs.push(DecodeJob::LokrRows {
-                key: key.as_str(),
-                raw_module: info.raw_module,
-            }),
-            role => jobs.push(DecodeJob::FloatRole {
-                key: key.as_str(),
-                raw_module: info.raw_module,
-                role,
-            }),
-        }
-    }
-
-    let decode_one = |job: &DecodeJob<'_>| -> Result<DecodedPayload> {
-        match job {
-            DecodeJob::SharedCurveTable(key) => {
-                let (shape, vals) = read_f32(key)?;
-                if vals.iter().any(|v| !v.is_finite()) {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} key {key:?}: contains non-finite value"
-                    )));
-                }
-                Ok(DecodedPayload::SharedCurveTable(shape, vals))
-            }
-            DecodeJob::LokrRows { key, raw_module } => {
-                let (shape, rows) = read_i32(key)?;
-                if shape.len() != 1 {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} key {key:?}: lokr_rows must be 1D, got {shape:?}"
-                    )));
-                }
-                let converted = rows
-                    .into_iter()
-                    .map(|r| {
-                        usize::try_from(r).map_err(|_| {
-                            MinimaxH3Error::Config(format!(
-                                "H3 adapter {name:?} key {key:?}: negative lokr row {r}"
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(DecodedPayload::LokrRows {
-                    raw_module: raw_module.clone(),
-                    rows: converted,
-                })
-            }
-            DecodeJob::FloatRole {
-                key,
-                raw_module,
-                role,
-            } => {
-                let (shape, vals) = read_f32(key)?;
-                if vals.iter().any(|v| !v.is_finite()) {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} key {key:?}: contains non-finite value"
-                    )));
-                }
-                if *role == H3AdapterRole::Alpha && vals.len() != 1 {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} key {key:?}: expected scalar alpha, got {} elems",
-                        vals.len()
-                    )));
-                }
-                Ok(DecodedPayload::FloatRole {
-                    raw_module: raw_module.clone(),
-                    role: *role,
-                    shape,
-                    vals,
-                })
-            }
-        }
-    };
-
-    let decoded: Vec<DecodedPayload> = if jobs.len() >= 16 {
-        let workers = jobs.len().min(8);
-        let chunk_len = jobs.len().div_ceil(workers);
-        std::thread::scope(|scope| -> Result<Vec<DecodedPayload>> {
-            let handles: Vec<_> = jobs
-                .chunks(chunk_len)
-                .map(|sub| scope.spawn(move || sub.iter().map(decode_one).collect::<Result<Vec<_>>>()))
-                .collect();
-            let mut out = Vec::with_capacity(jobs.len());
-            for h in handles {
-                out.extend(h.join().map_err(|_| {
-                    MinimaxH3Error::Config(format!("H3 adapter {name:?}: parallel decode panicked"))
-                })??);
-            }
-            Ok(out)
-        })?
-    } else {
-        jobs.iter().map(decode_one).collect::<Result<Vec<_>>>()?
-    };
-
-    for payload in decoded {
-        match payload {
-            DecodedPayload::SharedCurveTable(shape, vals) => shared_curve_table = Some((shape, vals)),
-            DecodedPayload::LokrRows { raw_module, rows } => {
-                partials.get_mut(&raw_module).expect("partial present").lokr_rows = Some(rows);
-            }
-            DecodedPayload::FloatRole {
-                raw_module,
-                role,
-                shape,
-                vals,
-            } => {
-                let entry = partials.get_mut(&raw_module).expect("partial present");
-                match role {
-                    H3AdapterRole::LoraDown => entry.down = Some((shape, vals)),
-                    H3AdapterRole::LoraUp => entry.up = Some((shape, vals)),
-                    H3AdapterRole::Alpha => entry.alpha = Some(vals[0]),
-                    H3AdapterRole::DoraMagnitude => entry.dora = Some((shape, vals)),
-                    H3AdapterRole::LokrW1 => entry.lokr_w1 = Some((shape, vals)),
-                    H3AdapterRole::LokrW2 => entry.lokr_w2 = Some((shape, vals)),
-                    H3AdapterRole::LokrW1A => entry.lokr_w1_a = Some((shape, vals)),
-                    H3AdapterRole::LokrW1B => entry.lokr_w1_b = Some((shape, vals)),
-                    H3AdapterRole::LokrW2A => entry.lokr_w2_a = Some((shape, vals)),
-                    H3AdapterRole::LokrW2B => entry.lokr_w2_b = Some((shape, vals)),
-                    H3AdapterRole::AdalnCurveTable => entry.curve_table = Some((shape, vals)),
-                    H3AdapterRole::LokrRows => unreachable!(),
-                }
-            }
-        }
-    }
-
-    let mut layers: Vec<LoraLayerDelta> = Vec::new();
-    let mut lokr_layers: BTreeMap<String, Vec<H3LokrLayer>> = BTreeMap::new();
-    let mut adaln_curves: BTreeMap<usize, H3AdalnCurveDelta> = BTreeMap::new();
-
-    for (raw_mod, p) in partials {
-        if let H3ModuleMapping::AdalnCurve { block_index } = p.mapping {
-            let (a_shape, a_vals) = p.down.ok_or_else(|| {
-                MinimaxH3Error::Config(format!("H3 adapter {name:?} curve {raw_mod:?} missing lora_A / curve_A"))
-            })?;
-            let (b_shape, b_vals) = p.up.ok_or_else(|| {
-                MinimaxH3Error::Config(format!("H3 adapter {name:?} curve {raw_mod:?} missing lora_B / curve_B"))
-            })?;
-            let (t_shape, t_vals) = p
-                .curve_table
-                .or_else(|| shared_curve_table.clone())
-                .ok_or_else(|| {
-                    MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} curve {raw_mod:?} missing .table (or shared adaln_t_table)"
-                    ))
-                })?;
-            if a_shape.len() != 2
-                || b_shape.len() != 2
-                || t_shape.len() != 2
-                || a_shape[0] != b_shape[1]
-                || t_shape[1] != a_shape[1]
-                || !b_shape[0].is_multiple_of(18)
-            {
-                return Err(MinimaxH3Error::Config(format!(
-                    "H3 adapter {name:?} curve {raw_mod:?} shape mismatch: A={a_shape:?} B={b_shape:?} table={t_shape:?}"
-                )));
-            }
-            let (rank, curve_dim, hidden_size) = (a_shape[0], a_shape[1], b_shape[0] / 18);
-            let scale = p.alpha.map_or(1.0, |a| a / (rank as f32));
-            adaln_curves.insert(
-                block_index,
-                H3AdalnCurveDelta::new(
-                    block_index,
-                    hidden_size,
-                    rank,
-                    t_shape[0],
-                    curve_dim,
-                    t_vals,
-                    a_vals,
-                    b_vals,
-                    scale,
-                )?,
-            );
-            continue;
-        }
-
-        let is_lokr = p.lokr_w1.is_some()
-            || p.lokr_w2.is_some()
-            || p.lokr_w1_a.is_some()
-            || p.lokr_w1_b.is_some()
-            || p.lokr_w2_a.is_some()
-            || p.lokr_w2_b.is_some()
-            || p.lokr_rows.is_some();
-
-        if is_lokr {
-            if p.down.is_some() || p.up.is_some() || p.dora.is_some() {
-                return Err(MinimaxH3Error::Config(format!(
-                    "H3 adapter {name:?} module {raw_mod:?} mixes LoRA/DoRA and LoKr tensors"
-                )));
-            }
-            let w1 = assemble_lokr_factor(&name, &raw_mod, "w1", p.lokr_w1, p.lokr_w1_a, p.lokr_w1_b)?;
-            let w2 = assemble_lokr_factor(&name, &raw_mod, "w2", p.lokr_w2, p.lokr_w2_a, p.lokr_w2_b)?;
-            let full_out = w1.rows().checked_mul(w2.rows()).ok_or_else(|| {
-                MinimaxH3Error::Config(format!("H3 adapter {name:?} LoKr {raw_mod:?} rows overflow"))
-            })?;
-            let alpha = p.alpha;
-            let push_lokr = |map: &mut BTreeMap<String, Vec<H3LokrLayer>>,
-                             target: String,
-                             w1: LokrFactor,
-                             w2: LokrFactor,
-                             rows: Option<Vec<usize>>|
-             -> Result<()> {
-                let canon = canonicalize_module_key_with_prefixes(&target, H3_PLATE_STRIP_PREFIXES);
-                let layer = H3LokrLayer::new(canon.clone(), w1, w2, alpha, rows)?;
-                map.entry(canon).or_default().push(layer);
-                Ok(())
-            };
-            match p.mapping {
-                H3ModuleMapping::Direct(target) => {
-                    push_lokr(&mut lokr_layers, target, w1, w2, p.lokr_rows)?;
-                }
-                H3ModuleMapping::QkvSplit { to_q, to_k, to_v } => {
-                    let rows_vec = p.lokr_rows.unwrap_or_else(|| (0..full_out).collect());
-                    if !rows_vec.len().is_multiple_of(3) {
-                        return Err(MinimaxH3Error::Config(format!(
-                            "H3 adapter {name:?} qkv LoKr {raw_mod:?} output rows {} not divisible by 3",
-                            rows_vec.len()
-                        )));
-                    }
-                    let third = rows_vec.len() / 3;
-                    for (idx, target) in [to_q, to_k, to_v].into_iter().enumerate() {
-                        let slice = rows_vec[idx * third..(idx + 1) * third].to_vec();
-                        push_lokr(&mut lokr_layers, target, w1.clone(), w2.clone(), Some(slice))?;
-                    }
-                }
-                H3ModuleMapping::SwiGluHalfSwap(target) => {
-                    let rows_vec = p.lokr_rows.unwrap_or_else(|| (0..full_out).collect());
-                    if !rows_vec.len().is_multiple_of(2) {
-                        return Err(MinimaxH3Error::Config(format!(
-                            "H3 adapter {name:?} fc1 LoKr {raw_mod:?} output rows {} not even",
-                            rows_vec.len()
-                        )));
-                    }
-                    push_lokr(&mut lokr_layers, target, w1, w2, Some(swap_halves(&rows_vec)))?;
-                }
-                H3ModuleMapping::AdalnCurve { .. } => unreachable!(),
-            }
-            continue;
-        }
-
-        let (down_shape, down) = p.down.ok_or_else(|| {
-            MinimaxH3Error::Config(format!("H3 adapter {name:?} module {raw_mod:?} missing lora_A / lora_down"))
-        })?;
-        let (up_shape, up) = p.up.ok_or_else(|| {
-            MinimaxH3Error::Config(format!("H3 adapter {name:?} module {raw_mod:?} missing lora_B / lora_up"))
-        })?;
-        if down_shape.len() != 2
-            || up_shape.len() != 2
-            || down_shape[0] == 0
-            || down_shape[0] != up_shape[1]
-        {
-            return Err(MinimaxH3Error::Config(format!(
-                "H3 adapter {name:?} module {raw_mod:?}: invalid 2D LoRA shapes down={down_shape:?} up={up_shape:?}"
-            )));
-        }
-        let (rank, in_f, out_f) = (down_shape[0], down_shape[1], up_shape[0]);
-        let dora_mag = match p.dora {
-            Some((m_shape, m_vals)) => {
-                let valid = (m_shape.len() == 1 && m_shape[0] == out_f)
-                    || (m_shape.len() == 2 && m_shape[0] == out_f && m_shape[1] == 1);
-                if !valid {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} module {raw_mod:?}: DoRA magnitude shape {m_shape:?} != out_features={out_f}"
-                    )));
-                }
-                Some(m_vals)
-            }
-            None => None,
-        };
-        let alpha = p.alpha.unwrap_or(rank as f32);
-
-        match p.mapping {
-            H3ModuleMapping::Direct(target) => {
-                layers.push(LoraLayerDelta::new(
-                    target, in_f, out_f, rank, alpha, down, up, dora_mag, p.format,
-                )?);
-            }
-            H3ModuleMapping::QkvSplit { to_q, to_k, to_v } => {
-                if !out_f.is_multiple_of(3) {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} fused qkv_proj {raw_mod:?} out_features={out_f} not divisible by 3"
-                    )));
-                }
-                let third = out_f / 3;
-                let up_chunk = third.checked_mul(rank).ok_or_else(|| {
-                    MinimaxH3Error::Config(format!("H3 adapter {name:?} qkv {raw_mod:?} size overflow"))
-                })?;
-                for (idx, target) in [to_q, to_k, to_v].into_iter().enumerate() {
-                    let up_slice = up[idx * up_chunk..(idx + 1) * up_chunk].to_vec();
-                    let mag_slice = dora_mag
-                        .as_ref()
-                        .map(|m| m[idx * third..(idx + 1) * third].to_vec());
-                    layers.push(LoraLayerDelta::new(
-                        target,
-                        in_f,
-                        third,
-                        rank,
-                        alpha,
-                        down.clone(),
-                        up_slice,
-                        mag_slice,
-                        p.format,
-                    )?);
-                }
-            }
-            H3ModuleMapping::SwiGluHalfSwap(target) => {
-                if !out_f.is_multiple_of(2) {
-                    return Err(MinimaxH3Error::Config(format!(
-                        "H3 adapter {name:?} mlp.fc1 {raw_mod:?} out_features={out_f} must be even"
-                    )));
-                }
-                let swapped_up = swap_halves(&up);
-                let swapped_mag = dora_mag.map(|m| swap_halves(&m));
-                layers.push(LoraLayerDelta::new(
-                    target,
-                    in_f,
-                    out_f,
-                    rank,
-                    alpha,
-                    down,
-                    swapped_up,
-                    swapped_mag,
-                    p.format,
-                )?);
-            }
-            H3ModuleMapping::AdalnCurve { .. } => unreachable!(),
-        }
-    }
-
-    let adapter = LoraAdapter::from_layers(name.clone(), overall_format, strength, layers);
-    Ok(H3LoadedAdapter {
-        name,
-        kind,
-        strength,
-        adapter,
-        lokr_layers,
-        adaln_curves,
-    })
+    load_h3_adapter_from_checkpoint_inner(name.into(), kind, checkpoint, None, strength, None, label)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use strassen_model::encode_f32_safetensors;
 
+    use super::*;
+
     #[test]
-    fn safetensors_archive_loader_remaps_qkv_swiglu_lokr_and_curve() {
+    fn safetensors_loader_remaps_qkv_swiglu_kohya_and_audio_keys() {
         let down_qkv = [1.0f32, 2.0, 3.0, 4.0]; // [rank=2, in=2]
         let up_qkv = [
             1.0f32, 0.0, 2.0, 0.0, // Q rows
@@ -1326,8 +1114,6 @@ mod tests {
         ]; // [out=6, rank=2]
         let down_fc1 = [1.0f32, 1.0]; // [rank=1, in=2]
         let up_fc1 = [10.0f32, 20.0, 30.0, 40.0]; // [out=4, rank=1] -> swapped [30, 40, 10, 20]
-        let w1 = [1.0f32, 2.0, 3.0, 4.0];
-        let w2 = [0.5f32, 1.0, 1.5, 2.0];
         let bytes = encode_f32_safetensors(
             &BTreeMap::new(),
             &[
@@ -1335,15 +1121,18 @@ mod tests {
                 ("diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight", &[6, 2][..], &up_qkv[..]),
                 ("diffusion_model.blocks.0.mlp.fc1.lora_A.weight", &[1, 2][..], &down_fc1[..]),
                 ("diffusion_model.blocks.0.mlp.fc1.lora_B.weight", &[4, 1][..], &up_fc1[..]),
-                ("diffusion_model.blocks.1.mlp.fc2.lokr_w1.weight", &[2, 2][..], &w1[..]),
-                ("diffusion_model.blocks.1.mlp.fc2.lokr_w2.weight", &[2, 2][..], &w2[..]),
+                ("lora_unet_blocks_1_mlp_fc2.lora_down.weight", &[1, 2][..], &down_fc1[..]),
+                ("lora_unet_blocks_1_mlp_fc2.lora_up.weight", &[2, 1][..], &[7.0f32, 8.0][..]),
+                ("lora_unet_audio_patch_proj.lora_down.weight", &[1, 2][..], &down_fc1[..]),
+                ("lora_unet_audio_patch_proj.lora_up.weight", &[2, 1][..], &[9.0f32, 10.0][..]),
+                ("diffusion_model.video_patch_proj.lora_A.weight", &[1, 2][..], &down_fc1[..]),
+                ("diffusion_model.video_patch_proj.lora_B.weight", &[2, 1][..], &[11.0f32, 12.0][..]),
+                ("lora_unet_final_layer_video_out.lora_down.weight", &[1, 2][..], &down_fc1[..]),
+                ("lora_unet_final_layer_video_out.lora_up.weight", &[2, 1][..], &[13.0f32, 14.0][..]),
             ],
             1 << 20,
         )
         .unwrap();
-
-        let parsed = ParsedSafetensors::parse("test", &bytes).unwrap();
-        assert!(parsed.entries.contains_key("diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight"));
 
         let loaded = load_h3_adapter_safetensors("test", H3AdapterKind::User, &bytes, 1.0).unwrap();
         assert_eq!(loaded.adapter.get("transformer_blocks.0.attn.to_q").unwrap().up, vec![1.0, 0.0, 2.0, 0.0]);
@@ -1353,14 +1142,150 @@ mod tests {
             loaded.adapter.get("transformer_blocks.0.ff.net.0.proj").unwrap().up,
             vec![30.0, 40.0, 10.0, 20.0]
         );
-        let lokr = &loaded.lokr_layers["transformer_blocks.1.ff.net.2"][0];
-        assert_eq!((lokr.out_features().unwrap(), lokr.in_features().unwrap()), (4, 4));
+        assert_eq!(loaded.adapter.get("transformer_blocks.1.ff.net.2").unwrap().up, vec![7.0, 8.0]);
+        assert_eq!(loaded.adapter.get("audio_proj_in").unwrap().up, vec![9.0, 10.0]);
+        assert_eq!(loaded.adapter.get("proj_in").unwrap().up, vec![11.0, 12.0]);
+        assert_eq!(loaded.adapter.get("proj_out").unwrap().up, vec![13.0, 14.0]);
+        assert_eq!(
+            remap_h3_module_path("token_refiner.blocks.0.attn.out_proj"),
+            LoraRowTransform::Direct("token_refiner.refiner_blocks.0.attn.to_out.0".into())
+        );
+        assert_eq!(
+            remap_h3_module_path("final_layer.audio_out"),
+            LoraRowTransform::Direct("audio_proj_out".into())
+        );
+    }
+
+    #[test]
+    fn adaln_proj_linear_maps_to_curve_with_shared_or_underscored_table_and_lokr_fails_loudly() {
+        let table = [1.0f32, 0.0, 0.0, 1.0]; // [points=2, curve_dim=2]
+        let curve_a = [1.0f32, 2.0]; // [rank=1, curve_dim=2]
+        let curve_b: Vec<f32> = (1..=36).map(|i| i as f32 * 0.5).collect(); // [18*hidden(2)=36, rank=1]
+        let bytes = encode_f32_safetensors(
+            &BTreeMap::new(),
+            &[
+                ("adaln_t_table", &[2, 2][..], &table[..]),
+                (
+                    "diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight",
+                    &[1, 2][..],
+                    &curve_a[..],
+                ),
+                (
+                    "diffusion_model.blocks.0.adaln_proj.linear.lora_B.weight",
+                    &[36, 1][..],
+                    &curve_b[..],
+                ),
+                // Kohya underscored `adaln_proj_linear` + per-module `.table`
+                ("lora_unet_blocks_1_adaln_proj_linear.table", &[2, 2][..], &table[..]),
+                (
+                    "lora_unet_blocks_1_adaln_proj_linear.lora_down.weight",
+                    &[1, 2][..],
+                    &curve_a[..],
+                ),
+                (
+                    "lora_unet_blocks_1_adaln_proj_linear.lora_up.weight",
+                    &[36, 1][..],
+                    &curve_b[..],
+                ),
+                // Slotted PEFT curve adapter + unslotted per-module `.table` (must not conflict on `adapter_slot`)
+                ("diffusion_model.blocks.3.adaln_proj.linear.table", &[2, 2][..], &table[..]),
+                (
+                    "diffusion_model.blocks.3.adaln_proj.linear.lora_A.default.weight",
+                    &[1, 2][..],
+                    &curve_a[..],
+                ),
+                (
+                    "diffusion_model.blocks.3.adaln_proj.linear.lora_B.default.weight",
+                    &[36, 1][..],
+                    &curve_b[..],
+                ),
+                // Canonical `h3.lora.json` `.adaln_curve` + explicit `.curve_A`/`.curve_B`
+                ("transformer_blocks.4.adaln_curve.table", &[2, 2][..], &table[..]),
+                ("transformer_blocks.4.adaln_curve.curve_A.weight", &[1, 2][..], &curve_a[..]),
+                ("transformer_blocks.4.adaln_curve.curve_B.weight", &[36, 1][..], &curve_b[..]),
+            ],
+            1 << 20,
+        )
+        .unwrap();
+
+        // Baked pruned AdaLN table keys must NOT match as adapter or curve keys!
+        assert!(parse_h3_adapter_key("transformer_blocks.0.adaln_proj.table").is_none());
+        assert!(!is_h3_curve_tensor_key("transformer_blocks.0.adaln_proj.table"));
+        assert!(is_h3_curve_tensor_key("lora_unet_blocks_1_adaln_proj_linear.table"));
+
+        let loaded = load_h3_adapter_safetensors("curves", H3AdapterKind::User, &bytes, 0.5).unwrap();
+        assert!(
+            loaded.adapter.is_empty(),
+            "curve targets must not be routed as dead linear LoRA layers"
+        );
+        assert_eq!(
+            loaded.adaln_curves.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([0, 1, 3, 4])
+        );
+
+        // `into_lora_set()` must refuse to silently drop active AdaLN curves.
+        let mut stack_drop = H3AdapterStack::new();
+        stack_drop.push(loaded.clone());
+        assert!(stack_drop.has_adaln_curves());
+        let err = stack_drop.into_lora_set().unwrap_err();
+        assert!(err.to_string().contains("refuses to drop"), "got {err}");
+
+        // `into_parts()` retains AdaLN curve deltas without polluting `LoraSet` with an empty shell.
+        let mut stack_keep = H3AdapterStack::new();
+        stack_keep.push(loaded.clone());
+        let parts = stack_keep.into_parts();
+        assert!(parts.lora_set.is_empty());
+        assert!(parts.has_adaln_curves());
+        assert_eq!(parts.adaln_curves.block_indices(), BTreeSet::from([0, 1, 3, 4]));
+        assert_eq!(parts.adaln_curves.targets_for("curves"), (4, Some(0.5)));
+        let d0 = parts.adaln_curves.eval_delta(0, 0.0, 0).unwrap().unwrap();
+        assert_eq!(d0.len(), 12);
+        assert!((d0[0] - 0.25).abs() < 1e-6);
+        assert!((d0[11] - 3.0).abs() < 1e-6);
+
+        // Zero-strength entries are inactive and do not trip `into_lora_set()`.
+        let mut zero_loaded = loaded;
+        zero_loaded.strength = 0.0;
+        zero_loaded.adapter.strength = 0.0;
+        let mut stack_zero = H3AdapterStack::new();
+        stack_zero.push(zero_loaded);
+        assert!(!stack_zero.has_adaln_curves());
+        assert!(stack_zero.into_lora_set().is_ok());
+
+        // LoKr adapters must fail loudly with `Error::Unsupported` (never silently dropped).
+        let lokr_bytes = encode_f32_safetensors(
+            &BTreeMap::new(),
+            &[
+                (
+                    "diffusion_model.blocks.2.mlp.fc2.lokr_w1.weight",
+                    &[2, 2][..],
+                    &[1.0f32, 0.0, 0.0, 1.0][..],
+                ),
+                (
+                    "diffusion_model.blocks.2.mlp.fc2.lokr_w2.weight",
+                    &[2, 2][..],
+                    &[2.0f32, 0.0, 0.0, 2.0][..],
+                ),
+            ],
+            1 << 20,
+        )
+        .unwrap();
+        assert!(parse_h3_adapter_key("diffusion_model.blocks.2.mlp.fc2.lokr_w1.weight").is_some());
+        let lokr_err =
+            load_h3_adapter_safetensors("lokr_bad", H3AdapterKind::User, &lokr_bytes, 1.0)
+                .unwrap_err();
+        assert!(
+            matches!(lokr_err, MinimaxH3Error::Strassen(strassen::Error::Unsupported(_)))
+                && lokr_err.to_string().contains("LoKr"),
+            "expected Unsupported LoKr error, got {lokr_err:?}"
+        );
     }
 
     #[test]
     fn plate_modes_and_exact_case_triggers() {
         assert_eq!(plate_mode_registry().len(), 5);
         assert_eq!(PlateMode::parse("body-swap").unwrap(), PlateMode::CharacterSwap);
+        assert_eq!(Orb360Spec::default().trigger, H3_ORB360_TRIGGER);
         assert_eq!(inject_plate_trigger("snow falls", PlateMode::VfxEdit), "vfx_edit: snow falls");
         assert_eq!(
             inject_plate_trigger("vfx_edit: snow falls", PlateMode::VfxEdit),

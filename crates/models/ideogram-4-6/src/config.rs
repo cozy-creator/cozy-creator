@@ -1,24 +1,19 @@
 //! Ideogram 4.6 dev (`ideogram-ai/Ideogram-4.6-dev`) configuration, hardcoded `(ph, pw, C=32)`
 //! `LATENT_SHIFT`/`LATENT_SCALE` tables, `V4_6_TURBO_12` logit-normal Euler schedule,
-//! checkpoint inspection, 529-tensor (Diffusers split) / 461-tensor (Comfy fused) manifest
-//! verification, quantization lane helpers, and [`DitArchitecture`] implementation.
+//! native 4×4 reference sizing (`32 px` stride up to 16 MP), and `cozytensors/2` config parsing.
+
+#![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::{Error, Result};
-use strassen_components::manifest::ComponentInspector;
-use tensorfs::format::Component;
-
-use crate::dit::derive_manifest_from_author_forward;
+use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+use tensorfs::format::{COZY_ARCH_IDEOGRAM_4_6_DIT, Component, Header};
 
 /// Canonical tensor count of `Ideogram46Transformer2DModel` (Diffusers split Q/K/V/O layout).
 pub const IDEOGRAM46_EXPECTED_TRANSFORMER_TENSORS: usize = 529;
 
 /// Canonical tensor count of `Ideogram4_6Transformer` (Comfy / native fused QKV + O layout).
 pub const IDEOGRAM46_EXPECTED_TRANSFORMER_FUSED_TENSORS: usize = 461;
-
-/// Canonical tensor count of the shared `AutoencoderKLFlux2` VAE (`ideogram-4-6.json`).
-pub const IDEOGRAM46_EXPECTED_VAE_TENSORS: usize = 251;
 
 /// Transformer hidden dimension (`18 * 256 = 4608`).
 pub const IDEOGRAM46_EMB_DIM: usize = 4608;
@@ -62,8 +57,8 @@ pub const IDEOGRAM46_REF_PIXEL_STRIDE: u32 = 32;
 /// Qwen3-VL-8B-Instruct per-layer hidden width (`4096`).
 pub const IDEOGRAM46_LLM_LAYER_DIM: usize = 4096;
 
-/// Exact 13 0-based Qwen3-VL-8B-Instruct decoder layer output indices (`l_out-{idx}`,
-/// before final norm) extracted and interleaved via `HiddenStatePacking::GemmaInterleaved`.
+/// Exact 13 0-based Qwen3-VL-8B-Instruct decoder layer output indices (`Tap::BlockOut(idx)`,
+/// before final norm) extracted and interleaved via `LayerPack::Interleaved` (`(S, D, L) -> (S, D*L)`).
 pub const IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS: [usize; 13] =
     [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
 
@@ -93,29 +88,20 @@ pub const IDEOGRAM46_LLM_NORM_EPS: f32 = 1e-6;
 /// `final_layer` non-affine LayerNorm epsilon (`1e-6`).
 pub const IDEOGRAM46_FINAL_NORM_EPS: f32 = 1e-6;
 
-/// Indicator value for sequence padding slots (`-1`).
-pub const SEQUENCE_PADDING_INDICATOR: i64 = -1;
-
-/// Indicator value for output image (noise/velocity) token slots (`2`).
-pub const OUTPUT_IMAGE_INDICATOR: i64 = 2;
-
-/// Indicator value for Qwen3-VL text token slots (`3`).
-pub const LLM_TOKEN_INDICATOR: i64 = 3;
-
-/// Indicator value for 4×4 reference image latent token slots (`5`).
-pub const INPUT_IMAGE_LATENT_INDICATOR: i64 = 5;
-
-/// Minimum supported image side (`256px`).
+/// Minimum supported output image side (`256px`).
 pub const IDEOGRAM46_MIN_IMAGE_SIDE: u32 = 256;
 
-/// Maximum supported image side (`8192px`).
+/// Maximum supported output image side (`8192px`).
 pub const IDEOGRAM46_MAX_IMAGE_SIDE: u32 = 8192;
 
-/// Maximum supported output image pixel area (`4096 * 4096`).
+/// Maximum supported output image pixel area (`4096 * 4096` = 16 MiP).
 pub const IDEOGRAM46_MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
 
 /// Maximum supported aspect ratio (`6:1`).
 pub const IDEOGRAM46_MAX_ASPECT_RATIO: f64 = 6.0;
+
+/// Default output area in binary megapixels (`1024²`) for Ideogram 4.6 (4 MP default).
+pub const IDEOGRAM46_DEFAULT_MEGAPIXELS: f64 = DEFAULT_IMAGE_MEGAPIXELS;
 
 /// Maximum text prompt tokens (`2048`).
 pub const IDEOGRAM46_MAX_TEXT_TOKENS: usize = 2048;
@@ -123,11 +109,14 @@ pub const IDEOGRAM46_MAX_TEXT_TOKENS: usize = 2048;
 /// Maximum total reference image tokens across all references (`20480`).
 pub const IDEOGRAM46_MAX_REFERENCE_TOKENS: usize = 20480;
 
-/// Maximum pixel area per reference image before downscaling (`4096 * 4096`).
+/// Maximum pixel area per reference image before downscaling (`4096 * 4096` = 16 MiP).
 pub const IDEOGRAM46_MAX_REFERENCE_PIXELS: u64 = 4096 * 4096;
 
 /// `V4_6_TURBO_12` default step count (`12`, CFG-free single pass per step).
 pub const IDEOGRAM46_DEFAULT_STEPS: usize = 12;
+
+/// Maximum user-specified denoising step count (`128`).
+pub const IDEOGRAM46_MAX_STEPS: usize = 128;
 
 /// `V4_6_TURBO_12` default base mean `mu = 1.25`.
 pub const IDEOGRAM46_DEFAULT_MU: f64 = 1.25;
@@ -204,6 +193,62 @@ pub fn ideogram46_format_prompt(prompt: &str, has_references: bool) -> String {
     }
 }
 
+/// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
+/// on Ideogram 4.6's 16-pixel stride (`IDEOGRAM46_PIXEL_STRIDE`), within `256..=8192` px sides,
+/// `<= 16 MiP` (`IDEOGRAM46_MAX_IMAGE_PIXELS`), and `<= 6:1` aspect ratio
+/// (`IDEOGRAM46_MAX_ASPECT_RATIO`).
+pub fn resolve_ideogram_4_6_size(
+    aspect_w: u32,
+    aspect_h: u32,
+    target_megapixels: f64,
+) -> std::result::Result<(u32, u32), String> {
+    const MIN_SIDE: u32 = IDEOGRAM46_MIN_IMAGE_SIDE;
+    const MAX_SIDE: u32 = IDEOGRAM46_MAX_IMAGE_SIDE;
+    const GRID: u32 = IDEOGRAM46_PIXEL_STRIDE;
+    const MIN_PIXELS: u64 = (MIN_SIDE as u64) * (MIN_SIDE as u64);
+    const MAX_PIXELS: u64 = IDEOGRAM46_MAX_IMAGE_PIXELS;
+    const MAX_RATIO: f64 = IDEOGRAM46_MAX_ASPECT_RATIO;
+
+    if aspect_w == 0 || aspect_h == 0 {
+        return Err(format!(
+            "Ideogram 4.6 aspect dimensions must be non-zero, got {aspect_w}x{aspect_h}"
+        ));
+    }
+    if !target_megapixels.is_finite() || target_megapixels <= 0.0 {
+        return Err(format!(
+            "Ideogram 4.6 `megapixels` ({target_megapixels}) must be finite and positive"
+        ));
+    }
+    let ratio = (f64::from(aspect_w) / f64::from(aspect_h)).clamp(1.0 / MAX_RATIO, MAX_RATIO);
+    let area =
+        (target_megapixels * (1u64 << 20) as f64).clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
+    let snap = |v: f64| -> u32 {
+        let clamped = v.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
+        (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(MIN_SIDE, MAX_SIDE)
+    };
+    let mut w = snap((area * ratio).sqrt());
+    let mut h = snap((area / ratio).sqrt());
+    while u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if w >= h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    while f64::from(w.max(h)) > MAX_RATIO * f64::from(w.min(h)) {
+        if w > h && w > MIN_SIDE {
+            w -= GRID;
+        } else if h > w && h > MIN_SIDE {
+            h -= GRID;
+        } else {
+            break;
+        }
+    }
+    Ok((w, h))
+}
+
 /// Validate `(width, height)` against Ideogram 4.6's supported size bounds.
 pub fn check_image_size(name: &str, width: u32, height: u32) -> Result<()> {
     let min_side = width.min(height);
@@ -224,14 +269,57 @@ pub fn check_image_size(name: &str, width: u32, height: u32) -> Result<()> {
 }
 
 /// Snap a reference image `(width, height)` to multiples of `32` (`ae_scale_factor * ref_patch_size`)
-/// and cap pixel area to `IDEOGRAM46_MAX_REFERENCE_PIXELS` (`4096 * 4096`), matching
-/// `pipeline_ideogram4_6.py::_snap_reference_size`.
+/// while guaranteeing Ideogram 4.6's supported image bounds (`256..=8192` px sides,
+/// `<= 16 MiP` `IDEOGRAM46_MAX_REFERENCE_PIXELS`, and aspect ratio `<= 6:1`).
+///
+/// - For normal references (`min_side >= 256`), preserves upstream
+///   `pipeline_ideogram4_6.py::_snap_reference_size` floor snapping and clamps any floor-induced
+///   aspect drift (e.g. `272x1600 -> 256x1536`, exact `6:1`) back inside `<= 6:1`.
+/// - For tiny or narrow Workflow (2) overlap crops (`min_side < 256`), proportionally scales the
+///   short edge up to `256` before capping area and aspect ratio so cover-crop resize stays
+///   distortion-free and always passes [`check_image_size`].
 pub fn snap_reference_size(width: u32, height: u32) -> (u32, u32) {
-    let p = IDEOGRAM46_REF_PIXEL_STRIDE;
-    let pixels = (f64::from(width) * f64::from(height)).max(1.0);
-    let scale = (1.0_f64).min(((IDEOGRAM46_MAX_REFERENCE_PIXELS as f64) / pixels).sqrt());
-    let nw = (((f64::from(width) * scale) as u32) / p * p).max(p);
-    let nh = (((f64::from(height) * scale) as u32) / p * p).max(p);
+    const P: u32 = IDEOGRAM46_REF_PIXEL_STRIDE;
+    const MIN_SIDE: u32 = IDEOGRAM46_MIN_IMAGE_SIDE;
+    const MAX_SIDE: u32 = IDEOGRAM46_MAX_IMAGE_SIDE;
+    const MAX_PIXELS: u64 = IDEOGRAM46_MAX_REFERENCE_PIXELS;
+    const MAX_RATIO: f64 = IDEOGRAM46_MAX_ASPECT_RATIO;
+
+    if width == 0 || height == 0 {
+        return (MIN_SIDE, MIN_SIDE);
+    }
+    let (mut wf, mut hf) = (f64::from(width), f64::from(height));
+    let short = wf.min(hf);
+    if short < f64::from(MIN_SIDE) {
+        let up = f64::from(MIN_SIDE) / short;
+        wf *= up;
+        hf *= up;
+    }
+    let pixels = (wf * hf).max(1.0);
+    let scale = (1.0_f64)
+        .min(((MAX_PIXELS as f64) / pixels).sqrt())
+        .min(f64::from(MAX_SIDE) / wf.max(hf));
+    let mut nw = (((wf * scale) as u32) / P * P).clamp(MIN_SIDE, MAX_SIDE);
+    let mut nh = (((hf * scale) as u32) / P * P).clamp(MIN_SIDE, MAX_SIDE);
+
+    while u64::from(nw) * u64::from(nh) > MAX_PIXELS {
+        if nw >= nh && nw > MIN_SIDE {
+            nw -= P;
+        } else if nh > MIN_SIDE {
+            nh -= P;
+        } else {
+            break;
+        }
+    }
+    while f64::from(nw.max(nh)) > MAX_RATIO * f64::from(nw.min(nh)) {
+        if nw > nh && nw > MIN_SIDE {
+            nw -= P;
+        } else if nh > nw && nh > MIN_SIDE {
+            nh -= P;
+        } else {
+            break;
+        }
+    }
     (nw, nh)
 }
 
@@ -380,8 +468,6 @@ pub fn v4_6_turbo_12_timesteps(
 ) -> Vec<f32> {
     let steps = num_steps.max(1);
     let sched = LogitNormalSchedule::for_resolution(width, height, mu, std, alpha);
-    // `step_intervals = linspace(0.0, 1.0, steps + 1)` evaluated in reverse (`u = 1.0 -> 0.0`),
-    // matching `t_val = sched(intervals[i + 1])`, `s_val = sched(intervals[i])`.
     let mut ts = Vec::with_capacity(steps + 1);
     for k in 0..=steps {
         let interval_idx = steps - k;
@@ -403,7 +489,7 @@ pub enum Ideogram46Variant {
     Custom,
 }
 
-/// Complete architectural configuration for Ideogram 4.6 dev (`strassen::author::Net`).
+/// Complete architectural configuration for Ideogram 4.6 dev (`strassen::prelude::Ops`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ideogram46Config {
     pub variant: Ideogram46Variant,
@@ -461,6 +547,18 @@ impl Ideogram46Config {
         self.emb_dim / self.num_heads
     }
 
+    /// Canonical variant name for telemetry, warm caches, and `ResolvedCheckpoint`.
+    pub fn variant_name(&self) -> String {
+        match self.variant {
+            Ideogram46Variant::Dev => "ideogram-4-6-dev".to_owned(),
+            Ideogram46Variant::DevFused => "ideogram-4-6-dev-fused".to_owned(),
+            Ideogram46Variant::Custom => format!(
+                "ideogram-4-6-custom-{}d-{}l",
+                self.emb_dim, self.num_layers
+            ),
+        }
+    }
+
     /// Validate architectural invariants.
     pub fn validate(&self) -> Result<()> {
         if self.emb_dim == 0 || self.num_heads == 0 || !self.emb_dim.is_multiple_of(self.num_heads)
@@ -482,97 +580,156 @@ impl Ideogram46Config {
             || self.in_channels == 0
             || self.ref_in_channels == 0
             || self.llm_features_dim == 0
+            || !self.rope_theta.is_finite()
+            || self.rope_theta <= 0.0
+            || !self.norm_eps.is_finite()
+            || self.norm_eps <= 0.0
+            || !self.llm_norm_eps.is_finite()
+            || self.llm_norm_eps <= 0.0
+            || !self.final_norm_eps.is_finite()
+            || self.final_norm_eps <= 0.0
         {
             return Err(Error::Config(
-                "Ideogram46Config dimensions and num_layers must be positive".into(),
+                "Ideogram46Config dimensions, epsilons, rope_theta, and num_layers must be positive and finite".into(),
             ));
         }
         Ok(())
     }
 
-    /// Infer [`Ideogram46Config`] from a TensorFS `"transformer"` [`Component`], supporting both
-    /// 529-tensor Diffusers split (`to_q/k/v/to_out.0`) and 461-tensor Comfy fused (`qkv/o`).
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let insp = ComponentInspector::new(component);
-        let mut cfg = Self::dev();
-
-        if let Some((out_d, in_d)) = insp.shape_2d("input_proj.weight") {
-            cfg.emb_dim = out_d;
-            cfg.in_channels = in_d;
-        }
-        if let Some((_, ref_in)) = insp.shape_2d("ref_latent_proj.weight") {
-            cfg.ref_in_channels = ref_in;
-        }
-        if let Some((_, llm_in)) = insp.shape_2d("llm_cond_proj.weight") {
-            cfg.llm_features_dim = llm_in;
-        }
-        if let Some((adaln_d, _)) = insp.shape_2d("adaln_proj.weight") {
-            cfg.adaln_dim = adaln_d;
-        }
-        if let Some((ff_d, _)) = insp.shape_2d("layers.0.feed_forward.w1.weight") {
-            cfg.intermediate_size = ff_d;
-        }
-        if let Some(hd) = insp.shape_1d("layers.0.attention.norm_q.weight")
-            && hd > 0
-            && cfg.emb_dim.is_multiple_of(hd)
-        {
-            cfg.num_heads = cfg.emb_dim / hd;
-        }
-        if let Some(layer_count) = insp.count_indexed_prefix("layers.")
-            && layer_count > 0
-        {
-            cfg.num_layers = layer_count;
-        }
-        cfg.fused_qkv = insp.tensor_shape("layers.0.attention.qkv.weight").is_some();
-
-        if let Some(theta) = insp.get_f64("rope_theta") {
-            cfg.rope_theta = theta;
-        }
-        if let Some(eps) = insp.get_f64("norm_eps") {
-            cfg.norm_eps = eps as f32;
-        }
-
-        let is_canonical = cfg.emb_dim == IDEOGRAM46_EMB_DIM
-            && cfg.num_layers == IDEOGRAM46_NUM_LAYERS
-            && cfg.num_heads == IDEOGRAM46_NUM_HEADS
-            && cfg.intermediate_size == IDEOGRAM46_INTERMEDIATE_SIZE
-            && cfg.adaln_dim == IDEOGRAM46_ADALN_DIM
-            && cfg.in_channels == IDEOGRAM46_IN_CHANNELS
-            && cfg.ref_in_channels == IDEOGRAM46_REF_IN_CHANNELS
-            && cfg.llm_features_dim == IDEOGRAM46_LLM_FEATURES_DIM;
-        cfg.variant = if !is_canonical {
+    fn classify_variant(&mut self) {
+        let is_canonical = self.emb_dim == IDEOGRAM46_EMB_DIM
+            && self.num_layers == IDEOGRAM46_NUM_LAYERS
+            && self.num_heads == IDEOGRAM46_NUM_HEADS
+            && self.intermediate_size == IDEOGRAM46_INTERMEDIATE_SIZE
+            && self.adaln_dim == IDEOGRAM46_ADALN_DIM
+            && self.in_channels == IDEOGRAM46_IN_CHANNELS
+            && self.ref_in_channels == IDEOGRAM46_REF_IN_CHANNELS
+            && self.llm_features_dim == IDEOGRAM46_LLM_FEATURES_DIM;
+        self.variant = if !is_canonical {
             Ideogram46Variant::Custom
-        } else if cfg.fused_qkv {
+        } else if self.fused_qkv {
             Ideogram46Variant::DevFused
         } else {
             Ideogram46Variant::Dev
         };
+    }
 
+    /// Parse and validate [`Ideogram46Config`] directly from a `cozytensors/2` `"transformer"`
+    /// component's typed `config` JSON (supporting both upstream Diffusers `config.json` keys
+    /// `num_attention_heads`/`attention_head_dim` and canonical serialized [`Ideogram46Config`]).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let json: serde_json::Value = component.config_as().map_err(|e| {
+            Error::Config(format!(
+                "invalid Ideogram46Config JSON in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
+        let mut cfg = Self::dev();
+
+        if let Some(v) = json
+            .get("num_heads")
+            .or_else(|| json.get("num_attention_heads"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.num_heads = v as usize;
+        }
+        if let Some(v) = json.get("emb_dim").and_then(serde_json::Value::as_u64) {
+            cfg.emb_dim = v as usize;
+        } else if let Some(hd) = json
+            .get("attention_head_dim")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.emb_dim = cfg.num_heads.saturating_mul(hd as usize);
+        }
+        if let Some(v) = json.get("num_layers").and_then(serde_json::Value::as_u64) {
+            cfg.num_layers = v as usize;
+        }
+        if let Some(v) = json
+            .get("intermediate_size")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.intermediate_size = v as usize;
+        }
+        if let Some(v) = json.get("adaln_dim").and_then(serde_json::Value::as_u64) {
+            cfg.adaln_dim = v as usize;
+        }
+        if let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64) {
+            cfg.in_channels = v as usize;
+        }
+        if let Some(v) = json
+            .get("ref_in_channels")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.ref_in_channels = v as usize;
+        }
+        if let Some(v) = json
+            .get("llm_features_dim")
+            .and_then(serde_json::Value::as_u64)
+        {
+            cfg.llm_features_dim = v as usize;
+        }
+        if let Some(v) = json.get("rope_theta").and_then(serde_json::Value::as_f64) {
+            cfg.rope_theta = v;
+        }
+        if let Some(arr) = json
+            .get("mrope_section")
+            .and_then(serde_json::Value::as_array)
+            && arr.len() == 3
+            && let (Some(t), Some(h), Some(w)) = (arr[0].as_u64(), arr[1].as_u64(), arr[2].as_u64())
+        {
+            cfg.mrope_section = [t as usize, h as usize, w as usize];
+        }
+        if let Some(v) = json.get("norm_eps").and_then(serde_json::Value::as_f64) {
+            cfg.norm_eps = v as f32;
+        }
+        if let Some(v) = json.get("llm_norm_eps").and_then(serde_json::Value::as_f64) {
+            cfg.llm_norm_eps = v as f32;
+        }
+        if let Some(v) = json
+            .get("final_norm_eps")
+            .and_then(serde_json::Value::as_f64)
+        {
+            cfg.final_norm_eps = v as f32;
+        }
+
+        cfg.fused_qkv = if let Some(v) = json.get("fused_qkv").and_then(serde_json::Value::as_bool) {
+            v
+        } else if json
+            .get("_class_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(component.class.name.as_str())
+            == "Ideogram4_6Transformer"
+        {
+            true
+        } else {
+            component
+                .tensors
+                .iter()
+                .any(|t| t.key == "layers.0.attention.qkv.weight")
+        };
+
+        cfg.classify_variant();
         cfg.validate()?;
         Ok(cfg)
     }
-}
 
-/// Structural heuristic identifying an Ideogram 4.6 dev transformer component (split or fused).
-///
-/// Requires `ref_latent_proj.weight` + `reference_latent_indicator.weight` so Ideogram 4.6 never
-/// collides with Ideogram 4 (which lacks reference conditioning tensors).
-pub fn looks_like_ideogram46_component(component: &Component) -> bool {
-    if matches!(
-        component.class.name.as_str(),
-        "Ideogram46Transformer2DModel" | "Ideogram4_6Transformer"
-    ) {
-        return true;
+    /// Validate a `cozytensors/2` header's `arch` tag (`cozy.ideogram_4_6.dit/1`) and parse
+    /// [`Ideogram46Config`] from `component_name`.
+    pub fn from_v2_header(header: &Header, component_name: &str) -> Result<Self> {
+        strassen_model::component_config_of_arch(
+            header,
+            component_name,
+            COZY_ARCH_IDEOGRAM_4_6_DIT,
+            Self::from_config,
+        )
     }
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
-    has("ref_latent_proj.weight")
-        && has("reference_latent_indicator.weight")
-        && has("embed_image_indicator.weight")
-        && has("llm_cond_proj.weight")
-        && has("final_layer.adaln_modulation.weight")
 }
 
 /// Whether an Ideogram 4.6 transformer tensor key is a quantizable block linear weight.
+///
+/// Attention and SwiGLU FFN projections quantize cleanly; AdaLN modulations, embedders,
+/// `llm_cond_proj`, norms, indicators, and `final_layer` stay BF16.
+#[cfg(test)]
 pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
     key.starts_with("layers.")
         && (key.ends_with(".attention.to_q.weight")
@@ -584,135 +741,4 @@ pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
             || key.ends_with(".feed_forward.w1.weight")
             || key.ends_with(".feed_forward.w2.weight")
             || key.ends_with(".feed_forward.w3.weight"))
-}
-
-/// Verify bijective tensor-key + shape equality between `model.expected_tensors()` and the
-/// canonical 529-tensor `"transformer"` definition in `crates/tensorfs-tools/families/ideogram-4-6.json`.
-pub fn verify_manifest_bijection(
-    model: &Ideogram46Model,
-    family_json: &str,
-) -> std::result::Result<usize, String> {
-    let manifest_map =
-        strassen::weights::parse_family_component_keys(family_json, "transformer")
-            .map_err(|e| e.to_string())?;
-    strassen::weights::verify_manifest_bijection(
-        "ideogram-4-6 canonical",
-        &model.expected_tensors(),
-        manifest_map.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// Verify bijective tensor-key + shape equality between a fused `Ideogram46Model::dev_fused()`
-/// and the 461-tensor `"fused"` form in `crates/tensorfs-tools/families/ideogram-4-6.json`.
-pub fn verify_manifest_bijection_fused(
-    model: &Ideogram46Model,
-    family_json: &str,
-) -> std::result::Result<usize, String> {
-    let mut manifest_map =
-        strassen::weights::parse_family_component_keys(family_json, "transformer")
-            .map_err(|e| e.to_string())?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(family_json).map_err(|e| format!("parse ideogram-4-6.json: {e}"))?;
-    let fused = parsed
-        .get("forms")
-        .and_then(|f| f.get("fused"))
-        .ok_or_else(|| "ideogram-4-6.json missing forms.fused".to_owned())?;
-    if let Some(drops) = fused.get("drop").and_then(serde_json::Value::as_array) {
-        let suffixes: Vec<&str> = drops
-            .iter()
-            .filter_map(|v| v.as_str()?.strip_prefix("layers.*"))
-            .collect();
-        manifest_map.retain(|k, _| {
-            !(k.starts_with("layers.") && suffixes.iter().any(|s| k.ends_with(s)))
-        });
-    }
-    if let Some(adds) = fused.get("add").and_then(serde_json::Value::as_array) {
-        for entry in adds {
-            let arr = entry
-                .as_array()
-                .filter(|a| a.len() == 2)
-                .ok_or_else(|| "invalid forms.fused.add entry".to_owned())?;
-            let key = arr[0]
-                .as_str()
-                .ok_or_else(|| "non-string add key".to_owned())?
-                .to_owned();
-            let shape: Vec<u64> = arr[1]
-                .as_array()
-                .ok_or_else(|| format!("non-array add shape for {key}"))?
-                .iter()
-                .map(|v| v.as_u64().ok_or_else(|| format!("non-u64 add dim for {key}")))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            manifest_map.insert(key, shape);
-        }
-    }
-
-    strassen::weights::verify_manifest_bijection(
-        "ideogram-4-6 fused",
-        &model.expected_tensors(),
-        manifest_map.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// [`DitArchitecture`] implementation for Ideogram 4.6 dev (`ModelFamily::Ideogram46`).
-#[derive(Debug, Clone)]
-pub struct Ideogram46Model {
-    pub config: Ideogram46Config,
-}
-
-impl Ideogram46Model {
-    pub fn new(config: Ideogram46Config) -> Result<Self> {
-        config.validate()?;
-        Ok(Self { config })
-    }
-
-    pub fn dev() -> Self {
-        Self {
-            config: Ideogram46Config::dev(),
-        }
-    }
-
-    pub fn dev_fused() -> Self {
-        Self {
-            config: Ideogram46Config::dev_fused(),
-        }
-    }
-
-    pub fn from_component(component: &Component) -> Result<Self> {
-        Self::new(Ideogram46Config::from_component(component)?)
-    }
-}
-
-impl DitArchitecture for Ideogram46Model {
-    fn family(&self) -> &'static str {
-        "ideogram-4-6"
-    }
-
-    fn variant_name(&self) -> String {
-        match self.config.variant {
-            Ideogram46Variant::Dev => "ideogram-4-6-dev".to_owned(),
-            Ideogram46Variant::DevFused => "ideogram-4-6-dev-fused".to_owned(),
-            Ideogram46Variant::Custom => format!(
-                "ideogram-4-6-custom-{}d-{}l",
-                self.config.emb_dim, self.config.num_layers
-            ),
-        }
-    }
-
-    fn component_name(&self) -> &'static str {
-        "transformer"
-    }
-
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        derive_manifest_from_author_forward(&self.config)
-            .expect("valid Ideogram46Config author manifest")
-            .0
-    }
-
-    fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        derive_manifest_from_author_forward(&self.config)
-            .expect("valid Ideogram46Config author manifest")
-            .1
-    }
 }

@@ -302,16 +302,6 @@ impl ResolutionTier {
     }
 }
 
-/// Orientation policy for [`fit_video_canvas`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CanvasOrientation {
-    /// Rotate 16:9 tier box to 9:16 for portrait sources when `aspect_ratio` is `None`,
-    /// and fit custom `W:H` canvases into the oriented tier box (RelayVSR).
-    AutoRotate,
-    /// Always fit inside the landscape 16:9 tier box (SeedVR2).
-    FixedLandscape,
-}
-
 #[inline]
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
@@ -366,12 +356,15 @@ pub fn parse_reduced_aspect_ratio(
 }
 
 /// Return `((fit_w, fit_h), (canvas_w, canvas_h))` with even H.264-safe dimensions.
+///
+/// Auto-rotates the 16:9 tier box to 9:16 for portrait sources (when `aspect_ratio` is `None`)
+/// or portrait target aspect ratios (`aw < ah`), and fits wide ratios inside the landscape tier
+/// box (e.g. at 1080p: `21:9` -> `1920×822`, `4:1` -> `1920×480`, `9:16` -> `1080×1920`).
 pub fn fit_video_canvas(
     width: usize,
     height: usize,
     tier: ResolutionTier,
     aspect_ratio: Option<(u32, u32)>,
-    orientation: CanvasOrientation,
 ) -> Result<((usize, usize), (usize, usize))> {
     if width == 0 || height == 0 {
         return Err(MediaError::Config(format!(
@@ -386,52 +379,67 @@ pub fn fit_video_canvas(
         )));
     }
 
-    let round_even = |v: f64| (2 * ((v / 2.0).round() as usize)).max(2);
     let base_canvas = tier.canvas();
-    match orientation {
-        CanvasOrientation::AutoRotate => match aspect_ratio {
-            None => {
-                let (box_w, box_h) = if width >= height {
-                    base_canvas
-                } else {
-                    (base_canvas.1, base_canvas.0)
-                };
-                let scale = (box_w as f64 / width as f64).min(box_h as f64 / height as f64);
-                let fitted = (round_even(width as f64 * scale), round_even(height as f64 * scale));
-                Ok((fitted, fitted))
-            }
-            Some((aw, ah)) => {
-                let (box_w, box_h) = if aw >= ah {
-                    base_canvas
-                } else {
-                    (base_canvas.1, base_canvas.0)
-                };
-                let c_scale = (box_w as f64 / f64::from(aw)).min(box_h as f64 / f64::from(ah));
-                let (cw, ch) = (
-                    round_even(f64::from(aw) * c_scale),
-                    round_even(f64::from(ah) * c_scale),
-                );
-                let scale = (cw as f64 / width as f64).min(ch as f64 / height as f64);
-                let fit_w = round_even(width as f64 * scale).min(cw);
-                let fit_h = round_even(height as f64 * scale).min(ch);
-                Ok(((fit_w, fit_h), (cw, ch)))
-            }
-        },
-        CanvasOrientation::FixedLandscape => {
-            let edge = tier.edge();
-            let canvas = match aspect_ratio {
-                None | Some((16, 9)) => base_canvas,
-                Some((aw, ah)) => (
-                    round_even((edge as f64) * f64::from(aw) / f64::from(ah)),
-                    (edge / 2).max(1) * 2,
-                ),
+    match aspect_ratio {
+        None => {
+            let (box_w, box_h) = if width >= height {
+                base_canvas
+            } else {
+                (base_canvas.1, base_canvas.0)
             };
-            let scale = (canvas.0 as f64 / width as f64).min(canvas.1 as f64 / height as f64);
+            let scale = (box_w as f64 / width as f64).min(box_h as f64 / height as f64);
             let fitted = (round_even(width as f64 * scale), round_even(height as f64 * scale));
-            let out_canvas = if aspect_ratio.is_none() { fitted } else { canvas };
-            Ok((fitted, out_canvas))
+            Ok((fitted, fitted))
+        }
+        Some((aw, ah)) => {
+            let (box_w, box_h) = if aw >= ah {
+                base_canvas
+            } else {
+                (base_canvas.1, base_canvas.0)
+            };
+            let c_scale = (box_w as f64 / f64::from(aw)).min(box_h as f64 / f64::from(ah));
+            let (cw, ch) = (
+                round_even(f64::from(aw) * c_scale),
+                round_even(f64::from(ah) * c_scale),
+            );
+            Ok((fit_inside(width, height, (cw, ch)), (cw, ch)))
         }
     }
+}
+
+/// The longest side that hardware decoders for H.264 take, by their makers' figures.
+const H264_LONGEST_SIDE: f64 = 4096.0;
+
+/// [`fit_video_canvas`] with SeedVR2's sizes: an `aspect_ratio` wider than 16:9 or taller than 9:16 keeps `tier`'s number of
+/// pixels, as upstream's `NaResize(mode="area")` does (at 1080p `21:9` -> `2200×942`, `4:1` -> `2880×720`), up to 4096 on the
+/// longer side (at 2160p `21:9` -> `4096×1756`).
+pub fn fit_video_canvas_by_area(
+    width: usize,
+    height: usize,
+    tier: ResolutionTier,
+    aspect_ratio: Option<(u32, u32)>,
+) -> Result<((usize, usize), (usize, usize))> {
+    let boxed = fit_video_canvas(width, height, tier, aspect_ratio)?;
+    let (tier_w, tier_h) = tier.canvas();
+    match aspect_ratio.map(|(aw, ah)| (f64::from(aw), f64::from(ah))) {
+        Some((aw, ah)) if aw.max(ah) / aw.min(ah) > tier_w as f64 / tier_h as f64 => {
+            let scale = ((tier_w * tier_h) as f64 / (aw * ah)).sqrt().min(H264_LONGEST_SIDE / aw.max(ah));
+            let canvas = (round_even(aw * scale), round_even(ah * scale));
+            Ok((fit_inside(width, height, canvas), canvas))
+        }
+        _ => Ok(boxed),
+    }
+}
+
+fn round_even(v: f64) -> usize {
+    (2 * ((v / 2.0).round() as usize)).max(2)
+}
+
+/// The largest even size of `width`:`height`'s shape inside `canvas`.
+fn fit_inside(width: usize, height: usize, canvas: (usize, usize)) -> (usize, usize) {
+    let scale = (canvas.0 as f64 / width as f64).min(canvas.1 as f64 / height as f64);
+    let side = |side: usize, limit: usize| round_even(side as f64 * scale).min(limit);
+    (side(width, canvas.0), side(height, canvas.1))
 }
 
 /// Output `(width, height)` preserving aspect ratio with short side at `resolution`'s edge,
@@ -515,36 +523,54 @@ mod tests {
         assert_eq!(ResolutionTier::R1440p.edge(), 1440);
         assert_eq!(ResolutionTier::R2160p.edge(), 2160);
 
-        // Video canvas fitting: both AutoRotate (RelayVSR) and FixedLandscape (SeedVR2).
-        for orient in [CanvasOrientation::AutoRotate, CanvasOrientation::FixedLandscape] {
-            assert_eq!(
-                fit_video_canvas(480, 270, ResolutionTier::R1080p, None, orient).unwrap(),
-                ((1920, 1080), (1920, 1080))
-            );
-            assert_eq!(
-                fit_video_canvas(480, 480, ResolutionTier::R1080p, Some((16, 9)), orient).unwrap(),
-                ((1080, 1080), (1920, 1080))
-            );
-            assert!(fit_video_canvas(0, 270, ResolutionTier::R1080p, None, orient).is_err());
-            assert!(fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((16, 0)), orient).is_err());
-        }
-        // Portrait source rotates box on AutoRotate, stays inside 1920x1080 on FixedLandscape.
+        // Video canvas fitting: auto-rotates 16:9 tier box to 9:16 for portrait sources/canvases,
+        // and keeps wide CinemaScope/panoramic aspect ratios bounded to the tier's long edge.
         assert_eq!(
-            fit_video_canvas(270, 480, ResolutionTier::R1080p, None, CanvasOrientation::AutoRotate).unwrap(),
+            fit_video_canvas(480, 270, ResolutionTier::R1080p, None).unwrap(),
+            ((1920, 1080), (1920, 1080))
+        );
+        assert_eq!(
+            fit_video_canvas(480, 480, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
+            ((1080, 1080), (1920, 1080))
+        );
+        assert!(fit_video_canvas(0, 270, ResolutionTier::R1080p, None).is_err());
+        assert!(fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((16, 0))).is_err());
+        // Portrait source rotates the tier box to 9:16.
+        assert_eq!(
+            fit_video_canvas(270, 480, ResolutionTier::R1080p, None).unwrap(),
             ((1080, 1920), (1080, 1920))
         );
+        // Custom portrait 9:16 canvas rotates the tier box to 9:16.
         assert_eq!(
-            fit_video_canvas(270, 480, ResolutionTier::R1080p, None, CanvasOrientation::FixedLandscape).unwrap(),
-            ((608, 1080), (608, 1080))
-        );
-        // Custom portrait 9:16 canvas rotates box on AutoRotate, fixes height=1080 on FixedLandscape.
-        assert_eq!(
-            fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((9, 16)), CanvasOrientation::AutoRotate).unwrap(),
+            fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((9, 16))).unwrap(),
             ((1080, 608), (1080, 1920))
         );
+        // Wide custom ratios stay bounded to the 1080p long edge (1920).
         assert_eq!(
-            fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((9, 16)), CanvasOrientation::FixedLandscape).unwrap(),
-            ((608, 342), (608, 1080))
+            fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((21, 9))).unwrap(),
+            ((1462, 822), (1920, 822))
         );
+        assert_eq!(
+            fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((4, 1))).unwrap(),
+            ((854, 480), (1920, 480))
+        );
+        // By area only what is wider or taller than the tier, and only where a ratio is asked for.
+        let (hd, uhd) = (ResolutionTier::R1080p, ResolutionTier::R2160p);
+        for (source, tier, ratio, fitted, canvas) in [
+            ((480, 270), hd, (21, 9), (1674, 942), (2200, 942)),
+            ((480, 270), hd, (4, 1), (1280, 720), (2880, 720)),
+            ((270, 480), hd, (1, 4), (720, 1280), (720, 2880)),
+            ((480, 270), ResolutionTier::R1440p, (4, 1), (1706, 960), (3840, 960)),
+            ((480, 270), uhd, (21, 9), (3122, 1756), (4096, 1756)),
+            ((480, 270), uhd, (4, 1), (1820, 1024), (4096, 1024)),
+            ((270, 480), uhd, (1, 4), (1024, 1820), (1024, 4096)),
+        ] {
+            assert_eq!(fit_video_canvas_by_area(source.0, source.1, tier, Some(ratio)).unwrap(), (fitted, canvas), "{tier:?} {ratio:?}");
+        }
+        for ratio in [None, Some((16, 9)), Some((4, 3)), Some((1, 1)), Some((3, 4)), Some((9, 16))] {
+            for (w, h) in [(832, 480), (480, 832), (960, 240)] {
+                assert_eq!(fit_video_canvas_by_area(w, h, hd, ratio).unwrap(), fit_video_canvas(w, h, hd, ratio).unwrap(), "{ratio:?}");
+            }
+        }
     }
 }

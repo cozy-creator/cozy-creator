@@ -1,18 +1,10 @@
 //! RelayVSR configuration, upfront validation, and `cozytensors/2` config deserialization.
 
 use serde::{Deserialize, Serialize};
+use strassen::prelude::DType;
 use strassen::{Error, Result};
-use tensorfs::format::{
-    COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN, Component, Header, V2_REQUIRED_ERROR,
-};
-
-macro_rules! ensure_cfg {
-    ($cond:expr, $($arg:tt)+) => {
-        if !($cond) {
-            return Err(Error::Config(format!($($arg)+)));
-        }
-    };
-}
+use strassen_model::{ensure_cfg, parse_v2_component_config};
+use tensorfs::format::Component;
 
 /// Spatial 2D attention window `[rows, cols]`.
 pub type SpatialWindow = [usize; 2];
@@ -181,47 +173,26 @@ impl WanVsrConfig {
             .ok_or_else(|| Error::Config("WanVsrConfig proj_out_dim overflow".into()))
     }
 
+    /// Target dense-float dtype for mounting `WanVSR` checkpoint tensors: keeps
+    /// `condition_embedder.time_embedder.*`, `condition_embedder.time_proj.*`, and all
+    /// `scale_shift_table` parameters in `DType::F32` (matching upstream `kopperx/RelayVSR`
+    /// `_keep_in_fp32_modules`), and remaining dense transformer weights in `DType::Bf16`.
+    pub fn dense_weight_dtype(key: &str) -> DType {
+        if key.starts_with("condition_embedder.time_embedder.")
+            || key.starts_with("condition_embedder.time_proj.")
+            || key == "scale_shift_table"
+            || key.ends_with(".scale_shift_table")
+        {
+            DType::F32
+        } else {
+            DType::Bf16
+        }
+    }
+
     /// Deserialize and validate [`WanVsrConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.relayvsr.wan/1`).
     pub fn from_config(component: &Component) -> Result<Self> {
-        ensure_cfg!(
-            !component.config.is_empty(),
-            "WanVSR component '{}' has empty config; {V2_REQUIRED_ERROR}",
-            component.name
-        );
-        let cfg: Self =
-            serde_json::from_value(serde_json::Value::Object(component.config.clone())).map_err(
-                |e| {
-                    Error::Config(format!(
-                        "parse WanVsrConfig from component '{}': {e}",
-                        component.name
-                    ))
-                },
-            )?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    /// Locate the `cozy.relayvsr.wan/1` component in a `cozytensors/2` header and parse its config.
-    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
-        if !header.is_v2() {
-            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
-        }
-        let comp = header
-            .component(WAN_COMPONENT_NAME)
-            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_WAN))
-            .or_else(|| {
-                header
-                    .components()
-                    .iter()
-                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_WAN))
-            })
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "checkpoint has no `{COZY_ARCH_RELAYVSR_WAN}` component"
-                ))
-            })?;
-        Ok((comp.name.clone(), Self::from_config(comp)?))
+        parse_v2_component_config(component, |cfg: &mut Self| cfg.validate())
     }
 }
 
@@ -399,47 +370,13 @@ impl FlashVsrConfig {
     /// Deserialize and validate [`FlashVsrConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.relayvsr.flash/1`).
     pub fn from_config(component: &Component) -> Result<Self> {
-        ensure_cfg!(
-            !component.config.is_empty(),
-            "FlashVSR component '{}' has empty config; {V2_REQUIRED_ERROR}",
-            component.name
-        );
-        let mut cfg: Self =
-            serde_json::from_value(serde_json::Value::Object(component.config.clone())).map_err(
-                |e| {
-                    Error::Config(format!(
-                        "parse FlashVsrConfig from component '{}': {e}",
-                        component.name
-                    ))
-                },
-            )?;
-        if cfg.variant.dimensions() != Some((cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads)) {
-            cfg.variant = FlashVariant::from_dimensions(cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads);
-        }
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    /// Locate the `cozy.relayvsr.flash/1` component in a `cozytensors/2` header and parse its config.
-    pub fn from_v2_header(header: &Header) -> Result<(String, Self)> {
-        if !header.is_v2() {
-            return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
-        }
-        let comp = header
-            .component(FLASH_COMPONENT_NAME)
-            .filter(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH))
-            .or_else(|| {
-                header
-                    .components()
-                    .iter()
-                    .find(|c| header.component_arch(&c.name) == Some(COZY_ARCH_RELAYVSR_FLASH))
-            })
-            .ok_or_else(|| {
-                Error::Weights(format!(
-                    "checkpoint has no `{COZY_ARCH_RELAYVSR_FLASH}` component"
-                ))
-            })?;
-        Ok((comp.name.clone(), Self::from_config(comp)?))
+        parse_v2_component_config(component, |cfg: &mut Self| {
+            if cfg.variant.dimensions() != Some((cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads)) {
+                cfg.variant =
+                    FlashVariant::from_dimensions(cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads);
+            }
+            cfg.validate()
+        })
     }
 }
 

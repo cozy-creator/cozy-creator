@@ -29,6 +29,7 @@ use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project:
 pub(crate) mod bind;
 pub(crate) mod clip;
 pub(crate) mod files;
+pub(crate) mod goes;
 pub(crate) mod report;
 pub(crate) mod spec;
 pub(crate) mod target;
@@ -146,7 +147,7 @@ async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -
     }
     let bound = match prepare(api, "quote", &ask, For::Quote).await? {
         Prepared::Run { submit, .. } => submit,
-        Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
+        Prepared::Install(_) => unreachable!("a published target installs nothing first"),
     };
     if !matches!(bound.on, On::New(_)) {
         return Ok(None);
@@ -169,7 +170,7 @@ pub(crate) async fn estimate(
     vault::project_reply(&api, ask.project.as_deref(), estimate_asked(&api, &key, &ask, copies)).await
 }
 
-async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Copies) -> Result<Json<RunEstimate>, Refusal> {
+pub(crate) async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Copies) -> Result<Json<RunEstimate>, Refusal> {
     let count = copies.count.unwrap_or(1).clamp(1, COPIES);
     let mut ask = ask.clone();
     let mut auto_estimate_note: Option<Note> = None;
@@ -217,7 +218,7 @@ async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Cop
 /// The most copies one estimate quotes: a walk's window.
 const COPIES: u32 = 32;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Copies {
     /// How many of the run are quoted at once, as if sent together: 1 to 32.
     #[serde(default)]
@@ -367,17 +368,11 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
             }
             Ok(Submitted { run, replay: false, notes, preparing: true })
         }
-        // The run waits behind cozy's own update: its client follows it, then asks again (cl-978).
-        Prepared::Cozy(run, note) => {
-            let mut notes = vec![note];
-            if let Some(auto) = auto_note {
-                notes.insert(0, auto);
-            }
-            Ok(Submitted { run, replay: false, notes, preparing: true })
-        }
         Prepared::Run { mut submit, mut notes, offers, unwritten } => {
             submit.spec.priority = ask.priority;
-            submit.prompt = asked.clone().unwrap_or(submit.prompt);
+            if let Some(asked) = asked.clone() {
+                merge_asked_prompt(&mut submit, asked, &ask);
+            }
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= placed || as_new.is_some();
             if let Some(auto) = auto_note {
@@ -400,7 +395,9 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
                     }
                     let Prepared::Run { mut submit, unwritten, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
                     submit.spec.priority = ask.priority;
-                    submit.prompt = asked.unwrap_or(submit.prompt);
+                    if let Some(asked) = asked {
+                        merge_asked_prompt(&mut submit, asked, &ask);
+                    }
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused)?
                 }
@@ -971,8 +968,12 @@ fn given(submit: &SubmitRun) -> Vec<(PathBuf, String)> {
 
 /// What a run was asked, from the spec it was sent: its payload, the models and LoRAs it chose as `input`'s `models` takes them,
 /// and its seed. None for what no one asked with a payload.
-pub(crate) fn asked(row: &crate::store::RunRow) -> Option<api::calcifer::RunAsked> {
-    let mut input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(row.spec.payload.as_ref()?.get()).ok()?;
+/// One made in several goes was asked for all of them (`prompt`), not for the one it was last sent.
+pub(crate) fn asked(row: &crate::store::RunRow, prompt: &Prompt) -> Option<api::calcifer::RunAsked> {
+    let mut input: serde_json::Map<String, serde_json::Value> = match &prompt.goes {
+        Some(goes) => goes.asked().clone(),
+        None => serde_json::from_str(row.spec.payload.as_ref()?.get()).ok()?,
+    };
     let seed = input.get("seed").and_then(serde_json::Value::as_i64);
     let reference = |source: &str, model: &str, manifest: &str, release: &str| match (source, manifest, release) {
         (source, ..) if !source.is_empty() => source.to_owned(),
@@ -982,14 +983,18 @@ pub(crate) fn asked(row: &crate::store::RunRow) -> Option<api::calcifer::RunAske
     };
     // A run sent before the weight was named `strength` (xs-282) kept it as `scale`: what it was asked stays what it says.
     let models = row.spec.models.iter().map(|choice| {
-        let lora: Vec<_> = (choice.adapters.iter())
+        let mut lora: Vec<_> = (choice.adapters.iter())
             .map(|a| serde_json::json!({"ref": reference(&a.source, &a.model, &a.manifest, &a.release), "strength": a.retired_scale.as_deref().unwrap_or(&a.strength).parse::<f64>().unwrap_or(1.0)}))
             .collect();
         let mut chosen = serde_json::json!({});
+        // A LoRA slot's own model is asked for as its LoRA, or its strength would be lost.
+        if let Some(strength) = &choice.strength {
+            lora.push(serde_json::json!({"ref": reference(&choice.source, &choice.model, &choice.manifest, &choice.release), "strength": strength.parse::<f64>().unwrap_or(1.0)}));
+        }
         if !lora.is_empty() {
             chosen["lora"] = lora.into();
         }
-        if !choice.model.is_empty() || !choice.source.is_empty() {
+        if choice.strength.is_none() && (!choice.model.is_empty() || !choice.source.is_empty()) {
             chosen["ref"] = reference(&choice.source, &choice.model, &choice.manifest, &choice.release).into();
         }
         (choice.parameter.clone(), chosen)
@@ -1014,12 +1019,14 @@ pub(crate) struct Prompt {
     pub(crate) unwritten: Option<Unwritten>,
     #[serde(default)]
     pub(crate) asked: api::calcifer::AskedPrompt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goes: Option<Box<api::calcifer::goes::Goes>>,
 }
 
 impl Prompt {
     /// The job that keeps it; none when there's nothing to keep.
     pub(crate) fn job(&self) -> Option<Vec<u8>> {
-        (self.unwritten.is_some() || !self.asked.is_empty()).then(|| serde_json::to_vec(self).expect("serializes"))
+        (self.unwritten.is_some() || !self.asked.is_empty() || self.goes.is_some()).then(|| serde_json::to_vec(self).expect("serializes"))
     }
 }
 
@@ -1054,6 +1061,7 @@ impl Unwritten {
             return None;
         }
         let applied = crate::enhance::apply_inferred_params_to_payload(
+            None,
             &mut sent,
             inferred_params,
             &self.rewriting.inferable_params,
@@ -1093,13 +1101,64 @@ impl Unwritten {
     }
 }
 
+/// Preserves the prior run's prompt metadata when retrying a direct run via `request_again`.
+/// Always keeps `asked.rewriter` intact unless `ask.no_enhance` explicitly opts out (matching
+/// pre-`cl-1844` `submit.prompt = asked` semantics even when `project/mod.rs` supplies a
+/// deferred `ask.rewriter = Some("qwen4")` for a run canceled before its rewrite).
+fn merge_asked_prompt(
+    submit: &mut SubmitRun,
+    asked: api::calcifer::AskedPrompt,
+    ask: &RunRequest,
+) {
+    if !asked.typed.is_empty() {
+        submit.prompt.typed = asked.typed;
+    }
+    if !ask.no_enhance {
+        submit.prompt.rewriter = asked.rewriter;
+    }
+    submit.prompt.inferred_params = asked.inferred_params;
+}
+
+/// The pictures that a rewriter reads of `remote`, files that lie on a machine: they are brought here, where `Unwritten::hold_pictures` finds them.
+async fn hold_remote_pictures(api: &Arc<Api>, project: Option<&str>, rewriting: &crate::enhance::Rewriting, remote: &[(String, crate::artifacts::ResolvedArtifact)]) -> Result<(), Error> {
+    let read = rewriting.input.get("images").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
+    for digest in read {
+        let Some((_, picture)) = remote.iter().find(|(_, picture)| picture.digest.to_string() == digest) else { continue };
+        let path = api.calcifer.fetch_remote_artifact(api, picture, project).await?;
+        let (api, project) = (api.clone(), project.map(str::to_owned));
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path).map_err(|e| Error::internal("remote_picture", e.to_string()))?;
+            match project.as_deref() {
+                Some(project) => files::hold_in(&api, project, &bytes),
+                None => files::hold(&bytes),
+            }
+        })
+        .await
+        .map_err(|e| Error::internal("remote_picture", e.to_string()))??;
+    }
+    Ok(())
+}
+
+/// Expands `explicit_fields` so any declared alias lock also locks its canonical field name when
+/// persisted into `Unwritten` without a live `Callable`.
+fn canonicalize_explicit_fields(
+    callable: &Callable,
+    explicit_fields: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    let mut locked = explicit_fields.clone();
+    for field in &callable.request.fields {
+        if ::api::param_inference::is_param_locked(callable, &field.name, explicit_fields) {
+            locked.insert(field.name.clone());
+        }
+    }
+    locked
+}
+
 enum Prepared {
     /// The submission, what binding it said, its machines' offers where they were asked, for each copy quoted, and its prompt to rewrite.
     Run { submit: SubmitRun, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>>, unwritten: Option<Unwritten> },
     /// Local code's install, still running.
     Install(api::calcifer::Run),
-    /// cozy's own update for the release the run takes (cl-978), and the line it says.
-    Cozy(api::calcifer::Run, Note),
 }
 
 /// What a client following `run` before its ask goes again is told, when it is its machine's update to this cozy's minor or the open RC.
@@ -1168,7 +1227,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
     )?;
     // A person's run says it, not what Cozy asks a model for itself (`submit_internal_run`).
-    let ended = opened.as_ref().filter(|_| purpose == For::Run && ask.on.is_empty() && !key.starts_with("vlm-")).and_then(|store| store.machines_ended());
+    let ended = opened.as_ref().filter(|_| purpose == For::Run && ask.on.is_empty() && !key.starts_with(crate::vlm::OWN_KEY)).and_then(|store| store.machines_ended());
     drop(opened);
     let set = candidates.machines;
     let (encrypted, placement_warnings) = (candidates.encrypted, candidates.warnings);
@@ -1199,15 +1258,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let resolved = match purpose {
         For::Run => Box::pin(target::resolve(api, &hub, &ask.target, ask.code.as_ref(), &on, given)).await?,
         For::Quote | For::Estimate(_) => Box::pin(target::foreseen(api, &hub, &ask.target, ask.code.as_ref(), &on)).await?,
-    };
-    // cozy updates itself first for a release only a newer cozy's line runs (cl-978); a quote or an estimate says so.
-    let cozy = match &resolved {
-        Resolved::Release { cozy: Some(wanted), .. } if purpose == For::Run => {
-            let (run, note) = crate::cozy::update(api, wanted).await?;
-            return Ok(Prepared::Cozy(run, note));
-        }
-        Resolved::Release { cozy: Some(wanted), .. } => Some(Note { level: NoteLevel::Info, message: wanted.said() }),
-        _ => None,
     };
     let (package, function, interface, release, summary, has_wasm, card_doc) = {
         let Resolved::Release { package, function, card, wasm, .. } = &resolved;
@@ -1285,21 +1335,80 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // The price its renter agreed to (`POST /v1/run-quotes`), which a `new` run is admitted on: dropped here since cl-716 B, so every
     // new rental was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
+    // Longer than its model makes in one go: it's placed, quoted and sent as its first, and its driver writes the others (cl-1580).
+    let mut whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
+    if let Some(whole) = whole.as_mut().filter(|whole| goes::picks_up(callable, whole)) {
+        goes::heard_on_in(&api.calcifer, submit.project.as_deref(), callable, whole);
+        submit.spec.payload = Some(bind::json_object(whole));
+    }
+    if let Some(goes) = whole.and_then(|whole| goes::of(callable, &whole, &submit.spec.inputs, false)) {
+        if ask.project.is_none() && purpose == For::Run {
+            let said = format!("{named} makes this in {} segments, each kept in a project as it's done. Run it in one.", goes.count());
+            return Err(Error::new(Kind::Usage, "project_needed", said).next("cozy new <directory>"));
+        }
+        let (payload, files, _) = goes.go(false);
+        (submit.spec.payload, submit.spec.inputs) = (Some(bind::json_object(&payload)), files);
+        submit.goes = Some(Box::new(goes));
+    }
+    let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
+    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
+    // a warm set, a quantization or a plain call that names no rewriter.
+    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
+        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
+            true => Some(direct_enhancer_mode.to_string()),
+            false => ask.plain.then(|| "off".into()),
+        };
+    }
+    let bound_for_rewrite = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
+    let pending_rewrite = if purpose == For::Run
+        && ask.warm.is_none()
+        && !ask.recipes
+        && (!ask.plain || ask.rewriter.is_some())
+        && !interface.runs_recipes(callable)
+        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
+        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
+        && let Some(bound_payload) = bound_for_rewrite.as_ref()
+        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload, &explicit_fields)
+    {
+        let prompt = crate::enhance::PromptFor {
+            package,
+            entrypoint: &callable.name,
+            model_target: &named,
+            callable,
+            interface: Some(interface),
+            made: &direct_run_made_models(&submit.spec.models),
+            canonical: &canonical,
+            explicit_inputs: bound_payload,
+            explicit_fields: Some(&explicit_fields),
+            mode: direct_enhancer_mode,
+        };
+        prompt.rewriting().map(|rewriting| (field.to_owned(), rewriting))
+    } else {
+        None
+    };
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
+    // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
+    if ask.code.is_none()
+        && let Some(refused) = input.as_ref().and_then(|request| crate::placement::request_refused(package, &callable.name, &submit.spec.attention_kernel, request, &submit.spec.inputs))
+    {
+        return Err(Error::new(Kind::Validation, "invalid_request", refused.message));
+    }
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
     let cost = match input.as_ref() {
         Some(inp) => {
             let req_schema = callable.request.clone();
             let estimate = callable.estimate.clone();
-            let inp = inp.clone();
-            tokio::task::spawn_blocking(move || std::sync::Arc::new(::needs::Cost::declared(&req_schema, &estimate, &inp)))
+            let (inp, files) = (inp.clone(), submit.inputs.clone());
+            tokio::task::spawn_blocking(move || {
+                let shape = |digest: &str| crate::project::shape_of(&files.iter().find(|file| file.digest.to_string() == digest)?.path);
+                std::sync::Arc::new(::needs::Cost::declared(&req_schema, &estimate, &inp, &::needs::pictures(&inp, &shape)))
+            })
                 .await
                 .ok()
         }
         None => None,
     };
-    let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     // Existing machines always schedule multi-GPU width automatically (`0`); `ask.gpus` only
     // selects the rental's size (`--on new:<card> --gpus N`).
     let gpus = 0;
@@ -1308,28 +1417,37 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         _ => (false, 1),
     };
     let mut offers = vec![];
-    // A machine the run names that has no GPU, where nothing measured says it runs without one: it goes there, warned, as asked (the
-    // release session, 11-18: fix, don't refuse); the refusal is placement's, for a run naming none.
-    let mut named_gpuless = false;
     // Placed among machines here rather than named: one of several.
     let placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
-            named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
+            let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
             }
+            if ask.ahead {
+                let why = match &chosen {
+                    Ok((goes, _)) => crate::placement::not_ahead(goes, offered.first().and_then(|offers| offers.iter().find(|offer| weighed && offer.machine == *goes))),
+                    Err(e) => Some(e.message.clone()),
+                };
+                if let Some(why) = why {
+                    return Err(Error::new(Kind::Unavailable, crate::vlm::DEFERRED, why));
+                }
+            }
             // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one;
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
+            // So is a run that names its machine: no model runs on a CPU, and it would say so only after its download (cr-760).
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
                 && !estimates
-                && !named_gpuless
             {
+                // A new driver costs nothing, a rental does.
+                if e.code == "machine_gpu_unusable" {
+                    return Err(e.clone());
+                }
                 return Err(e.clone().next(format!("cozy run {} … --on new:<card>", ask.target)).next("cozy machine rent"));
             }
             if set.len() > 1 {
@@ -1340,7 +1458,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         chosen
                     }
                     // An estimate shows each machine's refusal; a run nothing can take is refused, naming them.
-                    Err(_) if estimates || named_gpuless => on,
+                    Err(_) if estimates => on,
                     Err(e) => return Err(e),
                 };
                 // Held for a machine on its way that finishes it sooner, it says so (cl-915).
@@ -1358,51 +1476,44 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     submit.on = on.clone();
     api::calcifer::local_usable(&submit.on.to_string())?;
     if purpose == For::Run && !remote_inputs.is_empty() {
+        // What divides a shot into segments gets words alone.
+        if let Some((_, rewriting)) = pending_rewrite.as_ref().filter(|_| submit.goes.is_none()) {
+            hold_remote_pictures(api, submit.project.as_deref(), rewriting, &remote_inputs).await?;
+        }
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
     }
-    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
-    // a warm set, a quantization or a plain call that names no rewriter.
-    let bound = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
     let mut unwritten = None;
-    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
-        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
-            true => Some(direct_enhancer_mode.to_string()),
-            false => ask.plain.then(|| "off".into()),
-        };
-    }
-    if purpose == For::Run
-        && ask.warm.is_none()
-        && !ask.recipes
-        && (!ask.plain || ask.rewriter.is_some())
-        && !interface.runs_recipes(callable)
-        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
-        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
-        && let Some(bound_payload) = bound.as_ref()
-        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload)
-    {
-        let prompt = crate::enhance::PromptFor {
-            package,
-            entrypoint: &callable.name,
-            model_target: &named,
-            callable,
-            interface: Some(interface),
-            made: &direct_run_made_models(&submit.spec.models),
-            canonical: &canonical,
-            explicit_inputs: bound_payload,
-            explicit_fields: Some(&explicit_fields),
-            mode: direct_enhancer_mode,
-        };
-        if let Some(rewriting) = prompt.rewriting() {
-            notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-            unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
+    if let Some((field, rewriting)) = pending_rewrite {
+        match submit.goes.as_mut() {
+            Some(goes) => goes.divide = true,
+            None => {
+                notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
+                unwritten = Some(Unwritten {
+                    rewriting,
+                    field,
+                    explicit_fields: canonicalize_explicit_fields(callable, &explicit_fields),
+                });
+            }
         }
     }
-    // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
-    // for it, go where named, warned.
-    if (offers.is_empty() || named_gpuless)
-        && let Some(warning) = gpuless(api, &submit.on, gpu, &named).await.filter(|_| ask.warm.is_none())
-    {
-        notes.push(Note { level: NoteLevel::Warning, message: warning });
+    // A person is asked here how much Cozy's models may take of their own computer, before anything is sent (cl-1762). Its machine refuses what
+    // this counts too little of (`RunSpec::downloads`). Within a budget a run goes on, and says what comes; what Calcifer asks for by itself has
+    // its render's word. One that goes to another machine has none, should it come here later.
+    if key.starts_with(crate::vlm::OWN_KEY) {
+        submit.spec.downloads.clone_from(&ask.downloads);
+    } else if ask.warm.is_some() {
+        submit.spec.downloads = v1::Allowed::any();
+    } else if purpose == For::Run && submit.on.is_local() {
+        notes.extend(told_first(api, &hub, &submit, &resolved, &callable.name, unwritten.as_ref().map(|unwritten| &unwritten.rewriting)).await?);
+        submit.spec.downloads = if api.machines.models_budget().is_some() { v1::Allowed::any() } else { Default::default() };
+    }
+    if let Some(goes) = &submit.goes {
+        let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
+        notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
+        // Its length, time and price are the whole shot's (`placement::Job::goes`).
+        let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
+        let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
+        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
     if submit.on.is_local() && gpu && ask.warm.is_none() {
@@ -1418,7 +1529,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         return Ok(Prepared::Install(update));
     }
     notes.extend(resolved.moved(api, &submit.on));
-    notes.extend(cozy);
     Ok(Prepared::Run { submit, notes, offers, unwritten })
 }
 
@@ -1448,6 +1558,18 @@ pub(crate) fn resolve_direct_run_enhancer_mode(
         });
     }
     Ok(global)
+}
+
+/// What `submit` of `function` downloads to this computer, with what rewrites its prompt, where its person is told of it (cl-1762); an error
+/// while nobody has said how much Cozy's models may take here.
+async fn told_first(api: &Arc<Api>, hub: &str, submit: &SubmitRun, resolved: &Resolved, function: &str, rewriting: Option<&crate::enhance::Rewriting>) -> Result<Option<Note>, Error> {
+    if !matches!(resolved, Resolved::Release { .. }) {
+        return Ok(None);
+    }
+    let request: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
+    let dir = submit.out.as_deref().unwrap_or(Path::new("."));
+    let said = Box::pin(crate::project::downloads_here(api, hub, dir, &resolved.package(), function, request.as_ref(), &submit.spec.models, rewriting)).await?;
+    Ok(said.map(|message| Note { level: NoteLevel::Info, message }))
 }
 
 /// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
@@ -1825,6 +1947,7 @@ pub(crate) async fn prefetch_upcoming(
                     source: Some(v1::Source::Release(v1::Release::of(&package, &card.release, card.digest().unwrap_or_default()))),
                     entrypoint,
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -1848,6 +1971,7 @@ pub(crate) async fn prefetch_upcoming(
                         ..Default::default()
                     }],
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -1960,25 +2084,6 @@ pub(crate) async fn cancel_prefetch(
         Json(api::calcifer::PrefetchCanceled { machines: cleared }),
     )
         .into_response())
-}
-
-/// Warns that a GPU function sent to a ready machine with no supported GPU (an NVIDIA GPU, or an
-/// Apple Silicon Mac's own) runs on its CPU, slowly, or is refused there, and how to rent one.
-async fn gpuless(api: &Api, on: &On, gpu: bool, target: &str) -> Option<String> {
-    let On::Machine(name) = on else { return None };
-    if !gpu {
-        return None;
-    }
-    // What its open Status stream last said, else asked now (cl-1172: a round trip a GPU run).
-    let gpuless = match api.machines.named(name).ok().flatten().and_then(|row| api.machines.live_frame(&row.name)) {
-        Some(frame) => frame.node.phase == v1::NodePhase::Ready && frame.gpus.is_empty(),
-        None => api.machines.show(name).await.ok()?.status.is_some_and(|s| s.node.phase == v1::NodePhase::Ready && s.gpus.is_empty()),
-    };
-    gpuless.then(|| {
-        format!(
-            "{name} has no supported GPU, so {target} runs on its CPU: slowly, or not at all if it loads a model. Rent a GPU to run it properly."
-        )
-    })
 }
 
 /// The function `asked` names: exact, else the one name equal with `-` as `_`.
@@ -2349,15 +2454,21 @@ pub(crate) mod tests {
     }
 
     async fn film_of(api: std::sync::Arc<crate::api::Api>, dir: &std::path::Path) -> (std::sync::Arc<crate::api::Api>, String, String) {
-        let routes = crate::project::routes(&api).with_state(api.clone());
-        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listen.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        let base = served(&api).await;
         let made: serde_json::Value = reqwest::Client::new().post(format!("{base}/v1/projects"))
             .json(&serde_json::json!({"path": dir.join("film"), "unencrypted": true}))
             .send().await.unwrap().json().await.unwrap();
         let id = made["id"].as_str().unwrap_or_else(|| panic!("no project: {made}")).to_owned();
         (api, base, id)
+    }
+
+    /// Where the routes of `api`'s projects are served.
+    async fn served(api: &std::sync::Arc<crate::api::Api>) -> String {
+        let routes = crate::project::routes(api).with_state(api.clone());
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listen.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        base
     }
 
     /// The Calcifer of the home in `dir`.
@@ -2371,7 +2482,7 @@ pub(crate) mod tests {
     }
 
     /// The rental `name` is up: it takes each run it's sent, and ends none.
-    fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
+    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
         up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new);
     }
 
@@ -2423,6 +2534,35 @@ pub(crate) mod tests {
 
     const REWRITTEN: &str = "A tabby cat on a sunlit sill.";
 
+    /// What another machine finished is a file in its project's folder on this computer, whole, on every system (cl-1849).
+    #[test]
+    fn a_finished_picture_is_on_this_computers_disk() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, film) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}, "no_enhance": true});
+            let asked = reqwest::Client::new().post(format!("{base}/v1/projects/{film}/runs/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+            assert!(asked.status().is_success(), "{}", asked.text().await.unwrap());
+            let run = run_that(&api, &film, "is sent", |row| row.state == crate::store::State::Accepted).await;
+            let picture = b"output-bytes";
+            let made = ::api::machine::Product { output: "image".into(), rev: 1, length: picture.len() as u64, digest: ::api::ids::Digest::of(picture).to_string(),
+                media_type: "image/webp".into(), ..Default::default() };
+            let store = || api.calcifer.run_store(run.id.as_str()).unwrap();
+            store().settle(run.id.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![made], ..Default::default() }, 1).unwrap();
+            api.calcifer.export(&run.id);
+            for _ in 0..500 {
+                if store().outputs_to_export(run.id.as_str()).unwrap().is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let row = store().run(run.id.as_str()).unwrap().unwrap();
+            let path = api.calcifer.record(&row).unwrap().output[0].path.clone().expect("nothing landed");
+            assert!(path.starts_with(platform::durable::canonical(&dir.path().join("film")).unwrap().join("files")), "{}", path.display());
+            assert_eq!(std::fs::read(path).unwrap(), picture);
+            api.down().await.unwrap();
+        });
+    }
+
     /// A run whose prompt is to be rewritten is answered and listed at once, and its machine gets the rewriter's words, or its own if the
     /// rewriter failed. Asked again meanwhile, it's the same run.
     #[test]
@@ -2441,13 +2581,22 @@ pub(crate) mod tests {
                     assert!(status.is_success(), "{said}");
                     said
                 };
-                let waits = async |run: &str, what: &str| loop {
-                    let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
-                    if shown["waiting"] == what {
-                        break shown;
+                // Its machine says its `downloads` again and again, as a real one does: a frame of its Status without them may come between.
+                let hears = async |run: &str, downloads: Option<&[::api::machine::Operation]>, what: &str| {
+                    let began = std::time::Instant::now();
+                    loop {
+                        if let Some(downloads) = downloads {
+                            api.calcifer.observe_downloads("rental", downloads);
+                        }
+                        let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
+                        if shown["waiting"] == what {
+                            break shown;
+                        }
+                        assert!(began.elapsed().as_secs() < 60, "not {what:?}: {shown}");
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 };
+                let waits = async |run: &str, what: &str| hears(run, None, what).await;
                 let said = tokio::time::timeout(std::time::Duration::from_secs(60), ask()).await.expect("no answer before its rewrite");
                 assert!(said["notes"].to_string().contains("Its prompt is rewritten first"), "{said}");
                 let run = said["run"]["id"].as_str().unwrap().to_owned();
@@ -2459,7 +2608,22 @@ pub(crate) mod tests {
                 let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
-                assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
+                assert_eq!(waits(&run, "waiting for Qwen4 to rewrite your prompt").await["status"], "queued");
+                // What its rewriter downloads is said there, and no longer once it's here; another run's download isn't.
+                let download = |runs: &str, done: u64| ::api::machine::Operation { id: format!("download {runs}"), kind: "download".into(), subject: "openuncensored/qwen4".into(),
+                    bytes_done: done, bytes_total: 40_000_000_000, runs: vec![runs.to_owned()], ..Default::default() };
+                let both = [download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)];
+                hears(&run, Some(&both), "downloading qwen4 to rewrite your prompt: 12GB of 40GB").await;
+                hears(&run, Some(&both[1..]), "waiting for Qwen4 to rewrite your prompt").await;
+                // Then where the rewriter's own run is, as it says so itself. `--json` has each as an event.
+                let mut heard = api.calcifer.subscribe();
+                let stages = [("loading qwen4 (23.3GB) on GPU 0", "loading Qwen4 to rewrite your prompt"), ("answering", "Qwen4 is rewriting your prompt")];
+                for (stage, said) in stages {
+                    api.calcifer.progress(&rewrite.id, api::calcifer::Progress { stage: stage.into(), ..Default::default() });
+                    waits(&run, said).await;
+                }
+                let events = std::iter::from_fn(|| heard.try_recv().ok()).filter(|(id, _)| id.as_str() == run).map(|(_, event)| serde_json::to_value(event).unwrap());
+                assert_eq!(events.filter(|event| event["type"] == "run.waiting").map(|event| event["reason"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), stages.map(|(_, said)| said));
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
@@ -2478,6 +2642,91 @@ pub(crate) mod tests {
                 assert!(api.calcifer.prompt(&sent).unwrap().unwritten.is_none());
                 let log = serde_json::to_string(&store.events_after(&run, 0).unwrap()).unwrap();
                 assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
+                api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// Two projects' renders wait on one machine for the same rewriter: each names the download of its own rewrite alone (cl-1849), and what the
+    /// machine says is taken in while one of the projects is being locked.
+    #[test]
+    fn a_render_names_the_download_of_its_own_rewrite() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, film) = film_of(offline(dir.path()), dir.path()).await;
+            let client = reqwest::Client::new();
+            let made = serde_json::json!({"path": dir.path().join("other"), "unencrypted": true});
+            let made: serde_json::Value = client.post(format!("{base}/v1/projects")).json(&made).send().await.unwrap().json().await.unwrap();
+            let projects = [film, made["id"].as_str().unwrap().to_owned()];
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let mut renders = vec![];
+            for project in &projects {
+                let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}});
+                let asked = client.post(format!("{base}/v1/projects/{project}/runs/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+                let said = asked.json::<serde_json::Value>().await.unwrap();
+                renders.push(crate::RunId::try_from(said["run"]["id"].as_str().unwrap_or_else(|| panic!("{said}")).to_owned()).unwrap());
+            }
+            up(&api, dir.path(), "rental");
+            let mut downloads = vec![];
+            let mut root = None;
+            for (project, (model, total)) in projects.iter().zip([("acme/one", 10_000_000_000), ("acme/two", 20_000_000_000)]) {
+                let rewrite = run_that(&api, project, "rewrites its prompt", rewrites).await;
+                downloads.push(::api::machine::Operation { id: format!("download {model}"), kind: "download".into(), subject: model.into(),
+                    bytes_done: total / 5, bytes_total: total, runs: vec![rewrite.id.to_string()], ..Default::default() });
+                root = rewrite.project_root;
+            }
+            let says = || renders.iter().map(|id| crate::lock(&api.calcifer.live)[id].waiting.clone().unwrap_or_default()).collect::<Vec<_>>();
+            let own = [("one", "2GB of 10GB"), ("two", "4GB of 20GB")].map(|(model, bytes)| format!("downloading {model} to rewrite your prompt: {bytes}"));
+            for _ in 0..500 {
+                api.calcifer.observe_downloads("rental", &downloads);
+                if says() == own { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(says(), own);
+
+            let (root, held) = (root.unwrap(), api.clone());
+            let taken_in = tokio::task::spawn_blocking(move || {
+                let gate = (0..).find_map(|_| { std::thread::yield_now(); crate::project::vault::try_transition(&root) }).unwrap();
+                let hears = std::thread::spawn(move || held.calcifer.observe_downloads("rental", &downloads));
+                for _ in 0..300 {
+                    if hears.is_finished() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let taken_in = hears.is_finished();
+                drop(gate);
+                hears.join().unwrap();
+                taken_in
+            });
+            assert!(taken_in.await.unwrap(), "it waited for a project that's being locked");
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Of a model that reads its prompt in a form of its own, a run whose rewriter gave no usable answer isn't sent, and says what can be done
+    /// (cl-1819). One of a rewriter that failed is, with the words as typed.
+    #[test]
+    fn a_run_says_that_its_prompt_isnt_in_its_models_form() {
+        deep(async {
+            for refused in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+                api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+                let body = serde_json::json!({"target": "ideogram-4-6/image", "on": ["rental"], "input": {"prompt": "a poster"}});
+                let answer = reqwest::Client::new().post(format!("{base}/v1/projects/{id}/runs/submit")).header("idempotency-key", "poster").json(&body).send().await.unwrap();
+                let said = answer.json::<serde_json::Value>().await.unwrap();
+                let run = said["run"]["id"].as_str().unwrap_or_else(|| panic!("{said}")).to_owned();
+                up(&api, dir.path(), "rental");
+                let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
+                let (code, why) = if refused { ("request_refused", "Qwen-4 gave no usable answer, twice: it only repeats the request.") } else { ("invalid_input", "the graphics card had no room for the whole answer") };
+                api.calcifer.ended_here(&rewrite.id, Err(::api::error::Error::new(::api::error::Kind::Unavailable, code, why)));
+                let ended = run_that(&api, &id, "goes or ends", |row| row.id.as_str() == run && matches!(row.state, crate::store::State::Accepted | crate::store::State::Settled)).await;
+                match refused {
+                    true => {
+                        let reason = api.calcifer.record(&ended).unwrap().reason.unwrap();
+                        assert_eq!((&*reason.code, &*reason.message), ("prompt_unwritten", "The prompt couldn't be rewritten for Ideogram 4.6. Qwen-4 gave no usable answer, twice: it only repeats the request. Run it again, or with --no-enhance to send your prompt as you wrote it."));
+                    }
+                    false => assert_eq!((ended.state, sent_prompt(&ended)), (crate::store::State::Accepted, "a poster".into())),
+                }
                 api.down().await.unwrap();
             }
         });
@@ -2579,7 +2828,7 @@ pub(crate) mod tests {
                         let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
                         let question = crate::vlm::ChatRequest {
                             system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
-                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, cancel: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, downloads: Default::default(), cancel: None,
                         };
                         return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
                     }
@@ -2647,6 +2896,1106 @@ pub(crate) mod tests {
             let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
             assert_eq!(rewrite.inputs.iter().map(|(digest, _)| digest).collect::<Vec<_>>(), [&picture]);
             api.down().await.unwrap();
+        });
+    }
+
+    /// Two pictures, Mara and a stage: their names, bytes and digests.
+    fn pictures() -> [(&'static str, Vec<u8>, String); 2] {
+        use base64::Engine as _;
+        [
+            ("Mara", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="),
+            ("Stage", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="),
+        ].map(|(name, picture)| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(picture).unwrap();
+            let digest = ::api::ids::Digest::of(&bytes).to_string();
+            (name, bytes, digest)
+        })
+    }
+
+    /// `text` with Mara and the stage as its references, in that order, called `keys`. `edited`: which one has the role.
+    fn with_pictures(text: &str, keys: [&str; 2], edited: Option<usize>) -> serde_json::Value {
+        let references: Vec<_> = pictures().iter().enumerate().map(|(n, (_, _, file))| {
+            serde_json::json!({"key": keys[n], "type": "image", "file": file, "role": if edited == Some(n) { "edit" } else { "reference" }})
+        }).collect();
+        serde_json::json!({"text": text, "references": references})
+    }
+
+    /// The payload that goes to a machine for `prompt`: words are a box's, beside boxes with the two pictures, and an object is a run's.
+    /// `as_written`: the model's own. Else its rewriter's.
+    async fn sent(tool: &str, prompt: &serde_json::Value, as_written: bool) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+        up(&api, dir.path(), "rental");
+        let kind = if tool.starts_with("minimax-h3/") { "video" } else { "image" };
+        let mut nodes = json!({"Shot": {"kind": kind, (tool): {"prompt": prompt.as_str().unwrap_or("A fox")}}});
+        for (name, bytes, file) in pictures() {
+            super::files::hold_in(&api, &id, &bytes).unwrap();
+            nodes[name] = json!({"kind": "image", "takes": [{"file": file}]});
+        }
+        let post = |route: &str, asked: Value| {
+            reqwest::Client::new().post(format!("{base}/v1/projects/{id}/{route}")).header("idempotency-key", route).json(&asked).send()
+        };
+        let applied = post("apply", json!({"nodes": nodes})).await.unwrap().text().await.unwrap();
+        assert!(applied.contains("\"applied\":true"), "{applied}");
+        let asking = match (prompt, as_written) {
+            (Value::String(_), true) => tokio::spawn(post("runs", json!({"names": ["Shot"], "on": ["rental"], "no_enhance": true}))),
+            (Value::String(_), false) => tokio::spawn(post("assets/Shot/enhance", json!({"on": ["rental"]}))),
+            _ => tokio::spawn(post("runs/submit", json!({"target": tool, "on": ["rental"], "no_enhance": as_written, "input": {"prompt": prompt}}))),
+        };
+        let run = run_that(&api, &id, "is sent", |row| match as_written {
+            true => row.target.contains(tool) && row.state == crate::store::State::Accepted,
+            false => rewrites(row),
+        }).await;
+        asking.abort();
+        let payload = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+        api.down().await.unwrap();
+        payload
+    }
+
+    /// One request, by a box and by a run that brings its pictures in its prompt: the rewriter is asked the same, and the model too where
+    /// nothing is rewritten (cl-1804).
+    #[test]
+    fn a_box_and_a_run_send_the_same_request() {
+        use serde_json::{Value, json};
+        const WORDS: &str = "<Mara> takes the seat of the woman in <edit:Stage>. Nobody but <mara> wears a hat.";
+        let read = |payload: &Value| {
+            let references = payload["prompt"]["references"].as_array().unwrap().iter();
+            (payload["prompt"]["text"].clone(), references.map(|one| (one["file"].clone(), one["role"].clone())).collect::<Vec<_>>())
+        };
+        deep(async move {
+            let (by_box, by_run) = (json!(WORDS), with_pictures(WORDS, ["Mara", "Stage"], None));
+            for (tool, words) in [
+                ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
+                ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+                ("p-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+            ] {
+                let rewriter = sent(tool, &by_box, false).await;
+                assert_eq!(sent(tool, &by_run, false).await, rewriter, "{tool}, its rewriter");
+                assert_eq!(rewriter["prompt"], words);
+                let model = read(&sent(tool, &by_box, true).await);
+                assert_eq!(read(&sent(tool, &by_run, true).await), model, "{tool}, itself");
+                assert_eq!(model.0, words);
+                // As an SDK's types spell it, and as a map.
+                if tool.contains("klein") {
+                    let [(_, _, mara), (_, _, stage)] = pictures();
+                    for references in [
+                        json!([{"name": "Mara", "media": mara, "role": null}, {"name": "Stage", "media": stage}]),
+                        json!({"Mara": {"media": mara}, "Stage": {"file": stage}}),
+                    ] {
+                        let by_sdk = json!({"text": WORDS, "references": references});
+                        assert_eq!(sent(tool, &by_sdk, false).await, rewriter, "{by_sdk}, its rewriter");
+                        assert_eq!(read(&sent(tool, &by_sdk, true).await).0, words, "{by_sdk}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Words that hold a label already are for the order their run gives, so that stays, and a name beside one gets its label in it. A run
+    /// asked again from what it was sent goes as it is. Two edited pictures are refused before anything is sent, as a box's are.
+    #[test]
+    fn a_runs_labels_stand_for_the_order_it_gives() {
+        deep(async {
+            let klein = "flux.3-klein/image";
+            // The second one's names look like labels, and the third one's are the labels.
+            for (tool, prompt, words) in [
+                (klein, with_pictures("<Mara> stands on <edit:Stage>.", ["Mara", "Stage"], None), "image 2 stands on image 1."),
+                ("qwen-image-2/image", with_pictures("<image1> stands on <image2>.", ["image1", "image2"], Some(1)), "<image2> stands on <image1>."),
+                ("minimax-h3/generate", with_pictures("<mara> stands on <edit:STAGE>.", ["Mara", "Stage"], None), "<mara> stands on <STAGE>."),
+            ] {
+                let first = sent(tool, &prompt, true).await["prompt"].take();
+                assert_eq!((&first["text"], &first["references"][0]["role"]), (&words.into(), &"edit".into()), "{tool}");
+                assert_eq!(sent(tool, &first, true).await["prompt"], first, "{tool}, asked again");
+            }
+
+            let beside = with_pictures("Put <Mara>'s coat on the person in image 2.", ["Mara", "Stage"], Some(1));
+            let mut wanted = beside.clone();
+            wanted["text"] = "Put image 1's coat on the person in image 2.".into();
+            assert_eq!(sent(klein, &beside, true).await["prompt"], wanted);
+
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            pictures().iter().for_each(|(_, bytes, _)| drop(super::files::hold_in(&api, &id, bytes).unwrap()));
+            let input = serde_json::json!({"prompt": with_pictures("<edit:Mara> on <edit:Stage>.", ["Mara", "Stage"], None)}).as_object().cloned();
+            let ask = RunRequest { target: klein.into(), on: vec![super::On::Machine("rental".into())], project: Some(id), input, ..Default::default() };
+            assert_eq!(super::request(&api, "two", ask).await.unwrap_err().code, "multiple_edit_targets");
+            api.down().await.unwrap();
+        });
+    }
+
+    /// The files under `dir`, but not `but`, that hold one of `texts`.
+    fn traces(dir: &std::path::Path, but: &std::path::Path, texts: &[&str]) -> Vec<(String, std::path::PathBuf)> {
+        let mut found = vec![];
+        for entry in std::fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.path().as_path() != but) {
+            let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
+            if kind.is_dir() { found.extend(traces(&path, but, texts)); }
+            if !kind.is_file() { continue }
+            let held = String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
+            found.extend(texts.iter().filter(|text| held.contains(**text)).map(|text| ((*text).to_owned(), path.clone())));
+        }
+        found
+    }
+
+    /// A shot of a minute being made, asked on the machine "rental".
+    struct Shooting {
+        api: std::sync::Arc<crate::api::Api>,
+        base: String,
+        id: String,
+        run: ::api::ids::RunId,
+        told: std::collections::BTreeMap<&'static str, std::sync::Arc<crate::compute_machine::tests::Told>>,
+    }
+
+    impl Shooting {
+        /// The frame each segment of it ends at.
+        const ENDS: [u32; 5] = [294, 583, 872, 1161, 1450];
+
+        fn hash(bytes: &str) -> String {
+            format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)))
+        }
+
+        /// Its description is divided already. `placed`: when "rental" is lost it may go to "second".
+        async fn begun(dir: &std::path::Path, placed: bool) -> Self {
+            Self::begun_by(dir, placed, false, &[]).await
+        }
+
+        /// Asked by `cozy run`, or `boxed`: by Render on a box. The fox is out of the picture as the segments `away` end.
+        async fn begun_by(dir: &std::path::Path, placed: bool, boxed: bool, away: &[usize]) -> Self {
+            Self::begun_in(dir, film_of(offline(dir), dir).await, placed, boxed, away).await
+        }
+
+        /// In project `id` of `api`, served at `base`.
+        async fn begun_in(dir: &std::path::Path, (api, base, id): (std::sync::Arc<crate::api::Api>, String, String), placed: bool, boxed: bool, away: &[usize]) -> Self {
+            use crate::compute_machine::tests::FakeMachine;
+            let mut told = std::collections::BTreeMap::new();
+            for name in ["rental", "second"] {
+                let address = format!("in-process://{name}");
+                let machine = FakeMachine::serving(&address);
+                told.insert(name, machine.told.clone());
+                let endpoint = crate::store::Endpoint { worker_id: name.into(), address, addresses: vec![], pin: [0; 32] };
+                let row = crate::store::MachineRow { endpoint: Some(endpoint), ..rented(dir, name, ::api::calcifer::MachineState::Ready) };
+                api.calcifer.put_machine_with_link(&row, crate::link::Link::from_machine(std::sync::Arc::new(machine))).unwrap();
+                api.machines.watch(&api.calcifer.maintenance_store().machine(name).unwrap().unwrap());
+            }
+            let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental", "second"]}));
+            assert!(keep.send().await.unwrap().status().is_success());
+            if boxed {
+                return Self { api, base, id, run: ::api::ids::RunId::mint([0; 12]), told }.beside("Walk", away).await;
+            }
+            let ask = RunRequest {
+                target: "minimax-h3/generate".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": "A fox runs through snow.", "duration_s": 60, "seed": 7}).as_object().cloned(), ..Default::default()
+            };
+            let asked = if placed { super::request_vlm(&api, "minute", ask, true).await.unwrap() } else { super::request(&api, "minute", ask).await.unwrap() };
+            assert!(asked.notes.iter().any(|note| note.message.contains("in 5 segments")), "{:?}", asked.notes);
+            Self { api, base, id, run: asked.run.id, told }.divided(away).await
+        }
+
+        /// The same words and seed again, of box `name`.
+        async fn beside(&self, name: &str, away: &[usize]) -> Self {
+            let is_one = |row: &crate::store::RunRow| row.target.contains("minimax-h3/generate");
+            let store = || self.api.calcifer.project_store(&self.id).unwrap();
+            let had: Vec<_> = store().runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(is_one).map(|row| row.id).collect();
+            for (route, asked) in [
+                ("assets", serde_json::json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A fox runs through snow.", "duration_s": 60}})),
+                ("runs", serde_json::json!({"names": [name], "on": ["rental"], "seeds": [7]})),
+            ] {
+                let answer = reqwest::Client::new().post(format!("{}/v1/projects/{}/{route}", self.base, self.id)).header("idempotency-key", format!("{route}-{name}")).json(&asked).send().await.unwrap();
+                assert!(answer.status().is_success(), "{route}: {}", answer.text().await.unwrap());
+            }
+            let run = run_that(&self.api, &self.id, "is the box's", |row| is_one(row) && !had.contains(&row.id)).await.id;
+            Self { api: self.api.clone(), base: self.base.clone(), id: self.id.clone(), run, told: self.told.clone() }.divided(away).await
+        }
+
+        async fn divided(self, away: &[usize]) -> Self {
+            let divide = run_that(&self.api, &self.id, "divides", |row| row.target.contains("prompt-enhancer/divide") && row.state == crate::store::State::Accepted).await;
+            let given: serde_json::Value = serde_json::from_str(divide.spec.payload.as_ref().unwrap().get()).unwrap();
+            assert_eq!(given["segments"].as_array().unwrap().len(), 5, "{given}");
+            let there = |n: usize| if away.contains(&n) { vec![] } else { vec!["the red fox"] };
+            let segments: Vec<_> = (1..=5)
+                .map(|n| serde_json::json!({"happens": format!("Step {n}"), "ends": format!("It stops at {n}"), "in_picture": there(n), "place_in_picture": true})).collect();
+            self.api.calcifer.ended_here(&divide.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments, "warnings": ["A line is lost."]})));
+            self
+        }
+
+        /// What the file of its film so far says.
+        fn film(&self) -> String {
+            use crate::store::RunJournal as _;
+            let path = self.store().output(self.run.as_str(), "video", 0).unwrap().unwrap().path.unwrap();
+            std::fs::read_to_string(crate::project::vault::resolve_path(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        /// Its project's files hold film `n`, and no other.
+        async fn only_film(&self, n: usize) {
+            let files = crate::project::vault::resolve_path(crate::project::of_landing(&self.row().out_dir).unwrap()).unwrap().join("files");
+            let films = || std::fs::read_dir(&files).unwrap().filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok()).filter(|text| text.starts_with("film")).collect::<Vec<_>>();
+            let tidy = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while films() != [format!("film {n}")] { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            });
+            assert!(tidy.await.is_ok(), "{:?}", films());
+        }
+
+        fn store(&self) -> crate::store::RunStore<'_> {
+            crate::store::RunStore::Project(self.api.calcifer.project_store(&self.id).unwrap())
+        }
+
+        fn row(&self) -> crate::store::RunRow {
+            use crate::store::RunJournal as _;
+            self.store().run(self.run.as_str()).unwrap().unwrap()
+        }
+
+        fn settle(&self, outcome: ::api::machine::Outcome) {
+            self.settle_run(&self.run, outcome);
+        }
+
+        fn settle_run(&self, run: &::api::ids::RunId, outcome: ::api::machine::Outcome) {
+            use crate::store::RunJournal as _;
+            let events = self.store().settle(run.as_str(), &outcome, 1).unwrap();
+            self.api.calcifer.publish(run, events);
+            self.api.calcifer.wake(run);
+        }
+
+        /// Its segment `n` is with a machine, as the run's `attempt`: it goes on from the segment before.
+        async fn sent(&self, n: usize, attempt: u32) -> crate::store::RunRow {
+            let sent = run_that(&self.api, &self.id, "is sent", |row| row.id == self.run && row.state == crate::store::State::Accepted && row.attempt == attempt).await;
+            let payload: serde_json::Value = serde_json::from_str(sent.spec.payload.as_ref().unwrap().get()).unwrap();
+            let words = sent_prompt(&sent);
+            assert!(words.contains(&format!("Step {n}.")) && words.contains("A red fox") && words.contains(". Deep snow."), "{words}");
+            assert_eq!(payload["seed"], ::api::calcifer::goes::segment_seed(7, n - 1));
+            if n > 1 {
+                assert_eq!(payload["pickup"]["out_frame"], Self::ENDS[n - 2], "{payload}");
+                let film = Self::hash(&format!("film {}", n - 1));
+                assert_eq!(payload["pickup"]["take"]["file"], film);
+                assert!(sent.inputs.iter().any(|(input, _)| input.to_string() == film), "segment {n} doesn't bring the film");
+            }
+            sent
+        }
+
+        /// Segment `n`, `sent` to its machine, is made there. What `slow` names of it comes here only once it's told to (`arrive`).
+        fn makes(&self, n: usize, sent: &crate::store::RunRow, slow: &[&str]) {
+            let told = &self.told[sent.machine.as_deref().unwrap()];
+            let made = ["video", "latents"].map(|output| {
+                let bytes = format!("{} {n}", if output == "video" { "film" } else { output });
+                let key = (sent.sent_id().as_str().to_owned(), output.to_owned());
+                if slow.contains(&output) {
+                    told.slow.send_modify(|slow| drop(slow.insert(key.clone())));
+                }
+                told.made.lock().unwrap().insert(key, bytes.clone().into());
+                let media_type = if output == "video" { "video/mp4" } else { "application/x-safetensors" };
+                ::api::machine::Product { output: output.into(), rev: 1, length: bytes.len() as u64, digest: Self::hash(&bytes), media_type: media_type.into(), ..Default::default() }
+            });
+            let result = serde_json::json!({"video": {"num_frames": Self::ENDS[n - 1]}}).to_string();
+            self.settle(::api::machine::Outcome { status: "succeeded".into(), result: ::api::machine::Json::parse(result).ok(), outputs: made.into(), execution_ms: 100, ..Default::default() });
+        }
+
+        /// Output `name` is here, and it's `bytes`.
+        async fn here(&self, name: &str, index: usize, bytes: &str) {
+            use crate::store::RunJournal as _;
+            let landed = || self.store().output(self.run.as_str(), name, index as u32).unwrap().is_some_and(|item| item.exported_rev == Some(item.rev) && item.digest == Self::hash(bytes));
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while !landed() { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            }).await.unwrap_or_else(|_| panic!("{name} {index} isn't here"));
+        }
+
+        /// What looks for the fox in its film so far.
+        async fn finder(&self) -> crate::store::RunRow {
+            run_that(&self.api, &self.id, "looks for the fox", |row| row.target.contains("character/find_in_video") && row.state == crate::store::State::Accepted).await
+        }
+
+        /// `finder` finds the place, its first picture, and the fox, its second.
+        fn finds(&self, finder: &crate::store::RunRow) {
+            self.finds_as(finder, "a still");
+        }
+
+        /// Both are `picture`.
+        fn finds_as(&self, finder: &crate::store::RunRow, picture: &'static str) {
+            self.told["rental"].made.lock().unwrap().insert((finder.sent_id().as_str().to_owned(), "pictures".into()), picture.into());
+            let still = |index| ::api::machine::Product {
+                output: "pictures".into(), index, rev: 1, length: picture.len() as u64, digest: Self::hash(picture), media_type: "image/webp".into(), ..Default::default()
+            };
+            let result = ::api::machine::Json::parse(r#"{"of": [1, 0]}"#).ok();
+            self.settle_run(&finder.id, ::api::machine::Outcome { status: "succeeded".into(), result, outputs: vec![still(1), still(2)], ..Default::default() });
+        }
+
+        /// Both pictures of `finder` have landed.
+        async fn landed(&self, finder: &::api::ids::RunId) {
+            use crate::store::RunJournal as _;
+            let landed = |index| self.store().output(finder.as_str(), "pictures", index).unwrap().is_some_and(|item| item.exported_rev == Some(item.rev));
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while !(landed(1) && landed(2)) { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            }).await.unwrap_or_else(|_| panic!("the pictures of {finder} haven't landed"));
+        }
+
+        fn arrive(&self) {
+            self.told.values().for_each(|told| told.slow.send_modify(|slow| slow.clear()));
+        }
+
+        /// It ended with `count` segments: their film is its video, and what it says of itself is theirs.
+        async fn ended(&self, count: usize, latents: &[usize]) -> ::api::calcifer::Run {
+            let ended = run_that(&self.api, &self.id, "ends", |row| row.id == self.run && row.state == crate::store::State::Settled).await;
+            let ended = self.api.calcifer.record(&ended).unwrap();
+            assert_eq!(ended.status, ::api::calcifer::Status::Completed, "{:?}", ended.reason);
+            let read = |output: &::api::calcifer::OutputItem| std::fs::read_to_string(output.path.as_ref().unwrap_or_else(|| panic!("{} isn't here", output.name))).unwrap();
+            assert_eq!(ended.output.iter().filter(|output| output.name == "video").map(read).collect::<Vec<_>>(), [format!("film {count}")]);
+            let kept = ended.output.iter().filter(|output| output.name == ::api::calcifer::goes::LATENTS);
+            assert_eq!(kept.map(read).collect::<Vec<_>>(), latents.iter().map(|n| format!("latents {n}")).collect::<Vec<_>>());
+            assert!(ended.output.iter().all(|output| output.name != ::api::calcifer::goes::FILM));
+            let result = ended.result.as_ref().unwrap();
+            assert_eq!(result["seams"], serde_json::json!(Self::ENDS[..count - 1]));
+            assert_eq!(result["shot"]["segments"].as_array().unwrap().len(), count);
+            assert_eq!(result["shot"]["segments"][count - 1]["prompt"], format!("Step {count}"));
+            assert_eq!(ended.execution_ms, Some(count as u64 * 100));
+            let short = ended.warnings.iter().find(|warning| warning.code == ::api::calcifer::goes::SHORT).map(|warning| warning.message.as_str());
+            assert_eq!((ended.short(), short.is_some_and(|said| said.contains(&format!("of the 60 s asked for ({count} of 5 segments)")))), (count < 5, count < 5), "{short:?}");
+            assert!(ended.warnings.iter().any(|warning| warning.message == "A line is lost."), "{:?}", ended.warnings);
+            ended
+        }
+
+        fn lost(&self) {
+            self.api.calcifer.machine_ended("rental", "rental shut down").unwrap();
+        }
+    }
+
+    fn said_short(run: &::api::calcifer::Run) -> &str {
+        run.warnings.iter().find(|warning| warning.code == ::api::calcifer::goes::SHORT).map_or("", |warning| warning.message.as_str())
+    }
+
+    /// A minute is one run: its description is divided once, each segment is sent from the end of the one before, and the film so far and
+    /// what each segment left are here before the next goes. Stopped, or its machine lost, it ends with the segments that are done.
+    #[test]
+    fn a_shot_longer_than_its_model_makes_is_one_run_of_several() {
+        deep(async {
+            for ending in ["made", "stopped", "lost"] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun(dir.path(), false).await;
+                let goes = if ending == "made" { 5 } else { 2 };
+                for n in 1..=goes {
+                    let sent = shot.sent(n, n as u32).await;
+                    if n > 1 {
+                        let payload: serde_json::Value = serde_json::from_str(sent.spec.payload.as_ref().unwrap().get()).unwrap();
+                        let latents = Shooting::hash(&format!("latents {}", n - 1));
+                        assert_eq!(payload["pickup"]["take"]["latents"], latents);
+                        assert!(sent.inputs.iter().any(|(input, _)| input.to_string() == latents), "segment {n} doesn't bring its latents");
+                    }
+                    shot.makes(n, &sent, &[]);
+                }
+                if ending != "made" {
+                    shot.sent(3, 3).await;
+                }
+                match ending {
+                    "stopped" => {
+                        shot.api.calcifer.cancel(&shot.run).unwrap();
+                        shot.settle(::api::machine::Outcome { status: "canceled".into(), execution_ms: 7, ..Default::default() });
+                    }
+                    "lost" => shot.lost(),
+                    _ => {}
+                }
+                let ended = shot.ended(goes, &(1..=goes).collect::<Vec<_>>()).await;
+                assert!(ended.retry.is_none());
+                assert_eq!(said_short(&ended).contains("rental shut down"), ending == "lost", "{}", said_short(&ended));
+                // Asked again, it's the whole shot again, in the words that were typed.
+                let row = shot.row();
+                assert_eq!(row.outcome.as_ref().unwrap().execution_ms, 100, "{ending}: what the next one is estimated by");
+                let again = super::asked(&row, &shot.api.calcifer.prompt(&row).unwrap()).unwrap();
+                assert_eq!((&again.input["duration_s"], &again.input["prompt"]["text"]), (&serde_json::json!(60), &serde_json::json!("A fox runs through snow.")));
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// Whoever is out of the picture as a segment ends, and in it again later, is looked for in the film so far, and that segment is shown
+    /// them, no other. If they can't be found, it goes without, and the run says so.
+    #[test]
+    fn who_comes_back_into_a_shot_is_shown_out_of_its_film() {
+        deep(async {
+            for found in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun_by(dir.path(), false, false, &[2]).await;
+                shot.makes(1, &shot.sent(1, 1).await, &[]);
+                shot.makes(2, &shot.sent(2, 2).await, &[]);
+                let finder = shot.finder().await;
+                let waits = shot.api.calcifer.record(&shot.row()).unwrap().waiting;
+                assert_eq!(waits.as_deref(), Some("looking for A red fox in the film so far, for segment 3 of 5"));
+                let asked: serde_json::Value = serde_json::from_str(finder.spec.payload.as_ref().unwrap().get()).unwrap();
+                let look: Vec<_> = asked["look_for"].as_array().unwrap().iter()
+                    .map(|one| (one["looks"].as_str().unwrap(), one["place"].as_bool().unwrap(), one["from_s"].as_f64().unwrap(), one["until_s"].as_f64().unwrap())).collect();
+                assert_eq!(look, [("A red fox", false, 0.0, 583.0 / 24.0), ("Deep snow", true, 0.0, 583.0 / 24.0)]);
+                assert_eq!(asked["video"], Shooting::hash("film 2"));
+
+                match found {
+                    true => shot.finds(&finder),
+                    false => shot.settle_run(&finder.id, ::api::machine::Outcome { status: "failed".into(), ..Default::default() }),
+                }
+                let third = shot.sent(3, 3).await;
+                let payload = |row: &crate::store::RunRow| serde_json::from_str::<serde_json::Value>(row.spec.payload.as_ref().unwrap().get()).unwrap();
+                let shown = payload(&third)["prompt"]["references"].as_array().cloned().unwrap_or_default();
+                let brings = |row: &crate::store::RunRow| row.inputs.iter().any(|(input, _)| input.to_string() == Shooting::hash("a still"));
+                let names: Vec<_> = shown.iter().map(|one| (one["key"].as_str().unwrap(), one["role"].as_str().unwrap())).collect();
+                assert_eq!((names, brings(&third)), if found { (vec![("red fox", "returns"), ("setting", "returns")], true) } else { (vec![], false) });
+                assert_eq!(sent_prompt(&third).contains("A red fox, <red fox>. Deep snow. The place is <setting>."), found, "{}", sent_prompt(&third));
+                let said = shot.api.calcifer.record(&shot.row()).unwrap().warnings;
+                assert_eq!(said.iter().any(|warning| warning.code == "shot_still" && warning.message.starts_with("No picture of A red fox was found")), !found, "{said:?}");
+
+                shot.makes(3, &third, &[]);
+                let fourth = shot.sent(4, 4).await;
+                assert!(payload(&fourth)["prompt"]["references"].as_array().is_none_or(Vec::is_empty) && !brings(&fourth));
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// `count` files hold one of `texts` under `root`, all staged for a run.
+    async fn staged_only(root: &std::path::Path, texts: &[&str], count: usize) {
+        let mut found = vec![];
+        for _ in 0..1000 {
+            found = traces(root, root, texts);
+            if found.len() == count && found.iter().all(|(_, path)| path.starts_with(root.join(".vault-inputs"))) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{texts:?}: {found:?}");
+    }
+
+    /// The stills are in the project only until the segment they're for has them, and staged for it only until the shot ends, as is the film
+    /// it goes on from. Once its box is deleted for good, nothing of the shot is left.
+    #[test]
+    fn the_stills_of_a_shot_are_gone_before_its_film_is() {
+        deep(async {
+            for boxed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun_by(dir.path(), false, boxed, &[4]).await;
+                for n in 1..=4 {
+                    shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                }
+                shot.finds(&shot.finder().await);
+                let fifth = shot.sent(5, 5).await;
+                let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+                let here = |texts: &[&str]| traces(&root, &root, texts);
+                staged_only(&root, &["a still"], 1).await;
+                if !boxed {
+                    // A person has the same film searched meanwhile: those pictures are theirs.
+                    let look = serde_json::json!([{"looks": "a fox", "place": false, "from_s": 0, "until_s": 5}]);
+                    let input = serde_json::json!({"video": Shooting::hash("film 4"), "look_for": look}).as_object().cloned();
+                    let ask = RunRequest { target: "_/character/find_in_video".into(), on: vec![super::On::Machine("rental".into())], project: Some(shot.id.clone()), input, ..Default::default() };
+                    let mine = super::request(&shot.api, "mine", ask).await.unwrap().run.id;
+                    shot.finds_as(&run_that(&shot.api, &shot.id, "is sent", |row| row.id == mine && row.state == crate::store::State::Accepted).await, "my picture");
+                    shot.landed(&mine).await;
+                }
+                shot.makes(5, &fifth, &[]);
+                shot.ended(5, &[1, 2, 3, 4, 5]).await;
+                // What a person's own run read stays with that run.
+                staged_only(&root, if boxed { &["a still", "film 4"] } else { &["a still"] }, 0).await;
+                assert!(!here(&["film 5"]).is_empty());
+                assert_eq!(here(&["my picture"]).is_empty(), boxed);
+                if boxed {
+                    let deleted = reqwest::Client::new().delete(format!("{}/v1/projects/{}/assets/Walk", shot.base, shot.id)).header("idempotency-key", "gone").send().await.unwrap();
+                    assert!(deleted.status().is_success(), "{}", deleted.text().await.unwrap());
+                    crate::project::purge::past_undo(&root).await;
+                    assert_eq!(here(&["a still", "film 4", "film 5", "latents 5"]), []);
+                }
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// A box is deleted while its last segment is made. The film it ends with is that box's: it's back with Undo, whenever that is, and gone with
+    /// the box if nobody wants it back. A new box of its name doesn't get it.
+    #[test]
+    fn a_film_that_ends_after_its_box_was_deleted_goes_and_comes_back_with_it() {
+        deep(async {
+            for (undone, another) in [(None, false), (None, true), (Some("before"), false), (Some("after"), false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
+                for n in 1..=4 {
+                    shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                }
+                let fifth = shot.sent(5, 5).await;
+                let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+                // What a person put there themselves is no run's.
+                std::fs::write(root.join("files").join("film of mine.txt"), "my film").unwrap();
+                let http = reqwest::Client::new();
+                let at = format!("{}/v1/projects/{}", shot.base, shot.id);
+                let sent = async |ask: reqwest::RequestBuilder, key: &str| {
+                    let answer = ask.header("idempotency-key", key).send().await.unwrap();
+                    assert!(answer.status().is_success(), "{key}: {}", answer.text().await.unwrap());
+                };
+                sent(http.delete(format!("{at}/assets/Walk")), "gone").await;
+                if another {
+                    let new = serde_json::json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A crow.", "duration_s": 5}});
+                    sent(http.post(format!("{at}/assets")).json(&new), "another").await;
+                }
+                if undone == Some("before") { sent(http.post(format!("{at}/history/undo")), "back").await; }
+                // Its machine had made it before it heard of that.
+                if shot.row().state != crate::store::State::Settled { shot.makes(5, &fifth, &[]); }
+                run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
+                let film = shot.api.calcifer.record(&shot.row()).unwrap().output.iter().find(|output| output.name == "video").and_then(|output| output.sha256.as_ref()).unwrap().to_string();
+                let film = (1..=5).map(|n| format!("film {n}")).find(|text| Shooting::hash(text) == film).unwrap();
+                if undone == Some("after") {
+                    // Not before the project has taken it.
+                    let taken = async { while traces(&root.join("files"), &root, &[film.as_str()]).is_empty() || crate::project::purge::renders(&root) { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
+                    tokio::time::timeout(std::time::Duration::from_secs(60), taken).await.expect("the film lands");
+                    sent(http.post(format!("{at}/history/undo")), "back").await;
+                }
+                crate::project::purge::past_undo(&root).await;
+                let left = traces(&root.join("files"), &root, &["film ", "latents "]);
+                let films: Vec<_> = left.iter().filter(|(_, path)| std::fs::read_to_string(path).unwrap() == film).collect();
+                assert_eq!(films.len(), usize::from(undone.is_some()), "{undone:?}, another {another}: {left:?}");
+                assert!(undone.is_some() || left.iter().all(|(_, path)| path.ends_with("film of mine.txt")), "another {another}: {left:?}");
+                assert_eq!(std::fs::read_to_string(root.join("files").join("film of mine.txt")).unwrap(), "my film");
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// A shot's take is gone and its files stay, as a box that lost what it made has them (cl-1873), or an older Cozy left them. They are listed,
+    /// and asked to delete them, Cozy refuses: each is still there. What a take uses isn't listed, nor what a person added, renamed or moved.
+    #[test]
+    fn leftover_files_are_named_and_none_goes() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
+            for n in 1..=5 {
+                shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+            }
+            shot.ended(5, &[1, 2, 3, 4, 5]).await;
+            let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+            let http = reqwest::Client::new();
+            let at = format!("{}/v1/projects/{}/leftovers", shot.base, shot.id);
+            let left = async || http.get(&at).send().await.unwrap().json::<::api::calcifer::project::Leftovers>().await.unwrap();
+            let done = async { while crate::project::purge::renders(&root) { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
+            tokio::time::timeout(std::time::Duration::from_secs(60), done).await.expect("its render ends");
+            assert_eq!(left().await, Default::default(), "its take has them");
+
+            crate::project::leftovers::lose_takes(&root, "Walk");
+            let files = root.join("files");
+            let of = |bytes: &str| traces(&files, &files, &[bytes]).pop().unwrap().1;
+            std::fs::write(files.join("mine.txt"), "my own").unwrap();
+            std::fs::rename(of("latents 1"), files.join("kept.bin")).unwrap();
+            std::fs::create_dir(files.join("mine")).unwrap();
+            std::fs::rename(of("latents 2"), files.join("mine").join("kept.bin")).unwrap();
+            // As long as before, so only its bytes say it.
+            let changed = of("latents 3");
+            std::fs::remove_file(&changed).unwrap();
+            std::fs::write(&changed, "latents X").unwrap();
+
+            let listed = left().await;
+            let hashes = |of: &::api::calcifer::project::Leftovers| of.files.iter().map(|file| file.sha256.clone()).collect::<std::collections::BTreeSet<_>>();
+            let named = |texts: &[&str]| texts.iter().map(|text| Shooting::hash(text)).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(hashes(&listed), named(&["film 5", "latents 3", "latents 4", "latents 5"]));
+            assert_eq!(listed.bytes, 6 + 3 * 9);
+            let asked: Vec<_> = hashes(&listed).into_iter().collect();
+            for (key, at, body) in [("delete", format!("{at}/delete"), serde_json::json!({"files": asked})), ("reclaim", at.replace("/leftovers", "/reclaim"), serde_json::json!({"yes": true}))] {
+                let refused = http.post(&at).header("idempotency-key", key).json(&body).send().await.unwrap();
+                assert_eq!(refused.status(), 409, "{at}");
+                assert_eq!(refused.json::<serde_json::Value>().await.unwrap()["error"]["code"], "leftovers_kept", "{at}");
+            }
+            assert_eq!(left().await, listed);
+            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X")]
+                .into_iter().chain(["film 5", "latents 4", "latents 5"].map(|bytes| (of(bytes), bytes)))
+            {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+            }
+            shot.api.down().await.unwrap();
+        });
+    }
+
+    /// A shot is stopped as its pictures are found but not here yet: they don't stay either.
+    #[test]
+    fn the_stills_of_a_stopped_shot_go_as_they_land() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun_by(dir.path(), false, false, &[2]).await;
+            for n in 1..=2 {
+                shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+            }
+            let finder = shot.finder().await;
+            shot.told["rental"].slow.send_modify(|slow| drop(slow.insert((finder.sent_id().as_str().to_owned(), "pictures".into()))));
+            shot.finds(&finder);
+            shot.api.calcifer.cancel(&shot.run).unwrap();
+            run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
+            shot.arrive();
+            shot.landed(&finder.id).await;
+            let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+            staged_only(&root, &["a still"], 0).await;
+            shot.api.down().await.unwrap();
+        });
+    }
+
+    /// Of a shot in an encrypted project, neither the stills nor whom they show, the words or the film are anywhere on this computer but in it.
+    #[test]
+    fn the_stills_of_an_encrypted_shot_are_only_in_its_project() {
+        use crate::project::vault::{self, locking_tests::{VAULT_TEST_SERIAL, open_test_vault}};
+        deep(async {
+            let _serial = VAULT_TEST_SERIAL.lock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let dir = platform::durable::canonical(dir.path()).unwrap();
+            let api = offline(&dir);
+            let project = open_test_vault(&api, &dir, "secret", "a passphrase of some length");
+            let base = served(&api).await;
+            let shot = Shooting::begun_in(&dir, (api, base, project.id.clone()), false, false, &[2]).await;
+            for n in [1, 2] {
+                shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+            }
+            shot.finds(&shot.finder().await);
+            let third = shot.sent(3, 3).await;
+            assert!(third.inputs.iter().any(|(input, _)| input.to_string() == Shooting::hash("a still")));
+            let view = vault::resolve_path(&project.root).unwrap();
+            let texts = ["a still", "film 2", "red fox", "Deep snow", "fox runs"];
+            assert_eq!(traces(&dir, &view, &texts), []);
+            let inside = traces(&view, &dir, &texts);
+            assert!(["a still", "film 2"].iter().all(|text| inside.iter().any(|(found, _)| found == text)), "the search finds nothing: {inside:?}");
+            shot.api.down().await.unwrap();
+        });
+    }
+
+    /// What a box shows of a model comes from its card as it was read once. The Hub is asked for one that wasn't, and never for what Cozy's own
+    /// tools read by default.
+    #[test]
+    fn a_box_and_the_tools_ask_nothing_that_is_known_here() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (hears, is_gone) = (heard.clone(), gone.clone());
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let path = request.uri().path().to_owned();
+                hears.lock().unwrap().push(path.clone());
+                match path.as_str() {
+                    _ if is_gone.load(std::sync::atomic::Ordering::SeqCst) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "/v1/models/acme/lora" => axum::Json(serde_json::json!({"model": {"org": "acme", "name": "lora", "created_at": "2026-12-01T00:00:00Z", "kind": "lora",
+                        "family": "flux-3-klein", "triggers": ["ohwx"], "strength": 0.8, "tags": ["style"]}, "releases": [], "checkpoints": []})).into_response(),
+                    "/v1/models" => axum::Json(serde_json::json!({"models": [{"org": "black-forest-labs", "name": "flux-3-klein", "kind": "base", "family": "flux-3-klein",
+                        "expert": {"summary": "All-round"}}], "search": {"total": 1}})).into_response(),
+                    _ => (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}}))).into_response(),
+                }
+            });
+            use axum::response::IntoResponse as _;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = calcifer_in(dir.path(), api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap());
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().route("/v1/tools", axum::routing::get(crate::toolbox::list)).with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let get = async |path: &str| reqwest::get(format!("{base}/{path}")).await.unwrap().json::<serde_json::Value>().await.unwrap();
+
+            let tools = get("tools").await;
+            let slots = tools["tools"].as_array().unwrap().iter().flat_map(|tool| tool["models"].as_array().into_iter().flatten().chain(tool.get("model")));
+            let unknown: Vec<_> = slots.filter(|slot| slot["default"].is_string() && slot["kind"].is_null()).map(|slot| slot["default"].clone()).collect();
+            assert!(unknown.is_empty(), "add these to `OURS`: {unknown:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
+
+            for _ in 0..3 {
+                let card = get("models/acme/lora?kept=true").await;
+                assert_eq!((&card["triggers"], &card["strength"], &card["family"]), (&serde_json::json!(["ohwx"]), &0.8.into(), &"flux-3-klein".into()), "{card}");
+            }
+            // One of a person's own has no card, and the page is told so without an error.
+            assert_eq!(get("models/local/hers?kept=true").await["model"], "local/hers");
+            assert_eq!(*heard.lock().unwrap(), ["/v1/models/acme/lora"]);
+
+            // That one card isn't all that Auto chooses by: it reads the catalog beside its first choice, and never again.
+            let reads = || heard.lock().unwrap().iter().filter(|path| *path == "/v1/models").count();
+            for _ in 0..3 {
+                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
+                crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                assert_eq!(reads(), 1);
+            }
+
+            // With the Hub gone, the lists show what was seen of it, and say so.
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let all = get("models?q=klein&family=flux-3-klein").await;
+            assert_eq!((&all["kept"], &all["total"], &all["models"][0]["model"]), (&true.into(), &1.into(), &"black-forest-labs/flux-3-klein".into()), "{all}");
+            let loras = get("models?role=lora&tag=style").await;
+            assert_eq!((&loras["total"], &loras["models"][0]["triggers"]), (&1.into(), &serde_json::json!(["ohwx"])), "{loras}");
+            let card = get("models/acme/lora").await;
+            assert_eq!((&card["kept"], &card["strength"], &card["releases"]), (&true.into(), &0.8.into(), &serde_json::json!([])), "{card}");
+            // By this the picker knows that it goes with its box's model.
+            assert_eq!((&card["kind"], &card["family"]), (&"lora".into(), &"flux-3-klein".into()), "{card}");
+            for unseen in ["models/acme/unseen", "models/acme/lora?release=1.0.0"] {
+                assert!(get(unseen).await["error"].is_object(), "{unseen}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Auto's choice comes before its render, and doesn't wait for a Hub that takes the question and says nothing: by what an earlier version kept
+    /// of its models it goes on at once, and with nothing kept only the first one waits.
+    #[test]
+    fn auto_waits_for_no_silent_hub() {
+        use ::api::machine as v1;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// A question the Hub has open, until who asked gives up.
+        struct Open(std::sync::Arc<AtomicUsize>);
+        impl Drop for Open {
+            fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
+        }
+        deep(async {
+            for kept in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (open, most) = <(std::sync::Arc<AtomicUsize>, std::sync::Arc<AtomicUsize>)>::default();
+                let asked = most.clone();
+                let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                    let _open = (request.uri().path() == "/v1/models").then(|| {
+                        most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                        Open(open.clone())
+                    });
+                    std::future::pending::<()>().await;
+                });
+                let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+                tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+                if kept {
+                    let cache = platform::paths::Home::under(&dir.path().join("home")).cache_dir();
+                    std::fs::create_dir_all(&cache).unwrap();
+                    let klein = serde_json::json!({(format!("{origin} black-forest-labs/flux-3-klein")): {"model": "black-forest-labs/flux-3-klein", "role": "model", "family": "flux-3-klein"}});
+                    std::fs::write(cache.join("kept-model-catalog.json"), klein.to_string()).unwrap();
+                }
+                let (api, _, id) = film_of(calcifer_in(dir.path(), origin.clone()), dir.path()).await;
+                assert_eq!(api.machines.hubs.model_tags.entries_for_hub(origin.as_str()).len(), usize::from(kept));
+                // This computer, the only machine, with a card and Qwen4.
+                api.machines.local_up().await.unwrap();
+                while api.machines.live_frame("local").is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let (qwen4, release) = crate::vlm::default_qwen4_checkpoint().split_once('@').unwrap();
+                let held = v1::Checkpoint { tree: format!("sha256:{}", "a".repeat(64)), manifest: format!("sha256:{}", "b".repeat(64)), role: "model".into(), release: release.into(),
+                    bytes: 20 << 30, held_bytes: 20 << 30, complete: Some(true), ..Default::default() };
+                api.machines.stream_test_frame("local", v1::StatusFrame {
+                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), ..Default::default() },
+                    gpus: vec![v1::Gpu { name: "NVIDIA GeForce RTX 5090".into(), memory_bytes: 32 << 30, ..Default::default() }],
+                    serving_gpus: 1, queue: Some(vec![]), files_memory_bytes: Some(64 << 30), swap: Some(v1::Swap::Off),
+                    models: vec![v1::Model { model: qwen4.into(), checkpoints: vec![held], ..Default::default() }],
+                    ..Default::default()
+                });
+                let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+                for n in 1..=3 {
+                    let ask = serde_json::from_value::<RunRequest>(serde_json::json!({"target": "auto", "project": id, "terms": ["prompt=a cat"]})).unwrap();
+                    let (key, began) = (format!("auto-{n}"), std::time::Instant::now());
+                    super::request(&api, &key, ask).await.unwrap();
+                    assert!(store.recorded(&super::auto_route_run_key(&key)).unwrap().is_some(), "its routing wasn't sent");
+                    let waited = began.elapsed() > std::time::Duration::from_secs(4);
+                    assert_eq!(waited, !kept && n == 1, "kept {kept}, choice {n}: {:?}", began.elapsed());
+                }
+                assert_eq!(asked.load(SeqCst), 1, "its catalog is read once at a time");
+                api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// The Hub isn't asked about what a person named themselves: a model or LoRA of their own, a file, another place's address, a package of
+    /// their own. Not as a box opens, its render is estimated or sent, and not beside a public LoRA, which it's still asked about.
+    #[test]
+    fn the_hub_is_asked_only_about_its_own() {
+        const MARK: &str = "annaschmidt";
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let hears = heard.clone();
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                hears.lock().unwrap().push(format!("{} {} {:?} {}", parts.method, parts.uri, parts.headers, String::from_utf8_lossy(&body)));
+                (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}})))
+            });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+
+            // The number under which an earlier version sent run reports.
+            let number = platform::paths::Home::under(&dir.path().join("home")).calcifer().join("report-id");
+            std::fs::create_dir_all(number.parent().unwrap()).unwrap();
+            std::fs::write(&number, "0".repeat(32)).unwrap();
+            let api = calcifer_in(dir.path(), cfg.hub_url.clone());
+            assert!(!number.exists());
+            let (api, base, film) = film_of(api, dir.path()).await;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hubs = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let wasm = dir.path().join("module.wasm");
+            std::fs::write(&wasm, crate::toolbox::tests::sample_wasm()).unwrap();
+            std::fs::write(dir.path().join("interface.json"), crate::toolbox::tests::sample_interface().to_string()).unwrap();
+            let own = format!("{MARK}/filter");
+            let installs = serde_json::json!({"package": own, "version": "0.3.0", "summary": "hers", "path": wasm});
+            crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(axum::body::Bytes::from(installs.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            up(&api, dir.path(), "rental");
+
+            let client = reqwest::Client::new();
+            let names = [
+                format!("local/{MARK}-lora"), format!("LOCAL/{MARK}"), format!("hf://{MARK}/lora/model.safetensors"), format!("civitai://models/{MARK}"),
+                format!("/home/{MARK}/lora.safetensors"), format!("C:\\{MARK}\\lora.safetensors"), format!("object://sha256:{MARK}"), format!("https://{MARK}.example/lora.safetensors"),
+            ];
+            let looks = |what: &str, name: &str| client.get(format!("{hubs}/{what}/{}", name.bytes().map(|b| format!("%{b:02X}")).collect::<String>())).send();
+            for name in &names {
+                let answer = looks("models", name).await.unwrap();
+                assert!(answer.status().is_client_error(), "{name}: {}", answer.status());
+            }
+            let shown: serde_json::Value = client.get(format!("{hubs}/packages/{own}")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(shown["latest_release"], "0.3.0", "{shown}");
+            let other = super::target::published(&api, &super::hub(&api, ""), &format!("{own}/apply@0.2.0"), None, false).await.map(drop).unwrap_err();
+            assert_eq!(other.message, format!("{own} is here in version 0.3.0, which you installed from a file, not in 0.2.0."));
+            for typed in names.iter().map(String::as_str).chain([&*format!("hf://{MARK}"), &*format!("~/{MARK}")]) {
+                let query = reqwest::Url::parse_with_params(&format!("{hubs}/models"), [("q", typed)]).unwrap();
+                let found: serde_json::Value = client.get(query).send().await.unwrap().json().await.unwrap();
+                assert_eq!(found["models"], serde_json::json!([]), "{typed}: {found}");
+            }
+            for lora in &names[..3] {
+                let ask = RunRequest {
+                    target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(film.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": MARK}).as_object().cloned(), loras: vec![lora.clone(), "acme/public@1.0".into()], ..Default::default()
+                };
+                let _ = super::estimate_asked(&api, lora, &ask, Default::default()).await;
+                let _ = client.post(format!("{base}/v1/projects/{film}/runs/submit")).header("idempotency-key", lora.as_str()).json(&ask).send().await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let heard = heard.lock().unwrap().clone();
+            assert!(heard.iter().any(|asked| asked.contains("acme/public")), "{heard:?}");
+            let marked: Vec<_> = heard.iter().filter(|asked| asked.to_ascii_lowercase().contains(MARK)).collect();
+            assert!(marked.is_empty(), "{marked:#?}");
+            api.down().await.unwrap();
+        });
+    }
+
+    /// A rental that ends while a segment's film is still coming here over a slow line takes that segment with it and no other: the run ends
+    /// with the film that's here, the last segment's too, or makes that segment again on another machine.
+    #[test]
+    fn a_film_lost_on_its_way_here_takes_no_other_segment_with_it() {
+        deep(async {
+            for last in [2, 5] {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun(dir.path(), false).await;
+                for n in 1..=last {
+                    shot.makes(n, &shot.sent(n, n as u32).await, if n == last { &["video"] } else { &[] });
+                }
+                shot.here(::api::calcifer::goes::LATENTS, last, &format!("latents {last}")).await;
+                shot.here("video", 0, &format!("film {}", last - 1)).await;
+                assert_ne!(shot.row().state, crate::store::State::Settled, "it ends with its film here");
+                shot.lost();
+                let ended = shot.ended(last - 1, &(1..last).collect::<Vec<_>>()).await;
+                assert!(said_short(&ended).contains("rental shut down"), "{}", said_short(&ended));
+                shot.api.down().await.unwrap();
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun(dir.path(), true).await;
+            shot.makes(1, &shot.sent(1, 1).await, &[]);
+            shot.makes(2, &shot.sent(2, 2).await, &["video"]);
+            shot.here(::api::calcifer::goes::LATENTS, 2, "latents 2").await;
+            shot.lost();
+            // The same segment again, from the end of the first: its second attempt of three, whatever the run's number is.
+            let again = shot.sent(2, 3).await;
+            assert_eq!(again.machine.as_deref(), Some("second"));
+            let retry = shot.api.calcifer.record(&again).unwrap().retry.unwrap();
+            assert_eq!((retry.attempt, retry.attempts), (2, 3));
+            assert!(retry.why.contains("the video of segment 2 of 5 didn't get here"), "{}", retry.why);
+            shot.makes(2, &again, &[]);
+            for n in 3..=5 {
+                shot.makes(n, &shot.sent(n, n as u32 + 1).await, &[]);
+            }
+            shot.ended(5, &[1, 2, 3, 4, 5]).await;
+            shot.api.down().await.unwrap();
+        });
+    }
+
+    /// A box's long shot goes back to its box while nothing of it is made (cl-1799). Once a segment is, it waits in the queue and goes on
+    /// from there, or it would end short.
+    #[test]
+    fn a_long_shot_with_a_segment_made_is_not_taken_back() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
+            // As it's in the queue again once its machine ended.
+            let back = || crate::project::taken_back(&shot.api, &crate::store::RunRow { started_at_ms: None, ..shot.row() });
+            let first = shot.sent(1, 1).await;
+            assert!(back());
+            shot.makes(1, &first, &[]);
+            shot.sent(2, 2).await;
+            assert!(!back());
+            shot.api.down().await.unwrap();
+        });
+    }
+
+    /// The machine is lost, or the disk refuses the new film's flush, at each step of its landing: the run's film is always there as a file,
+    /// and once the run has ended, its project holds no other. For a box's shot, too, whose films the project lists elsewhere until its take is here.
+    #[test]
+    fn a_film_goes_only_when_another_took_its_place() {
+        use crate::project::{Landed, landed, of_landing, vault::resolve_path};
+        use crate::store::RunJournal as _;
+        deep(async {
+            let steps = [("comes", true), ("in the project", true), ("in the project", false), ("in the record", true), ("in the record", false)];
+            for (boxed, (step, lost)) in [false, true].into_iter().flat_map(|boxed| steps.map(|step| (boxed, step))) {
+                let dir = tempfile::tempdir().unwrap();
+                let shot = Shooting::begun_by(dir.path(), false, boxed, &[]).await;
+                shot.makes(1, &shot.sent(1, 1).await, &[]);
+                shot.makes(2, &shot.sent(2, 2).await, &["video"]);
+                shot.here(::api::calcifer::goes::LATENTS, 2, "latents 2").await;
+                let row = shot.row();
+                let film = shot.store().output(shot.run.as_str(), ::api::calcifer::goes::FILM, 0).unwrap().unwrap();
+                let out = resolve_path(&row.out_dir).unwrap();
+                std::fs::create_dir_all(&out).unwrap();
+                // As `land` does it, up to `step`.
+                if step != "comes" {
+                    std::fs::write(out.join("by-hand.mp4"), "film 2").unwrap();
+                    let made = Landed { run_id: &row.id, run: row.number, target: &row.target, output: "video", index: 0, digest: &film.digest, measured: None };
+                    let (kept, ..) = landed(of_landing(&row.out_dir).unwrap(), &made, &out.join("by-hand.mp4")).unwrap();
+                    assert_eq!(shot.film(), "film 1", "{step}, {boxed}");
+                    if step == "in the record" {
+                        let recorded = shot.store().exported(shot.run.as_str(), &film.name, 0, film.rev, &kept.unwrap(), Default::default()).unwrap();
+                        shot.api.calcifer.publish(&shot.run, recorded.unwrap().0);
+                        assert_eq!(shot.film(), "film 2");
+                    }
+                }
+                let films = match (step, lost) {
+                    ("in the record", true) => 2,
+                    (_, true) => 1,
+                    // It's fetched again until it's there.
+                    _ => 5,
+                };
+                if lost {
+                    shot.lost();
+                    if step == "comes" {
+                        // Its last bytes were here already.
+                        let ended = run_that(&shot.api, &shot.id, "ends", |row| row.id == shot.run && row.state == crate::store::State::Settled).await;
+                        std::fs::write(out.join("by-hand.staged"), "film 2").unwrap();
+                        shot.api.calcifer.lands(&row, &film, &out.join("by-hand.staged"), &out.join("by-hand.mp4"));
+                        shot.api.calcifer.export(&ended.id);
+                    }
+                } else {
+                    shot.arrive();
+                    for n in 3..=5 {
+                        shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                    }
+                }
+                let kept: Vec<usize> = (1..=films).collect();
+                shot.ended(films, &kept).await;
+                assert_eq!(shot.film(), format!("film {films}"), "{step}, {lost}, {boxed}");
+                println!("{step}, {lost}, {boxed}");
+                shot.only_film(films).await;
+                shot.api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// Two boxes make the same: the film that one goes on from is the other's still.
+    #[test]
+    fn a_film_that_two_shots_have_stays_until_neither_does() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let one = Shooting::begun_by(dir.path(), false, true, &[]).await;
+            let other = one.beside("Run", &[]).await;
+            for n in 1..=5 {
+                for (shot, beside) in [(&one, n - 1), (&other, n)] {
+                    shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+                    shot.here("video", 0, &format!("film {n}")).await;
+                    // Its landing is over, and with it what that lets go.
+                    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                        while shot.api.calcifer.exporting(&shot.run) { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+                    }).await.unwrap();
+                    assert_eq!(shot.film(), format!("film {n}"));
+                    let beside_it = if shot.run == one.run { &other } else { &one };
+                    if beside > 0 { assert_eq!(beside_it.film(), format!("film {beside}")); }
+                }
+            }
+            for shot in [&one, &other] { shot.ended(5, &[1, 2, 3, 4, 5]).await; }
+            one.only_film(5).await;
+            assert_eq!((one.film(), other.film()), ("film 5".into(), "film 5".into()));
+            one.api.down().await.unwrap();
+        });
+    }
+
+    /// Whoever reads the film so far, while the next one takes its place, has it until they're done.
+    #[test]
+    fn a_film_that_is_read_stays_until_it_was_read() {
+        use crate::{project::vault::resolve_path, store::RunJournal as _};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun(dir.path(), false).await;
+            shot.makes(1, &shot.sent(1, 1).await, &[]);
+            shot.makes(2, &shot.sent(2, 2).await, &["video"]);
+            shot.here(::api::calcifer::goes::LATENTS, 2, "latents 2").await;
+            let row = shot.row();
+            let film = shot.store().output(shot.run.as_str(), ::api::calcifer::goes::FILM, 0).unwrap().unwrap();
+            let (staged, dest) = (dir.path().join("by-hand.staged"), dir.path().join("by-hand.mp4"));
+            std::fs::write(&staged, "film 2").unwrap();
+            // As `outputs::serve` does it: the row first, then its file.
+            let (begins, begun) = std::sync::mpsc::channel();
+            let read = std::thread::scope(|threads| {
+                let reader = threads.spawn(|| shot.api.calcifer.exports.settled(&(shot.run.clone(), "video".to_owned(), 0), || {
+                    let named = shot.store().output(shot.run.as_str(), "video", 0).unwrap().unwrap().path.unwrap();
+                    begins.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    std::fs::read_to_string(resolve_path(&named).unwrap())
+                }));
+                begun.recv().unwrap();
+                shot.api.calcifer.lands(&row, &film, &staged, &dest);
+                reader.join().unwrap()
+            });
+            assert_eq!(read.unwrap(), "film 1");
+            shot.here("video", 0, "film 2").await;
+            shot.api.down().await.unwrap();
+        });
+    }
+
+    /// Latents lost on their way here cost nothing but themselves: the next segment goes on from the film.
+    #[test]
+    fn a_segment_whose_latents_are_lost_is_gone_on_from_by_its_film() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun(dir.path(), true).await;
+            shot.makes(1, &shot.sent(1, 1).await, &["latents"]);
+            shot.here("video", 0, "film 1").await;
+            shot.lost();
+            let sent = shot.sent(2, 2).await;
+            let payload: serde_json::Value = serde_json::from_str(sent.spec.payload.as_ref().unwrap().get()).unwrap();
+            assert_eq!((sent.machine.as_deref(), &payload["pickup"]["take"]["latents"]), (Some("second"), &serde_json::Value::Null));
+            shot.makes(2, &sent, &[]);
+            for n in 3..=5 {
+                shot.makes(n, &shot.sent(n, n as u32).await, if n == 5 { &["latents"] } else { &[] });
+            }
+            shot.here("video", 0, "film 5").await;
+            shot.api.calcifer.machine_ended("second", "second shut down").unwrap();
+            let ended = shot.ended(5, &[2, 3, 4]).await;
+            assert_eq!(ended.result.unwrap()["shot"]["segments"][0]["latents"], serde_json::Value::Null);
+            shot.api.down().await.unwrap();
+        });
+    }
+
+    /// Stopped while a finished segment is still coming here, by whatever stops it, the run ends once it's here, and with it. It has begun
+    /// from its first segment on, also while the next is still to be sent.
+    #[test]
+    fn a_stop_while_a_film_comes_here_waits_for_it() {
+        use crate::store::RunJournal as _;
+        deep(async {
+            for last in [1, 2] {
+                for asked in [true, false] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let shot = Shooting::begun(dir.path(), false).await;
+                    for n in 1..=last {
+                        shot.makes(n, &shot.sent(n, n as u32).await, if n == last { &["video"] } else { &[] });
+                    }
+                    shot.here(::api::calcifer::goes::LATENTS, last, &format!("latents {last}")).await;
+                    assert!(!shot.store().unsettled_unstarted().unwrap().contains(&shot.run));
+                    if asked {
+                        shot.api.calcifer.cancel(&shot.run).unwrap();
+                    } else {
+                        let events = shot.store().cancel_for_lock(shot.run.as_str()).unwrap();
+                        shot.api.calcifer.publish(&shot.run, events);
+                        shot.api.calcifer.wake(&shot.run);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let row = shot.row();
+                    assert_eq!((row.state, row.cancel_requested), (crate::store::State::Queued, true));
+                    shot.arrive();
+                    let ended = shot.ended(last, &(1..=last).collect::<Vec<_>>()).await;
+                    assert!(!said_short(&ended).contains("ended there"), "{}", said_short(&ended));
+                    shot.api.down().await.unwrap();
+                }
+            }
         });
     }
 
@@ -3097,6 +4446,89 @@ pub(crate) mod tests {
         calcifer.close();
     }
 
+    /// The packages aren't in this crate: LTX's answer to 20 s stands in for them.
+    pub(crate) fn ltx_makes_no_20_seconds() {
+        ::api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"].as_f64() == Some(20.0)).then(|| "up to 12 seconds".into()));
+    }
+
+    /// cr-760: 20 s at 1080p of a model that makes 12 were quoted, a card rented for them and 38 GB downloaded before it said no.
+    #[test]
+    fn what_a_package_wont_do_is_said_before_a_rental_is_quoted() {
+        ltx_makes_no_20_seconds();
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            // Its Hub answers nobody: a quote would fail otherwise.
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            let ask = |seconds: u32| RunRequest {
+                target: "ltx-2.5/generate".into(), on: vec![super::On::New("rtx-4090".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": "Rain on a tin roof.", "resolution": "1080p", "duration_s": seconds}).as_object().cloned(), ..Default::default()
+            };
+            let refused = super::priced(&api, ask(20)).await.map(drop).unwrap_err();
+            assert_eq!((refused.code.as_str(), refused.message.as_str()), ("invalid_request", "up to 12 seconds"));
+            assert_ne!(super::priced(&api, ask(6)).await.map(drop).map_err(|refused| refused.code.clone()), Err("invalid_request".into()));
+            api.down().await.unwrap();
+        });
+    }
+
+    /// cr-760: a run that named a machine without a GPU downloaded its model there, and only then heard that it needs one.
+    #[test]
+    fn a_run_that_names_a_machine_without_a_gpu_is_refused() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            for (target, input) in [("qwen3/ask", serde_json::json!({"prompt": "Hi"})), ("flux.3-klein/image", serde_json::json!({"prompt": "A cat"}))] {
+                let ask = RunRequest {
+                    target: target.into(), on: vec![super::On::Machine("bare".into())], project: Some(id.clone()), no_enhance: true,
+                    input: input.as_object().cloned(), ..Default::default()
+                };
+                let mut code = async |frame: &v1::StatusFrame| {
+                    api.machines.stream_test_frame("bare", frame.clone());
+                    super::prepare(&api, target, &ask, super::For::Run).await.map(drop).map_err(|refused| (refused.code.clone(), refused.message.clone()))
+                };
+                let refused = code(&v1::StatusFrame { gpus: vec![], serving_gpus: 0, ..with_a_card.clone() }).await.unwrap_err();
+                assert_eq!((refused.0.as_str(), refused.1.as_str()), ("machine_no_gpu", "bare has no GPU, and this needs one: run it on a new rental."), "{target}");
+                assert_eq!(code(&with_a_card).await, Ok(()), "{target}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Somebody whose driver is too old was told that they have no GPU, and to rent one. A new driver costs nothing.
+    #[test]
+    fn a_driver_that_is_too_old_is_named_and_no_rental() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            let node = v1::NodeStatus { gpu_problems: vec![platform::gpu::below_floor("535.54").unwrap()], ..with_a_card.node.clone() };
+            let old = v1::StatusFrame { node, gpus: vec![], serving_gpus: 0, ..with_a_card };
+            // It starts for the run anyway, and would then say what's really here: that comes first.
+            api.machines.local_up().await.unwrap();
+            while api.machines.live_frame("local").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Named, and as the only machine of a run that names none.
+            for (machine, on) in [("bare", vec![super::On::Machine("bare".into())]), ("local", vec![])] {
+                api.machines.stream_test_frame(machine, old.clone());
+                let ask = RunRequest {
+                    target: "qwen3/ask".into(), on, project: Some(id.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": "Hi"}).as_object().cloned(), ..Default::default()
+                };
+                let refused = super::prepare(&api, machine, &ask, super::For::Run).await.map(drop).unwrap_err();
+                let here = if machine == "local" { "This computer" } else { machine };
+                let says = format!("{here} can't use its GPU: the NVIDIA driver 535.54 is too old, update it to {} or newer.", platform::gpu::DRIVER_FLOOR);
+                assert_eq!((refused.code.as_str(), refused.message.as_str()), ("machine_gpu_unusable", says.as_str()));
+                assert!(!serde_json::to_string(&refused).unwrap().contains("new:"), "{refused:?}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
     #[tokio::test]
     async fn unmigrated_builtin_refuses_upfront_before_quoting_or_renting_on_new() {
         use super::{check_native_servable, priced, request};
@@ -3115,7 +4547,7 @@ pub(crate) mod tests {
         }
 
         // Deleted unmigrated legacy models are absent from the embedded catalog.
-        for dead in ["ltx-2.5", "sdxl", "flux-2", "qwen3.6"] {
+        for dead in ["kandinsky-6", "sdxl", "flux-2", "qwen3.6"] {
             assert!(
                 api::builtins::find(dead).is_none(),
                 "deleted legacy catalog entry {dead} must not be embedded"
@@ -3136,7 +4568,7 @@ pub(crate) mod tests {
                     let pkg = format!("{org}/{name}");
                     let known = matches!(
                         pkg.as_str(),
-                        "_/ltx-2.5" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "sdxl/image" | "acme/klein-preview"
+                        "_/kandinsky-6" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "sdxl/image" | "acme/klein-preview"
                     );
                     if !known {
                         return (
@@ -3163,14 +4595,14 @@ pub(crate) mod tests {
                 get(|AxumPath((org, name, release)): AxumPath<(String, String, String)>| async move {
                     let pkg = format!("{org}/{name}");
                     let card = match pkg.as_str() {
-                        "_/ltx-2.5" => serde_json::json!({
+                        "_/kandinsky-6" => serde_json::json!({
                             "release": { "release": release, "digest": "sha256:aa", "created_at": "2026-12-24T00:00:00Z" },
-                            "summary": "LTX-2.5",
+                            "summary": "Kandinsky 6",
                             "manifest": {
                                 "format": "cozy.package/1",
                                 "package": pkg,
                                 "release": release,
-                                "family": "ltx25",
+                                "family": "kandinsky6",
                                 "functions": [{
                                     "name": "generate",
                                     "request": { "fields": [{ "name": "prompt", "type": "str" }] },
@@ -3318,7 +4750,7 @@ pub(crate) mod tests {
         // Retired/unmigrated non-`.wasm` `_/*` Hub cards refuse upfront during BOTH quoting
         // (`POST /v1/run-quotes`) and submission (`POST /v1/runs`) on a new rental BEFORE renting
         // a GPU or downloading weights (cr-446 / cl-1498).
-        for target in ["ltx-2.5/generate", "sdxl/image", "flux-2/image", "qwen3.6/ask"] {
+        for target in ["kandinsky-6/generate", "sdxl/image", "flux-2/image", "qwen3.6/ask"] {
             let ask = RunRequest {
                 target: target.into(),
                 hub: hub_origin.clone(),
@@ -3518,7 +4950,8 @@ pub(crate) mod tests {
             }),
         )
         .unwrap();
-        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload)
+        let explicit = ::api::param_inference::collect_explicit_fields(&payload);
+        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload, &explicit)
             .expect("compile_bound_prompt extracts structured prompt");
         assert_eq!(canonical.prompt, "Put image 1 on a skateboard");
         assert_eq!(canonical.media.len(), 1);
@@ -3534,6 +4967,265 @@ pub(crate) mod tests {
             "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
         );
         assert_eq!(payload["prompt"]["references"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn direct_run_retry_preserves_asked_rewriter_instead_of_clobbering_with_off() {
+        use super::{On, RunKind, SubmitRun, merge_asked_prompt, v1};
+
+        let make_submit = |rewriter: Option<&str>, typed: BTreeMap<String, String>| SubmitRun {
+            project: None,
+            agreed: None,
+            stays: vec![],
+            placed: false,
+            prompt: ::api::calcifer::AskedPrompt {
+                typed,
+                rewriter: rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::new(),
+                shot: None,
+            },
+            goes: None,
+            on: On::Machine("gpu-1".into()),
+            hub: String::new(),
+            kind: RunKind::Call,
+            target: "_/minimax-h3/generate".into(),
+            spec: v1::RunSpec::default(),
+            inputs: vec![],
+            held: vec![],
+            out: None,
+            warnings: vec![],
+        };
+
+        // 1. Retrying an already-rewritten direct run (`plain: true, rewriter: None, no_enhance: false`):
+        //    `prepare_scoped` sets `submit.prompt.rewriter = Some("off")`, so `merge_asked_prompt`
+        //    must restore `asked.rewriter` (whether `Some("qwen4")`, `Some("official")`, or `None`).
+        for prior_rewriter in [Some("qwen4"), Some("official"), None] {
+            let mut submit = make_submit(Some("off"), BTreeMap::new());
+            let asked = ::api::calcifer::AskedPrompt {
+                typed: BTreeMap::from([("prompt".into(), "original words".into())]),
+                rewriter: prior_rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::from([("duration_s".into(), serde_json::json!(10.0))]),
+                shot: None,
+            };
+            let ask = RunRequest {
+                target: "_/minimax-h3/generate".into(),
+                plain: true,
+                rewriter: None,
+                no_enhance: false,
+                ..Default::default()
+            };
+            merge_asked_prompt(&mut submit, asked, &ask);
+            assert_eq!(submit.prompt.rewriter.as_deref(), prior_rewriter);
+            assert_eq!(
+                submit.prompt.typed.get("prompt").map(String::as_str),
+                Some("original words")
+            );
+            assert_eq!(
+                submit.prompt.inferred_params.get("duration_s"),
+                Some(&serde_json::json!(10.0))
+            );
+        }
+
+        // 3. Explicit `--no-enhance` keeps `submit.prompt.rewriter = Some("off")`.
+        let mut no_enh_submit = make_submit(Some("off"), BTreeMap::new());
+        let prior_asked = ::api::calcifer::AskedPrompt {
+            typed: BTreeMap::new(),
+            rewriter: Some("qwen4".into()),
+            inferred_params: BTreeMap::new(),
+            shot: None,
+        };
+        let no_enh_ask = RunRequest {
+            target: "_/minimax-h3/generate".into(),
+            plain: true,
+            rewriter: None,
+            no_enhance: true,
+            ..Default::default()
+        };
+        merge_asked_prompt(&mut no_enh_submit, prior_asked, &no_enh_ask);
+        assert_eq!(no_enh_submit.prompt.rewriter.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn unwritten_payload_selects_inferred_edit_lora_and_respects_alias_locks() {
+        use std::path::PathBuf;
+        use ::api::canonical_prompt::EnhancerMode;
+        use ::api::param_inference::collect_explicit_fields;
+        use super::{On, RunKind, Unwritten, canonicalize_explicit_fields, v1};
+
+        // `Calcifer::write_prompt` applies `Unwritten::payload` -> `store.prepared()` before `deliver()`, so Engine's
+        // `needs::answers` / `needs::wants` evaluate the inferred `edit` LoRA slot cleanly.
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3 builtin");
+        let h3_doc = h3.interface_value();
+        let h3_iface = h3.interface();
+        let edit_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .expect("edit callable");
+        let edit_entry = ::api::interface::entrypoint(&h3_doc, "edit").expect("edit entrypoint");
+
+        // User supplies `duration=8` (alias of `duration_s`) and leaves `edit` unset.
+        let bound_payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "plate": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "duration_s": 8.0,
+                "prompt": { "text": "Swap the person's head with <hero>" }
+            }),
+        )
+        .unwrap();
+        let mut raw_explicit = collect_explicit_fields(&bound_payload);
+        raw_explicit.remove("duration_s");
+        raw_explicit.insert("duration".to_owned());
+
+        let canonical = crate::enhance::compile_bound_prompt(edit_call, &bound_payload, &raw_explicit)
+            .expect("canonical prompt");
+        let rewriting = crate::enhance::PromptFor {
+            package: h3.package,
+            entrypoint: "edit",
+            model_target: "_/minimax-h3/edit",
+            callable: edit_call,
+            interface: Some(&h3_iface),
+            made: &serde_json::Map::new(),
+            canonical: &canonical,
+            explicit_inputs: &bound_payload,
+            explicit_fields: Some(&raw_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".to_owned(),
+            explicit_fields: canonicalize_explicit_fields(edit_call, &raw_explicit),
+        };
+        assert!(
+            unwritten.explicit_fields.contains("duration_s"),
+            "alias `duration` must canonicalize to `duration_s` inside Unwritten"
+        );
+
+        let initial_json = super::bind::json_object(&bound_payload);
+        let run = crate::store::RunRow {
+            project_root: None,
+            owner: String::new(),
+            id: ::api::ids::RunId::mint([0xab; 12]),
+            number: 1,
+            kind: RunKind::Call,
+            target: "_/minimax-h3/edit".into(),
+            hub: None,
+            machine: None,
+            pinned: false,
+            spec: v1::RunSpec {
+                entrypoint: "edit".into(),
+                payload: Some(initial_json),
+                ..Default::default()
+            },
+            out_dir: PathBuf::new(),
+            state: crate::store::State::Queued,
+            cancel_requested: false,
+            cursor: 0,
+            machine_number: None,
+            machine_state: None,
+            status: None,
+            reason: None,
+            state_seq: 0,
+            created_at_ms: 0,
+            accepted_at_ms: None,
+            started_at_ms: None,
+            settled_at_ms: None,
+            warnings: vec![],
+            inputs: vec![],
+            outcome: None,
+            wants: On::New("rtx-4090".into()).to_string(),
+            agreed: None,
+            attempt: 0,
+        };
+
+        let inferred = BTreeMap::from([
+            ("edit".to_owned(), serde_json::json!("head_swap")),
+            ("duration_s".to_owned(), serde_json::json!(12.0)),
+            ("generate_audio".to_owned(), serde_json::json!(true)),
+        ]);
+        let (updated_json, typed, applied) = unwritten
+            .payload(
+                &run,
+                "integrated_multimodal_description: [Shot 1] Replace the head with <Picture 1>.",
+                &inferred,
+            )
+            .expect("Unwritten::payload applies rewrite");
+
+        assert_eq!(
+            typed.get("prompt").map(String::as_str),
+            Some("Swap the person's head with <hero>")
+        );
+        assert_eq!(applied.get("edit"), Some(&serde_json::json!("head_swap")));
+        assert_eq!(applied.get("generate_audio"), Some(&serde_json::json!(true)));
+        assert!(
+            !applied.contains_key("duration_s"),
+            "explicit `duration` alias must stay locked inside Unwritten::payload"
+        );
+
+        let updated_val: serde_json::Value = serde_json::from_str(updated_json.get()).unwrap();
+        assert_eq!(updated_val["duration_s"], serde_json::json!(8.0));
+        assert_eq!(updated_val["edit"], serde_json::json!("head_swap"));
+
+        let after = ::needs::answers(edit_entry, &updated_val);
+        assert!(after.needed.contains("head_swap"), "expected head_swap needed: {after:?}");
+        assert!(after.unneeded.contains("vfx_edit"), "expected vfx_edit unneeded: {after:?}");
+        let wants = ::needs::wants(&h3_doc, &[], "edit", &after);
+        assert!(
+            wants.needed.iter().any(|p| p == "edit.models.head_swap"),
+            "Engine `needs::wants` must select edit.models.head_swap on updated payload: {wants:?}"
+        );
+        assert!(
+            !wants.needed.iter().any(|p| p == "edit.models.vfx_edit"),
+            "Engine `needs::wants` must not select default edit.models.vfx_edit after head_swap inference: {wants:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rewriter_reads_a_picture_that_lies_on_a_machine() {
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = crate::machines::Machines::start_with_resume(
+            calcifer.clone(),
+            home,
+            dir.path(),
+            &cfg,
+            false,
+        );
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "remote-pic-test");
+
+        let img_bytes = b"fake-png-bytes-for-remote-image-ref";
+        let img_path = dir.path().join("remote-hero.png");
+        std::fs::write(&img_path, img_bytes).unwrap();
+        let digest = ::api::ids::Digest::of(img_bytes);
+
+        let remote_inputs = vec![(
+            "prompt".to_owned(),
+            crate::artifacts::ResolvedArtifact {
+                digest,
+                length: img_bytes.len() as u64,
+                media_type: "image/png".to_owned(),
+                project_id: None,
+                machine: Some("gpu-remote".to_owned()),
+                run_id: None,
+                sent_id: None,
+                output: None,
+                lease_id: None,
+                local_path: Some(img_path.clone()),
+            },
+        )];
+        let rewriting = serde_json::json!({"target": "_/prompt-enhancer/enhance", "input": {"images": [digest.to_string()]}, "cache_key": "key", "mode": "qwen4", "label": "Qwen-4"});
+        super::hold_remote_pictures(&api, None, &serde_json::from_value(rewriting).unwrap(), &remote_inputs).await.unwrap();
+        assert_eq!(std::fs::read(super::files::held(&digest).unwrap()).unwrap(), img_bytes);
+
+        machines.close();
+        calcifer.close();
     }
 }
 

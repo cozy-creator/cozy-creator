@@ -1,9 +1,12 @@
 //! Built-in model specification for `_/seedvr2` (`bytedance-seed/seedvr2-7b@0.1.1`).
 
 use cozy_plugin_spec::{
-    AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind,
-    SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
+    AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec,
+    QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole,
+    entrypoint_spec,
 };
+
+use crate::shared::{FP8_INT8_WEIGHTS_OUTPUTS, quantize_entrypoint};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -17,25 +20,25 @@ pub struct UpscaleInput {
     pub resolution: String,
     #[cozy(default = 42)]
     pub seed: u64,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
+    #[cozy(hidden, extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(range(1..=1024))]
+    #[cozy(range(1..=1024), hidden)]
     pub batch_size: Option<i64>,
-    #[cozy(default = false, advanced)]
+    #[cozy(default = false, hidden)]
     pub uniform_batch_size: bool,
-    #[cozy(default = 0, range(0..=16), advanced)]
+    #[cozy(default = 0, range(0..=16), hidden)]
     pub temporal_overlap: i64,
-    #[cozy(default = 0, range(0..=32), advanced)]
+    #[cozy(default = 0, range(0..=32), hidden)]
     pub prepend_frames: i64,
     #[cozy(
         choices("lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"),
         default = "lab",
-        advanced
+        hidden
     )]
     pub color_correction: String,
-    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
+    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
     pub input_noise_scale: f64,
-    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
+    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
     pub latent_noise_scale: f64,
 }
 
@@ -54,14 +57,20 @@ pub struct UpscaleImageInput {
     #[cozy(
         choices("lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"),
         default = "adain",
-        advanced
+        hidden
     )]
     pub color_correction: String,
-    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
+    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
     pub input_noise_scale: f64,
-    #[cozy(default = 0.0, range(0.0..=1.0), advanced)]
+    #[cozy(default = 0.0, range(0.0..=1.0), hidden)]
     pub latent_noise_scale: f64,
 }
+
+const SEEDVR2_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("encode", &["vae"]),
+    ("denoise", &["dit", "conditioning"]),
+    ("decode", &["vae"]),
+];
 
 const SEEDVR2_SLOTS: &[SlotSpec] = &[SlotSpec {
     name: "model",
@@ -70,11 +79,7 @@ const SEEDVR2_SLOTS: &[SlotSpec] = &[SlotSpec {
     default_ref: Some("bytedance-seed/seedvr2-7b@0.1.1"),
     class: Some("RestorationModel"),
     components: &["dit", "vae", "conditioning"],
-    component_use: &[
-        ("encode", &["vae"]),
-        ("denoise", &["dit", "conditioning"]),
-        ("decode", &["vae"]),
-    ],
+    component_use: SEEDVR2_COMPONENT_USE,
     loras: Some(&[]),
     encoded_leaves: Some("accept"),
     ..SlotSpec::EMPTY
@@ -95,6 +100,61 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_tool("Upscale", "image")
         .with_role(ToolRole::Upscale)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"}]}"),
+    quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
+];
+
+/// Restrict quantization strictly to `dit` transformer block linear projections (`blocks.*`),
+/// protecting `vae`, `conditioning`, `emb_in`, `txt_in`, `vid_in`, `vid_out`, `ada`, norms, and biases.
+const SEEDVR2_RECIPE_INCLUDE: &[&str] = &[
+    "dit.blocks.*.attn.proj_qkv.*.weight",
+    "dit.blocks.*.attn.proj_out.*.weight",
+    "dit.blocks.*.mlp.*.proj_in.weight",
+    "dit.blocks.*.mlp.*.proj_out.weight",
+];
+
+const fn seedvr2_recipe(
+    name: &'static str,
+    lane: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "RestorationModel",
+        component_use: SEEDVR2_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["dit"],
+            include: SEEDVR2_RECIPE_INCLUDE,
+            exclude: &[],
+            encodings: &[],
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
+const RECIPES: &[RecipeSpec] = &[
+    seedvr2_recipe(
+        "fp8",
+        "fp8",
+        "FP8",
+        "sha256:9adf0c7974f693272be75aa941dcc55b6274d699d52e293d8f699dd6c86678ec",
+        "fp8.rowwise",
+    ),
+    seedvr2_recipe(
+        "int8",
+        "int8",
+        "INT8",
+        "sha256:2490fab5cc9331f25733a4187e34149d623a1ac0efee19e3875a64bdf0c102a8",
+        "int8.convrot",
+    ),
 ];
 
 /// Canonical specification for `_/seedvr2`.
@@ -112,7 +172,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     canvas: None,
     prompting: PromptingSpec::NONE,
     prompt_guide: None,
-    recipes: &[],
+    recipes: RECIPES,
     retired_fields: &[],
     capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

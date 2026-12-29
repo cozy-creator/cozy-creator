@@ -2,16 +2,11 @@
 //! Developer API (`Ops<'g>` + `Request<'r>`), shared across `minimax-h3`, `minimax-h3-image`,
 //! `p-h3-image`, and `orbit` / Regenerate-2K.
 
-use std::time::Instant;
-
 use serde::{Deserialize, Serialize};
-use strassen::author::BiasMode;
+use strassen::author::{Before, CausalConv3d, PreNorm};
 use strassen::prelude::*;
-
-use strassen_media::tiling::{
-    CausalTemporalEncodePlan as TemporalEncodePlan, LatentStats, TileGridPlan, concat_axis_f32,
-    round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, stitch_tiles_f32,
-};
+use strassen_media::tiling::{LatentStats, round_trip_f16_slice, sample_posterior_f32};
+use strassen_model::tiled_vae::{FramesOfClip, SpatialBlendMode, TiledVaeEncodePlan, encode_causal_3d_tiled, frames_of_whole};
 
 use crate::video_vae::tiling::{
     CLIP_LENGTH, CONDITION_POSTERIOR_SEED, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN,
@@ -111,240 +106,83 @@ impl H3VaeEncoderConfig {
     }
 }
 
-fn causal_reflect_pad3d<'g>(
-    ops: &Ops<'g>,
-    x: Value<'g>,
-    pad_t_left: usize,
-    spatial_pad: (usize, usize, usize, usize),
-) -> AuthorResult<Value<'g>> {
-    let mut h = if pad_t_left > 0 {
-        ops.pad(x, &[(0, 0), (0, 0), (pad_t_left, 0), (0, 0), (0, 0)])?
-    } else {
-        x
-    };
-    let (pl, pr, pt, pb) = spatial_pad;
-    if pl > 0 || pr > 0 {
-        let w = ops.shape(h)?[4];
-        let mut parts = Vec::with_capacity(3);
-        if pl > 0 {
-            let idx = if w > 1 { 1 } else { 0 };
-            parts.push(ops.slice(h, 4, idx, 1)?);
-        }
-        parts.push(h);
-        if pr > 0 {
-            let idx = if w > 1 { w - 2 } else { 0 };
-            parts.push(ops.slice(h, 4, idx, 1)?);
-        }
-        h = ops.concat(&parts, 4)?;
+/// The first convolution, `[B, 3, T, H, W] -> [B, T, H, W, C]`: two zero frames in front, one mirrored pixel around. The op
+/// pads no three channels, so that's done here, while they're only three.
+fn conv_in<'g>(ops: &Ops<'g>, x: Value<'g>, out_channels: usize) -> AuthorResult<Value<'g>> {
+    let x = ops.permute(x, &[0, 2, 3, 4, 1])?;
+    let mut x = ops.pad(x, &[(0, 0), (2, 0), (0, 0), (0, 0), (0, 0)])?;
+    for axis in [3, 2] {
+        let size = ops.shape(x)?[axis];
+        x = ops.concat(&[ops.slice(x, axis, 1, 1)?, x, ops.slice(x, axis, size - 2, 1)?], axis)?;
     }
-    if pt > 0 || pb > 0 {
-        let hh = ops.shape(h)?[3];
-        let mut parts = Vec::with_capacity(3);
-        if pt > 0 {
-            let idx = if hh > 1 { 1 } else { 0 };
-            parts.push(ops.slice(h, 3, idx, 1)?);
-        }
-        parts.push(h);
-        if pb > 0 {
-            let idx = if hh > 1 { hh - 2 } else { 0 };
-            parts.push(ops.slice(h, 3, idx, 1)?);
-        }
-        h = ops.concat(&parts, 3)?;
-    }
-    Ok(h)
-}
-
-fn time_isolated_gn_silu<'g>(
-    ops: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    groups: usize,
-    eps: f32,
-) -> AuthorResult<Value<'g>> {
-    let sh = ops.shape(x)?;
-    let (b, c, t, h, w) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
-    let btchw = ops.reshape(ops.permute(x, &[0, 2, 1, 3, 4])?, [b * t, c, h, w])?;
-    let gn = ops.silu(ops.group_norm(name, btchw, groups, eps)?)?;
-    ops.permute(ops.reshape(gn, [b, t, c, h, w])?, &[0, 2, 1, 3, 4])
-}
-
-/// Invoke `conv3d_grouped` casting `x` to match the weight's native dense float encoding when
-/// a checkpoint mixes e.g. `BF16` `conv_in` with `FP16` residual `conv3d` layers.
-#[allow(clippy::too_many_arguments)]
-fn conv3d_matching_weight<'g>(
-    ops: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    out_channels: usize,
-    kernel: [usize; 3],
-    stride: [usize; 3],
-    padding: [usize; 3],
-    groups: usize,
-    bias: BiasMode,
-) -> AuthorResult<Value<'g>> {
-    let cur_dt = ops.dtype(x)?;
-    let target_dt = match ops.weight_encoding(&format!("{name}.weight")) {
-        Ok(strassen::exec::WeightEncoding::F16) => DType::Fp16,
-        Ok(strassen::exec::WeightEncoding::Bf16) => DType::Bf16,
-        Ok(strassen::exec::WeightEncoding::F32) => DType::F32,
-        _ => cur_dt,
-    };
-    let x_in = if target_dt != cur_dt {
-        ops.cast(x, target_dt)?
-    } else {
-        x
-    };
-    ops.conv3d_grouped(name, x_in, out_channels, kernel, stride, padding, groups, bias)
+    let with = CausalConv3d { before: Before::Included, ..CausalConv3d::default() };
+    ops.causal_conv3d("conv_in", x, out_channels, [3, 3, 3], with).map(|(y, _)| y)
 }
 
 /// Pure stateless `Ops<'g>` forward pass for one MiniMax-H3 Causal 3D VAE Encoder clip
-/// `[B, in_channels, T, H, W] -> [B, 2 * latent_channels, T_out, H/16, W/16]`.
+/// `[B, in_channels, T, H, W] -> [B, 2 * latent_channels, T_out, H/16, W/16]`, with channels last in between.
 pub fn forward_h3_vae_encoder_clip<'g>(
     ops: &Ops<'g>,
     cfg: &H3VaeEncoderConfig,
     x: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
+    const AROUND: [usize; 4] = [1, 1, 1, 1];
     let enc = ops.sub("encoder");
     let first_ch = cfg.block_out_channels[0];
-    let last_ch = *cfg.block_out_channels.last().unwrap_or(&first_ch);
     let moments_ch = 2 * cfg.latent_channels;
+    let norm = |name| Some(PreNorm { name, groups: cfg.norm_num_groups, eps: cfg.norm_eps });
+    let conv = |ops: &Ops<'g>, name: &str, x, out_ch, kernel, stride, edges, pre_norm, residual| {
+        let with = CausalConv3d { stride, edges, mirror: true, pre_norm, residual, ..CausalConv3d::default() };
+        ops.causal_conv3d(name, x, out_ch, kernel, with).map(|(y, _)| y)
+    };
 
-    let mut h = conv3d_matching_weight(
-        &enc,
-        "conv_in",
-        causal_reflect_pad3d(&enc, x, 2, (1, 1, 1, 1))?,
-        first_ch,
-        [3, 3, 3],
-        [1, 1, 1],
-        [0, 0, 0],
-        1,
-        BiasMode::Required,
-    )?;
-
+    let mut h = conv_in(&enc, x, first_ch)?;
+    let mut in_ch = first_ch;
     for (i, &out_ch) in cfg.block_out_channels.iter().enumerate() {
-        let in_ch = if i == 0 { first_ch } else { cfg.block_out_channels[i - 1] };
-        let tf = cfg.temporal_downsample_factors[i];
-        let sf = cfg.spatial_downsample_factors[i];
+        let (tf, sf) = (cfg.temporal_downsample_factors[i], cfg.spatial_downsample_factors[i]);
         h = enc.block(i, "down_blocks", |blk| {
-            let mut cur = h;
             for j in 0..cfg.layers_per_block {
-                let r_in = if j == 0 { in_ch } else { out_ch };
                 let r = blk.sub(format!("resnets.{j}"));
-                let g1 = time_isolated_gn_silu(&r, "norm1", cur, cfg.norm_num_groups, cfg.norm_eps)?;
-                let c1 = conv3d_matching_weight(
-                    &r,
-                    "conv1",
-                    causal_reflect_pad3d(&r, g1, 2, (1, 1, 1, 1))?,
-                    out_ch,
-                    [3, 3, 3],
-                    [1, 1, 1],
-                    [0, 0, 0],
-                    1,
-                    BiasMode::Required,
-                )?;
-                let g2 = time_isolated_gn_silu(&r, "norm2", c1, cfg.norm_num_groups, cfg.norm_eps)?;
-                let c2 = conv3d_matching_weight(
-                    &r,
-                    "conv2",
-                    causal_reflect_pad3d(&r, g2, 2, (1, 1, 1, 1))?,
-                    out_ch,
-                    [3, 3, 3],
-                    [1, 1, 1],
-                    [0, 0, 0],
-                    1,
-                    BiasMode::Required,
-                )?;
-                let res = if r_in != out_ch {
-                    conv3d_matching_weight(
-                        &r,
-                        "conv_shortcut",
-                        cur,
-                        out_ch,
-                        [1, 1, 1],
-                        [1, 1, 1],
-                        [0, 0, 0],
-                        1,
-                        BiasMode::Required,
-                    )?
+                let skip = if in_ch == out_ch {
+                    h
                 } else {
-                    let c2_dt = r.dtype(c2)?;
-                    if r.dtype(cur)? != c2_dt {
-                        r.cast(cur, c2_dt)?
-                    } else {
-                        cur
-                    }
+                    conv(&r, "conv_shortcut", h, out_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?
                 };
-                cur = r.add(res, c2)?;
+                let y = conv(&r, "conv1", h, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm1"), None)?;
+                h = conv(&r, "conv2", y, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm2"), Some(skip))?;
+                in_ch = out_ch;
             }
             if tf * sf > 1 {
-                let sp = if sf == 2 { (0, 1, 0, 1) } else { (0, 0, 0, 0) };
-                let ds = blk.sub("downsamplers.0");
-                cur = conv3d_matching_weight(
-                    &ds,
-                    "conv",
-                    causal_reflect_pad3d(&ds, cur, 2, sp)?,
-                    out_ch,
-                    [3, 3, 3],
-                    [tf, sf, sf],
-                    [0, 0, 0],
-                    1,
-                    BiasMode::Required,
-                )?;
+                let edges = if sf == 2 { [0, 1, 0, 1] } else { [0; 4] };
+                h = conv(&blk.sub("downsamplers.0"), "conv", h, out_ch, [3, 3, 3], [tf, sf, sf], edges, None, None)?;
             }
-            Ok(cur)
+            Ok(h)
         })?;
     }
-
-    let _ = last_ch;
-    let g_out = time_isolated_gn_silu(&enc, "norm_out", h, cfg.norm_num_groups, cfg.norm_eps)?;
-    let c_out = conv3d_matching_weight(
-        &enc,
-        "conv_out",
-        causal_reflect_pad3d(&enc, g_out, 2, (1, 1, 1, 1))?,
-        moments_ch,
-        [3, 3, 3],
-        [1, 1, 1],
-        [0, 0, 0],
-        1,
-        BiasMode::Required,
-    )?;
-    conv3d_matching_weight(
-        ops,
-        "quant_conv",
-        c_out,
-        moments_ch,
-        [1, 1, 1],
-        [1, 1, 1],
-        [0, 0, 0],
-        1,
-        BiasMode::Required,
-    )
+    let h = conv(&enc, "conv_out", h, moments_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm_out"), None)?;
+    let h = conv(ops, "quant_conv", h, moments_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?;
+    ops.permute(h, &[0, 4, 1, 2, 3])
 }
 
-async fn run_encoder_clip_untiled(
-    req: &mut Request<'_>,
-    slot: &str,
+fn h3_encode_plan(
     cfg: &H3VaeEncoderConfig,
-    data_f32: &[f32],
-    shape: [usize; 5],
-    act_dtype: DType,
-) -> Result<(Vec<f32>, [usize; 5])> {
-    let host_in = HostTensor::from_f32_as(data_f32, shape.to_vec(), act_dtype)?;
-    let x_dev = req.import(host_in).await?;
-    let slot_owned = slot.to_owned();
-    let out_dev = req
-        .compute(&x_dev, |ops, x| {
-            let scoped = ops.slot(&slot_owned)?;
-            forward_h3_vae_encoder_clip(&scoped, cfg, x)
-        })
-        .await?;
-    let out_host = req.readback(&out_dev).await?;
-    let out_sh: [usize; 5] = out_host
-        .shape()
-        .try_into()
-        .map_err(|_| MinimaxH3Error::Geometry(format!("expected 5D moments, got {:?}", out_host.shape())))?;
-    let vals = out_host.to_f32()?;
-    Ok((vals, out_sh))
+    clip_length: usize,
+    token_drop: usize,
+    use_tiling: bool,
+) -> TiledVaeEncodePlan {
+    TiledVaeEncodePlan {
+        in_channels: cfg.in_channels,
+        spatial_ratio: cfg.spatial_compression_ratio(),
+        clip_length,
+        token_drop,
+        tile_size_px: use_tiling.then_some(cfg.tile_size),
+        min_overlap_px: cfg.min_overlap,
+        tile_batch_size: cfg.tile_batch_size,
+        blend_mode: SpatialBlendMode::EndpointRamp,
+        allow_oom_tile_halving: false,
+        min_tile_px: cfg.tile_size,
+        max_oom_retries: 0,
+    }
 }
 
 /// Encode one clip `[B, 3, T, H, W]` with optional spatial `256×256` tiling + linear ramp stitch.
@@ -357,76 +195,11 @@ pub async fn encode_h3_vae_clip_f32(
     act_dtype: DType,
     use_tiling: bool,
 ) -> Result<(Vec<f32>, [usize; 5])> {
-    req.check_cancelled()?;
-    let [b, c, t, h, w] = shape;
-    if c != cfg.in_channels {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "H3VaeEncoder channels {c} != {}",
-            cfg.in_channels
-        )));
-    }
-    if !use_tiling {
-        return run_encoder_clip_untiled(req, slot, cfg, ncthw, shape, act_dtype).await;
-    }
-    let ratio = cfg.spatial_compression_ratio();
-    if !h.is_multiple_of(ratio) || !w.is_multiple_of(ratio) {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "H3VaeEncoder spatial dims ({h}, {w}) must be divisible by {ratio}"
-        )));
-    }
-    let grid = TileGridPlan::build(h, w, cfg.tile_size, cfg.min_overlap, ratio)?;
-    if grid.num_tiles() == 1 {
-        return run_encoder_clip_untiled(req, slot, cfg, ncthw, shape, act_dtype).await;
-    }
-
-    let mut tile_coords = Vec::with_capacity(grid.num_tiles());
-    for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
-        for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
-            tile_coords.push((ys, yl, xs, xl));
-        }
-    }
-
-    let mut encoded_tiles: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(tile_coords.len());
-    if t == 1 && grid.all_tiles_same_size() && cfg.tile_batch_size > 1 {
-        for chunk in tile_coords.chunks(cfg.tile_batch_size) {
-            req.check_cancelled()?;
-            let mut extracted = Vec::with_capacity(chunk.len());
-            for &(ys, yl, xs, xl) in chunk {
-                let (yt, ysh) = slice_axis_f32(ncthw, &shape, 3, ys, yl)?;
-                extracted.push(slice_axis_f32(&yt, &ysh, 4, xs, xl)?);
-            }
-            let refs: Vec<(&[f32], &[usize])> =
-                extracted.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-            let (batched, bsh) = concat_axis_f32(&refs, 0)?;
-            let bsh5: [usize; 5] = bsh.try_into().unwrap();
-            let (out_b, out_sh) =
-                run_encoder_clip_untiled(req, slot, cfg, &batched, bsh5, act_dtype).await?;
-            for i in 0..chunk.len() {
-                encoded_tiles.push(slice_axis_f32(&out_b, &out_sh, 0, i * b, b)?);
-            }
-        }
-    } else {
-        for &(ys, yl, xs, xl) in &tile_coords {
-            req.check_cancelled()?;
-            let (yt, ysh) = slice_axis_f32(ncthw, &shape, 3, ys, yl)?;
-            let (tile, tsh) = slice_axis_f32(&yt, &ysh, 4, xs, xl)?;
-            let tsh5: [usize; 5] = tsh.try_into().unwrap();
-            let (out_t, out_sh) =
-                run_encoder_clip_untiled(req, slot, cfg, &tile, tsh5, act_dtype).await?;
-            encoded_tiles.push((out_t, out_sh.to_vec()));
-        }
-    }
-
-    let num_cols = grid.num_cols();
-    let mut rows = Vec::with_capacity(grid.num_rows());
-    for r in 0..grid.num_rows() {
-        rows.push(encoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
-    }
-    let lat_y_ov = grid.y.latent_overlaps(ratio)?;
-    let lat_x_ov = grid.x.latent_overlaps(ratio)?;
-    let (stitched, st_sh) = stitch_tiles_f32(&rows, &lat_y_ov, &lat_x_ov)?;
-    let st5: [usize; 5] = st_sh.try_into().unwrap();
-    Ok((stitched, st5))
+    let plan = h3_encode_plan(cfg, shape[2].max(1), 0, use_tiling);
+    Ok(encode_causal_3d_tiled(req, &plan, &mut frames_of_whole(ncthw, shape), shape, act_dtype, "", async |req, x| {
+        req.compute(x, |ops, x| forward_h3_vae_encoder_clip(&ops.slot(slot)?, cfg, x)).await
+    })
+    .await?)
 }
 
 /// Default progress stage emitted per 17-frame clip during multi-frame H3 VAE encoding.
@@ -448,7 +221,7 @@ pub async fn encode_h3_vae_moments_f32(
         req,
         slot,
         cfg,
-        ncthw,
+        &mut frames_of_whole(ncthw, shape),
         shape,
         act_dtype,
         use_tiling,
@@ -464,81 +237,26 @@ pub async fn encode_h3_vae_moments_f32_with_stage(
     req: &mut Request<'_>,
     slot: &str,
     cfg: &H3VaeEncoderConfig,
-    ncthw: &[f32],
+    frames: &mut FramesOfClip<'_>,
     shape: [usize; 5],
     act_dtype: DType,
     use_tiling: bool,
     progress_stage: &str,
 ) -> Result<(Vec<f32>, [usize; 5])> {
-    req.check_cancelled()?;
-    let num_frames = shape[2];
-    let plan = TemporalEncodePlan::build(num_frames, cfg.clip_length, cfg.token_drop)?;
-    if plan.single_frame {
-        return encode_h3_vae_clip_f32(req, slot, cfg, ncthw, shape, act_dtype, use_tiling).await;
-    }
-
-    let t_start = Instant::now();
-    if !progress_stage.is_empty() {
-        req.stage(progress_stage);
-    }
-
-    let mut clip_moments: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(plan.num_clips);
-    for c in 0..plan.num_clips {
-        req.check_cancelled()?;
-        let start = c * plan.clip_length;
-        let available = num_frames.saturating_sub(start).min(plan.clip_length);
-        let (clip, csh) = if available == plan.clip_length {
-            slice_axis_f32(ncthw, &shape, 2, start, plan.clip_length)?
-        } else {
-            let pad = plan.clip_length - available;
-            let (head, head_sh) = slice_axis_f32(ncthw, &shape, 2, start, available)?;
-            let (last_f, last_sh) = slice_axis_f32(ncthw, &shape, 2, num_frames - 1, 1)?;
-            let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + pad);
-            parts.push((head.as_slice(), head_sh.as_slice()));
-            for _ in 0..pad {
-                parts.push((last_f.as_slice(), last_sh.as_slice()));
-            }
-            concat_axis_f32(&parts, 2)?
-        };
-        let csh5: [usize; 5] = csh.try_into().unwrap();
-        let (m, msh) =
-            encode_h3_vae_clip_f32(req, slot, cfg, &clip, csh5, act_dtype, use_tiling).await?;
-        clip_moments.push((m, msh.to_vec()));
-        req.progress(c + 1, plan.num_clips, progress_stage);
-    }
-
-    let (all_m, all_sh) = if clip_moments.len() == 1 {
-        clip_moments.into_iter().next().unwrap()
-    } else {
-        let refs: Vec<(&[f32], &[usize])> =
-            clip_moments.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-        concat_axis_f32(&refs, 2)?
-    };
-
-    let result = if plan.token_drop > 0 {
-        let t_lat = all_sh[2];
-        if t_lat <= plan.token_drop {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "encoded latent length {t_lat} <= token_drop {}",
-                plan.token_drop
-            )));
-        }
-        let (trimmed, tr_sh) = slice_axis_f32(&all_m, &all_sh, 2, 0, t_lat - plan.token_drop)?;
-        (trimmed, tr_sh.try_into().unwrap())
-    } else {
-        (all_m, all_sh.try_into().unwrap())
-    };
-    tracing::info!(
-        num_frames,
-        num_clips = plan.num_clips,
-        clip_length = plan.clip_length,
-        height = shape[3],
-        width = shape[4],
-        use_tiling,
-        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
-        "H3VaeEncoder multi-frame encode complete"
-    );
-    Ok(result)
+    let plan = h3_encode_plan(cfg, cfg.clip_length, cfg.token_drop, use_tiling);
+    Ok(encode_causal_3d_tiled(
+        req,
+        &plan,
+        frames,
+        shape,
+        act_dtype,
+        progress_stage,
+        async |req, x| {
+            req.compute(x, |ops, x| forward_h3_vae_encoder_clip(&ops.slot(slot)?, cfg, x))
+                .await
+        },
+    )
+    .await?)
 }
 
 /// Full MiniMax-H3 condition-encoding pipeline (`encode_vae_condition`):
@@ -559,7 +277,7 @@ pub async fn encode_h3_vae_condition_f32(
         req,
         slot,
         cfg,
-        ncthw,
+        &mut frames_of_whole(ncthw, shape),
         shape,
         act_dtype,
         use_tiling,
@@ -575,7 +293,7 @@ pub async fn encode_h3_vae_condition_f32_with_stage(
     req: &mut Request<'_>,
     slot: &str,
     cfg: &H3VaeEncoderConfig,
-    ncthw: &[f32],
+    frames: &mut FramesOfClip<'_>,
     shape: [usize; 5],
     act_dtype: DType,
     use_tiling: bool,
@@ -586,7 +304,7 @@ pub async fn encode_h3_vae_condition_f32_with_stage(
         req,
         slot,
         cfg,
-        ncthw,
+        frames,
         shape,
         act_dtype,
         use_tiling,
@@ -770,5 +488,56 @@ mod tests {
             "expected ModelError::Cancelled after clip 1, got {res:?}"
         );
         assert_eq!(sink.events, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn the_encoder_binds_in_fp16_on_every_kind_of_card() {
+        use strassen::author::MemoryWeightResolver;
+        use strassen::exec::{ExecTarget, HardwareBudget, bind_cuda_plan, compile_plan_ladder_prepared};
+
+        let cfg = H3VaeEncoderConfig::canonical();
+        let mut weights = MemoryWeightResolver::new();
+        let mut add = |key: String, shape: Vec<usize>| {
+            weights.insert_f16("model", format!("{key}.bias"), vec![shape[0]]).unwrap();
+            weights.insert_f16("model", format!("{key}.weight"), shape).unwrap();
+        };
+        let moments = 2 * cfg.latent_channels;
+        let mut from = cfg.block_out_channels[0];
+        add("encoder.conv_in".into(), vec![from, 3, 3, 3, 3]);
+        for (i, &to) in cfg.block_out_channels.iter().enumerate() {
+            for j in 0..cfg.layers_per_block {
+                let resnet = format!("encoder.down_blocks.{i}.resnets.{j}");
+                add(format!("{resnet}.norm1"), vec![from]);
+                add(format!("{resnet}.conv1"), vec![to, from, 3, 3, 3]);
+                add(format!("{resnet}.norm2"), vec![to]);
+                add(format!("{resnet}.conv2"), vec![to, to, 3, 3, 3]);
+                if from != to {
+                    add(format!("{resnet}.conv_shortcut"), vec![to, from, 1, 1, 1]);
+                }
+                from = to;
+            }
+            add(format!("encoder.down_blocks.{i}.downsamplers.0.conv"), vec![to, to, 3, 3, 3]);
+        }
+        add("encoder.norm_out".into(), vec![from]);
+        add("encoder.conv_out".into(), vec![moments, from, 3, 3, 3]);
+        add("quant_conv".into(), vec![moments, moments, 1, 1, 1]);
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 6 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for (batch, frames) in [(1, CLIP_LENGTH), (cfg.tile_batch_size, 1)] {
+            let x = TensorDesc::contiguous(vec![batch, 3, frames, TILE_SIZE, TILE_SIZE], DType::Fp16);
+            let graph = Ops::record(&[("x", x)], &weights, |ops, x| forward_h3_vae_encoder_clip(ops, &cfg, x[0])).unwrap();
+            for target in [ExecTarget::Sm86, ExecTarget::Sm89, ExecTarget::Sm120] {
+                let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(4 << 20)).unwrap();
+                let plan = ladder.primary().expect("it fits");
+                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| panic!("{frames} frames on {target}: {e}"));
+                assert!(plan.arena.kernel_choices.iter().all(|c| c.capture_safe), "{frames} frames on {target}");
+            }
+        }
     }
 }

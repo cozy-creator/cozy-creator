@@ -28,6 +28,10 @@ pub(crate) fn status_changes() -> tokio::sync::watch::Receiver<u64> {
 pub(crate) enum Kind {
     Download,
     Install,
+    /// A model removed to make room for another (cl-1762).
+    Remove,
+    /// Old results, logs and what was compiled or built, cleared by themselves (cl-1761).
+    Clear,
 }
 
 impl Kind {
@@ -35,6 +39,8 @@ impl Kind {
         match self {
             Kind::Download => "download",
             Kind::Install => "install",
+            Kind::Remove => "remove",
+            Kind::Clear => "clear",
         }
     }
 }
@@ -65,6 +71,93 @@ struct Operation {
     ended: Option<Instant>,
     /// A project's own code installing (`wait`), encrypted or not: listed only to the readers of its runs that wait on it.
     private: bool,
+    /// A provider's source (`Import`): it comes beside the machine's download line, not in it.
+    beside: bool,
+}
+
+impl Operation {
+    fn new(kind: Kind, subject: &str, private: bool) -> Self {
+        Operation {
+            kind,
+            subject: subject.to_owned(),
+            stage: String::new(),
+            done: 0,
+            total: 0,
+            here: None,
+            objects: Objects::default(),
+            drive: 0,
+            release: String::new(),
+            components: BTreeSet::new(),
+            started_at_ms: crate::machine::lifecycle::now_ms(),
+            runs: BTreeMap::new(),
+            seen: VecDeque::new(),
+            listed: false,
+            ended: None,
+            private,
+            beside: false,
+        }
+    }
+
+    /// It stands in the machine's download line and has bytes to come.
+    fn in_line(&self) -> bool {
+        self.kind == Kind::Download && self.ended.is_none() && !self.beside && self.total > self.done
+    }
+}
+
+/// What the machine does, by id, and all bytes that its download line brought over the last [`WINDOW`], whichever download they were of: one
+/// that ended took its own count with it.
+#[derive(Default)]
+struct Operations {
+    by_id: BTreeMap<String, Operation>,
+    line: VecDeque<(Instant, u64)>,
+}
+
+impl std::ops::Deref for Operations {
+    type Target = BTreeMap<String, Operation>;
+    fn deref(&self) -> &Self::Target {
+        &self.by_id
+    }
+}
+
+impl std::ops::DerefMut for Operations {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.by_id
+    }
+}
+
+impl Operations {
+    /// Download `id` has `done` of `total` bytes at `now`. The line's count begins anew with the first after nothing was coming.
+    fn came(&mut self, id: &str, now: Instant, done: u64, total: u64) {
+        let alone = !self.by_id.iter().any(|(other, operation)| other != id && operation.in_line());
+        let Some(operation) = self.by_id.get_mut(id) else { return };
+        let more = if operation.seen.is_empty() { 0 } else { done.saturating_sub(operation.done) };
+        if operation.seen.is_empty() && alone {
+            self.line.clear();
+        }
+        (operation.done, operation.total) = (done, total);
+        sample(&mut operation.seen, now, done);
+        if !operation.beside {
+            let all = self.line.back().map_or(0, |(_, all)| *all) + more;
+            sample(&mut self.line, now, all);
+        }
+    }
+
+    /// The seconds each download still takes, by id: at its own rate, and in the line no longer than all of that takes at the line's, as one
+    /// that waits behind others hardly moves meanwhile and would say hours. None in the line before that is half of [`WINDOW`] old: its first
+    /// seconds say next to nothing.
+    fn seconds_left(&self) -> HashMap<String, i64> {
+        let line = (self.by_id.values().filter(|operation| operation.in_line()).map(|operation| operation.total - operation.done).sum(), rate(&self.line));
+        let known = span(&self.line) >= WINDOW.as_secs_f64() / 2.0;
+        let secs = |(left, per_s): (u64, f64)| (per_s >= 1.0 && left > 0).then(|| (left as f64 / per_s).ceil() as i64);
+        let left = |operation: &Operation| {
+            let own = secs((operation.total.saturating_sub(operation.done), rate(&operation.seen)));
+            match operation.in_line() {
+                true => own.into_iter().chain(secs(line)).min().filter(|_| known),
+                false => own,
+            }
+        };
+        self.by_id.iter().filter_map(|(id, operation)| Some((id.clone(), left(operation)?))).collect()
+    }
 }
 
 const WINDOW: Duration = Duration::from_secs(10);
@@ -138,9 +231,92 @@ impl Objects {
     }
 }
 
-static OPERATIONS: LazyLock<Mutex<BTreeMap<String, Operation>>> = LazyLock::new(Mutex::default);
+/// Something that took a moment, so that nobody could see it going (`removed`, `cleared`).
+struct Finished {
+    kind: Kind,
+    subject: String,
+    release: String,
+    lane: String,
+    bytes: u64,
+    /// How long nothing had used it.
+    idle_ms: Option<i64>,
+    /// Whom it was for; empty: nobody.
+    run: String,
+    at_ms: i64,
+}
 
-fn operations() -> MutexGuard<'static, BTreeMap<String, Operation>> {
+/// What `removed` said, newest first: an old one goes when a new one comes, or with the engine.
+static FINISHED: Mutex<VecDeque<Finished>> = Mutex::new(VecDeque::new());
+const FINISHED_KEPT: usize = 20;
+
+/// `gone`, which the store let go of, was removed for run `run` (its caller's id).
+pub(crate) fn removed(gone: &tensorfs::store::Evicted, run: &str) {
+    let name = gone.name.as_str();
+    let (model, lane) = name.split_once(' ').unwrap_or((name, ""));
+    let (subject, release) = model.split_once('@').unwrap_or((model, ""));
+    let mut finished = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    finished.push_front(Finished {
+        kind: Kind::Remove,
+        subject: subject.to_owned(),
+        release: release.to_owned(),
+        lane: lane.to_owned(),
+        bytes: gone.bytes,
+        idle_ms: Some(gone.idle.as_millis() as i64),
+        run: run.to_owned(),
+        at_ms: crate::machine::lifecycle::now_ms(),
+    });
+    finished.truncate(FINISHED_KEPT);
+    drop(finished);
+    status_changed();
+}
+
+/// A sweep of what nobody needs any more freed `bytes` in `took`: said if that's much or took long, the last one alone, as they come again
+/// and again.
+pub(crate) fn cleared(bytes: u64, took: Duration) {
+    if bytes < 100_000_000 && took < Duration::from_secs(2) {
+        return;
+    }
+    let mut finished = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    finished.retain(|one| one.kind != Kind::Clear);
+    finished.push_front(Finished {
+        kind: Kind::Clear,
+        subject: String::new(),
+        release: String::new(),
+        lane: String::new(),
+        bytes,
+        idle_ms: None,
+        run: String::new(),
+        at_ms: crate::machine::lifecycle::now_ms(),
+    });
+    finished.truncate(FINISHED_KEPT);
+    drop(finished);
+    status_changed();
+}
+
+/// What is over, newest first; the runs it was for named to the machine's owner alone, and counted for others.
+pub(crate) fn finished(names: bool) -> Vec<v1::Operation> {
+    let finished = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let row = |one: &Finished| v1::Operation {
+        id: format!("{} {} {} {}", one.kind.word(), one.subject, one.lane, one.at_ms),
+        kind: one.kind.word().into(),
+        subject: one.subject.clone(),
+        release: one.release.clone(),
+        lane: one.lane.clone(),
+        bytes_done: one.bytes,
+        bytes_total: one.bytes,
+        started_at_unix_ms: one.at_ms,
+        ended_at_unix_ms: one.at_ms,
+        used_ms: one.idle_ms.map_or(0, |idle| one.at_ms - idle),
+        runs: Some(one.run.clone()).filter(|run| names && !run.is_empty()).into_iter().collect(),
+        unnamed: u32::from(!names && !one.run.is_empty()),
+        ..Default::default()
+    };
+    finished.iter().map(row).collect()
+}
+
+static OPERATIONS: LazyLock<Mutex<Operations>> = LazyLock::new(Mutex::default);
+
+fn operations() -> MutexGuard<'static, Operations> {
     OPERATIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -167,24 +343,7 @@ pub(crate) fn wait(kind: Kind, subject: &str, run: &str) -> Waiting {
         false => format!("{} {subject}", kind.word()),
     };
     let mut listed = operations();
-    let operation = listed.entry(id.clone()).or_insert_with(|| Operation {
-        kind,
-        subject: subject.to_owned(),
-        stage: String::new(),
-        done: 0,
-        total: 0,
-        here: None,
-        objects: Objects::default(),
-        drive: 0,
-        release: String::new(),
-        components: BTreeSet::new(),
-        started_at_ms: crate::machine::lifecycle::now_ms(),
-        runs: BTreeMap::new(),
-        seen: VecDeque::new(),
-        listed: false,
-        ended: None,
-        private,
-    });
+    let operation = listed.entry(id.clone()).or_insert_with(|| Operation::new(kind, subject, private));
     // Joined again after its last wait ended: that wait's run no longer waits, and where it was is no longer where it is.
     if operation.ended.take().is_some() {
         operation.runs.clear();
@@ -219,6 +378,14 @@ impl Waiting {
         if let Some(operation) = operations().get_mut(&self.id).filter(|operation| operation.stage.is_empty()) {
             stage.clone_into(&mut operation.stage);
         }
+    }
+
+    /// It's an import: see `Operation::beside`.
+    fn beside(self) -> Self {
+        if let Some(operation) = operations().get_mut(&self.id) {
+            operation.beside = true;
+        }
+        self
     }
 
     /// What of it was here already: a download's bytes are only those it fetches. Its first wait to say found it so.
@@ -347,9 +514,9 @@ impl Waiting {
                 }
             }
         }
-        (operation.done, operation.total, operation.drive) = (held.done(), held.total(), drive);
-        let done = operation.done;
-        sample(&mut operation.seen, now, done);
+        operation.drive = drive;
+        let (done, total) = (held.done(), held.total());
+        listed.came(&self.id, now, done, total);
     }
 
     /// Where it is: in words, and, for a wait that knows no objects of it, its bytes fetched of those it fetches.
@@ -363,8 +530,7 @@ impl Waiting {
         if (done == 0 && total == 0) || operation.kind == Kind::Install || operation.objects.any() {
             return;
         }
-        sample(&mut operation.seen, Instant::now(), done);
-        (operation.done, operation.total) = (done, total);
+        listed.came(&self.id, Instant::now(), done, total);
     }
 }
 
@@ -397,6 +563,8 @@ impl Drop for Waiting {
             operation.runs.remove(&self.run);
             return;
         }
+        // What came of it is among the store's models from here on, not among what is on its way (`held_models::news`).
+        crate::held_models::changed();
         // Its last wait, its run still named while it is listed this once.
         match operation.listed {
             true => drop(listed.remove(&self.id)),
@@ -430,7 +598,7 @@ impl Import {
             "resolving" | "reading headers" => (0, 0),
             _ => return drop(held.take()),
         };
-        held.get_or_insert_with(|| wait(Kind::Download, &self.subject, &self.run)).moved(stage, done, total);
+        held.get_or_insert_with(|| wait(Kind::Download, &self.subject, &self.run).beside()).moved(stage, done, total);
     }
 }
 
@@ -456,7 +624,7 @@ pub(crate) fn ahead_of(run: &str, reads: impl Fn(&str) -> crate::others::Read) -
     };
     // A download is the machine's, said to every reader (cl-1205); an install is its project's.
     let what = match (kind, others.read) {
-        (Kind::Download, _) | (Kind::Install, Read::Project) => format!("{subject}'s {}", kind.word()),
+        (Kind::Download | Kind::Remove | Kind::Clear, _) | (Kind::Install, Read::Project) => format!("{subject}'s {}", kind.word()),
         (Kind::Install, Read::Id) => "an install".to_owned(),
         (Kind::Install, Read::No) => return Some(format!("another project's install to finish{left}")),
     };
@@ -490,6 +658,7 @@ pub(crate) fn drive_left() -> HashMap<String, (u64, u64)> {
 /// a caller whose runs wait on it. One that ended unlisted is listed this once.
 pub(crate) fn listed(mine: impl Fn(&str) -> bool) -> Vec<v1::Operation> {
     let mut operations = operations();
+    let seconds_left = operations.seconds_left();
     let listed = operations
         .iter_mut()
         .filter_map(|(id, operation)| {
@@ -500,7 +669,6 @@ pub(crate) fn listed(mine: impl Fn(&str) -> bool) -> Vec<v1::Operation> {
             let unnamed = (operation.runs.len() - runs.len()) as u32;
             operation.listed = true;
             let bytes_per_s = rate(&operation.seen);
-            let left = operation.total.saturating_sub(operation.done);
             Some(v1::Operation {
                 id: crate::private_io::unscoped_key(id),
                 kind: operation.kind.word().into(),
@@ -512,8 +680,11 @@ pub(crate) fn listed(mine: impl Fn(&str) -> bool) -> Vec<v1::Operation> {
                 bytes_total: operation.total,
                 bytes_here: operation.here.unwrap_or(0),
                 bytes_per_s,
-                eta_s: (bytes_per_s >= 1.0 && left > 0).then(|| (left as f64 / bytes_per_s).ceil() as i64),
+                eta_s: seconds_left.get(id).copied(),
                 started_at_unix_ms: operation.started_at_ms,
+                ended_at_unix_ms: 0,
+                used_ms: 0,
+                lane: String::new(),
                 runs,
                 unnamed,
             })
@@ -525,14 +696,15 @@ pub(crate) fn listed(mine: impl Fn(&str) -> bool) -> Vec<v1::Operation> {
 
 /// Bytes a second across `seen`, once it spans a second.
 fn rate(seen: &VecDeque<(Instant, u64)>) -> f64 {
-    let (Some((first_at, first)), Some((last_at, last))) = (seen.front(), seen.back()) else {
-        return 0.0;
-    };
-    let secs = (*last_at - *first_at).as_secs_f64();
-    if secs < 1.0 {
-        return 0.0;
+    match (span(seen), seen.front(), seen.back()) {
+        (secs, Some((_, first)), Some((_, last))) if secs >= 1.0 => (last - first) as f64 / secs,
+        _ => 0.0,
     }
-    (last - first) as f64 / secs
+}
+
+/// How long `seen` spans.
+fn span(seen: &VecDeque<(Instant, u64)>) -> f64 {
+    seen.front().zip(seen.back()).map_or(0.0, |((first, _), (last, _))| (*last - *first).as_secs_f64())
 }
 
 #[cfg(test)]
@@ -545,6 +717,40 @@ mod tests {
         fn locate<'a>(&'a self, _objects: &'a [ObjectRef]) -> Boxed<'a, tensorfs::err::Result<Vec<Location>>> {
             Box::pin(async { Ok(vec![]) })
         }
+    }
+
+    /// One that waits in the line behind another says no longer than both take, and goes on saying so once the other has ended and left the
+    /// list. An import, which doesn't stand in the line, says its own time.
+    #[test]
+    fn a_download_in_line_behind_others_takes_no_longer_than_all_of_them() {
+        const MB: u64 = 1_000_000;
+        let began = Instant::now();
+        let at = |second| began + Duration::from_secs(second);
+        let mut listed = Operations::default();
+        for (id, beside) in [("first", false), ("second", false), ("import", true)] {
+            listed.insert(id.into(), Operation { beside, ..Operation::new(Kind::Download, id, false) });
+        }
+        for second in 0..=8 {
+            listed.came("first", at(second), second * 100 * MB, 900 * MB);
+            listed.came("second", at(second), second, 4_000 * MB);
+            listed.came("import", at(second), second * MB, 548 * MB);
+            let says = listed.seconds_left();
+            let line = (second >= 5).then(|| ((4_900 - 100 * second) as f64 / 100.0).ceil() as i64);
+            assert_eq!(says.get("second").copied(), line, "{second}");
+            assert_eq!(says.get("first").copied(), line.map(|_| 9 - second as i64), "{second}");
+            assert_eq!(says.get("import").copied(), (second > 0).then_some(548 - second as i64), "{second}");
+        }
+        listed.remove("first");
+        listed.came("second", at(9), 100 * MB, 4_000 * MB);
+        assert_eq!(listed.seconds_left()["second"], 39);
+        // Nothing was coming for a while: what came before says nothing of the next.
+        listed.remove("second");
+        listed.insert("third".into(), Operation::new(Kind::Download, "third", false));
+        listed.came("third", at(60), 0, 1_000 * MB);
+        listed.came("third", at(64), 40 * MB, 1_000 * MB);
+        assert_eq!(listed.seconds_left().get("third"), None);
+        listed.came("third", at(65), 50 * MB, 1_000 * MB);
+        assert_eq!(listed.seconds_left()["third"], 95);
     }
 
     #[test]
@@ -579,5 +785,16 @@ mod tests {
             assert_eq!(op.done, 0);
             assert_eq!(op.total, 0);
         }
+    }
+    /// Only the last clearing is said, and only a large or a slow one; it was for nobody.
+    #[test]
+    fn a_clearing_is_said_once_it_is_large_or_slow() {
+        let said = || finished(true).into_iter().filter(|one| one.kind == "clear").map(|one| (one.bytes_done, one.runs.len(), one.unnamed, one.used_ms)).collect::<Vec<_>>();
+        cleared(99_000_000, Duration::from_millis(100));
+        assert!(said().is_empty());
+        cleared(300_000_000, Duration::from_millis(100));
+        cleared(5_000_000, Duration::from_secs(3));
+        assert_eq!(said(), [(5_000_000, 0, 0, 0)]);
+        assert!(finished(false).iter().filter(|one| one.kind == "clear").all(|one| one.unnamed == 0));
     }
 }

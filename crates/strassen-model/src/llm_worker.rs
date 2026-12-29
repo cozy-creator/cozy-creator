@@ -6,7 +6,7 @@
 //!   concurrent generations step-for-step!
 //! - **ONE shared [`ExecHostCore`]** (ONE pinned weight set, ONE shared VRAM budget, ONE `Engine`
 //!   / `varena` authority, ONE project-scoped `LlmPrefixCache`, and ONE atomic LoRA/reclaim engine)
-//!   plus O(1) per-lane isolation via [`LaneState`] + `RequestHost::swap_lane` (zero per-token
+//!   plus O(1) per-lane isolation via [`LaneState`] + `RequestPool::swap_lane` (zero per-token
 //!   clones).
 //! - **Instant cooperative cancellation & zero orphans**: cancelling one active chat drops its
 //!   `Session<'r>` on the next step boundary, releasing its KV buffers back to `varena` right away
@@ -37,7 +37,7 @@ use strassen::author::{
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::exec::signs::LOOK_EVERY;
 use strassen::exec::{BakedWeightCache, compute_lora_set_digest};
-use strassen::prelude::TextDelta;
+use strassen::llm::prelude::TextDelta;
 use strassen::tokenizer::Tokenizer;
 
 use crate::entrypoint_pkg::{
@@ -274,14 +274,14 @@ struct LaneSwapGuard<'a, 'r> {
 
 impl<'a, 'r> LaneSwapGuard<'a, 'r> {
     fn activate(pool: &'a RequestPool<'r>, lane: &'a mut LaneState) -> Self {
-        pool.with_host_mut(|h| h.swap_lane(lane));
+        pool.swap_lane(lane);
         Self { pool, lane }
     }
 }
 
 impl Drop for LaneSwapGuard<'_, '_> {
     fn drop(&mut self) {
-        self.pool.with_host_mut(|h| h.swap_lane(self.lane));
+        self.pool.swap_lane(self.lane);
     }
 }
 
@@ -551,7 +551,8 @@ impl WorkerLlmHost {
         let est_residency = Arc::clone(&residency);
         let hook_gate = Arc::clone(&reclaim_gate);
         let hook_tx = cmd_tx.clone();
-        let reclaim_guard = Some(engine.register_warm_cache_reclaim_hook(
+        let (ram_gate, ram_tx, ram_residency) = (Arc::clone(&reclaim_gate), cmd_tx.clone(), Arc::clone(&residency));
+        let reclaim_guard = Some(engine.register_idle_model(
             format!("gpu{dev}:worker_llm_host"),
             move || {
                 if !est_gate.is_idle() {
@@ -563,6 +564,14 @@ impl WorkerLlmHost {
                 let _ = hook_gate.try_reclaim_idle(&hook_tx, target_bytes);
                 // varena counts the freed slabs itself once their fences complete.
                 0
+            },
+            // A mixture's experts are locked for as long as their slots are on the card, so it goes with them (cr-745).
+            move |_| {
+                let keeps = ram_gate.is_idle() && ram_residency.host_ram_tier_in_use();
+                if keeps {
+                    let _ = ram_gate.try_reclaim_idle(&ram_tx, usize::MAX);
+                }
+                keeps
             },
         ));
 
@@ -852,8 +861,7 @@ fn admit_job<'r>(
         let _ = reply_tx.send(Err(err));
         return None;
     }
-    let (p_up, p_ev, _res_b, g_cap, g_rep) =
-        pool.with_host_mut(|h| h.backend_residency_counters());
+    let (p_up, p_ev, _res_b, g_cap, g_rep) = pool.backend_residency_counters();
     let cancel_token = CancelToken::from_flag(Arc::clone(&job.cancel));
     let req_id = job.request_id.max(1);
     let mut req = pool.mint_request(req_id);
@@ -949,7 +957,22 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                 Ok(cmd) => Ok(cmd),
                 Err(mpsc::TryRecvError::Empty) => {
                     state.reclaim_gate.enter_idle();
-                    cmd_rx.recv()
+                    // Nothing waits, so chats are copied into RAM for when the model leaves the card, and after each tensor of one it
+                    // looks whether anything came.
+                    let mut copied = false;
+                    loop {
+                        match cmd_rx.try_recv() {
+                            Ok(cmd) => break Ok(cmd),
+                            Err(mpsc::TryRecvError::Empty) if state.core.copy_chats_ahead() => copied = true,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                if copied {
+                                    strassen::author::chats_are_copied();
+                                }
+                                break cmd_rx.recv();
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break Err(mpsc::RecvError),
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvError),
             };
@@ -1020,7 +1043,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                 }
                 active_counter.store(active.len(), Ordering::Release);
 
-                while let Some(mut task) = next_task(&mut active, pool.with_host_mut(|h| h.running_chats_fit())) {
+                while let Some(mut task) = next_task(&mut active, pool.running_chats_fit()) {
                     // Drain any newly arrived concurrent requests or out-of-band controls between
                     // EVERY single token step so concurrent chats interleave immediately!
                     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1048,8 +1071,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                                 }
                             }
                             WorkerCmd::ForgetProject { project, reply_tx } => {
-                                let dropped =
-                                    pool.with_host_mut(|h| h.forget_llm_prefix_scope(&project));
+                                let dropped = pool.forget_llm_prefix_scope(&project);
                                 let _ = reply_tx.send(dropped);
                             }
                             WorkerCmd::TryReclaimIdle { reply_tx, .. } => {
@@ -1066,7 +1088,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                         let reply_tx = task.reply_tx;
                         drop(task.fut);
                         task.lane.text_delta_tx = None;
-                        pool.with_host_mut(|h| h.reclaim_dropped_handles());
+                        pool.reclaim_dropped_handles();
                         drop(task.lane);
                         active_counter.store(active.len(), Ordering::Release);
                         if active.is_empty() {
@@ -1103,7 +1125,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                                 let reply_tx = task.reply_tx;
                                 drop(task.fut);
                                 task.lane.text_delta_tx = None;
-                                pool.with_host_mut(|h| h.reclaim_dropped_handles());
+                                pool.reclaim_dropped_handles();
                                 drop(task.lane);
                                 active_counter.store(active.len(), Ordering::Release);
                                 if active.is_empty() {
@@ -1130,11 +1152,9 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                             // drop queue immediately AND the caller's `delta_rx` exits cleanly.
                             drop(task.fut);
                             task.lane.text_delta_tx = None;
+                            pool.reclaim_dropped_handles();
                             let (p_up_end, p_ev_end, resident_end, g_cap_end, g_rep_end) =
-                                pool.with_host_mut(|h| {
-                                    h.reclaim_dropped_handles();
-                                    h.backend_residency_counters()
-                                });
+                                pool.backend_residency_counters();
                             drop(task.lane);
                             let mapped = match res {
                                 Ok(raw_output) => Ok(LlmWorkerOutcome {
@@ -1169,7 +1189,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
             if active_had_error {
                 sess_guard.drain_ephemeral_keep_pinned();
             } else {
-                sess_guard.settle_request_keep_warm();
+                sess_guard.settle_request_keep_warm(true);
             }
             state.core.sync_residency_locked(&sess_guard);
         }
@@ -1301,6 +1321,7 @@ mod tests {
 
     #[entrypoint(package = "_/test-clips")]
     async fn clips(req: &mut Request<'_>, args: ClipsInputs) -> AuthorResult<Value> {
+        use strassen::author::Artifact;
         let ClipsInputsFields { folder } = args.into_fields();
         let files = || std::fs::read_dir(&folder).unwrap().count();
         assert_eq!(files(), 0, "nothing is unpacked before it's asked for");
@@ -1309,9 +1330,19 @@ mod tests {
             req.release_staged_videos(&[id])?;
             let video = req.staged_video(id)?;
             assert_eq!(req.staged_video(id)?, video);
-            let mut frames = req.open_video(&video).await?;
             assert_eq!(files(), 1, "only this one's frames");
-            seen.push((video.width(), frames.frame(0)?.bytes().len()));
+            assert!(video.frame_count() > 0);
+            let frame_bytes = video.byte_len() / u64::from(video.frame_count());
+            let spool_len = std::fs::read_dir(&folder)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len();
+            assert_eq!(spool_len, video.byte_len());
+            seen.push((video.width(), frame_bytes));
         }
         Ok(serde_json::json!(seen))
     }
@@ -1465,9 +1496,10 @@ mod tests {
 
     #[test]
     fn worker_llm_host_isolates_text_deltas_stream_items_and_authority_scoped_prefix_cache() {
-        use strassen::prelude::{
-            Attn, Cache, Causal, GenerateOptions, Kv, Lm, LmOut, Ops, Pos, Stream, Tokens, Toks,
+        use strassen::llm::prelude::{
+            Cache, GenerateOptions, Kv, Lm, LmOut, Pos, Stream, Toks,
         };
+        use strassen::prelude::{Attn, Causal, Ops, Tokens};
 
         fn tiny_stream_lm<'g>(
             o: &Ops<'g>,

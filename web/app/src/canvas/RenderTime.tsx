@@ -4,8 +4,12 @@ import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
+import { lookupTool } from "./autoRoute"
 import { useCanvasStore } from "./context"
+import { useRewrite } from "./EnhancedPromptDrawer"
+import { lengthNotChosen } from "./inferredParams"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
+import { valuesOf } from "./shown"
 
 /** A render this long or longer shows how long it takes; a shorter one needs no estimate (Paul, 11-15). */
 const SHOWN_MS = 15_000
@@ -26,6 +30,8 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const estimates = useSignal(store.estimates)
   const machines = useSignal(store.machineSet)
+  const tools = useSignal(store.tools)
+  const { enhancerMode, entry } = useRewrite(name, view)
   const asked = JSON.stringify([view.asset?.tool, view.asset?.fields, view.asset?.prefixes?.length])
   const initialFor = useRef<string | null>(null)
   // biome-ignore lint/correctness/useExhaustiveDependencies: asked again when what it renders, or where, changes
@@ -41,14 +47,22 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
   const estimate = estimates.get(name)
   const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
   const faster = Boolean(estimate?.faster)
-  if (runMs === undefined && !faster) return null
+  const unknown = estimate != null && estimate.run_ms == null && !faster
+  if (runMs === undefined && !faster && !unknown) return null
   const machine = estimate?.machine === "local" ? "this computer" : estimate?.machine
+  // Its length comes from its prompt as it's rewritten: until then the time holds for the length named beside it (cl-1844).
+  const length = enhancerMode === "off" ? undefined : lengthNotChosen(lookupTool(tools, view.asset?.tool, view.asset?.kind)?.fields ?? [], valuesOf(view), entry?.inferred_params)
   const where = estimate?.card ? `${machine}'s ${estimate.card}` : machine
   return (
     <span className="render-notes">
       {runMs !== undefined && (
-        <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts`}>
-          {about(runMs)}
+        <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts${length === undefined ? "" : `. The length is chosen from your prompt as it's rewritten, and a longer video takes longer`}`}>
+          {about(runMs)}{length !== undefined && ` for ${length} s`}
+        </span>
+      )}
+      {unknown && (
+        <span className="render-time" role="note" aria-label="Render time" title={`Nothing has timed it on ${where} yet`}>
+          No time known yet
         </span>
       )}
       {faster && (

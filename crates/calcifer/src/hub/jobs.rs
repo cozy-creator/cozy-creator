@@ -33,8 +33,9 @@ pub(super) enum Planned {
     Run { submit: Box<SubmitRun>, after: Option<After>, notes: Vec<String>, mirror: Option<weights::Mirror> },
     /// A call of a package's function, bound as any is.
     Request(Box<RunRequest>),
-    /// cozy updates itself first for the package release asked (cl-978): its run, which the client follows, then asks again.
-    Cozy(Box<crate::cozy::Wanted>),
+    /// cozy updates itself first for the `package` asked, which this one can't install (`lacking`, cl-978): its run, which the client
+    /// follows, then asks again.
+    Cozy { package: String, lacking: Error },
     /// Calcifer's own work, called `target` in the run's record.
     Here { target: String, work: Work },
 }
@@ -44,7 +45,7 @@ pub(super) enum Work {
     Publish(LocalCode, PackagePublish),
     Record(Box<weights::Record>),
     Remove(packages::Removal),
-    /// cozy's own update for a package that needs it (`crate::cozy`, cl-978): asked by no client, carried out again after a stop.
+    /// cozy's own update for a package that needs it (`crate::cozy`, cl-978): asked by no client, and gone on with after its restart.
     Cozy(CozyUpdate),
 }
 
@@ -74,7 +75,7 @@ fn code(ask: &RunRequest) -> Result<LocalCode, Refusal> {
 
 async fn plan(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) -> Result<Planned, Refusal> {
     let scope=match ask.project.as_deref() {
-        Some(named)=>{ let (id,root)={ let store=api.projects.store(api,named).await.map_err(Refusal)?; store.admit_new_work()?; let(id,root)=store.execution_scope(); (id.to_owned(),root.to_owned()) }; Some(crate::private_io::scope_for_project(&id,&root).map_err(Refusal)?) },
+        Some(named)=>{ let project={ let store=api.projects.store(api,named).await.map_err(Refusal)?; store.admit_new_work()?; store.located() }; Some(crate::private_io::scope_for_project(&project).map_err(Refusal)?) },
         None=>None,
     };
     crate::private_io::context(scope,plan_scoped(api,key,hub,ask)).await
@@ -169,9 +170,10 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, digest: &str, mut ask: Ru
     }
     let hub = origin(api, Some(&ask.hub)).map_err(|Refusal(e)| e)?;
     let submitted = match plan(api, key, &hub, &ask).await.map_err(|Refusal(e)| e)? {
-        Planned::Cozy(wanted) => {
-            let (run, note) = crate::cozy::update(api, &wanted).await?;
-            Ok(Submitted { run, replay: false, notes: vec![note], preparing: true })
+        Planned::Cozy { package, lacking } => {
+            let (cozy, run) = crate::cozy::update(api, &package, lacking, None).await?;
+            let message = format!("Updating Cozy to {cozy}, then installing {package}.");
+            Ok(Submitted { run, replay: false, notes: vec![Note { level: NoteLevel::Info, message }], preparing: true })
         }
         Planned::Request(mut request) => { request.project = project.clone(); return Ok(Job::Call(request)) },
         Planned::Run { mut submit, after, mut notes, mirror } => {
@@ -271,7 +273,7 @@ pub(crate) async fn quote(api: &Arc<Api>, ask: RunRequest) -> Result<Job<Option<
     }
     let hub = origin(api, Some(&ask.hub)).map_err(|Refusal(e)| e)?;
     match plan(api, "quote", &hub, &ask).await.map_err(|Refusal(e)| e)? {
-        Planned::Here { .. } | Planned::Cozy(_) => Ok(Job::Done(None)),
+        Planned::Here { .. } | Planned::Cozy { .. } => Ok(Job::Done(None)),
         Planned::Request(request) => Ok(Job::Call(request)),
         Planned::Run { submit, .. } => {
             api.machines.hubs.client(&submit.hub)?;

@@ -161,11 +161,11 @@ const fn qwen3_recipe(
 }
 
 pub(crate) const RECIPES: &[RecipeSpec] = &[
-    qwen3_recipe("q8_0", "Q8_0", "sha256:eeee2d26a862347e194afe9590ab0096d04da5033545ab0e676ec91451aee3dc", &[]),
+    qwen3_recipe("q8_0", "Q8_0", "sha256:8a669ee46731f7bb770123fe4d4840809797765897384377616c81a5da82686c", &[]),
     qwen3_recipe(
         "q4_k",
         "Q4_K",
-        "sha256:83f85c044bc851f505900ef730b91067469115e0a053f4d3fa5e95d482092e9d",
+        "sha256:48ebdbeba8072fc64d01f811b0bd8d2b4bbe3307f9c4a62a090b0894e39f000f",
         &[
             ("model.blk.*.ffn_*", "ggml.q4_k"),
             ("model.layers.*.mlp.*", "ggml.q4_k"),

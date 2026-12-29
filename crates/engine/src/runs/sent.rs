@@ -7,7 +7,7 @@ use crate::{
     stored,
 };
 use api::{error::Error, machine as v1};
-use crate::storage::{is_local, local_objects};
+use crate::{hub::Local, storage::{is_local, local_objects}};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -33,6 +33,7 @@ pub(crate) fn choices(sent: Vec<v1::ModelChoice>) -> Result<Vec<stored::ModelCho
                 trained_on: choice.trained_on,
                 archs: choice.archs,
                 components: choice.components,
+                strength: choice.strength,
                 adapters: choice
                     .adapters
                     .into_iter()
@@ -126,10 +127,11 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
     identity.payload = None;
     // The item it is the request of, if any, is no part of what it is (cl-1123): the two have one identity.
     identity.predicted = None;
-    // Its priority says when it runs, not what it computes.
+    // Its priority says when it runs, not what it computes, and what may come for it isn't that either.
     identity.priority = v1::Priority::default();
+    identity.downloads = v1::Allowed::default();
     identity.hub = hub.map(|hub| v1::HubAccess {
-        origin: hub.origin.trim_end_matches('/').into(),
+        origin: if hub.name.is_empty() { &hub.origin } else { &hub.name }.trim_end_matches('/').into(),
         ..Default::default()
     });
     identity.tensorfs = tensorfs.map(|options| v1::TensorFSOptions {
@@ -139,7 +141,7 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
     // Auto transport for the existing Hub is the same run as the older caller's None.
     // A genuinely distinct endpoint remains part of the identity.
     if identity.tensorfs.as_ref().is_some_and(|options| {
-        identity.hub.as_ref().is_some_and(|hub| hub.origin == options.endpoint)
+        hub.is_some_and(|hub| hub.origin.trim_end_matches('/') == options.endpoint)
     }) {
         identity.tensorfs = None;
     }
@@ -227,20 +229,12 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         source,
         entrypoint: spec.entrypoint,
         input,
-        inputs: spec
-            .inputs
-            .into_iter()
-            .map(|file| crate::journal::InputFile {
-                input_id: file.field,
-                digest: file.digest,
-                length: file.length,
-                media_type: file.media_type,
-                order: file.order,
-            })
-            .collect(),
+        inputs: spec.inputs.into_iter().map(Into::into).collect(),
         models,
         attention_kernel: spec.attention_kernel,
         attention_capture: spec.attention_capture,
+        // Whoever else sends a run here can't say it for the person whose disk it is (cl-1762).
+        downloads: if by_owner { spec.downloads } else { Default::default() },
         project_scope: spec.project_scope,
         gpus: spec.gpus,
         lane: spec.lane,
@@ -287,7 +281,17 @@ fn reach(actor: &str, mut spec: crate::runs::Spec, hub: Option<v1::HubAccess>) -
             _ => Error::validation(code, message),
         })?;
         let ca = Some(hub.ca_der).filter(|der| !der.is_empty());
-        let source = crate::hub::Source::new(&hub.origin, ca, capability).map_err(|e| refused("hub_access_invalid", &e.0))?;
+        let mut source = crate::hub::Source::new(&hub.origin, ca, capability).map_err(|e| refused("hub_access_invalid", &e.0))?;
+        // Only its owner says what a Hub is called here. Another's comes with a CA that is its word alone.
+        source.known_as = match spec.by_owner {
+            true => hub.name,
+            false => source.ca_der.as_ref().map(|ca| format!("{} as {}", source.origin, tensorfs::sha256::hex_digest(ca))).unwrap_or_default(),
+        };
+        source.local = match (spec.by_owner, hub.signs) {
+            (false, _) => Local::Asked,
+            (true, false) => Local::Serves,
+            (true, true) => Local::Signs,
+        };
         spec.hub = Some(source);
     }
     Ok(spec)
@@ -460,11 +464,44 @@ impl Runs {
         }
     }
 
+    /// [`Runs::accept`] of a batch and the small objects it carries, written first, as their PUT writes them: its runs read them
+    /// (cl-1172). Their rows aren't waited for: the acceptance's flush takes them to the disk, and a power loss before it loses both.
+    pub(crate) fn accept_carrying(
+        self: &Arc<Self>,
+        actor: VerifiedActor,
+        carried: Vec<v1::CarriedObject>,
+        requests: Vec<v1::RunRequest>,
+    ) -> Result<Vec<Accepted>, Error> {
+        self.room_for(actor, &requests)?;
+        let signer = super::read::actor_id(actor);
+        let written = |object: v1::CarriedObject| self.objects.carried(&signer, &object.digest, &object.data);
+        crate::project_objects::unwaited(|| carried.into_iter().try_for_each(written))?;
+        self.accepted(actor, requests)
+    }
+
+    /// On a full disk of its project a run would lose what it makes: whoever sends a new one waits, and asks again (cl-1522). Asked before
+    /// anything of it is written, or waiting would take the last of the room.
+    fn room_for(&self, actor: VerifiedActor, requests: &[v1::RunRequest]) -> Result<(), Error> {
+        match crate::reclaim::project_disk_full() {
+            Some(why) if requests.iter().any(|request| self.state(actor, &request.id).is_err()) => Err(Error::capacity("machine_disk_full", why)),
+            _ => Ok(()),
+        }
+    }
+
     /// Accepts the runs `requests` name as one admission (`Runs::admit`): each whether it is new and
     /// its state, or why it was refused. A run reads its Hub's public content anonymously, and private
     /// content under its signer's run capability there, which a re-sent spec's may replace and which is
     /// renewed while the run lives.
     pub(crate) fn accept(
+        self: &Arc<Self>,
+        actor: VerifiedActor,
+        requests: Vec<v1::RunRequest>,
+    ) -> Result<Vec<Accepted>, Error> {
+        self.room_for(actor, &requests)?;
+        self.accepted(actor, requests)
+    }
+
+    fn accepted(
         self: &Arc<Self>,
         actor: VerifiedActor,
         requests: Vec<v1::RunRequest>,
@@ -531,6 +568,25 @@ mod tests {
         runs.service.engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id
     }
 
+    /// What a Hub's names are kept under: the owner says it, and a run is the same one at whatever address its Hub is read. Another's word for
+    /// it doesn't count, and a CA that comes with their run is part of it.
+    #[test]
+    fn only_a_machines_owner_says_what_a_hub_is_called() {
+        let hub = |origin: &str, ca: &[u8]| v1::HubAccess { origin: origin.into(), ca_der: ca.to_vec(), name: "https://hub.example".into(), ..Default::default() };
+        let sent = |hub: v1::HubAccess, by_owner| {
+            let spec = v1::RunSpec { source: Some(v1::Source::Installation("held".into())), hub: Some(hub), ..Default::default() };
+            let (spec, hub) = spec_of(spec, by_owner).unwrap();
+            let digest = spec.digest.clone();
+            (reach("actor", spec, hub).unwrap().hub.unwrap().names().to_owned(), digest)
+        };
+        let ways = [hub("https://hub.example", b""), hub("https://inside.example", b""), hub("https://inside.example", b"a CA")];
+        let own = ways.clone().map(|hub| sent(hub, true));
+        assert!(own.iter().all(|(names, digest)| names == "https://hub.example" && *digest == own[0].1));
+        let others = ways.map(|hub| sent(hub, false).0);
+        assert_eq!((others[0].as_str(), others[1].as_str()), ("https://hub.example", "https://inside.example"));
+        assert!(others[2].starts_with("https://inside.example as ") && sent(hub("https://hub.example", b"a CA"), false).0 != "https://hub.example");
+    }
+
     /// An engine ends with unfinished runs of two projects. Another program writes to the records of one as the next engine is asked for
     /// something of it: that project opens, and its run goes on, once that is over, and the other at once (cl-1518).
     #[test]
@@ -567,6 +623,45 @@ mod tests {
         writer.execute_batch("ROLLBACK").unwrap();
         open_private(&runs, &one, &token, "actor").unwrap();
         assert_eq!(state(&ids[0]), State::Failed);
+    }
+
+    /// cl-1755: an engine ends with a run of a project in line. The next one opens the project, and only then the dispatcher comes to the run,
+    /// which it has prepared again though it asks no project's folder. If the folder is gone just then, the project's next opening takes it up.
+    #[test]
+    fn a_projects_run_in_line_is_prepared_again_by_the_next_engine() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let one = project(dir.path(), "one");
+            let (marker, held) = (one.view_root.join(LOCAL_PRIVATE_MARKER), std::fs::read(one.view_root.join(LOCAL_PRIVATE_MARKER)).unwrap());
+            let open = |runs: &Arc<Runs>| open_private(runs, &one, &"a".repeat(64), "actor").unwrap();
+            let (runs, pool) = test_runs_and_pool(dir.path());
+            let runs = Arc::new(runs);
+            open(&runs);
+            let run = accept(&runs, "waits", "", Some(&one));
+            let invocation = runs.service.engine.get(&run).unwrap().invocation;
+            runs.service.engine.bind_prepared(&run, invocation, "", Default::default(), None).unwrap();
+            drop((runs, pool));
+            crate::private_io::close(&one, "actor").unwrap();
+
+            let (runs, _pool) = test_runs_and_pool(dir.path());
+            let runs = Arc::new(runs);
+            crate::calls::Calls::configure(&runs.service, runs.publisher.machine().clone(), Some(&runs)).unwrap();
+            let engine = &runs.service.engine;
+            open(&runs);
+            if gone { std::fs::remove_file(&marker).unwrap(); }
+            crate::private_journal::for_all(|| {
+                assert!(engine.prepare_again(&run).unwrap());
+                runs.service.calls().unwrap().resume_beside(engine, &run).unwrap();
+            });
+            engine.caught_up(&one.project_id);
+            if gone {
+                std::fs::write(&marker, &held).unwrap();
+                assert_eq!(engine.get(&run).unwrap().state, State::Queued);
+                open(&runs);
+            }
+            // Taken up, it ends: nothing it was sent with says what to run.
+            assert_eq!(engine.get(&run).unwrap().state, State::Failed, "its folder was gone: {gone}");
+        }
     }
 
     /// cl-1650: a run of one project can't be ended, as its disk is full. Another project opens all the same, and its interrupted run is
@@ -610,17 +705,16 @@ mod tests {
         runs.service.engine.fail_unstarted(&ended, "failed", "it ended").unwrap();
         let waits = accept(&runs, "waits", "", Some(&one));
         let held = std::fs::read(one.view_root.join(LOCAL_PRIVATE_MARKER)).unwrap();
-        let store = dir.path().join("store");
         std::thread::scope(|threads| {
             let silent = crate::execution::tests::Silent::at(&one.view_root);
             let reading = threads.spawn(|| runs.service.engine.get(&ended).unwrap().state);
             let waiting = silent.looked();
             let status = || {
                 let (tell, told) = std::sync::mpsc::channel();
-                let (runs, store) = (&runs, &store);
+                let runs = &runs;
                 threads.spawn(move || {
                     let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
-                    tell.send(crate::api::machine_status::held_by(runs, store, actor, 0).map(|held| held.queue.len()))
+                    tell.send(crate::api::machine_status::held_by(runs, actor, 0).map(|held| held.queue.len()))
                 });
                 told.recv_timeout(std::time::Duration::from_secs(10)).ok().map(Result::unwrap)
             };
@@ -679,7 +773,7 @@ mod tests {
             })
         });
         let actor = crate::api::auth::VerifiedActor { public_key: [0x44; 32], owner: true, owns_machine: true };
-        let status = crate::api::machine_status::held_by(&runs, &dir.path().join("store"), actor, 0).map(|held| held.queue.len());
+        let status = crate::api::machine_status::held_by(&runs, actor, 0).map(|held| held.queue.len());
         assert!(status.is_ok(), "{:?}", status.err().map(|why| (why.code.clone(), why.message.clone())));
     }
 
@@ -714,18 +808,22 @@ mod tests {
         let running = |id: &str| {
             let run = engine.get(&accept(&runs, id, "", Some(&one))).unwrap();
             engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap();
-            assert!(engine.with_journal(|journal| journal.claim(&run.id, 1)).unwrap());
+            assert!(engine.claim_owned_for_test(&run.id).unwrap());
+            // It has an executor, so a pass that settles what nobody runs leaves it alone, whenever that comes.
+            engine.reconcile().unwrap();
             run.id
         };
+        let let_go = |run: String| { engine.mark_owned_for_test(&run, false); run };
         let ends: [(&str, &dyn Fn() -> String); 10] = [
-            ("finished", &|| engine.finish(&running("finished"), failed()).unwrap().id),
-            ("left by its executor", &|| { let run = running("left"); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
+            ("finished", &|| let_go(engine.finish(&running("finished"), failed()).unwrap().id)),
+            ("left by its executor", &|| { let run = let_go(running("left")); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
             ("ended once its process has", &|| {
                 let run = running("outlived");
                 let mut process = std::process::Command::new("sleep").arg("600").spawn().unwrap();
                 let birth = platform::process::Birth::of(process.id()).unwrap();
                 engine.with_journal(|journal| journal.register_process(&run, birth.clone())).unwrap();
                 engine.defer_completion(&run, failed(), vec![birth]).unwrap();
+                let run = let_go(run);
                 engine.reconcile().unwrap();
                 assert!(!engine.get(&run).unwrap().state.terminal() && !writes());
                 process.kill().and_then(|()| process.wait()).unwrap();
@@ -738,13 +836,13 @@ mod tests {
                 let run = running("again");
                 engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
                 assert!(!engine.redeliver(&run).unwrap());
-                run
+                let_go(run)
             }),
             ("stopped as a worker has no memory for it", &|| {
                 let run = running("too large");
                 engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
                 engine.wait_for_vram(&run, 1).unwrap();
-                run
+                let_go(run)
             }),
             ("answered from a memo", &|| {
                 let run = engine.get(&accept(&runs, "memo", "", Some(&one))).unwrap();

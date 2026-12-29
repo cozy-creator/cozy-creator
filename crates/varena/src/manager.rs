@@ -22,7 +22,7 @@ use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookGuard, HookPriority, HookRegistry, ReclaimHook};
 use crate::persistent::{Growth, PendingWaitEntry, PersistentPool, PersistentPoolStats};
 use crate::regime::{
-    FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, PinClass, PrefixPinSummary,
+    DRIVER_ROOM_BYTES, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, PinClass, PrefixPinSummary,
     RegimeDecision, RegimeInput, select_regime as select_regime_pure,
 };
 use crate::scratch::{ScratchArena, ScratchArenaCore};
@@ -704,6 +704,13 @@ fn global_managers() -> &'static Mutex<BTreeMap<i32, Arc<GpuMemoryManager>>> {
     MANAGERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Idle models let go of their RAM for `bytes`, on each GPU the one used longest ago first, until that is `enough`.
+pub(crate) fn idle_models_give_ram(bytes: usize, enough: &mut dyn FnMut() -> bool) {
+    let managers: Vec<_> = global_managers().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let mut idle = managers.iter().flat_map(|gpu| gpu.hooks.snapshot(HookPriority::WarmCache));
+    idle.any(|hook| hook.reclaim_ram(&|| crate::live_host_shortage(bytes as u64)) && enough());
+}
+
 /// Single authoritative GPU memory manager for one physical GPU.
 pub struct GpuMemoryManager {
     backend: Arc<dyn VmmBackend>,
@@ -731,6 +738,8 @@ pub struct GpuMemoryManager {
     /// Device-level external VRAM table (`(ExternalVramKind, tag) -> bytes`, `var-047`/`var-048`).
     external_vram_table: Mutex<BTreeMap<(ExternalVramKind, u64), u64>>,
     own_external_vram_bytes: AtomicUsize,
+    /// The part of it that captured graphs and kernels' code take.
+    graphs_and_code_bytes: AtomicUsize,
     foreign_external_vram_bytes: AtomicUsize,
     /// Active NCCL-registered VA ranges (`reg_id -> (base_va, bytes)`, `var-047`).
     nccl_pinned_ranges: Mutex<BTreeMap<u64, (u64, usize)>>,
@@ -858,6 +867,7 @@ impl GpuMemoryManager {
                 reserve_lock: Mutex::new(()),
                 external_vram_table: Mutex::new(ext_table),
                 own_external_vram_bytes: AtomicUsize::new(initial_ctx),
+                graphs_and_code_bytes: AtomicUsize::new(0),
                 foreign_external_vram_bytes: AtomicUsize::new(0),
                 nccl_pinned_ranges: Mutex::new(BTreeMap::new()),
                 nccl_pinned_count: AtomicUsize::new(0),
@@ -1206,13 +1216,19 @@ impl GpuMemoryManager {
     ) {
         let mut own: u64 = 0;
         let mut foreign: u64 = 0;
+        let mut graphs_and_code: u64 = 0;
         for (&(kind, _), &bytes) in table {
             if kind == ExternalVramKind::ForeignProcess {
                 foreign = foreign.saturating_add(bytes);
             } else {
                 own = own.saturating_add(bytes);
             }
+            if matches!(kind, ExternalVramKind::GraphExec | ExternalVramKind::ModuleCode) {
+                graphs_and_code = graphs_and_code.saturating_add(bytes);
+            }
         }
+        self.graphs_and_code_bytes
+            .store(usize::try_from(graphs_and_code).unwrap_or(usize::MAX), Ordering::Release);
         self.own_external_vram_bytes
             .store(usize::try_from(own).unwrap_or(usize::MAX), Ordering::Release);
         self.foreign_external_vram_bytes.store(
@@ -1725,10 +1741,35 @@ impl GpuMemoryManager {
 
     /// Measured usable VRAM capacity available for VMM slabs on this GPU:
     /// `min(vram_cap, nvml_free_at_open) - safety_slack - own_external_vram_bytes`
-    /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`).
+    /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`). Graphs and code lie in the slack as far as it holds
+    /// them beside [`DRIVER_ROOM_BYTES`], so that a plan which fits goes on fitting once it's captured.
     pub fn usable_capacity_bytes(&self) -> usize {
+        let in_slack = self.safety_slack_bytes() - self.slack_left_bytes();
         self.effective_ceiling_bytes()
-            .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire))
+            .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire).saturating_sub(in_slack))
+    }
+
+    /// The slack without the graphs and code that lie in it: what has to stay really free beside everything else.
+    fn slack_left_bytes(&self) -> usize {
+        let slack = self.safety_slack_bytes();
+        slack - self.graphs_and_code_bytes.load(Ordering::Acquire).min(slack.saturating_sub(DRIVER_ROOM_BYTES))
+    }
+
+    /// What the driver itself can still take here, for graphs, kernels' code and local memory: what is really free, and with a
+    /// cap no more than that leaves.
+    pub fn driver_room_bytes(&self) -> usize {
+        let free = self.backend.mem_info().map_or(usize::MAX, |(free, _)| free);
+        self.vram_cap_bytes()
+            .map_or(free, |cap| free.min(cap.saturating_sub(self.total_accounted_bytes())))
+    }
+
+    /// What more captured graphs may take here: what the slack still holds of them, and of what is free beyond that all but the
+    /// driver's room. A plan that fills the card needs the rest again in its next step.
+    pub fn room_for_graphs(&self) -> usize {
+        let left_there = self.slack_left_bytes().saturating_sub(DRIVER_ROOM_BYTES);
+        let unused = self.usable_capacity_bytes().saturating_sub(self.tracked_resident_bytes());
+        let beyond = unused.saturating_sub(DRIVER_ROOM_BYTES);
+        self.driver_room_bytes().saturating_sub(DRIVER_ROOM_BYTES).min(left_there + beyond)
     }
 
     /// Total physical VMM bytes currently mapped or reserved in-flight by this manager
@@ -1781,7 +1822,7 @@ impl GpuMemoryManager {
         if !self.is_shared() {
             return None;
         }
-        let slack = self.safety_slack_bytes();
+        let slack = self.slack_left_bytes();
         let (driver_free_raw, driver_total) = match self.backend.mem_info() {
             Ok(info) => info,
             Err(_) => {
@@ -1825,7 +1866,7 @@ impl GpuMemoryManager {
     /// external VRAM debits (`var-047`, `var-048`), refreshing the device ceiling from the live
     /// driver reading with zero extra ioctls.
     pub fn free_bytes(&self) -> usize {
-        let slack = self.safety_slack_bytes();
+        let slack = self.slack_left_bytes();
         let live_driver_free = match self.backend.mem_info() {
             Ok((free, total)) => {
                 self.refresh_unaccounted_external_from_driver(free, total);
@@ -1920,6 +1961,17 @@ impl GpuMemoryManager {
     /// What the hooks of other owners than `owner_id` would give back.
     pub fn idle_bytes_beside(&self, owner_id: Option<u64>) -> usize {
         self.hooks.reclaimable_bytes_beside(owner_id)
+    }
+
+    /// What idle models that the current [run](Self::run_begins) has no part in would give back. It's as good as free for that run.
+    pub fn idle_bytes_beside_run(&self) -> usize {
+        self.hooks.reclaimable_bytes_beside_run()
+    }
+
+    /// A run begins with the models of `owners`: when memory lacks, all others that are idle give theirs first, the one used longest ago
+    /// before the rest.
+    pub fn run_begins(&self, owners: &[u64]) {
+        self.hooks.run_begins(owners);
     }
 
     /// Create a scoped [`OwnerHandle`] for creating and demoting one model's `WeightRegion`s.

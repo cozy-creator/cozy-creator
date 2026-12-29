@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
     BlockId, BlockSummary, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
-    TensorDesc, ValId, WeightRef,
+    TensorDesc, ValId, WeightRef, staged_bytes,
 };
 use crate::exec::graphlets::{ScheduleSegment, partition_schedule_slice_into_segments};
 use crate::exec::kernels::{
@@ -98,13 +98,21 @@ pub struct ArenaSlice {
 }
 
 impl ArenaSlice {
-    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `by_segment` values: past
+    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `unwritten` values: past
     /// any arena, each with bytes of its own.
     const OUTSIDE: u64 = 1 << 60;
+    /// Where the places in page-locked RAM start, of what [`OpKind::ToRam`] leaves there: past all of the others.
+    const RAM: u64 = 1 << 61;
 
-    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody a `by_segment` value.
+    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, RAM what waits there, and nobody an
+    /// `unwritten` value.
     pub const fn is_outside(&self) -> bool {
         self.offset >= Self::OUTSIDE
+    }
+
+    /// Where this lies in the step's page-locked RAM, if it waits there.
+    pub const fn in_ram(&self) -> Option<u64> {
+        self.offset.checked_sub(Self::RAM)
     }
 
     /// Checked exclusive end offset (`offset + len`).
@@ -146,6 +154,10 @@ pub struct ArenaLayout {
     pub peak_workspace_bytes: u64,
     pub total_arena_bytes: u64,
     pub vmm_window_bytes: u64,
+    /// The page-locked RAM for what waits there ([`OpKind::ToRam`]). Values whose times don't meet share their bytes, as in
+    /// the arena.
+    #[serde(default)]
+    pub ram_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +172,20 @@ struct AllocItem {
     len: u64,
     first_def: usize,
     last_use: usize,
+}
+
+/// The most bytes of `items` that are held at once in a step of so many nodes: no packing takes less.
+fn most_held(items: &[AllocItem], nodes: usize) -> u64 {
+    let (mut begins, mut ends) = (vec![0; nodes + 2], vec![0; nodes + 2]);
+    for item in items {
+        begins[item.first_def.min(nodes + 1)] += item.len;
+        ends[(item.last_use + 1).min(nodes + 1)] += item.len;
+    }
+    let held = begins.iter().zip(&ends).scan(0_u64, |held, (begins, ends)| {
+        *held = (*held + begins).saturating_sub(*ends);
+        Some(*held)
+    });
+    held.max().unwrap_or(0)
 }
 
 /// A place for each of `items`, in their order: the smallest gap that is free as long as it lives, or the end.
@@ -270,14 +296,14 @@ pub fn allocate_arena_with_base(
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
     let lens = value_byte_lens(graph)?;
-    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes, false)
+    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes, false, false)
 }
 
 /// The arena as it would be if every value were done with when the graph is done with it: what
 /// tests of merged steps compare with.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn allocate_arena_without_late_reads(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
-    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES, false)
+    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES, false, false)
 }
 
 fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
@@ -288,6 +314,9 @@ fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
         .collect()
 }
 
+/// How often a tight step whose results may take their operands' places is packed, at 10 ms for a step of 3,000 values.
+const PACKED_AGAIN: usize = 5;
+
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
     choices: &[KernelChoice],
@@ -296,6 +325,7 @@ fn allocate_arena_from_byte_lens(
     base_va: u64,
     align_bytes: u64,
     pack_again: bool,
+    over_operands: bool,
 ) -> Result<ArenaLayout, PlanError> {
     if choices.len() != graph.nodes.len() {
         return Err(PlanError::InvalidGraph(format!(
@@ -329,12 +359,14 @@ fn allocate_arena_from_byte_lens(
             intervals.entry(out).or_insert((idx, idx));
         }
     }
-    // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    // Graph outputs remain live past the final node so callers can read them after TerminalJoin, but those that leave.
     let graph_inputs: std::collections::BTreeSet<ValId> = graph.inputs.iter().copied().collect();
     let graph_outputs: std::collections::BTreeSet<ValId> = graph.outputs.iter().copied().collect();
     for &out in &graph.outputs {
         let entry = intervals.entry(out).or_insert((0, num_nodes));
-        entry.1 = num_nodes;
+        if !graph.leaving.contains(&out) {
+            entry.1 = num_nodes;
+        }
     }
 
     // Zero-byte arena aliasing for read-only `Reshape` views and last-use in-place `QkNormRope`
@@ -448,10 +480,15 @@ fn allocate_arena_from_byte_lens(
                 _ => {}
             }
         }
+        // Rows that an `unwritten` value repeats: only the merged steps read them, later than the graph does.
+        let mut read_late = std::collections::BTreeSet::new();
         for (val, srcs) in tiny_expand_srcs {
             if let Some(&(_, end)) = intervals.get(&val) {
                 for src in srcs {
                     let root = resolve_alias_root(src, &alias_of);
+                    if graph.unwritten.contains(&val) {
+                        read_late.insert(root);
+                    }
                     if let Some(iv) = intervals.get_mut(&root) {
                         iv.1 = iv.1.max(end);
                     }
@@ -459,13 +496,16 @@ fn allocate_arena_from_byte_lens(
             }
         }
         // A small value stays until the last reader of what is cut out of it, so that Pass D of
-        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view.
+        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view. So does a value of any size
+        // that such late rows are cut out of: there's no room to write out what repeats them.
         for node in graph.nodes.iter().rev() {
             if view_offset(graph, node).is_none() {
                 continue;
             }
             let root = resolve_alias_root(node.inputs[0], &alias_of);
-            if value_byte_lens
+            if read_late.contains(&resolve_alias_root(node.outputs[0], &alias_of)) {
+                read_late.insert(root);
+            } else if value_byte_lens
                 .get(&root)
                 .is_none_or(|&len| len > KEPT_FOR_VIEWS_BYTES)
             {
@@ -475,6 +515,33 @@ fn allocate_arena_from_byte_lens(
                 && let Some(root_iv) = intervals.get_mut(&root)
             {
                 root_iv.1 = root_iv.1.max(out_end);
+            }
+        }
+        // Last, as the passes above let values live longer: a result takes the place of an operand that nothing reads any more.
+        // Never that of an input or an output of the graph, nor of what a view of one lies in.
+        if over_operands {
+            let kept: std::collections::BTreeSet<ValId> =
+                graph_inputs.iter().chain(&graph_outputs).map(|&val| resolve_alias_root(val, &alias_of)).collect();
+            for (idx, node) in graph.nodes.iter().enumerate() {
+                let &[out] = node.outputs.as_slice() else { continue };
+                if alias_of.contains_key(&out) || graph_outputs.contains(&out) || graph.has_no_room(out, target) {
+                    continue;
+                }
+                let roots: Vec<ValId> = node.inputs.iter().map(|&val| resolve_alias_root(val, &alias_of)).collect();
+                let Some(&place) = node.op.may_write_over().iter().filter_map(|&at| roots.get(at)).find(|&place| {
+                    roots.iter().filter(|&root| root == place).count() == 1
+                        && !kept.contains(place)
+                        && !graph.has_no_room(*place, target)
+                        && value_byte_lens.get(&out) == value_byte_lens.get(place)
+                        && intervals.get(place).is_some_and(|&(_, end)| end == idx)
+                }) else {
+                    continue;
+                };
+                alias_of.insert(out, place);
+                let end = intervals.get(&out).map_or(idx, |&(_, end)| end);
+                if let Some(interval) = intervals.get_mut(&place) {
+                    interval.1 = interval.1.max(end);
+                }
             }
         }
     }
@@ -530,6 +597,7 @@ fn allocate_arena_from_byte_lens(
 
     // 3. Best-fit interval coloring in 1D checked byte space.
     let mut slices = place(&items, base_va, align_bytes)?;
+    let by_size = items.clone();
     if pack_again {
         // Among values of about the same size, those that live longest first: short ones between them leave holes.
         let mut others = items.clone();
@@ -537,6 +605,27 @@ fn allocate_arena_from_byte_lens(
         let packed = place(&others, base_va, align_bytes)?;
         if highest_end(&packed)? < highest_end(&slices)? {
             (items, slices) = (others, packed);
+        }
+    }
+    if over_operands {
+        // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it. Or
+        // by size again. Then the largest of what found no room below the most that is held at once gets its place before all
+        // others, a few times. H3's 15 s by a clip of 15 s take 5.0 GiB that way instead of 5.9 (cr-732).
+        let held = most_held(&items, graph.nodes.len());
+        let mut from_the_end = items.clone();
+        from_the_end.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
+        for mut order in [from_the_end, by_size] {
+            for _ in 0..PACKED_AGAIN {
+                let packed = place(&order, base_va, align_bytes)?;
+                let above = (0..order.len()).filter(|&at| packed[at].offset + packed[at].len > held);
+                let largest = above.max_by_key(|&at| (order[at].len, std::cmp::Reverse(at)));
+                if highest_end(&packed)? < highest_end(&slices)? {
+                    (items, slices) = (order.clone(), packed);
+                }
+                let Some(largest) = largest else { break };
+                let first = order.remove(largest);
+                order.insert(0, first);
+            }
         }
     }
     let mut value_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
@@ -589,8 +678,23 @@ fn allocate_arena_from_byte_lens(
         ws.len *= (best.0 / ws.len).min(rows.unwrap_or(1).max(1) as u64);
     }
 
+    let mut in_ram: Vec<AllocItem> = Vec::new();
+    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.in_ram(val)) {
+        let len = value_byte_lens.get(&val).copied().ok_or_else(|| PlanError::InvalidGraph(format!("missing byte length for value {val}")))?;
+        let (first_def, last_use) = intervals.get(&val).copied().unwrap_or((0, 0));
+        in_ram.push(AllocItem { kind: AllocItemKind::Value(val), len, first_def, last_use });
+    }
+    in_ram.sort_by_key(|item| (std::cmp::Reverse(item.len), item.first_def));
+    let places = place(&in_ram, 0, align_bytes)?;
+    let ram_bytes = highest_end(&places)?;
+    for (item, at) in in_ram.iter().zip(places) {
+        if let AllocItemKind::Value(val) = item.kind {
+            value_slices.insert(val, ArenaSlice { offset: ArenaSlice::RAM + at.offset, ..at });
+        }
+    }
+
     let mut outside = ArenaSlice::OUTSIDE;
-    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.has_no_room(val, target)) {
+    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.has_no_room(val, target) && !graph.in_ram(val)) {
         let len = value_byte_lens.get(&val).copied().ok_or_else(|| {
             PlanError::InvalidGraph(format!("missing byte length for value {val}"))
         })?;
@@ -600,8 +704,7 @@ fn allocate_arena_from_byte_lens(
         value_slices.insert(val, slice);
     }
 
-    // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
-    // `QkNormRope` outputs from their allocated roots.
+    // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place outputs from their allocated roots.
     for &alias_val in alias_of.keys() {
         let root = resolve_alias_root(alias_val, &alias_of);
         let root_sl = value_slices.get(&root).copied().ok_or_else(|| {
@@ -633,6 +736,7 @@ fn allocate_arena_from_byte_lens(
         peak_workspace_bytes,
         total_arena_bytes,
         vmm_window_bytes,
+        ram_bytes,
     })
 }
 
@@ -736,6 +840,9 @@ pub enum ScheduleOp {
         node_id: Option<NodeId>,
         block: Option<BlockId>,
         weights: Vec<WeightRef>,
+        /// The inputs that travel with the block, behind its weights in the slot, and the bytes of each.
+        #[serde(default)]
+        inputs: Vec<(ValId, u64)>,
         slot: SlotRef,
         bytes: u64,
     },
@@ -799,6 +906,8 @@ pub enum VmmHandleRole {
     ActivationArena,
     PinnedNonBlockWeights,
     PinnedBlock(BlockId),
+    /// What travels with a block that stays ([`OpGraph::travels`]).
+    BlockValues(BlockId),
     RingSlot(SlotId),
     /// Per-rank NCCL All-to-All staging & head-sharded scratch buffers for Ulysses SP (`world_size > 1`).
     UlyssesCommScratch,
@@ -855,7 +964,17 @@ impl CompiledPlan {
     /// The blocks whose weights stay on the card.
     pub fn resident_blocks<'g>(&self, graph: &'g OpGraph) -> impl Iterator<Item = &'g BlockSummary> {
         let blocks = graph.blocks.iter().enumerate();
-        blocks.filter(|(at, _)| self.streamed_blocks.binary_search(at).is_err()).map(|(_, block)| block)
+        blocks.filter(|&(at, _)| !self.streams(at)).map(|(_, block)| block)
+    }
+
+    /// Whether the graph's block at `at` is copied in every step.
+    pub(crate) fn streams(&self, at: usize) -> bool {
+        self.streamed_blocks.binary_search(&at).is_ok()
+    }
+
+    /// Whether `val` travels with a block that is copied in every step, so that it's in RAM between them.
+    pub(crate) fn away(&self, graph: &OpGraph, val: ValId) -> bool {
+        graph.travels.get(&val).is_some_and(|&at| self.streams(at))
     }
 }
 
@@ -904,7 +1023,8 @@ impl CompiledPlan {
     }
 
     /// Total device bytes needed to retain the requested unique `device_outputs` outside the
-    /// activation arena (each non-empty CUDA `DeviceBuf` rounds up to at least 256 B).
+    /// activation arena (each non-empty CUDA `DeviceBuf` rounds up to at least 256 B). A plan's own peak has those that
+    /// travel with a block.
     pub fn surviving_output_bytes(
         graph: &OpGraph,
         device_outputs: impl IntoIterator<Item = ValId>,
@@ -912,7 +1032,7 @@ impl CompiledPlan {
         let mut seen = BTreeSet::new();
         let mut total = 0u64;
         for val_id in device_outputs {
-            if !seen.insert(val_id) {
+            if graph.travels.contains_key(&val_id) || !seen.insert(val_id) {
                 continue;
             }
             if let Some(desc) = graph.value_desc(val_id)
@@ -948,7 +1068,7 @@ pub struct PlanLadder {
     tiled_arenas: Vec<(ArenaLayout, Vec<RowTile>)>,
     pinned_non_block_vmm: u64,
     explicit_slot_vmm: BTreeMap<SlotId, u64>,
-    block_vmm_bytes: Vec<u64>,
+    blocks: Vec<BlockRoom>,
     ulysses_plan: UlyssesGraphPlan,
     rungs: Vec<(Rung, OnceLock<CompiledPlan>)>,
 }
@@ -984,7 +1104,7 @@ impl PlanLadder {
     }
 
     pub(crate) fn largest_block(&self) -> u64 {
-        self.block_vmm_bytes.iter().copied().max().unwrap_or(0)
+        self.blocks.iter().map(BlockRoom::stays).max().unwrap_or(0)
     }
 
     pub(crate) fn last(&self) -> usize {
@@ -994,11 +1114,11 @@ impl PlanLadder {
     /// How much of all blocks a run by the plan at `at` copies onto the card: those that don't stay.
     pub(crate) fn copied_share(&self, at: usize) -> f64 {
         let resident = self.rungs[at].0.resident;
-        if resident >= self.block_vmm_bytes.len() {
+        if resident >= self.blocks.len() {
             return 0.0;
         }
-        let copied = staying_order(&self.block_vmm_bytes).iter().skip(resident).sum::<u64>();
-        copied as f64 / self.block_vmm_bytes.iter().sum::<u64>().max(1) as f64
+        let copied = staying_order(&self.blocks).into_iter().skip(resident).map(|block| self.blocks[block].slot);
+        copied.sum::<u64>() as f64 / self.blocks.iter().map(|block| block.slot).sum::<u64>().max(1) as f64
     }
 
     /// The first plan that needs at most `bytes`, or the last.
@@ -1037,7 +1157,7 @@ impl PlanLadder {
             arena.vmm_window_bytes,
             self.pinned_non_block_vmm,
             &self.explicit_slot_vmm,
-            &self.block_vmm_bytes,
+            &self.blocks,
             rung.largest_streamed_vmm,
             rung.peak_total,
             rung.quant_scratch_bytes,
@@ -1088,6 +1208,8 @@ pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
 /// Otherwise returns `Ok(None)` so the planner refuses rather than dividing an untiled estimate.
 pub fn physically_stripeable_rows(graph: &OpGraph) -> Result<Option<usize>, PlanError> {
     if !graph.is_stripeable
+        || !graph.leaving.is_empty()
+        || !graph.travels.is_empty()
         || !graph.states.is_empty()
         || graph.nodes.is_empty()
         || graph.inputs.is_empty()
@@ -1203,6 +1325,7 @@ fn allocate_tiled_arena(
         untiled_arena.base_va,
         untiled_arena.align_bytes,
         false,
+        false,
     )?;
     Ok(Some((tiled_arena, tiles)))
 }
@@ -1250,24 +1373,51 @@ pub fn plan_persistent_tensor_host_ram_tier(
     }
 }
 
-/// Recommend FFN row-stripe count (`1`, `2`, or `4`) from a resolved [`HardwareBudget`] and
+/// Post-reserve effective VRAM cap (`8.0 GiB`, matching `8.5 GiB * 15 / 16 = 7.97 GiB` from
+/// `compute_monotonic_usable_vram`) at or below which [`recommend_ffn_row_stripes`] applies an
+/// 8-way FFN row-stripe floor for large FFN scratch (`>= 512 MiB`), so 6 GiB (`~5.57 GiB` usable)
+/// and 8 GiB (`~7.50 GiB` usable) GPUs get 8-way video FFN striping while 10 GiB GPUs
+/// (`~9.16 GiB` usable) and 1 MP image DiTs (`~300 MiB` FFN scratch) avoid unnecessary weight
+/// re-reads (`cr-657`).
+const LOW_VRAM_FFN_STRIPE_USABLE_CAP_BYTES: u64 = 8 * (1u64 << 30);
+
+/// Minimum unstriped FFN activation working set (`512 MiB`) before the low-VRAM 8-way stripe
+/// floor engages in [`recommend_ffn_row_stripes`].
+const LOW_VRAM_FFN_STRIPE_MIN_WS_BYTES: u64 = 512 * (1u64 << 20);
+
+/// Recommend FFN row-stripe count (`1`, `2`, `4`, or `8`) from a resolved [`HardwareBudget`] and
 /// unstriped FFN activation working set (`rows * 5 * ffn_dim`) so model runners never hard-code
 /// VRAM thresholds locally.
+///
+/// The returned power-of-two stripe count is clamped to `<= (rows / 64).max(1)` (`1` when
+/// `rows < 128`) so callers gating striped FFN on `rows >= stripes * 64` never silently fall back
+/// to unstriped execution.
 pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: usize) -> usize {
     let cap = budget.effective_cap_bytes();
     let ffn_ws_bytes = (rows as u64)
         .saturating_mul(5)
         .saturating_mul(ffn_dim as u64);
-    if cap == 0 || ffn_ws_bytes == 0 {
+    if cap == 0 || ffn_ws_bytes == 0 || rows < 128 {
         return 1;
     }
-    if ffn_ws_bytes.saturating_mul(5) > cap {
+    // In 4 parts it takes over half of this, and then more than attention by groups of heads (`exec::heads`).
+    let mut stripes = if ffn_ws_bytes > cap {
+        8
+    } else if ffn_ws_bytes.saturating_mul(5) > cap {
         4
     } else if ffn_ws_bytes.saturating_mul(7) > cap {
         2
     } else {
         1
+    };
+    if cap <= LOW_VRAM_FFN_STRIPE_USABLE_CAP_BYTES && ffn_ws_bytes >= LOW_VRAM_FFN_STRIPE_MIN_WS_BYTES
+    {
+        stripes = stripes.max(8);
     }
+    // Largest power of two <= (rows / 64).max(1): 2 for 128..256, 4 for 256..512, >= 8 for >= 512.
+    let max_chunks = (rows / 64).max(1);
+    let max_stripes = 1usize << (usize::BITS - 1 - max_chunks.leading_zeros());
+    stripes.min(max_stripes)
 }
 
 /// Summary of the primary lookahead residency decision for a block sequence under `hw_budget`
@@ -1280,6 +1430,39 @@ pub struct LookaheadResidencyDecision {
     pub ring_slots: usize,
     pub peak_total_vram_bytes: u64,
     pub min_floor_bytes: u64,
+}
+
+/// What a block takes on the card, in whole pages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BlockRoom {
+    weights: u64,
+    /// What travels with it, while it stays. Each of them has memory of its own.
+    values: u64,
+    /// What it is copied into otherwise. An output isn't in there: it goes to RAM from the working memory.
+    slot: u64,
+}
+
+impl BlockRoom {
+    fn of(graph: &OpGraph, at: usize) -> Result<Self, PlanError> {
+        let block = &graph.blocks[at];
+        let too_large = || PlanError::ArithmeticOverflow { context: format!("staged bytes for block {}", block.id) };
+        // The 256-byte alignment of each tensor that `weight_h2d` stages counts here (`#5365` Must-Fix #1), and not in
+        // `bytes_moved_per_step`.
+        let weights = round_vmm_window(block.staged_weight_bytes().ok_or_else(too_large)?)?;
+        let slot = round_vmm_window(staged_bytes(&block.weights, &graph.block_takes(at)).ok_or_else(too_large)?)?;
+        let values = graph.travelling(at).try_fold(0, |sum, (_, bytes)| {
+            checked_add_u64(sum, round_vmm_window(bytes)?, "what travels with a block")
+        })?;
+        Ok(Self { weights, values, slot })
+    }
+
+    fn of_weights(weights: u64) -> Self {
+        Self { weights, values: 0, slot: weights }
+    }
+
+    fn stays(&self) -> u64 {
+        self.weights.saturating_add(self.values)
+    }
 }
 
 /// The order in which blocks of these `bytes` leave the card as memory gets short. Blocks of one size: the last, the
@@ -1298,9 +1481,11 @@ fn leaving_order(bytes: &[u64]) -> Vec<usize> {
     order
 }
 
-/// `bytes` of each block in the order blocks stay: the first `k` are the ones a plan with `k` resident blocks keeps.
-fn staying_order(bytes: &[u64]) -> Vec<u64> {
-    leaving_order(bytes).into_iter().rev().map(|at| bytes[at]).collect()
+/// The places of blocks in the order they stay: the first `k` are the ones a plan with `k` resident blocks keeps.
+fn staying_order(blocks: &[BlockRoom]) -> Vec<usize> {
+    let mut order = leaving_order(&blocks.iter().map(BlockRoom::stays).collect::<Vec<_>>());
+    order.reverse();
+    order
 }
 
 /// Evaluate the nonmonotonic suffix-max lookahead residency decision and minimum viable floor for
@@ -1317,7 +1502,8 @@ pub fn select_lookahead_residency_mode(
     min_activation_vmm: u64,
     hw_budget: &HardwareBudget,
 ) -> Result<LookaheadResidencyDecision, PlanError> {
-    let block_vmm_bytes = &staying_order(block_vmm_bytes);
+    let blocks: Vec<_> = block_vmm_bytes.iter().map(|&bytes| BlockRoom::of_weights(bytes)).collect();
+    let staying: Vec<_> = staying_order(&blocks).into_iter().map(|at| blocks[at]).collect();
     let cap = hw_budget.effective_cap_bytes();
     let largest_block_vmm = block_vmm_bytes.iter().copied().max().unwrap_or(0);
     let min_floor_bytes = checked_add_u64(
@@ -1367,13 +1553,13 @@ pub fn select_lookahead_residency_mode(
     // suffix-max scan (no early break on nonmonotonic block sizes).
     if num_blocks >= 3 && base_fixed_unstriped <= cap {
         let block_budget = cap - base_fixed_unstriped;
-        let max_k = find_max_resident(block_vmm_bytes, block_budget, 2)?;
+        let max_k = find_max_resident(&staying, block_budget, 2)?;
         if max_k >= 1 && num_blocks - max_k >= 2 {
             let peak = compute_tier_peak_vram(
                 unstriped_arena_vmm,
                 pinned_non_block_vmm,
                 0,
-                block_vmm_bytes,
+                &staying,
                 max_k,
                 2,
             )?;
@@ -1398,7 +1584,7 @@ pub fn select_lookahead_residency_mode(
             unstriped_arena_vmm,
             pinned_non_block_vmm,
             0,
-            block_vmm_bytes,
+            &staying,
             0,
             2,
         )?;
@@ -1419,7 +1605,7 @@ pub fn select_lookahead_residency_mode(
             unstriped_arena_vmm,
             pinned_non_block_vmm,
             0,
-            block_vmm_bytes,
+            &staying,
             0,
             1,
         )?;
@@ -1449,21 +1635,16 @@ fn compute_tier_peak_vram(
     arena_vmm: u64,
     pinned_non_block_vmm: u64,
     explicit_slots_vmm: u64,
-    block_vmm_bytes: &[u64],
+    staying: &[BlockRoom],
     resident: usize,
     ring_slots: usize,
 ) -> Result<u64, PlanError> {
-    let num_blocks = block_vmm_bytes.len();
+    let num_blocks = staying.len();
     let mut pinned_blocks_vmm: u64 = 0;
-    for &b_bytes in block_vmm_bytes.iter().take(resident) {
-        pinned_blocks_vmm = checked_add_u64(pinned_blocks_vmm, b_bytes, "resident block VMM bytes")?;
+    for block in staying.iter().take(resident) {
+        pinned_blocks_vmm = checked_add_u64(pinned_blocks_vmm, block.stays(), "resident block VMM bytes")?;
     }
-    let largest_streamed_vmm = block_vmm_bytes
-        .iter()
-        .skip(resident)
-        .copied()
-        .max()
-        .unwrap_or(0);
+    let largest_streamed_vmm = staying.iter().skip(resident).map(|block| block.slot).max().unwrap_or(0);
     let effective_ring_slots = if resident < num_blocks {
         ring_slots.min(num_blocks - resident)
     } else {
@@ -1529,7 +1710,17 @@ pub fn compile_plan_ladder_prepared_with_policy(
         leave_to_quant_act_scratch(graph, &mut choices);
     }
     let lens = value_byte_lens(graph)?;
-    let arena = allocate_arena_from_byte_lens(graph, &choices, &lens, &late_reads(graph), 0, DEFAULT_TENSOR_ALIGN_BYTES, policy.tight)?;
+    let late = late_reads(graph);
+    let arena = |over_operands| allocate_arena_from_byte_lens(graph, &choices, &lens, &late, 0, DEFAULT_TENSOR_ALIGN_BYTES, policy.tight, over_operands);
+    let mut arena_of = arena(false)?;
+    if policy.over_operands {
+        // Fewer values, but some of them live longer, so it isn't always the smaller one.
+        let over = arena(true)?;
+        if over.total_arena_bytes < arena_of.total_arena_bytes {
+            arena_of = over;
+        }
+    }
+    let arena = arena_of;
     plan_residency_ladder_with_policy(graph, &arena, hw_budget, policy)
 }
 
@@ -1567,6 +1758,9 @@ pub struct PlanSearchPolicy {
     /// every plan then has, and the arena is packed in a second order as well and the smaller one taken. Any other step
     /// keeps its plans, and saves the time.
     pub tight: bool,
+    /// Results may take the place of operands that nothing reads any more ([`OpKind::may_write_over`]), if the arena gets
+    /// smaller by it. For a network in parts ([`super::parts::in_parts`]), which writes each part over a value that's there.
+    pub over_operands: bool,
 }
 
 impl Default for PlanSearchPolicy {
@@ -1579,6 +1773,7 @@ impl Default for PlanSearchPolicy {
             allow_single_slot: true,
             allow_activation_striped: true,
             tight: false,
+            over_operands: false,
         }
     }
 }
@@ -1632,23 +1827,8 @@ pub fn plan_residency_ladder_with_policy(
     let cap = hw_budget.effective_cap_bytes();
     let pinned_non_block_vmm = round_vmm_window(graph.pinned_weight_bytes)?;
 
-    let mut block_vmm_bytes = Vec::with_capacity(graph.blocks.len());
-    let mut largest_single_block_vmm: u64 = 0;
-    for b in &graph.blocks {
-        // Account for the 256-byte per-weight staging alignment applied by `weight_h2d` when
-        // sizing `RingSlot` and block VMM reservations (`#5365` Must-Fix #1), while keeping
-        // `bytes_moved_per_step` equal to raw payload bytes (`b.weight_bytes`).
-        let staged = b.staged_weight_bytes().ok_or_else(|| {
-            PlanError::ArithmeticOverflow {
-                context: format!("staged weight bytes for block {}", b.id),
-            }
-        })?;
-        let aligned = round_vmm_window(staged)?;
-        block_vmm_bytes.push(aligned);
-        if aligned > largest_single_block_vmm {
-            largest_single_block_vmm = aligned;
-        }
-    }
+    let blocks = (0..graph.blocks.len()).map(|at| BlockRoom::of(graph, at)).collect::<Result<Vec<_>, _>>()?;
+    let largest_single_block_vmm = blocks.iter().map(|block| block.slot).max().unwrap_or(0);
 
     // Reserve real VMM backing for every explicit `OpKind::WeightH2D` staging slot so the
     // verifier can check every transfer against its reservation.
@@ -1722,9 +1902,11 @@ pub fn plan_residency_ladder_with_policy(
         "min_floor + quant_act_scratch",
     )?;
 
-    if min_floor_bytes > cap {
+    // What lies beside a plan stays.
+    let floor_beside = checked_add_u64(min_floor_bytes, graph.beside, "min_floor + beside")?;
+    if floor_beside > cap {
         return Err(PlanError::InfeasibleFloor {
-            min_floor_bytes,
+            min_floor_bytes: floor_beside,
             cap_bytes: cap,
             min_activation_bytes: min_activation_with_comm,
             largest_block_bytes: largest_single_block_vmm,
@@ -1733,10 +1915,10 @@ pub fn plan_residency_ladder_with_policy(
     }
 
     let num_blocks = graph.blocks.len();
-    let staying_vmm = staying_order(&block_vmm_bytes);
-    let rounding: Vec<u64> = (leaving_order(&block_vmm_bytes).into_iter().rev())
-        .map(|at| block_vmm_bytes[at].saturating_sub(graph.blocks[at].weight_bytes))
-        .collect();
+    let order = staying_order(&blocks);
+    let staying: Vec<BlockRoom> = order.iter().map(|&at| blocks[at]).collect();
+    let own_bytes = |at: usize| graph.blocks[at].weight_bytes + graph.travelling(at).map(|(_, bytes)| bytes).sum::<u64>();
+    let rounding: Vec<u64> = order.iter().map(|&at| blocks[at].stays().saturating_sub(own_bytes(at))).collect();
     let base_fixed_unstriped = checked_add_u64(
         checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
         fixed_extra_vmm,
@@ -1751,7 +1933,8 @@ pub fn plan_residency_ladder_with_policy(
     let mut try_push_tier = |mode: ResidencyMode,
                              resident: usize,
                              ring_slots: usize,
-                             striped: Option<usize>|
+                             striped: Option<usize>,
+                             keeps_scratch: bool|
      -> Result<bool, PlanError> {
         if super::cancel::requested() { return Err(PlanError::Cancelled); }
         if candidates_evaluated >= policy.max_candidates {
@@ -1760,12 +1943,7 @@ pub fn plan_residency_ladder_with_policy(
         candidates_evaluated = candidates_evaluated.saturating_add(1);
         let tier_arena = striped.map_or(arena, |at| &tiled_arenas[at].0);
 
-        let largest_streamed_vmm = staying_vmm
-            .iter()
-            .skip(resident)
-            .copied()
-            .max()
-            .unwrap_or(0);
+        let largest_streamed_vmm = staying.iter().skip(resident).map(|block| block.slot).max().unwrap_or(0);
         let effective_ring_slots = if resident < num_blocks {
             ring_slots.min(num_blocks - resident)
         } else {
@@ -1775,7 +1953,7 @@ pub fn plan_residency_ladder_with_policy(
             tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
             fixed_extra_vmm,
-            &staying_vmm,
+            &staying,
             resident,
             effective_ring_slots,
         )?;
@@ -1796,6 +1974,10 @@ pub fn plan_residency_ladder_with_policy(
                 let strictly_smaller = tiers.last().is_none_or(|prev| with_scratch < prev.peak_total);
                 if with_scratch <= cap && strictly_smaller {
                     (raw_quant_scratch, quant_scratch_vmm, with_scratch)
+                } else if keeps_scratch && tiers.last().is_some_and(|prev| prev.quant_scratch_vmm > 0) {
+                    // Without it norms and gates round to BF16 before they go to 8 bits, and the same seed gives another
+                    // picture. Plans that stream more blocks come first, and what goes without it last (cr-780).
+                    return Ok(false);
                 } else {
                     (0, 0, base_peak)
                 }
@@ -1847,7 +2029,7 @@ pub fn plan_residency_ladder_with_policy(
     };
 
     if arena.vmm_window_bytes > 2 * 1024 * 1024 * 1024 {
-        let block_sum: u64 = block_vmm_bytes.iter().sum();
+        let block_sum: u64 = blocks.iter().map(BlockRoom::stays).sum();
         tracing::info!(
             num_blocks,
             cap_mib = cap >> 20,
@@ -1867,7 +2049,7 @@ pub fn plan_residency_ladder_with_policy(
             .checked_sub(base_fixed_unstriped)
             .and_then(|b| b.checked_sub(untiled_quant_scratch_vmm))
     {
-        let k = find_max_resident(&staying_vmm, scratch_block_budget, 2)?;
+        let k = find_max_resident(&staying, scratch_block_budget, 2)?;
         (k >= 1 && num_blocks - k >= 2).then_some(k)
     } else {
         None
@@ -1880,7 +2062,7 @@ pub fn plan_residency_ladder_with_policy(
                 arena.vmm_window_bytes,
                 pinned_non_block_vmm,
                 fixed_extra_vmm,
-                &staying_vmm,
+                &staying,
                 0,
                 2,
             )?;
@@ -1902,7 +2084,7 @@ pub fn plan_residency_ladder_with_policy(
             arena.vmm_window_bytes,
             pinned_non_block_vmm,
             fixed_extra_vmm,
-            &staying_vmm,
+            &staying,
             num_blocks,
             0,
         )?;
@@ -1918,9 +2100,9 @@ pub fn plan_residency_ladder_with_policy(
         {
             false
         } else {
-            let kept = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?;
+            let kept = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None, true)?;
             if kept {
-                try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?;
+                try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None, true)?;
             }
             kept
         }
@@ -1942,11 +2124,11 @@ pub fn plan_residency_ladder_with_policy(
         if !skip_scratchless_partial {
             let max_k = match partial_max_k_with_scratch {
                 Some(k) => k,
-                None => find_max_resident(&staying_vmm, block_budget, 2)?,
+                None => find_max_resident(&staying, block_budget, 2)?,
             };
             for resident_blocks in (1..=max_k).rev() {
                 let mode = ResidencyMode::PartialResidentPin { resident_blocks, ring_slots: 2 };
-                try_push_tier(mode, resident_blocks, 2, None)?;
+                try_push_tier(mode, resident_blocks, 2, None, true)?;
             }
         }
     }
@@ -1959,12 +2141,24 @@ pub fn plan_residency_ladder_with_policy(
             0,
             2,
             None,
+            true,
         )?;
     }
 
     // Tier 4: SingleSlot (1 block resident at a time).
     if policy.allow_single_slot && num_blocks >= 1 {
-        try_push_tier(ResidencyMode::SingleSlot, 0, 1, None)?;
+        try_push_tier(ResidencyMode::SingleSlot, 0, 1, None, true)?;
+    }
+    // The smallest once more without the scratch, before the step would find no plan at all. A single block takes as much in a slot
+    // as if it stays, and would be copied for every step.
+    let smallest = [
+        (policy.allow_single_slot && num_blocks >= 2, ResidencyMode::SingleSlot, 0, 1),
+        (policy.allow_double_buffered && num_blocks >= 2, ResidencyMode::FullDoubleBuffered { ring_slots: 2 }, 0, 2),
+        (policy.allow_full_resident, ResidencyMode::FullResident, num_blocks, 0),
+        (policy.allow_single_slot && num_blocks >= 1, ResidencyMode::SingleSlot, 0, 1),
+    ];
+    if let Some((_, mode, resident, ring_slots)) = smallest.into_iter().find(|(allowed, ..)| *allowed) {
+        try_push_tier(mode, resident, ring_slots, None, false)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
@@ -1976,6 +2170,7 @@ pub fn plan_residency_ladder_with_policy(
                 0,
                 ring_for_striped,
                 Some(at),
+                false,
             )?;
         }
     }
@@ -2001,33 +2196,33 @@ pub fn plan_residency_ladder_with_policy(
         tiled_arenas,
         pinned_non_block_vmm,
         explicit_slot_vmm,
-        block_vmm_bytes,
+        blocks,
         ulysses_plan,
         rungs: tiers.into_iter().map(|rung| (rung, OnceLock::new())).collect(),
     })
 }
 
 /// Find the most blocks `K` (`0 <= K <= B - tail_slots`), of blocks in the order they stay, such that
-/// `sum(blocks[0..K]) + tail_slots * max(blocks[K..B]) <= block_budget`.
+/// `sum(stays[0..K]) + tail_slots * max(slot[K..B]) <= block_budget`.
 ///
 /// Uses precomputed suffix maxima and evaluates **all** candidates `K` without breaking early so
 /// nonmonotonic block sequences (e.g., `[2, 16, 2, 2, 2]` MiB in a `22 MiB` weight window) discover
 /// fits past an initial giant-tail spike (`K = 1` costs `34 MiB`, `K = 2` costs `22 MiB`).
 fn find_max_resident(
-    block_vmm_bytes: &[u64],
+    staying: &[BlockRoom],
     block_budget: u64,
     tail_slots: usize,
 ) -> Result<usize, PlanError> {
-    let n = block_vmm_bytes.len();
+    let n = staying.len();
     if n <= tail_slots {
         return Ok(0);
     }
 
     // Precompute suffix maximums so each candidate K is evaluated in O(1):
-    // `suffix_max[k] = max(block_vmm_bytes[k..n])`.
+    // `suffix_max[k] = max(slot[k..n])`.
     let mut suffix_max = vec![0u64; n + 1];
     for i in (0..n).rev() {
-        suffix_max[i] = suffix_max[i + 1].max(block_vmm_bytes[i]);
+        suffix_max[i] = suffix_max[i + 1].max(staying[i].slot);
     }
 
     let mut prefix_sum: u64 = 0;
@@ -2036,7 +2231,7 @@ fn find_max_resident(
     for k in 1..=max_candidate {
         prefix_sum = checked_add_u64(
             prefix_sum,
-            block_vmm_bytes[k - 1],
+            staying[k - 1].stays(),
             "prefix sum during PartialResidentPin search",
         )?;
         let ring_bytes = checked_mul_u64(
@@ -2079,7 +2274,7 @@ fn build_compiled_plan(
     arena_vmm: u64,
     pinned_non_block_vmm: u64,
     explicit_slot_vmm: &BTreeMap<SlotId, u64>,
-    block_vmm_bytes: &[u64],
+    blocks: &[BlockRoom],
     largest_streamed_vmm: u64,
     peak_total_vram_bytes: u64,
     quant_act_scratch_bytes: u64,
@@ -2089,8 +2284,7 @@ fn build_compiled_plan(
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
     let num_blocks = graph.blocks.len();
-    let mut streamed_blocks = leaving_order(block_vmm_bytes);
-    streamed_blocks.truncate(num_blocks - resident_blocks);
+    let mut streamed_blocks = staying_order(blocks).split_off(resident_blocks);
     streamed_blocks.sort_unstable();
     let steps = hw_budget.steps.max(1) as u64;
     let tile_multiplier = tiles.map_or(1u64, |t| t.len().max(1) as u64);
@@ -2100,9 +2294,8 @@ fn build_compiled_plan(
     let mut estimated_transfer_stall_ms: f64 = 0.0;
 
     for &idx in &streamed_blocks {
-        let block = &graph.blocks[idx];
         let block_moved = checked_mul_u64(
-            block.weight_bytes,
+            copied_bytes(graph, idx),
             tile_multiplier,
             "tiled streamed block bytes per step",
         )?;
@@ -2200,13 +2393,15 @@ fn build_compiled_plan(
         next_handle += 1;
     }
     for (idx, block) in graph.blocks.iter().enumerate() {
-        let aligned = block_vmm_bytes[idx];
-        if aligned > 0 && streamed_blocks.binary_search(&idx).is_err() {
-            vmm_reservations.push(VmmReservation {
-                handle_id: next_handle,
-                role: VmmHandleRole::PinnedBlock(block.id),
-                aligned_bytes: aligned,
-            });
+        if streamed_blocks.binary_search(&idx).is_ok() {
+            continue;
+        }
+        let room = [
+            (VmmHandleRole::PinnedBlock(block.id), blocks[idx].weights),
+            (VmmHandleRole::BlockValues(block.id), blocks[idx].values),
+        ];
+        for (role, aligned_bytes) in room.into_iter().filter(|&(_, bytes)| bytes > 0) {
+            vmm_reservations.push(VmmReservation { handle_id: next_handle, role, aligned_bytes });
             next_handle += 1;
         }
     }
@@ -2277,19 +2472,26 @@ fn build_compiled_plan(
     let mut segment_opts = Vec::new();
     if arena.target != ExecTarget::CpuRef && tiles.is_none() {
         let analysis = ScheduleAnalysis::new(graph, &schedule);
+        // Merged, a step can round otherwise by a last bit, and which ones a plan can merge depends on its room. A text that's
+        // read once merges none, so an encoder makes the same states whatever else is on the card.
+        let reads_once = graph.reads_once();
         for seg in partition_schedule_slice_into_segments(graph, &schedule, &arena.kernel_choices) {
             if let ScheduleSegment::ComputeRun {
                 start_op, end_op, ..
             } = seg
             {
-                let opt = plan_analyzed_range(
-                    &analysis,
-                    mode,
-                    start_op,
-                    end_op,
-                    quant_act_scratch_bytes,
-                    decode_scratch_vmm.is_some(),
-                );
+                let opt = if reads_once {
+                    ScheduleOptPlan::default()
+                } else {
+                    plan_analyzed_range(
+                        &analysis,
+                        mode,
+                        start_op,
+                        end_op,
+                        quant_act_scratch_bytes,
+                        decode_scratch_vmm.is_some(),
+                    )
+                };
                 segment_opts.push(SegmentOptEntry {
                     start_op,
                     end_op,
@@ -2318,6 +2520,11 @@ fn build_compiled_plan(
         schedule,
         verified: Verified::default(),
     })
+}
+
+/// What a run copies onto the card for the block at `at`, if that doesn't stay.
+pub(super) fn copied_bytes(graph: &OpGraph, at: usize) -> u64 {
+    graph.blocks[at].weight_bytes + graph.block_takes(at).iter().map(|&(_, bytes)| bytes).sum::<u64>()
 }
 
 struct StreamedBlockPlan {
@@ -2375,8 +2582,9 @@ fn emit_two_stream_schedule(
             node_id: None,
             block: Some(block.id),
             weights: block.weights.clone(),
+            inputs: graph.block_takes(block_idx),
             slot: plan.slot_ref,
-            bytes: block.weight_bytes,
+            bytes: copied_bytes(graph, block_idx),
         });
         schedule.push(ScheduleOp::SignalCopyReady {
             stream: StreamKind::Copy,
@@ -2467,6 +2675,7 @@ fn emit_two_stream_schedule(
                     node_id: Some(node.id),
                     block: *block,
                     weights: vec![weight.clone()],
+                    inputs: Vec::new(),
                     slot: slot_ref,
                     bytes: weight.bytes,
                 });
@@ -2561,8 +2770,9 @@ fn emit_two_stream_schedule(
                                 node_id: None,
                                 block: Some(next_block.id),
                                 weights: next_block.weights.clone(),
+                                inputs: graph.block_takes(next),
                                 slot: next_plan.slot_ref,
-                                bytes: next_block.weight_bytes,
+                                bytes: copied_bytes(graph, next),
                             });
                             schedule.push(ScheduleOp::SignalCopyReady {
                                 stream: StreamKind::Copy,
@@ -2831,6 +3041,7 @@ fn emit_tiled_two_stream_schedule(
                         node_id: Some(node.id),
                         block: *block,
                         weights: vec![weight.clone()],
+                        inputs: Vec::new(),
                         slot: slot_ref,
                         bytes: weight.bytes,
                     });
@@ -2897,6 +3108,7 @@ fn emit_tiled_two_stream_schedule(
                             node_id: None,
                             block: Some(*block_id),
                             weights: block.weights.clone(),
+                            inputs: Vec::new(),
                             slot: slot_ref,
                             bytes: block.weight_bytes,
                         });
@@ -3071,12 +3283,14 @@ mod host_ram_tier_tests {
         let bytes: Vec<u64> = (0..32).map(|at| if at < 8 { 2 } else { 1 }).collect();
         assert!(leaving_order(&bytes)[..24].iter().all(|&at| at >= 8));
         // With room for 90, 75, 50 and 30% of them, no more is copied than if the first blocks stayed.
-        let copied = |order: &[u64], room| {
+        let blocks: Vec<_> = bytes.iter().map(|&bytes| BlockRoom::of_weights(bytes)).collect();
+        let staying: Vec<_> = staying_order(&blocks).into_iter().map(|at| blocks[at]).collect();
+        let copied = |order: &[BlockRoom], room| {
             let stay = find_max_resident(order, room, 2).unwrap();
-            order[stay..].iter().sum::<u64>()
+            order[stay..].iter().map(|block| block.slot).sum::<u64>()
         };
         for (room, want) in [(36, 6), (30, 12), (20, 22), (12, 32)] {
-            assert_eq!((copied(&staying_order(&bytes), room), copied(&bytes, room)), (want, want), "room for {room} of 40");
+            assert_eq!((copied(&staying, room), copied(&blocks, room)), (want, want), "room for {room} of 40");
         }
     }
 
@@ -3125,5 +3339,54 @@ mod host_ram_tier_tests {
         let [arena, .., outputs] = resident_step_bytes(&g, &ladder).unwrap();
         assert_eq!(arena, ladder.primary().unwrap().arena.vmm_window_bytes);
         assert_eq!(outputs, (4 << 20) + (256 << 10), "3 MiB in whole pages, and 192 KiB in a shared one");
+    }
+
+    #[test]
+    fn recommend_ffn_row_stripes_covers_low_vram_video_image_10gib_row_clamp_and_cpu_test() {
+        const MIB: u64 = 1u64 << 20;
+        const GIB: u64 = 1u64 << 30;
+        let mk_budget = |usable: u64, cap: Option<u64>| HardwareBudget {
+            usable_vram_bytes: usable,
+            vram_cap_bytes: cap,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+
+        // Zero cap, zero FFN working set, or rows < 128 always return 1.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(0, None), 4096, 14_336), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 0, 14_336), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 4096, 0), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 127, 1_000_000), 1);
+
+        // (a) 5s / 15s H3-Video @ 6 GiB (~5.57 GiB usable), 8 GiB (~7.50 GiB usable), and 8.0 GiB
+        //     boundary (ffn_ws >= 512 MiB, usable <= 8.0 GiB) -> 8.
+        //     5s clip: 18_000 * 5 * 14_336 ~= 1.20 GiB; 15s clip: 45_000 * 5 * 14_336 ~= 3.00 GiB.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(5 * GIB + 584 * MIB, None), 18_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 45_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(7 * GIB + 512 * MIB, None), 18_000, 14_336), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 18_000, 14_336), 8);
+        // Exact 512 MiB / 8.0 GiB / 512-row boundary engages 8 stripes; 1 byte outside stays 1.
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 512, 209_716), 8);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB, None), 512, 209_715), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(8 * GIB + 1, None), 512, 209_716), 1);
+
+        // (b) 1 MP H3-Image @ 6 GiB (s_r ~= 4200, ffn_ws ~= 301 MiB < 512 MiB) -> 1 (no 8x weight re-read!).
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(5 * GIB + 584 * MIB, None), 4200, 14_336), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(24 * GIB, Some(6 * GIB)), 4200, 14_336), 1);
+
+        // (c) 10 GiB RTX 3080 (~9.16 GiB post-reserve usable > 8.0 GiB) uses normal 1/2/4 ratios, NOT forced 8.
+        let b10_usable = mk_budget(9 * GIB + 164 * MIB, None);
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 10_000, 14_336), 1); // ~0.67 GiB (*7 <= 9.16 GiB)
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 22_000, 14_336), 2); // ~1.47 GiB (*7 > 9.16, *5 <= 9.16)
+        assert_eq!(recommend_ffn_row_stripes(&b10_usable, 30_000, 14_336), 4); // ~2.00 GiB (*5 > 9.16 GiB)
+
+        // (d) Row-count clamp prevents `stripes * 64 > rows` inversion (e.g. 384 rows -> clamped <= 4, never 8).
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 384, 300_000), 4);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(6 * GIB, None), 128, 1_000_000), 2);
+
+        // (e) 64 MiB CPU test budget with small rows stays 1 (not forced 8).
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(64 * MIB, None), 64, 128), 1);
+        assert_eq!(recommend_ffn_row_stripes(&mk_budget(64 * MIB, None), 1024, 1024), 1);
     }
 }

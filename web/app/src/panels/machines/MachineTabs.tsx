@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query"
 import { AnimatePresence, m, useIsPresent } from "framer-motion"
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { Link, useLocation } from "react-router-dom"
+import { moving } from "../../api/moving"
 import { machinesQuery, projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { Machine, Operation } from "../../api/calcifer"
@@ -10,22 +11,25 @@ import type { Project } from "../../types"
 import { Icon } from "../../ui/Icon"
 import { POPOVER_TRANSITION } from "../../ui/motion"
 import { say } from "../../ui/notes"
+import { useSignal } from "../../ui/signal"
 import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
-import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchedWords, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, namedOf, operationCancelTargets, operationName, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitersWords, waitingWords, waits, working } from "./activity"
+import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, onlyBrings, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working, withFiles } from "./activity"
 import type { MachinesAsk } from "./Machines"
+import { useRemovalsTold } from "./removals"
+import { Stop } from "./Stop"
 import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
-type Mark = "broken" | "slow" | "up" | "download" | "install" | "work" | "idle" | "preload"
+type Mark = "broken" | "slow" | "up" | "download" | "upload" | "install" | "work" | "idle" | "preload"
 
-/** Red blinks broken and yellow coming up. Up, each thing it does: an arrow glowing while weights arrive, a package while one installs, green
+/** Red blinks broken and yellow coming up. Up, each thing it does: an arrow glowing while weights or a result arrive or files go, a package while one installs, green
  *  blinking while it runs inference; steady grey with nothing to do (plus a muted download arrow while speculatively preloading). Steady red
  *  first while something makes its runs slow (cl-913). */
 function marksOf(machine: Machine, doing: Doing[], speculative: SpeculativePreload[]): Mark[] {
-  if (machine.broken || machine.end_failed || machine.unreachable_since_ms || machine.rental?.unreachable_since_ms) return ["broken"]
+  if (machine.broken || machine.end_failed || machine.disk_full || machine.unreachable_since_ms || machine.rental?.unreachable_since_ms) return ["broken"]
   if (machine.state === "booting" || machine.state === "ending") return ["up"]
   if (machine.state !== "ready" && machine.state !== "stopped") return ["broken"]
   const kinds = new Set(
@@ -44,19 +48,21 @@ function marksOf(machine: Machine, doing: Doing[], speculative: SpeculativePrelo
               : one.other.bytes_left
                 ? "download"
                 : "waits"
-            : one.kind,
+            : one.kind === "operation"
+              ? KINDS[one.operation.kind].mark
+              : one.kind,
     ),
   )
-  const marks: Mark[] = (["download", "install", "work"] as const).filter((kind) => kinds.has(kind))
+  const marks: Mark[] = (["download", "upload", "install", "work"] as const).filter((kind) => kinds.has(kind))
   const idleMarks: Mark[] = speculative.length ? ["idle", "preload"] : ["idle"]
   return [...(slowWords(machine).length ? (["slow"] as const) : []), ...(marks.length ? marks : idleMarks)]
 }
 
 function MarkOf({ mark }: { mark: Mark }) {
-  if (mark === "download" || mark === "install" || mark === "preload")
+  if (mark === "download" || mark === "upload" || mark === "install" || mark === "preload")
     return (
       <span className={`mark ${mark}`}>
-        <Icon name={mark === "install" ? "package" : "download"} />
+        <Icon name={mark === "install" ? "package" : mark === "upload" ? "upload" : "download"} />
       </span>
     )
   return <span className={`dot ${mark}`} />
@@ -114,8 +120,8 @@ function Row({
     return (
       <li className="doing">
         <MarkOf mark="up" />
-        <b>Starting up</b>
-        <span className="said">{doing.words}</span>
+        <b>{doing.name}</b>
+        {doing.words && <span className="said">{doing.words}</span>}
       </li>
     )
   if (doing.kind === "hold")
@@ -154,21 +160,23 @@ function Row({
     )
   if (doing.kind !== "run") {
     const { operation } = doing
-    const fraction = fractionOf(operation)
+    const { mark, word } = KINDS[operation.kind]
+    const said = operationWords(operation)
+    const fraction = operation.kind === "install" ? undefined : fractionOf(operation)
     const targets = operationCancelTargets(operation, allDoing)
     const uncanceled = targets.filter((cancelTarget) => !isTargetCanceling(cancelTarget, allDoing, cancelingKeys))
     const opCanceling = targets.length > 0 && uncanceled.length === 0 && !operation.unnamed
     return (
-      <li className="doing" data-doing={doing.kind} data-operation={operation.id}>
-        <MarkOf mark={opCanceling ? "idle" : doing.kind} />
-        <b title={fetchesWords(operation)}>{operationName(operation)}</b>
+      <li className="doing" data-doing={operation.kind} data-operation={operation.id}>
+        <MarkOf mark={opCanceling ? "idle" : mark} />
+        <b title={fetchesWords(operation)}>{operationName(operation, boxes)}</b>
         <span className="row-end">
-          <span className="kind">{doing.kind === "download" ? "Download" : "Install"}</span>
+          <span className="kind">{word}</span>
           {uncanceled.length > 0 && (
             <button
               type="button"
               className="row-cancel"
-              aria-label={doing.kind === "download" ? "Cancel download" : "Cancel install"}
+              aria-label={`Cancel ${word.toLowerCase()}`}
               title={uncanceled.length === 1 ? `Cancel ${uncanceled[0].label}` : `Cancel ${uncanceled.length} runs`}
               onClick={(event) => {
                 event.preventDefault()
@@ -179,13 +187,10 @@ function Row({
               ×
             </button>
           )}
+          <Stop operation={operation} />
         </span>
-        {doing.kind === "download" && !opCanceling && fraction !== undefined && <Bar fraction={fraction} />}
-        <span className="said">
-          {opCanceling
-            ? "Canceling…"
-            : `${doing.kind === "download" ? fetchedWords(operation) : sentence(operation.stage || "installing")} · for ${waitersWords(operation)}`}
-        </span>
+        {!opCanceling && fraction !== undefined && <Bar fraction={fraction} />}
+        {(opCanceling || said) && <span className="said">{opCanceling ? "Canceling…" : said}</span>}
       </li>
     )
   }
@@ -326,7 +331,7 @@ function Activity({
     }
   }, [chip, close, isPresent])
   const activity = activeActivity(machine, readable ? projectId : null)
-  const segments = segmentByGpu(machine, doing, (item) => doingGpus(item, machine))
+  const segments = segmentByGpu(machine, doing.filter((item) => item.kind !== "run" || !onlyBrings(item.run, item.on)), (item) => doingGpus(item, machine))
   const hasGpuSegments = segments.some((segment) => segment.kind === "gpu")
   const showSegmentHead = (segment: GpuSegment<Doing>) =>
     segment.kind === "gpu" || hasGpuSegments || segment.items.some((item) => item.kind !== "boot" && item.kind !== "hold")
@@ -432,7 +437,9 @@ const selectMachineTabsProject = (state: Project) => ({
 export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: string) => string; projectId: string | null; readable: boolean; locked: boolean }) {
   const { client, stream } = useConnection()
   const location = useLocation()
-  const { data, isPending } = useQuery(machinesQuery(client))
+  const { data: list, isPending } = useQuery(machinesQuery(client))
+  const files = useSignal(moving)
+  const data = useMemo(() => list && { ...list, machines: list.machines.map((machine) => withFiles(machine, files)) }, [list, files])
   const { data: read } = useQuery({
     ...projectQuery(client, stream, projectId ?? ""),
     enabled: Boolean(projectId) && readable,
@@ -499,6 +506,8 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
       window.removeEventListener("resize", refit)
     }
   }, [])
+
+  useRemovalsTold(data?.machines)
 
   const boxes = new Map(project?.making ?? [])
   const shown = open && tabs.find((machine) => machine.name === open.name)

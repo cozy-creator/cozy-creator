@@ -1,10 +1,12 @@
-//! A layer's experts in page-locked RAM, and their slots on the card.
+//! A layer's experts in page-locked RAM or in the model's file, and their slots on the card.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::*;
-use crate::cuda_ffi::{InitProof, PinnedCounter, RamToLock, StreamHandle, UninitByteSlice};
+use crate::cuda_ffi::{HostStep, InitProof, LockedPieces, PinnedCounter, RamToLock, StreamHandle, UninitByteSlice};
 use crate::ShortAt;
+use crate::exec::expert_slots::{self, MOST_LACKED, SMALL_TABLE};
 use crate::exec::{cancel, dma_stage::READERS, executor::short_of_ram};
 
 /// Blocks the copy kernel runs on, as in SGLang.
@@ -13,23 +15,224 @@ pub(super) const COPY_BLOCKS: i32 = 256;
 /// All experts of a layer, a slot's stride apart. The budget for page-locked RAM counts them until they are dropped,
 /// which is when their slots leave the card, unless the layer gets another number of them or is streamed for now.
 pub(super) struct HostExperts {
-    buf: PinnedHostBuf,
+    lie: Lie,
     experts: usize,
     stride: u64,
+}
+
+enum Lie {
+    /// In page-locked RAM.
+    Locked(PinnedHostBuf),
+    /// In the model's file, of which RAM holds nothing that other programs couldn't have.
+    InFile(Arc<InFile>),
+}
+
+/// Threads that read, for as long as experts lie in the file: a step would start as many for every layer.
+struct Readers {
+    at_work: Arc<(Mutex<Reading>, Condvar, Condvar)>,
+    one: Mutex<()>,
+}
+
+type Job = Arc<dyn Fn(usize) + Send + Sync>;
+
+#[derive(Default)]
+struct Reading {
+    job: Option<Job>,
+    next: usize,
+    of: usize,
+    left: usize,
+    over: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Readers {
+    fn start() -> std::io::Result<Self> {
+        let at_work = Arc::new((Mutex::new(Reading::default()), Condvar::new(), Condvar::new()));
+        let readers = Self { at_work, one: Mutex::new(()) };
+        for _ in 1..READERS {
+            let at_work = Arc::clone(&readers.at_work);
+            std::thread::Builder::new().name("expert-reader".into()).spawn(move || Self::read(&at_work, true))?;
+        }
+        Ok(readers)
+    }
+
+    /// Does what is to do. `stay`: and waits for more until all is over.
+    fn read((reading, more, done): &(Mutex<Reading>, Condvar, Condvar), stay: bool) {
+        let mut now = lock(reading);
+        while !now.over {
+            if let Some(job) = now.job.clone().filter(|_| now.next < now.of) {
+                let at = now.next;
+                now.next += 1;
+                drop(now);
+                // Whoever waits for it waits for all, so a panic mustn't take one away. The job tells of it by what it leaves out.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(at)));
+                now = lock(reading);
+                now.left -= 1;
+                if now.left == 0 {
+                    now.job = None;
+                    done.notify_all();
+                }
+            } else if stay {
+                now = more.wait(now).unwrap_or_else(PoisonError::into_inner);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Runs `job` for 0 to `of`, on this thread too.
+    fn run(&self, of: usize, job: Job) {
+        let _one = lock(&self.one);
+        let (reading, more, done) = &*self.at_work;
+        *lock(reading) = Reading { job: Some(job), next: 0, of, left: of, over: false };
+        more.notify_all();
+        Self::read(&self.at_work, false);
+        let mut now = lock(reading);
+        while now.left > 0 {
+            now = done.wait(now).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        lock(&self.at_work.0).over = true;
+        self.at_work.1.notify_all();
+    }
+}
+
+/// The way from the file to the card: a few pieces of page-locked RAM, each for an expert. All layers of an engine share it, as they run
+/// one after another on one stream.
+pub(super) struct FileWay {
+    pieces: LockedPieces,
+    readers: Readers,
+}
+
+impl FileWay {
+    /// The one there is, or another in its place if it hasn't room for experts of `stride` bytes.
+    pub(super) fn of<'a>(way: &'a mut Option<Arc<Self>>, cuda: &CudaEngineInner, stride: usize) -> Result<&'a Arc<Self>, ExecError> {
+        if way.as_ref().is_none_or(|way| !way.pieces.have_room_for(stride)) {
+            *way = None;
+            room_in_ram(MOST_LACKED * stride)?;
+            let budget = varena::global_pinned_host_budget();
+            let pieces = LockedPieces::new(cuda.driver_arc(), MOST_LACKED, stride, budget);
+            let pieces = pieces.map_err(|e| map_strassen_err("the way of experts from the file", 0, e))?;
+            let pieces = pieces.ok_or_else(|| no_ram(MOST_LACKED * stride))?;
+            *way = Some(Arc::new(Self { pieces, readers: Readers::start().map_err(|e| refused(e.to_string()))? }));
+        }
+        Ok(way.as_ref().expect("made above"))
+    }
+}
+
+/// Of each part of the experts, an expert's bytes and where the part lies.
+type Files = Vec<(usize, Vec<(Arc<std::fs::File>, u64, usize)>)>;
+
+struct InFile {
+    parts: Files,
+    /// An expert's bytes in a slot. Layers differ in it, and the copy kernel wants the pieces as far apart as the slots.
+    stride: usize,
+    way: Arc<FileWay>,
+    /// Something couldn't be read. The run it was for finds that at its end, and nothing more is read until then.
+    failed: Arc<AtomicBool>,
+}
+
+impl InFile {
+    /// `None` if they aren't all plain in files, as adapted ones or those of an encrypted store.
+    fn files(parts: Vec<(LoadedWeightBytes, usize)>) -> Option<Files> {
+        let spans = |data| match data {
+            LoadedWeightBytes::Spans { spans, adapters: None, .. } => Some(spans),
+            _ => None,
+        };
+        let file = |span| match span {
+            WeightSpan::FileSlice { file, offset, length } => Some((file, offset, length)),
+            _ => None,
+        };
+        parts.into_iter().map(|(data, len)| Some((len, spans(data)?.into_iter().map(file).collect::<Option<Vec<_>>>()?))).collect()
+    }
+
+    /// Where `expert` lies: a file, the offset there, the offset in its slot, the bytes.
+    fn each(parts: &Files, expert: usize, mut to: impl FnMut(&std::fs::File, u64, usize, usize) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut slot = 0;
+        for (len, files) in parts {
+            let (mut at, mut left) = (expert * len, *len);
+            for (file, offset, length) in files {
+                if at >= *length {
+                    at -= length;
+                    continue;
+                }
+                let n = left.min(length - at);
+                to(file, offset + at as u64, slot + len - left, n)?;
+                (at, left) = (0, left - n);
+                if left == 0 {
+                    break;
+                }
+            }
+            if left > 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            slot += len;
+        }
+        Ok(())
+    }
+
+    /// Reads up to [`MOST_LACKED`] `experts` into the first pieces, one behind the other.
+    fn read(self: &Arc<Self>, experts: Vec<usize>) {
+        if experts.is_empty() || self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        // All of them first, so that the disk has them in one go.
+        for &expert in &experts {
+            let _ = Self::each(&self.parts, expert, |file, offset, _, n| {
+                platform::durable::will_need(file, offset, n as u64);
+                Ok(())
+            });
+        }
+        self.way.pieces.lay_out(self.stride);
+        let (this, of) = (Arc::clone(self), experts.len());
+        let done = Arc::new(AtomicU32::new(0));
+        let read = Arc::clone(&done);
+        self.way.readers.run(of, Arc::new(move |i| {
+            let one = this.way.pieces.fill(i, |piece| {
+                Self::each(&this.parts, experts[i], |file, offset, at, n| cozytensors::direct::read_file_exact_at(file, &mut piece[at..][..n], offset))
+            });
+            match one {
+                Ok(()) => drop(read.fetch_add(1, Ordering::AcqRel)),
+                Err(err) => tracing::warn!("an expert can't be read from the model's file: {err}"),
+            }
+        }));
+        if done.load(Ordering::Acquire) as usize != of {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// What belongs to a layer's room on the card.
 pub(super) struct SlotRoom {
     all: Arc<HostExperts>,
     slots: usize,
+    /// What a captured step does on the host if the experts lie in the file. With the room it goes only after the graphs that name it.
+    from_file: Option<HostStep>,
     /// Steps that found too few slots, and how many of them have been reported.
     without_slot: PinnedCounter,
     reported: AtomicU32,
 }
 
 impl HostExperts {
+    /// What they take of RAM.
     pub(super) fn bytes(&self) -> u64 {
-        self.stride * self.experts as u64
+        if self.are_in_file() { 0 } else { self.stride * self.experts as u64 }
+    }
+
+    pub(super) fn are_in_file(&self) -> bool {
+        matches!(self.lie, Lie::InFile(_))
+    }
+
+    /// Whether some couldn't be read since this was last asked.
+    fn failed(&self) -> bool {
+        matches!(&self.lie, Lie::InFile(file) if file.failed.swap(false, Ordering::AcqRel))
     }
 }
 
@@ -59,7 +262,7 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
                 now.read_exact_at(file, offset + at as u64).map_err(|e| refused(e.to_string()))?
             }
             WeightSpan::Inline(bytes) => now.copy_from(&bytes[at..][..n]),
-            WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
+            WeightSpan::Nvfp4Scales(_) | WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
         };
         (at, left, done) = (0, rest, done.combine(read));
     }
@@ -109,9 +312,10 @@ fn fill(parts: &[(LoadedWeightBytes, usize)], stride: usize, all: UninitByteSlic
     })
 }
 
-/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read.
+/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read. Idle models make way for them.
 pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
-    if bytes == 0 || varena::global_pinned_host_budget().try_reserve_live_for_alloc(bytes).is_some() {
+    let ram = varena::global_pinned_host_budget();
+    if bytes == 0 || ram.or_from_idle(bytes, || ram.try_reserve_live_for_alloc(bytes)).is_some() {
         Ok(())
     } else {
         Err(no_ram(bytes))
@@ -120,12 +324,12 @@ pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
 
 fn no_ram(bytes: usize) -> ExecError {
     let left = varena::ledger::host::admission(&varena::ledger::host::budget());
-    ExecError::OutOfPinnedRam { context: "a mixture's experts".into(), short: refused_by(bytes, left, varena::global_pinned_host_budget()) }
+    ExecError::OutOfPinnedRam { context: "a mixture's experts".into(), short: refused_by(ShortAt::Experts, bytes, left, varena::global_pinned_host_budget()) }
 }
 
 /// What refused: the RAM that the machine has `left` now, which is asked first, or else `budget`'s limit.
-fn refused_by(bytes: usize, left: i64, budget: &varena::PinnedHostBudget) -> Shortage {
-    let short = short_of_ram(ShortAt::Experts, bytes, budget);
+pub(super) fn refused_by(at: ShortAt, bytes: usize, left: i64, budget: &varena::PinnedHostBudget) -> Shortage {
+    let short = short_of_ram(at, bytes, budget);
     match u64::try_from(left).unwrap_or(0) {
         left if left < bytes as u64 => Shortage { free: short.free.map(|free| free.min(left)), limit: None, ..short },
         _ => short,
@@ -145,17 +349,31 @@ fn in_locked_ram(
     let mut ram = RamToLock::try_alloc(bytes, varena::global_pinned_host_budget()).ok_or_else(|| no_ram(bytes))?;
     let filled = fill(parts, stride, ram.as_uninit())?;
     let buf = ram.lock(cuda.driver_arc(), filled).map_err(|e| map_strassen_err(&slots.room.key, bytes as u64, e))?;
-    Ok(HostExperts { buf, experts, stride: slots.stride })
+    Ok(HostExperts { lie: Lie::Locked(buf), experts, stride: slots.stride })
 }
 
-/// Reads all experts of a layer into page-locked RAM.
+/// Reads all experts of a layer into page-locked RAM, or finds out where they lie if there's a `way` from the file.
 pub(super) fn read(
     cuda: &CudaEngineInner,
     slots: &ExpertSlots,
     weights: &MoeExpertWeights,
     experts: usize,
+    way: Option<&Arc<FileWay>>,
     source: impl Fn(&WeightRef) -> Result<LoadedWeightBytes, ExecError>,
 ) -> Result<HostExperts, ExecError> {
+    let parts = parts(weights, experts, source)?;
+    let Some(way) = way else { return in_locked_ram(cuda, slots, experts, &parts) };
+    let parts = InFile::files(parts).ok_or_else(|| refused("they aren't plain in a file".into()))?;
+    let file = InFile { parts, stride: slots.stride as usize, way: Arc::clone(way), failed: Arc::default() };
+    Ok(HostExperts { lie: Lie::InFile(Arc::new(file)), experts, stride: slots.stride })
+}
+
+/// What there is of each part of the experts, and an expert's bytes in it.
+fn parts(
+    weights: &MoeExpertWeights,
+    experts: usize,
+    source: impl Fn(&WeightRef) -> Result<LoadedWeightBytes, ExecError>,
+) -> Result<Vec<(LoadedWeightBytes, usize)>, ExecError> {
     let mut parts = Vec::new();
     for w in weights.parts() {
         let data = source(w)?;
@@ -168,7 +386,7 @@ pub(super) fn read(
         }
         parts.push((data, w.bytes as usize / experts));
     }
-    in_locked_ram(cuda, slots, experts, &parts)
+    Ok(parts)
 }
 
 /// Copies all experts of a layer from the card, where `held` has their parts, into page-locked RAM.
@@ -182,7 +400,8 @@ fn copy_from_card(
     cuda.bind_thread_context().map_err(err)?;
     let mut all = in_locked_ram(cuda, slots, experts, &[])?;
     let parts: Vec<_> = held.iter().zip(slots.parts).map(|(&at, len)| (at, len as usize)).collect();
-    all.buf.copy_rows_from_device(experts, slots.stride as usize, &parts, cuda.compute_stream()).map_err(err)?;
+    let Lie::Locked(buf) = &mut all.lie else { return Err(refused("not in RAM".into())) };
+    buf.copy_rows_from_device(experts, slots.stride as usize, &parts, cuda.compute_stream()).map_err(err)?;
     Ok(all)
 }
 
@@ -200,18 +419,32 @@ pub(super) fn make_room(
     cuda.driver_arc().memset_d8_on_stream(at, 0, tail, stream).map_err(err)?;
     let mut held = PinnedWeightBuf::owned(Arc::new(room), None, false, None, None, None, false);
     let without_slot = PinnedCounter::new(cuda.driver_arc()).map_err(err)?;
-    held.experts = Some(SlotRoom { all, slots: slots.count, without_slot, reported: AtomicU32::new(0) });
+    let from_file = match &all.lie {
+        Lie::Locked(_) => None,
+        Lie::InFile(file) => {
+            let (file, experts) = (Arc::clone(file), all.experts);
+            let work = Box::new(move |table: &[i32], small: &mut [i32]| {
+                let read = std::panic::AssertUnwindSafe(|| file.read(expert_slots::lacked(table, experts, small)));
+                if std::panic::catch_unwind(read).is_err() {
+                    file.failed.store(true, Ordering::Release);
+                }
+            });
+            let step = HostStep::new(cuda.driver_arc(), cuda.device(), stream, slots.first() as usize / 4, SMALL_TABLE, work);
+            Some(step.map_err(err)?)
+        }
+    };
+    held.experts = Some(SlotRoom { all, slots: slots.count, from_file, without_slot, reported: AtomicU32::new(0) });
     empty(&held, stream)?;
     Ok((held, (end + tail) as u64))
 }
 
-/// The layers whose experts are in RAM, by the key of their up projection.
+/// The layers whose experts are in page-locked RAM, by the key of their up projection.
 pub(super) fn in_ram(state: &CudaExecState) -> impl Iterator<Item = ((&str, &str), &HostExperts)> {
     let for_slots = state.pinned.iter().filter_map(|(room, held)| {
         let (layer, _) = room.1.split_once(ROOM)?;
         Some(((&*room.0, layer), &*held.experts.as_ref()?.all))
     });
-    state.experts_in_ram.iter().map(|(key, all)| ((&*key.0, &*key.1), &**all)).chain(for_slots)
+    state.experts_in_ram.iter().map(|(key, all)| ((&*key.0, &*key.1), &**all)).chain(for_slots).filter(|(_, all)| !all.are_in_file())
 }
 
 /// Whether one of the weights on the card is a layer's slots.
@@ -241,6 +474,10 @@ pub(super) fn begin_run(
     if mark.begin() {
         for (_, held) in pinned.iter() {
             empty(held, cuda.compute_stream())?;
+            if let Some(room) = &held.experts {
+                // That run may have ended before it was asked for.
+                room.all.failed();
+            }
         }
     }
     Ok(())
@@ -257,6 +494,11 @@ pub(super) fn finish_run(
         cuda.sync_compute_stream().map_err(|e| map_strassen_err("experts in slots", 0, e))?;
     }
     let mut short = None;
+    // Every layer is asked, or the next run would end for what this one met.
+    if rooms.iter().filter(|(_, x)| x.all.failed()).count() > 0 {
+        // The step computed with other experts than it picked, and the run doesn't count as done, so all tables are emptied.
+        return Err(refused("some couldn't be read from the model's file".into()));
+    }
     for (key, x) in rooms {
         let steps = x.without_slot.get();
         if x.reported.swap(steps, Ordering::Relaxed) != steps {
@@ -315,9 +557,12 @@ impl<'a> Slots<'a> {
             .map_err(err)?;
         #[cfg(test)]
         tests::stop_before_a_copy()?;
-        cuda.ops()
-            .moe_expert_fill(&self.room.all.buf, self.part(0), table, self.of.stride, experts, COPY_BLOCKS, stream)
-            .map_err(err)
+        let (from, table, experts) = match (&self.room.all.lie, &self.room.from_file) {
+            (Lie::Locked(buf), _) => (buf, table, experts),
+            (Lie::InFile(file), Some(step)) => (file.way.pieces.buf(), step.queue(table).map_err(err)?, MOST_LACKED as i32),
+            (Lie::InFile(_), None) => return Err(refused("no way from the file".into())),
+        };
+        cuda.ops().moe_expert_fill(from, self.part(0), table, self.of.stride, experts, COPY_BLOCKS, stream).map_err(err)
     }
 
     pub(super) fn table(&self, stream: StreamHandle) -> Result<SlotTable, ExecError> {
@@ -332,17 +577,60 @@ impl<'a> Slots<'a> {
         write.map_err(|e| map_strassen_err(&self.of.room.key, 0, e))
     }
 
-    pub(super) fn copy(&self, expert: usize, slot: usize, stream: StreamHandle) -> Result<(), ExecError> {
-        #[cfg(test)]
-        tests::stop_before_a_copy()?;
+    /// Puts each of the experts into its slot.
+    pub(super) fn copy(&self, cuda: &CudaEngineInner, placed: &[(usize, usize)], stream: StreamHandle) -> Result<(), ExecError> {
         let stride = self.of.stride as usize;
-        let to = self.of.first() as usize + slot * stride;
-        let copy = self.held.buf.upload_at_from_pinned_async(to, &self.room.all.buf, expert * stride, stride, stream);
-        copy.map_err(|e| map_strassen_err(&self.of.room.key, stride as u64, e))
+        let err = |e| map_strassen_err(&self.of.room.key, stride as u64, e);
+        let copy = |from: &PinnedHostBuf, at: usize, slot: usize| {
+            #[cfg(test)]
+            tests::stop_before_a_copy()?;
+            let to = self.of.first() as usize + slot * stride;
+            self.held.buf.upload_at_from_pinned_async(to, from, at * stride, stride, stream).map_err(err)
+        };
+        let file = match &self.room.all.lie {
+            Lie::Locked(buf) => return placed.iter().try_for_each(|&(expert, slot)| copy(buf, expert, slot)),
+            Lie::InFile(file) => file,
+        };
+        for some in placed.chunks(MOST_LACKED) {
+            // The card may still copy what was in the pieces before.
+            cuda.sync_compute_stream().map_err(err)?;
+            cancel::check()?;
+            file.read(some.iter().map(|&(expert, _)| expert).collect());
+            some.iter().enumerate().try_for_each(|(at, &(_, slot))| copy(file.way.pieces.buf(), at, slot))?;
+        }
+        Ok(())
     }
 }
 
 impl LiveExecBackend {
+    /// Whether the experts of `layers` lie plain in files.
+    pub(super) fn experts_are_in_files(&self, layers: &[ExpertLayer]) -> bool {
+        // A captured step is of eight tokens at most, and has a piece for each expert that they can pick.
+        if layers.iter().any(|layer| 8 * layer.top_k > MOST_LACKED) {
+            return false;
+        }
+        let load = |w: &WeightRef| load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), w);
+        layers.iter().all(|layer| parts(&layer.weights, layer.experts, load).is_ok_and(|parts| InFile::files(parts).is_some()))
+    }
+
+    /// Without any slots left on the card, the way from the file goes as well.
+    pub(super) fn leave_file_way(&mut self) {
+        let Some(state) = self.cuda_state.as_mut().filter(|state| !has_slots(&state.pinned)) else { return };
+        state.experts_in_ram.retain(|_, all| !all.are_in_file());
+        self.expert_file_way = None;
+    }
+
+    /// Holds the way from the file ready. False if there is no RAM even for that.
+    pub(crate) fn hold_file_way(&mut self, layers: &[ExpertLayer]) -> bool {
+        let stride = layers.iter().map(|layer| layer.slots.stride as usize).max().unwrap_or(0);
+        let err = |e| map_strassen_err("experts from the file", 0, e);
+        let held = self.engine.cuda_inner().map_err(err).and_then(|cuda| {
+            cuda.bind_thread_context().map_err(err)?;
+            FileWay::of(&mut self.expert_file_way, cuda, stride).map(drop)
+        });
+        held.inspect_err(|err| tracing::warn!("experts can't be read from the file: {err}")).is_ok()
+    }
+
     /// The bytes of RAM that have yet to be page-locked for the experts of `layers`.
     pub(super) fn ram_missing_for(&self, layers: &[ExpertLayer]) -> u64 {
         layers.iter().filter(|layer| !self.has_experts_in_ram(layer)).map(ExpertLayer::bytes_in_ram).sum()
@@ -362,15 +650,19 @@ impl LiveExecBackend {
         let mut leave = BTreeSet::new();
         let rooms = state.pinned.iter().filter_map(|(room, held)| Some((room, held.experts.as_ref()?)));
         let rooms: Vec<_> = rooms.collect();
+        // What lies otherwise than it should now has to be read another time, also into as many slots.
+        let in_file = self.experts_in_file;
+        state.experts_in_ram.retain(|_, all| all.are_in_file() == in_file);
         for (weights, experts, slots) in layers {
-            if slots.is_some_and(|s| state.pinned.contains_key(&s.room.scoped_cache_key())) {
+            let as_it_should = |held: &PinnedWeightBuf| held.experts.as_ref().is_some_and(|room| room.all.are_in_file() == in_file);
+            if slots.is_some_and(|s| state.pinned.get(&s.room.scoped_cache_key()).is_some_and(as_it_should)) {
                 continue;
             }
             let key = weights.up_proj.scoped_cache_key();
             let of_layer = |room: &WeightKey| room.0 == key.0 && room.1.split_once(ROOM).is_some_and(|(of, _)| of == key.1);
             let other = rooms.iter().find(|(room, _)| of_layer(room));
             leave.extend(other.map(|&(room, _)| room.clone()));
-            if let Some((_, held)) = other {
+            if let Some((_, held)) = other.filter(|(_, held)| held.all.are_in_file() == in_file) {
                 state.experts_in_ram.insert(key.clone(), Arc::clone(&held.all));
             }
             let Some(slots) = slots else {
@@ -381,7 +673,7 @@ impl LiveExecBackend {
             };
             let on_card: Vec<_> = weights.parts().map(WeightRef::scoped_cache_key).collect();
             let held: Option<Vec<_>> = on_card.iter().map(|part| state.pinned.get(part).map(|held| held.ptr())).collect();
-            if let Some(held) = held.filter(|_| !state.experts_in_ram.contains_key(&key)) {
+            if let Some(held) = held.filter(|_| !in_file && !state.experts_in_ram.contains_key(&key)) {
                 let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("experts in RAM", 0, e));
                 match cuda.and_then(|cuda| copy_from_card(cuda, slots, experts, &held)) {
                     Ok(all) => drop(state.experts_in_ram.insert(key, Arc::new(all))),
@@ -390,9 +682,12 @@ impl LiveExecBackend {
             }
             leave.extend(on_card.into_iter().filter(|part| state.pinned.contains_key(part)));
         }
+        // The next slots need it again.
+        let way = self.expert_file_way.take().filter(|_| in_file);
         if !leave.is_empty() {
             self.evict_pinned(|pinned| pinned.evict_where(|key| leave.contains(key)));
         }
+        self.expert_file_way = way;
     }
 
     /// For each layer with slots: its key, the experts copied in and picked since its slots were last empty, and an

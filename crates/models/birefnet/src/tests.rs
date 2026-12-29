@@ -18,7 +18,7 @@ use strassen_media::image::{RgbImage, RgbaImage};
 use strassen_media::mask::{
     AlphaMatte, composite_on_rgb, composite_on_white, composite_rgba_cutout,
 };
-use strassen_model::{HostAuthorSession, PrepareMeta, WeightSlots};
+use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta, WeightSlots};
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
@@ -546,7 +546,7 @@ fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint(
     let resolved = hints
         .prepared_state::<BiRefNetResolvedRequest>()
         .expect("typed BiRefNetResolvedRequest attached");
-    assert_eq!(resolved.output_mode.as_str(), "rgba");
+    assert_eq!(resolved.output_mode.as_wire_str(), "rgba");
     assert_eq!(resolved.output_format, ImageFormat::Png);
 
     // Missing image, unknown fields, and invalid choices fail loudly.
@@ -652,12 +652,32 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         tensorfs::format::Metadata::new(),
     )
     .unwrap();
-    let v1_err = BiRefNetConfig::from_v2_header(&v1_header, "model").unwrap_err();
+    let wrong_arch_header = tensorfs::format::Header::new_v2(
+        vec![chunk_ref.clone()],
+        None,
+        vec![tensorfs::format::ComponentV2 {
+            component: comp.clone(),
+            arch: "cozy.wrong/1".into(),
+            groups: BTreeMap::from([(
+                tensorfs::format::GROUP_PINNED_SHARED,
+                tensorfs::format::GroupMeta {
+                    kind: tensorfs::format::GroupKind::PinnedShared,
+                    aligned_bytes: chunk_bytes.len() as u64,
+                },
+            )]),
+            tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; n_tensors],
+        }],
+        tensorfs::format::Metadata::new(),
+    )
+    .unwrap();
+    let mut empty_cfg_comp = comp.clone();
+    empty_cfg_comp.config.clear();
+    let empty_cfg_err = BiRefNetConfig::from_config(&empty_cfg_comp).unwrap_err();
     assert!(
-        v1_err
+        empty_cfg_err
             .to_string()
             .contains(tensorfs::format::V2_REQUIRED_ERROR),
-        "expected v2 required error, got: {v1_err}"
+        "expected v2 required error for empty config, got: {empty_cfg_err}"
     );
     let header = tensorfs::format::Header::new_v2(
         vec![chunk_ref],
@@ -682,16 +702,28 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
     let tmp = tempfile::tempdir().unwrap();
     let tfs_store = tensorfs::store::Store::shared(tmp.path()).unwrap();
     let ckpt = Arc::new(tfs_store.view(&header_cbor, &[chunk_bytes.clone()]).unwrap());
+    let wrong_arch_ckpt = Arc::new(
+        tfs_store
+            .view(&wrong_arch_header.to_cbor().unwrap(), &[chunk_bytes.clone()])
+            .unwrap(),
+    );
     let v1_ckpt = Arc::new(
         tfs_store
             .view(&v1_header.to_cbor().unwrap(), &[chunk_bytes])
             .unwrap(),
     );
 
-    let parsed_cfg = BiRefNetConfig::from_v2_header(ckpt.header(), "model").unwrap();
+    let parsed_cfg = BiRefNetConfig::from_config(ckpt.header().component("model").unwrap()).unwrap();
     assert_eq!(parsed_cfg, cfg);
 
     let pkg = package();
+    assert_eq!(
+        pkg.spec()
+            .entrypoint_capabilities("remove_background")
+            .min_activation_vram_mib,
+        784,
+        "birefnet must declare 784 MiB activation floor (~1,203 MiB total with fp16 weights)"
+    );
     let hints = pkg
         .prepare_invocation(
             "remove_background",
@@ -701,7 +733,7 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         )
         .unwrap();
 
-    // Legacy v1 checkpoint is also refused loudly by the declarative mount plan.
+    // Legacy v1 checkpoint is refused loudly by the declarative mount plan.
     let mut v1_slots = WeightSlots::new();
     v1_slots.insert_checkpoint("model", v1_ckpt, None);
     let v1_plan = pkg.build_mount_plan(&v1_slots, &hints).unwrap().unwrap();
@@ -718,6 +750,23 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         "expected v2 required error from mount_plan, got: {v1_mount_err}"
     );
 
+    // Wrong-arch cozytensors/2 checkpoint is also refused loudly by the declarative mount plan.
+    let mut wrong_slots = WeightSlots::new();
+    wrong_slots.insert_checkpoint("model", wrong_arch_ckpt, None);
+    let wrong_plan = pkg.build_mount_plan(&wrong_slots, &hints).unwrap().unwrap();
+    let mut wrong_host = HostAuthorSession::open_cpu(
+        Engine::cpu(SmArch::Sm120),
+        Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
+    )
+    .unwrap();
+    let wrong_err = wrong_host.mount_plan(&wrong_slots, &wrong_plan).unwrap_err();
+    assert!(
+        wrong_err
+            .to_string()
+            .contains(tensorfs::format::COZY_ARCH_BIREFNET),
+        "expected arch mismatch error from mount_plan, got: {wrong_err}"
+    );
+
     // Mount FP16 cozytensors/2 checkpoint through the declarative package mount plan.
     let mut slots = WeightSlots::new();
     slots.insert_checkpoint("model", Arc::clone(&ckpt), None);
@@ -727,10 +776,18 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
         Some(ckpt.id().sha256.as_str())
     );
     let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
-    let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), Arc::clone(&store))
-        .unwrap();
+    let eng = Engine::cpu(SmArch::Sm120);
+    let mut host = HostAuthorSession::open_cpu(Arc::clone(&eng), Arc::clone(&store)).unwrap();
     host.mount_plan(&slots, &plan)
         .expect("declarative mount of FP16 BiRefNet checkpoint");
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
+    let mut env = harness.env();
+    let mounted_cfg: BiRefNetConfig = host
+        .run_request(&mut env, 1, |req| {
+            Box::pin(async move { req.config("model") })
+        })
+        .unwrap();
+    assert_eq!(mounted_cfg, cfg);
 
     // Verify Conv2d aligned F16->BF16, RPB + BatchNorm2d widened F16->F32, and unused filtered.
     let resolver: &dyn strassen::WeightResolver = store.as_ref();
@@ -806,7 +863,7 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
 #[test]
 fn compositing_helpers_exact_extremes() {
     let img = RgbImage::new(2, 1, vec![10, 20, 30, 100, 150, 200]).unwrap();
-    let alpha = AlphaMatte::from_f32(2, 1, vec![0.0, 1.0]).unwrap();
+    let alpha = AlphaMatte::from_f32(2, 1, &[0.0, 1.0]).unwrap();
     assert_eq!(alpha.alpha_u8, vec![0, 255]);
 
     let cutout = composite_rgba_cutout(&img, &alpha).unwrap();
@@ -886,14 +943,13 @@ fn negative_config_and_shape_validation_returns_config_errors() {
         height: 4,
         data: vec![0; 3],
     };
-    let good_alpha = AlphaMatte::from_f32(4, 4, vec![0.5; 16]).unwrap();
+    let good_alpha = AlphaMatte::from_f32(4, 4, &[0.5; 16]).unwrap();
     assert!(composite_rgba_cutout(&bad_rgb, &good_alpha).is_err());
     assert!(composite_on_rgb(&bad_rgb, &good_alpha, [0, 0, 0]).is_err());
     let good_rgb = RgbImage::new(4, 4, vec![10; 48]).unwrap();
     let bad_alpha = AlphaMatte {
         width: 4,
         height: 4,
-        alpha_f32: vec![0.5; 2],
         alpha_u8: vec![128; 2],
     };
     assert!(composite_rgba_cutout(&good_rgb, &bad_alpha).is_err());
@@ -902,7 +958,7 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     assert!(RgbImage::new(0, 4, vec![]).is_err());
     assert!(RgbImage::new(2, 2, vec![0; 5]).is_err());
     assert!(RgbaImage::new(2, 2, vec![0; 15]).is_err());
-    assert!(AlphaMatte::from_f32(2, 2, vec![0.5; 3]).is_err());
+    assert!(AlphaMatte::from_f32(2, 2, &[0.5; 3]).is_err());
     let valid_img = RgbImage::new(2, 2, vec![128; 12]).unwrap();
     assert!(matches!(
         preprocess_rgb_imagenet(&valid_img, 0, [0.0; 3], [1.0; 3]),

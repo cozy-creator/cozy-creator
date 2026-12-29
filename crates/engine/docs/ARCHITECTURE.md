@@ -43,7 +43,7 @@ Calcifer ──HTTPS (Cozy-Cap)──> api::http ─> runs::Runs
                           gpu_service::Pool ─> device_executor::DeviceExecutor
                             (retained native `cozy __cozy_runtime` executors per plan:
                              deviceless, one GPU or a multi-GPU Option B gang)
-                            memory::Gpu: the driver's readings; memory::Host: host-pressure events
+                            memory::Gpu: the driver's readings; memory::Host: when the host is short of RAM
                             answers model-source, read-grant and deposit requests
                           calls::Calls: child calls and each attempt's weights grant
 ```

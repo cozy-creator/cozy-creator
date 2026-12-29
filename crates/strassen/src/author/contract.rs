@@ -380,7 +380,8 @@ fn validate_tensor_encoding(tensor: &Tensor) -> Result<Enc, String> {
         "int8.rowwise" | "int8.tensorwise" => Ok(Enc::Int8),
         _ => match ExecLayout::validate_canonical(tensor).map_err(|e| e.to_string())? {
             ExecLayout::Fp8Rowwise | ExecLayout::Fp8Tensorwise => Ok(Enc::Fp8),
-            ExecLayout::Int8ConvRot | ExecLayout::W4a8ConvRot => Ok(Enc::Int8),
+            ExecLayout::Int8ConvRot => Ok(Enc::Int8),
+            ExecLayout::W4a8ConvRot => Ok(Enc::W4a8),
             ExecLayout::Nvfp4 | ExecLayout::SvdqNvfp4 => Ok(Enc::NvFp4),
             ExecLayout::Ggml(quant) => Ok(quant.into()),
             ExecLayout::Plain(_) => Err("unexpected plain layout".into()),
@@ -516,6 +517,12 @@ fn node_weights<'a>(g: &OpGraph, n: &'a OpNode) -> AuthorResult<Vec<NodeWeight<'
             groups: gr,
             ..
         } => conv_w(n, refs, (*i, *o, *gr), k)?,
+        CausalConv3d { in_channels: i, out_channels: o, kernel: k, norm, weight, bias, .. } => {
+            let mut out: Vec<NodeWeight<'a>> =
+                norm.iter().flat_map(|norm| [&norm.weight, &norm.bias]).map(|w| (w, vec![*i], false, false)).collect();
+            out.extend(conv_w(n, std::iter::once(weight).chain(bias).collect(), (*i, *o, 1), k)?);
+            out
+        }
         ScaleSoftmaxRows { .. } => vec![(refs[0], vec![in_dim(g, n, Some(1))?, 1, 1], false, true)],
         WeightConst { .. } => {
             let d = n.outputs.first().and_then(|&id| g.value_desc(id));

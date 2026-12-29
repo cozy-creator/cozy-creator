@@ -20,6 +20,10 @@ packages! {
     character,
     #[path = "../packages/flux_3_klein.rs"]
     flux_3_klein,
+    #[path = "../packages/ideogram_4_6.rs"]
+    ideogram_4_6,
+    #[path = "../packages/ltx_2_5.rs"]
+    ltx_2_5,
     minimax_h3,
     minimax_h3_image,
     orbit,

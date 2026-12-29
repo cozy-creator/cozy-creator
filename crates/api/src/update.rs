@@ -269,19 +269,78 @@ pub async fn install(
     moved: &mut (dyn FnMut(u64) + Send),
 ) -> Result<Installed, Error> {
     if let Some(stable) = homebrew(binary) {
-        let mut installed = brew_upgrade(&stable, &release.version).await?;
-        installed.kernels =
-            co_install_pinned_kernels(home, &installed.binary, &installed.to, download_url)
-                .await?;
-        return Ok(installed);
+        brew_fetch(&stable, &release.version).await?;
+        return homebrew_install(home, &stable, &release.version, download_url).await;
     }
+    stage(home, dir, download_url, release, binary, moved).await?.activate(home).await
+}
+
+/// A release beside the installed cozy, fetched, verified and run for its version, of which nothing has changed yet.
+pub struct Staged {
+    new: tempfile::TempPath,
+    kernels: StagedKernels,
+    installed: Installed,
+    /// Homebrew has fetched it too, and changes its own cozy itself. Its mirror for the kernels, if there's one.
+    homebrew: Option<Option<String>>,
+}
+
+impl Staged {
+    /// Its program, where it is now.
+    pub fn program(&self) -> &Path {
+        &self.new
+    }
+
+    /// Whether it's Homebrew that puts it in place, which takes a while.
+    pub fn homebrew(&self) -> bool {
+        self.homebrew.is_some()
+    }
+
+    /// Takes the kernels' folder for `activate`. False: another cozy has it.
+    pub fn ready(&mut self, home: &platform::paths::Home) -> Result<bool, Error> {
+        if self.kernels._lock.is_none() {
+            self.kernels._lock = sidecars_lock(home)?.try_lock(platform::lock::Kind::Exclusive).map_err(|e| local("lock ~/.cozy/sidecars", io::Error::from(e)))?;
+        }
+        Ok(self.kernels._lock.is_some())
+    }
+
+    /// Puts it in the installed one's place, all of it or nothing.
+    pub async fn activate(mut self, home: &platform::paths::Home) -> Result<Installed, Error> {
+        if let Some(download_url) = self.homebrew {
+            return homebrew_install(home, &self.installed.binary, &self.installed.to, download_url.as_deref()).await;
+        }
+        if self.kernels._lock.is_none() {
+            self.kernels._lock = Some(lock_sidecars(home)?);
+        }
+        self.installed.kernels = activate_binary_and_kernels(home, &self.installed.binary, &self.new, self.kernels)?;
+        Ok(self.installed)
+    }
+}
+
+async fn homebrew_install(home: &platform::paths::Home, stable: &Path, wanted: &str, download_url: Option<&str>) -> Result<Installed, Error> {
+    let mut installed = brew_upgrade(stable, wanted).await?;
+    installed.kernels = co_install_pinned_kernels(home, &installed.binary, &installed.to, download_url).await?;
+    Ok(installed)
+}
+
+/// `install` up to where the installed cozy changes. Of a release that Homebrew installs, its archive lies in cozy's home meanwhile.
+pub async fn stage(
+    home: &platform::paths::Home,
+    dir: &str,
+    download_url: Option<&str>,
+    release: &Release,
+    binary: &Path,
+    moved: &mut (dyn FnMut(u64) + Send),
+) -> Result<Staged, Error> {
+    let stable = homebrew(binary);
+    if let Some(stable) = &stable {
+        brew_fetch(stable, &release.version).await?;
+    }
+    let own = home.root().join("cozy");
+    let (target, binary) = (stable.as_deref().unwrap_or(binary), if stable.is_some() { &own } else { binary });
     // Its folder takes the new binary beside it before anything is fetched: one that isn't this user's says so at once.
     let folder = binary.parent().unwrap_or(Path::new("."));
     tempfile::Builder::new().prefix(".cozy-writable-").tempfile_in(folder).map_err(|e| unwritable(binary, "write next to", e))?;
-    let url = match download_url.is_some() {
-        true => format!("{dir}/{}", release.archive),
-        false => release.url(),
-    };
+    let url = archive_url(dir, download_url, release);
     let bundles = format!("{url}.sigstore.jsonl");
     let signer = release.signer(&bundles, &text(&bundles).await?).map_err(refused)?;
     let part = part_file(folder, &release.sha256).map_err(|e| unwritable(binary, "write next to", e))?;
@@ -302,8 +361,12 @@ pub async fn install(
             format!("cozy {version} for {TARGET} doesn't run on this computer: {}", String::from_utf8_lossy(&runs.stderr).trim()),
         ));
     }
+    let installed = Installed { to: version.clone(), binary: target.to_owned(), archive: release.archive.clone(), sha256, signer, kernels: vec![] };
+    if stable.is_some() {
+        return Ok(Staged { new, kernels: StagedKernels::empty(), installed, homebrew: Some(download_url.map(str::to_owned)) });
+    }
     let required_sms = host_required_kernel_sms();
-    let staged_kernels = stage_pinned_kernels_for_candidate_with(
+    let mut kernels = stage_pinned_kernels_for_candidate_with(
         home,
         &new,
         binary,
@@ -314,15 +377,17 @@ pub async fn install(
         fetch_kernel_blob,
     )
     .await?;
-    let kernels = activate_binary_and_kernels(home, binary, &new, staged_kernels)?;
-    Ok(Installed {
-        to: version.clone(),
-        binary: binary.to_owned(),
-        archive: release.archive.clone(),
-        sha256,
-        signer,
-        kernels,
-    })
+    // Free while the release waits for its turn: what waits for the folder could be what it waits for.
+    kernels._lock = None;
+    Ok(Staged { new, kernels, installed, homebrew: None })
+}
+
+/// Where `release`'s archive is served.
+pub fn archive_url(dir: &str, download_url: Option<&str>, release: &Release) -> String {
+    match download_url.is_some() {
+        true => format!("{dir}/{}", release.archive),
+        false => release.url(),
+    }
 }
 
 /// Homebrew's `<prefix>/bin/cozy` for a cozy it installed at `<prefix>/Cellar/<formula>/<version>/bin/cozy`, a path every upgrade
@@ -337,35 +402,46 @@ pub fn homebrew(exe: &Path) -> Option<PathBuf> {
     Some(cellar.parent()?.join("bin").join(exe.file_name()?))
 }
 
-/// Homebrew's cozy at `stable` (`<prefix>/bin/cozy`) moved to `wanted` or newer by `brew upgrade`, as Homebrew updates what it
-/// installed. One it holds (`brew pin`) stays, refused naming the commands that move it.
-async fn brew_upgrade(stable: &Path, wanted: &str) -> Result<Installed, Error> {
-    let formula = stable.canonicalize().ok().and_then(|exe| Some(exe.parent()?.parent()?.parent()?.file_name()?.to_str()?.to_owned())).unwrap_or_else(|| "cozy".into());
-    let brew = stable.with_file_name("brew");
-    let run = move |args: Vec<String>| {
-        let brew = brew.clone();
-        async move {
-            tokio::task::spawn_blocking(move || std::process::Command::new(&brew).args(&args).env("HOMEBREW_NO_INSTALL_CLEANUP", "1").output())
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))
-                .and_then(|out| out)
-        }
-    };
-    let upgrade = format!("brew upgrade {formula}");
-    let pinned = run(vec!["list".into(), "--pinned".into()]).await.map_err(|e| brew_failed(&upgrade, e.to_string()))?;
+/// Homebrew's formula of the cozy at `stable` (`<prefix>/bin/cozy`).
+fn brew_formula(stable: &Path) -> String {
+    stable.canonicalize().ok().and_then(|exe| Some(exe.parent()?.parent()?.parent()?.file_name()?.to_str()?.to_owned())).unwrap_or_else(|| "cozy".into())
+}
+
+async fn brew(stable: &Path, args: &[&str]) -> Result<std::process::Output, Error> {
+    let (brew, args) = (stable.with_file_name("brew"), args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+    let said = format!("brew {}", args.join(" "));
+    let out = tokio::task::spawn_blocking(move || std::process::Command::new(&brew).args(&args).env("HOMEBREW_NO_INSTALL_CLEANUP", "1").output())
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))
+        .and_then(|out| out)
+        .map_err(|e| brew_failed(&said, e.to_string()))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(brew_failed(&said, why.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("it failed").trim().to_owned()));
+    }
+    Ok(out)
+}
+
+/// Fetches what `brew_upgrade` installs. One that Homebrew holds (`brew pin`) stays, refused naming the commands that move it.
+async fn brew_fetch(stable: &Path, wanted: &str) -> Result<(), Error> {
+    let formula = brew_formula(stable);
+    let pinned = brew(stable, &["list", "--pinned"]).await?;
     if String::from_utf8_lossy(&pinned.stdout).lines().any(|line| line.trim() == formula) {
         return Err(Error::new(Kind::Conflict, "homebrew_pinned", format!("Homebrew has {formula} pinned, so cozy {wanted} wasn't installed. Unpin it, then upgrade."))
-            .next(format!("brew unpin {formula} && {upgrade}")));
+            .next(format!("brew unpin {formula} && brew upgrade {formula}")));
     }
-    let out = run(vec!["upgrade".into(), formula.clone()]).await.map_err(|e| brew_failed(&upgrade, e.to_string()))?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
-        return Err(brew_failed(&upgrade, said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("it failed").trim().to_owned()));
-    }
+    brew(stable, &["update"]).await?;
+    brew(stable, &["fetch", &formula]).await.map(drop)
+}
+
+/// Homebrew's cozy at `stable` moved to `wanted` or newer by `brew upgrade`, as Homebrew updates what it installed.
+async fn brew_upgrade(stable: &Path, wanted: &str) -> Result<Installed, Error> {
+    let formula = brew_formula(stable);
+    brew(stable, &["upgrade", &formula]).await?;
     let runs = std::process::Command::new(stable).arg("--version").output().map_err(|e| local("run Homebrew's cozy", e))?;
     let said = String::from_utf8_lossy(&runs.stdout).trim().trim_start_matches("cozy ").to_owned();
     if !newer(&said, wanted) && said != wanted {
-        return Err(brew_failed(&upgrade, format!("it left cozy {said}, not {wanted}; its tap may not have {wanted} yet")));
+        return Err(brew_failed(&format!("brew upgrade {formula}"), format!("it left cozy {said}, not {wanted}; its tap may not have {wanted} yet")));
     }
     Ok(Installed { to: said, binary: stable.to_owned(), archive: String::new(), sha256: String::new(), signer: "Homebrew".into(), kernels: Vec::new() })
 }
@@ -463,7 +539,7 @@ struct StagedKernelItem {
     staged: tempfile::TempPath,
 }
 
-struct StagedKernels {
+pub struct StagedKernels {
     items: Vec<StagedKernelItem>,
     _lock: Option<platform::lock::Held>,
 }
@@ -475,6 +551,17 @@ impl StagedKernels {
             _lock: None,
         }
     }
+}
+
+fn sidecars_lock(home: &platform::paths::Home) -> Result<platform::lock::LockFile, Error> {
+    std::fs::create_dir_all(home.sidecars()).map_err(|e| local("create ~/.cozy/sidecars", e))?;
+    Ok(platform::lock::LockFile::new(home.sidecars().join(".install.lock")))
+}
+
+fn lock_sidecars(home: &platform::paths::Home) -> Result<platform::lock::Held, Error> {
+    sidecars_lock(home)?
+        .lock(platform::lock::Kind::Exclusive)
+        .map_err(|e| local("lock ~/.cozy/sidecars", io::Error::from(e)))
 }
 
 fn host_required_kernel_sms() -> Vec<String> {
@@ -656,9 +743,7 @@ where
     let sidecars_root = home.sidecars();
     std::fs::create_dir_all(&sidecars_root)
         .map_err(|e| local("create ~/.cozy/sidecars", e))?;
-    let lock = platform::lock::LockFile::new(sidecars_root.join(".install.lock"))
-        .lock(platform::lock::Kind::Exclusive)
-        .map_err(|e| local("lock ~/.cozy/sidecars", io::Error::from(e)))?;
+    let lock = lock_sidecars(home)?;
     // If a prior activation was interrupted mid-swap (SIGKILL / power loss), roll it back
     // cleanly before staging the next generation.
     recover_interrupted_activation(home);

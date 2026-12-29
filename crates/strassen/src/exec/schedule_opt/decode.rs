@@ -354,6 +354,7 @@ pub struct FusedGdnDecayBetaPlan {
     pub rows: usize,
     pub num_v_heads: usize,
     pub act_dtype: DType,
+    pub out_dtype: DType,
     pub required_f32_attn_bytes: u64,
     pub requires_direct_inputs: Vec<ValId>,
     pub depends_on_sibling_ops: Vec<usize>,
@@ -738,9 +739,10 @@ pub fn estimate_full_resident_decode_scratch(
     }))
 }
 
-/// The same before there is a schedule, for the plan's reservation. Zero on the CPU, which merges nothing.
+/// The same before there is a schedule, for the plan's reservation. Zero where nothing is merged: on the CPU, and for a text
+/// that's read once.
 pub fn full_resident_decode_scratch(graph: &OpGraph, arena: &ArenaLayout) -> DecodeScratchPlan {
-    if arena.target == ExecTarget::CpuRef {
+    if arena.target == ExecTarget::CpuRef || graph.reads_once() {
         return DecodeScratchPlan::default();
     }
     decode_scratch(graph, graph.nodes.iter().zip(&arena.kernel_choices).map(|(node, choice)| (node, choice.kernel_id.as_str())))
@@ -2209,16 +2211,57 @@ pub(super) fn plan_analyzed_fusions(
     }
 
     // Pass F_GDN_DECAY: Fuse HF `GdnDecayGate` OR GGUF `WeightConst(dt) + Add + Softplus +
-    // WeightConst(ssm_a) + Mul` together with sibling `Sigmoid(beta_raw)`.
+    // WeightConst(ssm_a) + Mul` together with sibling `Sigmoid(beta_raw)`, unwrapping optional
+    // F32 upcasts (`Cast { target: F32 }`) on `alpha` / `beta_raw` while preserving F32 outputs.
     if f32_attn_cap > 0 {
+        let unwrap_f32_cast = |val: ValId,
+                               sl_raw: ArenaSlice,
+                               expected_consumer: usize,
+                               skip: &BTreeSet<usize>|
+         -> (ValId, ArenaSlice, Option<usize>) {
+            let root = origin_of(val);
+            let Some(&op_c) = producer.get(&root) else {
+                return (val, sl_raw, None);
+            };
+            if !in_range(op_c)
+                || skip.contains(&op_c)
+                || is_graph_output_with_aliases(root)
+                || active_consumers_of(root, skip) != [expected_consumer]
+            {
+                return (val, sl_raw, None);
+            }
+            let Some((nc, _, insc, _, _)) = get_compute(op_c) else {
+                return (val, sl_raw, None);
+            };
+            if matches!(nc.op, OpKind::Cast { target: DType::F32 }) {
+                let (src_v, src_sl) = insc[0];
+                if graph.value_desc(src_v).is_some_and(|d| {
+                    matches!(d.dtype, DType::Bf16 | DType::Fp16)
+                }) {
+                    return (src_v, src_sl, Some(op_c));
+                }
+            }
+            (val, sl_raw, None)
+        };
+
         let find_sibling_beta = |alpha_val: ValId,
                                  anchor_op: usize,
                                  alpha_shape: &[usize],
                                  alpha_dtype: DType,
+                                 out_dtype: DType,
                                  ignored_ops: &[usize],
                                  opt_ref: &DecodeFusionPlan,
                                  all_skip_ref: &BTreeSet<usize>|
-         -> Option<(usize, ValId, ArenaSlice, ValId, ArenaSlice, Option<ValId>, Option<usize>)> {
+         -> Option<(
+            usize,
+            Option<usize>,
+            ValId,
+            ArenaSlice,
+            ValId,
+            ArenaSlice,
+            Option<ValId>,
+            Option<usize>,
+        )> {
             let alpha_prod = producer.get(&origin_of(alpha_val)).copied().unwrap_or(start_op);
             let search_start = alpha_prod.saturating_add(1).max(start_op);
             for cand in (search_start..anchor_op).rev() {
@@ -2231,7 +2274,8 @@ pub(super) fn plan_analyzed_fusions(
                 if !matches!(nc.op, OpKind::Elementwise(ElementwiseOp::Sigmoid)) {
                     continue;
                 }
-                let (b_in, b_in_sl_raw) = insc[0];
+                let (b_in, b_in_sl_raw, op_b_cast) =
+                    unwrap_f32_cast(insc[0].0, insc[0].1, cand, all_skip_ref);
                 let (b_out, b_out_sl_raw) = outsc[0];
                 if is_graph_output_with_aliases(b_out) {
                     continue;
@@ -2239,7 +2283,10 @@ pub(super) fn plan_analyzed_fusions(
                 let Some(bd) = graph.value_desc(b_in) else {
                     continue;
                 };
-                if bd.shape != alpha_shape || bd.dtype != alpha_dtype {
+                let Some(bod) = graph.value_desc(b_out) else {
+                    continue;
+                };
+                if bd.shape != alpha_shape || bd.dtype != alpha_dtype || bod.dtype != out_dtype {
                     continue;
                 }
                 let b_cs = active_consumers_of(b_out, all_skip_ref);
@@ -2252,9 +2299,10 @@ pub(super) fn plan_analyzed_fusions(
                 let mut req_dir: Option<ValId> = None;
                 let mut dep_sib: Option<usize> = None;
                 let mut safe = true;
+                let first_read = op_b_cast.unwrap_or(cand);
                 let until = anchor_op + usize::from(alpha_dtype == DType::F32);
-                for mid in (cand + 1)..until {
-                    if base.skip_ops.contains(&mid) || ignored_ops.contains(&mid) {
+                for mid in (first_read + 1)..until {
+                    if mid == cand || base.skip_ops.contains(&mid) || ignored_ops.contains(&mid) {
                         continue;
                     }
                     if opt_ref.fused_sibling_linear.contains_key(&mid)
@@ -2273,13 +2321,22 @@ pub(super) fn plan_analyzed_fusions(
                             break;
                         }
                     }
-                    if slice_overlaps_op_writes(b_out_sl, mid, &base.skip_ops) {
+                    if mid > cand && slice_overlaps_op_writes(b_out_sl, mid, &base.skip_ops) {
                         safe = false;
                         break;
                     }
                 }
                 if safe {
-                    return Some((cand, b_in, b_in_sl, b_out, b_out_sl, req_dir, dep_sib));
+                    return Some((
+                        cand,
+                        op_b_cast,
+                        b_in,
+                        b_in_sl,
+                        b_out,
+                        b_out_sl,
+                        req_dir,
+                        dep_sib,
+                    ));
                 }
             }
             None
@@ -2336,9 +2393,13 @@ pub(super) fn plan_analyzed_fusions(
                     a_log,
                     dt_bias,
                 } => {
-                    let (alpha_val, alpha_sl_raw) = ins[0];
+                    let (alpha_val, alpha_sl_raw, op_alpha_cast) =
+                        unwrap_f32_cast(ins[0].0, ins[0].1, idx, &all_skip_ops);
                     let (gate_out_val, gate_out_sl_raw) = outs[0];
                     let Some(ad) = graph.value_desc(alpha_val) else {
+                        continue;
+                    };
+                    let Some(gd) = graph.value_desc(gate_out_val) else {
                         continue;
                     };
                     let Ok(numel) = ad.numel() else { continue };
@@ -2361,37 +2422,93 @@ pub(super) fn plan_analyzed_fusions(
                         .get(&gate_out_val)
                         .copied()
                         .unwrap_or(gate_out_sl_raw);
+                    let mut skipped_ops = Vec::new();
+                    let mut requires_direct_inputs = Vec::new();
+                    let mut depends_on_sibling_ops = Vec::new();
+                    let mut decay_internal = Vec::new();
+                    if let Some(oc) = op_alpha_cast {
+                        decay_internal.push(oc);
+                        let alpha_sib_owner =
+                            sib_owner_of_origin.get(&origin_of(alpha_val)).copied();
+                        let mut alpha_ok = true;
+                        let until = idx + usize::from(ad.dtype == DType::F32);
+                        for mid in (oc + 1)..until {
+                            if base.skip_ops.contains(&mid) {
+                                continue;
+                            }
+                            if opt.fused_sibling_linear.contains_key(&mid)
+                                || opt.fused_ggml_swiglu.contains_key(&mid)
+                            {
+                                alpha_ok = false;
+                                break;
+                            }
+                            if slice_overlaps_op_writes(alpha_sl, mid, &base.skip_ops) {
+                                if let Some(sop) = alpha_sib_owner {
+                                    if !depends_on_sibling_ops.contains(&sop) {
+                                        depends_on_sibling_ops.push(sop);
+                                    }
+                                } else if graph_inputs.contains(&alpha_val) {
+                                    if !requires_direct_inputs.contains(&alpha_val) {
+                                        requires_direct_inputs.push(alpha_val);
+                                    }
+                                } else {
+                                    alpha_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !alpha_ok {
+                            continue;
+                        }
+                    }
                     let beta_hit = find_sibling_beta(
                         alpha_val,
                         idx,
                         &ad.shape,
                         ad.dtype,
-                        &[],
+                        gd.dtype,
+                        &decay_internal,
                         &opt,
                         &all_skip_ops,
                     );
                     if beta_hit.is_none() && rows != 1 {
                         continue;
                     }
-                    let mut skipped_ops = Vec::new();
-                    let mut requires_direct_inputs = Vec::new();
-                    let mut depends_on_sibling_ops = Vec::new();
+                    if let Some(oc) = op_alpha_cast {
+                        if !base.skip_ops.contains(&oc) {
+                            skipped_ops.push(oc);
+                        }
+                        record_decode_skip(&mut opt, &mut all_skip_ops, oc);
+                    }
                     let (beta_in_val, beta_in_slice, beta_out_val, beta_out_slice) =
-                        if let Some((op_b, bi, bisl, bo, bosl, req_dir, dep_sib)) = beta_hit {
+                        if let Some((op_b, op_bc, bi, bisl, bo, bosl, req_dir, dep_sib)) = beta_hit
+                        {
                             if !base.skip_ops.contains(&op_b) {
                                 skipped_ops.push(op_b);
                             }
                             record_decode_skip(&mut opt, &mut all_skip_ops, op_b);
-                            if let Some(dv) = req_dir {
+                            if let Some(obc) = op_bc {
+                                if !base.skip_ops.contains(&obc) {
+                                    skipped_ops.push(obc);
+                                }
+                                record_decode_skip(&mut opt, &mut all_skip_ops, obc);
+                            }
+                            if let Some(dv) = req_dir
+                                && !requires_direct_inputs.contains(&dv)
+                            {
                                 requires_direct_inputs.push(dv);
                             }
-                            if let Some(sop) = dep_sib {
+                            if let Some(sop) = dep_sib
+                                && !depends_on_sibling_ops.contains(&sop)
+                            {
                                 depends_on_sibling_ops.push(sop);
                             }
                             (Some(bi), Some(bisl), Some(bo), Some(bosl))
                         } else {
                             (None, None, None, None)
                         };
+                    skipped_ops.sort_unstable();
+                    skipped_ops.dedup();
                     opt.fused_gdn_decay_beta.insert(
                         idx,
                         FusedGdnDecayBetaPlan {
@@ -2412,6 +2529,7 @@ pub(super) fn plan_analyzed_fusions(
                             rows,
                             num_v_heads: *num_v_heads,
                             act_dtype: ad.dtype,
+                            out_dtype: gd.dtype,
                             required_f32_attn_bytes: req_attn,
                             requires_direct_inputs,
                             depends_on_sibling_ops,
@@ -2469,7 +2587,7 @@ pub(super) fn plan_analyzed_fusions(
                     {
                         continue;
                     }
-                    let (alpha_val, alpha_sl_raw, dt_w, op_dtw, op_dtexp) =
+                    let (alpha_val_raw, alpha_sl_raw, dt_w, op_dtw, op_dtexp) =
                         if let Some((w, ow, oe)) =
                             unwrap_weight_const(ins_add[1].0, op_add, &all_skip_ops)
                         {
@@ -2481,6 +2599,8 @@ pub(super) fn plan_analyzed_fusions(
                         } else {
                             continue;
                         };
+                    let (alpha_val, alpha_sl_raw, op_alpha_cast) =
+                        unwrap_f32_cast(alpha_val_raw, alpha_sl_raw, op_add, &all_skip_ops);
                     if !matches!(
                         dt_w.encoding,
                         WeightEncoding::F32 | WeightEncoding::F16 | WeightEncoding::Bf16
@@ -2488,6 +2608,10 @@ pub(super) fn plan_analyzed_fusions(
                         continue;
                     }
                     let Some(ad) = graph.value_desc(alpha_val) else {
+                        continue;
+                    };
+                    let gate_out_val = outs[0].0;
+                    let Some(gd) = graph.value_desc(gate_out_val) else {
                         continue;
                     };
                     let Some(&hv) = ad.shape.last() else {
@@ -2516,7 +2640,6 @@ pub(super) fn plan_analyzed_fusions(
                         .get(&alpha_val)
                         .copied()
                         .unwrap_or(alpha_sl_raw);
-                    let gate_out_val = outs[0].0;
                     let gate_out_sl = base
                         .alias_slice
                         .get(&gate_out_val)
@@ -2524,6 +2647,9 @@ pub(super) fn plan_analyzed_fusions(
                         .unwrap_or(outs[0].1);
                     let alpha_sib_owner = sib_owner_of_origin.get(&origin_of(alpha_val)).copied();
                     let mut decay_internal = vec![op_add, op_sp, op_aw, op_dtw];
+                    if let Some(oc) = op_alpha_cast {
+                        decay_internal.push(oc);
+                    }
                     if let Some(oe) = op_aexp {
                         decay_internal.push(oe);
                     }
@@ -2533,10 +2659,17 @@ pub(super) fn plan_analyzed_fusions(
                     let mut depends_on_sibling_ops: Vec<usize> = Vec::new();
                     let mut requires_direct_inputs: Vec<ValId> = Vec::new();
                     let mut alpha_ok = true;
+                    let first_alpha_read = op_alpha_cast.unwrap_or(op_add);
                     let until = idx + usize::from(ad.dtype == DType::F32);
-                    for mid in (op_add + 1)..until {
+                    for mid in (first_alpha_read + 1)..until {
                         if decay_internal.contains(&mid) || base.skip_ops.contains(&mid) {
                             continue;
+                        }
+                        if opt.fused_sibling_linear.contains_key(&mid)
+                            || opt.fused_ggml_swiglu.contains_key(&mid)
+                        {
+                            alpha_ok = false;
+                            break;
                         }
                         if slice_overlaps_op_writes(alpha_sl, mid, &base.skip_ops) {
                             if let Some(sop) = alpha_sib_owner {
@@ -2561,11 +2694,15 @@ pub(super) fn plan_analyzed_fusions(
                         idx,
                         &ad.shape,
                         ad.dtype,
+                        gd.dtype,
                         &decay_internal,
                         &opt,
                         &all_skip_ops,
                     );
                     let mut to_skip: Vec<usize> = vec![op_add, op_sp];
+                    if let Some(oc) = op_alpha_cast {
+                        to_skip.push(oc);
+                    }
                     if let Some(oe) = op_aexp {
                         to_skip.push(oe);
                     }
@@ -2573,8 +2710,12 @@ pub(super) fn plan_analyzed_fusions(
                         to_skip.push(oe);
                     }
                     let (beta_in_val, beta_in_slice, beta_out_val, beta_out_slice) =
-                        if let Some((op_b, bi, bisl, bo, bosl, req_dir, dep_sib)) = beta_hit {
+                        if let Some((op_b, op_bc, bi, bisl, bo, bosl, req_dir, dep_sib)) = beta_hit
+                        {
                             to_skip.push(op_b);
+                            if let Some(obc) = op_bc {
+                                to_skip.push(obc);
+                            }
                             if let Some(dv) = req_dir
                                 && !requires_direct_inputs.contains(&dv)
                             {
@@ -2631,6 +2772,7 @@ pub(super) fn plan_analyzed_fusions(
                             rows,
                             num_v_heads: hv,
                             act_dtype: ad.dtype,
+                            out_dtype: gd.dtype,
                             required_f32_attn_bytes: req_attn,
                             requires_direct_inputs,
                             depends_on_sibling_ops,
@@ -3278,7 +3420,26 @@ pub(super) fn plan_analyzed_fusions(
                 else {
                     return None;
                 };
-                Some((op_rms, op_sc, ins_rms[0].0, sc_root, eps.to_f32(), r_mid))
+                let mut extra_skips = r_mid;
+                let mut rms_src = ins_rms[0].0;
+                let (cast_root, r_pre, _) = unwrap_back_reshapes(rms_src, &all_skip_ops);
+                let cast_cons = r_pre.last().copied().unwrap_or(op_rms);
+                if let Some(&op_cast) = producer.get(&cast_root)
+                    && in_range(op_cast)
+                    && !all_skip_ops.contains(&op_cast)
+                    && !is_graph_output_with_aliases(cast_root)
+                    && active_consumers_of(cast_root, &all_skip_ops) == [cast_cons]
+                    && let Some((nc, _, insc, _, _)) = get_compute(op_cast)
+                    && matches!(nc.op, OpKind::Cast { target: DType::F32 })
+                    && graph
+                        .value_desc(insc[0].0)
+                        .is_some_and(|d| matches!(d.dtype, DType::Bf16 | DType::Fp16))
+                {
+                    extra_skips.extend_from_slice(&r_pre);
+                    extra_skips.push(op_cast);
+                    rms_src = insc[0].0;
+                }
+                Some((op_rms, op_sc, rms_src, sc_root, eps.to_f32(), extra_skips))
             };
             let (
                 Some((op_q_rms, op_q_sc, q_heads_in, q_norm_root, eps_q, r_q_mid)),

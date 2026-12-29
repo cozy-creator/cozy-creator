@@ -5,7 +5,6 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tensorfs::store::Checkpoint;
@@ -28,6 +27,10 @@ pub const VARIANT_NAME_RESOURCE_KEY: &str = "variant_name";
 /// (`BTreeMap<String, (String, String)>`: `slot_name -> (code, reason)`).
 pub const INVOKE_UNBOUND_RESOURCE_KEY: &str = "invoke_unbound";
 
+/// Host-attached resource key storing how strongly the request wants the LoRAs in its raw checkpoint slots
+/// (`BTreeMap<String, f64>`: `slot_name -> strength`). One it says nothing of isn't there.
+pub const INVOKE_STRENGTHS_RESOURCE_KEY: &str = "invoke_strengths";
+
 /// Host-attached resource key storing the active quantization policy (`strassen::adapter::QuantPolicy`).
 pub const QUANT_POLICY_RESOURCE_KEY: &str = "quant_policy";
 
@@ -37,8 +40,16 @@ pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
 /// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
 pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
 
+/// Host-attached resource key of the LoRAs merged into this run's weights, the caller's among them (`LoraSet`).
+pub const LORAS_RESOURCE_KEY: &str = "loras";
+
 /// Host-attached resource key storing the optional request-scoped scratch working directory (`PathBuf`).
-pub const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
+pub(crate) const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
+
+/// Host-attached resource key storing `Vec<usize>` of DiT block indices whose Q/K RMSNorm gains
+/// carry outlier channels and must run lossless exact attention even when default `Int8Mma` is
+/// active (`qwen-image-2`, `ideogram-4-6`, etc.).
+pub const OUTLIER_QK_LAYERS_RESOURCE_KEY: &str = "strassen_model.outlier_qk_layers";
 
 /// One active bound adapter/overlay checkpoint passed from the host into a package run.
 #[derive(Clone)]
@@ -56,34 +67,12 @@ impl std::fmt::Debug for AdapterCheckpointSlot {
     }
 }
 
-/// One resolved runtime LoRA slot loaded by the host with its source checkpoint and [`LoraSet`],
-/// for slot-aware adapter hot-swaps.
-#[derive(Clone)]
-pub struct LoadedAdapterSlot {
-    pub slot_name: String,
-    pub checkpoint: Arc<Checkpoint>,
-    pub strength: f32,
-    pub loras: Arc<strassen::adapter::LoraSet>,
-}
-
-impl std::fmt::Debug for LoadedAdapterSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoadedAdapterSlot")
-            .field("slot_name", &self.slot_name)
-            .field("sha256", &self.checkpoint.id().sha256)
-            .field("strength", &self.strength)
-            .field("adapter_count", &self.loras.len())
-            .finish()
-    }
-}
-
 /// One bound model weight slot (e.g., `"transformer"`, `"vae"`, `"text_encoder"`).
 #[derive(Clone)]
 pub struct BoundWeightSlot {
     pub name: String,
     pub checkpoint: Option<Arc<Checkpoint>>,
     pub component: Option<String>,
-    pub path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for BoundWeightSlot {
@@ -92,7 +81,6 @@ impl std::fmt::Debug for BoundWeightSlot {
             .field("name", &self.name)
             .field("has_checkpoint", &self.checkpoint.is_some())
             .field("component", &self.component)
-            .field("path", &self.path)
             .finish()
     }
 }
@@ -154,7 +142,6 @@ impl WeightSlots {
             name,
             checkpoint: None,
             component: None,
-            path: None,
         });
         entry.checkpoint = Some(checkpoint);
         if component.is_some() {
@@ -198,19 +185,6 @@ impl WeightSlots {
         weights.insert_checkpoint("transformer", checkpoint, Some("transformer".into()));
         weights.insert_resource(QUANT_POLICY_RESOURCE_KEY, Arc::new(policy));
         weights
-    }
-
-    /// Attach a checkpoint path placeholder (useful for offline tests or lazy slots).
-    pub fn insert_path(&mut self, slot_name: impl Into<String>, path: PathBuf) -> &mut Self {
-        let name = slot_name.into();
-        let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
-            name,
-            checkpoint: None,
-            component: None,
-            path: None,
-        });
-        entry.path = Some(path);
-        self
     }
 
     /// Attach a host-managed shared sub-model resource (e.g. a tokenizer).
@@ -266,11 +240,6 @@ impl WeightSlots {
         self.slots
             .get(slot_name)
             .and_then(|s| s.component.as_deref())
-    }
-
-    /// Look up an attached filesystem path for `slot_name`, if recorded.
-    pub fn path(&self, slot_name: &str) -> Option<&Path> {
-        self.slots.get(slot_name).and_then(|s| s.path.as_deref())
     }
 
     /// Sorted list of all bound slot names.
@@ -336,46 +305,30 @@ impl WeightSlots {
     }
 }
 
-use strassen::internal::tokenizer::Tokenizer;
-
-/// Prefer a compatible shared resource, then a tokenizer embedded beside the
-/// component weights, then the other components in checkpoint order.
-pub fn load_checkpoint_tokenizer(
-    checkpoint: &Checkpoint,
-    weights: &WeightSlots,
-    preferred_component: &str,
-    required_token: Option<&str>,
-) -> Result<Arc<Tokenizer>> {
-    let compatible = |tok: &Tokenizer| required_token.is_none_or(|s| tok.token_to_id(s).is_some());
-    if let Some(tokenizer) = weights.resource::<Tokenizer>("tokenizer")
-        && compatible(&tokenizer)
-    {
-        return Ok(tokenizer);
+/// Validate a `cozytensors/2` [`tensorfs::format::Header`]'s `arch` tag for `component_name`
+/// (refusing legacy `cozytensors/1` headers loudly with `V2_REQUIRED_ERROR`) and parse its
+/// component config via `parse`.
+pub fn component_config_of_arch<T>(
+    header: &tensorfs::format::Header,
+    component_name: &str,
+    expected_arch: &str,
+    parse: impl FnOnce(&tensorfs::format::Component) -> strassen::Result<T>,
+) -> strassen::Result<T> {
+    if !header.is_v2() {
+        return Err(strassen::Error::Weights(
+            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        ));
     }
-    let preferred = checkpoint.header().component(preferred_component);
-    for comp in preferred.into_iter().chain(
-        checkpoint
-            .components()
-            .iter()
-            .filter(|c| c.name != preferred_component),
-    ) {
-        for asset in comp.assets.keys() {
-            if (asset == "tokenizer.json" || asset.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset)
-            {
-                match Tokenizer::from_json_bytes(&bytes) {
-                    Ok(tokenizer) if compatible(&tokenizer) => return Ok(Arc::new(tokenizer)),
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(component = %comp.name, %asset, "tokenizer refused: {e}")
-                    }
-                }
-            }
-        }
+    let arch = header.component_arch(component_name);
+    if arch != Some(expected_arch) {
+        return Err(strassen::Error::Config(format!(
+            "component {component_name:?}: expected arch {expected_arch:?}, found {arch:?}"
+        )));
     }
-    Err(ModelError::Weights(format!(
-        "no compatible tokenizer.json for {preferred_component} (required token {required_token:?})"
-    )))
+    let comp = header.component(component_name).ok_or_else(|| {
+        strassen::Error::Weights(format!("missing component {component_name:?}"))
+    })?;
+    parse(comp)
 }
 
 /// Prefetch only the TensorFS selections listed in `needs` (skipping excluded chunks)
@@ -527,6 +480,33 @@ pub fn serialize_component_tensors_to_safetensors(
     Ok(out)
 }
 
+/// Deserialize and validate a typed `cozytensors/2` component config from `component.config`,
+/// refusing empty (legacy v1) configs loudly with [`tensorfs::format::V2_REQUIRED_ERROR`].
+pub fn parse_v2_component_config<C>(
+    component: &tensorfs::format::Component,
+    validate: impl FnOnce(&mut C) -> strassen::Result<()>,
+) -> strassen::Result<C>
+where
+    C: serde::de::DeserializeOwned,
+{
+    if component.config.is_empty() {
+        return Err(strassen::Error::Config(format!(
+            "component '{}' has empty config; {}",
+            component.name,
+            tensorfs::format::V2_REQUIRED_ERROR
+        )));
+    }
+    let mut cfg: C = component.config_as().map_err(|e| {
+        strassen::Error::Config(format!(
+            "parse {} from cozytensors/2 component '{}': {e}",
+            std::any::type_name::<C>(),
+            component.name
+        ))
+    })?;
+    validate(&mut cfg)?;
+    Ok(cfg)
+}
+
 /// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in bounded parallel
 /// `read_targets_host` batches and insert them into `store` under `slot` converted to each
 /// tensor's requested target dtype (`F32`, `F16`, or `BF16`).
@@ -612,45 +592,237 @@ pub fn align_checkpoint_tensors_on_store(
     Ok(total)
 }
 
-/// Default maximum number of host-backed encoded latents retained by [`HostLatentMemo`].
-pub const HOST_LATENT_MEMO_MAX_ENTRIES: usize = 128;
-/// Default maximum host-RAM footprint (512 MiB; 0 bytes GPU VRAM) for [`HostLatentMemo`].
-pub const HOST_LATENT_MEMO_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Permute a 5D channels-last Conv3d weight `[C_out, kT, kH, kW, C_in]` (as stored by TensorFS
+/// `int8.convrot` conv checkpoints) into channels-first `[C_out, C_in, kT, kH, kW]` for `ops.conv3d`.
+pub(crate) fn permute_5d_conv3d_cl_to_cf(
+    bytes: Vec<u8>,
+    src_shape: [usize; 5],
+    elem_bytes: usize,
+) -> (Vec<usize>, Vec<u8>) {
+    let [c_out, kt, kh, kw, c_in] = src_shape;
+    let dst_shape = vec![c_out, c_in, kt, kh, kw];
+    let k_prod = kt * kh * kw;
+    if c_out == 0 || c_in <= 1 || k_prod <= 1 || elem_bytes == 0 {
+        return (dst_shape, bytes);
+    }
+    let expected = c_out * c_in * k_prod * elem_bytes;
+    if bytes.len() != expected {
+        return (dst_shape, bytes);
+    }
+    let mut out = vec![0u8; expected];
+    let slice_elems = c_in * k_prod;
+    for o in 0..c_out {
+        let o_base = o * slice_elems;
+        for k in 0..k_prod {
+            let src_k = o_base + k * c_in;
+            for i in 0..c_in {
+                let src_off = (src_k + i) * elem_bytes;
+                let dst_off = (o_base + i * k_prod + k) * elem_bytes;
+                out[dst_off..dst_off + elem_bytes]
+                    .copy_from_slice(&bytes[src_off..src_off + elem_bytes]);
+            }
+        }
+    }
+    (dst_shape, out)
+}
 
-#[derive(Debug, Clone)]
+/// Returns `true` when an encoded 5D Conv3d tensor shape `[C_out, kT, kH, kW, C_in]` is stored
+/// channels-last and needs permutation to channels-first `[C_out, C_in, kT, kH, kW]`.
+#[inline]
+pub(crate) fn should_permute_5d_conv3d_cl_to_cf(shape: &[u64], expected_in_ch: usize) -> bool {
+    shape.len() == 5
+        && (shape[4] as usize) == expected_in_ch
+        && matches!((shape[1], shape[2], shape[3]), (1, 1, 1) | (3, 3, 3))
+}
+
+/// Mount `comp_name` from `checkpoint` onto `store` under `slot`, handling non-2D `Body::Encoded`
+/// tensors (such as 5D `int8.convrot` Conv3d weights) by decoding them in parallel via
+/// `checkpoint.read` and permuting channels-last `[C_out, kT, kH, kW, C_in]` weights into
+/// channels-first `[C_out, C_in, kT, kH, kW]` whenever `expected_conv3d_in_ch(key)` matches.
+pub fn mount_encoded_conv3d_on_store(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    comp_name: &str,
+    expected_conv3d_in_ch: impl Fn(&str) -> Option<usize> + Sync,
+) -> strassen::Result<usize> {
+    use std::collections::HashSet;
+    use strassen::author::CheckpointMount;
+    use strassen::exec::WeightEncoding;
+
+    let comp = checkpoint
+        .component(comp_name)
+        .map_err(|e| strassen::Error::Weights(format!("missing `{comp_name}` component: {e}")))?;
+
+    let encoded_non_2d: HashSet<String> = comp
+        .tensors
+        .iter()
+        .filter(|t| {
+            matches!(t.body, tensorfs::format::Body::Encoded { .. }) && t.shape.len() != 2
+        })
+        .map(|t| t.key.clone())
+        .collect();
+
+    if encoded_non_2d.is_empty() {
+        store
+            .mount_checkpoint(slot, checkpoint, comp_name)
+            .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+        return Ok(0);
+    }
+
+    let skip = encoded_non_2d.clone();
+    let mount = CheckpointMount::new(slot, Arc::clone(&checkpoint), comp_name)
+        .with_key_filter(move |k| !skip.contains(k));
+    store
+        .mount(mount)
+        .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+
+    let to_decode: Vec<&tensorfs::format::Tensor> = comp
+        .tensors
+        .iter()
+        .filter(|t| encoded_non_2d.contains(&t.key))
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(to_decode.len().max(1));
+    let chunk_size = to_decode.len().div_ceil(workers);
+    let ck_ref = checkpoint.as_ref();
+    let exp_fn = &expected_conv3d_in_ch;
+    let decoded: Vec<(String, Vec<usize>, WeightEncoding, Vec<u8>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in to_decode.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> strassen::Result<Vec<_>> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for t in chunk {
+                        let bytes = ck_ref.read(comp_name, &t.key).map_err(|e| {
+                            strassen::Error::Weights(format!(
+                                "decode encoded {comp_name}.{}: {e}",
+                                t.key
+                            ))
+                        })?;
+                        let (enc, elem_bytes) = match t.dtype.name() {
+                            "BF16" => (WeightEncoding::Bf16, 2usize),
+                            "F16" => (WeightEncoding::F16, 2usize),
+                            "F32" => (WeightEncoding::F32, 4usize),
+                            other => {
+                                return Err(strassen::Error::Weights(format!(
+                                    "unsupported decoded dtype {other} for {comp_name}.{}",
+                                    t.key
+                                )));
+                            }
+                        };
+                        let (shape, bytes) = if let Some(in_ch) = exp_fn(&t.key)
+                            && should_permute_5d_conv3d_cl_to_cf(&t.shape, in_ch)
+                        {
+                            permute_5d_conv3d_cl_to_cf(
+                                bytes,
+                                [
+                                    t.shape[0] as usize,
+                                    t.shape[1] as usize,
+                                    t.shape[2] as usize,
+                                    t.shape[3] as usize,
+                                    t.shape[4] as usize,
+                                ],
+                                elem_bytes,
+                            )
+                        } else {
+                            (t.shape.iter().map(|&d| d as usize).collect(), bytes)
+                        };
+                        out.push((t.key.clone(), shape, enc, bytes));
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut all = Vec::with_capacity(to_decode.len());
+            for h in handles {
+                let part = h.join().map_err(|_| {
+                    strassen::Error::Weights("encoded Conv3d decode worker panicked".into())
+                })??;
+                all.extend(part);
+            }
+            Ok::<_, strassen::Error>(all)
+        })?;
+    let count = decoded.len();
+    for (key, shape, enc, bytes) in decoded {
+        store
+            .insert_bytes(slot, &key, shape, enc, bytes)
+            .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+    }
+    Ok(count)
+}
+
+/// Default maximum number of host-backed encoded latents retained by [`HostLatentMemo`].
+pub(crate) const HOST_LATENT_MEMO_MAX_ENTRIES: usize = 128;
+/// Default maximum host-RAM footprint (512 MiB; 0 bytes GPU VRAM) for [`HostLatentMemo`].
+pub(crate) const HOST_LATENT_MEMO_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug)]
 struct HostLatentMemoEntry<S> {
     shape: S,
     data: Vec<f32>,
     last_used: u64,
+    _charge: varena::PinnedHostReservation,
 }
 
-/// Bounded host-RAM LRU cache of normalized visual/condition latents holding **0 bytes GPU VRAM**.
+/// Bounded host-RAM LRU cache of normalized visual/condition latents holding **0 bytes GPU VRAM**
+/// and accounting retained host buffers against [`varena::PinnedHostBudget`].
 #[derive(Debug)]
 pub struct HostLatentMemo<K, S> {
     entries: HashMap<K, HostLatentMemoEntry<S>>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    host_budget: Arc<varena::PinnedHostBudget>,
+    use_live_host_admission: bool,
     clock: u64,
     hits: u64,
     misses: u64,
 }
 
 impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
+    /// Create a bounded cache backed by an isolated [`varena::PinnedHostBudget`] capped at
+    /// `max_bytes` (never racing on the process-wide budget in unit tests).
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self::with_host_budget(
+            max_entries,
+            max_bytes,
+            varena::PinnedHostBudget::with_limit(max_bytes),
+            false,
+        )
+    }
+
+    /// Create a bounded cache bound to the process-wide [`varena::global_pinned_host_budget`]
+    /// with live host-RAM admission (`try_reserve_live`).
+    pub fn default_bounded() -> Self {
+        Self::with_host_budget(
+            HOST_LATENT_MEMO_MAX_ENTRIES,
+            HOST_LATENT_MEMO_MAX_BYTES,
+            Arc::clone(varena::global_pinned_host_budget()),
+            true,
+        )
+    }
+
+    /// Create a bounded cache charging retained entries against an explicit [`varena::PinnedHostBudget`].
+    pub fn with_host_budget(
+        max_entries: usize,
+        max_bytes: usize,
+        host_budget: Arc<varena::PinnedHostBudget>,
+        use_live_host_admission: bool,
+    ) -> Self {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
             max_entries,
             max_bytes,
+            host_budget,
+            use_live_host_admission,
             clock: 0,
             hits: 0,
             misses: 0,
         }
-    }
-
-    pub fn default_bounded() -> Self {
-        Self::new(HOST_LATENT_MEMO_MAX_ENTRIES, HOST_LATENT_MEMO_MAX_BYTES)
     }
 
     pub fn len(&self) -> usize {
@@ -692,6 +864,30 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
         }
     }
 
+    fn evict_lru(&mut self) -> bool {
+        let Some(lru_key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if let Some(evicted) = self.entries.remove(&lru_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted._charge.bytes());
+            return true;
+        }
+        false
+    }
+
+    fn try_reserve_host(&self, bytes: usize) -> Option<varena::PinnedHostReservation> {
+        if self.use_live_host_admission {
+            self.host_budget.try_reserve_live(bytes)
+        } else {
+            self.host_budget.try_reserve(bytes)
+        }
+    }
+
     pub fn insert(&mut self, key: K, shape: S, data: Vec<f32>) {
         if self.max_entries == 0 || self.max_bytes == 0 {
             return;
@@ -699,36 +895,31 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
         if data.iter().any(|v| !v.is_finite()) {
             return;
         }
-        let entry_bytes = data.len().saturating_mul(std::mem::size_of::<f32>());
+        let Some(entry_bytes) = data.len().checked_mul(std::mem::size_of::<f32>()) else {
+            return;
+        };
         if entry_bytes > self.max_bytes {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old.data.len().saturating_mul(std::mem::size_of::<f32>()));
+            self.total_bytes = self.total_bytes.saturating_sub(old._charge.bytes());
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
                 || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
         {
-            let Some(lru_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-            else {
+            if !self.evict_lru() {
                 break;
-            };
-            if let Some(evicted) = self.entries.remove(&lru_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(
-                    evicted
-                        .data
-                        .len()
-                        .saturating_mul(std::mem::size_of::<f32>()),
-                );
             }
         }
+        let charge = loop {
+            if let Some(res) = self.try_reserve_host(entry_bytes) {
+                break res;
+            }
+            if !self.evict_lru() {
+                return;
+            }
+        };
         self.clock = self.clock.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
@@ -737,9 +928,76 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
                 shape,
                 data,
                 last_used: self.clock,
+                _charge: charge,
             },
         );
     }
+
+    /// Lock-disciplined cache lookup + unlocked async encode + duplicate-recheck publish.
+    ///
+    /// Never holds `memo` across `encode().await` and never caches errors or cancellations.
+    pub async fn get_or_encode<E, F>(
+        memo: &Mutex<Self>,
+        key: K,
+        encode: F,
+    ) -> std::result::Result<(S, Vec<f32>), E>
+    where
+        F: AsyncFnOnce() -> std::result::Result<(S, Vec<f32>), E>,
+    {
+        let cached = {
+            memo.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+        };
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        let (shape, latents) = encode().await?;
+        let mut guard = memo.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get_if_present(&key) {
+            return Ok(hit);
+        }
+        guard.insert(key, shape.clone(), latents.clone());
+        Ok((shape, latents))
+    }
+}
+
+/// Inspect `{prefix}.{i}.{attn_subpath}.{norm}.weight` via
+/// [`strassen::author::CheckpointWeightStore::read_f32`] and
+/// [`strassen::adapter::has_outlier_key_gain`] across `0..num_layers`, returning sorted layer
+/// indices whose Q/K RMSNorm gain carries an outlier channel.
+///
+/// When `always_include_zero` is `true` and `num_layers > 0`, layer `0` is always included
+/// without reading its norm weights.
+pub fn detect_outlier_qk_norm_layers(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    prefix: &str,
+    attn_subpath: &str,
+    num_layers: usize,
+    norm_names: &[&str],
+    always_include_zero: bool,
+) -> Vec<usize> {
+    let mut layers = Vec::new();
+    let start = if always_include_zero && num_layers > 0 {
+        layers.push(0);
+        1
+    } else {
+        0
+    };
+    for i in start..num_layers {
+        let is_outlier = norm_names.iter().any(|norm| {
+            let key = format!("{prefix}.{i}.{attn_subpath}.{norm}.weight");
+            store
+                .read_f32(slot, &key)
+                .ok()
+                .is_some_and(|vals| strassen::adapter::has_outlier_key_gain(&vals))
+        });
+        if is_outlier {
+            layers.push(i);
+        }
+    }
+    layers
 }
 
 #[cfg(test)]
@@ -776,6 +1034,139 @@ mod tests {
         assert_eq!(memo.get(&"a"), Some(([1, 2], vec![1.0, 2.0])));
         assert_eq!(memo.get(&"c"), Some(([1, 2], vec![5.0, 6.0])));
         assert_eq!(memo.stats(), (3, 1));
+    }
+
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Wake, Waker};
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("weights test future yielded Pending"),
+        }
+    }
+
+    #[test]
+    fn host_latent_memo_charges_host_budget_evicts_and_skips_cleanly_on_denial() {
+        let budget = varena::PinnedHostBudget::with_limit(24);
+        let mut memo: HostLatentMemo<&'static str, [usize; 2]> =
+            HostLatentMemo::with_host_budget(8, 24, Arc::clone(&budget), false);
+
+        memo.insert("a", [1, 2], vec![1.0, 2.0]);
+        memo.insert("b", [1, 2], vec![3.0, 4.0]);
+        assert_eq!((memo.len(), memo.total_bytes(), budget.used_bytes()), (2, 16, 16));
+        // Touch `a` so `b` is LRU.
+        assert_eq!(memo.get(&"a"), Some(([1, 2], vec![1.0, 2.0])));
+
+        // External pressure takes 8 B (used = 24/24); inserting 12 B evicts LRU `b` (8 B),
+        // still short (16+12 > 24), then evicts `a` (8 B), and succeeds at 8 + 12 = 20 B.
+        let ext = budget.try_reserve(8).expect("8 B external reserve");
+        assert_eq!(budget.used_bytes(), 24);
+        memo.insert("c", [1, 3], vec![5.0, 6.0, 7.0]);
+        assert_eq!((memo.len(), memo.total_bytes(), budget.used_bytes()), (1, 12, 20));
+        assert_eq!(memo.get(&"c"), Some(([1, 3], vec![5.0, 6.0, 7.0])));
+        assert_eq!(memo.get(&"a"), None);
+
+        // External pressure leaves only 4 B free; inserting 16 B evicts `c` (used drops to 8 B),
+        // retry 8+16 = 24 succeeds; now take another 12 B external so only 12 B remains and
+        // 16 B insert must skip caching gracefully with 0 leaked reservations.
+        let ext2 = budget.try_reserve(4).expect("4 B external reserve");
+        drop(ext);
+        let ext_big = budget.try_reserve(8).expect("8 B external reserve");
+        // External holds ext2 (4) + ext_big (8) = 12 B; memo holds `c` (12 B).
+        assert_eq!(budget.used_bytes(), 24);
+        memo.insert("denied", [1, 4], vec![9.0; 4]);
+        assert!(memo.is_empty());
+        assert_eq!((memo.total_bytes(), budget.used_bytes()), (0, 12));
+
+        // Releasing external reservations restores exact 0 B accounting on drop.
+        drop(ext2);
+        drop(ext_big);
+        memo.insert("ok", [1, 2], vec![1.0, 2.0]);
+        assert_eq!(budget.used_bytes(), 8);
+        drop(memo);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn host_latent_memo_get_or_encode_hits_misses_errors_and_unlocked_recheck() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        let budget = varena::PinnedHostBudget::with_limit(64);
+        let memo: Mutex<HostLatentMemo<&'static str, [usize; 2]>> = Mutex::new(
+            HostLatentMemo::with_host_budget(8, 64, Arc::clone(&budget), false),
+        );
+        let calls = AtomicUsize::new(0);
+
+        // 1. Cold miss encodes once; warm hit skips encode; distinct key encodes again.
+        let first = poll_ready(HostLatentMemo::get_or_encode(&memo, "k1", async || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &'static str>(([1, 2], vec![1.5, 2.5]))
+        }))
+        .unwrap();
+        let warm = poll_ready(HostLatentMemo::get_or_encode(&memo, "k1", async || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &'static str>(([1, 2], vec![99.0, 99.0]))
+        }))
+        .unwrap();
+        let k2 = poll_ready(HostLatentMemo::get_or_encode(&memo, "k2", async || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &'static str>(([1, 2], vec![3.5, 4.5]))
+        }))
+        .unwrap();
+        assert_eq!((calls.load(Ordering::SeqCst), &first, &warm, &k2), (2, &([1, 2], vec![1.5, 2.5]), &([1, 2], vec![1.5, 2.5]), &([1, 2], vec![3.5, 4.5])));
+        assert_eq!(memo.lock().unwrap().stats(), (1, 2));
+        assert_eq!(budget.used_bytes(), 16);
+
+        // 2. Failed encode never publishes or charges host budget.
+        let err = poll_ready(HostLatentMemo::get_or_encode(&memo, "bad", async || {
+            Err::<([usize; 2], Vec<f32>), _>("encode failed")
+        }));
+        assert_eq!(err, Err("encode failed"));
+        assert_eq!(memo.lock().unwrap().get_if_present(&"bad"), None);
+        assert_eq!(budget.used_bytes(), 16);
+
+        // 3. Unlocked await + concurrent duplicate publish returns published value cleanly.
+        struct YieldOnce(bool);
+        impl std::future::Future for YieldOnce {
+            type Output = ();
+            fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                if self.0 {
+                    Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    Poll::Pending
+                }
+            }
+        }
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(HostLatentMemo::get_or_encode(&memo, "race", async || {
+            YieldOnce(false).await;
+            Ok::<_, &'static str>(([1, 2], vec![7.0, 8.0]))
+        }));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        // Lock MUST be free while `encode().await` is suspended.
+        {
+            let mut g = memo.try_lock().expect("memo lock must not be held across await");
+            g.insert("race", [1, 2], vec![42.0, 43.0]);
+        }
+        let raced = match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res.unwrap(),
+            Poll::Pending => panic!("second poll must complete"),
+        };
+        assert_eq!(raced, ([1, 2], vec![42.0, 43.0]));
+        assert_eq!(memo.lock().unwrap().get(&"race"), Some(([1, 2], vec![42.0, 43.0])));
+        assert_eq!(budget.used_bytes(), 24);
     }
 
     #[test]
@@ -880,5 +1271,169 @@ mod tests {
             repo_files: Default::default(),
         };
         prefetch_checkpoint_needs(&ck, &needs).unwrap();
+    }
+
+    #[test]
+    fn detect_outlier_qk_norm_layers_flags_q_and_k_crests_and_optional_layer_zero() {
+        let store = CheckpointWeightStore::new();
+        for layer in 0..4 {
+            let mut nq = vec![1.0_f32; 32];
+            let mut nk = vec![1.0_f32; 32];
+            if layer == 1 {
+                nq[3] = 5.0;
+            }
+            if layer == 3 {
+                nk[7] = 5.0;
+            }
+            store.insert_bf16("model", format!("blocks.{layer}.attn.norm_q.weight"), [32], &nq).unwrap();
+            store.insert_bf16("model", format!("blocks.{layer}.attn.norm_k.weight"), [32], &nk).unwrap();
+            store.insert_bf16("model", format!("layers.{layer}.attention.norm_q.weight"), [32], &nq).unwrap();
+            store.insert_bf16("model", format!("layers.{layer}.attention.norm_k.weight"), [32], &nk).unwrap();
+        }
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", "attn", 4, &["norm_q", "norm_k"], true),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "layers", "attention", 4, &["norm_q", "norm_k"], true),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", "attn", 4, &["norm_k"], false),
+            vec![3]
+        );
+        assert!(detect_outlier_qk_norm_layers(&store, "model", "blocks", "attn", 0, &["norm_k"], true).is_empty());
+    }
+
+    #[test]
+    fn permute_5d_conv3d_cl_to_cf_and_mount_encoded_conv3d_preserve_layout() {
+        let src_shape = [2, 3, 3, 3, 4]; // [O=2, Kt=3, Kh=3, Kw=3, I=4]
+        let mut raw = Vec::with_capacity(2 * 27 * 4 * 2);
+        for o in 0..2u16 {
+            for k in 0..27u16 {
+                for i in 0..4u16 {
+                    let tag: u16 = o * 1000 + i * 100 + k;
+                    raw.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+        }
+        let (dst_shape, out) = permute_5d_conv3d_cl_to_cf(raw, src_shape, 2);
+        assert_eq!(dst_shape, vec![2, 4, 3, 3, 3]);
+        for o in 0..2usize {
+            for i in 0..4usize {
+                for k in 0..27usize {
+                    let idx = ((o * 4 + i) * 27 + k) * 2;
+                    let got = u16::from_le_bytes([out[idx], out[idx + 1]]);
+                    let exp = (o as u16) * 1000 + (i as u16) * 100 + (k as u16);
+                    assert_eq!(got, exp, "mismatch at o={o} i={i} k={k}");
+                }
+            }
+        }
+
+        // 1x1x1 pointwise: bytes unchanged, shape transposed to [O, I, 1, 1, 1].
+        let pw_raw: Vec<u8> = (0u8..16).collect();
+        let (pw_shape, pw_out) = permute_5d_conv3d_cl_to_cf(pw_raw.clone(), [2, 1, 1, 1, 4], 2);
+        assert_eq!(pw_shape, vec![2, 4, 1, 1, 1]);
+        assert_eq!(pw_out, pw_raw);
+
+        // `conv_in` vs internal channels-last detection (`cr-669`).
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[512, 3, 3, 3, 24], 24));
+        assert!(!should_permute_5d_conv3d_cl_to_cf(&[512, 24, 3, 3, 3], 24));
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[512, 3, 3, 3, 512], 512));
+        assert!(should_permute_5d_conv3d_cl_to_cf(&[24, 3, 3, 3, 512], 512));
+        assert!(!should_permute_5d_conv3d_cl_to_cf(&[512, 512, 3, 3, 3], 512));
+
+        // End-to-end 5D `Body::Encoded` `int8.convrot` Conv3d mount + CL->CF permutation.
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let w_bytes = vec![8i8 as u8; 2 * 3 * 3 * 3 * 4];
+        let s_bytes: Vec<u8> = (0..(2 * 3 * 3 * 3))
+            .flat_map(|i| (if i < 27 { 0.25_f32 } else { 0.5_f32 }).to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = [1.0_f32, -1.0_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut chunk = vec![0u8; 4096 * 3];
+        chunk[..w_bytes.len()].copy_from_slice(&w_bytes);
+        chunk[4096..4096 + s_bytes.len()].copy_from_slice(&s_bytes);
+        chunk[8192..8192 + b_bytes.len()].copy_from_slice(&b_bytes);
+        let obj = tfs.put_bytes(&chunk).unwrap();
+        let comp = Component {
+            name: "upscaler".into(),
+            class: ClassRef::new("test", "1", "LatentResizer3D"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "conv_in.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 3, 3, 3, 4],
+                    body: Body::Encoded {
+                        encoding: tensorfs::format::Encoding::int8_convrot(4),
+                        parts: vec![
+                            tensorfs::format::Part {
+                                role: "weight".into(),
+                                dtype: Dtype::I8,
+                                shape: vec![2, 3, 3, 3, 4],
+                                chunk: 0,
+                                offset: 0,
+                                length: w_bytes.len() as u64,
+                            },
+                            tensorfs::format::Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![2, 3, 3, 3],
+                                chunk: 0,
+                                offset: 4096,
+                                length: s_bytes.len() as u64,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "conv_in.bias".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 8192,
+                        length: b_bytes.len() as u64,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: obj.length,
+            },
+        )]);
+        let header = Header::new_v2(
+            vec![obj],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: comp,
+                arch: "cozy.minimax_h3.latent_upscaler/1".into(),
+                groups,
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; 2],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let id = tfs.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(tfs.checkpoint_by_digest(&id.sha256).unwrap());
+
+        let ws = CheckpointWeightStore::new();
+        let decoded = mount_encoded_conv3d_on_store(&ws, "up", ck, "upscaler", |k| {
+            (k == "conv_in.weight").then_some(4)
+        })
+        .unwrap();
+        assert_eq!(decoded, 1);
+        let w_meta = ws.resolve("up", "conv_in.weight").unwrap();
+        assert_eq!(w_meta.encoding, WeightEncoding::Bf16);
+        assert_eq!(w_meta.shape.as_deref(), Some(&[2, 4, 3, 3, 3][..]));
+        assert_eq!(ws.read_f32("up", "conv_in.bias").unwrap(), vec![1.0, -1.0]);
     }
 }

@@ -1,7 +1,7 @@
 //! Pure `#[entrypoint]` `cozy-runtime` package host (`Owner decision 2026-12-22`, `cr-434`, `cr-444`).
 //!
 //! Every built-in model package
-//! registers an [`EntrypointPackage`] + `#[entrypoint]` [`OperationRegistration`]s and executes
+//! registers a [`TypedEntrypointPackage`] + `#[entrypoint]` [`OperationRegistration`]s and executes
 //! exclusively through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 
 #![forbid(unsafe_code)]
@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cozy_plugin_spec::{
-    ImageFormat as PluginImageFormat, MediaKind, ModelSpec, ResolvedStagedMedia, SchemaError,
+    ImageFormat, MediaKind, ModelSpec, ResolvedStagedMedia, SchemaError,
     StagedInputs as PluginStagedInputs,
 };
+use executor_api::{StagedInputError, parse_sha256_digest};
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, ModelWorkload};
 use strassen::author::CheckpointWeightStore;
@@ -29,25 +30,22 @@ use strassen::{
 use strassen_model::{
     EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, ExecOutcome,
     HostAuthorSession, InvocationEnv, ModelError, PrepareMeta as PluginPrepareMeta,
-    PreparedBoundaryState, RegisteredPackage, RunProgressSink, SupportedPolicies,
-    TextEncoderService, UlyssesContext, VramReliever, detect_component_quant_lane,
+    PreparedBoundaryState, RunProgressSink, SupportedPolicies, TextEncoderService,
+    TypedEntrypointPackage, UlyssesContext, VramReliever, detect_component_quant_lane,
     validate_author_request_policy, validate_quant_policy,
 };
 use tensorfs::format::{
-    COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_MINIMAX_H3_DIT,
-    COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT, COZY_ARCH_QWEN_IMAGE_2_DIT,
-    COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, Header, V2_REQUIRED_ERROR,
+    COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_IDEOGRAM_4_6_DIT,
+    COZY_ARCH_LTX_2_5_DIT, COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
+    COZY_ARCH_QWEN_IMAGE_2_DIT, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, Header,
+    V2_REQUIRED_ERROR,
 };
 use thiserror::Error;
 
 use crate::host_binding::{
-    AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, LoadCtx,
-    PrepareMeta as HostPrepareMeta, ResolvePreparedError, RunCtx as HostRunCtx,
+    AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, BoundReference, LoadCtx,
+    PrepareMeta as HostPrepareMeta, ReferenceRole, ResolvePreparedError, RunCtx as HostRunCtx,
     strip_unconsumed_host_fields_with_adjustments,
-};
-use crate::media_io::{
-    BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
-    parse_sha256_digest,
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
@@ -97,11 +95,11 @@ fn normalize_lookup_key(raw: &str) -> String {
 }
 
 /// Registry mapping canonical [`ModelSpec::id`], `spec.family`, short family slugs, and aliases
-/// to declarative [`EntrypointPackage`]s alongside the single [`strassen::author::OperationRegistry`]
-/// (`Owner decision 2026-12-22`, `cr-444` Spec #1).
+/// to declarative [`TypedEntrypointPackage`]s alongside the single
+/// [`strassen::author::OperationRegistry`] (`Owner decision 2026-12-22`, `cr-444` Spec #1).
 #[derive(Default)]
 pub struct PluginRegistry {
-    by_canonical_id: BTreeMap<&'static str, Arc<RegisteredPackage>>,
+    by_canonical_id: BTreeMap<&'static str, Arc<TypedEntrypointPackage>>,
     lookup: BTreeMap<String, &'static str>,
     operations: Arc<strassen::author::OperationRegistry>,
 }
@@ -131,6 +129,10 @@ impl PluginRegistry {
             .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())
             .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
+        reg.register_package(ideogram_4_6::package())
+            .expect("built-in ideogram_4_6 EntrypointPackage registration must never collide");
+        reg.register_package(ltx_2_5::package())
+            .expect("built-in ltx_2_5 EntrypointPackage registration must never collide");
         reg.register_package(qwen_image_2::package())
             .expect("built-in qwen_image_2 EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::video_package())
@@ -154,21 +156,20 @@ impl PluginRegistry {
         reg
     }
 
-    /// Register a declarative typed (`TypedEntrypointPackage`) or legacy raw (`EntrypointPackage`)
-    /// package, automatically registering every one of its `#[entrypoint]` operations into
-    /// [`Self::operations`].
+    /// Register a declarative typed [`TypedEntrypointPackage`], automatically registering every
+    /// one of its `#[entrypoint]` operations into [`Self::operations`].
     pub fn register_package(
         &mut self,
-        package: impl Into<RegisteredPackage>,
+        package: TypedEntrypointPackage,
     ) -> std::result::Result<(), PluginHostError> {
-        self.register_arc(Arc::new(package.into()))
+        self.register_arc(Arc::new(package))
     }
 
-    /// Register an [`Arc<RegisteredPackage>`], refusing duplicate canonical IDs or alias
+    /// Register an [`Arc<TypedEntrypointPackage>`], refusing duplicate canonical IDs or alias
     /// collisions loudly.
     pub fn register_arc(
         &mut self,
-        package: Arc<RegisteredPackage>,
+        package: Arc<TypedEntrypointPackage>,
     ) -> std::result::Result<(), PluginHostError> {
         let spec = package.spec();
         if self.by_canonical_id.contains_key(spec.id) {
@@ -254,7 +255,7 @@ impl PluginRegistry {
 
     /// Resolve a registered package by canonical `id`, `family` slug, short name (without `_/`),
     /// or alias.
-    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<RegisteredPackage>> {
+    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<TypedEntrypointPackage>> {
         let q = id_or_alias.trim();
         if q.is_empty() {
             return None;
@@ -273,7 +274,7 @@ impl PluginRegistry {
         &self,
         id_or_family: &str,
         application: &str,
-    ) -> Option<&Arc<RegisteredPackage>> {
+    ) -> Option<&Arc<TypedEntrypointPackage>> {
         // Old bindings carry only the shared family plus the application name.
         // An explicit package id always wins over a stale application hint.
         if id_or_family.trim().eq_ignore_ascii_case("llm")
@@ -567,6 +568,10 @@ fn expected_v2_dit_arch(spec: &ModelSpec) -> Option<&'static str> {
     use cozy_model_catalog::models;
     if spec.id == models::flux_3_klein::SPEC.id {
         Some(COZY_ARCH_FLUX3_KLEIN_DIT)
+    } else if spec.id == models::ideogram_4_6::SPEC.id {
+        Some(COZY_ARCH_IDEOGRAM_4_6_DIT)
+    } else if spec.id == models::ltx_2_5::SPEC.id {
+        Some(COZY_ARCH_LTX_2_5_DIT)
     } else if spec.id == models::qwen_image_2::SPEC.id {
         Some(COZY_ARCH_QWEN_IMAGE_2_DIT)
     } else if spec.id == models::minimax_h3::SPEC.id {
@@ -588,6 +593,15 @@ fn resolve_v2_component(header: &Header, comp: &Component) -> Result<Option<Reso
         COZY_ARCH_FLUX3_KLEIN_DIT => {
             let cfg = flux_3_klein::Flux3KleinConfig::from_config(comp)?;
             ResolvedCheckpoint::new("flux3-klein", cfg.variant_name(), comp.name.clone())
+        }
+        COZY_ARCH_IDEOGRAM_4_6_DIT => {
+            let cfg = ideogram_4_6::Ideogram46Config::from_config(comp)?;
+            ResolvedCheckpoint::new("ideogram-4-6", cfg.variant_name(), comp.name.clone())
+        }
+        COZY_ARCH_LTX_2_5_DIT => {
+            let config = serde_json::Value::Object(comp.config.clone());
+            ltx_2_5::TransformerConfig::from_json(&config).map_err(Error::Config)?;
+            ResolvedCheckpoint::new("ltx-2.5", "ltx-2.5", comp.name.clone())
         }
         COZY_ARCH_QWEN_IMAGE_2_DIT => {
             let cfg = qwen_image_2::QwenImage2Config::from_config(comp)
@@ -992,7 +1006,7 @@ pub struct WarmEntrypointSession {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    active_loras: Arc<LoraSet>,
+    pub(crate) active_loras: Arc<LoraSet>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     custom_adapter_fingerprint: Option<Vec<String>>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -1013,6 +1027,48 @@ impl WarmEntrypointSession {
 
     pub fn host_mut(&mut self) -> &mut HostAuthorSession {
         &mut self.host
+    }
+
+    /// Merges a package's own adapters for a request into the weights, and keeps them for the next one. `caller`: the caller's among them.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn hold_adapters(&mut self, resolved: strassen_model::ResolvedRequestAdapters, caller: Vec<WarmAdapterKey>) -> strassen_model::Result<()> {
+        self.host.sync_loras(&resolved.loras)?;
+        self.active_adapters = caller;
+        self.custom_adapter_fingerprint = Some(resolved.fingerprint);
+        self.active_loras = resolved.loras;
+        self.custom_adapter_resources = resolved.resources;
+        Ok(())
+    }
+
+    /// Reads the LoRAs in `slots` and merges them into the weights. None if it holds them already, else whether one brings PDD heads.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn hold_loras(&mut self, label: &str, slots: &[(String, Arc<tensorfs::store::Checkpoint>, f32)], default_slot: &str) -> Result<Option<bool>> {
+        let wanted = crate::lora_slots::transformer_adapter_keys(slots);
+        if self.active_adapters == wanted {
+            return Ok(None);
+        }
+        self.let_go_of_adapters().map_err(model_error_to_strassen)?;
+        let (loras, pdd) = crate::lora_slots::load_model_adapter_bundle(label, slots, self.host.store().as_ref(), default_slot)?;
+        let heads = (strassen_model::PDD_SLOT, "pdd_head", pdd.as_ref().map(|(heads, _)| heads));
+        let config = (strassen_model::PDD_SLOT, pdd.as_ref().map(|(_, config)| config.clone()));
+        self.host.sync_loras_with_dim0_slices(&loras, Some(heads), Some(config)).map_err(model_error_to_strassen)?;
+        self.active_adapters = wanted;
+        self.active_loras = loras;
+        Ok(Some(pdd.is_some()))
+    }
+
+    /// Lets go of the last request's adapters before others are read: both at once can be more than the computer's RAM (cr-704).
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn let_go_of_adapters(&mut self) -> strassen_model::Result<()> {
+        if self.active_adapters.is_empty() && self.custom_adapter_fingerprint.is_none() {
+            return Ok(());
+        }
+        self.active_adapters.clear();
+        self.custom_adapter_fingerprint = None;
+        self.custom_adapter_resources.clear();
+        self.active_loras = LoraSet::empty_arc();
+        let (heads, config) = ((strassen_model::PDD_SLOT, "pdd_head", None), (strassen_model::PDD_SLOT, None));
+        self.host.sync_loras_with_dim0_slices(&self.active_loras, Some(heads), Some(config)).map(drop)
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -1171,18 +1227,11 @@ impl<'a> IpcRunProgressSink<'a> {
 
 impl RunProgressSink for IpcRunProgressSink<'_> {
     fn on_stage(&mut self, stage: &str) {
-        self.stage = stage.to_owned();
-        self.last_at = Instant::now();
-        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
-            return;
-        }
-        if let Err(err) = send_stage_frame(&mut self.writer, &self.request_id, stage) {
-            self.cancel.store(true, Ordering::Release);
-            self.io_error = Some(err);
-        }
+        self.on_stage_with_phase(stage, None);
     }
 
     fn on_stage_with_phase(&mut self, stage: &str, phase: Option<&str>) {
+        tracing::info!(stage, heap_mib = platform::heap::held() >> 20, "what the run holds in RAM as a stage begins, pinned memory aside");
         self.stage = stage.to_owned();
         self.last_at = Instant::now();
         if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
@@ -1272,14 +1321,14 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
 }
 
 /// Host [`VramReliever`] adapter forwarding pre-decode / OOM VRAM relief through
-/// `cozy-runtime::media_io` while evicting cached fallback native TE weights when VRAM is tight.
+/// `cozy-runtime::gpu_residency` while evicting cached fallback native TE weights when VRAM is tight.
 struct HostVramReliever<'a> {
     native_te_cache: Option<&'a SharedNativeTeCache>,
 }
 
 impl VramReliever for HostVramReliever<'_> {
     fn release_ephemera(&self, engine: &Engine) {
-        crate::media_io::release_engine_ephemera_only(engine);
+        crate::gpu_residency::release_engine_ephemera_only(engine);
     }
 
     fn relieve_for_decode(&self, engine: &Engine, min_free_bytes: u64, force_aggressive: bool) {
@@ -1297,7 +1346,7 @@ impl VramReliever for HostVramReliever<'_> {
                 );
             }
         }
-        crate::media_io::reclaim_vram_for_vae_decode(engine, min_free_bytes, force_aggressive);
+        crate::gpu_residency::reclaim_vram_for_vae_decode(engine, min_free_bytes, force_aggressive);
     }
 }
 
@@ -1371,12 +1420,9 @@ pub fn staged_inputs_from_invoke(
 pub struct PreparedPluginCall {
     pub plugin_id: &'static str,
     pub entrypoint: String,
-    /// Retained ONLY for legacy raw-JSON packages (`minimax-h3` until Track C); `Value::Null`
-    /// for typed `cr-455` packages whose decoded `ModelInputs` lives in `boundary_state`.
-    pub raw_payload: Value,
     /// Live decoded typed input carried from `PrepareRequest` -> `Invoke` so staged resolution
     /// mutates `ModelInputs` in-place with ZERO JSON re-parsing (`cr-455`).
-    pub boundary_state: Option<PreparedBoundaryState>,
+    pub boundary_state: PreparedBoundaryState,
     pub prepare_meta: PluginPrepareMeta,
     pub hints: EntrypointPrepareHints,
     pub profile: InferenceProfile,
@@ -1410,15 +1456,7 @@ pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
     }
 }
 
-fn map_plugin_image_format(fmt: PluginImageFormat) -> RuntimeImageFormat {
-    match fmt {
-        PluginImageFormat::Png => RuntimeImageFormat::Png,
-        PluginImageFormat::Webp => RuntimeImageFormat::Webp,
-        PluginImageFormat::Jpeg => RuntimeImageFormat::Jpeg,
-    }
-}
-
-/// Pure `#[entrypoint]` runtime host dispatching registered [`EntrypointPackage`]s directly
+/// Pure `#[entrypoint]` runtime host dispatching registered [`TypedEntrypointPackage`]s directly
 /// through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 #[derive(Debug, Default)]
 pub struct PluginHost {
@@ -1445,7 +1483,7 @@ impl PluginHost {
     }
 
     /// Resolve a registered package by canonical ID, family slug, short name, or alias.
-    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<RegisteredPackage>> {
+    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<TypedEntrypointPackage>> {
         self.registry.resolve(id_or_family).cloned()
     }
 
@@ -1551,13 +1589,8 @@ impl PluginHost {
             profile: crate::pinned_profile(obj)?,
         };
         let (boundary_state, mut hints) = pkg
-            .begin_prepare(effective_entrypoint, sanitized.clone(), &prepare_meta)
+            .begin_prepare(effective_entrypoint, sanitized, &prepare_meta)
             .map_err(|e| e.to_string())?;
-        let raw_payload = if boundary_state.is_some() {
-            Value::Null
-        } else {
-            sanitized
-        };
         let (profile, attention_backend) =
             crate::parse_inference_profile_and_attention_with_default(obj, hints.default_profile)?;
         if pkg.workload() == Some(ModelWorkload::ImageDit) {
@@ -1575,7 +1608,6 @@ impl PluginHost {
         Ok(PreparedPluginCall {
             plugin_id: spec.id,
             entrypoint: effective_entrypoint.to_owned(),
-            raw_payload,
             boundary_state,
             prepare_meta,
             hints,
@@ -1590,7 +1622,7 @@ impl PluginHost {
     /// Resolve staged media ONCE after `Invoke.inputs` arrive so BOTH VRAM admission
     /// (`call.geometry`) AND `#[entrypoint]` execution (`call.hints.prepared_resources`,
     /// `call.hints.staged_media`) read the exact same immutable resolved geometry with ZERO JSON
-    /// re-parsing for typed packages (`cr-455`)!
+    /// re-parsing (`cr-455`)!
     pub fn resolve_prepared_inputs(
         &self,
         id_or_family: &str,
@@ -1603,15 +1635,7 @@ impl PluginHost {
             )));
         };
         let staged = staged_inputs_from_invoke(invoke_inputs);
-        let res = match call.boundary_state.as_mut() {
-            Some(state) => pkg.resolve_staged_prepare(state, &staged),
-            None => pkg.prepare_invocation(
-                &call.entrypoint,
-                call.raw_payload.clone(),
-                &call.prepare_meta,
-                Some(&staged),
-            ),
-        };
+        let res = pkg.resolve_staged_prepare(&mut call.boundary_state, &staged);
         let resolved_hints = match res {
             Ok(h) => h,
             Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia { field, id, .. })) => {
@@ -1800,7 +1824,7 @@ impl PluginHost {
             .then(|| Arc::clone(&active_dit))
         });
 
-        let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> = pkg
+        let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>)> = pkg
             .companion_slots()
             .iter()
             .filter_map(|comp_spec| {
@@ -1836,7 +1860,6 @@ impl PluginHost {
                     comp_spec.slot_name,
                     comp_spec.component_name,
                     ck,
-                    comp_spec.include_in_warm_key,
                 ))
             })
             .collect();
@@ -1860,7 +1883,7 @@ impl PluginHost {
                 Some(vae_comp.to_owned()),
             );
         }
-        for (slot_name, comp_name, ck, _) in &plugin_companions {
+        for (slot_name, comp_name, ck) in &plugin_companions {
             load_weights.insert_checkpoint(
                 *slot_name,
                 Arc::clone(ck),
@@ -1892,6 +1915,8 @@ impl PluginHost {
             strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
             Arc::new(bind.invoke_unbound.clone()),
         );
+        load_weights.insert_resource(strassen_model::INVOKE_STRENGTHS_RESOURCE_KEY, Arc::new(bind.invoke_strengths.clone()));
+        let lora_activations = crate::lora_slots::at_strengths_asked(&call.hints.lora_activations, bind.invoke_strengths);
         if let Some(cap) = load_ctx.vram_cap_bytes {
             load_weights.insert_resource(
                 strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
@@ -1940,11 +1965,11 @@ impl PluginHost {
                     .map_err(model_error_to_strassen)?;
             }
 
-            let warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
+            let mut warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
                 let primary_sha = spec_key
                     .primary_sha
                     .as_deref()
-                    .unwrap_or(&active_dit.id().sha256);
+                    .unwrap_or(active_dit.base_sha256());
                 let vae_tag = spec_key.vae_tag.as_deref().unwrap_or("");
                 let mut key = WarmRunnerKey::new(
                     bind.family,
@@ -1966,24 +1991,17 @@ impl PluginHost {
                         SharedComponentKey::from_checkpoint_component(load_ctx.device, src, "vae")
                             .warm_key_tag()
                     }
-                    Some(src) => src.id().sha256.clone(),
+                    Some(src) => src.base_sha256().to_owned(),
                     None => String::new(),
                 };
                 let mut key = WarmRunnerKey::new(
                     bind.family,
                     load_ctx.device,
-                    &active_dit.id().sha256,
+                    active_dit.base_sha256(),
                     &vae_warm_tag,
                     load_ctx.quant_policy.clone(),
                 )
                 .with_flag("variant", bind.variant_name);
-                let mut explicit_companion_shas: BTreeSet<String> = BTreeSet::new();
-                for (slot_name, _, ck, include_in_warm_key) in &plugin_companions {
-                    if *include_in_warm_key {
-                        key = key.with_companion(*slot_name, &ck.id().sha256);
-                        explicit_companion_shas.insert(ck.id().sha256.clone());
-                    }
-                }
                 let mut companion_keys: Vec<(String, String)> = Vec::new();
                 for (slot_name, ck) in bind.active_slots() {
                     let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
@@ -1993,11 +2011,11 @@ impl PluginHost {
                     ) || ck.header().component("text_encoder").is_some()
                         || ck.header().component("text_encoder_2").is_some();
                     if Arc::ptr_eq(ck, &active_dit)
-                        || ck.id().sha256 == active_dit.id().sha256
+                        || ck.base_sha256() == active_dit.base_sha256()
                         || vae_source
                             .as_ref()
-                            .is_some_and(|v| ck.id().sha256 == v.id().sha256)
-                        || explicit_companion_shas.contains(&ck.id().sha256)
+                            .is_some_and(|v| ck.base_sha256() == v.base_sha256())
+                        || plugin_companions.iter().any(|(_, _, companion)| ck.base_sha256() == companion.base_sha256())
                         || matches!(leaf, "full" | "model")
                         || (!force_base_companion
                             && crate::server::is_optional_companion_slot(slot_name))
@@ -2005,7 +2023,7 @@ impl PluginHost {
                     {
                         continue;
                     }
-                    companion_keys.push((slot_name.to_owned(), ck.id().sha256.clone()));
+                    companion_keys.push((slot_name.to_owned(), ck.base_sha256().to_owned()));
                 }
                 companion_keys.sort();
                 companion_keys.dedup();
@@ -2017,6 +2035,12 @@ impl PluginHost {
                 }
                 key
             };
+            // One with a slot of its own is mounted onto the loaded model when a request brings it. Another needs a model of its own.
+            for (slot_name, _, ck) in &plugin_companions {
+                if !mount_plan.slots.iter().any(|slot| slot.slot_name == *slot_name) {
+                    warm_key = warm_key.with_companion(*slot_name, ck.base_sha256());
+                }
+            }
 
             if mount_plan.concurrent_llm_worker {
                 static NEXT_LLM_WORKER_REQ_ID: std::sync::atomic::AtomicU64 =
@@ -2052,7 +2076,7 @@ impl PluginHost {
                     bind.active_slots()
                         .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                         .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                    &call.hints.lora_activations,
+                    &lora_activations,
                 );
                 let active_loras = if lora_slots.is_empty() {
                     LoraSet::empty_arc()
@@ -2102,9 +2126,9 @@ impl PluginHost {
                         strassen_model::Heard::Sign => return progress_sink.on_sign(),
                     };
                     let (part_kind, chunk) = match &delta.part {
-                        strassen::prelude::Part::Text(s) => ("text", s.as_str()),
-                        strassen::prelude::Part::Thinking(s) => ("thinking", s.as_str()),
-                        strassen::prelude::Part::ToolCall { .. } => return,
+                        strassen::llm::prelude::Part::Text(s) => ("text", s.as_str()),
+                        strassen::llm::prelude::Part::Thinking(s) => ("thinking", s.as_str()),
+                        strassen::llm::prelude::Part::ToolCall { .. } => return,
                     };
                     if chunk.is_empty() {
                         return;
@@ -2209,14 +2233,15 @@ impl PluginHost {
                         load_ctx.vram_cap_bytes,
                     )?;
                     let store = Arc::new(CheckpointWeightStore::new());
-                    let mut host =
-                        HostAuthorSession::open_for_session(engine, &load_weights, store)
-                            .map_err(model_error_to_strassen)?;
-                    host.mount_plan(&load_weights, &mount_plan)
-                        .map_err(model_error_to_strassen)?;
-                    Ok(WarmEntrypointSession::new(host))
+                    HostAuthorSession::open_for_session(engine, &load_weights, store)
+                        .map(WarmEntrypointSession::new)
+                        .map_err(model_error_to_strassen)
                 },
             )?;
+            if let Err(err) = lease.host.mount_plan(&load_weights, &mount_plan) {
+                lease.discard();
+                return Err(model_error_to_strassen(err));
+            }
 
             // Populate per-invoke adapter metadata & hot-swap LoRAs/DoRAs on the warm session
             // without reloading base weights.
@@ -2238,7 +2263,7 @@ impl PluginHost {
                 bind.active_slots()
                     .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                     .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                &call.hints.lora_activations,
+                &lora_activations,
             );
             let active_lora_slot_names: Vec<String> =
                 lora_slots.iter().map(|(name, _, _)| name.clone()).collect();
@@ -2249,24 +2274,24 @@ impl PluginHost {
 
             if let Some(resolve_custom) = pkg.resolve_request_adapters() {
                 let t_swap = Instant::now();
-                if let Some((resolved, caller)) = crate::lora_slots::request_adapters(
+                let store = Arc::clone(lease.host.store());
+                let (caller_held, fingerprint) = (lease.active_adapters.clone(), lease.custom_adapter_fingerprint.clone());
+                let mut gone = Ok(());
+                let mut let_go = || gone = lease.let_go_of_adapters();
+                let resolved = crate::lora_slots::request_adapters(
                     spec.title,
                     resolve_custom,
                     &call.hints,
                     &mount_plan,
                     &run_weights,
-                    lease.host.store().as_ref(),
-                    (&lease.active_adapters, lease.custom_adapter_fingerprint.as_deref()),
-                )? {
-                    lease
-                        .host
-                        .sync_loras(&resolved.loras)
-                        .map_err(model_error_to_strassen)?;
+                    store.as_ref(),
+                    &caller_held,
+                    &mut strassen_model::HeldAdapters::new(fingerprint, &mut let_go),
+                )?;
+                gone.map_err(model_error_to_strassen)?;
+                if let Some((resolved, caller)) = resolved {
+                    lease.hold_adapters(resolved, caller).map_err(model_error_to_strassen)?;
                     let inv = lease.host.last_weight_invalidation();
-                    lease.active_adapters = caller;
-                    lease.custom_adapter_fingerprint = Some(resolved.fingerprint);
-                    lease.active_loras = resolved.loras;
-                    lease.custom_adapter_resources = resolved.resources;
                     tracing::info!(
                         package = spec.id,
                         invalidated_slots = ?inv.invalidated_slots,
@@ -2280,32 +2305,9 @@ impl PluginHost {
                     );
                 }
             } else {
-                let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
-                if lease.active_adapters != requested_adapters {
-                    let t_swap = Instant::now();
-                    let (combined, pdd_bundle) = crate::lora_slots::load_model_adapter_bundle(
-                        spec.title,
-                        &lora_slots,
-                        lease.host.store().as_ref(),
-                        &mount_plan.default_slot,
-                    )?;
-                    let has_pdd = pdd_bundle.is_some();
-                    let pdd_slices = match pdd_bundle.as_ref() {
-                        Some((heads, _)) => (strassen_model::PDD_SLOT, "pdd_head", Some(heads)),
-                        None => (strassen_model::PDD_SLOT, "pdd_head", None),
-                    };
-                    let pdd_cfg = pdd_bundle.as_ref().map(|(_, cfg)| cfg.clone());
-                    lease
-                        .host
-                        .sync_loras_with_dim0_slices(
-                            &combined,
-                            Some(pdd_slices),
-                            Some((strassen_model::PDD_SLOT, pdd_cfg)),
-                        )
-                        .map_err(model_error_to_strassen)?;
+                let t_swap = Instant::now();
+                if let Some(has_pdd) = lease.hold_loras(spec.title, &lora_slots, &mount_plan.default_slot)? {
                     let inv = lease.host.last_weight_invalidation();
-                    lease.active_adapters = requested_adapters;
-                    lease.active_loras = combined;
                     tracing::info!(
                         package = spec.id,
                         lora_slots = lora_slots.len(),
@@ -2780,8 +2782,8 @@ fn convert_entrypoint_output(
         }
         let format = emitted_images
             .first()
-            .map(|i| map_plugin_image_format(i.artifact.format))
-            .unwrap_or(RuntimeImageFormat::Webp);
+            .map(|i| i.artifact.format)
+            .unwrap_or(ImageFormat::Webp);
         let out_w = emitted_images.first().map_or(meta.width, |i| i.artifact.width);
         let out_h = emitted_images.first().map_or(meta.height, |i| i.artifact.height);
         let prompt = if !meta.prompt.is_empty() {
@@ -3017,7 +3019,7 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec {
-            dialect: "plain",
+            form: Some(cozy_plugin_spec::PromptForm::Words),
             edit_first: false,
             ..PromptingSpec::NONE
         },
@@ -3243,6 +3245,9 @@ mod tests {
             ("_/minimax-h3-image", "generate"),
             ("_/p-h3-image", "generate"),
             ("_/p-h3-image", "upscale"),
+            ("_/ideogram-4-6", "generate"),
+            ("_/ideogram-4-6", "image"),
+            ("_/ltx-2.5", "generate"),
         ] {
             assert!(
                 host.registry().operations().get(pkg, op).is_some(),
@@ -3452,6 +3457,29 @@ mod tests {
         };
         // The first ten steps are dense, in `aggressive` only the first six.
         assert_eq!([has_sol(Value::Null), has_sol(json!("aggressive"))], [false, true]);
+    }
+
+    #[test]
+    fn a_part_that_only_some_requests_bring_has_a_slot_of_its_own() {
+        let host = PluginHost::default_builtin();
+        let mut parts = Vec::new();
+        for spec in host.registry().packages() {
+            let pkg = host.registry().resolve(spec.id).unwrap();
+            if pkg.companion_slots().is_empty() {
+                continue;
+            }
+            let meta = HostPrepareMeta { application: spec.id, variant_name: spec.id, block_count: 50, ..Default::default() };
+            // Orbit wants a picture to go around.
+            let prompt = json!({ "text": "<fox> on a stone", "references": [{ "key": "fox", "type": "image", "file": "fox" }] });
+            let payload = json!({ "prompt": if spec.id == "_/orbit" { prompt } else { json!("a red fox") } });
+            let call = host.prepare_request(spec.id, "generate", &payload, &meta).unwrap();
+            let plan = pkg.build_mount_plan(&strassen_model::WeightSlots::new(), &call.hints).unwrap().unwrap();
+            for part in pkg.companion_slots() {
+                assert!(plan.slots.iter().any(|slot| slot.slot_name == part.slot_name && !slot.required), "{}: {} would cost a second load", spec.id, part.slot_name);
+                parts.push(part.slot_name);
+            }
+        }
+        assert_eq!(parts, ["latent_upscaler"; 2], "H3's and Orbit's");
     }
 
     #[test]
@@ -3667,15 +3695,13 @@ mod tests {
     #[test]
     fn plugin_image_format_preserves_png_jpeg_and_webp_media_types() {
         let cases = [
-            (PluginImageFormat::Png, RuntimeImageFormat::Png, "image/png"),
-            (PluginImageFormat::Jpeg, RuntimeImageFormat::Jpeg, "image/jpeg"),
-            (PluginImageFormat::Webp, RuntimeImageFormat::Webp, "image/webp"),
+            (ImageFormat::Png, "image/png"),
+            (ImageFormat::Jpeg, "image/jpeg"),
+            (ImageFormat::Webp, "image/webp"),
         ];
 
-        for (plugin_fmt, expected_runtime_fmt, expected_mime) in cases {
-            let mapped = map_plugin_image_format(plugin_fmt);
-            assert_eq!(mapped, expected_runtime_fmt);
-            assert_eq!(mapped.media_type(), expected_mime);
+        for (plugin_fmt, expected_mime) in cases {
+            assert_eq!(plugin_fmt.media_type(), expected_mime);
 
             let make_image = || EmittedImage {
                 artifact: cozy_plugin_spec::ImageArtifact {
@@ -3743,7 +3769,7 @@ mod tests {
             .expect("generated images output");
             match generated {
                 AppOutputs::GeneratedImages { format, .. } => {
-                    assert_eq!(format, expected_runtime_fmt);
+                    assert_eq!(format, plugin_fmt);
                     assert_eq!(format.media_type(), expected_mime);
                 }
                 other => panic!("expected GeneratedImages, got {other:?}"),
@@ -3964,6 +3990,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };
@@ -4115,6 +4142,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };

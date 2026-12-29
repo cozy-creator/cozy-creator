@@ -211,8 +211,10 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             super::video_timeline::check(folder, said.as_deref(), value, None)?;
         }
         folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
-        let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
-        Ok(AssetMade { name, etag, kept })
+        let (box_id, etag) = folder
+            .reading_boxes(|written| written.get(&name).map(|held| (held.id.clone(), held.etag())))?
+            .ok_or_else(|| own_lines(&name))?;
+        Ok(AssetMade { name, id: box_id, etag, kept })
     })
 }
 
@@ -278,7 +280,8 @@ pub(super) async fn copy(
                 // Versions of its own, a chat's still going on from each other.
                 let mut versions = held.versions;
                 let mut ids = BTreeMap::new();
-                for version in &mut versions {
+                let mut films = held.films;
+                for version in versions.iter_mut().chain(&mut films) {
                     let id = super::new_key();
                     let old = std::mem::replace(&mut version.id, id.clone());
                     if !old.is_empty() {
@@ -293,7 +296,7 @@ pub(super) async fn copy(
                     }
                 }
                 take_ids.insert(key.clone(), ids);
-                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], tried: None, failed: None, ..held });
+                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
             }
         })?;
         // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.
@@ -313,8 +316,10 @@ pub(super) async fn copy(
             Ok(())
         }))?;
         let made = pairs.iter().map(|(_, name, _)| -> Result<AssetMade, Error> {
-            let etag = folder.reading_boxes(|written| written.get(name).map(Boxed::etag))?.ok_or_else(|| own_lines(name))?;
-            Ok(AssetMade { name: name.clone(), etag, kept: BTreeMap::new() })
+            let (box_id, etag) = folder
+                .reading_boxes(|written| written.get(name).map(|held| (held.id.clone(), held.etag())))?
+                .ok_or_else(|| own_lines(name))?;
+            Ok(AssetMade { name: name.clone(), id: box_id, etag, kept: BTreeMap::new() })
         });
         let copied = Copied { made: made.collect::<Result<_, _>>()?, kept };
         // Its answer is kept with it, in its transaction (cl-885).
@@ -351,15 +356,38 @@ fn remap_copied_pins(
             continue;
         }
         if field == format::VIDEO_TIMELINE {
-            if let Some(pin) = value.get_mut("source").and_then(|source| source.get_mut("take_id"))
-                && let Some(old) = pin.as_str().filter(|s| !s.is_empty())
-                && let Some(id) = take_ids
-                    .get(&name_key(&held.name))
-                    .and_then(|ids| ids.get(old))
-                    .map(String::as_str)
-                    .or_else(|| copied_takes.get(old).copied().flatten())
-            {
-                *pin = Value::String(id.to_owned());
+            let remap_take_id = |pin: &mut Value| {
+                if let Some(old) = pin.as_str().filter(|s| !s.is_empty())
+                    && let Some(id) = take_ids
+                        .get(&name_key(&held.name))
+                        .and_then(|ids| ids.get(old))
+                        .map(String::as_str)
+                        .or_else(|| copied_takes.get(old).copied().flatten())
+                {
+                    *pin = Value::String(id.to_owned());
+                }
+            };
+            // Legacy v1 single source
+            if let Some(pin) = value.get_mut("source").and_then(|source| source.get_mut("take_id")) {
+                remap_take_id(pin);
+            }
+            // Canonical v2 edit_sources & audio_tracks
+            for key in ["edit_sources", "audio_tracks"] {
+                for clip in value.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(pin) = clip.get_mut("take_id") {
+                        remap_take_id(pin);
+                    }
+                }
+            }
+            // Files its shots read
+            for shot in value.get_mut("shots").and_then(Value::as_array_mut).into_iter().flatten() {
+                for r in shot.get_mut("refs").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if r.get("kind").and_then(Value::as_str) == Some("digest")
+                        && let Some(pin) = r.get_mut("take_id")
+                    {
+                        remap_take_id(pin);
+                    }
+                }
             }
             continue;
         }
@@ -404,6 +432,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let versions = (lock.asset(&asset.name).into_iter().flat_map(|held| &held.versions))
             .map(|version| VersionRow {
                 number: version.number,
+                created_at_ms: version.created_at_ms,
                 files: listed(lock, &version.files).into_iter().map(|(output, mut file)| {
                     file.metadata = version.metadata.get(&output).cloned().unwrap_or_default();
                     (output, file)
@@ -415,7 +444,10 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 warnings: version.warnings.clone(),
                 pickup: version.pickup.clone(),
                 text: lock.asset(&asset.name).and_then(|held| held.text_of(version.number)).map(str::to_owned),
-                fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
+                fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()).map(|mut fields| {
+                    super::video_timeline::upgrade_fields_map(&mut fields);
+                    fields
+                }),
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                 routed: version.routed.clone(),
                 inferred_params: version.inferred_params.clone(),
@@ -516,10 +548,6 @@ pub(super) async fn patch(
         }).map_err(Refusal)?;
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
-        }
-        // With a function taken away, its chat does no more with it.
-        if asked.fields.contains_key(super::functions::FIELD) {
-            super::chat_work::go_on(&api, &project);
         }
         Ok(Json(patched))
     }).await
@@ -660,12 +688,23 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             let prose = folder.prose(held.get("tool"));
             let mut then: BTreeMap<&[String], Option<Value>> = BTreeMap::new();
+            let done = match &asked.after {
+                Some(after) if folder.keyed(&after.key)?.is_some() => Some(&after.fields),
+                _ => None,
+            };
             for (field, heads) in &asked.made_on {
-                if !then.contains_key(heads.as_slice()) {
-                    then.insert(heads, document.fields_at(&held.id, heads)?);
-                }
-                let (Some(wanted), Some(Some(Value::Object(then)))) = (fields.get(field), then.get(heads.as_slice())) else { continue };
-                let (found, now) = (super::tools::on_the_wire(then, field), super::tools::on_the_wire(&held.map(), field));
+                let Some(wanted) = fields.get(field) else { continue };
+                let found = match done.and_then(|done| done.get(field)) {
+                    Some(said) => said.clone(),
+                    None => {
+                        if !then.contains_key(heads.as_slice()) {
+                            then.insert(heads, document.fields_at(&held.id, heads)?);
+                        }
+                        let Some(Some(Value::Object(then))) = then.get(heads.as_slice()) else { continue };
+                        super::tools::on_the_wire(then, field)
+                    }
+                };
+                let now = super::tools::on_the_wire(&held.map(), field);
                 if found != now {
                     let merged = super::crdt::saved_over(&prose, field, &found, wanted, &now);
                     fields.insert(field.clone(), merged);
@@ -677,6 +716,11 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
+                // An old plan is typed on as it's shown, and saved as that.
+                if let Some(plan) = super::video_timeline::typed_on_old(held.get(format::VIDEO_TIMELINE), fields.get(format::VIDEO_TIMELINE), path, splices, typed.to.get(path).map(String::as_str)) {
+                    fields.insert(format::VIDEO_TIMELINE.to_owned(), plan);
+                    continue;
+                }
                 let Some(super::crdt::Typed { place, words, lost, .. }) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
                 lost.into_iter().try_for_each(|lost| folder.keep_beside(lost))?;
                 let (field, rest) = place.split_first().expect("a field");
@@ -715,7 +759,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             let intrinsic = held.get("tool").and_then(Value::as_str).is_some_and(|target| format::plain_tool(target, folder) == tool::EDIT);
             let current = if intrinsic { "video".to_owned() }
-                else if let Some(kind) = format::node_kind(held.get(format::NODE_KIND))? { kind.to_owned() }
+                else if let Some(kind) = format::node_kind(held.get(format::NODE_KIND)).ok().flatten() { kind.to_owned() }
                 else {
                     let doc = Doc::load(folder)?;
                     let i = doc.find(&name).ok_or_else(|| own_lines(&name))?;
@@ -866,14 +910,17 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
         let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;
-        let (name, box_id, approved, media) = held.ok_or_else(unknown)?;
+        let (name, box_id, approved, mut media) = held.ok_or_else(unknown)?;
+        // A photo taken out of it earlier goes with it too, or one that a take of it was made with.
+        media.extend(super::history::past_files(folder, &box_id, &name));
+        media.extend(folder.reading_lock(|lock| lock.asset(&name).into_iter().flat_map(folder::Asset::on_record).flat_map(super::media_refs::of_take).collect::<Vec<_>>())?);
         let pin = folder.reading_lock(|lock| format::approved_file(approved.as_ref(), lock))?;
         let at = canvas::row(folder, &name)?;
         folder.edit(|written| written.removed(&name).map(drop))?;
-        // Gone from the project, what lands of it lands nothing.
+        // Gone from the project, it's made no further. What it has made by then is the deleted box's (`list_deleted`).
         cancelled(api, project, std::slice::from_ref(&name), &[], &deleted_why).map_err(|Refusal(why)| why)?;
         // What it holds, set aside for Undo: a box that never made anything holds nothing.
-        if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some())? {
+        if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some() || lock.deleted_box(&name, &box_id).is_some())? {
             folder.update_lock(|lock| lock.set_aside(&name, &box_id, pin, media))?;
         }
         canvas::removed(folder, id, &name)?;
@@ -956,7 +1003,7 @@ pub(super) async fn join(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let i = find(&doc, &name).map_err(Refusal)?;
         let asset = &doc.assets[i];
         let name = asset.name.clone();
-        let kept = keep_file(folder, &asked.source).await?;
+        let kept = super::keep_for(&api, &project, &asked.source).await?;
         // Its answer is kept with it, in its transaction (cl-885), as `moving` says it.
         let (number, already) = folder.act(|| {
             let (number, already) = joined(folder, &doc, i, &kept)?;

@@ -13,9 +13,12 @@ use std::{
 };
 
 use api::{
-    calcifer::project::{
-        VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultPeerSyncState, VaultSyncRequest,
-        VaultSyncResult, VaultSyncStatus,
+    calcifer::{
+        OperationKind,
+        project::{
+            VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultPeerSyncState, VaultSyncRequest,
+            VaultSyncResult, VaultSyncStatus,
+        },
     },
     error::{Error, Kind},
     machine as v1,
@@ -370,6 +373,8 @@ pub(super) async fn sync(
         vault::sync_context(&root).map_err(Refusal)?
     };
     let (row, client) = api.machines.vault_peer(&machine).await.map_err(Refusal)?;
+    // That a project is, and neither which nor how far, as when one is encrypted (`vault_operation`).
+    let _listed = api.calcifer.listed(&row.name, None, OperationKind::Sync, "", 0);
     let keys = Arc::new(ctx.keys);
     let result = sync_project_dir_with_gate(
         Project::Vault { root: &root, api: &api, id: &ctx.project_id },
@@ -548,6 +553,7 @@ pub(super) async fn clone_vault(
     State(api): State<Arc<Api>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
+    vault::stay_in_ram();
     let mut ask = ScrubCloneRequest(parse(&body?)?);
     let machine = ask.machine.trim().to_owned();
     if machine.is_empty() {
@@ -599,6 +605,8 @@ pub(super) async fn clone_vault(
     };
 
     let (row, client) = api.machines.vault_peer(&machine).await.map_err(Refusal)?;
+    // That a project is, and neither which nor how far, as when one is encrypted (`vault_operation`).
+    let _listed = api.calcifer.listed(&row.name, None, OperationKind::Sync, "", 0);
     let (keybag, secret, keys) = fetch_and_unlock_keybag(&client, &row.name, &vault_id, credential)
         .await
         .map_err(Refusal)?;
@@ -1679,7 +1687,7 @@ pub(crate) async fn materialize_cloned_view(
         }
         // Copies nobody has merged yet are parted here as a sync parts them.
         doc.settle_names(&sides)?;
-        doc.settle_texts(&sides)?;
+        doc.settle_boxes(&sides)?;
         if doc.has_assets_namespace() {
             lock.assets = doc.project_assets(&BTreeMap::new())?;
         }
@@ -2004,6 +2012,11 @@ fn media_inventory_digest(media: &BTreeMap<String, String>) -> String {
     hex::encode(hash.finalize())
 }
 
+/// Whether the project was ever synced with another machine.
+pub(super) fn synced(folder: &folder::Folder) -> Result<bool, Error> {
+    Ok(!parse_sync_meta(db::sync_meta(&folder.db())?.as_deref()).peers.is_empty())
+}
+
 fn parse_sync_meta(raw: Option<&str>) -> SyncMetaStore {
     raw.and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default()
@@ -2048,8 +2061,8 @@ fn wire_to_sealed(wire: &v1::VaultLogEnvelope) -> Result<SealedEnvelope, Error> 
 
 fn credential_from_clone(ask: &mut ScrubCloneRequest) -> Result<Credential, Error> {
     match (ask.passphrase.take(), ask.recovery_secret.take()) {
-        (Some(p), None) if !p.is_empty() => Ok(Credential::Passphrase(SecretString::from(p))),
-        (None, Some(r)) if !r.is_empty() => Ok(Credential::Recovery(SecretString::from(r))),
+        (Some(p), None) if !p.is_empty() => Ok(Credential::Passphrase(vault::secret(p))),
+        (None, Some(r)) if !r.is_empty() => Ok(Credential::Recovery(vault::secret(r))),
         (Some(p), Some(r)) => {
             drop(SecretString::from(p));
             drop(SecretString::from(r));

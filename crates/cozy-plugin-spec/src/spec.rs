@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::SchemaError;
 use crate::output::OutputKind;
+use crate::prompt_form::PromptForm;
 use crate::traits::ModelInputs;
 use crate::types::MediaKind;
 
@@ -150,6 +151,10 @@ pub struct EntrypointCapabilities {
     pub step_yieldable: bool,
     /// Native accelerator backends enabled for this model/entrypoint.
     pub backends: &'static [AcceleratorBackend],
+    /// Minimum activation + workspace VRAM overhead (MiB) above GPU-resident weights (`0`: use
+    /// Engine's default floor). Set by small-weight / high-resolution models whose activation
+    /// working set exceeds the generic 512 MiB floor (e.g. `_/birefnet` at `1024×1024`).
+    pub min_activation_vram_mib: u32,
 }
 
 impl Default for EntrypointCapabilities {
@@ -166,6 +171,7 @@ impl EntrypointCapabilities {
         supports_host_ram_demotion: true,
         step_yieldable: false,
         backends: BACKENDS_CUDA,
+        min_activation_vram_mib: 0,
     };
 
     /// Default capabilities for non-VMM utility/vision models (`birefnet`,
@@ -208,6 +214,11 @@ impl EntrypointCapabilities {
         self
     }
 
+    pub const fn with_min_activation_vram_mib(mut self, mib: u32) -> Self {
+        self.min_activation_vram_mib = mib;
+        self
+    }
+
     #[inline]
     pub const fn is_multiplexed(self) -> bool {
         matches!(self.concurrency, ConcurrencyMode::Multiplexed)
@@ -239,6 +250,12 @@ impl EntrypointCapabilities {
             .map(|b| Value::String(b.as_str().to_owned()))
             .collect();
         obj.insert("backends".into(), Value::Array(backends));
+        if self.min_activation_vram_mib > 0 {
+            obj.insert(
+                "min_activation_vram_mib".into(),
+                Value::from(self.min_activation_vram_mib),
+            );
+        }
         Value::Object(obj)
     }
 
@@ -275,6 +292,13 @@ impl EntrypointCapabilities {
             }
             base.backends = canonical_backends_slice(cuda, metal, cpu);
         }
+        if let Some(mib) = obj
+            .get("min_activation_vram_mib")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            base.min_activation_vram_mib = mib;
+        }
         Some(base)
     }
 }
@@ -287,6 +311,7 @@ pub struct EntrypointCapabilityOverrides {
     pub supports_host_ram_demotion: Option<bool>,
     pub step_yieldable: Option<bool>,
     pub backends: Option<&'static [AcceleratorBackend]>,
+    pub min_activation_vram_mib: Option<u32>,
 }
 
 impl EntrypointCapabilityOverrides {
@@ -296,6 +321,7 @@ impl EntrypointCapabilityOverrides {
         supports_host_ram_demotion: None,
         step_yieldable: None,
         backends: None,
+        min_activation_vram_mib: None,
     };
 
     pub const fn apply_to(self, mut base: EntrypointCapabilities) -> EntrypointCapabilities {
@@ -313,6 +339,9 @@ impl EntrypointCapabilityOverrides {
         }
         if let Some(v) = self.backends {
             base.backends = v;
+        }
+        if let Some(v) = self.min_activation_vram_mib {
+            base.min_activation_vram_mib = v;
         }
         base
     }
@@ -527,8 +556,12 @@ pub enum NativeUserFormat {
         prefix: &'static str,
         sep: &'static str,
     },
-    /// Prepend one `item_template` (`{n}` = 1..=image_count) per attached image before `{draft}`.
-    MediaHeaderPrefix { item_template: &'static str },
+    /// Prepend one `item_template` (`{n}` = 1..=image_count) per attached image inline before
+    /// `{draft}` (matching `p-h3-image/upsampler.py:84-87`), with `draft_prefix` between them if it edits a picture.
+    MediaHeaderPrefix {
+        item_template: &'static str,
+        draft_prefix: Option<&'static str>,
+    },
 }
 
 /// Post-processing strategy to unwrap structured envelope responses emitted by a native rewriter.
@@ -546,6 +579,9 @@ pub enum NativeOutputUnwrapSpec {
         aspect_key: Option<&'static str>,
         ratio_follow_key: Option<&'static str>,
     },
+    /// Validate and unwrap Pruna AI P-H3-Image prompt upsampler output via
+    /// [`crate::ph3_upsampler::validate_ph3_upsampler_output`].
+    Ph3Upsampler,
 }
 
 /// Native in-runtime prompt rewriter / upsampler configuration declared on a [`ModelSpec`].
@@ -755,10 +791,21 @@ fn emit_native_user_format_json(fmt: NativeUserFormat) -> Option<Value> {
             "prefix": prefix,
             "sep": sep,
         })),
-        NativeUserFormat::MediaHeaderPrefix { item_template } => Some(json!({
-            "kind": "media_header_prefix",
-            "item_template": item_template,
-        })),
+        NativeUserFormat::MediaHeaderPrefix {
+            item_template,
+            draft_prefix,
+        } => {
+            let mut m = Map::new();
+            m.insert("kind".into(), Value::String("media_header_prefix".into()));
+            m.insert(
+                "item_template".into(),
+                Value::String(item_template.to_owned()),
+            );
+            if let Some(prefix) = draft_prefix {
+                m.insert("draft_prefix".into(), Value::String(prefix.to_owned()));
+            }
+            Some(Value::Object(m))
+        }
     }
 }
 
@@ -785,6 +832,9 @@ fn emit_native_unwrap_json(unwrap: NativeOutputUnwrapSpec) -> Option<Value> {
             }
             Some(Value::Object(m))
         }
+        NativeOutputUnwrapSpec::Ph3Upsampler => Some(json!({
+            "kind": "ph3_upsampler",
+        })),
     }
 }
 
@@ -800,7 +850,8 @@ pub struct RecommendedDefaultsSpec {
 /// Prompting discovery metadata and optional native prompt enhancer declared by a model plugin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PromptingSpec {
-    pub dialect: &'static str,
+    /// The form it reads its prompt in. None: it reads no prompt a person writes.
+    pub form: Option<PromptForm>,
     pub edit_first: bool,
     pub capabilities: &'static [&'static str],
     pub styles: &'static [&'static str],
@@ -812,7 +863,7 @@ pub struct PromptingSpec {
 impl PromptingSpec {
     /// Empty prompting spec for non-prompted utility/vision/LLM packages.
     pub const NONE: Self = Self {
-        dialect: "",
+        form: None,
         edit_first: true,
         capabilities: &[],
         styles: &[],
@@ -882,7 +933,8 @@ pub struct CallSpec {
     pub models: &'static [SlotSpec],
 }
 
-/// Cost estimation formulas (CEL over `request` and `measured(machine)`).
+/// Cost estimation formulas (CEL over `request` and `measured(machine)`). `size`: what its time scales with, each in proportion. One
+/// named `work` is what a step takes, for a time that grows faster than its pixels. `ms` empty: timed by its runs and rows alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EstimateSpec {
     pub size: &'static [(&'static str, &'static str)],
@@ -1057,6 +1109,8 @@ pub struct GoesOnSpec {
     pub length: &'static str,
     /// The field that takes the take a go goes on from.
     pub pickup: &'static str,
+    /// Fields that mean one go's own time: a call with one of them filled in isn't made in several.
+    pub alone: &'static [&'static str],
     pub fps: u32,
     /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
     pub every: u32,
@@ -1065,6 +1119,10 @@ pub struct GoesOnSpec {
     pub most: u32,
     /// The frames carried in from the go before.
     pub carries: u32,
+    /// How a go's words are put together from a divided description: `{on}` (how the go before ended, empty in the first), `{look}`,
+    /// `{people}`, `{place}`, `{light}`, `{camera}`, `{sound}`, `{music}`, `{happens}` and `{ends}`, each a sentence or empty. A line
+    /// whose names all come to nothing gets "N/A".
+    pub words: &'static str,
 }
 
 /// Static descriptor for one callable entrypoint exposed by a model plugin.
@@ -1302,6 +1360,12 @@ impl EntrypointSpec {
     /// Override native accelerator backends supported by this entrypoint.
     pub const fn with_backends(mut self, backends: &'static [AcceleratorBackend]) -> Self {
         self.capabilities.backends = Some(backends);
+        self
+    }
+
+    /// Override minimum activation + workspace VRAM overhead (MiB) above GPU weights.
+    pub const fn with_min_activation_vram_mib(mut self, mib: u32) -> Self {
+        self.capabilities.min_activation_vram_mib = Some(mib);
         self
     }
 }
@@ -1590,8 +1654,8 @@ impl ModelSpec {
 
         if let Some(goes) = ep.goes_on {
             func.insert("goes_on".into(), json!({
-                "length": goes.length, "pickup": goes.pickup, "fps": goes.fps, "every": goes.every,
-                "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries,
+                "length": goes.length, "pickup": goes.pickup, "alone": goes.alone, "fps": goes.fps, "every": goes.every,
+                "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries, "words": goes.words,
             }));
         }
 
@@ -1608,7 +1672,7 @@ impl ModelSpec {
             .any(|f| matches!(f.ty, FieldType::Prompt { .. }) || f.name == "prompt");
         if !ep.internal
             && has_prompt_field
-            && (!self.prompting.dialect.is_empty()
+            && (self.prompting.form.is_some()
                 || self.prompting.native_rewriter.is_some()
                 || !self.prompting.capabilities.is_empty())
         {
@@ -1685,13 +1749,11 @@ impl ModelSpec {
             for &(k, v) in est.size {
                 size.insert(k.to_owned(), Value::String(v.to_owned()));
             }
-            func.insert(
-                "estimate".into(),
-                json!({
-                    "size": Value::Object(size),
-                    "ms": est.ms,
-                }),
-            );
+            let mut estimate = Map::from_iter([("size".to_owned(), Value::Object(size))]);
+            if !est.ms.is_empty() {
+                estimate.insert("ms".into(), est.ms.into());
+            }
+            func.insert("estimate".into(), Value::Object(estimate));
         }
 
         if let Some(raw_assets) = ep.assets_json {
@@ -1881,18 +1943,14 @@ impl ModelSpec {
     }
 
     fn emit_prompting_json(&self) -> Option<Value> {
-        if self.prompting.dialect.is_empty()
+        if self.prompting.form.is_none()
             && self.prompting.native_rewriter.is_none()
             && self.prompting.capabilities.is_empty()
         {
             return None;
         }
 
-        let dialect = if self.prompting.dialect.is_empty() {
-            "natural"
-        } else {
-            self.prompting.dialect
-        };
+        let dialect = self.prompting.form.unwrap_or(PromptForm::Words).dialect();
         // Keep `rules` as a concise single-line summary for catalog/discovery listings (`cozy explain
         // --catalog`); the full Markdown prompting guide lives solely in top-level `prompt_guide`
         // (`PROMPT_GUIDE.md`) without duplicating 4–5 KiB per package manifest.

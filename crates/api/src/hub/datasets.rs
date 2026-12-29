@@ -826,6 +826,22 @@ impl LocalDatasetCas {
 
 // ---------------------------------------------------------------- shared pull & push orchestration
 
+/// What's told of a dataset's bytes while its files come or go.
+#[derive(Clone, Copy, Debug)]
+pub enum Stretch {
+    /// So many more have to move.
+    Due(u64),
+    /// So many more have moved.
+    Moved(u64),
+}
+
+pub type Told = Arc<dyn Fn(Stretch) + Send + Sync>;
+
+/// For a caller who shows nobody how far it is.
+pub fn untold() -> Told {
+    Arc::new(|_| ())
+}
+
 /// Options controlling `pull_dataset`.
 #[derive(Debug, Clone)]
 pub struct PullOptions {
@@ -869,6 +885,7 @@ pub async fn pull_dataset(
     target: &DatasetRef,
     dest_dir: Option<&Path>,
     opts: &PullOptions,
+    told: &Told,
 ) -> Result<PullResult, Error> {
     for f in &opts.paths {
         validate_path_filter(f).map_err(Error::Answer)?;
@@ -901,7 +918,7 @@ pub async fn pull_dataset(
     };
 
     let (mut downloaded_objects, mut downloaded_bytes) =
-        download_grant_objects(client, cas, &objects, opts.concurrency).await?;
+        download_grant_objects(client, cas, &objects, opts.concurrency, told).await?;
 
     let tree = cas.read_tree(&snapshot_sha).map_err(Error::Answer)?;
 
@@ -940,7 +957,7 @@ pub async fn pull_dataset(
         let (_, missing_objects) =
             collect_grant_pages(client, &pinned_target, &opts.paths, &file_have).await?;
         let (extra_objs, extra_bytes) =
-            download_grant_objects(client, cas, &missing_objects, opts.concurrency).await?;
+            download_grant_objects(client, cas, &missing_objects, opts.concurrency, told).await?;
         downloaded_objects += extra_objs;
         downloaded_bytes += extra_bytes;
     }
@@ -1030,10 +1047,13 @@ async fn download_grant_objects(
     cas: &LocalDatasetCas,
     objects: &[DatasetGrantObject],
     concurrency: usize,
+    told: &Told,
 ) -> Result<(usize, u64), Error> {
     if objects.is_empty() {
         return Ok((0, 0));
     }
+    let lacks = |object: &&DatasetGrantObject| normalize_sha256(&object.digest).is_ok_and(|sha| !cas.has_blob(&sha));
+    told(Stretch::Due(objects.iter().filter(lacks).map(|object| object.size.max(0) as u64).sum()));
     let sem = Arc::new(Semaphore::new(concurrency.clamp(1, 32)));
     let http = client.bulk_http().clone();
     let mut set = tokio::task::JoinSet::new();
@@ -1059,9 +1079,10 @@ async fn download_grant_objects(
         let cas = cas.clone();
         let url = obj.url.clone();
         let expected_size = obj.size;
+        let told = told.clone();
         set.spawn(async move {
             let _permit = permit;
-            let bytes = download_blob_to_cas(&http, &cas, &url, &sha, expected_size).await?;
+            let bytes = download_blob_to_cas(&http, &cas, &url, &sha, expected_size, &told).await?;
             Ok::<u64, Error>(bytes)
         });
     }
@@ -1083,6 +1104,7 @@ async fn download_blob_to_cas(
     url: &str,
     expected_sha: &str,
     expected_size: i64,
+    told: &Told,
 ) -> Result<u64, Error> {
     let dest = cas.blob_path(expected_sha).map_err(Error::Answer)?;
     if dest.is_file() {
@@ -1110,6 +1132,7 @@ async fn download_blob_to_cas(
             .map_err(|e| Error::Call(format!("write CAS temp file: {e}")))?;
         hasher.update(&chunk);
         written += chunk.len() as u64;
+        told(Stretch::Moved(chunk.len() as u64));
     }
     tmp.as_file()
         .sync_all()
@@ -1230,7 +1253,7 @@ pub async fn push_directory(
         let client = client.clone();
         set.spawn(async move {
             let _permit = permit;
-            client.upload_dataset_blob_file(&sha, length, &path).await
+            client.upload_dataset_blob_file(&sha, length, &path, &untold()).await
         });
     }
 
@@ -1901,15 +1924,26 @@ mod tests {
         let out_dir = tempfile::tempdir().unwrap();
         let target = DatasetRef::parse("acme/bench@1.0.0").unwrap();
 
+        let said = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
+        let told: Told = {
+            let said = said.clone();
+            Arc::new(move |stretch| match stretch {
+                Stretch::Due(bytes) => said.lock().unwrap().0 += bytes,
+                Stretch::Moved(bytes) => said.lock().unwrap().1 += bytes,
+            })
+        };
         let pulled = pull_dataset(
             &client,
             &cas,
             &target,
             Some(out_dir.path()),
             &PullOptions::default(),
+            &told,
         )
         .await
         .unwrap();
+        let (due, moved) = *said.lock().unwrap();
+        assert_eq!((due, moved), (pulled.downloaded_bytes, pulled.downloaded_bytes));
         assert_eq!(pulled.dataset, "acme/bench");
         assert_eq!(pulled.release.as_deref(), Some("1.0.0"));
         assert_eq!(pulled.total_files, 4);
@@ -1954,6 +1988,7 @@ mod tests {
             &target,
             Some(out_dir2.path()),
             &PullOptions::default(),
+            &untold(),
         )
         .await
         .unwrap();
@@ -2056,6 +2091,7 @@ mod tests {
             &DatasetRef::parse("acme/pin").unwrap(),
             Some(out.path()),
             &PullOptions::default(),
+            &untold(),
         )
         .await
         .unwrap();
@@ -2088,6 +2124,7 @@ mod tests {
             &DatasetRef::parse("acme/pin").unwrap(),
             None,
             &PullOptions::default(),
+            &untold(),
         )
         .await
         .unwrap_err();

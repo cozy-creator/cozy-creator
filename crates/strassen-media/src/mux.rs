@@ -13,21 +13,23 @@
 
 use std::f64::consts::FRAC_PI_2;
 #[cfg(feature = "ffmpeg")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "ffmpeg")]
 use std::ffi::{OsStr, OsString};
 #[cfg(feature = "ffmpeg")]
 use std::fs::{self, DirBuilder, File, OpenOptions};
 #[cfg(feature = "ffmpeg")]
-use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 #[cfg(feature = "ffmpeg")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "ffmpeg")]
-use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 #[cfg(feature = "ffmpeg")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "ffmpeg")]
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(feature = "ffmpeg")]
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(feature = "ffmpeg")]
 use std::thread::{self, JoinHandle};
 
@@ -35,6 +37,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "ffmpeg")]
 use crate::image::RgbImage;
+#[cfg(feature = "ffmpeg")]
+use crate::resize::CropRegion;
 #[cfg(feature = "ffmpeg")]
 use crate::signs::{self, Sign, Watch};
 use crate::{MediaError, Result};
@@ -1167,8 +1171,16 @@ impl Mp4StreamWriterConfig {
         self
     }
 
+    /// For a model's video that's kept: written so that `splice_video` can put a part behind it without encoding it again. x264's faster
+    /// presets leave false edges, which build up until the next key frame and are gone there at once (cr-696).
+    pub fn for_keeping(self) -> Self {
+        let (preset, crf) = crate::splice::WRITTEN[0];
+        self.with_preset(preset).with_crf(crf)
+    }
+
     /// For a part that `splice_video` encodes again: next to nothing is lost before that.
     pub fn for_splicing(mut self) -> Self {
+        self.preset = "ultrafast".into();
         self.crf = 8;
         self.lossless_audio = true;
         self
@@ -1221,19 +1233,87 @@ pub struct Mp4WriteSummary {
     pub has_audio: bool,
 }
 
-/// Maximum RGB8 chunks queued in flight between GPU decode and the async `ffmpeg` stdin thread.
 #[cfg(feature = "ffmpeg")]
-const MP4_STDIN_QUEUE_CAPACITY: usize = 4;
+impl Mp4WriteSummary {
+    /// Verify this mux wrote a positive, exact `expected_frames` count.
+    pub fn verify_frames(&self, expected_frames: usize) -> Result<()> {
+        if expected_frames == 0 || self.frames_written != expected_frames {
+            return Err(MediaError::Runtime(format!(
+                "incomplete MP4 mux: wrote {}/{expected_frames} frames",
+                self.frames_written
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// x264's memory goes by its threads. Left alone it takes three for two cores: at 3840 × 2160 1.2 GB on 4 cores, 7.3 on 64 (cr-714).
+/// And no more than one for 32 rows of pixels, as it does by itself.
+#[cfg(feature = "ffmpeg")]
+fn x264_threads(height: u32) -> usize {
+    let cores = thread::available_parallelism().map_or(8, |cores| cores.get());
+    (cores * 3 / 2).min(12).min(height as usize / 32).max(1)
+}
+
+/// What `ffmpeg` and the frames that wait for it take in RAM while an MP4 of this size is written: measured with 12 threads.
+pub const fn mp4_writer_bytes(width: usize, height: usize, chunk_frames: usize) -> usize {
+    width * height * (210 + 2 * 3 * chunk_frames)
+}
+
+/// The pictures that wait for `ffmpeg` take no more than this, or are one chunk.
+#[cfg(feature = "ffmpeg")]
+const MP4_WAITING_BYTES: usize = 256 << 20;
+
+/// How many bytes of pictures wait for `ffmpeg`. `None`: nobody writes any more, and nobody waits for it.
+#[cfg(feature = "ffmpeg")]
+struct Waiting {
+    bytes: Mutex<Option<usize>>,
+    fewer: Condvar,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Waiting {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { bytes: Mutex::new(Some(0)), fewer: Condvar::new() })
+    }
+
+    fn add(&self, bytes: usize) {
+        let waiting = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let full = |waiting: &mut Option<usize>| waiting.is_some_and(|waiting| waiting > 0 && waiting + bytes > MP4_WAITING_BYTES);
+        let mut waiting = self.fewer.wait_while(waiting, full).unwrap_or_else(|e| e.into_inner());
+        *waiting = waiting.map(|waiting| waiting + bytes);
+    }
+
+    fn change(&self, to: impl FnOnce(usize) -> Option<usize>) {
+        let mut waiting = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *waiting = waiting.and_then(to);
+        self.fewer.notify_all();
+    }
+}
+
+/// Once this is gone, nobody waits any more: the next chunk finds that nobody writes.
+#[cfg(feature = "ffmpeg")]
+struct Writing(Arc<Waiting>);
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.change(|_| None);
+    }
+}
 
 #[cfg(feature = "ffmpeg")]
 fn spawn_stdin_writer(
     mut stdin: ChildStdin,
     frame_bytes: usize,
     rx: Receiver<Vec<u8>>,
+    waiting: Arc<Waiting>,
 ) -> JoinHandle<std::io::Result<()>> {
     let sign = Sign::of_this_run();
     thread::spawn(move || {
+        let waiting = Writing(waiting);
         while let Ok(chunk) = rx.recv() {
+            waiting.0.change(|waiting| Some(waiting - chunk.len()));
             // Frame by frame: a decoder hands over dozens at once.
             for frame in chunk.chunks(frame_bytes) {
                 stdin.write_all(frame)?;
@@ -1263,7 +1343,8 @@ pub struct Mp4StreamWriter {
     frames_written: usize,
     audio_samples: Option<usize>,
     video_child: Option<Child>,
-    video_tx: Option<SyncSender<Vec<u8>>>,
+    video_tx: Option<Sender<Vec<u8>>>,
+    waiting: Arc<Waiting>,
     stdin_thread: Option<JoinHandle<std::io::Result<()>>>,
     stderr_thread: Option<JoinHandle<Vec<u8>>>,
     /// Holds the sound while `ffmpeg` reads it.
@@ -1345,7 +1426,7 @@ impl Mp4StreamWriter {
         cmd.args([
             "-vf",
             &format!(
-                "scale=in_range=full:out_range={vf_range}:in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709"
+                "scale=in_range=full:out_range={vf_range}:in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:range={vf_range}"
             ),
             "-c:v",
             "libx264",
@@ -1353,6 +1434,8 @@ impl Mp4StreamWriter {
             &config.preset,
             "-crf",
             &config.crf.to_string(),
+            "-threads:v",
+            &x264_threads(config.height).to_string(),
             "-pix_fmt",
             "yuv420p",
             "-colorspace",
@@ -1401,8 +1484,9 @@ impl Mp4StreamWriter {
             }
         };
 
-        let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(MP4_STDIN_QUEUE_CAPACITY);
-        let stdin_thread = spawn_stdin_writer(stdin, frame_bytes, video_rx);
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>();
+        let waiting = Waiting::new();
+        let stdin_thread = spawn_stdin_writer(stdin, frame_bytes, video_rx, Arc::clone(&waiting));
 
         Ok(Self {
             config,
@@ -1411,6 +1495,7 @@ impl Mp4StreamWriter {
             audio_samples: sound.map(|(left, _)| left.len()),
             video_child: Some(child),
             video_tx: Some(video_tx),
+            waiting,
             stdin_thread: Some(stdin_thread),
             stderr_thread,
             sound_dir,
@@ -1418,8 +1503,7 @@ impl Mp4StreamWriter {
         })
     }
 
-    /// Stream an incremental RGB8 frame chunk (`frame_count` frames) into the bounded async
-    /// `ffmpeg` stdin writer queue (up to 4 chunks in flight).
+    /// Hands `frame_count` frames to the thread that writes to `ffmpeg`. Waits while [`MP4_WAITING_BYTES`] are waiting there.
     pub fn push_rgb8_chunk(&mut self, rgb8: &[u8], frame_count: usize) -> Result<()> {
         self.validate_rgb8_chunk(rgb8.len(), frame_count)?;
         if frame_count == 0 {
@@ -1455,6 +1539,7 @@ impl Mp4StreamWriter {
         let Some(tx) = self.video_tx.as_ref() else {
             return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
         };
+        self.waiting.add(rgb8.len());
         if tx.send(rgb8).is_err() {
             self.end()?;
             return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
@@ -1473,6 +1558,13 @@ impl Mp4StreamWriter {
             audio_samples_written: self.audio_samples.unwrap_or(0),
             has_audio: self.audio_samples.is_some(),
         })
+    }
+
+    /// Finalize the MP4 container and verify `expected_frames > 0` and exact `frames_written`.
+    pub fn finish_verified(self, expected_frames: usize) -> Result<Mp4WriteSummary> {
+        let summary = self.finish()?;
+        summary.verify_frames(expected_frames)?;
+        Ok(summary)
     }
 
     /// Waits until ffmpeg has ended; if it failed, the error is what ffmpeg said.
@@ -1511,6 +1603,28 @@ impl Mp4StreamWriter {
         }
         deferred_broken_pipe.map_or(Ok(()), |err| Err(err.into()))
     }
+}
+
+/// Encode packed `RGB8` frames (plus optional stereo F32 PCM) via [`Mp4StreamWriter`] to
+/// `cfg.output_path`, optionally verify `frame_count > 0` and exact frames written, and return
+/// the finished MP4 bytes.
+#[cfg(feature = "ffmpeg")]
+pub fn mux_rgb8_mp4_bytes(
+    cfg: Mp4StreamWriterConfig,
+    frames_rgb: &[u8],
+    frame_count: usize,
+    audio: Option<(&[f32], &[f32])>,
+    verify_frames: bool,
+) -> Result<Vec<u8>> {
+    let out_path = cfg.output_path.clone();
+    let mut writer = Mp4StreamWriter::start(cfg, audio)?;
+    writer.push_rgb8_chunk(frames_rgb, frame_count)?;
+    if verify_frames {
+        let _ = writer.finish_verified(frame_count)?;
+    } else {
+        let _ = writer.finish()?;
+    }
+    Ok(fs::read(&out_path)?)
 }
 
 /// Probed audio stream summary for a video container or standalone audio file (WAV/MP3/FLAC/M4A/OGG).
@@ -1963,6 +2077,25 @@ impl Mp4Probe {
         }
     }
 
+    /// `true` when the probed video stream carries HDR transfer/colorimetry metadata (PQ
+    /// `smpte2084`, HLG `arib-std-b67`, BT.2020 primaries, or BT.2020 matrix coefficients).
+    #[inline]
+    pub fn is_hdr(&self) -> bool {
+        let has_hdr_trc = self.color_transfer.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("smpte2084") || t.eq_ignore_ascii_case("arib-std-b67")
+        });
+        let has_bt2020_primaries = self
+            .color_primaries
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("bt2020"));
+        let has_bt2020_space = self.color_space.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("bt2020nc") || t.eq_ignore_ascii_case("bt2020c")
+        });
+        has_hdr_trc || has_bt2020_primaries || has_bt2020_space
+    }
+
     /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers do.
     pub(crate) fn untagged_colors(&self) -> &'static str {
         let lines = if matches!(self.rotation_deg, 90 | 270) { self.width } else { self.height };
@@ -2189,6 +2322,36 @@ impl Mp4Reader {
         start_frame: usize,
         max_frames: Option<usize>,
     ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
+        let select = match max_frames {
+            _ if start_frame == 0 => None,
+            Some(n) => {
+                let end_incl = start_frame
+                    .checked_add(n)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| {
+                        MediaError::Geometry(format!(
+                            "start_frame ({start_frame}) + max_frames ({n}) overflow"
+                        ))
+                    })?;
+                Some(format!("between(n\\,{start_frame}\\,{end_incl})"))
+            }
+            None => Some(format!("gte(n\\,{start_frame})")),
+        };
+        Self::read_selected_frames_rgb8(path, select, max_frames)
+    }
+
+    /// The frames of `path` with these numbers, in the order they're shown. One past its end is left out.
+    pub fn read_video_frames_at(path: &Path, frames: &BTreeSet<usize>) -> Result<DecodedVideoRgb8> {
+        let each: Vec<String> = frames.iter().map(|frame| format!("eq(n\\,{frame})")).collect();
+        Self::read_selected_frames_rgb8(path, Some(each.join("+")), Some(frames.len())).map(|(_, frames)| frames)
+    }
+
+    /// The frames that ffmpeg's `select` takes, all without it, up to `max_frames`.
+    fn read_selected_frames_rgb8(
+        path: &Path,
+        select: Option<String>,
+        max_frames: Option<usize>,
+    ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
         let (mut probe, non_square_sar, _) = Self::probe_internal(path)?;
         if max_frames == Some(0) {
             let (width, height) = (probe.width, probe.height);
@@ -2216,22 +2379,8 @@ impl Mp4Reader {
         if probe.color_space.is_none() {
             vf_parts.push(format!("setparams=colorspace={}", probe.untagged_colors()));
         }
-        if start_frame > 0 {
-            let end_expr = match max_frames {
-                Some(n) => {
-                    let end_incl = start_frame
-                        .checked_add(n)
-                        .and_then(|v| v.checked_sub(1))
-                        .ok_or_else(|| {
-                            MediaError::Geometry(format!(
-                                "start_frame ({start_frame}) + max_frames ({n}) overflow"
-                            ))
-                        })?;
-                    format!("between(n\\,{start_frame}\\,{end_incl})")
-                }
-                None => format!("gte(n\\,{start_frame})"),
-            };
-            vf_parts.push(format!("select='{end_expr}'"));
+        if let Some(select) = select {
+            vf_parts.push(format!("select='{select}'"));
         }
         if non_square_sar {
             vf_parts.push(format!(
@@ -2243,9 +2392,7 @@ impl Mp4Reader {
             cmd.args(["-vf", &vf_parts.join(",")]);
         }
         cmd.args(ffmpeg_passthrough_args());
-        if start_frame == 0
-            && let Some(n) = max_frames
-        {
+        if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
         }
         cmd.args([
@@ -2441,6 +2588,344 @@ impl Mp4Reader {
             left,
             right,
         })
+    }
+}
+
+/// Hardened streaming RGB8 video frame reader backed by a single bounded-memory `ffmpeg` PAM
+/// (`P7`, `DEPTH 3`, `MAXVAL 255`) pipe.
+///
+/// Never buffers the entire clip in memory: holds only one frame pipe buffer at a time so 1080p
+/// and 4K videos stream with O(1) RAM. Optional `crop` and `scale` run directly inside `ffmpeg`'s
+/// SIMD filtergraph before emitting PAM frames.
+#[cfg(feature = "ffmpeg")]
+pub struct Mp4FrameStreamReader {
+    probe: Mp4Probe,
+    width: u32,
+    height: u32,
+    strict_dims: bool,
+    label: String,
+    frames_read: usize,
+    eof: bool,
+    child: Option<Child>,
+    stdout: Option<BufReader<ChildStdout>>,
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
+    _watch: Watch,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Mp4FrameStreamReader {
+    /// Open a streaming RGB8 frame reader over `path`, applying display-matrix rotation and
+    /// square-pixel SAR, optional native-coordinate `crop`, and optional `scale` (`(width, height)`
+    /// with validated `scale_flags`, defaulting to `"lanczos+accurate_rnd+full_chroma_int"`).
+    pub fn open(
+        path: &Path,
+        crop: Option<CropRegion>,
+        scale: Option<(u32, u32)>,
+        scale_flags: Option<&str>,
+    ) -> Result<Self> {
+        let (probe, non_square_sar, _) = Mp4Reader::probe_internal(path)?;
+        let label = path.display().to_string();
+        let _ = crate::image::check_pixel_limit(probe.width, probe.height, &label)?;
+
+        if let Some(r) = crop {
+            if r.width == 0
+                || r.height == 0
+                || r.x.saturating_add(r.width) > probe.width as usize
+                || r.y.saturating_add(r.height) > probe.height as usize
+            {
+                return Err(MediaError::Geometry(format!(
+                    "Mp4FrameStreamReader crop {r:?} out of bounds for {}x{} ({label})",
+                    probe.width, probe.height
+                )));
+            }
+        }
+        let (out_w, out_h) = match scale {
+            Some((sw, sh)) => {
+                if sw == 0 || sh == 0 {
+                    return Err(MediaError::Geometry(format!(
+                        "Mp4FrameStreamReader invalid scale {sw}x{sh} ({label})"
+                    )));
+                }
+                let _ = crate::image::check_pixel_limit(sw, sh, &label)?;
+                (sw, sh)
+            }
+            None => match crop {
+                Some(r) => (r.width as u32, r.height as u32),
+                None => (probe.width, probe.height),
+            },
+        };
+        let flags = scale_flags.unwrap_or("lanczos+accurate_rnd+full_chroma_int");
+        if flags.is_empty()
+            || !flags
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'+')
+        {
+            return Err(MediaError::Config(format!(
+                "invalid ffmpeg swscale flags {flags:?}"
+            )));
+        }
+
+        let input_args = ffmpeg_input_args(path, true, true)?;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-loglevel", "error", "-nostdin"])
+            .args(&input_args);
+
+        let mut vf_parts: Vec<String> = Vec::new();
+        if probe.color_space.is_none() {
+            vf_parts.push(format!("setparams=colorspace={}", probe.untagged_colors()));
+        }
+        if non_square_sar {
+            vf_parts.push(format!(
+                "scale=w={}:h={}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1",
+                probe.width, probe.height
+            ));
+        }
+        if let Some(r) = crop
+            && (r.x != 0
+                || r.y != 0
+                || r.width != probe.width as usize
+                || r.height != probe.height as usize)
+        {
+            // Convert to full-resolution RGB24 before cropping with `exact=1` so subsampled
+            // `yuv420p` inputs never silently snap odd `x`/`y`/`w`/`h` coordinates to even pixels.
+            vf_parts.push(format!(
+                "format=rgb24,crop=w={}:h={}:x={}:y={}:exact=1",
+                r.width, r.height, r.x, r.y
+            ));
+        }
+        if let Some((sw, sh)) = scale {
+            let cur_w = crop.map_or(probe.width, |r| r.width as u32);
+            let cur_h = crop.map_or(probe.height, |r| r.height as u32);
+            if sw != cur_w || sh != cur_h {
+                vf_parts.push(format!("scale=w={sw}:h={sh}:flags={flags}"));
+            }
+        }
+        if !vf_parts.is_empty() {
+            cmd.args(["-vf", &vf_parts.join(",")]);
+        }
+        cmd.args(ffmpeg_passthrough_args());
+        cmd.args([
+            "-sws_flags",
+            "bicubic+accurate_rnd+full_chroma_int",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "pam",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+
+        let (mut child, watch) = signs::start(
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|e| MediaError::Runtime(format!("failed to invoke ffmpeg stream decode: {e}")))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MediaError::Runtime("ffmpeg stream decode missing piped stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| MediaError::Runtime("ffmpeg stream decode missing piped stderr".into()))?;
+        let stderr_thread = Some(spawn_stderr_drain(stderr));
+
+        Ok(Self {
+            probe,
+            width: out_w,
+            height: out_h,
+            strict_dims: crop.is_some() || scale.is_some(),
+            label,
+            frames_read: 0,
+            eof: false,
+            child: Some(child),
+            stdout: Some(BufReader::with_capacity(256 * 1024, stdout)),
+            stderr_thread,
+            _watch: watch,
+        })
+    }
+
+    #[inline]
+    pub fn probe(&self) -> &Mp4Probe {
+        &self.probe
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[inline]
+    pub fn frames_read(&self) -> usize {
+        self.frames_read
+    }
+
+    /// Read the next RGB8 frame into `dst` (reusing its capacity), returning `Ok(true)` if a frame
+    /// was read or `Ok(false)` on clean EOF.
+    pub fn read_next_frame_into(&mut self, dst: &mut Vec<u8>) -> Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut line = String::new();
+        let magic_bytes = {
+            let Some(reader) = self.stdout.as_mut() else {
+                self.eof = true;
+                return Ok(false);
+            };
+            reader.read_line(&mut line).map_err(|e| {
+                MediaError::Runtime(format!(
+                    "ffmpeg stream decode read error for {}: {e}",
+                    self.label
+                ))
+            })?
+        };
+        if magic_bytes == 0 {
+            self.eof = true;
+            self.stdout.take();
+            self.verify_eof_exit()?;
+            return Ok(false);
+        }
+        if line.trim_end_matches(['\r', '\n']) != "P7" {
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg stream decode returned invalid PAM magic {:?} on frame {} for {}",
+                line, self.frames_read, self.label
+            )));
+        }
+
+        let mut width: Option<u32> = None;
+        let mut height: Option<u32> = None;
+        let mut depth: Option<usize> = None;
+        let mut maxval: Option<u32> = None;
+        let mut saw_endhdr = false;
+
+        let reader = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| MediaError::Runtime("ffmpeg stream stdout closed".into()))?;
+        for _ in 0..64 {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(|e| {
+                MediaError::Runtime(format!(
+                    "ffmpeg stream decode header read error for {}: {e}",
+                    self.label
+                ))
+            })?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed == "ENDHDR" {
+                saw_endhdr = true;
+                break;
+            }
+            let mut parts = trimmed.split_whitespace();
+            if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+                match key {
+                    "WIDTH" => width = val.parse().ok(),
+                    "HEIGHT" => height = val.parse().ok(),
+                    "DEPTH" => depth = val.parse().ok(),
+                    "MAXVAL" => maxval = val.parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+
+        if !saw_endhdr || depth != Some(3) || maxval != Some(255) {
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg stream decode returned unsupported PAM header (depth={depth:?}, maxval={maxval:?}) for {}",
+                self.label
+            )));
+        }
+        let w = width.filter(|&v| v > 0).ok_or_else(|| {
+            MediaError::Runtime(format!("ffmpeg PAM frame missing WIDTH for {}", self.label))
+        })?;
+        let h = height.filter(|&v| v > 0).ok_or_else(|| {
+            MediaError::Runtime(format!("ffmpeg PAM frame missing HEIGHT for {}", self.label))
+        })?;
+        if self.frames_read == 0 {
+            let _ = crate::image::check_pixel_limit(w, h, &self.label)?;
+            if self.strict_dims && (w != self.width || h != self.height) {
+                return Err(MediaError::Geometry(format!(
+                    "ffmpeg stream decode produced {w}x{h}, expected requested {}x{} for {}",
+                    self.width, self.height, self.label
+                )));
+            }
+            self.width = w;
+            self.height = h;
+        } else if w != self.width || h != self.height {
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg stream decode changed frame dimensions mid-stream ({}x{} -> {w}x{h}) for {}",
+                self.width, self.height, self.label
+            )));
+        }
+
+        let frame_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("streamed PAM RGB8 frame size overflow".into()))?;
+        dst.resize(frame_bytes, 0);
+        reader.read_exact(dst).map_err(|e| {
+            MediaError::Runtime(format!(
+                "ffmpeg stream decode truncated frame {} ({frame_bytes} B) for {}: {e}",
+                self.frames_read, self.label
+            ))
+        })?;
+        self.frames_read += 1;
+        Ok(true)
+    }
+
+    fn verify_eof_exit(&mut self) -> Result<()> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        let status = child
+            .wait()
+            .map_err(|e| MediaError::Runtime(format!("failed waiting on ffmpeg stream decode: {e}")))?;
+        let stderr_bytes = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            if stderr_text.contains("exceeds specified max pixel count") {
+                return Err(MediaError::Geometry(format!(
+                    "image_too_large: ffmpeg stream decode refused input over {} MP: {}",
+                    crate::image::MAX_IMAGE_PIXELS / 1_000_000,
+                    stderr_text.trim()
+                )));
+            }
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg stream decode failed ({status}) for {}: {}",
+                self.label,
+                stderr_text.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for Mp4FrameStreamReader {
+    fn drop(&mut self) {
+        drop(self.stdout.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -2884,6 +3369,34 @@ mod tests {
         }
     }
 
+    /// Large frames wait for each other, and for nobody once ffmpeg is gone, however many come.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn nobody_waits_for_a_writer_that_is_gone() {
+        let waiting = Waiting::new();
+        let writing = Writing(Arc::clone(&waiting));
+        let large = MP4_WAITING_BYTES * 3 / 4;
+        waiting.add(large);
+        let (came, next) = mpsc::channel();
+        let pushing = {
+            let waiting = Arc::clone(&waiting);
+            thread::spawn(move || {
+                for _ in 0..3 {
+                    waiting.add(large);
+                    came.send(()).unwrap();
+                }
+            })
+        };
+        assert!(next.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "it waits for the first one");
+        writing.0.change(|waiting| Some(waiting - large));
+        next.recv().unwrap();
+        assert!(next.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        drop(writing);
+        next.recv().unwrap();
+        next.recv().unwrap();
+        pushing.join().unwrap();
+    }
+
     #[cfg(feature = "ffmpeg")]
     #[test]
     fn a_writer_does_not_bring_back_a_folder_that_has_gone() {
@@ -3047,5 +3560,132 @@ mod tests {
             .unwrap()
         );
         assert!(!silent_out.exists());
+
+        // 7. `Mp4WriteSummary::verify_frames`, `finish_verified`, and `mux_rgb8_mp4_bytes`.
+        summary.verify_frames(8).unwrap();
+        assert!(summary.verify_frames(0).is_err());
+        assert!(summary.verify_frames(7).is_err());
+
+        let verified_path = dir.path().join("verified.mp4");
+        let mut vw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&verified_path, w, h).with_preset("ultrafast"),
+            None,
+        )
+        .unwrap();
+        vw.push_rgb8_chunk(&chunk, 8).unwrap();
+        assert_eq!(vw.finish_verified(8).unwrap().frames_written, 8);
+
+        let mismatched_path = dir.path().join("mismatched.mp4");
+        let mut mw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&mismatched_path, w, h).with_preset("ultrafast"),
+            None,
+        )
+        .unwrap();
+        mw.push_rgb8_chunk(&chunk, 8).unwrap();
+        assert!(mw.finish_verified(9).is_err());
+
+        let bytes_av = mux_rgb8_mp4_bytes(
+            Mp4StreamWriterConfig::new(dir.path().join("bytes_av.mp4"), w, h)
+                .with_preset("ultrafast"),
+            &chunk,
+            8,
+            Some((&audio, &audio)),
+            true,
+        )
+        .unwrap();
+        assert!(!bytes_av.is_empty());
+        assert!(
+            mux_rgb8_mp4_bytes(
+                Mp4StreamWriterConfig::new(dir.path().join("bytes_zero.mp4"), w, h)
+                    .with_preset("ultrafast"),
+                &[],
+                0,
+                None,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn stream_reader_preserves_exact_odd_crop_offset_and_dims_on_yuv420p() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("odd_crop.mp4");
+        let (w, h) = (192usize, 108usize);
+        // Exact odd crop region matching `1920x1080 -> 1344x768` style odd offset (`x=15`) plus
+        // odd `y=3`, odd `width=161`, odd `height=101`.
+        let crop = CropRegion {
+            x: 15,
+            y: 3,
+            width: 161,
+            height: 101,
+        };
+        let mut frame = vec![16u8; w * h * 3];
+        for y in crop.y..(crop.y + crop.height) {
+            for x in crop.x..(crop.x + crop.width) {
+                let p = (y * w + x) * 3;
+                frame[p] = 240;
+                frame[p + 1] = 240;
+                frame[p + 2] = 240;
+            }
+        }
+        let mut writer = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::all_intra(&clip, w as u32, h as u32)
+                .with_crf(2)
+                .with_preset("ultrafast"),
+            None,
+        )
+        .unwrap();
+        writer.push_rgb8_chunk(&frame, 1).unwrap();
+        writer.finish().unwrap();
+
+        let mut reader = Mp4FrameStreamReader::open(&clip, Some(crop), None, None).unwrap();
+        let mut out = Vec::new();
+        assert!(reader.read_next_frame_into(&mut out).unwrap());
+        assert_eq!((reader.width(), reader.height()), (crop.width as u32, crop.height as u32));
+        assert_eq!(out.len(), crop.width * crop.height * 3);
+        // If `yuv420p` snapped `x=15 -> 14` or `y=3 -> 2`, the first column/row would be dark (~16).
+        let px = |x: usize, y: usize| -> u8 { out[(y * crop.width + x) * 3] };
+        assert!(px(0, 50) > 200, "x=15 left column snapped to x=14: luma={}", px(0, 50));
+        assert!(px(80, 0) > 200, "y=3 top row snapped to y=2: luma={}", px(80, 0));
+        assert!(
+            px(crop.width - 1, 50) > 200,
+            "rightmost odd-width column clipped: luma={}",
+            px(crop.width - 1, 50)
+        );
+        assert!(
+            px(80, crop.height - 1) > 200,
+            "bottommost odd-height row clipped: luma={}",
+            px(80, crop.height - 1)
+        );
+        assert!(!reader.read_next_frame_into(&mut out).unwrap());
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn frames_read_by_their_numbers_are_those_frames() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=24:d=2", "-g", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status();
+        assert!(made.unwrap().success());
+        let all = Mp4Reader::read_video_frames_rgb8(&clip, 0, None).unwrap();
+        assert_eq!(all.frame_count, 48);
+        let some = Mp4Reader::read_video_frames_at(&clip, &BTreeSet::from([31, 0, 7, 47, 48])).unwrap();
+        assert_eq!(some.frame_count, 4);
+        for (at, frame) in [0, 7, 31, 47].into_iter().enumerate() {
+            assert!(some.frame(at) == all.frame(frame), "frame {frame}");
+        }
+        let part = Mp4Reader::read_video_frames_rgb8(&clip, 5, Some(3)).unwrap();
+        assert!((0..3).all(|at| part.frame(at) == all.frame(5 + at)) && part.frame_count == 3);
     }
 }

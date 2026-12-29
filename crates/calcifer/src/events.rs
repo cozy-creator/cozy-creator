@@ -62,6 +62,9 @@ pub(crate) fn edits() -> tokio::sync::watch::Receiver<u64> {
     EDITS.subscribe()
 }
 
+/// The order in which locks are taken: the list of open projects (`project::Projects`), then a project's session (`project::vault`), then
+/// these lists or `SHOWN`. Those come last: while one is held no project is asked for anything, not even its id or its revision, which can
+/// wait for its session, and none is let go of, as its last holder closes it.
 struct Projects {
     generation: String,
     sequence: AtomicU64,
@@ -171,7 +174,8 @@ fn current_cursor(id: &str) -> Option<ProjectEventCursor> {
 }
 
 fn owe(dir: &Path, settled: bool) {
-    PROJECTS.owed.lock().expect("owed lock").entry(project::project_id(dir)).or_insert_with(|| (dir.to_owned(), false)).1 |= settled;
+    let id = project::project_id(dir);
+    PROJECTS.owed.lock().expect("owed lock").entry(id).or_insert_with(|| (dir.to_owned(), false)).1 |= settled;
     PROJECTS.wake.notify_one();
 }
 
@@ -186,9 +190,8 @@ pub(crate) fn project_looked(dir: &Path, rev: String) {
 }
 
 fn moved(dir: &Path, rev: impl FnOnce() -> String) {
-    let id = project::project_id(dir);
+    let (id, rev) = (project::project_id(dir), rev());
     let mut revs = PROJECTS.revs.lock().expect("revs lock");
-    let rev = rev();
     if revs.get(&id) != Some(&rev) {
         revs.insert(id, rev);
         drop(revs);
@@ -311,8 +314,8 @@ pub(crate) fn project_closed(id: &str) {
 
 /// `dir`'s project opens, before anything reads it: only a change from here on is news.
 pub(crate) fn project_opened(dir: &Path) {
-    let mut revs = PROJECTS.revs.lock().expect("revs lock");
-    revs.entry(project::project_id(dir)).or_insert_with(|| project::revision(dir));
+    let (id, rev) = (project::project_id(dir), project::revision(dir));
+    PROJECTS.revs.lock().expect("revs lock").entry(id).or_insert(rev);
 }
 
 /// Tells every stream these rows of project `id`'s canvas changed; none is a row gone.
@@ -732,7 +735,8 @@ pub(crate) async fn show(
             let prev = std::mem::replace(
                 held,
                 Shows {
-                    readers,
+                    // Taken: if the stream has ended, they're let go of outside `SHOWN`.
+                    readers: std::mem::take(&mut readers),
                     machines: shown.machines,
                     gpus: shown.gpus,
                     page,

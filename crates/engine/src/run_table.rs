@@ -54,10 +54,10 @@ impl JournalBackend {
     }
 
     /// Does an emptying that the journal's WAL owes (a reader outside Engine held a retirement's pages), on the status reader's connection,
-    /// which holds that reader off: not if it reads just now, then a later write does it. With the journal `_held`, as in `Engine::empty_wal`.
-    pub(crate) fn empty_owed(&self, _held: &Journal) {
+    /// which holds that reader off: not if it reads just now, then a later write does it. With the journal `held`, as in `Engine::empty_wal`.
+    pub(crate) fn empty_owed(&self, held: &Journal) {
         if let (false, Some(Ok(reader))) = (self.zero_trace, self.reader.as_ref().map(Mutex::try_lock)) {
-            if Journal::wal_retry() { reader.empty_wal(); }
+            if held.wal_retry() { reader.empty_wal(); }
         }
     }
 
@@ -577,9 +577,11 @@ impl RunTable {
             needs: None,
             needs_vram: None,
             size: None,
+            sized: false,
             width: 0,
             acceptance_boot_id: String::new(),
             revision_ceiling: 1,
+            history: (0, 0),
             attempt: 0,
             waiting_reason: waiting.map(String::from),
             waiting: None,
@@ -671,6 +673,16 @@ impl RunTable {
         key: &RunKey,
         f: impl FnOnce(&mut LiveRun) -> io::Result<T>,
     ) -> io::Result<Option<(T, PendingWaiters)>> {
+        Ok(self.mutate_to(key, f, |_| ())?.map(|(out, (), waiters)| (out, waiters)))
+    }
+
+    /// [`Self::mutate`], with what `left` takes of the record as it's left: `f` sees it before it has its new revision (cr-648).
+    pub(crate) fn mutate_to<T, L>(
+        &self,
+        key: &RunKey,
+        f: impl FnOnce(&mut LiveRun) -> io::Result<T>,
+        left: impl FnOnce(&Execution) -> L,
+    ) -> io::Result<Option<(T, L, PendingWaiters)>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(live) = inner.runs.get_mut(key) else {
             return Ok(None);
@@ -694,7 +706,7 @@ impl RunTable {
             .max(live.record.revision_ceiling)
             .saturating_add(1);
         live.record.revision_ceiling = if live.record.observed() {
-            live.record.revision.saturating_add(4096)
+            live.record.revision.saturating_add(crate::journal::REVISION_WINDOW)
         } else {
             live.record.revision
         };
@@ -711,6 +723,7 @@ impl RunTable {
         };
         Ok(Some((
             out,
+            left(&live.record),
             PendingWaiters {
                 waiters,
                 terminal_record,
@@ -819,9 +832,8 @@ impl RunTable {
             .iter()
             .filter_map(|child_id| {
                 let ck = RunKey::new(parent_key.scope.clone(), child_id);
-                inner.runs.get(&ck).map(|c| c.record.clone())
+                inner.runs.get(&ck).filter(|c| !c.record.state.terminal()).map(|c| c.record.clone())
             })
-            .filter(|rec| !rec.state.terminal())
             .collect()
     }
 

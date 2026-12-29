@@ -26,6 +26,7 @@ use platform::{
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
+pub use crate::{held_models::held_models, reclaim::share};
 use crate::{
     api::{
         auth::VerifiedActor,
@@ -164,6 +165,11 @@ pub struct LocalBootOptions {
     pub on_idle_stop: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// Where the store of this computer's machine is, whether it runs or not.
+pub fn local_store(home: &Home, config: &::api::config::Config) -> io::Result<PathBuf> {
+    Ok(crate::config::for_local(home, config)?.grant.layout.store)
+}
+
 /// Single daemon-owned TensorFS [`tensorfs::store::StoreWriter`] handle shared with Calcifer.
 pub type SharedStoreWriter = Arc<Mutex<tensorfs::store::StoreWriter>>;
 
@@ -181,6 +187,26 @@ impl Drop for HeldLocks {
         // same process cannot retain `flock(2)` on an inherited open file description.
         let _ = self._owner.unlock();
     }
+}
+
+/// The executors of this computer's own machine get a group of their own, and this process one beside it ([`platform::contain::apart`]).
+/// For the process that will run that machine, before it holds anything: what memory it has by then stays counted where it was.
+pub fn apart(home: &platform::paths::Home, shared: &::api::config::Config) {
+    let Ok(config) = crate::config::for_local(home, shared) else { return }; // the machine's start says why
+    let engine = config.grant.layout.engine();
+    if config.mode == ::api::config::MachineMode::Shared && std::fs::create_dir_all(&engine).is_ok() {
+        group_apart(&engine);
+    }
+}
+
+/// Once made, the groups stay for as long as this process lives.
+fn group_apart(engine: &std::path::Path) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let made = platform::contain::apart(&platform::contain::namespace(engine));
+    SAID.call_once(|| match made {
+        Ok(group) => tracing::info!("this machine's executors have a group of their own, {}", group.display()),
+        Err(why) => tracing::info!("this machine's executors have no group of their own: {why}"),
+    });
 }
 
 /// Owns a live in-process local engine instance inside Calcifer: its root/store locks,
@@ -268,11 +294,11 @@ impl InProcessHost {
         Self::boot_local_telling(options, Arc::new(|_| {})).await
     }
 
-    /// The same. `downloads` is told, in words a person reads, what the machine downloads for its graphics card, at its start or
+    /// The same. `downloads` is told what the machine downloads for its graphics card, as it moves, at its start or
     /// later, and how far that is; None once it's over.
     pub async fn boot_local_telling(
         options: LocalBootOptions,
-        downloads: Arc<dyn Fn(Option<String>) + Send + Sync>,
+        downloads: Arc<dyn Fn(Option<crate::ForTheCard>) + Send + Sync>,
     ) -> io::Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::current();
         let LocalBootOptions {
@@ -293,6 +319,7 @@ impl InProcessHost {
                 grant,
                 visible_devices,
                 gpu_memory_limit,
+                models_budget,
                 mode,
                 display_pace,
                 logs,
@@ -355,10 +382,15 @@ impl InProcessHost {
                 .map(|stuck| format!("the engine before this one ({})", stuck.line()));
             let (owner_lock, store_writer, store) =
                 crate::serve::own(&engine, &layout.store, false, holder.as_deref())?;
+            crate::reclaim::share(&store, models_budget);
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
-            let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
+            let origin = crate::origin::Machine::with(store.clone(), layout.cache.as_deref(), true)?;
+            // Before the sweep: earlier executor scopes are found where this machine's go.
+            if mode == ::api::config::MachineMode::Shared {
+                group_apart(&engine);
+            }
             let cpu_slots = std::thread::available_parallelism()
                 .map_or(1, |cores| (cores.get() / 4).max(1));
             let service = crate::service::Service::open_with_options(
@@ -415,7 +447,7 @@ impl InProcessHost {
                 .first()
                 .and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version))
             {
-                gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+                gpu_problems.push(why);
                 gpus.clear();
             }
             gpu_problems
@@ -457,7 +489,7 @@ impl InProcessHost {
                 ::api::machine::Broken { code: code.into(), message }
             });
             if let Some(broken) = &broken {
-                lifecycle.broken(&broken.message);
+                lifecycle.broken(broken.clone());
             }
             updates.set_sidecar_context(
                 grant.home.clone(),
@@ -1275,6 +1307,16 @@ impl InProcessMachine {
         if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(Some(gone)); }
     }
 
+    /// `waited_for` says what the renders waiting for this machine read, whenever an old model may go for another (`reclaim::share`).
+    pub fn keeps(&self, waited_for: Arc<dyn Fn() -> Vec<String> + Send + Sync>) {
+        *crate::reclaim::WAITED_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waited_for);
+    }
+
+    /// Its models may take `most` in all from now on (`machine.models_budget`).
+    pub fn models_budget(&self, most: Option<u64>) {
+        if let Ok(live) = self.live() { live.runs.service.models_budget(most); }
+    }
+
     /// Notifies the local machine that project `project`'s folder is gone.
     pub async fn project_gone(&self, project: &str) -> Result<(), InProcessError> {
         let live = self.live()?;
@@ -1345,6 +1387,21 @@ impl InProcessMachine {
         .await
     }
 
+    /// `Objects::clear_project`, of the selected project.
+    pub async fn clear_private(&self, since_ms: i64, gone: Vec<String>) -> Result<bool, InProcessError> {
+        let live = self.live()?;
+        let descriptor = self.ensure_private(&live).await?.ok_or_else(|| Error::forbidden("private_storage_scope", "no private workspace was selected"))?;
+        crate::private_io::request_optional(Some(descriptor.clone()), async move {
+            blocking(&live.runs, move |runs| {
+                runs.purge_private_wasm_memo(&descriptor.project_id);
+                runs.objects.clear_project(since_ms, &gone).map_err(|error| Error::from(crate::objects::Refused::from(error)))
+            })
+            .await
+            .map_err(InProcessError::from)
+        })
+        .await
+    }
+
     /// Submits a batch of runs (plus inline carried objects), optionally opening the event stream
     /// for `batch.follow` in the same call.
     pub async fn submit_batch(
@@ -1361,10 +1418,7 @@ impl InProcessMachine {
             let admitted = live.identity.lifecycle.admit()?;
             let carried = std::mem::take(&mut batch.objects);
             let accepted = blocking(&live.runs, move |runs| {
-                for object in carried {
-                    runs.objects.carried(&actor_id(actor), &object.digest, &object.data)?;
-                }
-                runs.accept(actor, batch.runs)
+                runs.accept_carrying(actor, carried, batch.runs)
             })
             .await?;
             drop(admitted);
@@ -1588,6 +1642,7 @@ impl InProcessMachine {
                     None => refused,
                 });
             }
+            runs.service.let_go_of(&model);
             let result = runs
                 .service
                 .engine
@@ -1752,7 +1807,7 @@ impl InProcessMachine {
         let (id, actor) = (id.to_owned(), self.actor);
         self.scoped(move |live| async move {
             run_id(&id)?;
-            blocking(&live.runs, move |runs| runs.purge_artifacts(actor, &id)).await?;
+            blocking(&live.runs, move |runs| runs.purge_artifacts(actor, &id, false)).await?;
             Ok(())
         })
         .await
@@ -2272,6 +2327,22 @@ impl SealedVaultWorkerServer {
         dir: &Path,
         client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
     ) -> io::Result<Self> {
+        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Ephemeral).await
+    }
+
+    /// The same without a sealed vault, as a computer that was joined.
+    pub async fn start_joined(
+        dir: &Path,
+        client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
+    ) -> io::Result<Self> {
+        Self::start_with(dir, client_keys, ::api::config::EncryptObjects::Off).await
+    }
+
+    async fn start_with(
+        dir: &Path,
+        client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
+        encrypt_objects: ::api::config::EncryptObjects,
+    ) -> io::Result<Self> {
         use hyper_util::{
             rt::{TokioExecutor, TokioIo},
             server::conn::auto,
@@ -2306,7 +2377,7 @@ impl SealedVaultWorkerServer {
             1,
             store,
             false,
-            ::api::config::EncryptObjects::Ephemeral,
+            encrypt_objects,
             false,
             crate::sealed_vault::no_swap,
         )
@@ -2418,6 +2489,38 @@ impl SealedVaultWorkerServer {
         let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
         let run = crate::journal::Accepting { id, digest: id, invocation: Default::default(), objects: &[], spec: b"{}" };
         crate::sealed_vault::within_scope(scope.to_owned(), || self.runs.service.engine.accept_runs(&actor, vec![run], false)?.remove(0).map(drop))
+    }
+
+    /// Run `id` of `key`, in no project's scope, is over here. It made `file`, given by its output's name.
+    pub fn over(&self, key: &::api::machine::capability::MlDsa65VerifyingKey, id: &str, file: Option<(&str, &[u8])>) -> io::Result<()> {
+        let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
+        let engine = &self.runs.service.engine;
+        let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes()));
+        let run = crate::journal::Accepting { id, digest: &digest, invocation: Default::default(), objects: &[], spec: b"{}" };
+        let run = engine.accept_runs(&actor, vec![run], false)?.remove(0)?.0.id;
+        if !engine.with_journal(|j| j.claim(&run, 0))? {
+            return Err(io::Error::other("the run wasn't there to begin"));
+        }
+        if let Some((output, bytes)) = file {
+            let source = crate::products::retain(engine, &actor, &run, &format!("owner:{id}:{output}:0"), &mut &*bytes, &tensorfs::format::ObjectRef::of(bytes))?;
+            let content = crate::stored::Ref { digest: tensorfs::sha256::digest(bytes).to_vec(), length: bytes.len() as u64 };
+            let product = crate::stored::RunProduct {
+                output: output.into(),
+                checkpoint: None,
+                op: crate::stored::RunProductOp::Set as i32,
+                index: 0,
+                content: Some(content),
+                media_type: "application/octet-stream".into(),
+                label: String::new(),
+                source: Some(source),
+                parts: Vec::new(),
+            };
+            engine.append_product(&run, |_| Ok(Some(crate::products::encode(&product))))?;
+        }
+        let result = crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: Vec::new(), asset_bindings: Vec::new(), adjustments: Vec::new() };
+        engine.finish(&run, crate::journal::Outcome::Completed(result))?;
+        engine.end_observation(&run);
+        Ok(())
     }
 
     /// Whether a run goes or waits in `scope`.
@@ -2821,6 +2924,8 @@ mod tests {
         config.machine.root = Some(dir.join("machine-root"));
         config.machine.store = Some(dir.join("tensorfs-store"));
         config.machine.visible_devices = Some(String::new());
+        // Nobody is there to say how much of this computer models may take.
+        config.machine.models_budget = Some(500_000_000_000);
         LocalBootOptions {
             home,
             config,
@@ -2888,6 +2993,39 @@ mod tests {
             other.busy_timeout(Duration::ZERO).unwrap();
             other
         })
+    }
+
+    /// Two runs of one project accepted together keep its records from other programs once, not twice: they're let go of again as both are over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_accepted_together_let_go_of_their_projects_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, token, other) = project(dir.path());
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 21)).await.unwrap();
+        let machine = host.machine().with_private(project, token);
+        // Its Hub can't be reached, so each waits until it's canceled.
+        let run = |id: &str| v1::RunRequest { id: id.into(), spec: v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
+            entrypoint: "run".into(),
+            hub: Some(v1::HubAccess { origin: "https://hub.invalid".into(), ..Default::default() }),
+            ..Default::default()
+        } };
+        for ids in [["one", "two"], ["three", "four"]] {
+            let sent = machine.submit_batch(v1::RunBatch { runs: ids.map(run).to_vec(), ..Default::default() });
+            let sent = tokio::time::timeout(Duration::from_secs(30), sent).await.expect("they're accepted").unwrap().0;
+            assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+            let other = other();
+            assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "another program writes between a run and its records");
+            for id in ids {
+                machine.cancel(id).await.unwrap();
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while other.execute_batch("BEGIN IMMEDIATE").is_err() {
+                assert!(std::time::Instant::now() < until, "the project's records are still held");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        stop(host);
     }
 
     /// On a thread of its own: a stop that never ends fails its test instead of hanging it. A call to a Hub gives up after 30 s.
@@ -3118,6 +3256,17 @@ mod tests {
         drop(records);
         let next = InProcessMachine::boot_local(options()).await.unwrap();
         says("needs_access", format!(" run={}", numbers[2])).await;
+        // A LoRA is asked for by its name; nothing answers, and a moment later that isn't tried again.
+        let runs = next.live().unwrap().runs.clone();
+        let source = crate::hub::Source { origin: origin.clone(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
+        for _ in 0..2 {
+            let named = crate::published::Named { model: format!("{MARK}/lora"), ..Default::default() };
+            let asked = tokio::task::block_in_place(|| runs.publisher.resolve(&runs.service, &source, named, &Default::default(), 0, ""));
+            let (code, why) = asked.unwrap_err();
+            assert!(code == crate::published::NEEDS_CONNECTION && why.contains(MARK), "{code}: {why}");
+        }
+        says("a model needs its Hub", String::new()).await;
+        drop(runs);
         stop(next);
 
         let log = log();
@@ -3234,7 +3383,7 @@ mod tests {
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
             holds.lock().unwrap().extend([&header, &tree].map(|object| (object.sha256.clone(), object.length)));
-            crate::held_models::Pulled { model: "author/held".into(), release: "0.1.0".into(), lane: "bf16".into(), tree }.record(store).unwrap();
+            crate::held_models::Pulled { model: "author/held".into(), release: "0.1.0".into(), lane: "bf16".into(), tree }.record(store, &origin, true).unwrap();
             let card = serde_json::json!({"format": "cozy.package.interface/1", "application": "held:app", "entrypoints": [
                 {"name": "run", "accelerator": false, "models": [{"path": "run.models.model", "class": "Model", "components": ["transformer"]}]}]});
             let (generation, runtime) = ("b".repeat(32), dir.path().join("cozy-runtime"));
@@ -3266,7 +3415,7 @@ mod tests {
             {"path": "run.models.provided", "class": "Model"}, {"path": "run.models.signed_in", "class": "Model"}]}]});
         let ahead = crate::published::Request {
             run: "signed-in".into(),
-            source: Some(crate::hub::Source { origin: origin.clone(), ca_der: None, capability: crate::hub::Capability::offer(&actor_id(machine.actor), &signed).unwrap() }),
+            source: Some(crate::hub::Source { origin: origin.clone(), ca_der: None, capability: crate::hub::Capability::offer(&actor_id(machine.actor), &signed).unwrap(), local: Default::default(), known_as: String::new() }),
             package: "author/ahead".into(),
             release: String::new(),
             digest: String::new(),
@@ -3337,6 +3486,171 @@ mod tests {
         in_project.cancel("in-project").await.unwrap();
         assert!(writes());
         stop(next);
+    }
+
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn nobody_is_asked_for_what_is_here() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "in_process::tests::a_hub_that_only_counts", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    /// cr-798: with everything here, a run of a computer's owner opens no connection to the Hub, not one, whatever it's named by. What
+    /// isn't here waits for its sender's sign-in, and another's run is the Hub's to answer, after the owner's as before it.
+    #[ignore = "run by nobody_is_asked_for_what_is_here"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hub_that_only_counts() {
+        use crate::journal::State;
+        use std::sync::atomic::Ordering;
+        use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", hub.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let knocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (counted, hears) = (knocks.clone(), heard.clone());
+        std::thread::spawn(move || for socket in hub.incoming() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let (mut socket, mut said) = (socket.unwrap(), [0; 8192]);
+            let read = std::io::Read::read(&mut socket, &mut said).unwrap_or(0);
+            hears.lock().unwrap().push(String::from_utf8_lossy(&said[..read]).into_owned());
+            let _ = std::io::Write::write_all(&mut socket, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 18)).await.unwrap();
+        let machine = host.machine();
+        let guest = VerifiedActor { public_key: [9; 32], owner: false, owns_machine: false };
+        let guest = InProcessMachine { actor: guest, ..machine.clone() };
+        let runs = host.live().unwrap().runs.clone();
+        let store = runs.publisher.store();
+        let held = |name: &str| {
+            let weights = store.put_bytes(&[name.len() as u8; 4096]).unwrap();
+            let tensor = Tensor { key: "w".into(), dtype: Dtype::F32, shape: vec![32, 32], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+            let part = Component { name: "transformer".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+            let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+            let part = ComponentV2 { component: part, arch: "test.weights/1".into(), groups, tensor_groups: vec![0] };
+            let header = Header::new_v2(vec![weights], None, vec![part], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            crate::held_models::Pulled { model: name.into(), release: "0.1.1".into(), lane: "bf16".into(), tree: tree.clone() }.record(store, &origin, true).unwrap();
+            (header, tree)
+        };
+        let (header, tree) = held("author/private");
+        let card = serde_json::json!({"format": "cozy.package.interface/1", "application": "held:app", "entrypoints": [
+            {"name": "run", "accelerator": false, "models": [{"path": "run.models.model", "class": "Model", "components": ["transformer"]}]}]});
+        let (generation, runtime) = ("b".repeat(32), dir.path().join("cozy-runtime"));
+        std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let native = crate::native_executor::NativeExecutor::Strassen(runtime);
+        crate::published::publish_native_generation(runs.service.catalog.root(), &generation, "acme/held", "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        for of in [&machine, &guest] {
+            runs.service.engine.bind_installation(crate::journal::Installation {
+                actor: actor_id(of.actor), alias: "held".into(), generation: generation.clone(), package: "acme/held".into(), release: "0.1.0".into(), interface: interface.clone(), ..Default::default()
+            }).unwrap();
+        }
+        // A run of `model`, until it's past its preparation: its state then, and why it failed.
+        let run = async |of: &InProcessMachine, id: &str, model: v1::ModelChoice, signs: bool| {
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Installation("held".into())),
+                entrypoint: "run".into(),
+                models: vec![v1::ModelChoice { parameter: "model".into(), ..model }],
+                hub: Some(v1::HubAccess { origin: origin.clone(), signs, ..Default::default() }),
+                ..Default::default()
+            };
+            let sent = of.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap().0;
+            sent.into_iter().for_each(|run| drop(run.unwrap()));
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let run = runs.service.engine.get_public(Some(&actor_id(of.actor)), id).unwrap();
+                match (run.state, run.waiting_reason.as_deref()) {
+                    (State::Queued, Some(crate::journal::PREPARING)) => (),
+                    (State::Queued, Some(waits)) => return (waits.to_owned(), String::new()),
+                    (state, _) => return (format!("{state:?}").to_lowercase(), run.failure.unwrap_or_default()),
+                }
+                assert!(std::time::Instant::now() < until, "{id} is still being prepared");
+                tokio::time::sleep(Duration::from_micros(100)).await;
+            }
+        };
+        let named = |release: &str| v1::ModelChoice { model: "author/private".into(), release: release.into(), ..Default::default() };
+        let by_tree = v1::ModelChoice { model: "author/private".into(), manifest: tree.id(), ..Default::default() };
+        let by_header = v1::ModelChoice { manifest: header.id(), manifest_length: header.length, ..Default::default() };
+        let ways = [("name", named("")), ("release", named("0.1.0")), ("tree", by_tree), ("header", by_header)];
+        let refused = async |when: &str| {
+            for (way, model) in &ways {
+                let (state, why) = run(&guest, &format!("{way}-{when}"), model.clone(), false).await;
+                assert!(state == "failed" && why.contains("model_resolution_failed"), "another's run by {way}, {when}: {state} {why}");
+            }
+        };
+        refused("before").await;
+        knocks.store(0, Ordering::SeqCst);
+        for (way, model) in &ways {
+            for signs in [true, false] {
+                let (state, why) = run(&machine, &format!("{way}-{signs}"), model.clone(), signs).await;
+                assert!(!["needs_access", "canceled"].contains(&state.as_str()) && !why.contains("model_") && !why.contains("Hub"), "by {way}: {state} {why}");
+            }
+        }
+        let missing = v1::ModelChoice { model: "author/missing".into(), release: "0.1.0".into(), ..Default::default() };
+        assert_eq!(run(&machine, "missing", missing, true).await.0, "needs_access");
+        assert_eq!(knocks.load(Ordering::SeqCst), 0, "somebody asked");
+        // Many wait at once, and each is sent again the moment that shows, some canceled just before or after: one preparation takes each
+        // up, a cancel reaches it, and the Hub hears of each no more than of one that never waited.
+        let lacks = |name: String| v1::ModelChoice { model: name, release: "0.1.0".into(), ..Default::default() };
+        run(&machine, "plain", lacks("author/plain".into()), false).await;
+        let heard_of = |name: &str| heard.lock().unwrap().iter().filter(|said| said.contains(name)).count();
+        let once = heard_of("author/plain");
+        let again = futures_util::future::join_all((0..48).map(|n| {
+            let (machine, id, name) = (machine.clone(), format!("again-{n}"), format!("author/lacks-{n}x"));
+            let (run, model) = (&run, lacks(name.clone()));
+            async move {
+                assert_eq!(run(&machine, &id, model.clone(), true).await.0, "needs_access");
+                if n % 3 == 1 { machine.cancel(&id).await.unwrap(); }
+                let sent = run(&machine, &id, model.clone(), false);
+                let canceled = async { if n % 3 == 2 { machine.cancel(&id).await.unwrap(); } };
+                let ((state, _), ()) = futures_util::future::join(sent, canceled).await;
+                (n, name, state)
+            }
+        })).await;
+        assert!(once > 0);
+        for (n, name, state) in &again {
+            match n % 3 {
+                0 => assert_eq!((state.as_str(), heard_of(name)), ("failed", once), "{n}"),
+                1 => assert_eq!((state.as_str(), heard_of(name)), ("canceled", 0), "{n}"),
+                _ => assert!(["canceled", "failed"].contains(&state.as_str()) && heard_of(name) <= once, "{n}: {state}"),
+            }
+        }
+        // The step by itself, with nothing of a send in between: who takes a run up the moment it shows that it waits keeps it, and its stop.
+        tokio::task::block_in_place(|| {
+            let engine = &runs.service.engine;
+            let id = engine.get_public(Some(&actor_id(machine.actor)), "missing").unwrap().id;
+            for round in 0..500 {
+                assert!(engine.unpark(&id).unwrap());
+                let first = engine.stoppable(&id);
+                let next = std::thread::scope(|threads| {
+                    let next = threads.spawn(|| {
+                        while !engine.unpark(&id).unwrap() { std::hint::spin_loop(); }
+                        engine.stoppable(&id)
+                    });
+                    engine.park(&id).unwrap();
+                    drop(first);
+                    next.join().unwrap()
+                });
+                assert!(engine.owns_key(&engine.run_key(&id)) && engine.is_preparing(&id), "round {round}");
+                engine.park(&id).unwrap();
+                drop(next);
+            }
+        });
+        refused("after").await;
+        assert!(knocks.load(Ordering::SeqCst) > 0);
+        drop(runs);
+        stop(host);
     }
 
     /// A package whose log says that it computes, before it does `body`.
@@ -3577,9 +3891,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let opts = || local_options(dir.path(), 19);
             let mut host = InProcessMachine::boot_local(opts()).await.unwrap();
-            let (mut project, token, _) = project(dir.path());
-            project.ordinary = false;
-            at(&mut project, &token, &dir.path().join("project"));
+            // An encrypted one's package would be in it, and its row with it.
+            let (project, token, _) = project(dir.path());
             let machine = host.machine().with_private(project.clone(), token);
             send_own(&machine, &project, "run").await;
             trapped(&machine, "run").await;
@@ -3608,6 +3921,45 @@ mod tests {
         }
     }
 
+    /// A project deleted a file for good: this machine has it no more, nor names it. The project's next run goes as the first did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_objects_go_once_it_deleted_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 23)).await.unwrap();
+        let (project, token, _) = project(dir.path());
+        let machine = host.machine().with_private(project.clone(), token);
+        let area = project.view_root.join(".vault-machine");
+        let picture = project.view_root.join("sent.png");
+        std::fs::write(&picture, b"a grey heron").unwrap();
+        let sha = tensorfs::sha256::hex_digest(b"a grey heron");
+        let held = || crate::execution::tests::scan_dir_for_canaries(&area, &[b"a grey heron", sha.as_bytes()]);
+        for id in ["first", "second"] {
+            machine.put_objects(vec![(format!("sha256:{sha}"), 12, picture.clone())]).await.unwrap();
+            send_own(&machine, &project, id).await;
+            trapped(&machine, id).await;
+            machine.purge_artifacts(id).await.unwrap();
+            assert!(!held().0.is_empty(), "{id}: it was sent there");
+            std::fs::create_dir_all(area.join("parts")).unwrap();
+            std::fs::write(area.join("parts/whole.json"), format!(r#"[{{"sha256":"{sha}","length":12}}]"#)).unwrap();
+
+            // A run that begins to be sent after `since` finds it here. Its use is noted only a minute after the last one.
+            let there = || held().0.iter().any(|path| path.ends_with(&sha));
+            let since = jiff::Timestamp::now().as_millisecond();
+            machine.put_objects(vec![(format!("sha256:{sha}"), 12, picture.clone())]).await.unwrap();
+            assert!(machine.clear_private(since, vec![]).await.unwrap() && there(), "{id}: that run may read it");
+            // Itself deleted, or used by none for that long.
+            let (since, gone) = if id == "first" { (since, vec![sha.clone()]) } else { (i64::MAX, vec![]) };
+            machine.clear_private(since, gone).await.unwrap();
+            let left: Vec<_> = held().0.into_iter().filter(|path| !path.to_string_lossy().contains("sqlite3")).collect();
+            assert!(left.is_empty(), "{id}: {left:?}");
+            let records = rusqlite::Connection::open(area.join("objects.sqlite3")).unwrap();
+            for table in ["objects", "object_uses", "run_objects"] {
+                let named = records.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE sha256 = ?1"), [&sha], |row| row.get::<_, i64>(0));
+                assert_eq!(named.unwrap(), 0, "{id}: {table}");
+            }
+        }
+    }
+
     /// cl-1585: an encrypted project's own package is in the project only, also where two projects have the same one. It's found after the
     /// project was moved, and nothing keeps it open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3616,10 +3968,19 @@ mod tests {
         let opts = || local_options(dir.path(), 14);
         let mut host = InProcessMachine::boot_local(opts()).await.unwrap();
         let shared = host.live().unwrap().runs.service.catalog.root().to_path_buf();
-        // Copies it to where all packages are, for whoever has it now.
-        let for_all = |own: &Path| {
+        // As an earlier build had it: the package where all are, its row in the machine's journal, and none of a project closed since.
+        let for_all = |own: &Path, had: &[(&v1::LocalPrivateStorage, bool)]| {
             let records = rusqlite::Connection::open(shared.with_file_name("execution/executions.sqlite3")).unwrap();
-            records.execute("UPDATE installations SET record=json_remove(record,'$.in_project')", []).unwrap();
+            for (project, closed) in had {
+                let its = rusqlite::Connection::open(project.view_root.join(".vault-machine/objects.sqlite3")).unwrap();
+                let mut find = its.prepare("DELETE FROM installations RETURNING actor,alias,record").unwrap();
+                let rows: Vec<[String; 3]> = find.query_map([], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?])).unwrap().map(Result::unwrap).collect();
+                assert_eq!(rows.len(), 1);
+                for [actor, alias, record] in rows.into_iter().filter(|_| !closed) {
+                    let actor = format!("local-private:{}:{}:{actor}", project.project_id.len(), project.project_id);
+                    records.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)", [actor, alias, record]).unwrap();
+                }
+            }
             let to = shared.join(own.file_name().unwrap());
             std::fs::create_dir(&to).unwrap();
             for file in ["module.wasm", "release.json", ".hold"] {
@@ -3643,7 +4004,13 @@ mod tests {
         second.ordinary = false;
         at(&mut second, &second_token, &dir.path().join("second/project"));
         let second_packages = second.view_root.join(".vault-machine/generations");
-        for id in ["here", "moved", "two-have-it", "one-was-closed", "unnamed"] {
+        for id in ["here", "moved", "two-have-it", "one-was-closed", "packages-gone", "unnamed"] {
+            // As after the project's key changed: what's installed is still said, and is installed again.
+            if id == "packages-gone" {
+                stop(host);
+                std::fs::remove_dir_all(view.join(".vault-machine/generations")).unwrap();
+                host = InProcessMachine::boot_local(opts()).await.unwrap();
+            }
             if id == "moved" {
                 let elsewhere = dir.path().join("elsewhere");
                 std::fs::rename(&view, &elsewhere).unwrap();
@@ -3665,7 +4032,7 @@ mod tests {
                 stop(host);
                 let own = only(&packages);
                 std::fs::remove_dir_all(only(&second_packages)).unwrap();
-                for_all(&own);
+                for_all(&own, &[(&project, false), (&second, closed)]);
                 std::fs::remove_dir_all(&own).unwrap();
                 host = InProcessMachine::boot_local(opts()).await.unwrap();
                 assert_eq!(std::fs::read(only(&shared).join("module.wasm")).unwrap(), wasm, "its project isn't open yet");
@@ -3701,7 +4068,7 @@ mod tests {
             }
             if id == "unnamed" {
                 stop(host);
-                for_all(&own);
+                for_all(&own, &[(&project, true)]);
                 host = InProcessMachine::boot_local(opts()).await.unwrap();
             }
             let mut folders = vec![dir.path().to_path_buf()];

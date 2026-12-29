@@ -88,6 +88,11 @@ pub(crate) async fn confirmed(ctx: &Context, calcifer: &Client, mut machine: Mac
         .unwrap_or_else(|| machine.name.clone());
     let path = route(&id)?;
     let mut released: Option<tokio::time::Instant> = None;
+    // Said before anything more is read, which may wait for a machine or a Hub that doesn't answer (cl-1889).
+    if machine.state == MachineState::Ending && machine.ending.is_none() {
+        output::say(ctx, &asked(&machine));
+        released = Some(tokio::time::Instant::now());
+    }
     loop {
         if machine.state == MachineState::Ending {
             let (following, now) = Following::open(calcifer, &id).await?;
@@ -137,6 +142,10 @@ fn still_billing(m: &Machine) -> Error {
         .next(format!("cozy machine show {handle}"))
 }
 
+fn asked(m: &Machine) -> String {
+    super::list::unconfirmed(m).unwrap_or_else(|| format!("Shutting down {}…", m.called()))
+}
+
 /// A rental as its bill names it: its id and rate.
 fn billing(m: &Machine) -> String {
     let id = m.rental_id.as_deref().unwrap_or(m.handle());
@@ -164,7 +173,7 @@ async fn ended(
                 waited.clone_from(waits);
             }
             None if released.is_none() => {
-                output::say(ctx, &format!("Shutting down {}…", machine.called()));
+                output::say(ctx, &asked(&machine));
                 *released = Some(tokio::time::Instant::now());
             }
             _ => {}

@@ -437,49 +437,42 @@ struct ResolvedToolInput {
     media_type: String,
 }
 
+/// The files `value` names, each once, by the path of its field (`prompt.references.1.file`): a run holds one file for each name.
 fn resolve_json_inputs(
     value: &mut Value,
     resolver: &dyn Fn(&ParsedRef) -> Result<ResolvedToolInput, String>,
 ) -> Result<Vec<InputFile>, String> {
-    let mut collected: Vec<InputFile> = Vec::new();
-    let mut seen_digests: HashMap<String, u32> = HashMap::new();
-    let mut next_order = 0u32;
-
     fn walk(
         node: &mut Value,
-        key_hint: Option<&str>,
+        path: &str,
         resolver: &dyn Fn(&ParsedRef) -> Result<ResolvedToolInput, String>,
         collected: &mut Vec<InputFile>,
-        seen: &mut HashMap<String, u32>,
-        next_order: &mut u32,
     ) -> Result<(), String> {
+        let within = |name: &str| if path.is_empty() { name.to_owned() } else { format!("{path}.{name}") };
         match node {
             Value::String(s) => {
                 if let Some(parsed) = parse_artifact_ref(s)? {
                     let resolved = resolver(&parsed)?;
-                    if !seen.contains_key(&resolved.digest) {
-                        let order = *next_order;
-                        *next_order += 1;
-                        seen.insert(resolved.digest.clone(), order);
+                    if !collected.iter().any(|file| file.digest == resolved.digest) {
                         collected.push(InputFile {
-                            input_id: key_hint.unwrap_or("input").to_owned(),
+                            input_id: if path.is_empty() { "input".to_owned() } else { path.to_owned() },
                             digest: resolved.digest.clone(),
                             length: resolved.length,
                             media_type: resolved.media_type,
-                            order,
+                            order: collected.len() as u32,
                         });
                     }
                     *s = resolved.digest;
                 }
             }
             Value::Array(items) => {
-                for item in items {
-                    walk(item, key_hint, resolver, collected, seen, next_order)?;
+                for (at, item) in items.iter_mut().enumerate() {
+                    walk(item, &within(&at.to_string()), resolver, collected)?;
                 }
             }
             Value::Object(map) => {
-                for (k, v) in map.iter_mut() {
-                    walk(v, Some(k.as_str()), resolver, collected, seen, next_order)?;
+                for (name, item) in map.iter_mut() {
+                    walk(item, &within(name), resolver, collected)?;
                 }
             }
             _ => {}
@@ -487,14 +480,8 @@ fn resolve_json_inputs(
         Ok(())
     }
 
-    walk(
-        value,
-        None,
-        resolver,
-        &mut collected,
-        &mut seen_digests,
-        &mut next_order,
-    )?;
+    let mut collected = Vec::new();
+    walk(value, "", resolver, &mut collected)?;
     Ok(collected)
 }
 
@@ -1868,6 +1855,7 @@ fn execute_in_process_scoped(
                 engine.finish(
                     id,
                     Outcome::Failed(Failure {
+                        needs_bytes: 0,
                         status: 2,
                         cause: 1,
                         origin: 2,
@@ -2000,6 +1988,7 @@ fn execute_in_process_scoped(
                 engine.finish(
                     id,
                     Outcome::Failed(Failure {
+                        needs_bytes: 0,
                         status: 2,
                         cause: 1,
                         origin: 1,
@@ -2043,6 +2032,7 @@ fn execute_in_process_scoped(
                         engine.finish(
                             id,
                             Outcome::Failed(Failure {
+                                needs_bytes: 0,
                                 status: 2,
                                 cause: 1,
                                 origin: 2,
@@ -2128,6 +2118,7 @@ fn execute_in_process_scoped(
             engine.finish(
                 id,
                 Outcome::Failed(Failure {
+                    needs_bytes: 0,
                     status: 2,
                     cause: 1,
                     origin,
@@ -2930,6 +2921,25 @@ mod tests {
         assert!(engine.artifact_lease(&client_id).unwrap().is_some());
 
         let _ = service.stop();
+    }
+
+    /// They were all called `file`, and a run holds one file for each name: of a prompt's pictures only one arrived (cl-1817).
+    #[test]
+    fn each_picture_a_package_hands_on_has_a_name_of_its_own() {
+        let [face, body] = ["a", "b"].map(|digit| format!("sha256:{}", digit.repeat(64)));
+        let mut asked = json!({
+            "image": face,
+            "prompt": {"text": "<face> in <body>", "references": [{"key": "body", "file": body}, {"key": "face", "file": face}]}
+        });
+        let wanted = asked.clone();
+        let resolver = |file: &ParsedRef| match file {
+            ParsedRef::ArtifactDigest { digest, .. } => Ok(ResolvedToolInput { digest: digest.clone(), length: 1, media_type: "image/webp".into() }),
+            _ => Err("it names no file".to_owned()),
+        };
+        let files = resolve_json_inputs(&mut asked, &resolver).unwrap();
+        let named: Vec<_> = files.iter().map(|file| (file.input_id.as_str(), &file.digest, file.order)).collect();
+        assert_eq!(named, [("image", &face, 0), ("prompt.references.0.file", &body, 1)]);
+        assert_eq!(asked, wanted);
     }
 
     #[test]

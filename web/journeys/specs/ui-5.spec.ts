@@ -357,6 +357,21 @@ test("UI-5: Another writer's photo shows and stays, whichever comes late: the an
       await shots.snap(page, `${holds.join("_")}_late_${writes}`)
     }
     health.assertClean("UI-5 whatever comes late")
+
+    // The page closes before it hears of the save before its last change: what another writer added in between stays (cl-1725).
+    write(["<n1>", "<n2>"], hero().rev)
+    await expect(photo("n1")).toBeVisible()
+    await expect(photo("hat")).toHaveCount(0)
+    await late((held, given) => { held.hold = given }, ["answer", "event", "read"])
+    await photo("n1").click()
+    await expect.poll(() => hero().character.raws).toEqual(["<n2>"])
+    write(["<n2>", "<hat>"], hero().rev)
+    await photo("n2").click()
+    await expect(photo("n2")).toHaveCount(0)
+    page.once("dialog", (asked) => void asked.accept())
+    await page.goto("about:blank")
+    await expect.poll(() => hero().character.raws).not.toContain("<n2>")
+    expect(hero().character.raws).toEqual(["<hat>"])
   } finally {
     proj.cleanup()
   }
@@ -472,6 +487,8 @@ test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out o
         await expect.poll(() => (saved("") as Array<{ name: string; approved: number | null }>).find((box) => box.name === name)?.approved, { message: `${name}: its file is in the project` }).toBe(1)
         await expect.poll(clips, { message: `${name}, in the project` }).toEqual(want.map((one) => one.split(" ")[0]))
         await expect.poll(shown, { message: `${name}, saved` }).toEqual(want)
+        // After the first changes the page has the Edit joined, and its takes come beside it. The timeline gets narrower by them: under a drag, it would be let go on the takes.
+        await expect(page.getByLabel("Takes", { exact: true })).toBeVisible()
       }
       await shots.snap(page, `clips_${when}`)
       await open()
@@ -644,9 +661,12 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
     await expect(field).toContainText("a red fox", { timeout: 20_000 })
     await field.click()
 
-    await breakOff()
-    await expect(field).toBeHidden()
-    await page.keyboard.type(" unseen")
+    // As above, the page may just be telling the stream what it shows.
+    await health.expectHttpStatus(404, async () => {
+      await breakOff()
+      await expect(field).toBeHidden()
+      await page.keyboard.type(" unseen")
+    })
     await page.evaluate(() => {
       new MutationObserver(() => { if (document.querySelector(".focus-viewport")) document.documentElement.dataset.uncovered = "" }).observe(document.body, { subtree: true, childList: true })
     })

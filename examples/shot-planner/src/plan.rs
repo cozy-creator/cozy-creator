@@ -1,11 +1,14 @@
 //! Batched Qwen4 brief + multi-shot planning, per-shot visibility & beat validation,
-//! deterministic MiniMax-H3 prompt composition, and validated `video_timeline` v1 construction.
+//! deterministic MiniMax-H3 prompt composition, and validated `video_timeline` v2 construction.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use strassen_media::timeline::{Rate, Source, Span, Timeline};
+use strassen_media::timeline::{
+    Clip, EditSourceClip, MAX_SHOT_FRAMES_H3, Rate, Shot, ShotEditMode, TIMELINE_V2, Timeline,
+    VideoTrack,
+};
 
 use crate::brief::{
     CastSlot, ExplicitRole, ParsedBrief, Scope, collapse_ws, contains_forbidden_h3_header,
@@ -824,6 +827,66 @@ fn find_unresolved_placeholders(
     unresolved
 }
 
+fn build_edit_shot_chunks(
+    base_id: &str,
+    shot_num: usize,
+    first: u32,
+    end: u32,
+    prompt: &str,
+    edit_mode: ShotEditMode,
+    hear_source_audio: bool,
+    generate_audio: bool,
+) -> (Vec<Shot>, Vec<Clip>) {
+    let total = end.saturating_sub(first);
+    let mut shots = Vec::new();
+    let mut clips = Vec::new();
+    let mut offset = 0u32;
+    let mut part = 1usize;
+    while offset < total {
+        let len = (total - offset).min(MAX_SHOT_FRAMES_H3);
+        let id = if total <= MAX_SHOT_FRAMES_H3 {
+            base_id.to_owned()
+        } else {
+            format!("{base_id}-p{part}")
+        };
+        let label = if total <= MAX_SHOT_FRAMES_H3 {
+            format!("Shot {shot_num}")
+        } else {
+            format!("Shot {shot_num} (part {part})")
+        };
+        shots.push(Shot {
+            id: id.clone(),
+            label: Some(label),
+            color: None,
+            frames: len,
+            prompt: prompt.to_owned(),
+            continue_from: None,
+            refs: Vec::new(),
+            keyframes: Vec::new(),
+            edit_mode: Some(edit_mode),
+            hear_source_audio: Some(hear_source_audio),
+            generate_audio: Some(generate_audio),
+            seed: None,
+            quality: None,
+            turbo: None,
+            take: None,
+        });
+        clips.push(Clip {
+            id: format!("clip-{id}"),
+            shot_id: id,
+            track: VideoTrack::V1,
+            at: first + offset,
+            start: 0,
+            end: len,
+            audio_mode: None,
+            audio_gain_db: None,
+        });
+        offset += len;
+        part += 1;
+    }
+    (shots, clips)
+}
+
 fn evaluate_shot(
     shot: &ShotSpec,
     brief: &ValidatedBrief,
@@ -831,7 +894,7 @@ fn evaluate_shot(
     run: Option<String>,
     fps: Rate,
     options: PlanBuildOptions,
-) -> Result<(ShotDecision, Option<Span>), String> {
+) -> Result<(ShotDecision, Vec<Shot>, Vec<Clip>), String> {
     let mut review_warnings = Vec::new();
 
     if !brief.is_resolved() {
@@ -853,13 +916,16 @@ fn evaluate_shot(
             shot.shot, shot.first, shot.end
         ));
         let span_id = format!("shot-{}-review", shot.shot);
-        let span = Span {
-            id: span_id.clone(),
-            start: shot.first,
-            end: shot.end,
-            prompt: String::new(),
-            cut: true,
-        };
+        let (tl_shots, tl_clips) = build_edit_shot_chunks(
+            &span_id,
+            shot.shot,
+            shot.first,
+            shot.end,
+            "",
+            ShotEditMode::CharacterSwap,
+            options.h3.audio.hear_source_audio(),
+            options.h3.audio.generate_audio(),
+        );
         return Ok((
             ShotDecision {
                 shot: shot.shot,
@@ -883,7 +949,8 @@ fn evaluate_shot(
                 edit_instruction: None,
                 h3_prompt: None,
             },
-            Some(span),
+            tl_shots,
+            tl_clips,
         ));
     }
 
@@ -1259,13 +1326,16 @@ fn evaluate_shot(
 
     if uncertain {
         let span_id = format!("shot-{}-review", shot.shot);
-        let span = Span {
-            id: span_id.clone(),
-            start: shot.first,
-            end: shot.end,
-            prompt: String::new(),
-            cut: true,
-        };
+        let (tl_shots, tl_clips) = build_edit_shot_chunks(
+            &span_id,
+            shot.shot,
+            shot.first,
+            shot.end,
+            "",
+            ShotEditMode::CharacterSwap,
+            options.h3.audio.hear_source_audio(),
+            options.h3.audio.generate_audio(),
+        );
         return Ok((
             ShotDecision {
                 shot: shot.shot,
@@ -1289,7 +1359,8 @@ fn evaluate_shot(
                 edit_instruction: None,
                 h3_prompt: None,
             },
-            Some(span),
+            tl_shots,
+            tl_clips,
         ));
     }
 
@@ -1324,7 +1395,8 @@ fn evaluate_shot(
                 edit_instruction: None,
                 h3_prompt: None,
             },
-            None,
+            Vec::new(),
+            Vec::new(),
         ));
     }
 
@@ -1360,9 +1432,9 @@ fn evaluate_shot(
     let span_frames = shot.end - shot.first;
     let shot_duration_s = (shot.end_s - shot.start_s).max(0.0);
     let is_24fps = u64::from(fps.num) == u64::from(fps.den) * 24;
-    if is_24fps && !(120..=360).contains(&span_frames) {
+    if is_24fps && span_frames > MAX_SHOT_FRAMES_H3 {
         review_warnings.push(format!(
-            "Shot {} is {span_frames} frames ({shot_duration_s:.2}s); single-interval H3 edit currently accepts 5–15 s (120–360 frames) at 24 fps.",
+            "Shot {} is {span_frames} frames ({shot_duration_s:.2}s), exceeding H3's {MAX_SHOT_FRAMES_H3}-frame (15 s) single-shot limit; split into <= {MAX_SHOT_FRAMES_H3}-frame edit shots.",
             shot.shot
         ));
     }
@@ -1397,15 +1469,29 @@ fn evaluate_shot(
         PromptFormat::Concise => edit_instruction.clone(),
     };
 
+    let edit_mode = if !visible.is_empty()
+        && visible.iter().all(|(r, _)| r.slot.scope == Scope::FaceOnly)
+        && brief.global_edit.is_none()
+    {
+        ShotEditMode::HeadSwap
+    } else if visible.is_empty() && brief.global_edit.is_some() {
+        ShotEditMode::VfxEdit
+    } else {
+        ShotEditMode::CharacterSwap
+    };
+
     let characters = visible.iter().map(|(r, _)| r.slot.tag.clone()).collect();
     let span_id = format!("shot-{}", shot.shot);
-    let span = Span {
-        id: span_id.clone(),
-        start: shot.first,
-        end: shot.end,
-        prompt: span_prompt,
-        cut: true,
-    };
+    let (tl_shots, tl_clips) = build_edit_shot_chunks(
+        &span_id,
+        shot.shot,
+        shot.first,
+        shot.end,
+        &span_prompt,
+        edit_mode,
+        options.h3.audio.hear_source_audio(),
+        options.h3.audio.generate_audio(),
+    );
 
     Ok((
         ShotDecision {
@@ -1430,11 +1516,12 @@ fn evaluate_shot(
             edit_instruction: Some(edit_instruction),
             h3_prompt: Some(h3_prompt),
         },
-        Some(span),
+        tl_shots,
+        tl_clips,
     ))
 }
 
-/// Assemble the complete shot decisions and a validated `video_timeline` v1 draft.
+/// Assemble the complete shot decisions and a validated `video_timeline` v2 draft.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_timeline_plan(
     fps: Rate,
@@ -1451,46 +1538,47 @@ pub(crate) fn build_timeline_plan(
     }
     let mut review_notes = brief.review_notes.clone();
     let mut decisions = Vec::with_capacity(shots.len());
-    let mut generate = Vec::new();
+    let mut tl_shots = Vec::new();
+    let mut tl_clips = Vec::new();
     let mut has_unresolved = false;
 
     for (shot, (run, report)) in shots.iter().zip(reports) {
-        let (decision, span) = evaluate_shot(shot, brief, report, run, fps, options)?;
+        let (decision, built_shots, built_clips) =
+            evaluate_shot(shot, brief, report, run, fps, options)?;
         if decision.proposal == Proposal::Review {
             has_unresolved = true;
         }
         review_notes.extend(decision.review_warnings.iter().cloned());
-        if let Some(span) = span {
-            generate.push(span);
-        }
+        tl_shots.extend(built_shots);
+        tl_clips.extend(built_clips);
         decisions.push(decision);
     }
 
-    if !generate.is_empty() && u64::from(fps.num) != u64::from(fps.den) * 24 {
+    if !tl_shots.is_empty() && u64::from(fps.num) != u64::from(fps.den) * 24 {
         review_notes.push(format!(
             "Source frame rate is {}/{} fps; H3 timeline execution currently requires 24 fps.",
             fps.num, fps.den
         ));
     }
-    if generate.len() > 1 {
-        review_notes.push(format!(
-            "Timeline contains {} Generate spans; Calcifer's current single-interval H3 executor (`cozy render <Video> --video-span <id>`) supports 1 span of 5–15 s (120–360 frames) at 24 fps at a time. Review or isolate one span before rendering.",
-            generate.len()
-        ));
-    }
 
     let video_timeline = Timeline {
-        version: 1,
+        version: TIMELINE_V2,
         fps,
         frames: total_frames,
-        source: Some(Source {
+        shots: tl_shots,
+        clips: tl_clips,
+        edit_sources: vec![EditSourceClip {
+            id: "source-0".to_owned(),
             at: 0,
             start: 0,
             end: total_frames,
             take_id: source_take_id,
             sha256: source_sha256,
-        }),
-        generate,
+            source_mention: None,
+            retain_audio: true,
+        }],
+        audio_tracks: Vec::new(),
+        continuity: None,
     };
     video_timeline
         .validate()

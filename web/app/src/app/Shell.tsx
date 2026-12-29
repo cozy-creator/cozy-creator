@@ -5,7 +5,7 @@ import { flushSync } from "react-dom"
 import { Link, useLocation, useMatches, useNavigate, useOutlet } from "react-router-dom"
 import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
-import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, vaultKey, vaultQuery } from "../panels/ProjectVault"
+import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, sayEnded, vaultKey, vaultQuery } from "../panels/ProjectVault"
 import { protectProjectView, privateProject } from "./view"
 import { say, setNoteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
@@ -28,6 +28,7 @@ import { shown as lookShown, showAppearance } from "../ui/theme"
 import { useConnection } from "./Connection"
 import { useCoveredTyping } from "./coveredTyping"
 import { reloadWhenSafe, useReloadHold } from "./reload"
+import { useUpdateEnds } from "../panels/library/updating"
 import { order as rentalOrder } from "../panels/machines/order"
 import { projectPath, ProjectReadableProvider, rememberProject, useProjectId, useTo } from "./project"
 import { opened, useByUse } from "./projectUse"
@@ -53,6 +54,7 @@ function Connectivity() {
   const paidOrder = useSignal(rentalOrder)
   // Keep auto-reload held across the whole tab while a rental order is in-flight or uncertain, even if the drawer is closed.
   useReloadHold(paidOrder.state === "quoting" || paidOrder.state === "placing" || paidOrder.state === "uncertain")
+  useUpdateEnds()
   useEffect(() => {
     if (version) reloadWhenSafe(outbox)
   }, [version, outbox])
@@ -62,7 +64,7 @@ function Connectivity() {
       {health.state === "reconnecting" ? (
         <span className="pill warn" role="status">
           Cozy is offline{owed.count > 0 && `, ${changes} waiting`}
-          {health.attempt >= SAYS_HOW && ". Restart it"}
+          {health.attempt >= SAYS_HOW && <>. Start it with <code>cozy open</code></>}
         </span>
       ) : owed.count > 0 && owed.slow ? (
         <span className="pill warn" role="status">
@@ -587,6 +589,8 @@ export function Shell() {
   const lockingSet = useSignal(lockingProjects)
   const locking = Boolean(id && lockingSet.has(id))
   useReloadHold(lockingSet.size > 0)
+  const vaultState = vault.data?.state
+  useEffect(() => { if (id && vaultState === "unlocked") sayEnded(id) }, [id, vaultState])
   const canLock = canLockVault(vault.data, { id, readable, remote: Boolean(client.transport.channel) })
   const lockProject = useCallback(async () => {
     if (!id || isProjectLocking(id)) return
@@ -599,7 +603,7 @@ export function Shell() {
     const epoch = bridge.projectEpoch(targetId)
     try {
       const answer = await client.vaultChange(targetId, { action: "lock" })
-      await applyVaultLock(queries, bridge, retireProject, targetId, epoch, answer.vault)
+      await applyVaultLock(queries, bridge, retireProject, targetId, epoch, answer)
     } catch (error) {
       say("Couldn't lock project", error)
       void queries.invalidateQueries({ queryKey: vaultKey(targetId) })
@@ -716,13 +720,13 @@ export function Shell() {
   const sealed = Boolean(own && !readable)
   const covered = sealed && heldCanvas
   // A click off the open drawer closes it, as Esc does (Paul, 11-12), but only a press and a release both off it: never a selection or a drag
-  // from inside it (cl-923). What's clicked in the top bar, a menu or a dialog is that control's own.
+  // from inside it (cl-923). What's clicked in the top bar, a menu or a dialog, or a link beside it, is that control's own.
   const drawer = useRef<HTMLElement>(null)
   const open = Boolean(handle?.drawer)
   useEffect(() => {
     if (!open) return
     const inside = (element: Element) => Boolean(drawer.current?.contains(element))
-    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, [role=menu], [role=dialog], dialog, .notes, .new-project"))
+    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, a[href], [role=menu], [role=dialog], dialog, .notes, .new-project"))
     const click = (event: MouseEvent) => {
       if (event.button === 0 && event.target instanceof Element && !own(event.target) && pressBeganOutside(own)) navigate(to())
     }
@@ -758,6 +762,7 @@ export function Shell() {
             <span className="history-placeholder" aria-hidden="true" inert>
               <button type="button" className="tb" disabled tabIndex={-1}><Icon name="undo" /></button>
               <button type="button" className="tb" disabled tabIndex={-1}><Icon name="redo" /></button>
+              <button type="button" className="tb" disabled tabIndex={-1}><Icon name="trash" /></button>
               <button type="button" className="tb" disabled tabIndex={-1}><Icon name="upload" /></button>
             </span>
           )}

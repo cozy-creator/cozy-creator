@@ -94,8 +94,10 @@ enum Command {
     Apply(node::Apply),
     /// What `cozy apply -f` would change, written nowhere.
     Diff(node::Diff),
-    /// Remove nodes; the page's Undo brings them back.
+    /// Remove nodes; `cozy restore` brings them back.
     Delete(node::Delete),
+    /// List what was deleted and is still there, or bring it back.
+    Restore(node::Restore),
     /// Read or arrange node positions on the canvas.
     Place(place::Args),
     /// What a file of nodes can hold: kinds, tools and their fields.
@@ -350,6 +352,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Apply(args) => node::apply(ctx, args).await,
         Command::Diff(args) => node::diff(ctx, args).await,
         Command::Delete(args) => node::delete(ctx, args).await,
+        Command::Restore(args) => node::restore(ctx, args).await,
         Command::Place(args) => place::exec(ctx, args).await,
         Command::Machine(args) => machine::exec(ctx, args).await,
         Command::Package(args) => package::exec(ctx, args).await,
@@ -498,6 +501,7 @@ mod guide_tests {
         assert_eq!(write_guide_request(false, "", &mut list_md), ExitCode::SUCCESS);
         let list_md_str = String::from_utf8(list_md).unwrap();
         assert!(list_md_str.contains("flux-3-klein"));
+        assert!(list_md_str.contains("ideogram-4-6"));
         assert!(list_md_str.contains("qwen-image-2"));
         assert!(list_md_str.contains("minimax-h3"));
         assert!(list_md_str.contains("minimax-h3-image"));
@@ -510,7 +514,6 @@ mod guide_tests {
         assert_eq!(parsed_list["schema"], api::guides::PACKAGE_GUIDES_SCHEMA);
         let guides = parsed_list["guides"].as_array().unwrap();
         assert_eq!(guides.len(), api::guides::all().len());
-        assert_eq!(guides.len(), 5);
 
         // Single lineage output (Markdown and JSON) and BrokenPipe safety.
         let mut qwen_md = Vec::new();

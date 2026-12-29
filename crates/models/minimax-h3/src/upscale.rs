@@ -29,22 +29,6 @@ pub const H3_UPSCALE_WINDOW_ROWS: usize = 133_200;
 pub const H3_UPSCALE_OVERLAP: usize = 7;
 pub const H3_UPSCALE_ALIGN: usize = H3_LATENTS_PER_CHUNK as usize;
 
-/// Exact 24-channel MiniMax-H3 video VAE latent normalization mean (`latent_upscaler/config.json`).
-pub const H3_VIDEO_LATENT_MEAN: [f32; 24] = [
-    0.858_090_34, -0.960_659_15, 1.066_164, -0.509_032_55, -0.272_758_2, -1.367_541_4,
-    -0.255_325_5, -0.269_075_54, -0.537_684_1, -0.046_409_73, 0.665_737_03, 0.196_901_28,
-    -0.546_060_8, -0.403_534_2, -0.236_830_24, 0.259_284_53, -0.301_339_45, 0.211_341_99,
-    -1.120_684_9, 0.358_193_34, -0.042_251_438, 0.260_483, 0.228_640_93, 0.705_603_2,
-];
-
-/// Exact 24-channel MiniMax-H3 video VAE latent normalization std (`latent_upscaler/config.json`).
-pub const H3_VIDEO_LATENT_STD: [f32; 24] = [
-    1.222_377_4, 1.276_726_4, 1.683_177_5, 1.754_945_5, 1.563_621_6, 2.194_143_5, 0.965_313_8,
-    1.056_988_6, 0.841_948_9, 0.772_995_3, 1.895_593_8, 0.946_841_84, 0.799_680_95, 0.449_889,
-    0.719_74, 0.693_629_3, 2.961_095, 2.769_42, 3.049_618_5, 2.108_805_4, 3.276_226_3,
-    3.162_735_7, 2.281_681_3, 2.612_784_4,
-];
-
 /// Exact structural hyperparameters of `LatentResizer3D` (`latent_upscaler/config.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LatentResizer3DConfig {
@@ -222,62 +206,22 @@ pub fn forward_latent_resizer_3d<'g>(
     ops.conv3d("conv_out", h, cfg.in_channels, [3, 3, 3], [1, 1, 1], [1, 1, 1])
 }
 
-/// What [`forward_latent_resizer_3d`] needs at once to make latents of this size, beside its weights: at its largest moment
-/// 5 values of all frames, and room for 2 more that cuDNN's convolution along the frames asks for (cr-619).
+/// What [`forward_latent_resizer_3d`] needs at least to make latents of this size, beside its weights: in 16 parts of the rows
+/// (`strassen::exec::parts`) two values of all frames, and what one part takes. Whole it needs 7 (cr-681).
 pub(crate) fn latent_resizer_bytes(cfg: &LatentResizer3DConfig, frames: usize, (h, w): (usize, usize)) -> u64 {
-    (7 * 2 * cfg.channels * frames * h * w) as u64
+    (2 * cfg.channels * frames * h * w) as u64 * 21 / 8
 }
 
-/// Permute a 5D channels-last Conv3d weight `[C_out, kT, kH, kW, C_in]` (as stored by TensorFS
-/// `int8.convrot` conv checkpoints such as `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) into the
-/// channels-first `[C_out, C_in, kT, kH, kW]` layout expected by `ops.conv3d`.
-fn permute_5d_conv3d_cl_to_cf(
-    bytes: Vec<u8>,
-    src_shape: [usize; 5],
-    elem_bytes: usize,
-) -> (Vec<usize>, Vec<u8>) {
-    let [c_out, kt, kh, kw, c_in] = src_shape;
-    let dst_shape = vec![c_out, c_in, kt, kh, kw];
-    let k_prod = kt * kh * kw;
-    if c_out == 0 || c_in <= 1 || k_prod <= 1 || elem_bytes == 0 {
-        return (dst_shape, bytes);
-    }
-    let expected = c_out * c_in * k_prod * elem_bytes;
-    if bytes.len() != expected {
-        return (dst_shape, bytes);
-    }
-    let mut out = vec![0u8; expected];
-    let slice_elems = c_in * k_prod;
-    for o in 0..c_out {
-        let o_base = o * slice_elems;
-        for k in 0..k_prod {
-            let src_k = o_base + k * c_in;
-            for i in 0..c_in {
-                let src_off = (src_k + i) * elem_bytes;
-                let dst_off = (o_base + i * k_prod + k) * elem_bytes;
-                out[dst_off..dst_off + elem_bytes]
-                    .copy_from_slice(&bytes[src_off..src_off + elem_bytes]);
-            }
-        }
-    }
-    (dst_shape, out)
-}
-
-/// Mount `LatentResizer3D` checkpoint onto `store` under `slot`, reshaping 5D depthwise
-/// `*.dwconv.weight` `[C, 1, k, 1, 1]` -> F32 3D `[C, 1, k]` (and `*.dwconv.bias` -> F32 `[C]`)
-/// so `ops.conv1d` executes natively on GPU without shape mismatch, and decoding any encoded 5D
-/// `int8.convrot` Conv3d weights (e.g. `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) back to
-/// channels-first `[C_out, C_in, kT, kH, kW]` BF16/F16/F32 tensors.
+/// Mount `LatentResizer3D` checkpoint onto `store` under `slot`, decoding any encoded 5D
+/// `int8.convrot` Conv3d weights via [`strassen_model::mount_encoded_conv3d_on_store`] back to
+/// channels-first `[C_out, C_in, kT, kH, kW]` and reshaping 5D depthwise `*.dwconv.weight`
+/// `[C, 1, k, 1, 1]` -> F32 3D `[C, 1, k]` (and `*.dwconv.bias` -> F32 `[C]`) for `ops.conv1d`.
 pub fn mount_latent_resizer_3d(
     checkpoint: &tensorfs::store::Checkpoint,
     comp_name: &str,
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
 ) -> Result<LatentResizer3DConfig> {
-    use std::collections::HashSet;
-    use strassen::author::CheckpointMount;
-    use strassen::exec::WeightEncoding;
-
     if !checkpoint.header().is_v2() {
         return Err(MinimaxH3Error::Config(
             tensorfs::format::V2_REQUIRED_ERROR.into(),
@@ -288,192 +232,31 @@ pub fn mount_latent_resizer_3d(
         .map_err(|e| MinimaxH3Error::Config(format!("missing `{comp_name}` component: {e}")))?;
     let cfg = LatentResizer3DConfig::from_config(comp)?;
 
-    // `CheckpointWeightStore::mount` only binds 2D `[n, k]` quantized weights; 5D encoded Conv3d
-    // weights (such as `int8.convrot` on `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) must be
-    // decoded via `checkpoint.read` and permuted from `[C_out, kT, kH, kW, C_in]` to
-    // `[C_out, C_in, kT, kH, kW]` for `ops.conv3d`.
-    let encoded_non_2d: HashSet<String> = comp
-        .tensors
-        .iter()
-        .filter(|t| {
-            matches!(t.body, tensorfs::format::Body::Encoded { .. }) && t.shape.len() != 2
-        })
-        .map(|t| t.key.clone())
-        .collect();
-
-    if encoded_non_2d.is_empty() {
-        store
-            .mount_checkpoint(slot, std::sync::Arc::new(checkpoint.clone()), comp_name)
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-    } else {
-        let skip = encoded_non_2d.clone();
-        let mount = CheckpointMount::new(slot, std::sync::Arc::new(checkpoint.clone()), comp_name)
-            .with_key_filter(move |k| !skip.contains(k));
-        store
-            .mount(mount)
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-
-        let to_decode: Vec<&tensorfs::format::Tensor> = comp
-            .tensors
-            .iter()
-            .filter(|t| encoded_non_2d.contains(&t.key))
-            .collect();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-            .min(to_decode.len().max(1));
-        let chunk_size = to_decode.len().div_ceil(workers);
-        let decoded: Vec<(String, Vec<usize>, WeightEncoding, Vec<u8>)> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in to_decode.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || -> Result<Vec<_>> {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for t in chunk {
-                            let bytes = checkpoint.read(comp_name, &t.key).map_err(|e| {
-                                MinimaxH3Error::Config(format!(
-                                    "decode encoded {comp_name}.{}: {e}",
-                                    t.key
-                                ))
-                            })?;
-                            let (enc, elem_bytes) = match t.dtype.name() {
-                                "BF16" => (WeightEncoding::Bf16, 2usize),
-                                "F16" => (WeightEncoding::F16, 2usize),
-                                "F32" => (WeightEncoding::F32, 4usize),
-                                other => {
-                                    return Err(MinimaxH3Error::Config(format!(
-                                        "unsupported decoded dtype {other} for {comp_name}.{}",
-                                        t.key
-                                    )));
-                                }
-                            };
-                            let (shape, bytes) = if t.shape.len() == 5
-                                && (t.shape[4] as usize) == cfg.channels
-                                && matches!(
-                                    (t.shape[1], t.shape[2], t.shape[3]),
-                                    (1, 1, 1) | (3, 3, 3)
-                                )
-                            {
-                                permute_5d_conv3d_cl_to_cf(
-                                    bytes,
-                                    [
-                                        t.shape[0] as usize,
-                                        t.shape[1] as usize,
-                                        t.shape[2] as usize,
-                                        t.shape[3] as usize,
-                                        t.shape[4] as usize,
-                                    ],
-                                    elem_bytes,
-                                )
-                            } else {
-                                (t.shape.iter().map(|&d| d as usize).collect(), bytes)
-                            };
-                            out.push((t.key.clone(), shape, enc, bytes));
-                        }
-                        Ok(out)
-                    }));
-                }
-                let mut all = Vec::with_capacity(to_decode.len());
-                for h in handles {
-                    let part = h.join().map_err(|_| {
-                        MinimaxH3Error::Runtime("LatentResizer3D decode worker panicked".into())
-                    })??;
-                    all.extend(part);
-                }
-                Ok::<_, MinimaxH3Error>(all)
-            })?;
-        for (key, shape, enc, bytes) in decoded {
-            store
-                .insert_bytes(slot, &key, shape, enc, bytes)
-                .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-        }
-    }
+    let (in_ch, ch) = (cfg.in_channels, cfg.channels);
+    strassen_model::mount_encoded_conv3d_on_store(
+        store,
+        slot,
+        std::sync::Arc::new(checkpoint.clone()),
+        comp_name,
+        move |key| Some(if key == "conv_in.weight" { in_ch } else { ch }),
+    )?;
 
     for t in &comp.tensors {
         if t.key.ends_with(".dwconv.weight") || t.key.ends_with(".dwconv.bias") {
             let raw = checkpoint
                 .read(comp_name, &t.key)
                 .map_err(|e| MinimaxH3Error::Config(format!("read {comp_name}.{}: {e}", t.key)))?;
-            let vals = strassen_components::fixture::convert_bytes_to_f32(t.dtype.name(), &raw)
-                .map_err(|e| MinimaxH3Error::Config(format!("decode {}: {e}", t.key)))?;
-            let shape: Vec<usize> = if t.key.ends_with(".dwconv.weight") && t.shape.len() == 5 {
-                vec![t.shape[0] as usize, t.shape[1] as usize, t.shape[2] as usize]
-            } else {
-                t.shape.iter().map(|&d| d as usize).collect()
-            };
+            let (mut shape, vals) =
+                strassen_model::decode_checkpoint_tensor_f32(&t.key, &t.dtype, &t.shape, &raw)?;
+            if t.key.ends_with(".dwconv.weight") && shape.len() == 5 {
+                shape.truncate(3);
+            }
             store
                 .insert_f32(slot, &t.key, shape, &vals)
                 .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
         }
     }
     Ok(cfg)
-}
-
-fn interp_axis_plan(in_len: usize, out_len: usize) -> Vec<(usize, usize, f64)> {
-    let scale = (in_len as f64) / (out_len as f64);
-    (0..out_len)
-        .map(|o| {
-            let src = ((o as f64) + 0.5) * scale - 0.5;
-            if src <= 0.0 {
-                (0, 0, 0.0)
-            } else if src >= (in_len - 1) as f64 {
-                (in_len - 1, in_len - 1, 0.0)
-            } else {
-                let lo = src.floor() as usize;
-                (lo, (lo + 1).min(in_len - 1), src - (lo as f64))
-            }
-        })
-        .collect()
-}
-
-/// Pure FP64-accumulated trilinear interpolation matching `F.interpolate(..., mode="trilinear", align_corners=False)`.
-pub fn interpolate_trilinear_f32(
-    src: &[f32],
-    batch: usize,
-    channels: usize,
-    in_size: (usize, usize, usize),
-    out_size: (usize, usize, usize),
-) -> Result<Vec<f32>> {
-    let ((t_in, h_in, w_in), (t_out, h_out, w_out)) = (in_size, out_size);
-    if batch == 0 || channels == 0 || t_in == 0 || h_in == 0 || w_in == 0 || t_out == 0 || h_out == 0 || w_out == 0 {
-        return Err(MinimaxH3Error::Geometry("interpolate_trilinear_f32 requires positive dims".into()));
-    }
-    let bc_total = batch * channels;
-    let in_plane = t_in * h_in * w_in;
-    let out_plane = t_out * h_out * w_out;
-    if src.len() != bc_total * in_plane {
-        return Err(MinimaxH3Error::Geometry("interpolate_trilinear_f32 src len mismatch".into()));
-    }
-    let (t_plan, h_plan, w_plan) = (
-        interp_axis_plan(t_in, t_out),
-        interp_axis_plan(h_in, h_out),
-        interp_axis_plan(w_in, w_out),
-    );
-    let mut out = vec![0.0_f32; bc_total * out_plane];
-    for bc in 0..bc_total {
-        let (s_base, d_base) = (bc * in_plane, bc * out_plane);
-        for (ot, &(t0, t1, wt)) in t_plan.iter().enumerate() {
-            let wt0 = 1.0 - wt;
-            for (oh, &(y0, y1, wy)) in h_plan.iter().enumerate() {
-                let wy0 = 1.0 - wy;
-                let dst_row = d_base + (ot * h_out + oh) * w_out;
-                let s00 = s_base + (t0 * h_in + y0) * w_in;
-                let s01 = s_base + (t0 * h_in + y1) * w_in;
-                let s10 = s_base + (t1 * h_in + y0) * w_in;
-                let s11 = s_base + (t1 * h_in + y1) * w_in;
-                for (ow, &(x0, x1, wx)) in w_plan.iter().enumerate() {
-                    let wx0 = 1.0 - wx;
-                    let v00 = f64::from(src[s00 + x0]) * wx0 + f64::from(src[s00 + x1]) * wx;
-                    let v01 = f64::from(src[s01 + x0]) * wx0 + f64::from(src[s01 + x1]) * wx;
-                    let v10 = f64::from(src[s10 + x0]) * wx0 + f64::from(src[s10 + x1]) * wx;
-                    let v11 = f64::from(src[s11 + x0]) * wx0 + f64::from(src[s11 + x1]) * wx;
-                    out[dst_row + ow] = ((v00 * wy0 + v01 * wy) * wt0 + (v10 * wy0 + v11 * wy) * wt) as f32;
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -854,7 +637,11 @@ mod tests {
         use strassen::author::MemoryWeightResolver;
         use strassen::exec::WeightEncoding;
         use strassen::exec::kernels::ExecTarget;
-        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::check::verify_schedule;
+        use strassen::exec::bind_cuda_plan;
+        use strassen::exec::graph::{OpGraph, OpKind, OpNode};
+        use strassen::exec::parts::in_parts;
+        use strassen::exec::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepared_with_policy};
         let cfg = LatentResizer3DConfig::canonical();
         let (c, embed) = (cfg.channels, cfg.embed_dim);
         let mut r = MemoryWeightResolver::new();
@@ -898,48 +685,38 @@ mod tests {
             ];
             let graph = Ops::record_multi(&inputs, &r, |ops, xs| Ok(vec![forward_latent_resizer_3d(ops, &cfg, xs[0], xs[1], to)?])).unwrap();
             let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
-            // cuDNN asked for 1,054 and 2,372 MiB there: as much as the convolution along the frames makes in F32.
-            let room_of_its_own = |node: &strassen::exec::graph::OpNode, _: &_| {
-                let made = graph.value_desc(node.outputs[0]).unwrap().byte_len().unwrap();
-                Ok(if matches!(node.op, strassen::exec::graph::OpKind::Conv1d { .. }) { made } else { 1 << 20 })
+            let value = (2 * cfg.channels * 37 * to.0 * to.1) as u64;
+            let planned = |graph: &OpGraph, over_operands: bool| {
+                // cuDNN asked for 1,054 and 2,372 MiB of the whole: as much as the convolution along the frames makes in F32.
+                let of_its_own = |node: &OpNode, _: &_| {
+                    let made = graph.value_desc(node.outputs[0]).unwrap().byte_len().unwrap();
+                    Ok(if matches!(node.op, OpKind::Conv1d { .. }) { made } else { 1 << 20 })
+                };
+                let policy = PlanSearchPolicy { tight: over_operands, over_operands, ..PlanSearchPolicy::default() };
+                let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, of_its_own).unwrap();
+                verify_schedule(graph, ladder.primary().unwrap()).unwrap();
+                bind_cuda_plan(graph, ladder.primary().unwrap()).unwrap();
+                ladder.primary().unwrap().arena.total_arena_bytes
             };
-            let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm89, &budget, room_of_its_own).unwrap();
-            let (planned, counted) = (ladder.primary().unwrap().arena.total_arena_bytes, latent_resizer_bytes(&cfg, 37, to));
-            eprintln!("to {to:?}: {} MiB planned, {} counted", planned >> 20, counted >> 20);
-            assert!(planned.abs_diff(counted) < 64 << 20, "{planned} for {counted}");
+            // What the card asked for: 3,644 and 8,258 MiB.
+            assert!(planned(&graph, false).abs_diff(7 * value) < 64 << 20);
+            let in_parts = [4, 8, 16].map(|parts| {
+                let cut = in_parts(&graph, parts).unwrap();
+                // The card writes a part's rows in one copy if they're shorter along one axis only. One copy for each run of rows
+                // would be over 5 million to 2160p in 8 parts. The convolutions before the picture grows are small and stay whole.
+                let mut writes = 0;
+                for node in cut.nodes.iter().filter(|node| matches!(node.op, OpKind::WriteSlice { .. })) {
+                    let [whole, part] = [0, 1].map(|input| &cut.value_desc(node.inputs[input]).unwrap().shape);
+                    assert_eq!(whole.iter().zip(part).filter(|(whole, part)| whole != part).count(), 1);
+                    writes += 1;
+                }
+                assert_eq!(writes, 36 * parts, "so many copies");
+                planned(&cut, true)
+            });
+            let counted = latent_resizer_bytes(&cfg, 37, to);
+            eprintln!("to {to:?}: {:?} MiB in 4, 8 and 16 parts, {} counted", in_parts.map(|bytes| bytes >> 20), counted >> 20);
+            assert!(in_parts[2] <= counted && counted - in_parts[2] < counted / 16, "{in_parts:?} for {counted}");
             from = to;
         }
-    }
-
-    #[test]
-    fn permute_5d_conv3d_cl_to_cf_matches_channels_first_indexing() {
-        let src_shape = [2, 3, 3, 3, 4]; // [O=2, Kt=3, Kh=3, Kw=3, I=4]
-        let mut raw = Vec::with_capacity(2 * 27 * 4 * 2);
-        for o in 0..2u16 {
-            for k in 0..27u16 {
-                for i in 0..4u16 {
-                    let tag: u16 = o * 1000 + i * 100 + k;
-                    raw.extend_from_slice(&tag.to_le_bytes());
-                }
-            }
-        }
-        let (dst_shape, out) = permute_5d_conv3d_cl_to_cf(raw, src_shape, 2);
-        assert_eq!(dst_shape, vec![2, 4, 3, 3, 3]);
-        for o in 0..2usize {
-            for i in 0..4usize {
-                for k in 0..27usize {
-                    let idx = ((o * 4 + i) * 27 + k) * 2;
-                    let got = u16::from_le_bytes([out[idx], out[idx + 1]]);
-                    let exp = (o as u16) * 1000 + (i as u16) * 100 + (k as u16);
-                    assert_eq!(got, exp, "mismatch at o={o} i={i} k={k}");
-                }
-            }
-        }
-
-        // 1x1x1 pointwise: bytes unchanged, shape transposed to [O, I, 1, 1, 1].
-        let pw_raw: Vec<u8> = (0u8..16).collect();
-        let (pw_shape, pw_out) = permute_5d_conv3d_cl_to_cf(pw_raw.clone(), [2, 1, 1, 1, 4], 2);
-        assert_eq!(pw_shape, vec![2, 4, 1, 1, 1]);
-        assert_eq!(pw_out, pw_raw);
     }
 }

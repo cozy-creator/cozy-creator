@@ -15,16 +15,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{LoraAdapter, SafetensorsArchive};
-use strassen::author::CheckpointWeightStore;
-use strassen_model::decode_checkpoint_tensor_f32;
+use strassen_model::{canonical_f32_bits, decode_checkpoint_tensor_f32};
 use tensorfs::store::Checkpoint;
 
 use crate::plates::{
-    H3AdapterKind, ParsedSafetensors, load_h3_adapter_safetensors_prefixed,
+    H3AdalnCurveDelta, H3AdalnCurveStack, H3AdapterKind, load_h3_adapter_safetensors_prefixed,
 };
 use crate::{
-    H3_AUDIO_FLOW_SHIFT, H3_KEYFRAME_NOISE_AUG, H3_PDD_BLOCK_SIZE, H3_PDD_NUM_STEPS,
-    H3_VIDEO_FLOW_SHIFT, H3DualSchedule, MinimaxH3Error, MinimaxH3Variant, Result,
+    H3_KEYFRAME_NOISE_AUG, H3_PDD_BLOCK_SIZE, H3_PDD_NUM_STEPS, H3DualSchedule, MinimaxH3Error,
+    MinimaxH3Variant, Result,
 };
 
 pub const H3_PDD8_DEFAULT_REF: &str = "alibaba-pai/minimax-h3-turbo-lora@1.0.1";
@@ -38,11 +37,6 @@ pub const DEFAULT_MODALITY_COUNT: u64 = 3;
 /// Default rectified-flow conditioning noise-augmentation floor (`0.999`).
 pub const DEFAULT_CONDITION_NOISE_AUG: f32 = 0.999;
 
-/// Disjoint weight-store key prefixes for collapsed PDD FP32 step heads so runtime LoRAs
-/// targeting `proj_out` / `audio_proj_out` never mutate distilled PDD heads.
-pub const PDD_VIDEO_HEAD_PREFIX: &str = "__pdd_proj_out";
-pub const PDD_AUDIO_HEAD_PREFIX: &str = "__pdd_audio_proj_out";
-
 const MODALITIES: [&str; 3] = ["video", "text", "audio"];
 
 impl From<strassen_model::ModelError> for MinimaxH3Error {
@@ -54,11 +48,6 @@ impl From<strassen_model::ModelError> for MinimaxH3Error {
             other => Self::Runtime(other.to_string()),
         }
     }
-}
-
-#[inline]
-fn f32_canonical_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() }
 }
 
 /// Format a finite `f32` in canonical IEEE-754 hexadecimal format (`float(f32_val).hex()`).
@@ -231,7 +220,7 @@ impl AdalnTableLayout {
                     "model modulation tables contain non-finite timestep {t} at index {idx}"
                 )));
             }
-            if timestep_to_row.insert(f32_canonical_bits(t), idx).is_some() {
+            if timestep_to_row.insert(canonical_f32_bits(t), idx).is_some() {
                 return Err(MinimaxH3Error::Config(format!(
                     "model modulation tables contain duplicate final-normalization timestep {t}"
                 )));
@@ -315,7 +304,7 @@ impl AdalnTableLayout {
                 })?;
             let t = parse_f32_hex(ts_str)?;
             if t_index_map
-                .insert(f32_canonical_bits(t), expected_idx)
+                .insert(canonical_f32_bits(t), expected_idx)
                 .is_some()
             {
                 return Err(MinimaxH3Error::Config(format!(
@@ -345,7 +334,7 @@ impl AdalnTableLayout {
                     MinimaxH3Error::Config("missing hex timestep in block_modulation".into())
                 })?;
             let t = parse_f32_hex(ts_str)?;
-            let &t_row = t_index_map.get(&f32_canonical_bits(t)).ok_or_else(|| {
+            let &t_row = t_index_map.get(&canonical_f32_bits(t)).ok_or_else(|| {
                 MinimaxH3Error::Config(format!(
                     "block row {expected_idx} references timestep {ts_str:?} absent from final_normalization"
                 ))
@@ -367,7 +356,7 @@ impl AdalnTableLayout {
         let mut t_map: BTreeMap<u32, usize> = BTreeMap::new();
         let mut seen_pairs: BTreeSet<(usize, u8)> = BTreeSet::new();
         let mut push_pair = |t: f32, tag: u8| {
-            let t_row = *t_map.entry(f32_canonical_bits(t)).or_insert_with(|| {
+            let t_row = *t_map.entry(canonical_f32_bits(t)).or_insert_with(|| {
                 let idx = timesteps.len();
                 timesteps.push(t);
                 idx
@@ -426,7 +415,7 @@ impl AdalnTableLayout {
                 "model modulation tables refuse non-finite timestep {timestep}"
             )));
         }
-        if let Some(&idx) = self.timestep_to_row.get(&f32_canonical_bits(timestep)) {
+        if let Some(&idx) = self.timestep_to_row.get(&canonical_f32_bits(timestep)) {
             return Ok(idx);
         }
         // PyTorch-baked `adaln-pruned` checkpoints can differ from Rust `1.0_f32 - sigma` by up
@@ -459,7 +448,7 @@ impl AdalnTableLayout {
             )));
         }
         let tag_idx = usize::from(token_tag);
-        if let Some(&t_row) = self.timestep_to_row.get(&f32_canonical_bits(timestep))
+        if let Some(&t_row) = self.timestep_to_row.get(&canonical_f32_bits(timestep))
             && let Some(row) = self.table_index[t_row][tag_idx]
         {
             return Ok(row);
@@ -679,42 +668,34 @@ impl AdalnPrunedHostTables {
         let stride = 2 * self.hidden_size;
         Ok(&self.norm_out_table[row * stride..(row + 1) * stride])
     }
+
+    /// Return a new [`AdalnPrunedHostTables`] with active per-block [`H3AdalnCurveStack`] deltas
+    /// baked into every `(block_idx, timestep, modality_tag)` row (`cr-712`).
+    pub fn with_adaln_curves(&self, curves: &H3AdalnCurveStack) -> Result<Self> {
+        if curves.is_empty() {
+            return Ok(self.clone());
+        }
+        curves.validate_against_model(self.block_tables.len(), self.hidden_size)?;
+        let mut out = self.clone();
+        let stride = 6 * self.hidden_size;
+        for (block_idx, tbl) in out.block_tables.iter_mut().enumerate() {
+            for (row_idx, &(t_row, tag)) in self.layout.block_keys.iter().enumerate() {
+                let timestep = self.layout.timesteps[t_row];
+                if let Some(delta) = curves.eval_delta(block_idx, timestep, tag)? {
+                    let dst = &mut tbl[row_idx * stride..(row_idx + 1) * stride];
+                    for (v, d) in dst.iter_mut().zip(delta.iter()) {
+                        *v += *d;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ============================================================================
 // Shifted PDD Schedule & Collapsed FP32 Output Head Banks
 // ============================================================================
-
-/// Exact PDD head-fusion weighting matrix `[num_steps / block_size, num_steps]` for a shifted
-/// rectified-flow schedule `t(s) = 1 - shift * s / (1 + (shift - 1) * s)`.
-pub fn pdd_head_plan(shift: f64, num_steps: usize, block_size: usize) -> Result<Vec<Vec<f64>>> {
-    if !shift.is_finite() || shift <= 0.0 {
-        return Err(MinimaxH3Error::Config(format!(
-            "PDD shift must be finite and positive, got {shift}"
-        )));
-    }
-    if num_steps == 0 || block_size == 0 || !num_steps.is_multiple_of(block_size) {
-        return Err(MinimaxH3Error::Config(format!(
-            "PDD grid ({num_steps}) must be a positive multiple of block_size ({block_size})"
-        )));
-    }
-    let grid: Vec<f64> = (0..=num_steps)
-        .map(|i| {
-            let s = 1.0 - (i as f64) / (num_steps as f64);
-            1.0 - shift * s / (1.0 + (shift - 1.0) * s)
-        })
-        .collect();
-    let diffs: Vec<f64> = grid.windows(2).map(|w| w[1] - w[0]).collect();
-    let mut plan = vec![vec![0.0_f64; num_steps]; num_steps / block_size];
-    for (b, row) in plan.iter_mut().enumerate() {
-        let (start, end) = (b * block_size, (b + 1) * block_size);
-        let span_sum: f64 = diffs[start..end].iter().sum();
-        for i in start..end {
-            row[i] = diffs[i] / span_sum;
-        }
-    }
-    Ok(plan)
-}
 
 /// One collapsed FP32 output head bank (`weight [E, out, in]` + `bias [E, out]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -802,30 +783,6 @@ impl PddOutputHeadBank {
             &self.bias[step_idx * self.out_features..(step_idx + 1) * self.out_features],
         ))
     }
-
-    /// Bind all per-step strict-FP32 heads onto `store` under `"{key_prefix}.{step}.{weight,bias}"`.
-    pub fn bind_on_store(
-        &self,
-        store: &CheckpointWeightStore,
-        slot: &str,
-        key_prefix: &str,
-    ) -> Result<()> {
-        for step in 0..self.evaluations {
-            let (w, b) = self.head_params(step)?;
-            store
-                .insert_f32(
-                    slot,
-                    format!("{key_prefix}.{step}.weight"),
-                    [self.out_features, self.in_features],
-                    w,
-                )
-                .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-            store
-                .insert_f32(slot, format!("{key_prefix}.{step}.bias"), [self.out_features], b)
-                .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-        }
-        Ok(())
-    }
 }
 
 /// Paired video (`proj_out`) and audio (`audio_proj_out`) collapsed FP32 output head banks.
@@ -898,21 +855,6 @@ impl PddOutputHeads {
     pub fn evaluations(&self) -> usize {
         self.video.evaluations
     }
-
-    pub fn bind_on_store_with_prefixes(
-        &self,
-        store: &CheckpointWeightStore,
-        slot: &str,
-        video_prefix: &str,
-        audio_prefix: &str,
-    ) -> Result<()> {
-        self.video.bind_on_store(store, slot, video_prefix)?;
-        self.audio.bind_on_store(store, slot, audio_prefix)
-    }
-
-    pub fn bind_on_store(&self, store: &CheckpointWeightStore, slot: &str) -> Result<()> {
-        self.bind_on_store_with_prefixes(store, slot, PDD_VIDEO_HEAD_PREFIX, PDD_AUDIO_HEAD_PREFIX)
-    }
 }
 
 /// Exact PDD-8 Turbo schedule (`32`-interval grid grouped by `block_size = 4` -> `8` evaluations).
@@ -945,14 +887,6 @@ impl Pdd8Schedule {
         &self.dual.audio.timesteps
     }
 
-    pub fn video_head_plan(&self) -> Result<Vec<Vec<f64>>> {
-        pdd_head_plan(f64::from(H3_VIDEO_FLOW_SHIFT), self.num_intervals, self.block_size)
-    }
-
-    pub fn audio_head_plan(&self) -> Result<Vec<Vec<f64>>> {
-        pdd_head_plan(f64::from(H3_AUDIO_FLOW_SHIFT), self.num_intervals, self.block_size)
-    }
-
     pub fn default_table_layout(
         &self,
         include_condition_video: bool,
@@ -974,6 +908,7 @@ pub struct Pdd8TurboOverlay {
     pub model_ref: String,
     pub schedule: Pdd8Schedule,
     pub lora: LoraAdapter,
+    pub adaln_curves: BTreeMap<usize, H3AdalnCurveDelta>,
     pub heads: PddOutputHeads,
     pub adaln_layout: AdalnTableLayout,
 }
@@ -1007,6 +942,7 @@ impl Pdd8TurboOverlay {
             model_ref: model_ref.into(),
             schedule,
             lora,
+            adaln_curves: BTreeMap::new(),
             heads,
             adaln_layout,
         })
@@ -1019,13 +955,14 @@ impl Pdd8TurboOverlay {
         strength: f32,
     ) -> Result<Self> {
         let name = format!("{}_turbo", trunk.component_name());
-        let parsed = ParsedSafetensors::parse(&name, bytes)?;
+        let parsed = SafetensorsArchive::from_bytes(bytes)
+            .map_err(|e| MinimaxH3Error::Config(format!("invalid safetensors {name:?}: {e}")))?;
         let trunk_prefix = match trunk {
             MinimaxH3Variant::Ref2va => "ref2va_turbo",
             MinimaxH3Variant::Fl2va | MinimaxH3Variant::Custom => "fl2va_turbo",
         };
         let dotted = format!("{trunk_prefix}.");
-        let (head_prefix, lora_prefix) = if parsed.entries.keys().any(|k| k.starts_with(&dotted)) {
+        let (head_prefix, lora_prefix) = if parsed.names().any(|k| k.starts_with(&dotted)) {
             (Some(trunk_prefix), Some(dotted.as_str()))
         } else {
             (None, None)
@@ -1038,14 +975,16 @@ impl Pdd8TurboOverlay {
             lora_prefix,
         )?;
         let heads = PddOutputHeads::from_safetensors_bytes(&name, bytes, head_prefix)?;
-        Self::new(
+        let mut overlay = Self::new(
             trunk,
             H3_PDD8_DEFAULT_REF,
             Pdd8Schedule::canonical()?,
             loaded.adapter,
             heads,
             adaln_layout,
-        )
+        )?;
+        overlay.adaln_curves = loaded.adaln_curves;
+        Ok(overlay)
     }
 }
 
@@ -1176,29 +1115,12 @@ mod tests {
         ]);
         let heads =
             PddOutputHeads::from_safetensors_bytes("heads", &head_bytes, Some("pfx")).unwrap();
-        let store = CheckpointWeightStore::new();
-        heads.bind_on_store(&store, "model").unwrap();
-        assert_eq!(
-            store
-                .read_f32("model", &format!("{PDD_VIDEO_HEAD_PREFIX}.1.bias"))
-                .unwrap(),
-            &vb[3..6]
-        );
-        assert_eq!(
-            store
-                .read_f32("model", &format!("{PDD_AUDIO_HEAD_PREFIX}.0.bias"))
-                .unwrap(),
-            &ab[0..2]
-        );
+        assert_eq!(heads.evaluations(), 2);
+        assert_eq!(heads.video.head_params(1).unwrap().1, &vb[3..6]);
+        assert_eq!(heads.audio.head_params(0).unwrap().1, &ab[0..2]);
 
         let sched = Pdd8Schedule::canonical().unwrap();
         assert_eq!(sched.evaluations(), 8);
-        for row in sched.video_head_plan().unwrap() {
-            assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
-        }
-        for row in sched.audio_head_plan().unwrap() {
-            assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12);
-        }
         let s_layout = sched.default_table_layout(true, true).unwrap();
         s_layout
             .require_schedule(sched.video_timesteps(), sched.audio_timesteps())

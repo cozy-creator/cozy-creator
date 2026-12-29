@@ -628,10 +628,6 @@ const PH3_UPSAMPLER_ASPECT_RATIOS: [(&str, f64); 7] = [
     ("1:1", 1.0), ("4:3", 4.0 / 3.0), ("3:4", 3.0 / 4.0),
     ("3:2", 3.0 / 2.0), ("2:3", 2.0 / 3.0), ("16:9", 16.0 / 9.0), ("9:16", 9.0 / 16.0),
 ];
-const PH3_UPSAMPLER_EDIT_SECTIONS: [&str; 6] = [
-    "subject_definitions", "summary", "retention_analysis",
-    "detailed_description", "overall_soundscape", "non_diegetic_music",
-];
 
 pub fn ph3_upsampler_aspect_ratio_label(width: u32, height: u32) -> &'static str {
     let target = f64::from(width.max(1)) / f64::from(height.max(1));
@@ -666,54 +662,6 @@ pub fn format_ph3_upsampler_prompt(
     format!("<|im_start|>user\n{user_content}<|im_end|>\n<|im_start|>assistant\n<think>\n")
 }
 
-fn is_valid_ph3_retention_line(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("<Picture ").or_else(|| line.strip_prefix("<Subject ")) else { return false; };
-    let Some((digits, after_gt)) = rest.split_once('>') else { return false; };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) { return false; }
-    let after_opt = if let Some(p) = after_gt.strip_prefix(" (") {
-        let Some((_, c)) = p.split_once(')') else { return false; };
-        c
-    } else {
-        after_gt
-    };
-    let Some(after_colon) = after_opt.strip_prefix(':') else { return false; };
-    let body = after_colon.trim_start();
-    let Some(after_kind) = ["fully_preserved", "partially_preserved", "attribute_transfer", "weak_reference"]
-        .iter()
-        .find_map(|k| body.strip_prefix(k)) else { return false; };
-    let ws = after_kind.trim_start();
-    ws.starts_with('-') || ws.starts_with('–') || ws.starts_with('—')
-}
-
-pub fn is_ph3_edit_prompt(prompt: &str) -> bool {
-    let text = prompt.trim();
-    let (mut sections, mut ret_lines, mut in_ret) = (Vec::new(), Vec::new(), false);
-    for raw_line in text.lines() {
-        let te = raw_line.trim_end_matches([' ', '\t']);
-        if let Some(name) = te.strip_suffix(':') && PH3_UPSAMPLER_EDIT_SECTIONS.contains(&name) {
-            sections.push(name);
-            in_ret = name == "retention_analysis";
-            continue;
-        }
-        if in_ret {
-            let t = raw_line.trim();
-            if !t.is_empty() { ret_lines.push(t); }
-        }
-    }
-    if !sections.is_empty() {
-        return sections.as_slice() == PH3_UPSAMPLER_EDIT_SECTIONS
-            && text.matches("[keyframe completion]").count() == 1
-            && !ret_lines.is_empty()
-            && ret_lines.iter().all(|l| is_valid_ph3_retention_line(l));
-    }
-    text.starts_with("Edit <Picture 1>.") && text.contains("Keep") && !text.contains('\n')
-}
-
-pub fn parse_ph3_upsampler_answer(raw_output: &str, is_edit: bool) -> Option<String> {
-    if raw_output.matches("</think>").count() != 1 { return None; }
-    let (_, after) = raw_output.split_once("</think>")?;
-    let prompt = after.trim();
-    if prompt.split_whitespace().count() < 5 { return None; }
-    if is_edit && !is_ph3_edit_prompt(prompt) { return None; }
-    Some(prompt.to_owned())
-}
+pub use cozy_plugin_spec::ph3_upsampler::{
+    is_ph3_edit_prompt, parse_ph3_upsampler_answer, validate_ph3_upsampler_output,
+};

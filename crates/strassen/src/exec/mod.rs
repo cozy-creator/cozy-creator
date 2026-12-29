@@ -8,6 +8,7 @@
 
 pub mod adapter_cache;
 mod cancel;
+pub(crate) mod copies_ahead;
 pub mod check;
 pub mod cost_profile;
 pub mod cuda_backend;
@@ -22,15 +23,18 @@ pub mod ggml_types;
 mod gpu_merge;
 pub mod graph;
 pub mod graphlets;
+pub mod finer;
 pub mod heads;
 pub mod kernels;
 pub mod kv_cache;
 pub mod metric;
+pub mod parts;
 pub mod planner;
 pub mod schedule_opt;
 pub mod signs;
 pub mod tensor_store;
 pub mod ulysses;
+pub mod waiting;
 
 pub use adapter_cache::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, DEFAULT_BAKED_WEIGHT_CACHE_BYTES,
@@ -56,7 +60,7 @@ pub use cuda_bind::bind_cuda_plan;
 pub use delta_net::{
     ConvHistoryCheckpoint, ConvHistorySpec, ConvHistoryState, DeltaNetBatchInputs,
     DeltaNetCheckpoint, DeltaNetCudaPlan, DeltaNetError, DeltaNetReplayRecord, DeltaNetResult,
-    DeltaNetSpec, DeltaNetState, RowMask, SsmConvCudaPlan, causal_depthwise_conv1d_f32,
+    DeltaNetSpec, DeltaNetState, RowMask, causal_depthwise_conv1d_f32,
     delta_net_forward_f32, delta_net_step_f32, gdn_decay_gate_f32, l2_norm_per_head_f32,
     sigmoid_f32, silu_f32, stable_softplus_f32,
 };
@@ -73,7 +77,7 @@ pub use graph::{
     OpNode, OpTag, OperandQuant, OperandQuantMask, PrecisionEffects, PrecisionMismatch,
     PrecisionReq, QUANT_PART_ALIGN, QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask,
     StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding,
-    WeightFidelity, WeightFidelityMask, WeightRef, staged_weights_bytes,
+    WeightFidelity, WeightFidelityMask, WeightRef, staged_bytes, staged_weights_bytes,
 };
 pub use graphlets::{
     DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,
@@ -119,5 +123,7 @@ pub use tensor_store::{
 };
 pub use ulysses::{
     MAX_CACHED_ULYSSES_WORKSPACES, RankSegmentSlice, SequenceSegment, UlyssesCollectiveKind,
-    UlyssesCollectiveOp, UlyssesGraphPlan, UlyssesRankConfig, UlyssesShardPlan, plan_graph_ulysses,
+    UlyssesCollectiveOp, UlyssesGraphPlan, UlyssesRankConfig, UlyssesRowShardPlan,
+    UlyssesShardPlan, build_local_row_runs, gather_row_runs_f32, plan_graph_ulysses,
+    scatter_rank_shards_f32,
 };

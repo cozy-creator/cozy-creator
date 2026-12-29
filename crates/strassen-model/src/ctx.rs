@@ -240,20 +240,21 @@ impl UlyssesContext {
 }
 
 /// Safe (`#![forbid(unsafe_code)]`) framing writer `[u32 json_len][json_meta][u64 blob_len][raw_bytes]...`
-/// for bit-exact rank-0 host conditioning broadcasts across Option B Ulysses workers.
+/// used internally by [`crate::step_checkpoint`] for bit-exact checkpoint/broadcast packets.
 #[derive(Debug, Default)]
-pub struct BinaryPacketWriter {
+pub(crate) struct BinaryPacketWriter {
     buf: Vec<u8>,
 }
 
 impl BinaryPacketWriter {
-    pub fn new<T: Serialize>(meta: &T) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn new<T: Serialize>(meta: &T) -> Result<Self> {
         Self::new_with_prefix(&[], meta, 0)
     }
 
     /// Construct a framed packet with an upfront fixed binary `prefix` and pre-reserved payload
     /// capacity (`extra_capacity`) so callers avoid copying the finished payload buffer.
-    pub fn new_with_prefix<T: Serialize>(
+    pub(crate) fn new_with_prefix<T: Serialize>(
         prefix: &[u8],
         meta: &T,
         extra_capacity: usize,
@@ -277,13 +278,14 @@ impl BinaryPacketWriter {
         Ok(Self { buf })
     }
 
-    pub fn push_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
         self.buf
             .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         self.buf.extend_from_slice(bytes);
     }
 
-    pub fn push_f32_slice(&mut self, vals: &[f32]) {
+    #[cfg(test)]
+    pub(crate) fn push_f32_slice(&mut self, vals: &[f32]) {
         self.buf
             .extend_from_slice(&((vals.len() * 4) as u64).to_le_bytes());
         self.buf.reserve(vals.len() * 4);
@@ -292,7 +294,8 @@ impl BinaryPacketWriter {
         }
     }
 
-    pub fn push_f64_slice(&mut self, vals: &[f64]) {
+    #[cfg(test)]
+    pub(crate) fn push_f64_slice(&mut self, vals: &[f64]) {
         self.buf
             .extend_from_slice(&((vals.len() * 8) as u64).to_le_bytes());
         self.buf.reserve(vals.len() * 8);
@@ -301,19 +304,19 @@ impl BinaryPacketWriter {
         }
     }
 
-    pub fn finish(self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
         self.buf
     }
 }
 
 /// Safe (`#![forbid(unsafe_code)]`) reader matching [`BinaryPacketWriter`].
 #[derive(Debug)]
-pub struct BinaryPacketReader<'a> {
+pub(crate) struct BinaryPacketReader<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> BinaryPacketReader<'a> {
-    pub fn open<T: DeserializeOwned>(buf: &'a [u8]) -> Result<(T, Self)> {
+    pub(crate) fn open<T: DeserializeOwned>(buf: &'a [u8]) -> Result<(T, Self)> {
         if buf.len() < 4 {
             return Err(ModelError::Execution(
                 "BinaryPacketReader truncated json length header".into(),
@@ -332,7 +335,7 @@ impl<'a> BinaryPacketReader<'a> {
         Ok((meta, Self { rest: &buf[end..] }))
     }
 
-    pub fn next_bytes(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn next_bytes(&mut self) -> Result<&'a [u8]> {
         if self.rest.len() < 8 {
             return Err(ModelError::Execution(
                 "BinaryPacketReader truncated blob length".into(),
@@ -353,7 +356,8 @@ impl<'a> BinaryPacketReader<'a> {
         Ok(slice)
     }
 
-    pub fn next_f32_vec(&mut self) -> Result<Vec<f32>> {
+    #[cfg(test)]
+    pub(crate) fn next_f32_vec(&mut self) -> Result<Vec<f32>> {
         let bytes = self.next_bytes()?;
         if !bytes.len().is_multiple_of(4) {
             return Err(ModelError::Execution(
@@ -366,7 +370,8 @@ impl<'a> BinaryPacketReader<'a> {
             .collect())
     }
 
-    pub fn next_f64_vec(&mut self) -> Result<Vec<f64>> {
+    #[cfg(test)]
+    pub(crate) fn next_f64_vec(&mut self) -> Result<Vec<f64>> {
         let bytes = self.next_bytes()?;
         if !bytes.len().is_multiple_of(8) {
             return Err(ModelError::Execution(
@@ -379,7 +384,7 @@ impl<'a> BinaryPacketReader<'a> {
             .collect())
     }
 
-    pub fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         if !self.rest.is_empty() {
             return Err(ModelError::Execution(format!(
                 "BinaryPacketReader {} unexpected trailing bytes",
@@ -437,7 +442,7 @@ pub struct RunArtifactMeta {
     pub extra_doc_fields: BTreeMap<String, Value>,
     pub warnings: Vec<Value>,
     /// Optional declared text output selector (`"text"` or `"texts"`) used to route committed
-    /// streaming [`strassen::prelude::TextDelta`] events onto the matching IPC output field.
+    /// streaming [`strassen::llm::prelude::TextDelta`] events onto the matching IPC output field.
     pub text_output_field: Option<String>,
 }
 

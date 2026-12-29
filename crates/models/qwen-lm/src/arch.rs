@@ -1,27 +1,27 @@
 //! Qwen-family [`LlmArchSpec`] implementations (`qwen3`, `qwen3_vl`, `qwen3_5`, `qwen4`) and
-//! Qwen-specific HF/GGUF (+ mmproj) configuration parsers (`cr-470`).
+//! Qwen-specific `cozytensors/2` (+ sibling mmproj) configuration parsers (`cr-470`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero raw backend imports.
 
 #![forbid(unsafe_code)]
 
 use serde_json::Value as Json;
-use strassen::author::{CheckpointWeightStore, GgufMetadata, GgufValue, WeightResolver};
-use strassen::prelude::Lm;
+use strassen::author::{CheckpointWeightStore, WeightResolver};
+use strassen::llm::prelude::Lm;
 use strassen::tokenizer::Tokenizer;
 use strassen::{Error, Result};
 use strassen_model::native_llm::{
-    CozytensorsConfigCtx, GGUF_VALUES, GgufConfigCtx, LlmArchRegistry, LlmArchSpec,
-    LlmSamplingDefaults, MountedArchFacts, ParsedLlmConfig, compact_arch_tag, count_retained_layers,
-    extract_eos_token_ids, gguf_meta_to_common_hf_json, load_scoped_preprocessor_map,
+    CozytensorsConfigCtx, LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, MountedArchFacts,
+    ParsedLlmConfig, count_retained_layers, extract_eos_token_ids, load_scoped_preprocessor_map,
     register_global_llm_archs, resolve_mtp_draft,
 };
 use tensorfs::format::{
-    COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_LM, COZY_ARCH_QWEN3_VL_LM, COZY_ARCH_QWEN4_LM,
-    Component as CozyComponent,
+    COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_5_MOE_LM, COZY_ARCH_QWEN3_LM, COZY_ARCH_QWEN3_VL_LM,
+    COZY_ARCH_QWEN4_LM, Component as CozyComponent,
 };
 use tensorfs::store::Checkpoint;
 
+use crate::common::{opt_f32, opt_f32_3, opt_u64, opt_usize};
 use crate::qwen3::{self, Qwen3Config};
 use crate::qwen3_5::{self, Qwen35Config};
 use crate::qwen3_vl::{
@@ -34,19 +34,23 @@ use crate::qwen4::{self, Qwen4Config};
 pub struct Qwen3ArchSpec;
 /// Canonical Qwen3-VL multimodal architecture specification (`"qwen3_vl"`).
 pub struct Qwen3VlArchSpec;
-/// Canonical Qwen3.5 hybrid GDN + full-attention + MTP architecture specification (`"qwen3_5"`).
-pub struct Qwen35ArchSpec;
+/// Canonical Qwen3.5 hybrid GDN + full-attention + MTP architecture specification: plain
+/// (`"qwen3_5"`), or with a mixture of experts in every layer (`"qwen3_5_moe"`).
+pub struct Qwen35ArchSpec {
+    moe: bool,
+}
 /// Canonical Qwen4 MoE + Hyper-Connections + QSA + PLE architecture specification (`"qwen4"`).
 pub struct Qwen4ArchSpec;
 
 pub static QWEN3_ARCH: Qwen3ArchSpec = Qwen3ArchSpec;
 pub static QWEN3_VL_ARCH: Qwen3VlArchSpec = Qwen3VlArchSpec;
-pub static QWEN3_5_ARCH: Qwen35ArchSpec = Qwen35ArchSpec;
+pub static QWEN3_5_ARCH: Qwen35ArchSpec = Qwen35ArchSpec { moe: false };
+pub static QWEN3_5_MOE_ARCH: Qwen35ArchSpec = Qwen35ArchSpec { moe: true };
 pub static QWEN4_ARCH: Qwen4ArchSpec = Qwen4ArchSpec;
 
 /// All built-in Qwen [`LlmArchSpec`] descriptors.
 pub const ARCHITECTURES: &[&'static dyn LlmArchSpec] =
-    &[&QWEN3_ARCH, &QWEN3_VL_ARCH, &QWEN3_5_ARCH, &QWEN4_ARCH];
+    &[&QWEN3_ARCH, &QWEN3_VL_ARCH, &QWEN3_5_ARCH, &QWEN3_5_MOE_ARCH, &QWEN4_ARCH];
 
 /// Return all Qwen [`LlmArchSpec`] descriptors.
 #[inline]
@@ -65,138 +69,8 @@ pub fn register_global_architectures() {
 }
 
 // ============================================================================
-// Shared Qwen Vision / Preprocessor / GGUF KV Config Helpers
+// Shared Qwen Vision / Preprocessor / Sibling-mmproj Config Helpers
 // ============================================================================
-
-trait KvLookup {
-    fn get_u64(&self, key: &str) -> Option<u64>;
-    fn get_usize(&self, key: &str) -> Option<usize> {
-        self.get_u64(key).and_then(|u| usize::try_from(u).ok())
-    }
-    fn get_f32(&self, key: &str) -> Option<f32>;
-    fn get_bool(&self, key: &str) -> Option<bool>;
-    fn get_f32_3(&self, key: &str) -> Option<[f32; 3]>;
-    fn arch_u64(&self, suffix: &str) -> Option<u64>;
-    fn arch_u64_vec(&self, suffix: &str) -> Option<Vec<u64>>;
-    fn arch_bool_vec(&self, suffix: &str) -> Option<Vec<bool>>;
-    fn has_arch_key(&self, suffix: &str) -> bool;
-}
-
-struct JsonKv<'a> {
-    obj: &'a serde_json::Map<String, Json>,
-    arch: &'a str,
-}
-
-impl<'a> JsonKv<'a> {
-    fn new(raw: &'a Json) -> Option<Self> {
-        let obj = raw.as_object()?;
-        let arch = obj
-            .get("general.architecture")
-            .and_then(Json::as_str)
-            .unwrap_or("");
-        Some(Self { obj, arch })
-    }
-
-    fn json_u64(v: &Json) -> Option<u64> {
-        v.as_u64()
-            .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-    }
-}
-
-impl KvLookup for JsonKv<'_> {
-    fn get_u64(&self, key: &str) -> Option<u64> {
-        self.obj.get(key).and_then(Self::json_u64)
-    }
-    fn get_f32(&self, key: &str) -> Option<f32> {
-        self.obj.get(key).and_then(Json::as_f64).map(|v| v as f32)
-    }
-    fn get_bool(&self, key: &str) -> Option<bool> {
-        self.obj.get(key).and_then(Json::as_bool)
-    }
-    fn get_f32_3(&self, key: &str) -> Option<[f32; 3]> {
-        let arr = self.obj.get(key).and_then(Json::as_array).filter(|a| a.len() == 3)?;
-        Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32, arr[2].as_f64()? as f32])
-    }
-    fn arch_u64(&self, suffix: &str) -> Option<u64> {
-        self.get_u64(&format!("{}.{suffix}", self.arch))
-    }
-    fn arch_u64_vec(&self, suffix: &str) -> Option<Vec<u64>> {
-        self.obj
-            .get(&format!("{}.{suffix}", self.arch))
-            .and_then(Json::as_array)
-            .map(|arr| arr.iter().map(|v| Self::json_u64(v).unwrap_or(0)).collect())
-    }
-    fn arch_bool_vec(&self, suffix: &str) -> Option<Vec<bool>> {
-        let primary = if self.arch.is_empty() {
-            format!("qwen4exp.{suffix}")
-        } else {
-            format!("{}.{suffix}", self.arch)
-        };
-        let arr = self
-            .obj
-            .get(&primary)
-            .or_else(|| self.obj.get(&format!("qwen4exp.{suffix}")))
-            .and_then(Json::as_array)?;
-        let mut out = Vec::with_capacity(arr.len());
-        for v in arr {
-            if let Some(b) = v.as_bool() {
-                out.push(b);
-            } else if let Some(u) = Self::json_u64(v) {
-                out.push(u != 0);
-            } else {
-                return None;
-            }
-        }
-        (!out.is_empty()).then_some(out)
-    }
-    fn has_arch_key(&self, suffix: &str) -> bool {
-        self.obj.contains_key(&format!("{}.{suffix}", self.arch))
-    }
-}
-
-impl KvLookup for GgufMetadata {
-    fn get_u64(&self, key: &str) -> Option<u64> {
-        self.get(key).and_then(GgufValue::as_u64)
-    }
-    fn get_usize(&self, key: &str) -> Option<usize> {
-        self.get(key).and_then(GgufValue::as_usize)
-    }
-    fn get_f32(&self, key: &str) -> Option<f32> {
-        self.get(key).and_then(GgufValue::as_f32)
-    }
-    fn get_bool(&self, key: &str) -> Option<bool> {
-        self.get(key).and_then(GgufValue::as_bool)
-    }
-    fn get_f32_3(&self, key: &str) -> Option<[f32; 3]> {
-        self.get(key)
-            .and_then(GgufValue::as_f32_slice)
-            .filter(|s| s.len() == 3)
-            .map(|s| [s[0], s[1], s[2]])
-    }
-    fn arch_u64(&self, suffix: &str) -> Option<u64> {
-        self.arch_get(suffix).and_then(GgufValue::as_u64)
-    }
-    fn arch_u64_vec(&self, suffix: &str) -> Option<Vec<u64>> {
-        self.arch_get(suffix).and_then(|v| {
-            v.as_i32_slice()
-                .map(|s| s.iter().map(|&x| x.max(0) as u64).collect::<Vec<_>>())
-                .or_else(|| v.as_u64_slice().map(<[u64]>::to_vec))
-        })
-    }
-    fn arch_bool_vec(&self, suffix: &str) -> Option<Vec<bool>> {
-        self.arch_get(suffix)
-            .and_then(|v| {
-                v.as_bool_slice()
-                    .map(<[bool]>::to_vec)
-                    .or_else(|| v.as_i32_slice().map(|s| s.iter().map(|&x| x != 0).collect()))
-                    .or_else(|| v.as_u64_slice().map(|s| s.iter().map(|&x| x != 0).collect()))
-            })
-            .filter(|v| !v.is_empty())
-    }
-    fn has_arch_key(&self, suffix: &str) -> bool {
-        self.arch_get(suffix).is_some()
-    }
-}
 
 fn apply_qwen3vl_preprocessor_overrides(
     ckpt: &Checkpoint,
@@ -225,14 +99,10 @@ fn apply_qwen3vl_preprocessor_overrides(
         (_, Some(hi)) if hi >= vision.min_pixels => vision.max_pixels = hi,
         _ => {}
     }
-    let parse_rgb3 = |key: &str| {
-        let arr = obj.get(key).and_then(Json::as_array).filter(|a| a.len() == 3)?;
-        Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32, arr[2].as_f64()? as f32])
-    };
-    if let Some(mean) = parse_rgb3("image_mean") {
+    if let Some(mean) = opt_f32_3(&obj, "image_mean") {
         vision.image_mean = mean;
     }
-    if let Some(std) = parse_rgb3("image_std") {
+    if let Some(std) = opt_f32_3(&obj, "image_std") {
         vision.image_std = std;
     }
 }
@@ -254,23 +124,19 @@ fn has_mounted_vision_weights(store: &CheckpointWeightStore, slot: &str) -> bool
     store.contains(slot, "v.patch_embd.weight") || store.contains(slot, "v.patch_embd.0.weight")
 }
 
-fn build_qwen3vl_vision_config(
+fn build_qwen3vl_vision_config_from_mmproj_json(
     store: &CheckpointWeightStore,
     slot: &str,
-    kv: &impl KvLookup,
+    raw: &Json,
     text_hidden_size: usize,
-) -> Result<Qwen3VlVisionConfig> {
-    let req_usize = |key: &str| -> Result<usize> {
-        kv.get_usize(key)
-            .ok_or_else(|| Error::Weights(format!("mmproj GGUF missing `{key}`")))
-    };
-    let depth = req_usize("clip.vision.block_count")?;
-    let hidden_size = req_usize("clip.vision.embedding_length")?;
-    let out_hidden_size = kv
-        .get_usize("clip.vision.projection_dim")
-        .unwrap_or(text_hidden_size);
-    let num_heads = req_usize("clip.vision.attention.head_count")?;
-    let intermediate_size = req_usize("clip.vision.feed_forward_length")?;
+) -> Option<Qwen3VlVisionConfig> {
+    let obj = raw.as_object()?;
+    let depth = opt_usize(obj, "clip.vision.block_count")?;
+    let hidden_size = opt_usize(obj, "clip.vision.embedding_length")?;
+    let out_hidden_size =
+        opt_usize(obj, "clip.vision.projection_dim").unwrap_or(text_hidden_size);
+    let num_heads = opt_usize(obj, "clip.vision.attention.head_count")?;
+    let intermediate_size = opt_usize(obj, "clip.vision.feed_forward_length")?;
     let num_position_embeddings = store
         .resolve(slot, "v.position_embd.weight")
         .ok()
@@ -282,158 +148,43 @@ fn build_qwen3vl_vision_config(
                 || store.contains(slot, &format!("v.deepstack.{i}.norm.weight"))
         })
         .collect();
-    let min_pixels = kv.get_u64("clip.vision.image_min_pixels").unwrap_or(65_536);
-    let max_pixels = kv
-        .get_u64("clip.vision.image_max_pixels")
+    let min_pixels = opt_u64(obj, "clip.vision.image_min_pixels").unwrap_or(65_536);
+    let max_pixels = opt_u64(obj, "clip.vision.image_max_pixels")
         .unwrap_or(16_777_216)
         .max(min_pixels);
     let cfg = Qwen3VlVisionConfig {
         in_channels: 3,
-        patch_size: kv.get_usize("clip.vision.patch_size").unwrap_or(16),
+        patch_size: opt_usize(obj, "clip.vision.patch_size").unwrap_or(16),
         temporal_patch_size: 2,
-        spatial_merge_size: kv.get_usize("clip.vision.spatial_merge_size").unwrap_or(2),
+        spatial_merge_size: opt_usize(obj, "clip.vision.spatial_merge_size").unwrap_or(2),
         hidden_size,
         out_hidden_size,
         depth,
         num_heads,
         intermediate_size,
         num_position_embeddings,
-        layer_norm_eps: kv
-            .get_f32("clip.vision.attention.layer_norm_epsilon")
-            .unwrap_or(1e-6),
+        layer_norm_eps: opt_f32(obj, "clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6),
         rope_theta: 10_000.0,
         rope_sections: None,
         deepstack_visual_indexes,
         min_pixels,
         max_pixels,
-        image_mean: kv.get_f32_3("clip.vision.image_mean").unwrap_or([0.5, 0.5, 0.5]),
-        image_std: kv.get_f32_3("clip.vision.image_std").unwrap_or([0.5, 0.5, 0.5]),
+        image_mean: opt_f32_3(obj, "clip.vision.image_mean").unwrap_or([0.5, 0.5, 0.5]),
+        image_std: opt_f32_3(obj, "clip.vision.image_std").unwrap_or([0.5, 0.5, 0.5]),
         vision_start_token_id: DEFAULT_VISION_START_ID,
         vision_end_token_id: DEFAULT_VISION_END_ID,
         image_pad_token_id: DEFAULT_IMAGE_PAD_ID,
         video_pad_token_id: DEFAULT_VIDEO_PAD_ID,
         video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
-        use_gelu_erf: kv.get_bool("clip.use_gelu").unwrap_or(false),
+        // In `llama.cpp` (`tools/mtmd/mtmd-model.cpp:251-258`, `mtmd-graph.cpp:467-473`),
+        // `clip.use_gelu = true` selects tanh `FFN_GELU` (`gelu_pytorch_tanh`) vs QuickGELU,
+        // NEVER `gelu_erf`. PatchMerger & DeepStack mergers separately use `gelu_erf`.
+        use_gelu_erf: false,
         has_pre_ln: store.contains(slot, "v.pre_ln.weight"),
         has_post_ln: store.contains(slot, "v.post_ln.weight"),
     };
-    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
-    Ok(cfg)
-}
-
-fn build_qwen3vl_vision_config_from_mmproj_json(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    raw: &Json,
-    text_hidden_size: usize,
-) -> Option<Qwen3VlVisionConfig> {
-    build_qwen3vl_vision_config(store, slot, &JsonKv::new(raw)?, text_hidden_size).ok()
-}
-
-/// Enrich a common GGUF-derived HF JSON object with Qwen4Exp-specific Hyper-Connections, QSA, and
-/// PLE keys from either flat GGUF KV JSON or standalone [`GgufMetadata`].
-fn enrich_qwen4_hf_json(kv: &impl KvLookup, hf_val: &mut Json) {
-    let Some(out) = hf_val.as_object_mut() else {
-        return;
-    };
-    let to_json_arr = |v: Vec<u64>| Json::Array(v.into_iter().map(Json::from).collect());
-    if let Some(v) = kv.arch_u64("hyper_connection.count") {
-        out.insert("hc_count".into(), Json::from(v));
-    }
-    if let Some(v) = kv
-        .arch_u64("hyper_connection.low_rank")
-        .or_else(|| kv.arch_u64("hyper_connection.lowrank"))
-    {
-        out.insert("hc_lowrank".into(), Json::from(v));
-    }
-    let expected_layers = out
-        .get("num_hidden_layers")
-        .and_then(Json::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-    // Explicit `<arch>.attention.recurrent_layers` is authoritative (covers dense-attention and
-    // hybrid Qwen4 GGUFs even when `compress_ratios` is absent or all-zero); trim trailing MTP entries.
-    if let Some(rec_arr) = kv.arch_bool_vec("attention.recurrent_layers") {
-        let own = expected_layers.unwrap_or(rec_arr.len());
-        let rec: Vec<Json> = rec_arr.into_iter().take(own).map(Json::Bool).collect();
-        if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
-            out.insert("layer_is_recurrent".into(), Json::Array(rec));
-        }
-    }
-    let compress_kpool = kv.arch_u64_vec("attention.compress_ratios").and_then(|arr| {
-        // One entry a layer, the MTP head's after the model's own.
-        if !out.contains_key("layer_is_recurrent") {
-            let own = expected_layers.unwrap_or(arr.len());
-            let rec: Vec<Json> = arr.iter().take(own).map(|&r| Json::Bool(r == 0)).collect();
-            if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
-                out.insert("layer_is_recurrent".into(), Json::Array(rec));
-            }
-        }
-        arr.into_iter().find(|&r| r > 0)
-    });
-    if compress_kpool.is_some()
-        || kv.has_arch_key("attention.indexer.head_count")
-        || kv.has_arch_key("attention.indexer.key_length")
-        || kv.has_arch_key("attention.indexer.top_k")
-        || kv.has_arch_key("attention.indexer.rotary_dim")
-        || kv.has_arch_key("qsa.pool_size")
-    {
-        let mut qsa = serde_json::Map::new();
-        for (dst, val) in [
-            ("indexer_heads", kv.arch_u64("attention.indexer.head_count")),
-            ("indexer_dim", kv.arch_u64("attention.indexer.key_length")),
-            ("kpool", compress_kpool.or_else(|| kv.arch_u64("qsa.pool_size"))),
-            ("top_k_tokens", kv.arch_u64("attention.indexer.top_k")),
-            (
-                "rotary_dim",
-                kv.arch_u64("attention.indexer.rotary_dim")
-                    .or_else(|| kv.arch_u64("rope.dimension_count")),
-            ),
-        ] {
-            if let Some(v) = val {
-                qsa.insert(dst.into(), Json::from(v));
-            }
-        }
-        out.insert("qsa".into(), Json::Object(qsa));
-    }
-    if kv.has_arch_key("ple.layers")
-        || kv.has_arch_key("ple.layer_multipliers")
-        || kv.has_arch_key("ple.head_offsets")
-        || kv.has_arch_key("ple.head_vocab_sizes")
-    {
-        let mut ple = serde_json::Map::new();
-        for (dst, val) in [
-            ("ngram_size", kv.arch_u64("ple.ngram_size")),
-            ("heads_per_ngram", kv.arch_u64("ple.heads_per_ngram")),
-            (
-                "embd_dim",
-                kv.arch_u64("embedding_length_per_layer_input")
-                    .or_else(|| kv.arch_u64("ple.embd_dim")),
-            ),
-            ("conv_kernel", kv.arch_u64("ple.conv_kernel")),
-            ("dilation", kv.arch_u64("ple.dilation")),
-            (
-                "eos_token_id",
-                kv.arch_u64("ple.eos_token_id")
-                    .or_else(|| kv.get_u64("tokenizer.ggml.eos_token_id")),
-            ),
-            ("image_token_id", kv.arch_u64("ple.image_token_id")),
-        ] {
-            if let Some(v) = val {
-                ple.insert(dst.into(), Json::from(v));
-            }
-        }
-        for (dst, suffix) in [
-            ("layers", "ple.layers"),
-            ("layer_multipliers", "ple.layer_multipliers"),
-            ("head_offsets", "ple.head_offsets"),
-            ("head_vocab_sizes", "ple.head_vocab_sizes"),
-        ] {
-            if let Some(v) = kv.arch_u64_vec(suffix) {
-                ple.insert(dst.into(), to_json_arr(v));
-            }
-        }
-        out.insert("ple".into(), Json::Object(ple));
-    }
+    cfg.validate().ok()?;
+    Some(cfg)
 }
 
 fn cozytensors_hf_cfg_bytes(raw_cfg: &Json) -> Result<Vec<u8>> {
@@ -454,175 +205,106 @@ fn delta_net_refuses_lora(config: &Json, stem: &str) -> Option<&'static str> {
     )
 }
 
-fn gguf_hf_cfg_bytes(ctx: &GgufConfigCtx<'_>, enrich_qwen4: bool) -> Result<Vec<u8>> {
-    if let Some(bytes) = ctx.sibling_config_json {
-        let mut config: serde_json::Map<String, Json> = serde_json::from_slice(bytes)
-            .map_err(|e| Error::Config(format!("config.json beside the GGUF: {e}")))?;
-        config.insert(GGUF_VALUES.into(), true.into());
-        return serde_json::to_vec(&config)
-            .map_err(|e| Error::Config(format!("serialize GGUF config json: {e}")));
-    }
-    let mut val = gguf_meta_to_common_hf_json(ctx.meta)?;
-    if enrich_qwen4 {
-        enrich_qwen4_hf_json(ctx.meta, &mut val);
-    }
-    serde_json::to_vec(&val).map_err(|e| Error::Config(format!("serialize GGUF config json: {e}")))
-}
-
 // ============================================================================
-// Unified Config Parsing Source & `LlmArchSpec` Implementations
+// `cozytensors/2` Config Helpers & `LlmArchSpec` Implementations
 // ============================================================================
 
-#[derive(Clone, Copy)]
-enum ConfigSource<'a> {
-    Cozy(&'a CozytensorsConfigCtx<'a>),
-    Gguf(&'a GgufConfigCtx<'a>),
+/// Refuses a checkpoint whose norms aren't in the form it says: computed on, they give nonsense. In every Qwen3.5
+/// to Qwen4 measured (cr-526) a trunk layer's Q norm averages 0.2 to 0.7 in Hugging Face's form, which is `w`, and
+/// 1 more in llama.cpp's, `1 + w`.
+fn check_norms(ctx: &CozytensorsConfigCtx<'_>, layers: usize, zero_centered: bool) -> Result<()> {
+    let Some(key) = (0..layers)
+        .map(|i| format!("blk.{i}.attn_q_norm.weight"))
+        .find(|key| ctx.store.contains(ctx.slot, key))
+    else {
+        return Ok(());
+    };
+    let norm = ctx
+        .store
+        .read_f32(ctx.slot, &key)
+        .map_err(|e| Error::Weights(format!("read {key}: {e}")))?;
+    let mean = norm.iter().sum::<f32>() / norm.len().max(1) as f32;
+    if (mean < 0.95) == zero_centered {
+        return Ok(());
+    }
+    let (holds, says) = if zero_centered {
+        ("1 + w, as llama.cpp's converter writes them", "nothing in the checkpoint says it came from a GGUF")
+    } else {
+        ("w, as Hugging Face stores them", "the checkpoint says its values are a GGUF's")
+    };
+    Err(Error::Weights(format!(
+        "{key} averages {mean:.2}, so the norms are {holds}, but {says}. Its answers would be wrong: import the original file again"
+    )))
 }
 
-impl<'a> ConfigSource<'a> {
-    fn store(self) -> &'a CheckpointWeightStore {
-        match self {
-            Self::Cozy(c) => c.store,
-            Self::Gguf(c) => c.store,
-        }
+fn retained_layers(ctx: &CozytensorsConfigCtx<'_>, declared: usize) -> usize {
+    let mut retained = count_retained_layers(ctx.store, ctx.slot, declared);
+    if let Some(hint) = ctx
+        .raw_config
+        .pointer("/cozy_h3/retained_decoder_layers")
+        .and_then(Json::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+    {
+        retained = retained.min(hint.max(1));
     }
-    fn slot(self) -> &'a str {
-        match self {
-            Self::Cozy(c) => c.slot,
-            Self::Gguf(c) => c.slot,
-        }
-    }
-    fn tokenizer(self) -> &'a Tokenizer {
-        match self {
-            Self::Cozy(c) => c.tokenizer,
-            Self::Gguf(c) => c.tokenizer,
-        }
-    }
-    fn raw_config(self) -> &'a Json {
-        match self {
-            Self::Cozy(c) => c.raw_config,
-            Self::Gguf(_) => &Json::Null,
-        }
-    }
-    /// Refuses a checkpoint whose norms aren't in the form it says: computed on, they give nonsense. In every Qwen3.5
-    /// to Qwen4 measured (cr-526) a trunk layer's Q norm averages 0.2 to 0.7 in Hugging Face's form, which is `w`, and
-    /// 1 more in llama.cpp's, `1 + w`.
-    fn check_norms(self, layers: usize, zero_centered: bool) -> Result<()> {
-        let (store, slot) = (self.store(), self.slot());
-        let Some(key) = (0..layers)
-            .map(|i| format!("blk.{i}.attn_q_norm.weight"))
-            .find(|key| store.contains(slot, key))
-        else {
-            return Ok(());
-        };
-        let norm = store
-            .read_f32(slot, &key)
-            .map_err(|e| Error::Weights(format!("read {key}: {e}")))?;
-        let mean = norm.iter().sum::<f32>() / norm.len().max(1) as f32;
-        if (mean < 0.95) == zero_centered {
-            return Ok(());
-        }
-        let (holds, says) = if zero_centered {
-            ("1 + w, as llama.cpp's converter writes them", "nothing in the checkpoint says it came from a GGUF")
-        } else {
-            ("w, as Hugging Face stores them", "the checkpoint says its values are a GGUF's")
-        };
-        Err(Error::Weights(format!(
-            "{key} averages {mean:.2}, so the norms are {holds}, but {says}. Its answers would be wrong: import the original file again"
-        )))
-    }
-    fn hf_cfg_bytes(self, enrich_qwen4: bool) -> Result<Vec<u8>> {
-        match self {
-            Self::Cozy(c) => cozytensors_hf_cfg_bytes(c.raw_config),
-            Self::Gguf(c) => gguf_hf_cfg_bytes(c, enrich_qwen4),
-        }
-    }
-    fn retained_layers(self, declared: usize) -> usize {
-        let mut retained = count_retained_layers(self.store(), self.slot(), declared);
-        if let Self::Cozy(ctx) = self
-            && let Some(hint) = ctx
-                .raw_config
-                .pointer("/cozy_h3/retained_decoder_layers")
-                .and_then(Json::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-        {
-            retained = retained.min(hint.max(1));
-        }
-        retained
-    }
-    fn finalize_vision(
-        self,
-        vision: &mut Option<Qwen3VlVisionConfig>,
-        hidden_size: usize,
-        allow_cozy_mmproj: bool,
-    ) -> Result<(bool, Option<f64>)> {
-        if vision.is_none() {
-            match self {
-                Self::Gguf(ctx) => {
-                    if let Some(mm) = ctx.mmproj_meta {
-                        *vision = Some(build_qwen3vl_vision_config(
-                            ctx.store,
-                            ctx.slot,
-                            mm,
-                            hidden_size,
-                        )?);
-                    }
-                }
-                Self::Cozy(ctx) if allow_cozy_mmproj => {
-                    if let Some(mm_json) = ctx.sibling_mmproj_json {
-                        *vision = build_qwen3vl_vision_config_from_mmproj_json(
-                            ctx.store,
-                            ctx.slot,
-                            mm_json,
-                            hidden_size,
-                        );
-                    }
-                }
-                Self::Cozy(_) => {}
-            }
-        }
-        if let Some(v) = vision.as_mut() {
-            if let Self::Cozy(ctx) = self {
-                apply_qwen3vl_preprocessor_overrides(ctx.checkpoint, ctx.component, v);
-            }
-            sync_vision_token_ids_from_tokenizer(v, self.tokenizer());
-        }
-        let has_vision = vision.is_some() && has_mounted_vision_weights(self.store(), self.slot());
-        let video_sample_fps = vision
-            .as_ref()
-            .and_then(|v| v.video_sample_fps)
-            .or(Some(DEFAULT_VIDEO_SAMPLE_FPS));
-        Ok((has_vision, video_sample_fps))
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn finish_parsed<T: serde::Serialize>(
-        self,
-        cfg: &T,
-        label: &str,
-        declared_layers: usize,
-        retained_layers: usize,
-        hidden_size: usize,
-        kv_heads: usize,
-        vocab_size: usize,
-        has_vision: bool,
-        video_sample_fps: Option<f64>,
-        has_mtp_draft: bool,
-    ) -> Result<ParsedLlmConfig> {
-        let facts = MountedArchFacts {
-            declared_layers,
-            retained_layers,
+    retained
+}
+
+fn finalize_vision(
+    ctx: &CozytensorsConfigCtx<'_>,
+    vision: &mut Option<Qwen3VlVisionConfig>,
+    hidden_size: usize,
+) -> (bool, Option<f64>) {
+    if vision.is_none()
+        && let Some(mm_json) = ctx.sibling_mmproj_json
+    {
+        *vision = build_qwen3vl_vision_config_from_mmproj_json(
+            ctx.store,
+            ctx.slot,
+            mm_json,
             hidden_size,
-            kv_heads,
-            vocab_size,
-            has_vision,
-            video_sample_fps,
-            eos_token_ids: extract_eos_token_ids(self.raw_config(), self.tokenizer()),
-            has_mtp_draft,
-        };
-        let config_json = serde_json::to_value(cfg)
-            .map_err(|e| Error::Config(format!("serialize {label}: {e}")))?;
-        Ok(ParsedLlmConfig { config_json, facts })
+        );
     }
+    if let Some(v) = vision.as_mut() {
+        apply_qwen3vl_preprocessor_overrides(ctx.checkpoint, ctx.component, v);
+        sync_vision_token_ids_from_tokenizer(v, ctx.tokenizer);
+    }
+    let has_vision = vision.is_some() && has_mounted_vision_weights(ctx.store, ctx.slot);
+    let video_sample_fps = vision
+        .as_ref()
+        .and_then(|v| v.video_sample_fps)
+        .or(Some(DEFAULT_VIDEO_SAMPLE_FPS));
+    (has_vision, video_sample_fps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_parsed<T: serde::Serialize>(
+    ctx: &CozytensorsConfigCtx<'_>,
+    cfg: &T,
+    label: &str,
+    declared_layers: usize,
+    retained_layers: usize,
+    hidden_size: usize,
+    kv_heads: usize,
+    vocab_size: usize,
+    has_vision: bool,
+    video_sample_fps: Option<f64>,
+    has_mtp_draft: bool,
+) -> Result<ParsedLlmConfig> {
+    let facts = MountedArchFacts {
+        declared_layers,
+        retained_layers,
+        hidden_size,
+        kv_heads,
+        vocab_size,
+        has_vision,
+        video_sample_fps,
+        eos_token_ids: extract_eos_token_ids(ctx.raw_config, ctx.tokenizer),
+        has_mtp_draft,
+    };
+    let config_json = serde_json::to_value(cfg)
+        .map_err(|e| Error::Config(format!("serialize {label}: {e}")))?;
+    Ok(ParsedLlmConfig { config_json, facts })
 }
 
 fn clamp_depth_json(config_json: &Json, key: &str, depth: usize, truncate_recurrent: bool) -> Json {
@@ -639,34 +321,6 @@ fn clamp_depth_json(config_json: &Json, key: &str, depth: usize, truncate_recurr
     val
 }
 
-impl Qwen3ArchSpec {
-    fn parse_source(&self, src: ConfigSource<'_>) -> Result<ParsedLlmConfig> {
-        let hf_bytes = src.hf_cfg_bytes(false)?;
-        let mut cfg = Qwen3Config::from_hf_config_json(&hf_bytes)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        let declared = cfg.layers;
-        let retained = src.retained_layers(declared);
-        cfg.layers = retained;
-        if src.store().contains(src.slot(), "blk.0.attn_qkv.weight")
-            && !src.store().contains(src.slot(), "blk.0.attn_q.weight")
-        {
-            cfg.fused_qkv = true;
-        }
-        src.finish_parsed(
-            &cfg,
-            "Qwen3Config",
-            declared,
-            retained,
-            cfg.hidden_size,
-            cfg.kv_heads,
-            cfg.vocab_size,
-            false,
-            None,
-            false,
-        )
-    }
-}
-
 impl LlmArchSpec for Qwen3ArchSpec {
     fn id(&self) -> &'static str {
         "qwen3"
@@ -674,16 +328,6 @@ impl LlmArchSpec for Qwen3ArchSpec {
 
     fn arch(&self) -> &'static str {
         COZY_ARCH_QWEN3_LM
-    }
-
-    fn matches_tag(&self, raw_tag: &str) -> bool {
-        let c = compact_arch_tag(raw_tag);
-        matches!(c.as_str(), "qwen3" | "qwen3model" | "qwen3forcausallm")
-            || (c.starts_with("qwen3")
-                && !c.contains("vl")
-                && !c.contains("moe")
-                && !c.starts_with("qwen35")
-                && !c.starts_with("qwen36"))
     }
 
     fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {
@@ -699,53 +343,34 @@ impl LlmArchSpec for Qwen3ArchSpec {
     }
 
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Cozy(ctx))
-    }
-
-    fn parse_gguf_config(&self, ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Gguf(ctx))
-    }
-
-    fn clamp_config_depth(&self, config_json: &Json, depth: usize) -> Json {
-        clamp_depth_json(config_json, "layers", depth, false)
-    }
-}
-
-impl Qwen3VlArchSpec {
-    fn parse_source(&self, src: ConfigSource<'_>) -> Result<ParsedLlmConfig> {
-        let hf_bytes = src.hf_cfg_bytes(false)?;
-        let mut cfg = Qwen3VlConfig::from_hf_config_json(&hf_bytes)
+        let hf_bytes = cozytensors_hf_cfg_bytes(ctx.raw_config)?;
+        let mut cfg = Qwen3Config::from_hf_config_json(&hf_bytes)
             .map_err(|e| Error::Config(e.to_string()))?;
         let declared = cfg.layers;
-        let retained = src.retained_layers(declared);
+        let retained = retained_layers(ctx, declared);
         cfg.layers = retained;
-        if let ConfigSource::Gguf(ctx) = src
-            && let Some(sections) = ctx.meta.rope_dimension_sections()
+        if ctx.store.contains(ctx.slot, "blk.0.attn_qkv.weight")
+            && !ctx.store.contains(ctx.slot, "blk.0.attn_q.weight")
         {
-            let mut arr = [0i32; 4];
-            for (i, &s) in sections.iter().take(4).enumerate() {
-                arr[i] = s;
-            }
-            cfg.mrope_sections = arr;
+            cfg.fused_qkv = true;
         }
-        let had_vision = cfg.vision.is_some();
-        let (has_vision, video_sample_fps) =
-            src.finalize_vision(&mut cfg.vision, cfg.hidden_size, false)?;
-        if !had_vision && let Some(ref v) = cfg.vision {
-            cfg.deepstack_layers = v.deepstack_visual_indexes.len();
-        }
-        src.finish_parsed(
+        finish_parsed(
+            ctx,
             &cfg,
-            "Qwen3VlConfig",
+            "Qwen3Config",
             declared,
             retained,
             cfg.hidden_size,
             cfg.kv_heads,
             cfg.vocab_size,
-            has_vision,
-            video_sample_fps,
+            false,
+            None,
             false,
         )
+    }
+
+    fn clamp_config_depth(&self, config_json: &Json, depth: usize) -> Json {
+        clamp_depth_json(config_json, "layers", depth, false)
     }
 }
 
@@ -756,14 +381,6 @@ impl LlmArchSpec for Qwen3VlArchSpec {
 
     fn arch(&self) -> &'static str {
         COZY_ARCH_QWEN3_VL_LM
-    }
-
-    fn matches_tag(&self, raw_tag: &str) -> bool {
-        let c = compact_arch_tag(raw_tag);
-        matches!(
-            c.as_str(),
-            "qwen3vl" | "qwen3vltext" | "qwen3vlmodel" | "qwen3vlforconditionalgeneration"
-        ) || (c.contains("qwen3vl") && !c.contains("moe"))
     }
 
     fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {
@@ -783,37 +400,22 @@ impl LlmArchSpec for Qwen3VlArchSpec {
     }
 
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Cozy(ctx))
-    }
-
-    fn parse_gguf_config(&self, ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Gguf(ctx))
-    }
-
-    fn clamp_config_depth(&self, config_json: &Json, depth: usize) -> Json {
-        clamp_depth_json(config_json, "layers", depth, false)
-    }
-}
-
-impl Qwen35ArchSpec {
-    fn parse_source(&self, src: ConfigSource<'_>) -> Result<ParsedLlmConfig> {
-        let hf_bytes = src.hf_cfg_bytes(false)?;
-        let mut cfg = Qwen35Config::from_hf_config_json(&hf_bytes)
+        let hf_bytes = cozytensors_hf_cfg_bytes(ctx.raw_config)?;
+        let mut cfg = Qwen3VlConfig::from_hf_config_json(&hf_bytes)
             .map_err(|e| Error::Config(e.to_string()))?;
-        let declared = cfg.trunk_layers;
-        let retained = src.retained_layers(declared);
-        src.check_norms(retained, cfg.zero_centered_rmsnorm)?;
-        cfg.trunk_layers = retained;
-        if cfg.layer_is_recurrent.len() > retained {
-            cfg.layer_is_recurrent.truncate(retained);
-        }
-        cfg.has_mtp_draft =
-            resolve_mtp_draft(src.store(), src.slot(), cfg.has_mtp_draft, declared, retained)?;
+        let declared = cfg.layers;
+        let retained = retained_layers(ctx, declared);
+        cfg.layers = retained;
+        let had_vision = cfg.vision.is_some();
         let (has_vision, video_sample_fps) =
-            src.finalize_vision(&mut cfg.vision, cfg.hidden_size, false)?;
-        src.finish_parsed(
+            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size);
+        if !had_vision && let Some(ref v) = cfg.vision {
+            cfg.deepstack_layers = v.deepstack_visual_indexes.len();
+        }
+        finish_parsed(
+            ctx,
             &cfg,
-            "Qwen35Config",
+            "Qwen3VlConfig",
             declared,
             retained,
             cfg.hidden_size,
@@ -821,31 +423,22 @@ impl Qwen35ArchSpec {
             cfg.vocab_size,
             has_vision,
             video_sample_fps,
-            cfg.has_mtp_draft,
+            false,
         )
+    }
+
+    fn clamp_config_depth(&self, config_json: &Json, depth: usize) -> Json {
+        clamp_depth_json(config_json, "layers", depth, false)
     }
 }
 
 impl LlmArchSpec for Qwen35ArchSpec {
     fn id(&self) -> &'static str {
-        "qwen3_5"
+        if self.moe { "qwen3_5_moe" } else { "qwen3_5" }
     }
 
     fn arch(&self) -> &'static str {
-        COZY_ARCH_QWEN3_5_LM
-    }
-
-    fn matches_tag(&self, raw_tag: &str) -> bool {
-        let c = compact_arch_tag(raw_tag);
-        matches!(
-            c.as_str(),
-            "qwen35"
-                | "qwen36"
-                | "qwen35text"
-                | "qwen35model"
-                | "qwen35forcausallm"
-                | "qwen35forconditionalgeneration"
-        ) || ((c.contains("qwen35") || c.contains("qwen36")) && !c.contains("moe"))
+        if self.moe { COZY_ARCH_QWEN3_5_MOE_LM } else { COZY_ARCH_QWEN3_5_LM }
     }
 
     fn refuses_lora(&self, config_json: &Json, stem: &str) -> Option<&'static str> {
@@ -861,7 +454,7 @@ impl LlmArchSpec for Qwen35ArchSpec {
     }
 
     fn supports_native_text_encoder(&self) -> bool {
-        true
+        !self.moe
     }
 
     fn default_video_sample_fps(&self) -> Option<f64> {
@@ -888,146 +481,28 @@ impl LlmArchSpec for Qwen35ArchSpec {
     }
 
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Cozy(ctx))
-    }
-
-    fn parse_gguf_config(&self, ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Gguf(ctx))
-    }
-
-    fn clamp_config_depth(&self, config_json: &Json, depth: usize) -> Json {
-        clamp_depth_json(config_json, "trunk_layers", depth, true)
-    }
-}
-
-/// Refuse a Qwen4 checkpoint whose weights carry a per-layer embedding table/block or a QSA
-/// sparse-attention indexer that its `Qwen4Config` does not declare (`tfs-328`).
-fn check_qwen4_ple_and_indexer(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    cfg: &Qwen4Config,
-    retained: usize,
-) -> Result<()> {
-    let mut has_ple_table = false;
-    let mut ple_weight_layers = std::collections::BTreeSet::new();
-    let mut non_blk_ple_keys = Vec::new();
-    let mut indexer_weight_layers = std::collections::BTreeSet::new();
-    let mut non_blk_indexer_keys = Vec::new();
-
-    for key in store.slot_keys(slot) {
-        if key == "per_layer_token_embd"
-            || key.starts_with("per_layer_token_embd.")
-            || key == "embed_tokens_per_layer"
-            || key.starts_with("embed_tokens_per_layer.")
-            || key.contains(".embed_tokens_per_layer.")
-            || key.ends_with(".embed_tokens_per_layer")
-            || key == "engram_embd"
-            || key.starts_with("engram_embd.")
-            || key == "ple_embed"
-            || key.starts_with("ple_embed.")
-        {
-            has_ple_table = true;
-            continue;
-        }
-        if let Some(rest) = key.strip_prefix("blk.")
-            && let Some((idx_s, sub)) = rest.split_once('.')
-            && let Ok(idx) = idx_s.parse::<usize>()
-        {
-            if sub.starts_with("ple_key.")
-                || sub.starts_with("ple_value.")
-                || sub.starts_with("ple_norm_")
-                || sub.starts_with("ple_conv1d.")
-            {
-                ple_weight_layers.insert(idx);
-            }
-            if sub.starts_with("indexer.") {
-                indexer_weight_layers.insert(idx);
-            }
-            continue;
-        }
-        if key.contains(".ple_key.")
-            || key.contains(".ple_value.")
-            || key.contains(".ple_norm_")
-            || key.contains(".ple_conv1d.")
-            || key.contains(".ple.")
-        {
-            non_blk_ple_keys.push(key);
-        } else if key.contains(".indexer.")
-            || key.contains(".indexer_q_proj")
-            || key.contains(".indexer_k_proj")
-            || key.contains(".indexer_q_norm")
-            || key.contains(".indexer_k_norm")
-        {
-            non_blk_indexer_keys.push(key);
-        }
-    }
-
-    if has_ple_table || !ple_weight_layers.is_empty() || !non_blk_ple_keys.is_empty() {
-        let Some(ref ple) = cfg.ple else {
-            return Err(Error::Config(format!(
-                "Qwen4 checkpoint has per-layer embedding weights (table={has_ple_table}, \
-                 blocks={ple_weight_layers:?}, extra={non_blk_ple_keys:?}), \
-                 but config does not declare `ple`"
-            )));
+        let hf_bytes = cozytensors_hf_cfg_bytes(ctx.raw_config)?;
+        let parsed = if self.moe {
+            Qwen35Config::from_hf_moe_config_json(&hf_bytes)
+        } else {
+            Qwen35Config::from_hf_config_json(&hf_bytes)
         };
-        if has_ple_table && ple.layers.is_empty() {
-            return Err(Error::Config(
-                "Qwen4 checkpoint has per-layer embedding table (per_layer_token_embd.*), \
-                 but config `ple.layers` is empty"
-                    .into(),
-            ));
-        }
-        for i in ple_weight_layers {
-            if !cfg.has_ple_at(i) {
-                return Err(Error::Config(format!(
-                    "Qwen4 checkpoint has per-layer embedding weights on blk.{i}, \
-                     but config `ple.layers` ({:?}) does not declare layer {i}",
-                    ple.layers
-                )));
-            }
-        }
-    }
-
-    if !indexer_weight_layers.is_empty() || !non_blk_indexer_keys.is_empty() {
-        if cfg.qsa.is_none() {
-            return Err(Error::Config(format!(
-                "Qwen4 checkpoint has QSA sparse-attention indexer weights \
-                 (blocks={indexer_weight_layers:?}, extra={non_blk_indexer_keys:?}), \
-                 but config does not declare `qsa`"
-            )));
-        }
-        for i in indexer_weight_layers {
-            if i < retained && cfg.is_recurrent(i) {
-                return Err(Error::Config(format!(
-                    "Qwen4 checkpoint has QSA indexer weights on blk.{i}, \
-                     but config marks layer {i} as recurrent"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-impl Qwen4ArchSpec {
-    fn parse_source(&self, src: ConfigSource<'_>) -> Result<ParsedLlmConfig> {
-        let hf_bytes = src.hf_cfg_bytes(true)?;
-        let mut cfg = Qwen4Config::from_hf_config_json(&hf_bytes)
-            .map_err(|e| Error::Config(e.to_string()))?;
+        let mut cfg = parsed.map_err(|e| Error::Config(e.to_string()))?;
         let declared = cfg.trunk_layers;
-        let retained = src.retained_layers(declared);
-        src.check_norms(retained, cfg.zero_centered_rmsnorm)?;
+        let retained = retained_layers(ctx, declared);
+        check_norms(ctx, retained, cfg.zero_centered_rmsnorm)?;
         cfg.trunk_layers = retained;
         if cfg.layer_is_recurrent.len() > retained {
             cfg.layer_is_recurrent.truncate(retained);
         }
         cfg.has_mtp_draft =
-            resolve_mtp_draft(src.store(), src.slot(), cfg.has_mtp_draft, declared, retained)?;
-        check_qwen4_ple_and_indexer(src.store(), src.slot(), &cfg, retained)?;
+            resolve_mtp_draft(ctx.store, ctx.slot, cfg.has_mtp_draft, declared, retained)?;
         let (has_vision, video_sample_fps) =
-            src.finalize_vision(&mut cfg.vision, cfg.hidden_size, true)?;
-        src.finish_parsed(
+            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size);
+        finish_parsed(
+            ctx,
             &cfg,
-            "Qwen4Config",
+            "Qwen35Config",
             declared,
             retained,
             cfg.hidden_size,
@@ -1038,6 +513,10 @@ impl Qwen4ArchSpec {
             cfg.has_mtp_draft,
         )
     }
+
+    fn clamp_config_depth(&self, config_json: &Json, depth: usize) -> Json {
+        clamp_depth_json(config_json, "trunk_layers", depth, true)
+    }
 }
 
 impl LlmArchSpec for Qwen4ArchSpec {
@@ -1047,11 +526,6 @@ impl LlmArchSpec for Qwen4ArchSpec {
 
     fn arch(&self) -> &'static str {
         COZY_ARCH_QWEN4_LM
-    }
-
-    fn matches_tag(&self, raw_tag: &str) -> bool {
-        let c = compact_arch_tag(raw_tag);
-        matches!(c.as_str(), "qwen4" | "qwen4exp") || c.contains("qwen4")
     }
 
     fn refuses_lora(&self, config_json: &Json, stem: &str) -> Option<&'static str> {
@@ -1093,11 +567,36 @@ impl LlmArchSpec for Qwen4ArchSpec {
     }
 
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Cozy(ctx))
-    }
-
-    fn parse_gguf_config(&self, ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
-        self.parse_source(ConfigSource::Gguf(ctx))
+        let hf_bytes = cozytensors_hf_cfg_bytes(ctx.raw_config)?;
+        let mut cfg = Qwen4Config::from_hf_config_json(&hf_bytes)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let declared = cfg.trunk_layers;
+        let retained = retained_layers(ctx, declared);
+        check_norms(ctx, retained, cfg.zero_centered_rmsnorm)?;
+        cfg.trunk_layers = retained;
+        if cfg.layer_is_recurrent.len() > retained {
+            cfg.layer_is_recurrent.truncate(retained);
+        }
+        cfg.has_mtp_draft =
+            resolve_mtp_draft(ctx.store, ctx.slot, cfg.has_mtp_draft, declared, retained)?;
+        let slot_keys = ctx.store.slot_keys(ctx.slot);
+        cfg.validate_ple_and_qsa_keys(retained, slot_keys.iter().map(String::as_str))
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let (has_vision, video_sample_fps) =
+            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size);
+        finish_parsed(
+            ctx,
+            &cfg,
+            "Qwen4Config",
+            declared,
+            retained,
+            cfg.hidden_size,
+            cfg.kv_heads,
+            cfg.vocab_size,
+            has_vision,
+            video_sample_fps,
+            cfg.has_mtp_draft,
+        )
     }
 
     fn clamp_config_depth(&self, config_json: &Json, depth: usize) -> Json {
@@ -1111,12 +610,12 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use strassen::prelude::Reasoning;
+    use strassen::llm::prelude::Reasoning;
     use strassen_model::native_llm::{
         MountedNativeLlm, has_mtp_draft_weights, mount_cozytensors_llm_into_store_with_registry,
     };
     use tensorfs::format::{
-        Body, COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN4_LM, ClassRef, Component, ComponentV2, Config,
+        Body, COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_5_MOE_LM, COZY_ARCH_QWEN4_LM, ClassRef, Component, ComponentV2, Config,
         Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, Tensor,
     };
     use tensorfs::store::Store;
@@ -1177,49 +676,39 @@ mod tests {
     }
 
     #[test]
-    fn qwen_arch_tag_matching_is_exact_and_mutually_disjoint() {
+    fn qwen_arch_registry_resolution_reasoning_and_sampling_defaults() {
         let mut reg = LlmArchRegistry::new();
         register_architectures(&mut reg);
 
-        let conflicting = serde_json::json!({
-            "architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3"
-        });
-        assert!(reg.match_config_json(&conflicting).is_none());
-        for (tag, expected) in [
-            ("qwen3", Some("qwen3")),
-            ("Qwen3Model", Some("qwen3")),
-            ("Qwen3ForCausalLM", Some("qwen3")),
-            ("qwen3_vl", Some("qwen3_vl")),
-            ("Qwen3VLForConditionalGeneration", Some("qwen3_vl")),
-            ("qwen3_5", Some("qwen3_5")),
-            ("qwen3_6", Some("qwen3_5")),
-            ("Qwen3_5ForConditionalGeneration", Some("qwen3_5")),
-            ("qwen4", Some("qwen4")),
-            ("qwen4exp", Some("qwen4")),
-            ("Qwen4ExpForCausalLM", Some("qwen4")),
-            ("qwen3_moe", None),
-            ("qwen3_vl_moe", None),
-            ("qwen3_5_moe", None),
-            ("qwen2_5_vl", None),
-            ("gemma4", None),
-            ("mistral3", None),
+        for (arch, expected) in [
+            (COZY_ARCH_QWEN3_LM, Some("qwen3")),
+            (COZY_ARCH_QWEN3_VL_LM, Some("qwen3_vl")),
+            (COZY_ARCH_QWEN3_5_LM, Some("qwen3_5")),
+            (COZY_ARCH_QWEN3_5_MOE_LM, Some("qwen3_5_moe")),
+            (COZY_ARCH_QWEN4_LM, Some("qwen4")),
+            ("cozy.qwen3_moe.lm/1", None),
+            ("cozy.qwen3_vl_moe.lm/1", None),
+            ("cozy.qwen2_5_vl.lm/1", None),
+            ("cozy.gemma4.lm/1", None),
+            ("cozy.mistral3.lm/1", None),
         ] {
             let matches: Vec<&str> = ARCHITECTURES
                 .iter()
-                .filter(|a| a.matches_tag(tag))
+                .filter(|a| a.arch() == arch)
                 .map(|a| a.id())
                 .collect();
             match expected {
                 Some(id) => {
-                    assert_eq!(matches, vec![id], "tag `{tag}` must match ONLY `{id}`");
-                    assert_eq!(reg.match_tag(tag).map(LlmArchSpec::id), Some(id));
+                    assert_eq!(matches, vec![id], "arch `{arch}` must match ONLY `{id}`");
+                    assert_eq!(reg.by_arch(arch).map(LlmArchSpec::id), Some(id));
+                    assert_eq!(reg.by_id(id).map(LlmArchSpec::arch), Some(arch));
                 }
                 None => {
                     assert!(
                         matches.is_empty(),
-                        "tag `{tag}` must not match any Qwen arch: {matches:?}"
+                        "arch `{arch}` must not match any Qwen arch: {matches:?}"
                     );
-                    assert!(reg.match_tag(tag).is_none());
+                    assert!(reg.by_arch(arch).is_none());
                 }
             }
         }
@@ -1521,7 +1010,7 @@ mod tests {
             {
                 let mut registry = LlmArchRegistry::new();
                 register_architectures(&mut registry);
-                registry.match_config_json(&hf_json).map(LlmArchSpec::id)
+                registry.by_arch(COZY_ARCH_QWEN4_LM).map(LlmArchSpec::id)
             },
             Some("qwen4")
         );
@@ -2068,32 +1557,229 @@ mod tests {
         .expect("must refuse mtp.layers.*.indexer.* when qsa is undeclared")
         .to_string();
         assert!(err.contains("mtp.layers.0.self_attn.indexer.q_proj.weight") && err.contains("qsa"), "{err}");
+    }
 
-        // 6. Standalone GGUF `<arch>.attention.recurrent_layers` enrichment sets
-        //    `layer_is_recurrent` without `compress_ratios` (P1-4), trimming trailing MTP entries.
-        let dense_gguf = json!({
-            "general.architecture": "qwen4exp",
-            "qwen4exp.attention.recurrent_layers": [true, false, true, false, false]
-        });
-        let mut dense_hf = json!({
-            "model_type": "qwen4exp",
+    #[test]
+    fn qwen3vl_and_qwen35_mount_sibling_mmproj_vision_component_without_inline_vision_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_ref = store
+            .put_bytes(&vec![0u8; (16 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+        let tok_ref = put_wordlevel_tokenizer_json(&store, "hello");
+
+        let mut reg = LlmArchRegistry::new();
+        register_architectures(&mut reg);
+
+        let mmproj_cfg: Config = json!({
+            "general.architecture": "clip",
+            "clip.projector_type": "qwen3vl_merger",
+            "clip.vision.block_count": 6,
+            "clip.vision.embedding_length": 64,
+            "clip.vision.attention.head_count": 4,
+            "clip.vision.feed_forward_length": 128,
+            "clip.vision.projection_dim": 32,
+            "clip.vision.patch_size": 16,
+            "clip.vision.spatial_merge_size": 2,
+            "clip.vision.image_mean": [0.5, 0.5, 0.5],
+            "clip.vision.image_std": [0.5, 0.5, 0.5]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let make_mm_tensor = |key: &str, shape: Vec<u64>, slot_idx: u64| {
+            let length = Dtype::BF16.byte_len(&shape).unwrap();
+            Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::BF16,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 1,
+                    offset: slot_idx * tensorfs::format::ALIGN,
+                    length,
+                }),
+            }
+        };
+
+        let make_group = |n: usize, aligned_bytes: u64| {
+            (
+                BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes,
+                    },
+                )]),
+                vec![GROUP_PINNED_SHARED; n],
+            )
+        };
+
+        let chunk_ref_mm = store
+            .put_bytes(&vec![1u8; (8 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+
+        let mount_with_sibling = |arch: &str, model_cfg: Config, mm_tensors: Vec<Tensor>| {
+            let model_tensors = vec![
+                make_dummy_tensor("token_embd.weight", 0),
+                make_dummy_tensor("blk.0.attn_norm.weight", 1),
+                make_dummy_tensor("blk.1.attn_norm.weight", 2),
+                make_dummy_tensor("output.weight", 3),
+            ];
+            let (m_groups, m_tgroups) = make_group(model_tensors.len(), chunk_ref.length);
+            let (v_groups, v_tgroups) = make_group(mm_tensors.len(), chunk_ref_mm.length);
+            let hdr = Header::new_v2(
+                vec![chunk_ref.clone(), chunk_ref_mm.clone()],
+                None,
+                vec![
+                    ComponentV2 {
+                        component: Component {
+                            name: "model".into(),
+                            class: ClassRef::default(),
+                            config: model_cfg,
+                            tensors: model_tensors,
+                            assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+                            config_file: None,
+                        },
+                        arch: arch.into(),
+                        groups: m_groups,
+                        tensor_groups: m_tgroups,
+                    },
+                    ComponentV2 {
+                        component: Component {
+                            name: "mmproj".into(),
+                            class: ClassRef::default(),
+                            config: mmproj_cfg.clone(),
+                            tensors: mm_tensors,
+                            assets: BTreeMap::new(),
+                            config_file: None,
+                        },
+                        arch: tensorfs::format::COZY_ARCH_QWEN3_VL_VISION.into(),
+                        groups: v_groups,
+                        tensor_groups: v_tgroups,
+                    },
+                ],
+                Metadata::new(),
+            )
+            .unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            let ck = Arc::new(store.checkpoint(&href).unwrap());
+            let ws = CheckpointWeightStore::new();
+            mount_cozytensors_llm_into_store_with_registry(&reg, &ws, "model", &ck, Some("model"), false)
+                .unwrap()
+        };
+
+        let mm_tensors = || {
+            vec![
+                make_mm_tensor("v.patch_embd.weight", vec![4, 4], 0),
+                make_mm_tensor("v.position_embd.weight", vec![256, 4], 1),
+                make_mm_tensor("v.deepstack.1.fc1.weight", vec![4, 4], 2),
+                make_mm_tensor("v.deepstack.4.norm.weight", vec![16], 3),
+            ]
+        };
+
+        // 1. Qwen3-VL without inline `vision_config` adopts sibling `mmproj` and computes `deepstack_layers`.
+        let q3vl_cfg: Config = json!({
+            "model_type": "qwen3_vl",
             "vocab_size": 64,
-            "hidden_size": 16,
-            "num_hidden_layers": 4,
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
             "num_attention_heads": 2,
             "num_key_value_heads": 1,
-            "head_dim": 8,
+            "head_dim": 16,
+            "intermediate_size": 64,
+            "rope_scaling": { "mrope_section": [4, 2, 2] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mounted_q3vl = mount_with_sibling(COZY_ARCH_QWEN3_VL_LM, q3vl_cfg.clone(), mm_tensors());
+        assert!(mounted_q3vl.has_vision);
+        let parsed_q3vl: Qwen3VlConfig = serde_json::from_value(mounted_q3vl.config_json).unwrap();
+        let vis_q3vl = parsed_q3vl.vision.expect("Qwen3-VL must build vision config from sibling mmproj");
+        assert_eq!(vis_q3vl.depth, 6);
+        assert_eq!(vis_q3vl.hidden_size, 64);
+        assert_eq!(vis_q3vl.out_hidden_size, 32);
+        assert_eq!(vis_q3vl.num_position_embeddings, 256);
+        assert_eq!(vis_q3vl.deepstack_visual_indexes, vec![1, 4]);
+        assert_eq!(parsed_q3vl.deepstack_layers, 2);
+
+        // 2. Qwen3-VL with inline `vision_config` keeps inline config precedence over sibling `mmproj`.
+        let mut q3vl_inline = q3vl_cfg;
+        q3vl_inline.insert(
+            "vision_config".into(),
+            json!({
+                "depth": 12,
+                "hidden_size": 128,
+                "out_hidden_size": 32,
+                "num_heads": 8,
+                "intermediate_size": 256,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "deepstack_visual_indexes": [2]
+            }),
+        );
+        let mounted_inline = mount_with_sibling(COZY_ARCH_QWEN3_VL_LM, q3vl_inline, mm_tensors());
+        let parsed_inline: Qwen3VlConfig = serde_json::from_value(mounted_inline.config_json).unwrap();
+        let vis_inline = parsed_inline.vision.expect("inline vision_config preserved");
+        assert_eq!(vis_inline.depth, 12);
+        assert_eq!(vis_inline.hidden_size, 128);
+        assert_eq!(parsed_inline.deepstack_layers, 1);
+
+        // 3. Qwen3.5 without inline `vision_config` adopts sibling `mmproj`.
+        let q35_cfg: Config = json!({
+            "model_type": "qwen3_5",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
             "partial_rotary_factor": 0.5,
-            "rope_scaling": { "mrope_section": [1, 1, 0, 0] },
-            "num_experts": 4,
-            "num_experts_per_tok": 2,
-            "moe_intermediate_size": 16
+            "rope_scaling": { "mrope_section": [2, 1, 1, 0] },
+            "intermediate_size": 64,
+            "full_attention_interval": 2,
+            "linear_conv_kernel_dim": 4,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 8
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mounted_q35 = mount_with_sibling(COZY_ARCH_QWEN3_5_LM, q35_cfg, mm_tensors());
+        assert!(mounted_q35.has_vision);
+        let parsed_q35: Qwen35Config = serde_json::from_value(mounted_q35.config_json).unwrap();
+        let vis_q35 = parsed_q35.vision.expect("Qwen3.5 must build vision config from sibling mmproj");
+        assert_eq!(vis_q35.depth, 6);
+        assert_eq!(vis_q35.hidden_size, 64);
+        assert_eq!(vis_q35.out_hidden_size, 32);
+        assert_eq!(vis_q35.deepstack_visual_indexes, vec![1, 4]);
+    }
+
+    #[test]
+    fn mmproj_gguf_clip_use_gelu_true_sets_tanh_gelu_not_gelu_erf() {
+        // cr-672 [P1-2]: GGUF `mmproj` sets `clip.use_gelu = true` for tanh `FFN_GELU`
+        // (`gelu_pytorch_tanh`), NOT `gelu_erf`.
+        let store = CheckpointWeightStore::new();
+        store
+            .insert_f32("model", "v.position_embd.weight", [16, 16], &vec![0.0; 256])
+            .unwrap();
+        let raw = json!({
+            "clip.use_gelu": true,
+            "clip.vision.block_count": 1,
+            "clip.vision.embedding_length": 16,
+            "clip.vision.projection_dim": 16,
+            "clip.vision.attention.head_count": 2,
+            "clip.vision.feed_forward_length": 32,
+            "clip.vision.patch_size": 16,
+            "clip.vision.spatial_merge_size": 2,
         });
-        enrich_qwen4_hf_json(&JsonKv::new(&dense_gguf).unwrap(), &mut dense_hf);
-        let hf_bytes = cozytensors_hf_cfg_bytes(&dense_hf).unwrap();
-        let dense_cfg = Qwen4Config::from_hf_config_json(&hf_bytes).unwrap();
-        assert_eq!(dense_cfg.trunk_layers, 4);
-        assert_eq!(dense_cfg.layer_is_recurrent, vec![true, false, true, false]);
-        assert!(dense_cfg.qsa.is_none());
+        let vcfg = build_qwen3vl_vision_config_from_mmproj_json(&store, "model", &raw, 16)
+            .expect("build mmproj vision config");
+        assert!(
+            !vcfg.use_gelu_erf,
+            "clip.use_gelu=true must set use_gelu_erf=false (tanh GELU)"
+        );
     }
 }

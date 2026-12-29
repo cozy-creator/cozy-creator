@@ -61,9 +61,11 @@ registerHooks({
   },
 })
 
-const { doingGpus, doingOf, gpuLabel, resolvedRunGpus, segmentByGpu } = await import(
+const { doingGpus, doingOf, gpuLabel, onlyBrings, operationCancelTargets, operationName, operationWords, resolvedRunGpus, segmentByGpu } = await import(
   "../src/panels/machines/activity.ts"
 )
+
+const { stateWords } = await import("../src/panels/machines/words.ts")
 
 function makeGpu(index, overrides = {}) {
   return {
@@ -436,6 +438,36 @@ describe("segmentByGpu", () => {
   })
 })
 
+describe("what Calcifer does itself (cl-1761)", () => {
+  const does = (kind, more = {}) => ({ id: kind, kind, subject: "", display_label: "", bytes_done: 0, bytes_total: 0, bytes_here: 0, started_at_ms: 1, runs: [], names: [], ...more })
+  const result = does("result", { project: "alpha", runs: [11], names: ["ALPHA-11"], bytes_done: 12e6, bytes_total: 40e6 })
+
+  it("is among what a machine does, before the machine says anything", () => {
+    const machine = { name: "local", kind: "local", state: "stopped", running: 0, queued: 0, unverified: false, operations: [does("encrypt"), result] }
+    const seen = (project) => doingOf(machine, project).map((one) => one.operation.kind)
+    assert.deepEqual([seen("alpha"), seen("beta")], [["encrypt", "result"], ["encrypt"]])
+  })
+
+  it("is named as its view may know it", () => {
+    assert.deepEqual([operationName(result, new Map([[11, "fox"]])), operationName(result), operationName(does("result", { unnamed: 1 }))], ["fox", "ALPHA-11", "Another project's result"])
+    assert.deepEqual([operationWords(result), operationWords(does("result", { unnamed: 1 })), operationWords(does("encrypt"))], ["12MB of 40MB", "", ""])
+    assert.equal(operationWords(does("send", { subject: "Files for fox", bytes_done: 1e6, bytes_total: 2e6 })), "1.0MB of 2.0MB · ahead of your render")
+  })
+
+  it("has one row for a model that's fetched by itself, and names no run in it (cl-1762)", () => {
+    const fetched = (more) => does("download", { bytes_done: 1e9, bytes_total: 8e9, runs: [4], ...more })
+    const words = (more) => operationWords(fetched(more)).split(" · ").slice(1)
+    assert.deepEqual([words({ names: ["org/model@1"] }), words({ names: ["ALPHA-4"], project: "alpha" }), words({ runs: [], unnamed: 1 })], [[], ["for run ALPHA-4"], ["for 1 job"]])
+    const job = { kind: "warm", number: 4 }
+    assert.deepEqual([onlyBrings(job, fetched()), onlyBrings(job, undefined), onlyBrings({ ...job, kind: "call", project_id: "alpha" }, fetched())], [true, false, false])
+  })
+
+  it("offers no cancel for a result, whose run has ended", () => {
+    assert.deepEqual(operationCancelTargets(result, []), [])
+    assert.equal(operationCancelTargets({ ...result, kind: "download" }, []).length, 1)
+  })
+})
+
 describe("resolvedRunGpus", () => {
   it("infers full machine GPU set only when active width equals all healthy GPUs and never guesses single GPU on multi-GPU", () => {
     const duo = makeMachine(2)
@@ -499,5 +531,52 @@ describe("resolvedRunGpus", () => {
         { key: "general", label: "Queue", idle: false, kinds: ["run", "client"] },
       ],
     )
+  })
+})
+
+describe("this computer's own operations (cl-1761)", () => {
+  const own = (operation) => ({ bytes_done: 0, bytes_total: 0, bytes_here: 0, started_at_ms: 0, runs: [], names: [], subject: "", ...operation })
+
+  it("says what a download that no run waits for is for, once", () => {
+    const libraries = own({ id: "download 1", kind: "download", display_label: "NVIDIA's libraries", stage: "needed once so that this computer's graphics card can be used", bytes_done: 312e6, bytes_total: 858e6 })
+    assert.match(operationWords(libraries), /312.*858.*Needed once so that this computer's graphics card can be used$/)
+    const starting = makeMachine(0, { kind: "local", state: "booting", boot: "downloading NVIDIA's libraries, 312 of 858 MB, because they aren't here yet", operations: [libraries] })
+    assert.deepEqual(doingOf(starting, null).map((one) => [one.kind, one.words]), [["boot", ""], ["operation", undefined]])
+    assert.equal(stateWords(starting, 0), "Starting up")
+    assert.match(stateWords({ ...starting, operations: [] }, 0), /NVIDIA/)
+    assert.match(operationWords(own({ id: "d", kind: "download", project: "harbour", runs: [3], names: ["KEY-3"] })), /for run KEY-3$/)
+  })
+
+  it("says that a rental is ending, and what it waits for", () => {
+    const ending = (more) => doingOf(makeMachine(0, { kind: "rental", state: "ending", ...more }), null).map((one) => [one.kind, one.name, one.words])
+    assert.deepEqual(ending({}), [["boot", "Ending", "Costs money until the Hub confirms it has ended"]])
+    assert.deepEqual(ending({ ending: "run KEY-3" }), [["boot", "Ending", "Ending once this finishes: run KEY-3"]])
+  })
+
+  it("says how much of an Edit's film is done, where no bytes move", () => {
+    const film = own({ id: "edit 1", kind: "edit", display_label: "harbour", project: "harbour", share: 0.4, eta_s: 12 })
+    assert.equal(operationWords(film), "40% · 12s left")
+    assert.equal(operationWords({ ...film, share: 0.999, eta_s: undefined }), "99%")
+    assert.equal(operationWords(own({ id: "edit of another 0", kind: "edit", unnamed: 1 })), "")
+  })
+
+  it("lists a file this page sends while it's sent, and stops it", async () => {
+    const { listed, moving, stopMoving } = await import("../src/api/moving.ts")
+    const { withFiles } = await import("../src/panels/machines/activity.ts")
+    const file = { name: "lantern.mp4", size: 1000 }
+    const rows = (kind, project) => doingOf(withFiles(makeMachine(0, { kind }), moving.get()), project).filter((one) => one.kind === "operation").map((one) => one.operation)
+    let told
+    const sending = listed(file, "harbour", new AbortController().signal, (signal, say) => {
+      told = say
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
+    })
+    told("sending", 0.4)
+    const [row] = rows("local", "harbour")
+    assert.deepEqual([row.display_label, row.bytes_done, row.bytes_total, row.stops], ["lantern.mp4", 400, 1000, true])
+    assert.equal(rows("rental", "harbour").length, 0)
+    assert.equal(rows("local", "another").length, 0)
+    assert.equal(stopMoving(row.id), true)
+    await assert.rejects(sending, { name: "AbortError" })
+    assert.deepEqual([moving.get().length, stopMoving(row.id)], [0, false])
   })
 })

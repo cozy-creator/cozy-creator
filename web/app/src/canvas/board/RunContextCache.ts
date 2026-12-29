@@ -3,7 +3,7 @@ import type { QueryClient } from "@tanstack/react-query"
 import type { MachineList, Run } from "../../api/calcifer"
 import type { Client } from "../../api/client"
 import { machinesQuery, runFullQuery } from "../../api/queries"
-import { installingOf, ownActivity, waitsOnOf } from "../../panels/machines/activity"
+import { installingOf, ownActivity, rewriterOf, waitsOnOf } from "../../panels/machines/activity"
 import { glimpseOf, isRenderAsked, type CanvasStore, type NodeRecord } from "../CanvasStore"
 import type { RunContext } from "./presentation"
 
@@ -104,8 +104,9 @@ export function createRunContextCache(o: RunContextCacheOptions): RunContextCach
     const on = run ? waitsOnOf(ownActivity(machine, pid), run) : undefined
     const tool = view.asset?.tool ? toolsData.get(view.asset.tool) : undefined
     const installing = run ? undefined : installingOf(machines, tool?.installs ?? tool?.package, pid)
-    return run || installing
-      ? { run, machine, on, installing: installing?.operation, installingOn: installing?.machine }
+    const rewriter = run || !view.ui.rewriting ? undefined : rewriterOf(machines, pid)
+    return run || installing || rewriter
+      ? { run, machine, on, installing: installing?.operation, installingOn: installing?.machine, rewriter }
       : undefined
   }
 

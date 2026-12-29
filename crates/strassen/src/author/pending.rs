@@ -77,8 +77,7 @@ impl<T> Drop for PendingCompleter<T> {
 }
 
 /// Eager stage handle returned by `Request::{compute, compute_many, readback, readback_many,
-/// encode_text, encode_texts, open_image, import_image, image, image_from_host, open_video,
-/// audio, export, import_artifact, tile_map}` (`API-REVISION.md` A7 & A17).
+/// encode_text, encode_texts, open_image, image, image_from_host, tile_map}` (`API-REVISION.md` A7 & A17).
 ///
 /// Borrows NO `&mut Request<'r>` so callers can enqueue multiple independent stages and join via
 /// `.await`. Dropping an unawaited `Pending` cancels its stage.

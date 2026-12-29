@@ -75,6 +75,18 @@ pub fn contain(_: &str) -> std::result::Result<std::path::PathBuf, String> {
     Err("no cgroup v2 on this system".into())
 }
 
+pub fn apart(_: &str) -> std::result::Result<std::path::PathBuf, String> {
+    Err("no cgroup v2 on this system".into())
+}
+
+pub fn stay_in_ram() -> std::result::Result<(), String> {
+    Err("no cgroup v2 on this system".into())
+}
+
+pub fn may_swap(_: u32) -> Option<bool> {
+    None
+}
+
 pub fn follow(_: impl FnOnce(&MachineFacts) -> (u64, u64)) -> Option<std::io::Result<Budget>> {
     None
 }

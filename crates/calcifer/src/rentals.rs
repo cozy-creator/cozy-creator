@@ -20,7 +20,6 @@ use api::{
     config,
     error::{Error, Kind, STOPPING},
     ids::RunId,
-    machine as v1,
 };
 use api::machine::capability::MlDsa65Keypair;
 use ::api::hub::{Client, types};
@@ -47,6 +46,8 @@ pub(crate) struct Hubs {
     listing_now: std::sync::atomic::AtomicBool,
     /// This computer's account at each Hub and where machines read it, for runs' access.
     pub(crate) facts: Mutex<HashMap<config::Origin, crate::access::Facts>>,
+    /// What the Hubs last said of each model.
+    pub(crate) model_tags: crate::hub::ModelTags,
 }
 
 /// A boot its Hub keeps no history for: about this long from its attempt's start to serving (cl-915).
@@ -88,6 +89,7 @@ impl Hubs {
             listings: Mutex::default(),
             listing_now: std::sync::atomic::AtomicBool::new(false),
             facts: Mutex::default(),
+            model_tags: crate::hub::ModelTags::load(&home.cache_dir()),
         }
     }
 
@@ -156,12 +158,18 @@ impl Hubs {
     /// A client for what the Hub tells anyone: its catalog, its stock, its software target.
     pub(crate) fn anonymous(&self, origin: &str) -> Result<Client, Error> {
         config::Origin::parse(origin)?;
-        Ok(Client::connect(origin, self.http.clone(), ::api::hub::Credential::Anonymous))
+        Ok(Client::connect(origin, self.http.clone(), ::api::hub::Credential::Anonymous).at_once(true))
     }
 
     /// A client speaking as this computer's device key at the Hub.
     pub(crate) fn client(&self, origin: &str) -> Result<Client, Error> {
-        Client::signed_in(&config::Origin::parse(origin)?, &self.home, self.http.clone(), || login(origin))
+        Ok(Client::signed_in(&config::Origin::parse(origin)?, &self.home, self.http.clone(), || login(origin))?.at_once(true))
+    }
+
+    /// `client` for what ends a rental, which bills until its Hub hears of it: each call is tried, even if no connection came about a
+    /// moment ago.
+    pub(crate) fn insisting(&self, origin: &str) -> Result<Client, Error> {
+        Ok(self.client(origin)?.at_once(false))
     }
 
     /// Remembers what a Hub said of one rental.
@@ -325,9 +333,9 @@ impl Machines {
         Ok(quote_of(&self.quoted(&origin, &request).await?))
     }
 
-    /// What `hub` has for rent now, cheapest first by its fewest GPUs.
+    /// What `hub` has for rent now, cheapest first by its fewest GPUs: for this account, as it may differ by who asks.
     pub(crate) async fn rental_skus(&self, hub: &str) -> Result<RentalSkus, Error> {
-        let reader = self.hubs.anonymous(hub)?;
+        let reader = self.hubs.reader(hub)?;
         let mut skus = reader.list_rental_skus().await.map_err(|e| hub_refusal(hub, e))?;
         skus.retain(|sku| !sku.widths.is_empty());
         let hourly = |sku: &RentalSku| sku.widths[0].price_usd_micros_per_hour;
@@ -339,7 +347,7 @@ impl Machines {
     /// `rtx4090`); as written when the catalog has no such product, for the Hub to refuse by name.
     pub(crate) async fn spelled_sku(&self, hub: &str, sku: &str) -> String {
         let plain = |text: &str| text.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-        let listed = match self.hubs.anonymous(hub) {
+        let listed = match self.hubs.reader(hub) {
             Ok(reader) => reader.list_rental_skus().await.unwrap_or_default(),
             Err(_) => vec![],
         };
@@ -348,10 +356,9 @@ impl Machines {
     }
 
     /// An explicit ask for `gpus` of `sku` is honoured or refused, never widened to another card
-    /// or count; the refusal names which absence it hit. A product the Hub cannot sell, for
-    /// whatever reason, reads as out of stock.
+    /// or count; the refusal names which absence it hit.
     pub(crate) async fn admit_sku(&self, hub: &str, sku: &str, gpus: u32) -> Result<(), Error> {
-        let reader = self.hubs.anonymous(hub)?;
+        let reader = self.hubs.reader(hub)?;
         let status = reader.get_rental_sku_status(sku, gpus).await.map_err(|e| hub_refusal(hub, e))?;
         match status.known && status.offered {
             true => Ok(()),
@@ -462,6 +469,31 @@ impl Machines {
             Some(ask) if ask.state == AskState::Pending => self.stop_order(ask).map(drop),
             _ => Ok(()),
         }
+    }
+
+    /// Rental order `key` buys nothing more, and what it placed is ended: a lock ended what it was for (cl-1733). Known here at once, also
+    /// while Calcifer's own disk refuses to keep that, or the order isn't kept yet.
+    pub(crate) fn call_off(&self, key: &str) {
+        lock(&self.renders).insert(key.to_owned(), Arc::new(|| true));
+        if let Err(error) = self.stop_render_order(key) { warn!("that a rental order was called off isn't kept: {}", error.code); }
+        self.end_waits.notify_waiters();
+    }
+
+    /// What became of the rental that `run`, which nothing has begun, was placed on, if that ended before it ever came up and nobody ended it: said on its box (cl-1799).
+    pub(crate) fn never_came(&self, run: &::api::calcifer::Run) -> Option<::api::calcifer::project::MissedRental> {
+        let last = lock(&self.calcifer.awaited).get(&run.id).filter(|last| !last.is_empty()).cloned();
+        let last = last.or_else(|| self.calcifer.with_run_store(run.id.as_str(), |store| store.came_from(run.id.as_str())).ok().flatten());
+        let machine = last.or_else(|| run.placed.as_ref().map(|placed| placed.machine.clone())).or_else(|| run.machine.clone()).filter(|_| run.started_at_ms.is_none())?;
+        let row = self.calcifer.machine_now(&machine).ok().flatten().filter(|row| row.kind == MachineKind::Rental && row.state == MachineState::Ended && !row.served)?;
+        let why = row.reason.as_deref().filter(|why| *why != "owner_stop")?;
+        let asked = self.store().rent_ask(&row.name).ok().flatten().and_then(|ask| RentBody::of(&ask).ok());
+        let (sku, gpus) = asked.map(|RentBody { request, .. }| (request.sku, request.accelerator_count.and_then(|count| u32::try_from(count).ok()))).unzip();
+        let (sku, gpus): (Option<String>, Option<u32>) = (sku, gpus.flatten());
+        let card = sku.as_ref().map_or_else(|| "rental".to_owned(), |sku| cards(sku, gpus));
+        let why = sku.as_ref().map_or_else(|| why.to_owned(), |sku| unfilled(why, sku, gpus));
+        let free = row.rental_id.as_deref().and_then(|id| self.hubs.rental(&row.hub, id)).is_some_and(|rental| rental.spend_usd_micros == 0);
+        let line = format!("The new {card} didn't come up{}: {}.", if free { " and cost nothing" } else { "" }, why.trim_end_matches('.'));
+        Some(::api::calcifer::project::MissedRental { line, sku, gpus })
     }
 
     /// An order as its asker hears it: its machine once its Hub takes it, or why not.
@@ -891,7 +923,7 @@ impl Machines {
         let mut pause = Duration::ZERO;
         let mut ended_pod = false;
         loop {
-            let listed = match self.hubs.client(&ask.hub) {
+            let listed = match self.hubs.insisting(&ask.hub) {
                 Ok(client) => client.list_rentals("live").await.map_err(|e| hub_refusal(&ask.hub, e)),
                 Err(e) => Err(e),
             };
@@ -921,6 +953,7 @@ impl Machines {
         }
         let run = self.ask_run(ask);
         self.unclaim_run_order(&ask.key);
+        lock(&self.renders).remove(&ask.key);
         if let Some(run) = &run {
             let reason = Reason { code: "rental_stopped".into(), message: message.into(), ..Default::default() };
             self.calcifer.fail(run, reason).map_err(internal)?;
@@ -1034,11 +1067,7 @@ impl Machines {
                 let sku = me.spelled_sku(hub, &sku).await;
                 let gpus = Some(run.spec.gpus).filter(|gpus| *gpus > 0);
                 // Until its machine is named, the run says what it rents.
-                let card = sku.replace(['-', '_'], " ").to_uppercase();
-                me.calcifer.renting(&run.id, match gpus {
-                    Some(n) if n > 1 => format!("renting {n}× {card}"),
-                    _ => format!("renting {card}"),
-                });
+                me.calcifer.renting(&run.id, format!("renting {}", cards(&sku, gpus)));
                 let disk_gb = me.disk_gb(hub, &sku, &run.spec, run.inputs.iter().map(|(_, length)| length).sum()).await;
                 let shape = Shape { gpus, disk_gb, agreed: run.agreed, ..Shape::default() };
                 let asked = me.ask_rent(&key, hub, &sku, shape, Some(run.id.clone()), false);
@@ -1510,7 +1539,8 @@ impl Machines {
     /// Collects every `rental-*.pem` path and `rental_id` currently belonging to a live/booting
     /// rental, pending rent/end ask, in-flight `ask_rent` key mint, or live Hub listing so
     /// pruning never deletes an active key or SSH known_hosts entry. Fails closed (`Err`) if
-    /// `state.db` cannot be read so callers skip pruning rather than deleting live artifacts.
+    /// `state.db` cannot be read so callers skip pruning rather than deleting live artifacts. A rental goes from one to the next as this
+    /// reads (cl-1798): so they're read in that order, the order and the machine it becomes in one step.
     fn protected_rental_artifacts(
         &self,
     ) -> Result<
@@ -1525,7 +1555,8 @@ impl Machines {
         for alias in lock(&self.minting_rental_keys).iter() {
             keys.insert(self.home.rental_key(alias));
         }
-        for row in self.store().machines()? {
+        let (rows, asks) = self.store().machines_and_asks()?;
+        for row in rows {
             if row.state == MachineState::Ended {
                 continue;
             }
@@ -1538,7 +1569,7 @@ impl Machines {
                 ids.insert(id);
             }
         }
-        for ask in self.store().pending_asks()? {
+        for ask in asks {
             if let Some(alias) = ask.machine {
                 keys.insert(self.home.rental_key(&alias));
             }
@@ -1601,6 +1632,8 @@ impl Machines {
     /// every active Hub listed cleanly), also sweeps any orphaned `rental-*.pem` and
     /// `ssh/*.known_hosts` files not referenced by any live rental or pending ask.
     pub(crate) fn prune_ended_rental_artifacts(&self, sweep_orphans: bool) {
+        // Listed before what needs them is read: a key made since is none of these.
+        let files = if sweep_orphans { rental_files(&self.home) } else { vec![] };
         let (protected_keys, protected_ids) = match self.protected_rental_artifacts() {
             Ok(sets) => sets,
             Err(e) => {
@@ -1622,9 +1655,7 @@ impl Machines {
                 remove_ssh_known_hosts_if_unprotected(&self.home, id, &protected_ids);
             }
         }
-        if sweep_orphans {
-            prune_orphan_rental_files(&self.home, &protected_keys, &protected_ids);
-        }
+        prune_orphan_rental_files(&self.home, &files, &protected_keys, &protected_ids);
     }
 
     /// Ends one of this controller's machines: a rental at its Hub (`ending` until the Hub affirms
@@ -1794,7 +1825,7 @@ impl Machines {
         let (mut released, mut noted) = (None::<tokio::time::Instant>, false);
         loop {
             pause = (pause * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
-            let client = match self.hubs.client(&ask.hub) {
+            let client = match self.hubs.insisting(&ask.hub) {
                 Ok(client) => client,
                 Err(e) => return settle(Err(said(&e))),
             };
@@ -1969,7 +2000,10 @@ fn quote_of(quote: &types::RentalQuote) -> Quote {
 /// A Hub's failure as the API answers it, naming the Hub.
 pub(crate) fn hub_refusal(origin: &str, e: ::api::hub::Error) -> Error {
     let mut error = e.refusal(|| login(origin));
-    error.message = format!("{origin}: {}", error.message);
+    // What it says to the person renting, as it says it.
+    if !matches!(error.code.as_str(), "rental.paused" | "rental.sku_paused") {
+        error.message = format!("{origin}: {}", error.message);
+    }
     error
 }
 
@@ -2056,6 +2090,32 @@ fn ready_at(rental: &types::Rental, now: i64) -> Option<i64> {
     })
 }
 
+/// `gpus` cards `sku` as people read them, counted from two on: `RTX A4000`, `2× RTX 4090`.
+pub(crate) fn cards(sku: &str, gpus: Option<u32>) -> String {
+    let count = gpus.filter(|gpus| *gpus > 1).map(|gpus| format!("{gpus}× ")).unwrap_or_default();
+    count + &sku.replace(['-', '_'], " ").to_uppercase()
+}
+
+/// Why its Hub got none of `gpus` cards `sku` for an order, as people read it.
+fn unfilled(why: &str, sku: &str, gpus: Option<u32>) -> String {
+    let card = cards(sku, gpus);
+    if !why.contains(' ') {
+        return "its provider didn't get it started".to_owned();
+    }
+    if why.starts_with("every ") || [" is on sale from any provider", " is on sale now"].iter().any(|none| why.contains(none)) {
+        return format!("no {card} is free anywhere right now");
+    }
+    // `1.000 USD per hour`, as its price was agreed to: `$1.00/h`.
+    let mut said = String::new();
+    let mut rest = why;
+    while let Some((before, after)) = rest.split_once(" USD per hour") {
+        let (words, amount) = before.rsplit_once(' ').unwrap_or(("", before));
+        said += &amount.parse::<f64>().map_or_else(|_| format!("{before} USD per hour"), |usd| format!("{words} ${usd:.2}/h"));
+        rest = after;
+    }
+    (said + rest).replace(&format!("{sku} x{}", gpus.unwrap_or(1)), &card)
+}
+
 /// The Hub has no pod for this order yet: none can be bought now, or it is placing it again.
 fn no_pod_yet(rental: &types::Rental) -> bool {
     rental.state == "pending_acquisition" || rental.boot.as_ref().is_some_and(|boot| boot.state == "replanning")
@@ -2101,7 +2161,7 @@ fn placeholder(machine: &Machine, rental: Option<&types::Rental>, ordered: Optio
     let gpus = (rental.map(|rental| rental.accelerator_count))
         .or_else(|| ordered.and_then(|request| request.accelerator_count))
         .unwrap_or(1);
-    let what = sku.replace(['-', '_'], " ").to_uppercase();
+    let what = cards(&sku, None);
     Some(match gpus {
         2.. => format!("Renting {gpus}× {what}…"),
         _ if what.starts_with(['A', 'E', 'F', 'H', 'I', 'L', 'M', 'N', 'O', 'R', 'S', 'X', '8']) => format!("Renting an {what}…"),
@@ -2132,8 +2192,8 @@ fn endpoint(rental: &types::Rental) -> Option<Endpoint> {
     })
 }
 
-/// A booting rental's phase, for people: a pending one's is why it is not bought yet (`waiting for
-/// capacity: …`), as its Hub says. Between attempts the Hub places the order again: the attempt it
+/// How far a booting rental is, for people (the Hub's own words are `Attempt::phase`): a pending one's is why it is not bought yet
+/// (`waiting for capacity: …`), as its Hub says. Between attempts the Hub places the order again: the attempt it
 /// replaced failed, not the order, so a phase never carries that failure's code (cl-714: a renter's
 /// retry loop read `provider.no_capacity` here as the order's end); `attempt.replaced` keeps it.
 fn boot_phase(rental: &types::Rental) -> Option<String> {
@@ -2143,32 +2203,36 @@ fn boot_phase(rental: &types::Rental) -> Option<String> {
         rental.state == "pending_acquisition" && !d.is_empty() && replaced.is_none_or(|r| r.failure_code != *d)
     });
     if let (Some(boot), Some(replaced)) = (boot, replaced) {
-        let again = match replaced.failure_code == SLOW_LINK {
-            true => format!("moving to a faster host (attempt {})", boot.attempt),
-            false => format!("finding another machine (attempt {})", boot.attempt),
+        let again = match replaced.failure_code.as_str() {
+            SLOW_LINK => format!("moving to a faster host (attempt {})", boot.attempt),
+            // The machine's own word (`Broken::code`), after which its Hub gets another (th-482).
+            "gpus_unusable" | "stuck_in_driver" => "its GPU didn't work, looking for another one".to_owned(),
+            _ => format!("finding another machine (attempt {})", boot.attempt),
         };
         return Some(match pending {
             Some(why) => format!("{again}: {why}"),
             None => again,
         });
     }
-    let words: Vec<&str> = [
-        Some(pending.unwrap_or(rental.state.as_str())),
-        boot.and_then(|b| b.phase.as_deref()),
-        boot.and_then(|b| b.activity.as_deref()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|w| !w.is_empty())
-    .collect();
+    // Its container runs from the phase `host` on: before that it's its provider's to start, image and all.
+    let ours = boot.is_some_and(|b| matches!(b.phase.as_deref(), Some("host" | "runtime")));
+    let (words, pull) = match (pending, rental.state.as_str()) {
+        (Some(why), _) => (why, None),
+        (None, "pending_acquisition") => ("looking for a free one", None),
+        (None, "acquiring" | "booting") if ours => ("Cozy is starting on it", None),
+        (None, "acquiring" | "booting") => match boot.and_then(|b| b.pull.as_ref()).and_then(pull_words) {
+            Some(pull) => ("its provider is loading Cozy:", Some(pull)),
+            None => ("its provider is starting it", None),
+        },
+        (None, state) => (state, None),
+    };
     // A boot that stands still is shown standing, by the Hub's clock: its renter decides.
     let still = boot
         .and_then(|b| Some(ms(&b.observed_at)? - ms(b.last_progress_at.as_deref()?)?))
         .map(|ms| ms / 60_000)
         .filter(|minutes| *minutes > 0)
         .map(|minutes| format!(" (no progress for {minutes}m)"));
-    let pull = boot.and_then(|b| b.pull.as_ref()).and_then(pull_words);
-    (!words.is_empty()).then(|| words.join(": ") + &pull.unwrap_or_default() + &still.unwrap_or_default())
+    (!words.is_empty()).then(|| words.to_owned() + &pull.unwrap_or_default() + &still.unwrap_or_default())
 }
 
 /// The image pull as its Hub measured it, where its provider's log lets it: the bytes of the layers
@@ -2198,6 +2262,7 @@ fn attempt(rental: &types::Rental) -> Option<Attempt> {
     Some(Attempt {
         number: boot.attempt,
         state: boot.state.clone(),
+        phase: Some([boot.phase.as_deref(), boot.activity.as_deref()].into_iter().flatten().filter(|word| !word.is_empty()).collect::<Vec<_>>().join(": ")).filter(|phase| !phase.is_empty()),
         started_at_ms: boot.started_at.as_deref().and_then(ms),
         last_progress_at_ms: boot.last_progress_at.as_deref().and_then(ms),
         observed_at_ms: ms(&boot.observed_at)?,
@@ -2435,31 +2500,26 @@ fn remove_ssh_known_hosts_if_unprotected(
     }
 }
 
-/// Sweeps `home.keys()` for orphaned `rental-*.pem` files and `home.ssh()` for orphaned
-/// `*.known_hosts` files not in the active/pending protected sets.
+/// What is in `home.keys()` and `home.ssh()` now.
+fn rental_files(home: &Home) -> Vec<std::path::PathBuf> {
+    let dirs = [home.keys(), home.ssh()].into_iter().filter_map(|dir| std::fs::read_dir(dir).ok());
+    dirs.flat_map(|entries| entries.flatten()).map(|entry| entry.path()).collect()
+}
+
+/// Deletes those of `files` (`rental_files`) that are a rental's key or its `*.known_hosts`, and in neither of the protected sets.
 fn prune_orphan_rental_files(
     home: &Home,
+    files: &[std::path::PathBuf],
     protected_keys: &std::collections::HashSet<std::path::PathBuf>,
     protected_ids: &std::collections::HashSet<String>,
 ) {
-    if let Ok(entries) = std::fs::read_dir(home.keys()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            remove_rental_key_if_unprotected(home, &path, protected_keys);
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(home.ssh()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if is_ssh_known_hosts_in_ssh_dir(home, &path)
-                && let Some(rental_id) = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.strip_suffix(".known_hosts"))
-                && !protected_ids.contains(rental_id)
-            {
-                let _ = std::fs::remove_file(&path);
-            }
+    for path in files {
+        remove_rental_key_if_unprotected(home, path, protected_keys);
+        if is_ssh_known_hosts_in_ssh_dir(home, path)
+            && let Some(rental_id) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".known_hosts"))
+            && !protected_ids.contains(rental_id)
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -2467,7 +2527,47 @@ fn prune_orphan_rental_files(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use ::api::machine as v1;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The Hub's phases of a boot in plain words, and its own words beside them for whoever looks closer (cl-1799).
+    #[test]
+    fn how_far_a_rental_is_is_said_in_words() {
+        let said = |state: &str, phase: &str, activity: Option<&str>, pull: bool| {
+            let pull = pull.then(|| types::RentalPull { observable: true, download_bytes: 1_000_000_000, download_total_bytes: 3_000_000_000, layers_complete: 2, layers_observed: 9, ..Default::default() });
+            let boot = types::RentalBoot { attempt: 1, state: "booting".into(), phase: Some(phase.into()), activity: activity.map(Into::into), observed_at: "2026-12-28T01:13:00Z".into(), pull, ..Default::default() };
+            let rental = types::Rental { state: state.into(), boot: Some(boot), ..Default::default() };
+            (boot_phase(&rental).unwrap(), attempt(&rental).unwrap().phase.unwrap())
+        };
+        assert_eq!(said("booting", "container", None, false), ("its provider is starting it".into(), "container".into()));
+        assert_eq!(said("booting", "container", None, true).0, "its provider is loading Cozy: 1GB of 3GB, 2 of 9 layers");
+        assert_eq!(said("booting", "host", None, true), ("Cozy is starting on it".into(), "host".into()));
+        assert_eq!(said("booting", "runtime", Some("machine: rc-autoupdate"), false), ("Cozy is starting on it".into(), "runtime: machine: rc-autoupdate".into()));
+    }
+
+    /// th-482: the Hub replaces a machine that can't open its GPUs, and the person reads one sentence for it.
+    #[test]
+    fn a_rental_replaced_for_its_gpu_says_so() {
+        let replaced = |code: &str, detail: Option<&str>| {
+            boot_phase(&types::Rental {
+                state: "pending_acquisition".into(),
+                detail: detail.map(Into::into),
+                boot: Some(types::RentalBoot {
+                    attempt: 2,
+                    state: "replanning".into(),
+                    replanned_from: Some(types::ReplannedBoot { attempt: 1, failure_code: code.into(), ..Default::default() }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        for code in ["gpus_unusable", "stuck_in_driver"] {
+            assert_eq!(replaced(code, None), "its GPU didn't work, looking for another one");
+        }
+        assert_eq!(replaced("gpus_unusable", Some("1 taken")), "its GPU didn't work, looking for another one: 1 taken");
+        assert_eq!(replaced("provider_boot_error", None), "finding another machine (attempt 2)");
+    }
 
     #[test]
     fn rental_ssh_key_enforces_dev_mode_auto_attaches_default_pub_and_honors_explicit_override() {
@@ -2709,7 +2809,7 @@ pub(crate) mod tests {
 
         let protected_keys = std::collections::HashSet::from([active_key.clone()]);
         let protected_ids = std::collections::HashSet::from(["rental-live-1".to_owned()]);
-        prune_orphan_rental_files(&home, &protected_keys, &protected_ids);
+        prune_orphan_rental_files(&home, &rental_files(&home), &protected_keys, &protected_ids);
 
         // Protected identity & active rental files survive.
         for path in [
@@ -2820,6 +2920,79 @@ pub(crate) mod tests {
         calcifer.close();
     }
 
+    /// cl-1798: Cozy clears away the keys that nothing needs whenever machines are listed, also just as an order is made and becomes a
+    /// machine. That one keeps its key, or nothing could ever be sent to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rental_keeps_its_key_as_its_order_becomes_a_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        std::fs::create_dir_all(home.keys()).unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), dir.path(), &api::config::Config::default(), false);
+        let aliases: Vec<String> = (0..200).map(|n| format!("rent-{n:08x}")).collect();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| while !done.load(Ordering::Acquire) { machines.prune_ended_rental_artifacts(true); });
+            for alias in &aliases {
+                // As `ask_rent` and `settle_placed_rental` do it.
+                lock(&machines.minting_rental_keys).insert(alias.clone());
+                std::fs::write(home.rental_key(alias), b"its key").unwrap();
+                let ask = Ask {
+                    key: format!("order-{alias}"), kind: AskKind::Rent, hub: "https://tensorhub.com".into(), digest: alias.clone(), body: vec![],
+                    machine: Some(alias.clone()), run: None, state: AskState::Pending, reason: None,
+                };
+                calcifer.store().begin_ask(&ask).unwrap();
+                lock(&machines.minting_rental_keys).remove(alias);
+                let row = MachineRow {
+                    name: alias.clone(), kind: MachineKind::Rental, trust: crate::store::Trust::Own, hub: ask.hub.clone(), rental_id: Some(format!("pr-{alias}")),
+                    endpoint: None, key: home.rental_key(alias), state: MachineState::Booting, served: false, reason: None, tier: None,
+                };
+                calcifer.store().settle_ask(&ask.key, Ok(Some(&row))).unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+        let lost: Vec<_> = aliases.iter().filter(|alias| !home.rental_key(alias).exists()).collect();
+        assert!(lost.is_empty(), "{} of {} have no key: {lost:?}", lost.len(), aliases.len());
+        machines.close();
+        calcifer.close();
+    }
+
+    /// The Hub lists what this account may rent, so it has to know who asks; and what it says when nothing is, is said (cl-1120).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_list_is_asked_as_who_is_signed_in_and_says_when_rentals_are_paused() {
+        use axum::{Json, Router, http::{HeaderMap, StatusCode}, routing::get};
+        let answer = |headers: HeaderMap| async move {
+            match headers.get("authorization").and_then(|value| value.to_str().ok()) {
+                Some(bearer) if bearer.eq_ignore_ascii_case("bearer test") => {
+                    let paused = serde_json::json!({"error": {"code": "rental.paused", "message": "Rentals are unavailable for the moment."}});
+                    (StatusCode::CONFLICT, Json(paused))
+                }
+                _ => (StatusCode::OK, Json(serde_json::json!([]))),
+            }
+        };
+        let app = Router::new().route("/v1/rental-skus", get(answer)).route("/v1/rental-skus/{name}", get(answer));
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let hub_gone = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() }).abort_handle();
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub.clone(), ..Default::default() };
+        let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        for refused in [machines.rental_skus(hub.as_str()).await.err(), machines.admit_sku(hub.as_str(), "rtx-4090", 1).await.err()] {
+            let refused = refused.expect("rentals are paused");
+            assert_eq!(refused.message, "Rentals are unavailable for the moment.");
+            // Final: an order answered so isn't asked again until the Hub takes it.
+            assert_ne!(refused.kind, Kind::Unavailable, "{refused:?}");
+        }
+        hub_gone.abort();
+        machines.close();
+        calcifer.close();
+    }
+
     /// A rent asked again while its Hub hasn't answered the first is that one order, unless that one agreed to a higher price than this one
     /// does: then nothing is joined, and nothing more is ordered (cl-1721).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2856,6 +3029,18 @@ pub(crate) mod tests {
         hub_gone.abort();
         machines.close();
         calcifer.close();
+    }
+
+    #[test]
+    fn why_an_order_found_nothing_is_said_in_words() {
+        let said = |why: &str, gpus| unfilled(why, "rtx-4090", gpus);
+        assert_eq!(said("no rtx-4090 x1 is on sale from any provider", None), "no RTX 4090 is free anywhere right now");
+        assert_eq!(said("every rtx-4090 x2 on sale was tried for this order: 1 had no capacity twice", Some(2)), "no 2× RTX 4090 is free anywhere right now");
+        assert_eq!(
+            said("no rtx-4090 x1 is on sale at the 1.000 USD per hour agreed; the cheapest that fits costs 1.250 USD per hour", Some(1)),
+            "no RTX 4090 is on sale at the $1.00/h agreed; the cheapest that fits costs $1.25/h"
+        );
+        assert_eq!(said("boot_idle", None), "its provider didn't get it started");
     }
 
     /// The projects are looked through before the first answer: only for a project's order, and only until it's found (cl-1549).

@@ -13,7 +13,7 @@ import { FocusFrame } from "../FocusFrame"
 import { useAssetVersions } from "../useAssetVersions"
 import { nameKey } from "../names"
 import type { FocusReferenceItem } from "../referenceColumn"
-import { newTakeId, shownOf, takeScope, valueIn, viewedFailedVersion, watched } from "../shown"
+import { failureInView, newTakeId, shownOf, takeScope, valueIn, watched } from "../shown"
 import { projectNodeTakes } from "../takeOrder"
 import { editLook, importRaws, removeRaw, update } from "./edit"
 import { characterReferences, rawTargetNames } from "./references"
@@ -165,7 +165,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const current = take && selected === take
   const caption = (current && look.description !== undefined ? look.description : take?.description) ?? ""
   const invalidCaption = /[<>\[\]]/.test(caption)
-  const failedTake = viewedFailedVersion(view)
+  const failedTake = failureInView(view, Boolean(take))
   const watch = watched(view)
   const watchingPending = Boolean(watch && watch.number === undefined)
   const waiting = Boolean(view.ui.waiting)
@@ -247,7 +247,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
 
         {failedTake && !draft && !watchingPending && view.asset ? (
           <>
-            <FailedTakePanel name={name} asset={view.asset} version={failedTake} onEditDraft={() => setDraft(true)} />
+            <FailedTakePanel name={name} asset={view.asset} version={failedTake} onEditDraft={() => setDraft(true)} editLabel={isBase ? "Change photos" : undefined} />
             <Status name={name} view={view} />
           </>
         ) : take && !draft && !watchingPending ? (

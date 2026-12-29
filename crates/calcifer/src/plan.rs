@@ -9,7 +9,8 @@ use api::{calcifer::On, machine as v1};
 
 use crate::placement::{Offer, Picture};
 
-/// The nearest jobs not yet sent that a plan places; the rest wait for a later one.
+/// The nearest jobs that a plan places of those alike in their machines, their priority and whether they're ready; the rest wait for a
+/// later one.
 pub(crate) const PLANNED: usize = 64;
 /// The most machine quotes one plan makes.
 const QUOTES: usize = 4096;

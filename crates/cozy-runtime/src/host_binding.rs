@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use cozy_plugin_spec::ImageFormat;
+use executor_api::StagedInputError;
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::author::{ChildDispatcher, ChildWaitPermit};
@@ -17,7 +19,6 @@ use strassen::{Error, Result};
 use strassen_model::LazyResource;
 use tensorfs::store::{Checkpoint, ObjectFetcher};
 
-use crate::media_io::{ImageFormat, StagedInputError};
 use crate::plugin_host::TeBinding;
 use crate::server::{GeneratedImage, OutputSchema};
 
@@ -92,6 +93,30 @@ pub fn strip_unconsumed_host_fields(payload: &Value, consumed_fields: &[&str]) -
 // ============================================================================
 // Binding, LoadCtx, RunCtx, Policies, and Outputs
 // ============================================================================
+
+/// Semantic role of a prompt-referenced image (`<name>` = `Reference`, `<edit:name>` = `Edit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferenceRole {
+    #[default]
+    Reference,
+    Edit,
+}
+
+impl ReferenceRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Edit => "edit",
+        }
+    }
+}
+
+/// A picture as it reached the model: the digest of the bytes decoded and its role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundReference {
+    pub digest: String,
+    pub role: ReferenceRole,
+}
 
 /// Semantic residency and hot-swap role of a bound checkpoint slot (`cl-1499`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,6 +209,7 @@ pub struct AppBinding<'a> {
     pub invoke_unbound: &'a BTreeMap<String, (String, String)>,
     pub store_root: Option<&'a Path>,
     pub invoke_sources: &'a BTreeMap<String, String>,
+    pub invoke_strengths: &'a BTreeMap<String, f64>,
     pub invoke_store: Option<&'a Path>,
     pub object_fetcher: Option<Arc<dyn ObjectFetcher>>,
 }
@@ -555,7 +581,7 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
-    /// A typed output record with top-level image fields and ordinary JSON metadata.
+    /// A typed output record with top-level image fields, lists of them too (`frames[2]`), and ordinary JSON metadata.
     NamedImages {
         images: Vec<(String, strassen_model::EmittedImage)>,
         document: Value,
@@ -578,7 +604,7 @@ pub enum AppOutputs {
         height: u32,
         seed: u64,
         /// Each picture the model read, in its order (`result.references`).
-        references: Vec<crate::media_io::BoundReference>,
+        references: Vec<BoundReference>,
         /// The model's own request fields as the run used them (`steps`, `guidance`), and what else it says of the run.
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
@@ -724,6 +750,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };
@@ -767,6 +794,7 @@ mod tests {
                 invoke_unbound: &empty_unbound,
                 store_root: None,
                 invoke_sources: &empty_sources,
+                invoke_strengths: &BTreeMap::new(),
                 invoke_store: None,
                 object_fetcher: None,
             };
@@ -855,6 +883,7 @@ mod tests {
 
         let empty_sources = BTreeMap::new();
         let empty_unbound = BTreeMap::new();
+        let empty_strengths = BTreeMap::new();
         let make_binding = |slots: Vec<(&'static str, Arc<Checkpoint>)>,
                             unbound: BTreeSet<String>| AppBinding {
             family: "minimax-h3-image",
@@ -869,6 +898,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &empty_strengths,
             invoke_store: None,
             object_fetcher: None,
         };

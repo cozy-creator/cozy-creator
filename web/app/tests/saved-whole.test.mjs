@@ -8,10 +8,11 @@ globalThis.window = globalThis.document = { visibilityState: "visible", addEvent
 for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
 for (const kind of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, kind, { value: { getItem: () => null, setItem() {}, removeItem() {} }, configurable: true })
 
-let vite, CanvasStore, edits, mergeValue, editLook, removeRaw, update
+let vite, CanvasStore, saveKey, edits, mergeValue, editLook, removeRaw, update
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
+  ;({ saveKey } = await vite.ssrLoadModule("/src/api/client.ts"))
   ;({ edits, mergeValue } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ editLook, removeRaw, update } = await vite.ssrLoadModule("/src/canvas/character/edit.ts"))
 })
@@ -80,14 +81,6 @@ const page = (name, kind, fields) => {
   const news = (heads, fields) => store.applyState({ id: "p", name: "p", assets: [row(heads, fields)], queue: [], entities: [], heads: ["h1"], headsOf: { [name]: [heads] }, seq: 1, seqOf: { [name]: ++revision } })
   return { store, queue, sent, news }
 }
-
-it("saves what a chat may call like any other field", async () => {
-  const { store, queue, sent } = page("chat", "text", { tools: { functions: [{ name: "own" }] } })
-  store.giveFunctions("chat", ["look"])
-  queue.shift().send(undefined, { action: "one" })
-  await tick()
-  assert.deepEqual(sent[0].body, { fields: { tools: { functions: ["look", { name: "own" }] } }, made_on: { tools: ["h1"] } })
-})
 
 it("says what a photo was taken out of, and saves the next one onto what came of the first", async () => {
   const { store, queue, sent } = page("hero", "image", { character: hero("<n1>", "<n2>", "<n3>") })
@@ -176,15 +169,30 @@ it("sends all that's typed in a field that was taken out meanwhile", async () =>
   }
 })
 
-it("leaves the newest standing as the page goes with a save on its way", async () => {
+it("leaves the newest standing as the page goes with a save on its way, and names that save", async () => {
   const { store, queue, sent } = page("hero", "image", { character: hero("<n1>"), aspect_ratio: "1:1" })
   void store.setFields("hero", { character: hero("<n1>", "<hat>"), aspect_ratio: "16:9" })
-  queue.shift().send(undefined, { action: "one" })
+  queue.shift().send(undefined, "one")
   await tick()
   assert.deepEqual(sent[0].body.made_on, { character: ["h1"], aspect_ratio: ["h1"] })
   void store.setFields("hero", { character: hero("<n1>"), aspect_ratio: "1:1" })
   store.leaving()
-  assert.deepEqual(sent.at(-1).body, { fields: { character: hero("<n1>"), aspect_ratio: "1:1" } })
+  const { after, ...body } = sent.at(-1).body
+  assert.deepEqual(body, { fields: { character: hero("<n1>"), aspect_ratio: "1:1" }, made_on: { character: ["h1"], aspect_ratio: ["h1"] } })
+  assert.deepEqual([after.key, after.fields], [saveKey("p", "hero", sent[0].body, "one"), sent[0].body.fields])
+})
+
+it("sends all of a list too long to be said twice as the page goes", async () => {
+  const many = (...more) => hero(...Array.from({ length: 700 }, (_, at) => `<photo_number_${at}_of_a_long_list>`), ...more)
+  const { store, queue, sent } = page("hero", "image", { character: many() })
+  void store.setFields("hero", { character: many("<hat>") })
+  queue.shift().send(undefined, "one")
+  await tick()
+  void store.setFields("hero", { character: many("<hat>", "<coat>") })
+  store.leaving()
+  assert.deepEqual(sent.at(-1).body, { fields: { character: many("<hat>", "<coat>") } })
+  // The tab keeps the same for a reload, or it would count as another save.
+  assert.deepEqual([...store.lastWords.values()][0].body, sent.at(-1).body)
 })
 
 it("saves by the heads read last, though the box says the same as before", async () => {

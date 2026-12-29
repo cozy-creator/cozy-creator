@@ -1,6 +1,7 @@
 //! Narrow `cr-434` / `cr-444` model-author prelude (`strassen::prelude`).
 //!
-//! Ordinary model packages import `use strassen::prelude::*;` and NEVER touch `Engine`,
+//! Ordinary model packages import `use strassen::prelude::*;` (LLM / VLM packages additionally
+//! import `use strassen::llm::prelude::*;`) and NEVER touch `Engine`,
 //! `CudaExecBackend`, `PlanLadder`, `HardwareBudget`, `DispatchToken`, `SessionRequestHost`,
 //! `with_request`, `ArtifactStore`, or raw CUDA/VMM internals.
 //!
@@ -178,8 +179,8 @@
 //!     seq.len()
 //! }
 //! ```
-
-//! 13. `unrepresentable_fallback_record_rejected` — plain `#[derive(Serialize, Deserialize)]`
+//!
+//! 19. `unrepresentable_fallback_record_rejected` — plain `#[derive(Serialize, Deserialize)]`
 //! structs without `ModelInputs` or `WireSchema` fail at compile time (`Codex #5423` item 1):
 //! ```compile_fail
 //! use strassen::prelude::*;
@@ -198,8 +199,9 @@ pub use cozy_inputs_derive::{
     entrypoint,
 };
 
+pub use crate::adapter::{InferenceProfile, ModelWorkload};
 pub use crate::author::child::{
-    CancelToken, Child, ChildByteGrant, ChildEvent, ChildEvents, Children, Operation,
+    CancelToken, Child, ChildEvent, ChildEvents, Children, Operation,
 };
 pub use crate::author::facade::{
     AttentionPolicyRequest, Bindings, Conditioning, Distributed, DistributedPlan, DistributedRun,
@@ -208,42 +210,33 @@ pub use crate::author::facade::{
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::kv_cache::{
-    KvCache, KvCacheConfig, KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
     KvStorageDType, KvTier,
 };
-pub use crate::author::llm::{
-    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
-    DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
-    GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec, InPlaceCursor, Kv,
-    KvRows, KvView, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout,
-    MediaLayoutFn, MediaModel, MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan,
-    MediaTransform, Part, PatchGrid, Patches, Penalties, Pos, PromptBuilder, Reasoning, Sampling,
-    RoundCostFn, Session, SlotFacts, SourceRange, StopReason, Stream, TextDelta, ThinkingCutoffFn, Tokens, Toks,
-    Turn, Usage, UserPart,
-};
-pub use crate::author::{CallForm, Function, ToolChoice, Tools};
+pub use crate::author::llm::{Media, Tokens};
 pub use crate::author::media::{
-    AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
-    EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat, Image,
-    ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec, Prompt,
-    RationalFps, SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo,
-    VideoReader, VideoSpec, VideoWriter,
+    Artifact, Audio, Bounded, EncodedVideoOutput, HostImage, HostMedia, HostPixelFormat, Image,
+    ImageChannels, ImageCodec, ImageEncode, Images, PixelRange, RationalFps, SidecarArtifactSpec,
+    Video, VideoSpec,
 };
 pub use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
 pub use crate::author::needs::{
-    AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
+    AdapterSet, AdapterUse, Loras, Needs, SlotConfig, TokenizeOpts,
 };
-pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, PausedState, Value, WeightSlot};
+pub use crate::author::net::{
+    AuthorError, AuthorResult, Before, BiasMode, CausalConv3d, Index, PausedState, PreNorm, Value,
+    WeightSlot,
+};
 pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use crate::author::ops::{
     Approx, Attn, Bias, Buckets, Causal, DenseAttention, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
-    SeqLayout, SeqSegSpec, TimeEmbed, TimeEmbedOrder,
+    SeqLayout, TimeEmbed,
 };
-pub use crate::author::pending::{Pending, PendingFuture};
+pub use crate::author::pending::Pending;
 pub use crate::author::registry::{
-    MediaRoleSpec, OperationDescriptor, OperationOutputKind, WireSchema,
+    OperationDescriptor, OperationOutputKind, WireSchema,
 };
-pub use crate::author::rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
+pub use crate::author::rope::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
 pub use crate::author::sampler::{
     Branches, Grid, Guidance, Guided, Interval, Prediction, PredictionKind, Preds, Sampler,
     SamplerKind, SigmaSpace, Step, StepInfo, Truncation,
@@ -253,22 +246,19 @@ pub use crate::author::text::{
     TextMeta, TokenKind,
 };
 pub use crate::author::tile::{
-    Blend, Region, Tile, TilePlan, TilePolicy, Window,
+    Region, Tile, TilePlan, Window,
 };
 pub use crate::exec::graph::{
-    DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,
-    TensorDesc, WeightEncoding,
+    AccumulationMask, DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq,
+    Router, RouterScore, TensorDesc, WeightEncoding,
 };
+pub use crate::models::DenoiseGeometry;
 pub use crate::tokenizer::Tokenizer;
-pub use crate::toolkit::diffusion::pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, PcrgRgbVideoGuide, prune_static_video_tokens,
-    prune_static_video_tokens_2d, prune_static_video_tokens_2d_with_rgb_guide,
-};
 pub use crate::toolkit::diffusion::spatial_prune::{
-    CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
-    validate_compressed_ref_coords,
+    CompressedRefCoords, SpatialRefPruneConfig, SpatialRefPruneStats, SpatialRgbGuide,
+    compress_spatial_ref_tokens_with_rgb_guide, validate_compressed_ref_coords,
 };
+pub use crate::toolkit::diffusion::{ClipGrid, KeptTokens, cut_white_margins, thin_clip, thin_clip_range};
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).
 pub type Result<T> = AuthorResult<T>;

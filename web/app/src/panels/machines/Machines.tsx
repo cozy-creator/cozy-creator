@@ -15,7 +15,7 @@ import { GpuStrip } from "./GpuGauges"
 import { Rent } from "./Rent"
 import { Checks, RenderCheck, Spec, useRenderMachines } from "./RenderHere"
 import { byRelation, clientFrom, clientFunction, clientWords, speculativeOf, speculativeSummary } from "./activity"
-import { endsWords, holdWords, stableName } from "./words"
+import { endingWords, endsWords, holdWords, stableName } from "./words"
 
 /** Its GPUs' gauges while it's up (cl-1191). */
 function MachineGpus({ machine }: { machine: Machine }) {
@@ -60,8 +60,7 @@ function MachineRow({ machine, now, here, tabbed, project }: { machine: Machine;
         </small>
       )}
       {machine.end_failed && <small className="under warn">Didn't shut down and may still cost money: {machine.end_failed}</small>}
-      {machine.end_unconfirmed && <small className="under warn">The Hub hasn't confirmed it has ended: {machine.end_unconfirmed}</small>}
-      {machine.state === "ending" && !machine.end_unconfirmed && <small className="under warn">{machine.ending ? `Ending once this finishes: ${machine.ending}` : "Costs money until the Hub confirms it has ended"}</small>}
+      {(machine.state === "ending" || machine.end_unconfirmed) && <small className="under warn">{endingWords(machine)}</small>}
       <Checks machine={machine}>
         <Link className="more" to={to(`machines/${encodeURIComponent(stableName(machine))}`)}>
           Details

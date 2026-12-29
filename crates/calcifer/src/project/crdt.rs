@@ -11,14 +11,14 @@ use api::{builtins, calcifer::tool::{FieldType, ToolField}, error::{Error, Kind}
 use automerge::{
     ActorId, AutoCommit, ChangeHash, ObjId, ObjType, PatchAction, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
 };
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::packages_store::PackagesStore;
 use super::{
     character::{from_the_document, in_the_document, listed, paired, unpaired},
-    db::{CardRow, OpRow, Stored},
+    db::{CardRow, DirectorTurnRow, OpRow, Stored},
     edits::{Merged, alone, edits, merged},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
@@ -28,6 +28,8 @@ use super::{
 
 #[path = "two_texts.rs"]
 mod two_texts;
+#[path = "two_tools.rs"]
+mod two_tools;
 pub(super) use two_texts::{Lost, with_lost};
 
 pub(super) const FORMAT: i64 = 1;
@@ -77,7 +79,7 @@ enum Group {
 }
 
 fn record_namespace(key: &str) -> bool {
-    matches!(key, "boxes" | "assets" | "files" | "canvas" | "history" | "runs")
+    matches!(key, "boxes" | "assets" | "files" | "canvas" | "history" | "runs" | "director_chat")
 }
 
 impl Group {
@@ -548,6 +550,7 @@ impl Document {
                 for (version, is_discarded) in asset
                     .versions
                     .iter()
+                    .chain(&asset.films)
                     .map(|v| (v, false))
                     .chain(asset.discarded.iter().map(|v| (v, true)))
                 {
@@ -672,7 +675,7 @@ impl Document {
             }
             let Some(number) = fields[SELECTED_VERSION].as_u64() else { continue };
             let Some(pin) = fields["approved"].as_str().filter(|p| !p.is_empty()) else { continue };
-            let matching: Vec<_> = asset.on_record()
+            let matching: Vec<_> = asset.own_takes()
                 .filter(|v| v.main().is_some_and(|sha| folder::hex_of(sha).starts_with(pin)))
                 .collect();
             let Some(take) = matching.first() else { continue };
@@ -718,6 +721,112 @@ impl Document {
     pub(super) fn update_stored(&mut self, before: &Stored, after: &Stored, ops: &[OpRow]) -> Result<(), Error> {
         let projection = changed_projection(before, after, ops, &self.projection, self.identity());
         self.update_projection(projection)
+    }
+
+    /// `rows` into the document as they stand here: a Cozy before cl-1873 had two rows of one box, and wrote the emptied one over what the box has. That one
+    /// gave the box's numbers anew, so where a take here has the number of one gone for good, the gone one gets another: `<box.1>` stays what it is. And
+    /// each take gets its own time, if that's before the save that wrote it as gone.
+    pub(super) fn mend_rows(&mut self, rows: &BTreeMap<String, Asset>, files: &BTreeMap<String, File>) -> Result<(), Error> {
+        // From before it had any: all of its rows go in as they stand.
+        if !self.has_assets_namespace() {
+            return Ok(());
+        }
+        let mut next = (*self.projection).clone();
+        let assets = records_mut(&mut next, "assets");
+        for (key, held) in rows {
+            let has = |number: u64| held.on_record().any(|take| u64::from(take.number) == number);
+            let mut was = assets.get(&held.id).map(|row| (**row).clone());
+            if let Some(versions) = was.as_mut().and_then(|row| row.get_mut("versions")?.as_object_mut()) {
+                let number = |version: &Value| version["original_number"].as_u64().unwrap_or(0);
+                let mut last = versions.values().map(number).max().unwrap_or(0).max(held.last_number().into());
+                for (id, version) in versions.iter_mut() {
+                    match held.on_record().find(|take| take.id == *id) {
+                        Some(take) => version["created_at_ms"] = json!(version["created_at_ms"].as_i64().into_iter().chain(take.created_at_ms).min()),
+                        None if has(number(version)) => {
+                            last += 1;
+                            version["original_number"] = json!(last);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let row = asset_doc_value(key, held, files, was.as_ref());
+            assets.insert(held.id.clone(), Arc::new(row));
+        }
+        self.update_projection(next)
+    }
+
+    /// Mirror node-scoped Director Chat turns under `ROOT["director_chat"][box_id]` (`cl-1846`).
+    pub(super) fn update_director_turns(
+        &mut self,
+        upserts: &[DirectorTurnRow],
+        gone_boxes: &[String],
+        gone_ids: &[(String, String)],
+    ) -> Result<(), Error> {
+        let mut next = (*self.projection).clone();
+        let threads = records_mut(&mut next, "director_chat");
+        for box_id in gone_boxes {
+            if let Some(entry) = threads.get_mut(box_id) {
+                let row = Arc::make_mut(entry);
+                row["present"] = Value::Bool(false);
+                row["turns"] = json!({});
+            }
+        }
+        for (box_id, turn_id) in gone_ids {
+            if let Some(entry) = threads.get_mut(box_id)
+                && let Some(turns) = Arc::make_mut(entry).get_mut("turns").and_then(Value::as_object_mut)
+                && let Some(turn_val) = turns.get_mut(turn_id)
+            {
+                turn_val["present"] = Value::Bool(false);
+            }
+        }
+        for turn in upserts {
+            let entry = threads
+                .entry(turn.box_id.clone())
+                .or_insert_with(|| Arc::new(json!({ "present": true, "turns": {} })));
+            let obj = Arc::make_mut(entry);
+            obj["present"] = Value::Bool(true);
+            if !obj.get("turns").is_some_and(Value::is_object) {
+                obj["turns"] = json!({});
+            }
+            if let Some(turns) = obj.get_mut("turns").and_then(Value::as_object_mut) {
+                turns.insert(
+                    turn.turn_id.clone(),
+                    json!({
+                        "present": true,
+                        "ord": turn.ord,
+                        "after_id": turn.after_id,
+                        "record": turn.record,
+                    }),
+                );
+            }
+        }
+        self.update_projection(next)
+    }
+
+    /// Project all live Director Chat turns from `ROOT["director_chat"]`, ordered by `(box_id, ord, turn_id)`.
+    pub(super) fn director_turns(&self) -> Result<Vec<DirectorTurnRow>, Error> {
+        let mut out = Vec::new();
+        for (box_id, thread) in record_entries(&self.projection, "director_chat").filter(|(_, row)| present(row)) {
+            let Some(turns) = thread.get("turns").and_then(Value::as_object) else { continue };
+            for (turn_id, entry) in turns {
+                if !present(entry) {
+                    continue;
+                }
+                let Some(record) = entry.get("record").and_then(Value::as_str) else { continue };
+                let ord = entry.get("ord").and_then(Value::as_i64).unwrap_or(0);
+                let after_id = entry.get("after_id").and_then(Value::as_str).map(str::to_owned);
+                out.push(DirectorTurnRow {
+                    box_id: box_id.clone(),
+                    turn_id: turn_id.clone(),
+                    ord,
+                    after_id,
+                    record: record.to_owned(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.box_id.cmp(&b.box_id).then(a.ord.cmp(&b.ord)).then(a.turn_id.cmp(&b.turn_id)));
+        Ok(out)
     }
 
     fn update_projection(&mut self, projection: Projection) -> Result<(), Error> {
@@ -833,7 +942,7 @@ impl Document {
         let lost = self.lost().into_iter().filter_map(|Lost { id, field, text, .. }| {
             Some(format!("Two texts were written for `{field}` of {} at once. One stands, and the other was: {text} (This goes once it's changed.)", names.get(&id)?))
         });
-        beside.iter().filter_map(|held| self.told(held)).chain(lost).filter(|said| told.insert(said.clone())).collect()
+        beside.iter().filter_map(|held| self.told(held)).chain(lost).chain(self.apart_told(&names)).filter(|said| told.insert(said.clone())).collect()
     }
 
     /// Only what a person set, and can set again: a box's field or name. Not of a box that is gone.
@@ -851,13 +960,13 @@ impl Document {
         }
     }
 
-    /// The files (`sha256:…`) that only takes gone for good had, once `chunks` are merged in. A copy's log and other computers may still
-    /// name them.
+    /// The files (`sha256:…`) that only what's gone for good had, once `chunks` are merged in: takes, and boxes that named them themselves. A copy's log
+    /// and other computers may still name them.
     pub(super) fn purged_files(&self, chunks: &[Vec<u8>]) -> Result<BTreeSet<String>, Error> {
         let mut merged = self.clone();
         merged.merge_incremental(chunks)?;
-        let (mut purged, mut used) = (BTreeSet::new(), String::new());
-        for (key, group) in merged.projection.iter().filter(|(key, _)| key.as_str() != "history") {
+        let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), String::new());
+        for (key, group) in merged.projection.iter().filter(|(key, _)| !matches!(key.as_str(), "history" | "director_chat")) {
             let records = match group {
                 Group::Records(records) => records,
                 Group::Value(value) => {
@@ -867,9 +976,10 @@ impl Document {
             };
             for record in records.values() {
                 if present(record) {
-                    let own = record.as_object().into_iter().flatten().filter(|(field, _)| key != "assets" || *field != "versions");
+                    let own = record.as_object().into_iter().flatten().filter(|(field, _)| key != "assets" || !matches!(field.as_str(), "versions" | PURGED_MEDIA));
                     own.for_each(|(_, value)| used.push_str(&value.to_string()));
                 }
+                if key == "assets" { media.extend(files_in(record, PURGED_MEDIA)); }
                 for version in object(record, "versions").filter(|_| key == "assets").into_iter().flat_map(Map::values) {
                     match version["purged"].as_bool() {
                         Some(true) => {
@@ -883,11 +993,35 @@ impl Document {
         }
         // By their hash's prefix, as a box's `approved` has no more of it.
         let wide = super::folder::PREFIX;
-        let prefixes: BTreeSet<&str> = purged.iter().map(|file| super::folder::prefix_of(file)).collect();
+        let prefixes: BTreeSet<String> = purged.iter().chain(&media).map(|file| super::folder::prefix_of(file).to_owned()).collect();
         let hex = used.split(|c: char| !c.is_ascii_hexdigit()).flat_map(|run| (wide..=run.len()).map(|end| &run[end - wide..end]));
-        let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(at)).collect();
+        let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(*at)).collect();
         purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
+        media.retain(|file| !named.contains(super::folder::prefix_of(file)));
+        if !media.is_empty() {
+            purged.extend(merged.unnamed_by_edits(media)?);
+        }
         Ok(purged)
+    }
+
+    /// Those of `files` that no edit names, but for the edits of boxes gone for good: Undo in any other puts such a file back. None while one can't be read.
+    fn unnamed_by_edits(&self, mut files: BTreeSet<String>) -> Result<BTreeSet<String>, Error> {
+        let there = |id: &str| root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(id)).is_some_and(|row| present(row));
+        let emptied = |row: &Value| !row["deleted_ms"].is_null() && row["held"].is_null() && files_in(row, "held_media").is_empty()
+            && object(row, "versions").is_none_or(|versions| versions.values().all(|version| version["purged"].as_bool().unwrap_or(false)));
+        let gone: Vec<(String, String)> = record_entries(&self.projection, "assets").filter(|(id, row)| !there(id) && (!present(row) || emptied(row))).map(|(id, row)| (id.clone(), text(row, "name"))).collect();
+        let rows = ops_in(&self.projection)?;
+        let whole = rows.len() == record_entries(&self.projection, "history").filter(|(_, row)| present(row)).count();
+        match super::history::named_in(rows, &written_of(&self.projection), &gone).filter(|_| whole) {
+            Some(named) => files.retain(|file| !named.has(file)),
+            None => files.clear(),
+        }
+        Ok(files)
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_in(&self, namespace: &str, id: &str) -> Option<Value> {
+        root_records(&self.projection, namespace)?.get(id).map(|record| (**record).clone())
     }
 
     /// The name and the fields of box `id`, also of one that is deleted.
@@ -906,12 +1040,17 @@ impl Document {
 
     pub(super) fn set_identity(&mut self, id: &str, name: &str) -> Result<(), Error> {
         let mut projection = (*self.projection).clone();
-        set_value(&mut projection, "identity", json!({ "id": id, "name": name }));
+        set_named(&mut projection, id, name);
         self.update_projection(projection)
     }
 
     pub(super) fn ops(&self) -> Result<Vec<OpRow>, Error> {
         ops_in(&self.projection)
+    }
+
+    /// Whether [`Self::ops`] leaves out a row of the history that only a newer Cozy can read.
+    pub(super) fn ops_unread(&self) -> bool {
+        record_entries(&self.projection, "history").any(|(_, record)| present(record) && decode::<OpRow>(&record["record"]).is_err())
     }
 
     /// The heads `rev` (`api::calcifer::node::rev_of`) stands for: these, or those right after one change of its history.
@@ -937,12 +1076,16 @@ impl Document {
         Ok(written_of(&project(&then, &mut found)?))
     }
 
+    pub(super) fn written(&self) -> Written {
+        written_of(&self.projection)
+    }
+
     pub(super) fn into_stored(self) -> Result<Stored, Error> {
         let written = written_of(&self.projection);
         let mut canvas = BTreeMap::new();
         for (_, record) in record_entries(&self.projection, "canvas").filter(|(_, record)| present(record)) {
-            let row: CardRow = decode(&record["record"])?;
-            canvas.insert(text(record, "key"), row);
+            // Without a place that this Cozy can read, it's laid out as a new one is.
+            canvas.extend(decode::<CardRow>(&record["record"]).ok().map(|row| (text(record, "key"), row)));
         }
         Ok(Stored {
             written: Arc::new(written),
@@ -1102,7 +1245,7 @@ fn settled(merged: &Projection, sides: &[Side], names: &Names) -> Projection {
 fn ops_in(projection: &Projection) -> Result<Vec<OpRow>, Error> {
     let mut rows = Vec::new();
     for (uid, record) in record_entries(projection, "history").filter(|(_, record)| present(record)) {
-        let mut row = decode::<OpRow>(&record["record"])?;
+        let Ok(mut row) = decode::<OpRow>(&record["record"]) else { continue };
         row.uid.clone_from(uid);
         rows.push(row);
     }
@@ -1118,11 +1261,47 @@ fn written_of(projection: &Projection) -> Written {
         .collect();
     let mut boxes = Vec::new();
     for (id, record) in record_entries(projection, "boxes").filter(|(_, record)| present(record)) {
-        let fields = ordered(record.get("field_order"), object(record, "fields")).into_iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect();
-        boxes.push((record["order"].as_u64().unwrap_or_default(), Boxed { id: id.clone(), name: text(record, "name"), fields, at: None }));
+        boxes.push((record["order"].as_u64().unwrap_or_default(), box_in(id, record)));
     }
     boxes.sort_by(|(a, first), (b, second)| (a, &first.id).cmp(&(b, &second.id)));
     Written { head, boxes: boxes.into_iter().map(|(_, held)| held).collect() }
+}
+
+fn box_in(id: &str, record: &Value) -> Boxed {
+    let fields = ordered(record.get("field_order"), object(record, "fields")).into_iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect();
+    Boxed { id: id.to_owned(), name: text(record, "name"), fields, at: None }
+}
+
+/// What this Cozy knows of a box's record. What's in its fields goes with them (`Boxed`), known or not.
+const BOX: [&str; 5] = ["present", "name", "order", "fields", "field_order"];
+
+fn only(record: &Value, known: &[&str]) -> Value {
+    record.as_object().into_iter().flatten().filter(|(key, _)| known.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect::<Map<_, _>>().into()
+}
+
+fn box_record(order: usize, held: &Boxed) -> Value {
+    json!({ "present": true, "name": held.name, "order": order, "fields": fields_of(held), "field_order": keys_of(&held.fields) })
+}
+
+/// `next`, written in the place of `was`, with what `was` says that this Cozy doesn't know (`unknown`): `read` is `was` as this one writes it.
+fn over(was: Option<&Value>, read: impl FnOnce(&Value) -> Option<Value>, mut next: Value) -> Value {
+    if let Some(was) = was.filter(|was| **was != next)
+        && let Some(mut known) = read(was)
+    {
+        // One brought back was put aside.
+        if let Some(there) = was.get("present") { known["present"] = there.clone(); }
+        super::unknown::keep(was, &known, &mut next);
+    }
+    next
+}
+
+/// A canvas or history record, which holds a `T`.
+fn over_record<T: Serialize + serde::de::DeserializeOwned>(was: Option<&Value>, next: Value) -> Value {
+    over(was, |was| {
+        let mut known = json!({ "record": encoded(&decode::<T>(&was["record"]).ok()?) });
+        if let Some(key) = was.get("key") { known["key"] = key.clone(); }
+        Some(known)
+    }, next)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, Error> {
@@ -1207,7 +1386,7 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
         .values()
         .any(|held| held.id.is_empty() || held.on_record().any(|version| version.id.is_empty()))
     {
-        return;
+        return one_row_for_each_box(after);
     }
     let named: BTreeMap<_, _> = after
         .written
@@ -1234,7 +1413,7 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
             .flat_map(|old| old.on_record())
             .map(|version| (version.number, version.id.clone()))
             .collect();
-        for version in held.versions.iter_mut().chain(&mut held.discarded) {
+        for version in held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films) {
             if version.id.is_empty() {
                 version.id = known
                     .get(&version.number)
@@ -1244,6 +1423,54 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
             }
         }
     }
+    one_row_for_each_box(after);
+}
+
+fn one_row_for_each_box(after: &mut Stored) {
+    let others = second_rows(&after.lock.assets, &after.written);
+    if !others.is_empty() {
+        part_rows(&mut Arc::make_mut(&mut after.lock).assets, others);
+    }
+}
+
+/// The document has one record for each box, so what it made has to be in one row: that of the box that's there, else of the last time it was deleted. The
+/// keys of the others: Undo can bring a box back whose time was over, and that row, set aside, isn't the box's any more.
+pub(super) fn second_rows(assets: &BTreeMap<String, Asset>, written: &Written) -> Vec<String> {
+    let aside = |key: &str| key.contains(TOMBSTONE);
+    let mut its: BTreeMap<&str, Vec<(&String, &Asset)>> = BTreeMap::new();
+    for (key, held) in assets.iter().filter(|(key, held)| aside(key) && !held.id.is_empty()) {
+        its.entry(&held.id).or_default().push((key, held));
+    }
+    if its.is_empty() {
+        return vec![];
+    }
+    let there: BTreeSet<&str> = written.boxes.iter().map(|held| held.id.as_str()).filter(|id| its.contains_key(id)).collect();
+    for (key, held) in assets.iter().filter(|(key, held)| !aside(key) && there.contains(held.id.as_str())) {
+        its.entry(&held.id).or_default().push((key, held));
+    }
+    its.into_values().flat_map(|mut rows| {
+        rows.sort_by_key(|(key, held)| (!aside(key), held.deleted_ms));
+        rows.pop();
+        rows.into_iter().map(|(key, _)| key.clone())
+    }).collect()
+}
+
+/// `others` ([`second_rows`]) no rows of their boxes any more: an emptied one goes, and one the purge hasn't got to yet is a row of its own from here on.
+/// These, and the rows that stay their boxes'.
+pub(super) fn part_rows(assets: &mut BTreeMap<String, Asset>, others: Vec<String>) -> BTreeMap<String, Asset> {
+    let (mut ids, mut rows) = (BTreeSet::new(), BTreeMap::new());
+    for key in others {
+        let Some(held) = assets.get_mut(&key) else { continue };
+        ids.insert(held.id.clone());
+        if held.holds() {
+            held.id = super::new_key();
+            rows.insert(key, held.clone());
+        } else {
+            assets.remove(&key);
+        }
+    }
+    rows.extend(assets.iter().filter(|(_, held)| ids.contains(&held.id)).map(|(key, held)| (key.clone(), held.clone())));
+    rows
 }
 
 pub(super) fn identify_history(stored: &Stored, ops: &mut [OpRow]) {
@@ -1298,7 +1525,7 @@ pub(super) fn identify_history(stored: &Stored, ops: &mut [OpRow]) {
 pub(super) fn value(stored: &Stored, ops: &[OpRow], previous: &Value, identity: Option<(String, String)>) -> Value {
     let mut boxes = tombstoned(previous, "boxes");
     for (index, held) in stored.written.boxes.iter().enumerate() {
-        boxes.insert(held.id.clone(), json!({ "present": true, "name": held.name, "order": index, "fields": fields_of(held), "field_order": keys_of(&held.fields) }));
+        boxes.insert(held.id.clone(), box_record(index, held));
     }
     let identities: BTreeMap<_, _> = stored
         .written
@@ -1353,12 +1580,13 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
         }
         let old: BTreeMap<_, _> = before.written.boxes.iter().map(|held| (held.id.as_str(), held)).collect();
         let boxes = records_mut(&mut next, "boxes");
-        retire_records(boxes, after.written.boxes.iter().map(|held| held.id.as_str()));
+        retire_records(boxes, after.written.boxes.iter().map(|held| held.id.as_str()), |_| true);
         for (index, held) in after.written.boxes.iter().enumerate() {
             let unchanged = old.get(held.id.as_str()).is_some_and(|old| *old == held)
                 && boxes.get(&held.id).is_some_and(|row| present(row));
             if !unchanged {
-                boxes.insert(held.id.clone(), Arc::new(json!({"present":true,"name":held.name,"order":index,"fields":fields_of(held),"field_order":keys_of(&held.fields)})));
+                let next = over(boxes.get(&held.id).map(Arc::as_ref), |was| Some(only(was, &BOX)), box_record(index, held));
+                boxes.insert(held.id.clone(), Arc::new(next));
             }
         }
     }
@@ -1409,21 +1637,22 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
         for (key, row) in after.canvas.iter() {
             let id = identities.get(key).cloned().or_else(|| canvas.iter().find(|(_, record)| text(record, "key") == *key).map(|(id, _)| id.clone())).unwrap_or_else(super::new_key);
             live.insert(id.clone());
-            let record = encoded(row);
-            if !canvas.get(&id).is_some_and(|value| present(value) && text(value, "key") == *key && value["record"] == record) {
-                canvas.insert(id, Arc::new(json!({"present":true,"key":key,"record":record})));
+            let next = over_record::<CardRow>(canvas.get(&id).map(Arc::as_ref), json!({"present":true,"key":key,"record":encoded(row)}));
+            if canvas.get(&id).map(Arc::as_ref) != Some(&next) {
+                canvas.insert(id, Arc::new(next));
             }
         }
-        retire_records(canvas, live.iter().map(String::as_str));
+        retire_records(canvas, live.iter().map(String::as_str), |row| decode::<CardRow>(&row["record"]).is_ok());
     }
     let history = records_mut(&mut next, "history");
-    retire_records(history, ops.iter().map(|row| row.uid.as_str()));
+    retire_records(history, ops.iter().map(|row| row.uid.as_str()), |row| decode::<OpRow>(&row["record"]).is_ok());
     for row in ops {
         let id = if row.uid.is_empty() { super::new_key() } else { row.uid.clone() };
         let mut record = encoded(row);
         record["uid"] = id.clone().into();
-        if !history.get(&id).is_some_and(|old| present(old) && old["record"] == record) {
-            history.insert(id, Arc::new(json!({"present":true,"record":record})));
+        let next = over_record::<OpRow>(history.get(&id).map(Arc::as_ref), json!({"present":true,"record":record}));
+        if history.get(&id).map(Arc::as_ref) != Some(&next) {
+            history.insert(id, Arc::new(next));
         }
     }
     // A peer can leave equal display orders even when this edit changed another
@@ -1431,8 +1660,13 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
     normalize_orders(&mut next, "boxes", after.written.boxes.iter().map(|held| &held.id));
     let (id, name) = identity.unwrap_or_else(|| (super::new_key(), String::new()));
     set_value(&mut next, "schema", FORMAT.into());
-    set_value(&mut next, "identity", json!({"id":id,"name":name}));
+    set_named(&mut next, &id, &name);
     next
+}
+
+fn set_named(projection: &mut Projection, id: &str, name: &str) {
+    let named = over(root_value(projection, "identity").filter(|was| was["id"] == id), |was| Some(only(was, &["id", "name"])), json!({ "id": id, "name": name }));
+    set_value(projection, "identity", named);
 }
 
 fn normalize_orders<'a>(projection: &mut Projection, key: &str, ids: impl Iterator<Item = &'a String>) {
@@ -1445,9 +1679,10 @@ fn normalize_orders<'a>(projection: &mut Projection, key: &str, ids: impl Iterat
     }
 }
 
-fn retire_records<'a>(records: &mut Records, live: impl Iterator<Item = &'a str>) {
+/// Puts aside those not `live`. One that can't be `read` here isn't gone.
+fn retire_records<'a>(records: &mut Records, live: impl Iterator<Item = &'a str>, read: impl Fn(&Value) -> bool) {
     let live: BTreeSet<_> = live.collect();
-    for (_, row) in records.iter_mut().filter(|(id, row)| !live.contains(id.as_str()) && present(row)) {
+    for (_, row) in records.iter_mut().filter(|(id, row)| !live.contains(id.as_str()) && present(row) && read(row)) {
         Arc::make_mut(row)["present"] = false.into();
     }
 }
@@ -1682,7 +1917,7 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
 }
 
 /// For each of `items`, the place in `held` of the one it was: an equal one, else, between two such, one it can have been made from.
-fn same_items(held: &[Value], items: &[Value]) -> Vec<Option<usize>> {
+pub(super) fn same_items(held: &[Value], items: &[Value]) -> Vec<Option<usize>> {
     let head = held.iter().zip(items).take_while(|(was, is)| was == is).count();
     let tail = held[head..].iter().rev().zip(items[head..].iter().rev()).take_while(|(was, is)| was == is).count();
     let (held_end, end) = (held.len() - tail, items.len() - tail);
@@ -1854,7 +2089,7 @@ fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, 
 }
 
 /// What `splices` make of `text`.
-fn spliced(text: &str, splices: &[Splice]) -> String {
+pub(super) fn spliced(text: &str, splices: &[Splice]) -> String {
     let mut words: Vec<char> = text.chars().collect();
     for splice in splices {
         let at = (splice.at as usize).min(words.len());
@@ -2105,9 +2340,11 @@ fn put_changed(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<
 pub(super) fn has_canonical_content(asset: &Asset) -> bool {
     !asset.versions.is_empty()
         || !asset.discarded.is_empty()
+        || !asset.films.is_empty()
         || asset.deleted_ms.is_some()
         || asset.held.is_some()
         || !asset.held_media.is_empty()
+        || !asset.unread.is_empty()
 }
 
 /// Canonical fingerprint of one version excluding host-local `run` and delta-compression layout.
@@ -2123,6 +2360,8 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "seed": version.seed,
         "imported": version.imported,
         "seams": version.seams,
+        "shot": version.shot,
+        "of_shot": version.of_shot,
         "run_id": version.run_id,
         "execution_ms": version.execution_ms,
         "tool": version.tool,
@@ -2144,6 +2383,7 @@ fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
     let mut versions: Vec<(String, Value)> = asset
         .versions
         .iter()
+        .chain(&asset.films)
         .map(|v| (v.id.clone(), canonical_version_sig(asset, v, false)))
         .chain(
             asset
@@ -2162,6 +2402,7 @@ fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
         "held": asset.held,
         "held_media": asset.held_media,
         "versions": versions,
+        "unread": asset.unread.iter().map(|unread| &unread.id).collect::<BTreeSet<_>>(),
     })
 }
 
@@ -2222,6 +2463,7 @@ fn bare_ext_of(file: &File) -> Option<String> {
         .then_some(ext)
 }
 
+/// A version's record, with what the stored one, `existing`, says that this Cozy doesn't know.
 #[allow(clippy::too_many_arguments)]
 fn version_doc_value(
     version: &Version,
@@ -2233,8 +2475,28 @@ fn version_doc_value(
     lock_files: &BTreeMap<String, File>,
     existing: Option<&Value>,
 ) -> Value {
+    let next = known_version(version, vid, original_number, discarded, purged, full_text, lock_files, existing);
+    over(existing, |was| {
+        let (read, set) = (decode_version_doc(was, vid, None).ok()?, |key: &str| was[key].as_bool().unwrap_or(false));
+        let number = was["original_number"].as_u64().map_or(original_number, |number| number as u32);
+        Some(known_version(&read, vid, number, set("discarded"), set("purged"), read.text.clone(), &BTreeMap::new(), Some(was)))
+    }, next)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn known_version(
+    version: &Version,
+    vid: &str,
+    original_number: u32,
+    discarded: bool,
+    purged: bool,
+    full_text: Option<String>,
+    lock_files: &BTreeMap<String, File>,
+    existing: Option<&Value>,
+) -> Value {
     let created_at_ms = existing
         .and_then(|old| old.get("created_at_ms").and_then(Value::as_i64))
+        .or(version.created_at_ms)
         .unwrap_or_else(super::now_ms);
     let mut file_exts = existing
         .and_then(|old| old.get("file_exts").and_then(Value::as_object))
@@ -2266,6 +2528,12 @@ fn version_doc_value(
     map.insert("seed".into(), json!(version.seed));
     map.insert("imported".into(), Value::Bool(version.imported));
     map.insert("seams".into(), encoded(&version.seams));
+    if version.shot.is_some() {
+        map.insert("shot".into(), encoded(&version.shot));
+    }
+    if version.of_shot.is_some() {
+        map.insert("of_shot".into(), encoded(&version.of_shot));
+    }
     map.insert("run_id".into(), encoded(&version.run_id));
     map.insert("execution_ms".into(), json!(version.execution_ms));
     map.insert("tool".into(), encoded(&version.tool));
@@ -2303,6 +2571,7 @@ fn asset_doc_value(
     for (version, is_discarded) in asset
         .versions
         .iter()
+        .chain(&asset.films)
         .map(|v| (v, false))
         .chain(asset.discarded.iter().map(|v| (v, true)))
     {
@@ -2338,7 +2607,8 @@ fn asset_doc_value(
                 continue;
             }
             let mut tomb = old_v.clone();
-            if let Some(obj) = tomb.as_object_mut() {
+            // One this Cozy can't read isn't gone while its box has it.
+            if let Some(obj) = tomb.as_object_mut().filter(|_| !asset.unread.iter().any(|unread| unread.id == *old_vid)) {
                 obj.insert("purged".into(), Value::Bool(true));
             }
             versions.insert(old_vid.clone(), tomb);
@@ -2352,11 +2622,30 @@ fn asset_doc_value(
     map.insert("deleted_ms".into(), json!(asset.deleted_ms));
     map.insert("held".into(), json!(asset.held));
     put_media(&mut map, asset);
+    if let Some(previous) = previous {
+        let own = files_in(previous, "held_media").into_iter().chain(previous["held"].as_str().map(str::to_owned));
+        let held = own.filter(|file| asset.deleted_ms.is_some() && !asset.held_media.contains(file) && asset.held.as_ref() != Some(file));
+        put_purged(&mut map, files_in(previous, PURGED_MEDIA).into_iter().chain(held).collect());
+    }
     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
         map.insert("tombstone".into(), Value::Bool(true));
     }
     map.insert("versions".into(), Value::Object(versions));
-    Value::Object(map)
+    over(previous, |was| Some(only(was, &ASSET)), Value::Object(map))
+}
+
+/// What this Cozy knows of an asset's record. Its versions are records of their own.
+const ASSET: [&str; 9] = ["present", "name", "kind", "deleted_ms", "held", "held_media", PURGED_MEDIA, "tombstone", "versions"];
+/// The files that a box named itself and that went for good with it (`held_media` until then), as its `purged` versions are kept. They only ever get more,
+/// and count for nothing while anything names them.
+const PURGED_MEDIA: &str = "purged_media";
+
+fn put_purged(record: &mut Map<String, Value>, files: BTreeSet<String>) {
+    if !files.is_empty() { record.insert(PURGED_MEDIA.into(), json!(files)); }
+}
+
+fn files_in(record: &Value, field: &str) -> BTreeSet<String> {
+    record.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|file| super::folder::valid_sha256(file)).map(str::to_owned).collect()
 }
 
 // Keep legacy rows unchanged unless a deleted node pins several project files.
@@ -2387,8 +2676,11 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         let row_mut = Arc::make_mut(row);
         row_mut["present"] = Value::Bool(false);
         row_mut["deleted_ms"] = Value::Null;
-        row_mut["held"] = Value::Null;
-        row_mut.as_object_mut().expect("asset map").remove("held_media");
+        let showed = row_mut["held"].take().as_str().map(str::to_owned);
+        let purged = files_in(row_mut, PURGED_MEDIA).into_iter().chain(files_in(row_mut, "held_media")).chain(showed).collect();
+        let map = row_mut.as_object_mut().expect("asset map");
+        map.remove("held_media");
+        put_purged(map, purged);
         if let Some(versions) = row_mut.get_mut("versions").and_then(Value::as_object_mut) {
             for v in versions.values_mut() {
                 if let Some(obj) = v.as_object_mut() {
@@ -2526,8 +2818,11 @@ struct RawAssetDoc {
     deleted_ms: Option<i64>,
     held: Option<String>,
     held_media: BTreeSet<String>,
+    purged_media: BTreeSet<String>,
     tombstone: bool,
     versions: BTreeMap<String, RawVersionDoc>,
+    /// The record that won, for what this Cozy doesn't know of it.
+    won: Value,
 }
 
 fn map_objs_at(doc: &AutoCommit, parent: &ObjId, key: &str) -> Vec<ObjId> {
@@ -2633,12 +2928,8 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
             .iter()
             .rev()
             .find_map(|v| v.get("held").and_then(Value::as_str).map(str::to_owned));
-        let held_media = materialized_assets.iter()
-            .filter_map(|v| v.get("held_media")?.as_array())
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|digest| super::folder::valid_sha256(digest))
-            .map(str::to_owned).collect();
+        let held_media = materialized_assets.iter().flat_map(|v| files_in(v, "held_media")).collect();
+        let purged_media = materialized_assets.iter().flat_map(|v| files_in(v, PURGED_MEDIA)).collect();
         let tombstone = materialized_assets
             .iter()
             .any(|v| v.get("tombstone").and_then(Value::as_bool).unwrap_or(false));
@@ -2740,8 +3031,10 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
                 deleted_ms,
                 held,
                 held_media,
+                purged_media,
                 tombstone,
                 versions,
+                won: materialized_assets.pop().unwrap_or_default(),
             },
         );
     }
@@ -2765,58 +3058,25 @@ fn merged_asset_records_from_doc(doc: &AutoCommit) -> Result<Records, Error> {
         if !asset.held_media.is_empty() {
             map.insert("held_media".into(), json!(asset.held_media));
         }
+        put_purged(&mut map, asset.purged_media);
         if asset.tombstone && asset.deleted_ms.is_none() {
             map.insert("tombstone".into(), Value::Bool(true));
         }
         map.insert("versions".into(), Value::Object(versions));
-        records.insert(id, Arc::new(Value::Object(map)));
+        records.insert(id, Arc::new(over(Some(&asset.won), |was| Some(only(was, &ASSET)), Value::Object(map))));
     }
     Ok(records)
 }
 
+/// A version by its record in the document: read as its row is (`Version`), or one that can't be read there would be shown until it's saved.
+/// Its number is worked out of all of them, and its run is this computer's.
 fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<Version, Error> {
-    let files: folder::Files = raw
-        .get("files")
-        .filter(|v| !v.is_null())
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
-    let raw_meta: folder::Metadata = raw
-        .get("metadata")
-        .filter(|v| !v.is_null())
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
-    let metadata = raw_meta
-        .into_iter()
-        .filter(|(_, map)| !map.is_empty())
-        .collect();
-    Ok(Version {
-        id: id.to_owned(),
-        number: 0,
-        original_number: None,
-        inputs: text(raw, "inputs"),
-        files,
-        metadata,
-        seed: raw.get("seed").and_then(Value::as_u64),
-        imported: raw.get("imported").and_then(Value::as_bool).unwrap_or(false),
-        seams: raw.get("seams").filter(|v| !v.is_null()).map(decode).transpose()?,
-        run: local_run,
-        run_id: raw.get("run_id").filter(|v| !v.is_null()).map(decode).transpose()?,
-        execution_ms: raw.get("execution_ms").and_then(Value::as_u64).unwrap_or(0),
-        tool: raw.get("tool").and_then(Value::as_str).map(str::to_owned),
-        pickup: raw.get("pickup").filter(|v| !v.is_null()).map(decode).transpose()?,
-        turn: raw.get("turn").filter(|v| !v.is_null()).map(decode).transpose()?,
-        clips: raw.get("clips").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        fps: raw.get("fps").and_then(Value::as_f64).unwrap_or(0.0),
-        without: raw.get("without").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        warnings: raw.get("warnings").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        text: raw.get("text").and_then(Value::as_str).map(str::to_owned),
-        fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
-        routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
-        inferred_params: raw.get("inferred_params").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
-    })
+    let said = raw.as_object().into_iter().flatten().filter(|(key, value)| !value.is_null() && !matches!(key.as_str(), "id" | "number" | "original_number" | "run"));
+    let said = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(said.map(|(key, value)| (key.as_str(), value)));
+    let mut version = Version::deserialize(said).map_err(|error| invalid(super::unparsed(&error)))?;
+    version.metadata.retain(|_, said| !said.is_empty());
+    (version.id, version.run) = (id.to_owned(), local_run);
+    Ok(version)
 }
 
 /// Pure, deterministic display number allocation across all replicas and merge orders.
@@ -2824,12 +3084,13 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
 fn project_asset_numbers(
     mut entries: Vec<RawVersionDoc>,
     local_runs: &BTreeMap<String, u64>,
-) -> Result<(Vec<Version>, Vec<Version>, u32), Error> {
+) -> Result<(Vec<Version>, Vec<Version>, u32, Vec<folder::Unread>), Error> {
     entries.sort_by(|a, b| (a.original_number, &a.id).cmp(&(b.original_number, &b.id)));
-    let mut prev = 0u32;
+    let (mut prev, mut own) = (0u32, 0u32);
     let mut last_text: Option<String> = None;
     let mut versions = Vec::new();
     let mut discarded = Vec::new();
+    let mut unread = Vec::new();
     for entry in entries {
         let claimed = entry.original_number.max(1);
         let assigned = claimed.max(
@@ -2837,13 +3098,19 @@ fn project_asset_numbers(
                 .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?,
         );
         prev = assigned;
+        // The films of a box's shots count on their own.
+        if assigned <= folder::FILMS { own = assigned; }
         if entry.purged {
             continue;
         }
-        let mut take = decode_version_doc(&entry.raw, &entry.id, local_runs.get(&entry.id).copied())?;
+        // One that a newer Cozy wrote and this one can't read has its number all the same.
+        let Ok(mut take) = decode_version_doc(&entry.raw, &entry.id, local_runs.get(&entry.id).copied()) else {
+            unread.push(folder::Unread::of(entry.id, assigned, entry.discarded, entry.raw.to_string()));
+            continue;
+        };
         take.number = assigned;
         take.original_number = (claimed != assigned).then_some(claimed);
-        let full_text = take.text.take();
+        let full_text = take.text.take().filter(|_| take.of_shot.is_none());
         take.text = full_text.clone().filter(|t| Some(t) != last_text.as_ref());
         last_text = full_text.or(last_text);
         if entry.discarded {
@@ -2852,7 +3119,7 @@ fn project_asset_numbers(
             versions.push(take);
         }
     }
-    Ok((versions, discarded, prev))
+    Ok((versions, discarded, own, unread))
 }
 
 fn project_assets_from_doc(
@@ -2886,8 +3153,9 @@ fn project_assets_from_doc(
             .filter_map(|v| Some((v.id.clone(), v.run?)))
             .collect();
         let entries: Vec<RawVersionDoc> = raw.versions.into_values().collect();
-        let (versions, discarded, numbered) = project_asset_numbers(entries, &local_runs)?;
+        let (versions, discarded, numbered, unread) = project_asset_numbers(entries, &local_runs)?;
 
+        let (films, versions) = versions.into_iter().partition(|version| version.of_shot.is_some());
         let mut asset = Asset {
             id: asset_id.clone(),
             name: raw.name,
@@ -2895,11 +3163,13 @@ fn project_assets_from_doc(
             versions,
             numbered: local.map_or(numbered, |l| numbered.max(l.numbered)),
             discarded,
+            films,
             tried: local.and_then(|l| l.tried.clone()),
             failed: local.and_then(|l| l.failed.clone()),
             deleted_ms: raw.deleted_ms,
             held: raw.held,
             held_media: raw.held_media,
+            unread,
         };
 
         if asset.deleted_ms.is_some() || raw.tombstone {

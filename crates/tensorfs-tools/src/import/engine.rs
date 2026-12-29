@@ -57,7 +57,7 @@ pub(crate) struct Table {
     /// Documents the output carries, by path.
     pub files: BTreeMap<String, serde_json::Value>,
     /// The source's `config.json` stays its component's config: the table only re-lays the
-    /// tensors of the layout that config builds (Transformers' fused experts, one per expert).
+    /// tensors of the layout that config builds.
     pub keep_config: bool,
     /// Fixed tensors the layout needs and no source holds, by name (a row's `table`).
     pub constants: BTreeMap<String, Constant>,
@@ -2507,7 +2507,7 @@ mod tests {
             ("flux3klein.lora", 6, 2672),
             ("h3.comfy", 1, 638),
             ("h3.latent_upscaler", 1, 322),
-            ("h3.lora", 1, 1030),
+            ("h3.lora", 1, 1036),
             ("h3.native", 1, 638),
             ("qwen3vl.comfy", 1, 713),
             ("qwenimage21.comfy", 1, 297),
@@ -2525,7 +2525,7 @@ mod tests {
             assert_eq!(got, row_count, "{name} expanded row count");
             total_rows += got;
         }
-        assert_eq!(total_rows, 9_024);
+        assert_eq!(total_rows, 9_030);
 
         // Verify expect & optional loop expansion on h3 and qwenimage21.
         for h3_name in ["h3.comfy", "h3.native"] {
@@ -2562,5 +2562,16 @@ mod tests {
             .expect("h3.lora curve row");
         assert_eq!(h3_curve.ops.io, Some((8, 96768)));
         assert_eq!(h3_curve.ops.table.as_deref(), Some("adaln_t_table"));
+        for (key, target, io) in [
+            ("diffusion_model.video_patch_proj", "proj_in", (96, 5376)),
+            ("lora_unet_video_patch_proj", "proj_in", (96, 5376)),
+            ("transformer.proj_in", "proj_in", (96, 5376)),
+            ("diffusion_model.final_layer.video_out", "proj_out", (5376, 96)),
+            ("lora_unet_final_layer_video_out", "proj_out", (5376, 96)),
+            ("transformer.proj_out", "proj_out", (5376, 96)),
+        ] {
+            let row = h3_lora.components[0].rows.iter().find(|r| r.key() == Some(key)).unwrap_or_else(|| panic!("no row for {key}"));
+            assert_eq!((row.target.as_str(), row.ops.io), (target, Some(io)), "{key}");
+        }
     }
 }

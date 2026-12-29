@@ -26,10 +26,10 @@ use crate::author::needs::SlotConfig;
 use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, AttentionParams, AttnExtraMeta, AttnSegKind, BlockId, CanonicalF32, DType,
-    ElementwiseOp, FfnAct, GateMode, GraphBuilder, GraphError, Layout, Moe, MoeExpertWeights,
-    NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse, TensorDesc,
-    UlyssesAttnMeta, ValId, WeightEncoding, WeightRef,
+    AttentionMask, AttentionParams, AttnExtraMeta, AttnSegKind, BlockId, CanonicalF32, CausalPadding, DType,
+    ElementwiseOp, FfnAct, FrameNorm, FramesBefore, GateMode, GraphBuilder, GraphError, Layout, Moe,
+    MoeExpertWeights, NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse,
+    TensorDesc, UlyssesAttnMeta, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
 use crate::exec::kernels::PlanError;
 use crate::exec::ulysses::UlyssesRankConfig;
@@ -97,6 +97,9 @@ pub enum AuthorError {
     /// `on_card`: the model reads more than `limit`, but this GPU had no room for it.
     #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}{}", if *on_card { " on this GPU" } else { "" })]
     ContextLengthExceeded { prompt: usize, limit: usize, on_card: bool },
+    /// A function's own no to a request, told to the person in these words alone.
+    #[error("{0}")]
+    Refused(String),
     #[error("request cancelled")]
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]
@@ -122,9 +125,17 @@ pub enum AuthorError {
 }
 
 impl AuthorError {
+    /// The code a run ends with after [`AuthorError::Refused`].
+    pub const REFUSED: &str = "request_refused";
+
     /// Whether the card can't hold a computation, by its plan or because its memory ran out in the run.
     pub fn lacks_room_on_card(&self) -> bool {
         self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
+    }
+
+    /// Whether the card has no kernel for a shape in the type asked for. Another type may have one.
+    pub fn is_declined(&self) -> bool {
+        matches!(self, Self::Plan(PlanError::KernelDeclined { .. }) | Self::Exec(ExecError::Plan(PlanError::KernelDeclined { .. })))
     }
 
     /// Whether a computation was too large for the memory there is here, not for what others left of it: that can come back.
@@ -133,6 +144,11 @@ impl AuthorError {
             Some(full) => !full.short.others,
             None => matches!(self, Self::Plan(PlanError::SearchExhausted { .. })),
         }
+    }
+
+    /// Whether RAM was short, not the card.
+    pub(crate) fn lacks_ram(&self) -> bool {
+        matches!(self, Self::Exec(err) if err.lacks_ram())
     }
 
     /// Returns `true` when this error represents a recoverable GPU VRAM exhaustion condition
@@ -2071,6 +2087,77 @@ impl<'p> Net<'p> {
             &[],
         );
         Ok(self.wrap_val(outs[0]))
+    }
+
+    /// 3D convolution with channels last (`[N, T, H, W, C]`) whose temporal kernel sees only the past, in one op with what
+    /// surrounds it in a residual block: GroupNorm over each frame, SiLU and padding before it, and a sum after it. The
+    /// second value is there if [`CausalConv3d::keep`] asks for frames.
+    pub fn causal_conv3d(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_channels: usize,
+        kernel: [usize; 3],
+        with: CausalConv3d<'p, '_>,
+    ) -> AuthorResult<(Value<'p>, Option<Value<'p>>)> {
+        let CausalConv3d { stride, edges, mirror, before, keep, pre_norm, residual } = with;
+        let op_name = self.scoped_op_name(name);
+        let refuse = |detail: String| AuthorError::InvalidShape { op: op_name.clone(), detail };
+        let x_desc = self.desc(x)?;
+        let (before, given) = match before {
+            Before::Zeros => (FramesBefore::Zeros, None),
+            Before::First => (FramesBefore::First, None),
+            Before::Given(frames) => (FramesBefore::Given, Some(frames)),
+            Before::Included => (FramesBefore::Included, None),
+        };
+        let padding = CausalPadding { before, edges, mirror };
+        let given_desc = given.map(|given| self.desc(given)).transpose()?;
+        let given_shape = given_desc.as_ref().filter(|given| given.dtype == x_desc.dtype).map(|given| given.shape.as_slice());
+        let (read, shape) = causal_conv3d_shapes(&x_desc.shape, given_shape, out_channels, kernel, stride, padding)
+            .filter(|(read, _)| keep <= read[1])
+            .ok_or_else(|| refuse(format!("causal_conv3d can't take {:?} with {padding:?}, {given_desc:?} and keep {keep} frames", x_desc.shape)))?;
+        let in_channels = x_desc.shape[4];
+        let norm = pre_norm
+            .map(|PreNorm { name, groups, eps }| {
+                if groups == 0 || !in_channels.is_multiple_of(groups) {
+                    return Err(refuse(format!("{in_channels} channels do not split into {groups} groups")));
+                }
+                Ok(FrameNorm {
+                    groups,
+                    eps: CanonicalF32::new(eps),
+                    weight: self.resolve_weight_checked(&format!("{name}.weight"), Some(&[in_channels]))?,
+                    bias: self.resolve_weight_checked(&format!("{name}.bias"), Some(&[in_channels]))?,
+                })
+            })
+            .transpose()?;
+        // A checkpoint of a picture's network holds a kernel over one frame without the axis of time.
+        let key = format!("{name}.weight");
+        let flat = kernel[0] == 1 && self.sink.resolve_weight(&self.slot, &self.full_key(&key))?.shape.is_some_and(|held| held.len() == 4);
+        let mut held = vec![out_channels, in_channels];
+        held.extend_from_slice(&kernel[usize::from(flat)..]);
+        let weight = self.resolve_weight_checked(&key, Some(&held))?;
+        let bias = self.resolve_bias(name, out_channels, BiasMode::Optional)?;
+        let out_desc = TensorDesc::contiguous(shape, x_desc.dtype);
+        let kept_desc = TensorDesc::contiguous(vec![read[0], keep, read[2], read[3], read[4]], x_desc.dtype);
+        if let Some(residual) = residual {
+            let residual = self.desc(residual)?;
+            if residual.shape != out_desc.shape || residual.dtype != out_desc.dtype {
+                return Err(refuse(format!("the sum needs {:?} {}, got {:?} {}", out_desc.shape, out_desc.dtype, residual.shape, residual.dtype)));
+            }
+        }
+        let prec = self.precision.unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias },
+            std::iter::once(x).chain(given).chain(residual).map(|value| value.id).collect(),
+            std::iter::once((format!("{op_name}.out"), out_desc))
+                .chain((keep > 0).then(|| (format!("{op_name}.kept"), kept_desc)))
+                .collect(),
+            prec,
+            &[],
+            &[],
+        );
+        Ok((self.wrap_val(outs[0]), outs.get(1).map(|&kept| self.wrap_val(kept))))
     }
 
     // ------------------------------------------------------------------------
@@ -4194,7 +4281,26 @@ impl<'p> Net<'p> {
         } else {
             l_in.div_ceil(ratio)
         };
-        let filter = self.resolve_weight_checked(filter_key, Some(&[filter_len]))?;
+        let filter_full = self.full_key(filter_key);
+        let filter_meta = self.sink.resolve_weight(&self.slot, &filter_full)?;
+        if let Some(actual) = filter_meta.shape.as_deref()
+            && actual != [filter_len]
+            && actual != [1, 1, filter_len]
+        {
+            return Err(AuthorError::WeightShapeMismatch {
+                slot: self.slot.clone(),
+                key: filter_full,
+                expected: vec![filter_len],
+                actual: actual.to_vec(),
+            });
+        }
+        let filter = WeightRef::new(
+            self.slot.clone(),
+            filter_full,
+            filter_meta.bytes,
+            filter_meta.encoding,
+        )
+        .with_adapter_subset(self.adapter_subset.clone());
         let out_desc = TensorDesc::contiguous(vec![batch, channels, l_out], DType::F32);
         let prec = self
             .precision
@@ -5303,21 +5409,28 @@ impl<'p> Net<'p> {
             q_desc.shape[3],
         ];
         let num_v_heads = v_desc.shape[2];
+        let ok_dt = |dt: DType| dt == v_desc.dtype || dt == DType::F32;
         if batch != 1
             || v_desc.shape[0] != batch
             || v_desc.shape[1] != seq
             || v_desc.shape[3] != head_dim
+            || !matches!(v_desc.dtype, DType::F32 | DType::Bf16 | DType::Fp16)
             || num_k_heads == 0
             || num_v_heads == 0
             || !num_v_heads.is_multiple_of(num_k_heads)
+            || q_desc.dtype != k_desc.dtype
+            || !ok_dt(q_desc.dtype)
+            || !ok_dt(g_desc.dtype)
+            || !ok_dt(b_desc.dtype)
             || g_desc.shape != [batch, seq, num_v_heads]
             || b_desc.shape != [batch, seq, num_v_heads]
         {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "delta_net incompatible shapes q={:?} v={:?} gate={:?} beta={:?}",
-                    q_desc.shape, v_desc.shape, g_desc.shape, b_desc.shape
+                    "delta_net incompatible shapes/dtypes q={:?}({}) k={:?}({}) v={:?}({}) gate={:?}({}) beta={:?}({})",
+                    q_desc.shape, q_desc.dtype, k_desc.shape, k_desc.dtype, v_desc.shape, v_desc.dtype,
+                    g_desc.shape, g_desc.dtype, b_desc.shape, b_desc.dtype
                 ),
             });
         }
@@ -6017,6 +6130,48 @@ pub enum BiasMode {
     None,
     Optional,
     Required,
+}
+
+/// What a [`Net::causal_conv3d`] sees ahead of its first frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Before<'p> {
+    #[default]
+    Zeros,
+    /// The first frame again.
+    First,
+    /// What the op kept of the piece before ([`CausalConv3d::keep`]).
+    Given(Value<'p>),
+    /// Nothing: the input begins with them.
+    Included,
+}
+
+/// What goes with a [`Net::causal_conv3d`]; by default nothing but zero frames ahead.
+#[derive(Debug, Clone, Copy)]
+pub struct CausalConv3d<'p, 'a> {
+    pub stride: [usize; 3],
+    /// Pixels to the left, right, top and bottom, zero or, with `mirror`, mirrored.
+    pub edges: [usize; 4],
+    pub mirror: bool,
+    pub before: Before<'p>,
+    /// How many of the last frames to hand out, normed and padded, for the next piece's [`Before::Given`].
+    pub keep: usize,
+    pub pre_norm: Option<PreNorm<'a>>,
+    /// Added to the result.
+    pub residual: Option<Value<'p>>,
+}
+
+impl Default for CausalConv3d<'_, '_> {
+    fn default() -> Self {
+        Self { stride: [1; 3], edges: [0; 4], mirror: false, before: Before::Zeros, keep: 0, pre_norm: None, residual: None }
+    }
+}
+
+/// GroupNorm over each frame with `"{name}.weight"` and `"{name}.bias"`, then SiLU, ahead of a [`Net::causal_conv3d`].
+#[derive(Debug, Clone, Copy)]
+pub struct PreNorm<'a> {
+    pub name: &'a str,
+    pub groups: usize,
+    pub eps: f32,
 }
 
 fn valid_mod_param_dtype(x_dt: DType, p_dt: DType) -> bool {

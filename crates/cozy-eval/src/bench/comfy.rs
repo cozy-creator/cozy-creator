@@ -87,7 +87,11 @@ const COMFY_CUSTOM_NODES: &[(&str, &str, &str)] = &[
 /// Structured marker emitted on stdout by the remote ComfyUI cell runner.
 pub const COMFY_RESULT_MARKER: &str = "COZY_COMFY_RESULT_JSON=";
 
-/// Active servable models supported by the built-in ComfyUI workflow & direct-worker catalog.
+/// What ComfyUI is tried with where memory is short, as a person would: as it comes, with its older estimates and the text encoder
+/// on the processor, and with as little as it can on the GPU. `--lowvram` alone changes nothing while its dynamic memory is on.
+const LOW_MEMORY_TRIES: [&str; 3] = ["", "--disable-dynamic-vram --lowvram", "--novram"];
+
+/// Models that ComfyUI has a workflow for here.
 pub const COMFY_SUPPORTED_MODELS: &[&str] = &[
     "qwen-image-2",
     "minimax-h3-image",
@@ -95,7 +99,7 @@ pub const COMFY_SUPPORTED_MODELS: &[&str] = &[
     "minimax-h3",
 ];
 
-/// Returns `true` if `model_id` has a first-class ComfyUI workflow or direct-worker recipe.
+/// Returns `true` if `model_id` has a ComfyUI workflow here.
 pub fn comfy_model_supported(model_id: &str) -> bool {
     let norm = model_id.trim().to_ascii_lowercase();
     COMFY_SUPPORTED_MODELS.iter().any(|&m| m == norm)
@@ -197,8 +201,36 @@ pub struct ComfyCellOutput {
     pub stages_s: BTreeMap<String, f64>,
     #[serde(default)]
     pub steps_ms: Vec<f64>,
+    /// Each run's words and seed, how long it took, and how long its text took to encode.
+    #[serde(default)]
+    pub pictures: Vec<Value>,
     #[serde(default)]
     pub comfy_fingerprint: BTreeMap<String, Value>,
+    /// How each of [`LOW_MEMORY_TRIES`] ended, if there was more than one.
+    #[serde(default)]
+    pub tries: Vec<Value>,
+}
+
+fn outcome(flags: &str, output: &ComfyCellOutput) -> Value {
+    json!({ "flags": flags, "status": output.status, "warm_median_s": output.warm_median_s, "error": output.error.as_deref().and_then(|error| error.trim().lines().last()) })
+}
+
+/// Whether a saved record stands for a new run. One under a memory limit only if all of [`LOW_MEMORY_TRIES`] had their turn.
+fn still_counts(record: &CacheRecord) -> bool {
+    record.status == "ok" && record.output_blob.is_some() && super::words::all_new(record) && (record.gpu_memory_limit.is_none() || record.metadata.contains_key("low_memory_tries"))
+}
+
+/// A try's status if it says nothing about ComfyUI: something else was on the GPU, or a text came from the cache.
+const SPOILED: &str = "spoiled";
+
+/// The try that finished fastest, or the first one if none did, as that's how ComfyUI comes. A spoiled one goes before all others, as it could
+/// have been the fastest: then the case has no time.
+fn best_try(mut tries: Vec<(&str, ComfyCellOutput)>) -> (&str, ComfyCellOutput) {
+    if let Some(spoiled) = tries.iter().position(|(_, output)| output.status == SPOILED) {
+        return tries.swap_remove(spoiled);
+    }
+    let time = |output: &ComfyCellOutput| (output.status == "ok").then(|| output.warm_median_s.or(output.cold_s)).flatten().unwrap_or(f64::INFINITY);
+    tries.into_iter().reduce(|best, next| if time(&next.1) < time(&best.1) { next } else { best }).unwrap_or_default()
 }
 
 /// Parse the structured `COZY_COMFY_RESULT_JSON=...` payload (and fallback stderr/tracebacks)
@@ -250,7 +282,7 @@ pub fn parse_comfy_cell_output(stdout: &str, stderr: &str) -> ComfyCellOutput {
     }
 }
 
-/// First-class ComfyUI benchmark runner executing real ComfyUI workflows & direct workers on a
+/// First-class ComfyUI benchmark runner executing real ComfyUI workflows on a
 /// rented GPU pod over `cozy machine ssh` inside ComfyUI's own isolated venv.
 #[derive(Debug, Clone)]
 pub struct ComfyRunner {
@@ -451,9 +483,9 @@ impl ComfyRunner {
     /// Run (or return cached) a real ComfyUI benchmark cell on `pod_name` for `(model, case, gpu_sku)`.
     ///
     /// - Uploads any reference images/videos to `<comfy_dir>/inputs/`.
-    /// - Runs the pinned ComfyUI workflow or direct-worker inside `<comfy_dir>/.venv/bin/python`.
-    /// - For 12–16 GiB cards (`GpuProfile::lowvram_retry`), retries automatically with `--lowvram`
-    ///   then `--novram` if CUDA OOM is encountered.
+    /// - Runs the pinned ComfyUI workflow on ComfyUI's own server, started by `<comfy_dir>/.venv/bin/python`.
+    /// - Under a memory limit it's tried in each of [`LOW_MEMORY_TRIES`], and the fastest that finishes is the record. On 12 and
+    ///   16 GB cards (`GpuProfile::lowvram_retry`) the next one follows only where memory ran out.
     /// - Pulls the rendered `.png`/`.webp`/`.mp4` back from the pod and stores it in
     ///   `cache/blobs/<sha256>.<ext>` via [`BenchCache::store_blob`].
     /// - On failure, prints the FULL traceback to stderr immediately and records it verbatim in
@@ -467,6 +499,7 @@ impl ComfyRunner {
         case: &PromptCase,
         base_fingerprint: &BTreeMap<String, Value>,
     ) -> Result<CacheRecord> {
+        let case = &super::runners::at_our_size(model, case);
         let gpu_norm = normalize_gpu_id(gpu_sku);
         let profile: Option<&GpuProfile> = gpu_profile(&gpu_norm);
 
@@ -497,7 +530,7 @@ impl ComfyRunner {
             && matches!(model.id.as_str(), "p-h3-image" | "minimax-h3-image")
         {
             return Err(EvalError::Config(format!(
-                "ComfyUI direct recipe for `{}` is T2I-only and cannot accept reference images for case `{}`",
+                "the ComfyUI workflow for `{}` is T2I-only and cannot accept reference images for case `{}`",
                 model.id, case.id
             )));
         }
@@ -515,16 +548,16 @@ impl ComfyRunner {
             .map(normalize_comfy_lane_label);
 
         let lowvram_retry = self.gpu_memory_limit.is_some() || profile.is_some_and(|p| p.lowvram_retry);
-        let retry_flag_tiers: &[&str] = if lowvram_retry {
-            &["", "--lowvram", "--novram"]
-        } else {
-            &[""]
-        };
+        let retry_flag_tiers = if lowvram_retry { &LOW_MEMORY_TRIES[..] } else { &LOW_MEMORY_TRIES[..1] };
 
         let build_fp_and_flags = |tier_flag: &str| -> (BTreeMap<String, Value>, Vec<String>) {
             let mut fp = base_fingerprint.clone();
             fp.entry("gpu_sku".to_owned())
                 .or_insert_with(|| Value::String(gpu_norm.clone()));
+            // These two ran beside ComfyUI's server until 27 December 2026, so without its dynamic memory. Records of that don't count.
+            if matches!(model.id.as_str(), "p-h3-image" | "minimax-h3-image") {
+                fp.insert("run_by".to_owned(), Value::String("server".to_owned()));
+            }
             if let Some(ref dt) = matched_weight_dtype {
                 fp.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
             }
@@ -540,9 +573,7 @@ impl ComfyRunner {
                     flag_vec.push(tok.to_owned());
                 }
             }
-            if !tier_flag.is_empty() {
-                flag_vec.push(tier_flag.to_owned());
-            }
+            flag_vec.extend(tier_flag.split_whitespace().map(str::to_owned));
             if !flag_vec.is_empty() {
                 fp.insert("flags".to_owned(), Value::String(flag_vec.join(" ")));
             }
@@ -567,8 +598,7 @@ impl ComfyRunner {
                 )?;
                 let key = super::cache::with_gpu_memory_limit(key, self.gpu_memory_limit)?;
                 if let Some(hit) = cache.get_record("comfyui", &key)?
-                    && hit.status == "ok"
-                    && hit.output_blob.is_some()
+                    && still_counts(&hit)
                 {
                     return Ok(hit);
                 }
@@ -669,11 +699,8 @@ impl ComfyRunner {
             remote_ref_paths.push(remote_path);
         }
 
-        let mut last_parsed = ComfyCellOutput::default();
-        let mut final_tier_flag = "";
-
-        for tier_flag in retry_flag_tiers {
-            final_tier_flag = tier_flag;
+        let mut tries: Vec<(&str, ComfyCellOutput)> = Vec::new();
+        for &tier_flag in retry_flag_tiers {
             let (_, flag_vec) = build_fp_and_flags(tier_flag);
             let comfy_flags = filter_comfy_server_flags(&flag_vec);
 
@@ -683,16 +710,15 @@ impl ComfyRunner {
                 "case_id": case.id,
                 "category": case.category,
                 "media_kind": case.media_kind,
-                "prompt": case.prompt,
-                "seed": case.seed,
+                "pictures": (0..=self.warm_runs).map(|run| json!({"prompt": super::words::of_run(&case.prompt, run), "seed": case.seed + run as u64})).collect::<Vec<_>>(),
                 "width": case.width,
                 "height": case.height,
                 "steps": model.default_steps,
-                "warm_runs": self.warm_runs,
                 "flags": comfy_flags,
                 "ref_paths": remote_ref_paths,
                 "gpu_sku": gpu_norm,
                 "gpu_memory_limit": self.gpu_memory_limit,
+                "idle_gpu_max_mib": IDLE_GPU_MAX_USED_MIB,
             });
 
             let job_slug = format!("{}_{}", shell_safe(&model.id), shell_safe(&case.id));
@@ -708,30 +734,31 @@ impl ComfyRunner {
             let (ok, stdout, stderr) = run_pod_shell_raw(&self.cozy_bin, pod_name, &runner_cmd)?;
             let parsed = parse_comfy_cell_output(&stdout, &stderr);
 
-            if ok && parsed.status == "ok" {
-                last_parsed = parsed;
+            let works = ok && parsed.status == "ok";
+            if !works {
+                let err_text = parsed
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| combine_diagnostics(&stdout, &stderr));
+                eprintln!(
+                    "[comfy] {}/{} on {pod_name} ({gpu_norm}) with `{tier_flag}` failed (status={}):\n{err_text}",
+                    model.id, case.id, parsed.status
+                );
+            }
+            let short = parsed.status == "oom" || parsed.error.as_deref().is_some_and(|error| is_oom_text(&error.to_ascii_lowercase()));
+            let spoiled = parsed.status == SPOILED;
+            tries.push((tier_flag, parsed));
+            if spoiled {
                 break;
             }
-
-            let err_text = parsed
-                .error
-                .clone()
-                .unwrap_or_else(|| combine_diagnostics(&stdout, &stderr));
-            eprintln!(
-                "[comfy] {}/{} on {pod_name} ({gpu_norm}) failed (status={}):\n{err_text}",
-                model.id, case.id, parsed.status
-            );
-            let is_oom = parsed.status == "oom" || is_oom_text(&err_text.to_ascii_lowercase());
-            last_parsed = parsed;
-            if is_oom && lowvram_retry {
-                eprintln!(
-                    "[comfy] OOM on {gpu_norm} for {}/{} (tier `{tier_flag}`); retrying next VRAM tier",
-                    model.id, case.id
-                );
-                continue;
+            // Under a limit all are tried, as the first that finishes may be the slowest.
+            if self.gpu_memory_limit.is_none() && (works || !short) {
+                break;
             }
-            break;
         }
+        let outcomes = (tries.len() > 1).then(|| tries.iter().map(|(flags, output)| outcome(flags, output)).collect());
+        let (final_tier_flag, mut last_parsed) = best_try(tries);
+        last_parsed.tries = outcomes.unwrap_or_default();
 
         // Pull the rendered media blob back from the pod if execution succeeded.
         let mut downloaded_blob: Option<(Vec<u8>, String)> = None;
@@ -896,8 +923,14 @@ pub fn materialize_comfy_record(
             Value::String("gpu does not support fp8; fell back to bf16".to_owned()),
         );
     }
+    if !parsed.pictures.is_empty() {
+        metadata.insert(super::words::PICTURES.to_owned(), Value::Array(parsed.pictures.clone()));
+    }
     if !parsed.stages_s.is_empty() {
         metadata.insert("stages_s".to_owned(), serde_json::to_value(&parsed.stages_s)?);
+    }
+    if !parsed.tries.is_empty() {
+        metadata.insert("low_memory_tries".to_owned(), Value::Array(parsed.tries.clone()));
     }
 
     let mut telemetry = KernelTelemetry {
@@ -1062,6 +1095,7 @@ fn is_oom_text(lower: &str) -> bool {
         || lower.contains("cudaerrormemoryallocation")
         || lower.contains("cuda out of memory")
         || lower.contains("torch.outofmemoryerror")
+        || lower.contains("vram grow failed")
 }
 
 fn filter_comfy_server_flags(flags: &[String]) -> Vec<String> {
@@ -1339,6 +1373,21 @@ def used_mib() -> float:
     return float(out.splitlines()[0].strip())
 
 
+def gpu_processes() -> dict:
+    """Each process on the GPU with its memory in MiB."""
+    out = subprocess.check_output(["nvidia-smi", "-i", "0", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"], text=True, timeout=10)
+    rows = [line.split(",") for line in out.splitlines() if "," in line]
+    return {pid.strip(): float(mib) if mib.strip().isdigit() else 0.0 for pid, mib in rows}
+
+
+class Spoiled(RuntimeError):
+    """This run says nothing about how fast ComfyUI is."""
+
+
+# Cozy's own executor may stay on the GPU, idle and with little memory.
+IDLE = gpu_processes()
+
+
 class RestOfTheGpu:
     """Another process that holds the GPU's memory but for `limit` bytes, until this one ends."""
     HOLD = (
@@ -1349,6 +1398,7 @@ class RestOfTheGpu:
         "sys.stdin.read()\n"
     )
     held_mib = 0.0
+    processes = 0
 
     def __init__(self, limit: int):
         before = used_mib()
@@ -1358,6 +1408,7 @@ class RestOfTheGpu:
         if not free or int(free) > limit + (64 << 20):
             raise RuntimeError(f"at most {limit} bytes of the GPU should be free, but it's {free or 'unknown'}")
         RestOfTheGpu.held_mib = used_mib() - before
+        RestOfTheGpu.processes = 1
 
     def stop(self) -> None:
         self.proc.stdin.close()
@@ -1365,9 +1416,12 @@ class RestOfTheGpu:
 
 
 class NvmlPeak:
+    """The most of the GPU's memory that ComfyUI had, and whether anything else ran on the GPU meanwhile."""
     def __init__(self, interval: float = 0.15):
         self.interval = interval
         self.peak_mib = 0.0
+        self.shared = False
+        self.seen = False
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
 
@@ -1383,6 +1437,10 @@ class NvmlPeak:
         while not self._stop.is_set():
             try:
                 self.peak_mib = max(self.peak_mib, used_mib())
+                now = gpu_processes()
+                new = len(now.keys() - IDLE.keys())
+                self.seen |= new > RestOfTheGpu.processes
+                self.shared |= new > 1 + RestOfTheGpu.processes or any(now.get(pid, 0.0) > mib + 64 for pid, mib in IDLE.items())
             except Exception:
                 pass
             self._stop.wait(self.interval)
@@ -1544,6 +1602,8 @@ class ComfyServer:
             e2e_s = round(time.perf_counter() - t0, 3)
             peak_mib = mon.stop()
             ws.close()
+            if mon.shared:
+                raise Spoiled("something else ran on the GPU meanwhile, so this time doesn't count")
 
             # Locate the rendered output artifact via /history/<pid> or prefix glob.
             out_path = None
@@ -1578,18 +1638,21 @@ class ComfyServer:
 
             return {
                 "e2e_s": e2e_s,
+                "alone_on_gpu": mon.seen or None,
                 "peak_vram_mib": peak_mib,
                 "stages_s": stages,
                 "steps_ms": steps_ms,
                 "output_path": str(out_path),
             }
-        except Exception:
+        except Exception as exc:
             mon.stop()
+            if mon.shared and not isinstance(exc, Spoiled):
+                exc = Spoiled(f"something else ran on the GPU as ComfyUI failed: {exc}")
             try:
                 ws.close()
             except Exception:
                 pass
-            raise
+            raise exc
 
 
 def render_graph(tmpl: dict, vals: dict) -> dict:
@@ -1640,25 +1703,49 @@ GRAPHS = {
 }
 
 
+GRAPHS["minimax-h3-image"] = {
+    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "minimax_h3_image_pruned_int8_convrot.safetensors", "weight_dtype": "default"}},
+    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "type": "minimax", "device": "default"}},
+    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_image_vae_fp16.safetensors"}},
+    "4": {"class_type": "MiniMaxH3ImageConditioning", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "$prompt", "width": "$width", "height": "$height"}},
+    "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+    "6": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": "$seed", "steps": "$steps", "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["4", 1], "denoise": 1.0}},
+    "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
+    "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": "$prefix"}},
+}
+GRAPHS["p-h3-image"] = {
+    "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "p-h3-image_int8_convrot.safetensors", "weight_dtype": "default"}},
+    "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "p-h3-image_text_encoder_int8_convrot.safetensors", "type": "minimax", "device": "default"}},
+    "3": {"class_type": "VAELoader", "inputs": {"vae_name": "p-h3-image_vae_bf16.safetensors"}},
+    "4": {"class_type": "MiniMaxH3SigmaShift", "inputs": {"model": ["1", 0], "shift_video": 1.0, "shift_audio": 1.0}},
+    "5": {"class_type": "PH3ImageConditioning", "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "$prompt", "width": "$width", "height": "$height"}},
+    "6": {"class_type": "BasicGuider", "inputs": {"model": ["4", 0], "conditioning": ["5", 0]}},
+    "7": {"class_type": "RandomNoise", "inputs": {"noise_seed": "$seed"}},
+    "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+    "9": {"class_type": "ManualSigmas", "inputs": {"sigmas": "1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0"}},
+    "10": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["7", 0], "guider": ["6", 0], "sampler": ["8", 0], "sigmas": ["9", 0], "latent_image": ["5", 1]}},
+    "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+    "12": {"class_type": "SaveImage", "inputs": {"images": ["11", 0], "filename_prefix": "$prefix"}},
+}
+
+
 def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: dict) -> dict:
-    warm_runs = int(JOB.get("warm_runs", 2))
-    total_iters = 1 + warm_runs
     case_id = JOB["case_id"]
-    seed = int(JOB.get("seed", 42))
-    prompt = JOB.get("prompt", "")
     srv = ComfyServer(flags, OUT_DIR / f"comfy_{model}_{case_id}.log")
     cold_s = None
     warm_times_s = []
     peak_mib = 0.0
-    last_out = None
+    first_out = None
     last_stages = {}
     last_steps = []
+    pictures = []
+    encoder = next(node["class_type"] for node in GRAPHS[graph_key].values() if "$prompt" in node["inputs"].values())
     try:
         srv.start()
-        for it in range(total_iters):
+        for it, picture in enumerate(JOB["pictures"]):
             tier = "cold" if it == 0 else f"w{it}"
             prefix = f"comfy_{model}_{case_id}_{tier}"
-            vals = dict(base_vals, prompt=prompt, seed=seed + it, prefix=prefix)
+            vals = dict(base_vals, prompt=picture["prompt"], seed=picture["seed"], prefix=prefix)
             g = render_graph(GRAPHS[graph_key], vals)
             res = srv.run_graph(g, prefix)
             if it == 0:
@@ -1666,9 +1753,12 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
             else:
                 warm_times_s.append(res["e2e_s"])
             peak_mib = max(peak_mib, float(res.get("peak_vram_mib") or 0.0))
-            last_out = res["output_path"]
+            first_out = first_out or res["output_path"]
             last_stages = res.get("stages_s") or {}
             last_steps = res.get("steps_ms") or []
+            if encoder not in last_stages:
+                raise Spoiled(f"ComfyUI had the text of `{tier}` in its cache, so its time doesn't count")
+            pictures.append(dict(picture, e2e_s=res["e2e_s"], alone_on_gpu=res["alone_on_gpu"], text_encoded_s=last_stages[encoder]))
     finally:
         srv.stop()
     return {
@@ -1676,222 +1766,17 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
         "warm_times_s": warm_times_s,
         "warm_median_s": round(statistics.median(warm_times_s), 3) if warm_times_s else cold_s,
         "peak_vram_mib": peak_mib,
-        "output_path": last_out,
+        "output_path": first_out,
         "stages_s": last_stages,
         "steps_ms": last_steps,
-    }
-
-
-def run_direct_model(model: str, flags: list[str]) -> dict:
-    sys.argv = ["main.py", *flags]
-    os.chdir(COMFY_DIR)
-    if str(COMFY_DIR) not in sys.path:
-        sys.path.insert(0, str(COMFY_DIR))
-
-    import torch
-    import comfy.sd
-    import comfy.sample
-    import comfy.utils
-    import comfy.model_management
-    import nodes
-    from PIL import Image
-    import numpy as np
-
-    def load_img(path: Path):
-        im = Image.open(path).convert("RGB")
-        arr = np.asarray(im, dtype=np.float32) / 255.0
-        return torch.from_numpy(arr).unsqueeze(0)
-
-    def save_img(t, out_p: Path):
-        if t.ndim == 5:
-            t = t.reshape(-1, t.shape[-3], t.shape[-2], t.shape[-1])
-        px = (t[0].clamp(0, 1) * 255).to(torch.uint8).contiguous().cpu().numpy()
-        Image.fromarray(px, "RGB").save(out_p)
-        return int(px.shape[1]), int(px.shape[0])
-
-    def load_vid(mp4_path: Path):
-        import av
-        c = av.open(str(mp4_path))
-        st = c.streams.video[0]
-        fps = float(st.average_rate) if st.average_rate else 24.0
-        frames = [f.to_ndarray(format="rgb24") for f in c.decode(video=0)]
-        c.close()
-        return torch.from_numpy(np.stack(frames, axis=0).astype(np.float32) / 255.0), fps
-
-    def save_vid(t, out_p: Path, fps: float = 24.0):
-        import av
-        if t.ndim == 5:
-            t = t.reshape(-1, t.shape[-3], t.shape[-2], t.shape[-1])
-        arr = (t.clamp(0, 1) * 255).to(torch.uint8).contiguous().cpu().numpy()
-        n, h, w, _ = arr.shape
-        c = av.open(str(out_p), mode="w")
-        st = c.add_stream("libx264", rate=round(fps))
-        st.width, st.height, st.pix_fmt = w, h, "yuv420p"
-        st.options = {"crf": "18", "preset": "fast"}
-        for i in range(n):
-            fr = av.VideoFrame.from_ndarray(arr[i], format="rgb24")
-            for pkt in st.encode(fr):
-                c.mux(pkt)
-        for pkt in st.encode():
-            c.mux(pkt)
-        c.close()
-        return int(w), int(h)
-
-    warm_runs = int(JOB.get("warm_runs", 2))
-    total_iters = 1 + warm_runs
-    case_id = JOB["case_id"]
-    seed_base = int(JOB.get("seed", 42))
-    prompt = JOB.get("prompt", "")
-    refs = [Path(p) for p in (JOB.get("ref_paths") or [])]
-
-    cold_s = None
-    warm_times_s = []
-    peak_mib = 0.0
-    last_out = None
-    last_w = JOB.get("width")
-    last_h = JOB.get("height")
-    last_stages = {}
-    last_steps = []
-
-    if model == "p-h3-image":
-        if refs:
-            raise ValueError("ComfyUI direct recipe for p-h3-image is T2I-only and cannot consume ref_paths")
-        from comfy_extras.nodes_minimax_h3 import PH3ImageConditioning, MiniMaxH3SigmaShift
-        from comfy_extras.nodes_custom_sampler import BasicGuider, KSamplerSelect, RandomNoise
-        dit_p = str(MODELS_DIR / "diffusion_models/p-h3-image_int8_convrot.safetensors")
-        te_p = str(MODELS_DIR / "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors")
-        vae_p = str(MODELS_DIR / "vae/p-h3-image_vae_bf16.safetensors")
-        w = int(JOB.get("width") or 1024)
-        h = int(JOB.get("height") or 1024)
-        t_load = time.perf_counter()
-        m = comfy.sd.load_diffusion_model(dit_p)
-        m = MiniMaxH3SigmaShift.execute(model=m, shift_video=1.0, shift_audio=1.0).result[0]
-        clip = comfy.sd.load_clip(ckpt_paths=[te_p], embedding_directory=None, clip_type=comfy.sd.CLIPType.MINIMAX)
-        vae_sd, vae_meta = comfy.utils.load_torch_file(vae_p, return_metadata=True)
-        vae = comfy.sd.VAE(sd=vae_sd, metadata=vae_meta)
-        torch.cuda.synchronize()
-        load_s = round(time.perf_counter() - t_load, 3)
-        sigmas = torch.tensor([1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0], dtype=torch.float32)
-        sampler = KSamplerSelect.execute(sampler_name="euler").result[0]
-
-        for it in range(total_iters):
-            seed = seed_base + it
-            mon = NvmlPeak(0.15)
-            mon.start()
-            t0 = time.perf_counter()
-            pos, latent_dict = PH3ImageConditioning.execute(clip=clip, prompt=prompt, width=w, height=h, vae=vae).result
-            torch.cuda.synchronize()
-            enc_s = round(time.perf_counter() - t0, 3)
-            guider = BasicGuider.execute(model=m, conditioning=pos).result[0]
-            noise_obj = RandomNoise.execute(noise_seed=seed).result[0]
-            latent_image = comfy.sample.fix_empty_latent_channels(m, latent_dict["samples"])
-            noise_t = noise_obj.generate_noise(dict(latent_dict, samples=latent_image))
-            steps_ms = []
-            mark = [time.perf_counter()]
-            def on_step(_s, _x0, _x, _tot):
-                now = time.perf_counter()
-                steps_ms.append(round((now - mark[0]) * 1000.0, 2))
-                mark[0] = now
-            t_den = time.perf_counter()
-            with torch.no_grad():
-                samples = guider.sample(noise_t, latent_image, sampler, sigmas, denoise_mask=None, callback=on_step, disable_pbar=True, seed=seed)
-                torch.cuda.synchronize()
-            den_s = round(time.perf_counter() - t_den, 3)
-            t_dec = time.perf_counter()
-            with torch.no_grad():
-                vid_lat = samples.tensors[0] if getattr(samples, "is_nested", False) else samples
-                img = vae.decode(vid_lat)
-                torch.cuda.synchronize()
-            dec_s = round(time.perf_counter() - t_dec, 3)
-            out_p = OUT_DIR / f"comfy_{model}_{case_id}_{'cold' if it == 0 else f'w{it}'}.png"
-            last_w, last_h = save_img(img, out_p)
-            req_s = round(time.perf_counter() - t0, 3)
-            peak_mib = max(peak_mib, mon.stop())
-            e2e = round(req_s + load_s, 3) if it == 0 else req_s
-            if it == 0:
-                cold_s = e2e
-            else:
-                warm_times_s.append(e2e)
-            last_out = str(out_p)
-            last_stages = {"load": load_s if it == 0 else 0.0, "encode": enc_s, "denoise": den_s, "decode": dec_s}
-            last_steps = steps_ms
-
-    elif model == "minimax-h3-image":
-        if refs:
-            raise ValueError("ComfyUI direct recipe for minimax-h3-image is T2I-only and cannot consume ref_paths")
-        from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
-        dit_p = str(MODELS_DIR / "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors")
-        te_p = str(MODELS_DIR / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
-        vae_p = str(MODELS_DIR / "vae/minimax_h3_image_vae_fp16.safetensors")
-        w = int(JOB.get("width") or 2048)
-        h = int(JOB.get("height") or 2048)
-        steps = int(JOB.get("steps") or 6)
-        t_load = time.perf_counter()
-        m = comfy.sd.load_diffusion_model(dit_p)
-        clip = comfy.sd.load_clip(ckpt_paths=[te_p], embedding_directory=None, clip_type=comfy.sd.CLIPType.MINIMAX)
-        vae_sd, vae_meta = comfy.utils.load_torch_file(vae_p, return_metadata=True)
-        vae = comfy.sd.VAE(sd=vae_sd, metadata=vae_meta)
-        torch.cuda.synchronize()
-        load_s = round(time.perf_counter() - t_load, 3)
-
-        for it in range(total_iters):
-            seed = seed_base + it
-            mon = NvmlPeak(0.15)
-            mon.start()
-            t0 = time.perf_counter()
-            pos, latent_dict = MiniMaxH3ImageConditioning.execute(clip=clip, prompt=prompt, width=w, height=h, vae=vae).result
-            neg = [[torch.zeros_like(pos[0][0]), {**pos[0][1]}]]
-            torch.cuda.synchronize()
-            enc_s = round(time.perf_counter() - t0, 3)
-            latent_image = comfy.sample.fix_empty_latent_channels(m, latent_dict["samples"])
-            noise = comfy.sample.prepare_noise(latent_image, seed, None)
-            steps_ms = []
-            mark = [time.perf_counter()]
-            def on_step(_s, _x0, _x, _tot):
-                now = time.perf_counter()
-                steps_ms.append(round((now - mark[0]) * 1000.0, 2))
-                mark[0] = now
-            t_den = time.perf_counter()
-            with torch.no_grad():
-                samples = comfy.sample.sample(m, noise, steps, 1.0, "euler", "simple", pos, neg, latent_image, denoise=1.0, callback=on_step, disable_pbar=True, seed=seed)
-                torch.cuda.synchronize()
-            den_s = round(time.perf_counter() - t_den, 3)
-            t_dec = time.perf_counter()
-            with torch.no_grad():
-                img = vae.decode(samples)
-                torch.cuda.synchronize()
-            dec_s = round(time.perf_counter() - t_dec, 3)
-            out_p = OUT_DIR / f"comfy_{model}_{case_id}_{'cold' if it == 0 else f'w{it}'}.png"
-            last_w, last_h = save_img(img, out_p)
-            req_s = round(time.perf_counter() - t0, 3)
-            peak_mib = max(peak_mib, mon.stop())
-            e2e = round(req_s + load_s, 3) if it == 0 else req_s
-            if it == 0:
-                cold_s = e2e
-            else:
-                warm_times_s.append(e2e)
-            last_out = str(out_p)
-            last_stages = {"load": load_s if it == 0 else 0.0, "encode": enc_s, "denoise": den_s, "decode": dec_s}
-            last_steps = steps_ms
-
-    else:
-        raise ValueError(f"unsupported direct ComfyUI model: {model}")
-
-    return {
-        "cold_s": cold_s,
-        "warm_times_s": warm_times_s,
-        "warm_median_s": round(statistics.median(warm_times_s), 3) if warm_times_s else cold_s,
-        "peak_vram_mib": peak_mib,
-        "output_path": last_out,
-        "width": last_w,
-        "height": last_h,
-        "stages_s": last_stages,
-        "steps_ms": last_steps,
+        "pictures": pictures,
     }
 
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if sum(IDLE.values()) > JOB["idle_gpu_max_mib"]:
+        raise Spoiled(f"something else is on the GPU already, with MiB by process: {IDLE}")
     model = JOB["model"]
     flags = list(JOB.get("flags") or [])
     w = int(JOB.get("width") or 1024)
@@ -1904,12 +1789,12 @@ def main() -> None:
         dl_file("PrunaAI/P-H3-Image-comfy", "diffusion_models/p-h3-image_int8_convrot.safetensors", "diffusion_models")
         dl_file("PrunaAI/P-H3-Image-comfy", "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors", "text_encoders")
         dl_file("PrunaAI/P-H3-Image-comfy", "vae/p-h3-image_vae_bf16.safetensors", "vae")
-        res = run_direct_model(model, flags)
+        res = run_server_model(model, model, flags, {"width": w, "height": h})
     elif model == "minimax-h3-image":
         dl_file("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "text_encoders")
         dl_file("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors", "diffusion_models")
         dl_file("Comfy-Org/MiniMax-H3-Image", "vae/minimax_h3_image_vae_fp16.safetensors", "vae")
-        res = run_direct_model(model, flags)
+        res = run_server_model(model, model, flags, {"width": int(JOB.get("width") or 2048), "height": int(JOB.get("height") or 2048), "steps": int(steps or 6)})
     elif model == "qwen-image-2":
         dl_file("Comfy-Org/Qwen-Image-2.1", "text_encoders/qwen3vl_8b_int8_convrot.safetensors", "text_encoders")
         dl_file("Comfy-Org/Qwen-Image-2.1", "diffusion_models/qwen_image_2.1_int8_convrot.safetensors", "diffusion_models")
@@ -1940,6 +1825,7 @@ def main() -> None:
         "height": res.get("height") or h,
         "stages_s": res.get("stages_s") or {},
         "steps_ms": res.get("steps_ms") or [],
+        "pictures": res["pictures"],
         "comfy_fingerprint": collect_fingerprint(),
     })
 
@@ -1952,7 +1838,7 @@ if __name__ == "__main__":
         sys.stderr.write(tb + "\n")
         sys.stderr.flush()
         lower = tb.lower()
-        st = "oom" if ("out of memory" in lower or "cudaerrormemoryallocation" in lower) else "error"
+        st = "spoiled" if isinstance(exc, Spoiled) else "oom" if any(short in lower for short in ("out of memory", "cudaerrormemoryallocation", "vram grow failed")) else "error"
         emit({
             "status": st,
             "error": tb,
@@ -2117,7 +2003,9 @@ mod tests {
             height: Some(12),
             stages_s: BTreeMap::new(),
             steps_ms: vec![450.0, 310.0],
+            pictures: vec![json!({"prompt": "a fox", "seed": 1}), json!({"prompt": "Take 2: a fox", "seed": 2}), json!({"prompt": "Take 3: a fox", "seed": 3})],
             comfy_fingerprint: fp.clone(),
+            tries: Vec::new(),
         };
 
         let rec = materialize_comfy_record(
@@ -2137,6 +2025,16 @@ mod tests {
             Some((&png_bytes, "png")),
         )
         .unwrap();
+
+        assert!(still_counts(&rec));
+        let mut same_words = rec.clone();
+        same_words.metadata.remove(super::super::words::PICTURES);
+        assert!(!still_counts(&same_words));
+        // Under a limit, one from before the three tries doesn't.
+        let mut limited = CacheRecord { gpu_memory_limit: Some(6 << 30), ..rec.clone() };
+        assert!(!still_counts(&limited));
+        limited.metadata.insert("low_memory_tries".to_owned(), Value::Array(Vec::new()));
+        assert!(still_counts(&limited));
 
         assert_eq!(rec.status, "ok");
         assert_eq!(rec.track, "comfyui");
@@ -2189,6 +2087,30 @@ mod tests {
     }
 
     #[test]
+    fn the_fastest_low_memory_try_that_finishes_counts() {
+        let ended = |status: &str, warm: Option<f64>, error: Option<&str>| ComfyCellOutput { status: status.to_owned(), warm_median_s: warm, error: error.map(str::to_owned), ..ComfyCellOutput::default() };
+        let [as_it_comes, estimates, novram] = LOW_MEMORY_TRIES;
+        let slow_first = vec![(as_it_comes, ended("ok", Some(90.0), None)), (estimates, ended("oom", None, Some("CUDA out of memory"))), (novram, ended("ok", Some(60.0), None))];
+        assert_eq!(best_try(slow_first).0, novram);
+        let spoiled_first = vec![(as_it_comes, ended(SPOILED, None, Some("something else ran on the GPU"))), (novram, ended("ok", Some(23.9), None))];
+        assert_eq!(best_try(spoiled_first).1.status, SPOILED);
+        assert!(COMFY_REMOTE_DRIVER_SRC.contains(&format!("st = \"{SPOILED}\" if")));
+        let none = vec![(as_it_comes, ended("oom", None, Some("first"))), (novram, ended("oom", None, Some("last")))];
+        assert_eq!(best_try(none).1.error.as_deref(), Some("first"));
+        assert_eq!(outcome(novram, &ended("oom", None, Some("Traceback\nRuntimeError: VRAM grow failed: 404404224 bytes\n")))["error"], "RuntimeError: VRAM grow failed: 404404224 bytes");
+        assert!(is_oom_text("runtimeerror: vram grow failed: 404404224 bytes"));
+        assert_eq!(filter_comfy_server_flags(&estimates.split_whitespace().map(str::to_owned).collect::<Vec<_>>()), ["--disable-dynamic-vram", "--lowvram"]);
+    }
+
+    /// ComfyUI turns its dynamic memory on in `main.py`, so a model that isn't run on its server is run without it.
+    #[test]
+    fn every_model_runs_on_comfyuis_own_server() {
+        for model in COMFY_SUPPORTED_MODELS {
+            assert!(COMFY_REMOTE_DRIVER_SRC.contains(&format!("\"{model}\"")) && !COMFY_REMOTE_DRIVER_SRC.contains("import comfy"), "{model}");
+        }
+    }
+
+    #[test]
     fn comfy_supported_models_cover_all_required_catalog_models() {
         for required in [
             "p-h3-image",
@@ -2202,7 +2124,7 @@ mod tests {
             );
         }
 
-        // T2I-only ComfyUI direct recipes must refuse reference-bearing cases loudly instead of
+        // T2I-only ComfyUI workflows must refuse reference-bearing cases loudly instead of
         // silently dropping refs.
         let dir = tempfile::tempdir().unwrap();
         let cache = BenchCache::open(dir.path().join("cache")).unwrap();
@@ -2233,7 +2155,7 @@ mod tests {
             let model = crate::bench::schema::find_model_spec(t2i_only).unwrap();
             let err = runner
                 .run_case(&cache, "pod", "h100-sxm5-80gb", &model, &edit_case, &BTreeMap::new())
-                .expect_err("T2I-only ComfyUI recipe must reject ref_paths");
+                .expect_err("a T2I-only ComfyUI workflow must reject ref_paths");
             assert!(
                 err.to_string().contains("T2I-only"),
                 "expected T2I-only error for {t2i_only}, got: {err}"

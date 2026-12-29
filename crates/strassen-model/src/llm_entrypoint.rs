@@ -11,9 +11,10 @@
 //! - Model-published default sampling resolution via [`LlmArchSpec::default_sampling`] and MTP
 //!   [`DraftPolicy`] parsing (`"auto"`, `"off"`, `"force:1..16"`).
 //! - Unified streaming generation runner ([`run_llm_plan`], [`run_llm_batch_entrypoint`],
-//!   [`run_llm_text_entrypoint`]) executing exclusively over `strassen::prelude::*` (`Request`,
-//!   `Chat`, `Turn`, `GenerateOptions`) with architecture resolution performed strictly once at
-//!   checkpoint mount time via [`MountedLlmRuntime`] (`cr-470` zero-overhead hot-path invariant).
+//!   [`run_llm_text_entrypoint`]) executing exclusively over `strassen::prelude::*` +
+//!   `strassen::llm::prelude::*` (`Request`, `Chat`, `Turn`, `GenerateOptions`) with architecture
+//!   resolution performed strictly once at checkpoint mount time via [`MountedLlmRuntime`]
+//!   (`cr-470` zero-overhead hot-path invariant).
 //! - Declarative [`llm_package`] builder configuring [`BoundaryWirePolicy::strict`],
 //!   [`validate_llm_before_load`], and [`build_llm_mount_plan`].
 //!
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 use cozy_plugin_spec::{MediaKind, ModelSpec, PromptInput, StagedInputs, StagedMedia};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::boundary::{BoundaryWirePolicy, TypedPrepareCtx};
@@ -44,12 +46,12 @@ use crate::weights::WeightSlots;
 pub const DEFAULT_CAPTION_PROMPT: &str = "Say what this shows, in one or two plain sentences, for someone who can't see it: who or what it is and how it looks. Say only what you can see.";
 
 /// Canonical default weight slot name for generative native LLM checkpoints.
-pub const DEFAULT_LLM_MODEL_SLOT: &str = "model";
+pub(crate) const DEFAULT_LLM_MODEL_SLOT: &str = "model";
 /// Default output token ceiling ("Adequate Output Length" across modern reasoning models) when a
 /// request leaves `max_tokens` unset.
 pub const DEFAULT_MAX_TOKENS: u32 = strassen::author::llm::MAX_ANSWER_TOKENS;
 /// Canonical inline media placeholder token interleaved 1:1 with attached [`Media`] handles.
-pub const MEDIA_MARKER: &str = "<__media__>";
+pub(crate) const MEDIA_MARKER: &str = "<__media__>";
 
 // The catalog classifies both envelopes as text. The child receives the complete JSON record, so
 // selecting its inner field would break decoding.
@@ -157,7 +159,7 @@ pub struct LlmResolvedPlan {
 }
 
 /// Wire string encoding of a [`StopReason`].
-pub fn stop_reason_wire(stop: &StopReason) -> &'static str {
+pub(crate) fn stop_reason_wire(stop: &StopReason) -> &'static str {
     match stop {
         StopReason::Eos | StopReason::StopString(_) | StopReason::StopToken(_) => "stop",
         StopReason::MaxTokens => "length",
@@ -168,7 +170,7 @@ pub fn stop_reason_wire(stop: &StopReason) -> &'static str {
 
 /// Aggregate per-item finish reasons into a single backward-compatible top-level summary without
 /// letting a later `"stop"` mask an earlier `"length"`, `"capacity"`, or `"cancelled"` item.
-pub fn aggregate_finish_reason(reasons: &[&'static str]) -> &'static str {
+pub(crate) fn aggregate_finish_reason(reasons: &[&'static str]) -> &'static str {
     if reasons.contains(&"cancelled") {
         "cancelled"
     } else if reasons.contains(&"capacity") {
@@ -181,7 +183,7 @@ pub fn aggregate_finish_reason(reasons: &[&'static str]) -> &'static str {
 }
 
 /// Standard OpenAI/Cozy token-usage wire envelope including speculative draft statistics.
-pub fn usage_wire_json(
+pub(crate) fn usage_wire_json(
     prompt: u32,
     cached: u32,
     generated: u32,
@@ -200,18 +202,18 @@ pub fn usage_wire_json(
 
 /// Aggregated completion metadata for single-item or batched LLM generations.
 #[derive(Debug, Clone)]
-pub struct BatchCompletionSummary {
-    pub finish_reason: &'static str,
-    pub finish_reasons: Vec<&'static str>,
-    pub items: Vec<Value>,
-    pub usage: Value,
-    pub single_json: Option<Value>,
-    pub aligned_jsons: Option<Vec<Value>>,
+pub(crate) struct BatchCompletionSummary {
+    pub(crate) finish_reason: &'static str,
+    pub(crate) finish_reasons: Vec<&'static str>,
+    pub(crate) items: Vec<Value>,
+    pub(crate) usage: Value,
+    pub(crate) single_json: Option<Value>,
+    pub(crate) aligned_jsons: Option<Vec<Value>>,
 }
 
 /// Summarize per-item finish reasons, usages, and optional JSON-schema parsed outputs while
 /// keeping per-index alignment intact when some batch items truncate or fail JSON parsing.
-pub fn summarize_batch_completion(
+pub(crate) fn summarize_batch_completion(
     batch_output: bool,
     has_schema: bool,
     item_finishes: Vec<&'static str>,
@@ -464,7 +466,7 @@ fn load_media_part(
 ///
 /// Architecture lookup (`&'static Lm`, `resolve_reasoning`, `default_sampling`) happens strictly
 /// ONCE before the conversation loop — NEVER per token (`cr-470` zero-overhead hot-path invariant).
-pub async fn run_llm_plan(
+pub(crate) async fn run_llm_plan(
     req: &mut Request<'_>,
     plan: &LlmResolvedPlan,
 ) -> strassen::prelude::Result<Vec<String>> {
@@ -635,7 +637,11 @@ pub async fn run_llm_plan(
             };
             let tokens = prompt_tokens.len() + generated.tokens.len() - thought;
             if let Some(room) = req.room(&mut sess, model)? {
-                req.set_output_meta("context", json!({"tokens": tokens, "fits": room.fits, "target": room.target}));
+                let mut context = json!({"tokens": tokens, "fits": room.fits, "target": room.target});
+                if room.short_of_ram {
+                    context["short_of_ram"] = json!(true);
+                }
+                req.set_output_meta("context", context);
             }
         }
         if plan.conversations.len() == 1
@@ -734,7 +740,7 @@ pub async fn run_llm_text_entrypoint(
 
 /// Parse an optional wire `draft_policy` (`"auto"`, `"off"`, or `"force:1..16"`), defaulting to
 /// [`DraftPolicy::Auto`].
-pub fn parse_draft_policy(raw: Option<&str>) -> std::result::Result<DraftPolicy, ModelError> {
+pub(crate) fn parse_draft_policy(raw: Option<&str>) -> std::result::Result<DraftPolicy, ModelError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(DraftPolicy::Auto);
     };
@@ -1265,7 +1271,7 @@ pub fn build_llm_prompt_turn_plan(
 
 /// Build [`EntrypointPrepareHints`] from a resolved [`LlmResolvedPlan`] and staged media lists,
 /// attaching the typed plan via `hints.set_prepared_state(plan)` (zero JSON round-trip).
-pub fn finalize_llm_hints(
+pub(crate) fn finalize_llm_hints(
     ctx: &TypedPrepareCtx<'_>,
     plan: LlmResolvedPlan,
     staged_images: Vec<StagedMediaRegistration>,
@@ -1324,7 +1330,7 @@ pub fn prepare_llm_prompt_turn_hints(
 /// Validate a native LLM checkpoint header before weight loading (zero weight I/O), failing closed
 /// with [`ModelError::LlmUnavailable`] for unsupported architectures and rejecting encode-only
 /// checkpoints loudly.
-pub fn validate_llm_before_load(
+pub(crate) fn validate_llm_before_load(
     _hints: &EntrypointPrepareHints,
     weights: &WeightSlots,
 ) -> Planned<()> {
@@ -1343,7 +1349,7 @@ pub fn validate_llm_before_load(
 }
 
 /// Build the standard declarative [`EntrypointMountPlan`] for a concurrent native LLM package.
-pub fn build_llm_mount_plan(
+pub(crate) fn build_llm_mount_plan(
     _weights: &WeightSlots,
     _hints: &EntrypointPrepareHints,
 ) -> Planned<EntrypointMountPlan> {

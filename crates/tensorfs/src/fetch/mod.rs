@@ -36,7 +36,7 @@ pub use volume::VolumeOrigin;
 
 use crate::err::{refuse, Code, Refusal, Result};
 use crate::format::{self, Header, ObjectRef, Tree};
-pub use ask::{Backoff, ATTEMPTS};
+pub use ask::{just_unreached, unreached, Backoff, ATTEMPTS};
 pub use download::{install_received, installing, starting, sustained, Fetching, Installing, Phase, Starting, Sustained, BACKGROUND, EMERGENCY, SOFTWARE};
 use ask::Weather;
 use download::{Shared, Task};
@@ -145,10 +145,11 @@ pub async fn get_pinned_into(url: &str, part: &Path, moved: &mut (dyn FnMut(u64)
 }
 
 /// GET a link a person wrote into `sink`, for a caller that judges what it gets itself: http or https, a public
-/// address (or a declared local origin) at every hop, 5 redirects at most, asked as [`get_pinned`] asks.
-pub async fn get_link(url: &str, sink: &mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send + '_)) -> Result<()> {
+/// address (or a declared local origin) at every hop, 5 redirects at most, asked as [`get_pinned`] asks. `sized` is told how long it is,
+/// if its answer says that, and may refuse it: no request of its own asks, as a link may be good for one.
+pub async fn get_link(url: &str, sized: &mut (dyn FnMut(u64) -> Result<()> + Send + '_), sink: &mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send + '_)) -> Result<()> {
     let policy = SourcePolicy { any_host: true, plaintext: true, max_redirects: 5, ..Default::default() };
-    get_body(policy, url, &[], 0, sink).await
+    answered(url, ask::get_sized(&Client::new(policy), url, &[], None, None, sink, sized).await, 0)
 }
 
 /// [`get_pinned`] from byte 0, also trusting the CA certificates in `roots` (PEM): a Hub's own files under its private CA.
@@ -167,7 +168,10 @@ async fn get_body(policy: SourcePolicy, url: &str, headers: &[(String, String)],
 
 async fn get_with(client: &Client, url: &str, headers: &[(String, String)], from: u64, sink: &mut (dyn FnMut(u64, &[u8]) -> Result<()> + Send + '_)) -> Result<()> {
     let range = (from > 0).then_some((from, None));
-    let got = ask::get(client, url, headers, None, range, sink).await;
+    answered(url, ask::get(client, url, headers, None, range, sink).await, from)
+}
+
+fn answered(url: &str, got: std::result::Result<std::result::Result<HeaderMap, u16>, GetError>, from: u64) -> Result<()> {
     match got.map_err(GetError::refusal)? {
         Ok(_) => Ok(()),
         Err(416) if from > 0 => Ok(()),
@@ -235,6 +239,8 @@ pub struct Want<'a> {
     pub components: Option<&'a [String]>,
     pub priority: u64,
     pub progress: Option<&'a Progress>,
+    /// They are a model's, and leave its room on the disk (`Store::partial_of_model`).
+    pub model: bool,
 }
 
 /// A pull's bytes: all it needs, and those here so far ([`Progress::done`]).
@@ -420,7 +426,7 @@ impl Fetcher {
                     }
                 }
                 false => {
-                    let waiter = self.shared.want(object, origin, want.priority);
+                    let waiter = self.shared.want(object, origin, want.priority, want.model);
                     if let Some(progress) = want.progress {
                         progress.arriving.lock().unwrap().insert(object.sha256.clone(), waiter.task());
                     }

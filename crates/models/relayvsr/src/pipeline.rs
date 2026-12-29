@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas};
 use strassen_media::image::RgbImage;
+use strassen_model::media_err;
 
 use crate::config::{FRAME_STRIDE, RelayVsrConfig, WAN_LQ_UNSHUFFLE_FACTOR};
 use crate::flash_vsr::{
@@ -133,19 +134,89 @@ fn rgb8_to_bf16_lut() -> &'static [[u8; 2]; 256] {
     })
 }
 
+#[inline]
+fn f32_norm_to_rgb8(v: f32) -> u8 {
+    ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8
+}
+
 fn bf16_to_rgb8_lut() -> &'static [u8; 65536] {
     static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
     LUT.get_or_init(|| {
         let mut table = vec![0u8; 65536];
         for (bits, slot) in table.iter_mut().enumerate() {
-            let v = bf16_bits_to_f32(bits as u16);
-            *slot = ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+            *slot = f32_norm_to_rgb8(bf16_bits_to_f32(bits as u16));
         }
         table
             .into_boxed_slice()
             .try_into()
             .expect("65536-byte BF16->RGB8 LUT")
     })
+}
+
+fn fill_padded_rgb_planes<T: Copy>(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    out_w: usize,
+    out_h: usize,
+    lut: &[T; 256],
+    dst: &mut [T],
+) {
+    let plane = out_h * out_w;
+    let (r_plane, gb_planes) = dst.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+    let src_row_bytes = w * 3;
+    let pad_w = out_w - w;
+    for y in 0..h {
+        let src_row = &rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
+        let dst_off = y * out_w;
+        let r_row = &mut r_plane[dst_off..dst_off + out_w];
+        let g_row = &mut g_plane[dst_off..dst_off + out_w];
+        let b_row = &mut b_plane[dst_off..dst_off + out_w];
+        for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
+            r_row[x] = lut[px[0] as usize];
+            g_row[x] = lut[px[1] as usize];
+            b_row[x] = lut[px[2] as usize];
+        }
+        if pad_w > 0 {
+            let (rl, gl, bl) = (r_row[w - 1], g_row[w - 1], b_row[w - 1]);
+            r_row[w..out_w].fill(rl);
+            g_row[w..out_w].fill(gl);
+            b_row[w..out_w].fill(bl);
+        }
+    }
+    if out_h > h {
+        let last_off = (h - 1) * out_w;
+        for plane_buf in [r_plane, g_plane, b_plane] {
+            let (head, tail) = plane_buf.split_at_mut(h * out_w);
+            let last_row = &head[last_off..last_off + out_w];
+            for dst_row in tail.chunks_exact_mut(out_w) {
+                dst_row.copy_from_slice(last_row);
+            }
+        }
+    }
+}
+
+fn letterbox_rows_to_rgb8<F>(
+    fitted: (usize, usize),
+    canvas: (usize, usize),
+    fill_row: F,
+) -> AuthorResult<RgbImage>
+where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    let (fit_w, fit_h) = fitted;
+    let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
+    let left = (canvas.0 - fit_w) / 2;
+    let top = (canvas.1 - fit_h) / 2;
+    let dst_row_bytes = canvas.0 * 3;
+    rgb[top * dst_row_bytes..(top + fit_h) * dst_row_bytes]
+        .par_chunks_mut(dst_row_bytes)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            fill_row(y, &mut dst_row[left * 3..(left + fit_w) * 3]);
+        });
+    RgbImage::new(canvas.0, canvas.1, rgb).map_err(media_err)
 }
 
 /// Edge-replicate pad an [`RgbImage`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into a
@@ -173,103 +244,36 @@ pub fn frame_rgb8_to_padded_host_tensor(
     let pad_h = (FRAME_STRIDE - (h % FRAME_STRIDE)) % FRAME_STRIDE;
     let out_w = w + pad_w;
     let out_h = h + pad_h;
-    let plane = out_h * out_w;
-    let total = plane * 3;
+    let total = out_h * out_w * 3;
 
     match dtype {
         DType::Bf16 => {
-            let plane_bytes = plane * 2;
-            let row_bytes = out_w * 2;
-            let lut = rgb8_to_bf16_lut();
             let mut bytes = vec![0u8; total * 2];
-            let (r_plane, gb_planes) = bytes.split_at_mut(plane_bytes);
-            let (g_plane, b_plane) = gb_planes.split_at_mut(plane_bytes);
-            let src_row_bytes = w * 3;
-            for y in 0..h {
-                let src_row = &frame.data[y * src_row_bytes..(y + 1) * src_row_bytes];
-                let dst_off = y * row_bytes;
-                let r_row = &mut r_plane[dst_off..dst_off + row_bytes];
-                let g_row = &mut g_plane[dst_off..dst_off + row_bytes];
-                let b_row = &mut b_plane[dst_off..dst_off + row_bytes];
-                for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
-                    let o = x * 2;
-                    let rb = lut[px[0] as usize];
-                    let gb = lut[px[1] as usize];
-                    let bb = lut[px[2] as usize];
-                    r_row[o] = rb[0];
-                    r_row[o + 1] = rb[1];
-                    g_row[o] = gb[0];
-                    g_row[o + 1] = gb[1];
-                    b_row[o] = bb[0];
-                    b_row[o + 1] = bb[1];
-                }
-                if pad_w > 0 {
-                    let last = (w - 1) * 2;
-                    let (rl, gl, bl) = (
-                        [r_row[last], r_row[last + 1]],
-                        [g_row[last], g_row[last + 1]],
-                        [b_row[last], b_row[last + 1]],
-                    );
-                    for x in w..out_w {
-                        let o = x * 2;
-                        r_row[o] = rl[0];
-                        r_row[o + 1] = rl[1];
-                        g_row[o] = gl[0];
-                        g_row[o + 1] = gl[1];
-                        b_row[o] = bl[0];
-                        b_row[o + 1] = bl[1];
-                    }
-                }
-            }
-            if pad_h > 0 {
-                let last_off = (h - 1) * row_bytes;
-                for plane_buf in [r_plane, g_plane, b_plane] {
-                    let (head, tail) = plane_buf.split_at_mut(h * row_bytes);
-                    let last_row = &head[last_off..last_off + row_bytes];
-                    for dst_row in tail.chunks_exact_mut(row_bytes) {
-                        dst_row.copy_from_slice(last_row);
-                    }
-                }
-            }
+            fill_padded_rgb_planes(
+                &frame.data,
+                w,
+                h,
+                out_w,
+                out_h,
+                rgb8_to_bf16_lut(),
+                bytes.as_chunks_mut::<2>().0,
+            );
             HostTensor::from_raw(
                 TensorDesc::new(vec![1, 3, out_h, out_w], DType::Bf16, Layout::Nchw),
                 bytes,
             )
         }
         DType::F32 => {
-            let lut = rgb8_to_f32_lut();
             let mut data = vec![0.0f32; total];
-            let (r_plane, gb_planes) = data.split_at_mut(plane);
-            let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
-            let src_row_bytes = w * 3;
-            for y in 0..h {
-                let src_row = &frame.data[y * src_row_bytes..(y + 1) * src_row_bytes];
-                let dst_off = y * out_w;
-                let r_row = &mut r_plane[dst_off..dst_off + out_w];
-                let g_row = &mut g_plane[dst_off..dst_off + out_w];
-                let b_row = &mut b_plane[dst_off..dst_off + out_w];
-                for (x, px) in src_row.as_chunks::<3>().0.iter().enumerate() {
-                    r_row[x] = lut[px[0] as usize];
-                    g_row[x] = lut[px[1] as usize];
-                    b_row[x] = lut[px[2] as usize];
-                }
-                if pad_w > 0 {
-                    let (rl, gl, bl) = (r_row[w - 1], g_row[w - 1], b_row[w - 1]);
-                    r_row[w..out_w].fill(rl);
-                    g_row[w..out_w].fill(gl);
-                    b_row[w..out_w].fill(bl);
-                }
-            }
-            if pad_h > 0 {
-                let last_off = (h - 1) * out_w;
-                for plane_buf in [r_plane, g_plane, b_plane] {
-                    let (head, tail) = plane_buf.split_at_mut(h * out_w);
-                    let last_row = &head[last_off..last_off + out_w];
-                    for dst_row in tail.chunks_exact_mut(out_w) {
-                        dst_row.copy_from_slice(last_row);
-                    }
-                }
-            }
+            fill_padded_rgb_planes(
+                &frame.data,
+                w,
+                h,
+                out_w,
+                out_h,
+                rgb8_to_f32_lut(),
+                &mut data,
+            );
             Ok(HostTensor::from_f32(&data, vec![1, 3, out_h, out_w])?.with_layout(Layout::Nchw))
         }
         other => Err(AuthorError::Unsupported {
@@ -297,40 +301,22 @@ pub async fn finish_frame_to_rgb8<'r>(
             if host.dtype() == DType::Bf16 {
                 let raw = host.bytes();
                 let lut = bf16_to_rgb8_lut();
-                let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
-                let left = (canvas.0 - fit_w) / 2;
-                let top = (canvas.1 - fit_h) / 2;
-                let dst_row_bytes = canvas.0 * 3;
                 let src_row_bytes = fit_w * 3 * 2;
-                rgb[top * dst_row_bytes..(top + fit_h) * dst_row_bytes]
-                    .par_chunks_mut(dst_row_bytes)
-                    .zip(raw.par_chunks_exact(src_row_bytes))
-                    .for_each(|(dst_row, src_row)| {
-                        let dst_slice = &mut dst_row[left * 3..(left + fit_w) * 3];
-                        for (d, pair) in dst_slice.iter_mut().zip(src_row.as_chunks::<2>().0) {
-                            *d = lut[u16::from_le_bytes(*pair) as usize];
-                        }
-                    });
-                RgbImage::new(canvas.0, canvas.1, rgb)
-                    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
+                letterbox_rows_to_rgb8(fitted, canvas, |y, dst_slice| {
+                    let src_row = &raw[y * src_row_bytes..(y + 1) * src_row_bytes];
+                    for (d, pair) in dst_slice.iter_mut().zip(src_row.as_chunks::<2>().0) {
+                        *d = lut[u16::from_le_bytes(*pair) as usize];
+                    }
+                })
             } else {
                 let vals = host.to_f32()?;
-                let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
-                let left = (canvas.0 - fit_w) / 2;
-                let top = (canvas.1 - fit_h) / 2;
-                let dst_row_bytes = canvas.0 * 3;
                 let src_row_elems = fit_w * 3;
-                rgb[top * dst_row_bytes..(top + fit_h) * dst_row_bytes]
-                    .par_chunks_mut(dst_row_bytes)
-                    .zip(vals.par_chunks_exact(src_row_elems))
-                    .for_each(|(dst_row, src_row)| {
-                        let dst_slice = &mut dst_row[left * 3..(left + fit_w) * 3];
-                        for (d, &v) in dst_slice.iter_mut().zip(src_row.iter()) {
-                            *d = ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
-                        }
-                    });
-                RgbImage::new(canvas.0, canvas.1, rgb)
-                    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
+                letterbox_rows_to_rgb8(fitted, canvas, |y, dst_slice| {
+                    let src_row = &vals[y * src_row_elems..(y + 1) * src_row_elems];
+                    for (d, &v) in dst_slice.iter_mut().zip(src_row.iter()) {
+                        *d = f32_norm_to_rgb8(v);
+                    }
+                })
             }
         }
         FlashDecodeOutputMode::CropOnlyNchw { crop_h, crop_w } => {
@@ -356,34 +342,22 @@ pub async fn finish_frame_to_rgb8<'r>(
             let fitted_f32 = strassen_media::resize::resize_area_chw_f32(
                 &crop_f32, 3, crop_h, crop_w, fit_h, fit_w,
             )
-            .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
+            .map_err(media_err)?;
 
-            let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
-            let left = (canvas.0 - fit_w) / 2;
-            let top = (canvas.1 - fit_h) / 2;
             let plane = fit_h * fit_w;
-            let row_bytes = canvas.0 * 3;
             let r_plane = &fitted_f32[0..plane];
             let g_plane = &fitted_f32[plane..2 * plane];
             let b_plane = &fitted_f32[2 * plane..3 * plane];
-            rgb[top * row_bytes..(top + fit_h) * row_bytes]
-                .par_chunks_mut(row_bytes)
-                .enumerate()
-                .for_each(|(y, dst_row)| {
-                    let src_row = y * fit_w;
-                    let dst_slice = &mut dst_row[left * 3..(left + fit_w) * 3];
-                    for x in 0..fit_w {
-                        let s = src_row + x;
-                        let d = x * 3;
-                        dst_slice[d] = ((r_plane[s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
-                        dst_slice[d + 1] =
-                            ((g_plane[s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
-                        dst_slice[d + 2] =
-                            ((b_plane[s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
-                    }
-                });
-            RgbImage::new(canvas.0, canvas.1, rgb)
-                .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
+            letterbox_rows_to_rgb8(fitted, canvas, |y, dst_slice| {
+                let src_row = y * fit_w;
+                for x in 0..fit_w {
+                    let s = src_row + x;
+                    let d = x * 3;
+                    dst_slice[d] = f32_norm_to_rgb8(r_plane[s]);
+                    dst_slice[d + 1] = f32_norm_to_rgb8(g_plane[s]);
+                    dst_slice[d + 2] = f32_norm_to_rgb8(b_plane[s]);
+                }
+            })
         }
         other => Err(AuthorError::InvalidOp {
             op: "finish_frame_to_rgb8".into(),
@@ -392,17 +366,97 @@ pub async fn finish_frame_to_rgb8<'r>(
     }
 }
 
+/// One streaming decode window `[start_idx ..= end_idx]` of the frames that [`Source`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamWindow {
+    pub(crate) start_idx: usize,
+    pub(crate) end_idx: usize,
+    pub(crate) is_first: bool,
+    pub(crate) is_full: bool,
+}
+
+impl StreamWindow {
+    /// Ordered `(frame_idx, should_emit)` decode steps for this window.
+    #[inline]
+    pub(crate) fn frame_steps(self) -> impl Iterator<Item = (usize, bool)> {
+        (self.start_idx..=self.end_idx)
+            .map(move |f_idx| (f_idx, self.is_first || f_idx != self.start_idx))
+    }
+
+    /// Whether this window generates a new end keyframe (`false` only for single-frame input).
+    #[inline]
+    pub(crate) const fn needs_end_keyframe(self) -> bool {
+        self.end_idx != self.start_idx
+    }
+}
+
+/// The video's frames, read as the windows get to them: no more than one window of them is ever there.
+pub(crate) struct Source<N> {
+    /// The next frame, or `None` after the last.
+    read: N,
+    /// Those of the current window. Its last one is the first of the next.
+    pub(crate) frames: Vec<RgbImage>,
+    window_size: usize,
+    begun: bool,
+}
+
+impl<N: FnMut() -> AuthorResult<Option<RgbImage>>> Source<N> {
+    pub(crate) fn new(read: N, window_size: usize) -> Self {
+        Self { read, frames: Vec::with_capacity(window_size), window_size, begun: false }
+    }
+
+    /// The next frame joins the window. All have the first one's size.
+    pub(crate) fn read(&mut self) -> AuthorResult<bool> {
+        let Some(frame) = (self.read)()? else { return Ok(false) };
+        let (w, h) = self.frames.first().map_or((frame.width, frame.height), |first| (first.width, first.height));
+        if (frame.width, frame.height) != (w, h) || frame.data.len() != w * h * 3 {
+            return Err(AuthorError::InvalidShape {
+                op: "upscale_rgb_frames_streaming".into(),
+                detail: format!(
+                    "a frame of ({}, {}) / len {} doesn't match the first one's ({w}, {h})",
+                    frame.width,
+                    frame.height,
+                    frame.data.len()
+                ),
+            });
+        }
+        self.frames.push(frame);
+        Ok(true)
+    }
+
+    /// The next window (`stride = window_size - 1`), or `None` once every frame had its turn.
+    pub(crate) fn next_window(&mut self) -> AuthorResult<Option<StreamWindow>> {
+        let is_first = !std::mem::replace(&mut self.begun, true);
+        if !is_first {
+            self.frames.drain(..self.frames.len() - 1);
+        }
+        while self.frames.len() < self.window_size && self.read()? {}
+        if self.frames.is_empty() || !is_first && self.frames.len() == 1 {
+            return Ok(None);
+        }
+        Ok(Some(StreamWindow {
+            start_idx: 0,
+            end_idx: self.frames.len() - 1,
+            is_first,
+            is_full: self.frames.len() == self.window_size,
+        }))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn make_keyframe_condition<'r>(
     req: &mut Request<'r>,
     cfg: &RelayVsrConfig,
     static_state: &WanStaticPromptState<'r>,
-    padded_frame: &Tensor<'r>,
+    frame: &RgbImage,
     dtype: DType,
     ring: &mut WanKvRing<'r>,
     flash_rope_cache: &mut FlashRopeCache<'r>,
     rng: &mut DeterministicNoiseRng,
 ) -> AuthorResult<FlashCondition<'r>> {
+    let padded_frame = req
+        .import(frame_rgb8_to_padded_host_tensor(frame, dtype)?)
+        .await?;
     let sh = padded_frame.shape();
     let [batch, _, h, w] = [sh[0], sh[1], sh[2], sh[3]];
     let h4 = h * 4;
@@ -411,14 +465,15 @@ async fn make_keyframe_condition<'r>(
     let lw = w4 / WAN_LQ_UNSHUFFLE_FACTOR;
 
     let upsampled_4x = req
-        .compute(padded_frame, move |ops, f_v| {
+        .compute(&padded_frame, move |ops, f_v| {
             ops.interpolate_2d_bilinear(f_v, h4, w4, false)
         })
         .await?;
+    drop(padded_frame);
     let noise_vals = rng.next_gaussian_vec(batch * cfg.wan.in_channels * lh * lw);
     let noise = req
         .import(
-            HostTensor::from_f32_as(&noise_vals, [batch, cfg.wan.in_channels, lh, lw], dtype)?
+            HostTensor::from_f32(&noise_vals, [batch, cfg.wan.in_channels, lh, lw])?
                 .with_layout(Layout::Nchw),
         )
         .await?;
@@ -430,53 +485,93 @@ async fn make_keyframe_condition<'r>(
     flash_condition_forward(req, &cfg.flash, &latent, flash_rope_cache).await
 }
 
-/// Streaming end-to-end RelayVSR video super-resolution (`WanVSR` -> `FlashVSR`), invoking
-/// `on_frame` inline for each finished `canvas`-sized [`RgbImage`] as soon as it is decoded.
-pub async fn upscale_rgb_frames_streaming<F>(
-    req: &mut Request<'_>,
+#[allow(clippy::too_many_arguments)]
+async fn decode_window<'r, F>(
+    req: &mut Request<'r>,
     cfg: &RelayVsrConfig,
     frames: &[RgbImage],
+    window: StreamWindow,
+    start_cond: &FlashCondition<'r>,
+    end_cond: &FlashCondition<'r>,
+    dtype: DType,
+    emit_mode: FlashDecodeOutputMode,
+    fitted: (usize, usize),
+    canvas: (usize, usize),
+    flash_rope_cache: &mut FlashRopeCache<'r>,
+    on_frame: &mut F,
+) -> AuthorResult<()>
+where
+    F: FnMut(RgbImage) -> AuthorResult<()>,
+{
+    let mut history = FlashHistory::empty();
+    for (f_idx, should_emit) in window.frame_steps() {
+        req.check_cancelled()?;
+        let mode = if should_emit {
+            emit_mode
+        } else {
+            FlashDecodeOutputMode::HistoryOnly
+        };
+        let frame_t = req
+            .import(frame_rgb8_to_padded_host_tensor(&frames[f_idx], dtype)?)
+            .await?;
+        let (out_t, next_hist) = flash_decode_forward(
+            req,
+            &cfg.flash,
+            &frame_t,
+            start_cond,
+            end_cond,
+            &history,
+            mode,
+            flash_rope_cache,
+        )
+        .await?;
+        drop(frame_t);
+        history = next_hist;
+        if let Some(t) = out_t {
+            let rgb = finish_frame_to_rgb8(req, &t, mode, fitted, canvas).await?;
+            drop(t);
+            on_frame(rgb)?;
+        }
+    }
+    Ok(())
+}
+
+/// Streaming end-to-end RelayVSR video super-resolution (`WanVSR` -> `FlashVSR`), invoking
+/// `on_frame` inline for each finished `canvas`-sized [`RgbImage`] as soon as it is decoded. `next_frame` gives the source's
+/// frames in order and `None` after the last; `expected_frames`, how many there should be, is only for the progress.
+pub async fn upscale_rgb_frames_streaming<N, F>(
+    req: &mut Request<'_>,
+    cfg: &RelayVsrConfig,
+    next_frame: N,
+    expected_frames: usize,
     options: &UpscaleOptions,
     dtype: DType,
     mut on_frame: F,
 ) -> AuthorResult<(usize, Vec<String>)>
 where
+    N: FnMut() -> AuthorResult<Option<RgbImage>>,
     F: FnMut(RgbImage) -> AuthorResult<()>,
 {
     cfg.validate().map_err(AuthorError::Strassen)?;
     options.validate().map_err(AuthorError::Strassen)?;
-    if frames.is_empty() {
+    let mut source = Source::new(next_frame, options.window_size);
+    if !source.read()? {
         return Ok((0, Vec::new()));
     }
-    let src_w = frames[0].width;
-    let src_h = frames[0].height;
-    let expected_rgb = src_w * src_h * 3;
-    for (idx, f) in frames.iter().enumerate() {
-        if f.width != src_w || f.height != src_h || f.data.len() != expected_rgb {
-            return Err(AuthorError::InvalidShape {
-                op: "upscale_rgb_frames_streaming".into(),
-                detail: format!(
-                    "frame {idx} size ({}, {}) / len {} mismatches first frame ({src_w}, {src_h})",
-                    f.width,
-                    f.height,
-                    f.data.len()
-                ),
-            });
-        }
-    }
+    let (src_w, src_h) = (source.frames[0].width, source.frames[0].height);
 
     let (fitted, canvas) = fit_video_canvas(
         src_w,
         src_h,
         options.resolution,
         options.aspect_ratio,
-        CanvasOrientation::AutoRotate,
     )
-    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
+    .map_err(media_err)?;
     if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {
-        for f in frames {
+        while let Some(frame) = source.frames.pop() {
             req.check_cancelled()?;
-            on_frame(f.clone())?;
+            on_frame(frame)?;
+            source.read()?;
         }
         return Ok((
             0,
@@ -489,7 +584,7 @@ where
 
     let crop_h = src_h * 4;
     let crop_w = src_w * 4;
-    let emit_mode = if fitted.0 >= crop_w {
+    let emit_mode = if fitted.0 >= crop_w && fitted.1 >= crop_h {
         FlashDecodeOutputMode::CropBicubicHwc {
             crop_h,
             crop_w,
@@ -518,164 +613,70 @@ where
     );
 
     let static_state = wan_precompute_static_prompt(req, &cfg.wan, 1, dtype).await?;
-    let mut ring = WanKvRing::new(cfg.wan.ring_keyframes, storage_mode)?;
+    let mut ring = WanKvRing::new(req, &cfg.wan, storage_mode)?;
     let mut flash_rope_cache = FlashRopeCache::new();
     let mut rng = DeterministicNoiseRng::new(options.seed);
     let mut keyframes_generated = 0usize;
 
-    let frame0 = req
-        .import(frame_rgb8_to_padded_host_tensor(&frames[0], dtype)?)
-        .await?;
-    let mut start_idx = 0usize;
     let mut start_cond = make_keyframe_condition(
         req,
         cfg,
         &static_state,
-        &frame0,
+        &source.frames[0],
         dtype,
         &mut ring,
         &mut flash_rope_cache,
         &mut rng,
     )
     .await?;
-    drop(frame0);
     keyframes_generated += 1;
 
-    let stride = options.window_size - 1;
-    let mut pending_indices: Vec<usize> = Vec::with_capacity(stride);
-    let mut is_first_window = true;
+    let total_windows = expected_frames.saturating_sub(1).div_ceil(options.window_size - 1).max(1);
     let mut window_idx = 0usize;
-    let total_windows = frames.len().saturating_sub(1).div_ceil(stride).max(1);
-
-    for idx in 1..frames.len() {
+    while let Some(window) = source.next_window()? {
         req.check_cancelled()?;
-        pending_indices.push(idx);
-        if pending_indices.len() == stride {
-            let end_idx = *pending_indices.last().expect("non-empty pending_indices");
-            let end_frame = req
-                .import(frame_rgb8_to_padded_host_tensor(&frames[end_idx], dtype)?)
-                .await?;
-            let end_cond = make_keyframe_condition(
-                req,
-                cfg,
-                &static_state,
-                &end_frame,
-                dtype,
-                &mut ring,
-                &mut flash_rope_cache,
-                &mut rng,
-            )
-            .await?;
-            drop(end_frame);
-            keyframes_generated += 1;
-
-            let mut history = FlashHistory::empty();
-            let total_in_window = 1 + pending_indices.len();
-            for offset in 0..total_in_window {
-                req.check_cancelled()?;
-                let f_idx = if offset == 0 {
-                    start_idx
-                } else {
-                    pending_indices[offset - 1]
-                };
-                let should_emit = !(offset == 0 && !is_first_window);
-                let mode = if should_emit {
-                    emit_mode
-                } else {
-                    FlashDecodeOutputMode::HistoryOnly
-                };
-                let frame_t = req
-                    .import(frame_rgb8_to_padded_host_tensor(&frames[f_idx], dtype)?)
-                    .await?;
-                let (out_t, next_hist) = flash_decode_forward(
-                    req,
-                    &cfg.flash,
-                    &frame_t,
-                    &start_cond,
-                    &end_cond,
-                    &history,
-                    mode,
-                    &mut flash_rope_cache,
-                )
-                .await?;
-                drop(frame_t);
-                history = next_hist;
-                if let Some(t) = out_t {
-                    let rgb = finish_frame_to_rgb8(req, &t, mode, fitted, canvas).await?;
-                    drop(t);
-                    on_frame(rgb)?;
-                }
-            }
-
-            let _ = req.maybe_yield(window_idx, total_windows)?;
-            window_idx += 1;
-            is_first_window = false;
-            start_idx = end_idx;
-            start_cond = end_cond;
-            pending_indices.clear();
-        }
-    }
-
-    if !pending_indices.is_empty() || is_first_window {
-        let end_cond = if let Some(&end_idx) = pending_indices.last() {
-            keyframes_generated += 1;
-            let end_frame = req
-                .import(frame_rgb8_to_padded_host_tensor(&frames[end_idx], dtype)?)
-                .await?;
+        let end_cond = if window.needs_end_keyframe() {
             let cond = make_keyframe_condition(
                 req,
                 cfg,
                 &static_state,
-                &end_frame,
+                &source.frames[window.end_idx],
                 dtype,
                 &mut ring,
                 &mut flash_rope_cache,
                 &mut rng,
             )
             .await?;
-            drop(end_frame);
+            keyframes_generated += 1;
             cond
         } else {
             start_cond.clone()
         };
 
-        let mut history = FlashHistory::empty();
-        let total_in_window = 1 + pending_indices.len();
-        for offset in 0..total_in_window {
-            req.check_cancelled()?;
-            let f_idx = if offset == 0 {
-                start_idx
-            } else {
-                pending_indices[offset - 1]
-            };
-            let should_emit = !(offset == 0 && !is_first_window);
-            let mode = if should_emit {
-                emit_mode
-            } else {
-                FlashDecodeOutputMode::HistoryOnly
-            };
-            let frame_t = req
-                .import(frame_rgb8_to_padded_host_tensor(&frames[f_idx], dtype)?)
-                .await?;
-            let (out_t, next_hist) = flash_decode_forward(
-                req,
-                &cfg.flash,
-                &frame_t,
-                &start_cond,
-                &end_cond,
-                &history,
-                mode,
-                &mut flash_rope_cache,
-            )
-            .await?;
-            drop(frame_t);
-            history = next_hist;
-            if let Some(t) = out_t {
-                let rgb = finish_frame_to_rgb8(req, &t, mode, fitted, canvas).await?;
-                drop(t);
-                on_frame(rgb)?;
-            }
+        decode_window(
+            req,
+            cfg,
+            &source.frames,
+            window,
+            &start_cond,
+            &end_cond,
+            dtype,
+            emit_mode,
+            fitted,
+            canvas,
+            &mut flash_rope_cache,
+            &mut on_frame,
+        )
+        .await?;
+
+        if window.is_full {
+            let _ = req.maybe_yield(window_idx, total_windows.max(window_idx + 1))?;
         }
+        start_cond = end_cond;
+        window_idx += 1;
+    }
+    if let Some(cache) = &ring.in_ram {
+        tracing::info!(in_ram = cache.stats()?.host_layers, on_card = ring.on_card.len(), of = cache.num_layers(), "the earlier key frames' layers");
     }
 
     Ok((keyframes_generated, Vec::new()))
@@ -690,8 +691,9 @@ pub async fn upscale_rgb_frames(
     dtype: DType,
 ) -> AuthorResult<UpscaleResult> {
     let mut finished = Vec::with_capacity(frames.len());
+    let mut rest = frames.iter().cloned();
     let (keyframes_generated, warnings) =
-        upscale_rgb_frames_streaming(req, cfg, frames, options, dtype, |rgb| {
+        upscale_rgb_frames_streaming(req, cfg, || Ok(rest.next()), frames.len(), options, dtype, |rgb| {
             finished.push(rgb);
             Ok(())
         })

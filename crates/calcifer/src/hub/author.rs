@@ -11,7 +11,7 @@ use std::{
 };
 
 use api::{
-    calcifer::hub::{PackagePublish, Published},
+    calcifer::{OperationKind, hub::{PackagePublish, Published}},
     code::LocalCode,
     config::Origin,
     error::{Error, Kind},
@@ -25,7 +25,7 @@ use api::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::{Here, api::Api};
+use crate::{Calcifer, Here, api::Api, doing::Listed};
 
 /// A package's optional benchmarks file (`benchmarks.json`).
 pub(crate) const BENCHMARKS: &str = "benchmarks.json";
@@ -46,7 +46,7 @@ pub(super) async fn publish(
     hub: &Origin,
     code: &LocalCode,
     ask: &PackagePublish,
-    _work: &Here,
+    work: &Here,
 ) -> Result<Published, Error> {
     let tree_path = crate::runs::files::held(&code.tree).ok_or_else(|| {
         Error::new(
@@ -115,6 +115,8 @@ pub(super) async fn publish(
             format!("manifest.json is not valid JSON: {e}"),
         )
     })?;
+
+    let row = api.calcifer.listed("local", None, OperationKind::Publish, manifest_doc["package"].as_str().unwrap_or_default(), 0);
 
     let mut static_errors = Vec::new();
     if let Err(errs) = PackageManifest::validate_for_publish(&manifest_doc) {
@@ -313,7 +315,9 @@ pub(super) async fn publish(
     };
 
     let client = api.machines.hubs.client(hub)?;
-    let (already, uploaded_bytes) = send(&client, [&org, &name, &release], &blobs, &benchmarks).await?;
+    let named = [org.as_str(), &name, &release];
+    let (already, publication, uploaded_bytes) = work.stopped_at(&row, send(&client, named, &blobs, &benchmarks, Some(&row))).await?;
+    commit(&client, named, &publication).await?;
     api.releases.forget(hub, &format!("{org}/{name}"));
     Ok(Published {
         package: format!("{org}/{name}"),
@@ -325,13 +329,14 @@ pub(super) async fn publish(
     })
 }
 
-/// Declares a release, uploads the files the Hub lacks and commits it: whether it already was committed, and the bytes sent.
+/// Declares a release and uploads the files the Hub lacks, told to `row`: whether it's committed already, what to `commit` it by, and the bytes sent.
 async fn send(
     client: &api::hub::Client,
     [org, name, release]: [&str; 3],
     blobs: &[(PackageDeclaredFile, Vec<u8>)],
     benchmarks: &[PackageBenchmark],
-) -> Result<(bool, u64), Error> {
+    row: Option<&Listed<&Calcifer>>,
+) -> Result<(bool, String, u64), Error> {
     let declared: Vec<PackageDeclaredFile> = blobs
         .iter()
         .map(|(f, _)| PackageDeclaredFile {
@@ -353,6 +358,9 @@ async fn send(
         .await
         .map_err(|e| e.refusal(|| "cozy login <email>".into()))?;
 
+    if let Some(row) = row {
+        row.sized(blobs.iter().filter(|(f, _)| grants.files.iter().any(|grant| grant.path == f.path && !grant.present)).map(|(_, bytes)| bytes.len() as u64).sum());
+    }
     let mut uploaded_bytes = 0u64;
     let http = reqwest::Client::new();
     for grant in &grants.files {
@@ -391,13 +399,15 @@ async fn send(
             ));
         }
         uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
+        if let Some(row) = row { row.moved(uploaded_bytes); }
     }
+    Ok((already, grants.publication_id, uploaded_bytes))
+}
 
-    client
-        .finalize_package_release(org, name, release, &grants.publication_id)
-        .await
-        .map_err(|e| e.refusal(|| "cozy login <email>".into()))?;
-    Ok((already, uploaded_bytes))
+/// Publishes the release that `send` declared: from here on it can't be taken back.
+async fn commit(client: &api::hub::Client, [org, name, release]: [&str; 3], publication: &str) -> Result<(), Error> {
+    client.finalize_package_release(org, name, release, publication).await.map_err(|e| e.refusal(|| "cozy login <email>".into()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -441,7 +451,11 @@ mod tests {
     async fn a_release_is_published_once_and_a_refused_one_is_not() {
         let (hub, client) = hub().await;
         let blobs = [(PackageDeclaredFile { digest: "sha256:00".into(), length: 2, path: "manifest.json".into(), media_type: None }, b"{}".to_vec())];
-        let publish = || send(&client, ["a", "b", "1.0.0"], &blobs, &[]);
+        let publish = async || {
+            let named = ["a", "b", "1.0.0"];
+            let (already, publication, sent) = send(&client, named, &blobs, &[], None).await?;
+            commit(&client, named, &publication).await.map(|()| (already, sent))
+        };
         hub.0.lock().unwrap().2 = true;
         let refused = publish().await.unwrap_err();
         assert!(refused.to_string().contains("names no function"), "{refused:?}");

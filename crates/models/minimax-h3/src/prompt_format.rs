@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use cozy_plugin_spec::h3_sections::{REF2VA_SECTIONS, parse_section_line};
+
 use crate::ref2va::{
     H3_MAX_AUDIO_REFERENCES, H3_MAX_IMAGE_REFERENCES, H3_MAX_REFERENCES, H3_MAX_VIDEO_REFERENCES,
     RefKind,
@@ -21,14 +23,14 @@ pub const I2VA_ALIGNMENT_INSTRUCTION: &str = crate::assets::I2VA_ALIGNMENT_INSTR
 
 pub const KEEP_LOOK_RETENTION: &str = "fully_preserved - keep the look shown in the reference.";
 
-const REF2VA_SECTIONS: [&str; 6] = [
-    "subject_definitions",
-    "summary",
-    "retention_analysis",
-    "detailed_description",
-    "overall_soundscape",
-    "non_diegetic_music",
-];
+/// What a picture of who comes back gives the take, and what's kept of it: upstream's own way to take the looks from a picture and what they do
+/// from elsewhere ("whose appearance comes from <Picture 1> and whose walking motion comes from <Video 1>", ref guide). Shown as any other
+/// reference, they come back in the pose of the picture, and with a cut.
+const RETURNS_SOMEBODY: (&str, &str) = (
+    "the person whose appearance comes from {slot} and whose pose and actions come from [Shot 1]",
+    "fully_preserved - the person's identity, face, hair and clothing are retained, with the pose and actions newly set by [Shot 1].",
+);
+const RETURNS_PLACE: (&str, &str) = ("the place in {slot}", "fully_preserved - the place's walls, furniture and larger things are retained.");
 
 const REF2VA_TASKS: [&str; 6] = [
     "video editing",
@@ -45,6 +47,9 @@ pub enum PromptReferenceKind {
     Character,
     Prop,
     Background,
+    /// Untyped image reference (`asset_type` omitted or generic); uses neutral `"subject"`
+    /// wording instead of falsely labeling a set/environment or prop photo as `"character"`.
+    Subject,
     Audio,
     Video,
     /// Aligned edit plate (`qwen_sees_plate == false`); packed last and never named `<Video N>`.
@@ -80,6 +85,7 @@ impl PromptReferenceKind {
             Self::Character => "character",
             Self::Prop => "prop",
             Self::Background => "background",
+            Self::Subject => "subject",
             Self::Audio => "audio",
             Self::Video => "video",
             Self::AnchorVideo => "anchor_video",
@@ -93,10 +99,12 @@ impl PromptReferenceKind {
             return Self::WorldState;
         }
         match asset_type.trim().to_ascii_lowercase().as_str() {
-            "" | "character" | "person" => Self::Character,
+            "character" | "person" => Self::Character,
             "prop" | "object" => Self::Prop,
             "environment" | "background" | "scene" | "location" | "set" => Self::Background,
-            _ => Self::WorldState,
+            "world_state" | "world-state" | "world state" | "layout" => Self::WorldState,
+            "" | "subject" | "reference" | "image" => Self::Subject,
+            _ => Self::Subject,
         }
     }
 }
@@ -115,6 +123,9 @@ pub struct PromptReference {
     pub source_index: Option<usize>,
     #[serde(default)]
     pub voice_owner: Option<String>,
+    /// A picture out of the take that's going on: whom it shows comes back into it. It gives their looks and nothing of what they do.
+    #[serde(default)]
+    pub returns: bool,
 }
 
 impl PromptReference {
@@ -127,6 +138,7 @@ impl PromptReference {
             has_voice: false,
             source_index: None,
             voice_owner: None,
+            returns: false,
         }
     }
 
@@ -135,6 +147,7 @@ impl PromptReference {
     pub fn with_voice(mut self, has_voice: bool) -> Self { self.has_voice = has_voice; self }
     pub fn with_source_index(mut self, index: usize) -> Self { self.source_index = Some(index); self }
     pub fn with_voice_owner(mut self, owner: impl Into<String>) -> Self { self.voice_owner = Some(owner.into()); self }
+    pub fn with_returns(mut self, returns: bool) -> Self { self.returns = returns; self }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +155,8 @@ pub struct SegmentCallOptions {
     pub forced: BTreeSet<String>,
     pub keyframes: bool,
     pub continues: bool,
+    /// The take that's gone on from shows who's heard, so a sound needs no picture beside it.
+    pub picked_up: bool,
     /// When `false`, drop `<Audio N>` refs, suppress `<Audio N>` slot synthesis / `audio reuse` /
     /// `audio reference` task tags, and suppress unmatched `<Audio N>` warnings.
     pub allow_audio_conditioning: bool,
@@ -156,6 +171,7 @@ impl Default for SegmentCallOptions {
             forced: BTreeSet::new(),
             keyframes: false,
             continues: false,
+            picked_up: false,
             allow_audio_conditioning: true,
             generate_audio: true,
         }
@@ -517,7 +533,7 @@ pub fn segment_call(
             dropped.join(", ")
         ));
     }
-    if used.iter().all(|r| r.kind == K::Audio) {
+    if used.is_empty() || !options.picked_up && used.iter().all(|r| r.kind == K::Audio) {
         warnings.push(if used.is_empty() {
             "Prompt names none of the shot's references, so it renders without them.".to_owned()
         } else {
@@ -566,7 +582,8 @@ pub fn segment_call(
 
     let (mut definitions, mut retention, mut tasks) = (Vec::new(), Vec::new(), BTreeSet::new());
     if editing { tasks.insert("video editing"); }
-    if options.continues { tasks.insert("video continuation"); }
+    // With a picture of who comes back it's told that it makes them, not that it goes on from them.
+    if options.continues && !used.iter().any(|r| r.returns) { tasks.insert("video continuation"); }
     if options.keyframes { tasks.insert("keyframe completion"); }
     if used.iter().any(|r| !matches!(r.kind, K::Audio | K::AnchorVideo)) {
         tasks.insert("reference generation");
@@ -591,6 +608,17 @@ pub fn segment_call(
             definitions.push(format!("{} is the synchronized audio track of {slot}.", slot_of(&r.name, "audio")));
         }
         if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
+            continue;
+        }
+        if r.returns {
+            let place = r.kind == K::Background;
+            let (looks, keeps) = if place { RETURNS_PLACE } else { RETURNS_SOMEBODY };
+            let described = r.description.trim().trim_end_matches('.');
+            let colon = if described.is_empty() { "" } else { ": " };
+            definitions.push(format!("<{}> is {}{colon}{described}.", r.name, looks.replace("{slot}", &slot)));
+            if !retained.contains(&(r.name.clone(), "picture")) {
+                retention.push(format!("<{}> (appears in [Shot 1]): {keeps}", r.name));
+            }
             continue;
         }
         let mut def = if let Some(ref owner) = r.voice_owner {
@@ -656,8 +684,15 @@ pub fn segment_call(
         }
     }
 
+    // In a take of its own nobody comes back: there they only look as they did.
+    let back: Vec<String> = used.iter().filter(|r| options.continues && r.returns && r.kind != K::Background).map(|r| format!("<{}>", r.name)).collect();
+    let goes_on = match back.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!(" The take goes on, and {one} comes back into the picture."),
+        Some((last, others)) => format!(" The take goes on, and {} and {last} come back into the picture.", others.join(", ")),
+    };
     // `overall_soundscape: N/A` asks for silence (base guide §4.6), so it is never added.
-    let summary_add = if summary.is_some() { String::new() } else { format!("[{tag}]") };
+    let summary_add = if summary.is_some() { String::new() } else { format!("[{tag}]{goes_on}") };
     let (defs, rets) = (definitions.join("\n"), retention.join("\n"));
     let prompt = fill_sections(
         &work,
@@ -694,6 +729,7 @@ impl RefIndex {
                     has_voice: false,
                     source_index: r.source_index,
                     voice_owner: Some(r.name.clone()),
+                    returns: false,
                 });
             }
         }
@@ -851,6 +887,22 @@ fn apply_author_subject_def_edits(
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
     if let Some(sd) = sections.get("subject_definitions") {
+        let slot_for_idx: BTreeMap<usize, (&'static str, usize)> = index
+            .by_slot
+            .iter()
+            .map(|(&(kind, num), &idx)| (idx, (kind, num)))
+            .collect();
+        let mut outside_named: BTreeSet<usize> = BTreeSet::new();
+        for outside in [&work[..sd.header_start], &work[sd.body_end..]] {
+            for (_, _, inner) in find_mentions(outside) {
+                if parse_media_label(&name_key(inner)).is_none()
+                    && let Some(idx) = index.lookup(inner)
+                {
+                    outside_named.insert(idx);
+                }
+            }
+        }
+
         let mut cursor = sd.body_start;
         for raw_line in work[sd.body_start..sd.body_end].split('\n') {
             let line_start = cursor;
@@ -858,24 +910,77 @@ fn apply_author_subject_def_edits(
             let line_end = line_start + line.len();
             cursor += raw_line.len() + 1;
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
-            let Some((first, _)) = leading_mention(trimmed) else { continue };
+            if trimmed.is_empty() {
+                continue;
+            }
             // Native subjects need not have the same names as the supplied files.
-            // One definition can consume multiple views and a picture can be shared.
-            for (_, _, inner) in find_mentions(line) {
-                if let Some(label) = parse_media_label(inner)
+            // One definition can consume multiple views and a picture can be shared,
+            // whether the line starts with `<Subject 1>`, a list number (`1.`), or prose
+            // (`The person in <Picture 1> and <Picture 2> is <Subject 1>.`).
+            let mentions = find_mentions(line);
+            let mut slot_bound_on_line: BTreeSet<usize> = BTreeSet::new();
+            let mut slot_bound_images: BTreeSet<usize> = BTreeSet::new();
+            for &(_, _, inner) in &mentions {
+                if let Some(label) = parse_media_label(&name_key(inner))
                     && let Some(&idx) = index.by_slot.get(&label)
                     && used_names.contains(&index.pool[idx].name)
                 {
                     own.entry((index.pool[idx].name.clone(), label.0)).or_insert(line_end);
+                    slot_bound_on_line.insert(idx);
+                    if index.pool[idx].kind.ref_kind() == RefKind::Image {
+                        slot_bound_images.insert(idx);
+                    }
                 }
             }
-            let Some(ref_idx) = index.lookup(first) else { continue };
-            let r = &index.pool[ref_idx];
-            if r.kind == PromptReferenceKind::AnchorVideo || !used_names.contains(&r.name) {
-                continue;
+            let mut named_image_mentions: Vec<(usize, usize, usize)> = Vec::new();
+            let mut distinct_named_images: BTreeSet<usize> = BTreeSet::new();
+            for &(m_start, m_end, inner) in &mentions {
+                if parse_media_label(&name_key(inner)).is_none()
+                    && let Some(idx) = index.lookup(inner)
+                {
+                    let r = &index.pool[idx];
+                    if r.kind != PromptReferenceKind::AnchorVideo
+                        && r.kind.ref_kind() == RefKind::Image
+                        && used_names.contains(&r.name)
+                        && !slot_bound_on_line.contains(&idx)
+                    {
+                        named_image_mentions.push((m_start, m_end, idx));
+                        distinct_named_images.insert(idx);
+                    }
+                }
             }
-            if r.kind.ref_kind() != RefKind::Image {
-                own.entry(index.part(first, ref_idx)).or_insert(line_end);
+            // When a single grouped `<Subject N>` definition binds 2+ image views (either all
+            // named `<front>` + `<profile>`, or mixed `<Picture 1>` + `<profile>`) and none of
+            // the named views are used outside `subject_definitions:`, inline-resolve each
+            // `<name>` to its `<Picture N>` slot so `segment_call` does not append duplicates.
+            if !distinct_named_images.is_empty()
+                && distinct_named_images.len() + slot_bound_images.len() >= 2
+                && distinct_named_images
+                    .iter()
+                    .all(|idx| !outside_named.contains(idx))
+            {
+                for (m_start, m_end, idx) in named_image_mentions {
+                    if let Some(&(slot_kind, slot_num)) = slot_for_idx.get(&idx) {
+                        edits.push((
+                            line_start + m_start,
+                            line_start + m_end,
+                            format_media_tag(slot_kind, slot_num),
+                        ));
+                        own.entry((index.pool[idx].name.clone(), slot_kind))
+                            .or_insert(line_end);
+                    }
+                }
+            }
+            if let Some((first, _)) = leading_mention(trimmed)
+                && let Some(ref_idx) = index.lookup(first)
+            {
+                let r = &index.pool[ref_idx];
+                if r.kind != PromptReferenceKind::AnchorVideo
+                    && used_names.contains(&r.name)
+                    && r.kind.ref_kind() != RefKind::Image
+                {
+                    own.entry(index.part(first, ref_idx)).or_insert(line_end);
+                }
             }
         }
     }
@@ -892,14 +997,6 @@ fn apply_author_subject_def_edits(
         work.replace_range(s..e, &rep);
     }
     own.into_keys().collect()
-}
-
-#[derive(Clone, Copy)]
-struct ParsedSectionLine {
-    canonical: &'static str,
-    body_start: usize,
-    is_bracket: bool,
-    is_imd: bool,
 }
 
 fn format_media_tag(slot_kind: &str, num: usize) -> String {
@@ -974,50 +1071,6 @@ fn within_limits(used: &[PromptReference]) -> (Vec<PromptReference>, Vec<PromptR
         }
     }
     (used.iter().enumerate().filter(|&(i, _)| keep[i]).map(|(_, r)| r.clone()).collect(), left)
-}
-
-fn canonicalize_header_token(raw: &str) -> Option<(&'static str, bool)> {
-    let trimmed = raw.trim_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.starts_with(['_', '-']) || trimmed.ends_with(['_', '-']) {
-        return None;
-    }
-    let (mut norm, mut prev_sep) = (String::with_capacity(trimmed.len()), false);
-    for ch in trimmed.chars() {
-        if matches!(ch, ' ' | '_' | '-') {
-            if !prev_sep {
-                norm.push('_');
-                prev_sep = true;
-            }
-        } else {
-            norm.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        }
-    }
-    if norm == "integrated_multimodal_description" {
-        return Some(("detailed_description", true));
-    }
-    REF2VA_SECTIONS.iter().copied().find(|&s| s == norm).map(|s| (s, false))
-}
-
-fn parse_section_line(line: &str) -> Option<ParsedSectionLine> {
-    let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-    let rest = &line[indent..];
-    if let Some(after_open) = rest.strip_prefix('[')
-        && let Some(close) = after_open.find(']')
-        && let Some((canonical, is_imd)) = canonicalize_header_token(&after_open[..close])
-    {
-        let after = &after_open[close + 1..];
-        let extra = if after.starts_with(':') { 2 } else if after.is_empty() || after.starts_with([' ', '\t']) { 1 } else { 0 };
-        if extra > 0 {
-            return Some(ParsedSectionLine { canonical, body_start: indent + 1 + close + extra, is_bracket: true, is_imd });
-        }
-    }
-    if let Some(colon) = rest.find(':')
-        && let Some((canonical, is_imd)) = canonicalize_header_token(&rest[..colon])
-    {
-        return Some(ParsedSectionLine { canonical, body_start: indent + colon + 1, is_bracket: false, is_imd });
-    }
-    None
 }
 
 fn has_summary_tasks(trimmed: &str) -> bool {
@@ -1377,5 +1430,184 @@ detailed_description:
             "expected unmatched voice_owner warning, got: {:?}",
             missing_call.warnings
         );
+    }
+
+    #[test]
+    fn grouped_multiview_subject_definitions_never_duplicate_picture_lines() {
+        let refs = vec![
+            PromptReference::new("front", PromptReferenceKind::Character),
+            PromptReference::new("profile", PromptReferenceKind::Character),
+        ];
+        let opts = SegmentCallOptions::default();
+
+        // 1. Standard `<Subject 1>` grouped definition with `<Picture 1>` and `<Picture 2>`.
+        let standard = "\
+subject_definitions:
+<Subject 1> is the person in <Picture 1> and <Picture 2>.
+
+summary:
+[reference generation] <Subject 1> enters.
+
+retention_analysis:
+<Subject 1>: fully_preserved - retain the same person as seen in both views.
+
+detailed_description:
+[Shot 1] The camera tracks <Subject 1>.
+
+overall_soundscape:
+Footsteps.
+
+non_diegetic_music:
+N/A";
+        let c1 = segment_call(standard, &refs, &opts);
+        assert!(c1.warnings.is_empty(), "warnings: {:?}", c1.warnings);
+        assert!(!c1.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c1.prompt);
+        assert!(!c1.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c1.prompt);
+        assert_eq!(c1.prompt.matches("<Picture 1>").count(), 1);
+        assert_eq!(c1.prompt.matches("<Picture 2>").count(), 1);
+
+        // 2. Prose-led and numbered-list grouped definitions (`The person in <Picture 1> and <Picture 2>...`, `1. <Subject 1>...`).
+        for prose_def in [
+            "The person in <Picture 1> and <Picture 2> is <Subject 1>.",
+            "1. <Subject 1> is the person in <Picture 1> and <Picture 2>.",
+            "<Subject 1>:\nThe person shown in <Picture 1> and <Picture 2>.",
+        ] {
+            let text = format!(
+                "subject_definitions:\n{prose_def}\n\nsummary:\n[reference generation] <Subject 1> enters.\n\nretention_analysis:\n<Subject 1>: fully_preserved - retain both views.\n\ndetailed_description:\n[Shot 1] <Subject 1> enters."
+            );
+            let c = segment_call(&text, &refs, &opts);
+            assert!(c.warnings.is_empty(), "warnings: {:?}", c.warnings);
+            assert!(!c.prompt.contains("<front>"), "duplicated <front> for {prose_def:?}:\n{}", c.prompt);
+            assert!(!c.prompt.contains("<profile>"), "duplicated <profile> for {prose_def:?}:\n{}", c.prompt);
+        }
+
+        // 3. Multi-view grouped definition referencing named views (`<front>` and `<profile>`)
+        //    inline-resolves to `<Picture 1>` and `<Picture 2>` (even after unused-ref renumbering).
+        let refs_with_unused = vec![
+            PromptReference::new("unused", PromptReferenceKind::Subject),
+            PromptReference::new("front", PromptReferenceKind::Character),
+            PromptReference::new("profile", PromptReferenceKind::Character),
+        ];
+        let named_grouped = "\
+subject_definitions:
+<Subject 1> is the person in <front> and <profile>.
+
+summary:
+[reference generation] <Subject 1> enters.
+
+retention_analysis:
+<Subject 1>: fully_preserved - retain the same person across both views.
+
+detailed_description:
+[Shot 1] <Subject 1> enters calmly.";
+        let c3 = segment_call(named_grouped, &refs_with_unused, &opts);
+        assert!(c3.warnings.is_empty(), "warnings: {:?}", c3.warnings);
+        assert!(
+            c3.prompt
+                .contains("<Subject 1> is the person in <Picture 1> and <Picture 2>."),
+            "expected inline-resolved slots, got:\n{}",
+            c3.prompt
+        );
+        assert!(!c3.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c3.prompt);
+        assert!(!c3.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c3.prompt);
+
+        // 4. Mixed slot + named multi-view grouping (`<Picture 1>` and `<profile>`) also resolves
+        //    cleanly without duplicating `<profile>`.
+        let mixed_grouped = "\
+subject_definitions:
+<Subject 1> is the person in <Picture 1> and <profile>.
+
+summary:
+[reference generation] <Subject 1> enters.
+
+retention_analysis:
+<Subject 1>: fully_preserved - retain both views.
+
+detailed_description:
+[Shot 1] <Subject 1> enters calmly.";
+        let c4 = segment_call(mixed_grouped, &refs, &opts);
+        assert!(c4.warnings.is_empty(), "warnings: {:?}", c4.warnings);
+        assert!(
+            c4.prompt
+                .contains("<Subject 1> is the person in <Picture 1> and <Picture 2>."),
+            "expected mixed slot+named grouping to resolve cleanly, got:\n{}",
+            c4.prompt
+        );
+        assert!(!c4.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c4.prompt);
+        assert!(!c4.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c4.prompt);
+    }
+
+    #[test]
+    fn untyped_image_references_default_to_neutral_subject_not_character() {
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("", false),
+            PromptReferenceKind::Subject
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("character", false),
+            PromptReferenceKind::Character
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("environment", false),
+            PromptReferenceKind::Background
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("prop", false),
+            PromptReferenceKind::Prop
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("", true),
+            PromptReferenceKind::WorldState
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("world state", false),
+            PromptReferenceKind::WorldState
+        );
+
+        let refs = vec![
+            PromptReference::new("Coast", PromptReferenceKind::from_image_asset_type("", false)),
+            PromptReference::new(
+                "Eve",
+                PromptReferenceKind::from_image_asset_type("character", false),
+            ),
+            PromptReference::new(
+                "Studio",
+                PromptReferenceKind::from_image_asset_type("environment", false),
+            ),
+        ];
+        let call = segment_call(
+            "<Eve> stands by <Coast> and <Studio>.",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        assert!(call.prompt.contains("<Coast> is the subject shown in <Picture 1>."));
+        assert!(!call.prompt.contains("<Coast> is the character"));
+        assert!(call.prompt.contains("<Eve> is the character shown in <Picture 2>."));
+        assert!(call.prompt.contains("<Studio> is the background shown in <Picture 3>."));
+    }
+
+    #[test]
+    fn prompt_guide_enforces_square_bracket_language_tags_and_anti_talking() {
+        let guide = include_str!("../PROMPT_GUIDE.md");
+        // Fix 1: upstream square-bracket language tags inside `<d>`, never angle-bracket `<japanese>`.
+        assert!(guide.contains("<d>[English]"));
+        assert!(guide.contains("<d>[Japanese]"));
+        assert!(!guide.contains("<d><japanese>"));
+        assert!(!guide.contains("<d><english>"));
+        assert!(guide.contains("character references"));
+        assert!(guide.contains("reference pictures"));
+
+        // Duration and audio fields, silent and dialogue rules,
+        // and white-backdrop discard.
+        assert!(guide.contains("duration_s"));
+        assert!(guide.contains("generate_audio"));
+        assert!(guide.contains("hear_source_audio"));
+        assert!(guide.contains("remains silent with lips closed"));
+        // Upstream's own list for `overall_soundscape`, with the sounds that people make without speaking.
+        assert!(guide.contains("impacts, breathing, laughter, or panting"));
+        assert!(guide.contains("8–14 words"));
+        assert!(guide.contains("20–30 words"));
+        assert!(guide.contains("34–48 words"));
+        assert!(guide.contains("discard any plain white studio backdrop or sheet grid"));
     }
 }

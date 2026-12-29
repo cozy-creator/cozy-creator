@@ -8,6 +8,8 @@
 //! person waits on ends within a minute whatever its attempts took.
 
 use std::hash::{BuildHasher as _, RandomState};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::net::{shown, site, Client, GetError, HeaderMap};
@@ -32,6 +34,24 @@ pub(crate) fn transient(refusal: &Refusal) -> bool {
 const CALL: Duration = Duration::from_secs(60);
 /// The longest wait an answer's Retry-After is given.
 const STATED: Duration = Duration::from_secs(60);
+
+/// Where no connection came about of late, by origin, for all that this process asks on a person's own computer.
+static UNREACHED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// A connection to `origin` came about, or `none` did.
+pub fn unreached(origin: &str, none: bool) {
+    let mut unreached = UNREACHED.lock().unwrap_or_else(PoisonError::into_inner);
+    match none {
+        true => drop(unreached.insert(origin.to_owned(), Instant::now())),
+        false => drop(unreached.remove(origin)),
+    }
+}
+
+/// Whether none did within the time that one is given ([`super::net::CONNECT`]): a computer without a network then waits for one
+/// connection, not for one at every question.
+pub fn just_unreached(origin: &str) -> bool {
+    UNREACHED.lock().unwrap_or_else(PoisonError::into_inner).get(origin).is_some_and(|at| at.elapsed() < super::net::CONNECT)
+}
 
 /// The pauses between one ask's attempts, the same rule wherever cozy asks again: a pause that doubles to a
 /// ceiling, lengthened by up to itself again at random but never past the ceiling, or the wait the answer states (at
@@ -147,13 +167,26 @@ pub(crate) async fn get(
     range: Option<(u64, Option<u64>)>,
     sink: &mut Sink<'_>,
 ) -> Result<Result<HeaderMap, u16>, GetError> {
+    get_sized(client, url, headers, provider, range, sink, &mut |_| Ok(())).await
+}
+
+/// `get`, telling how long the whole is once an answer says it, before its bytes: who's told may refuse it.
+pub(crate) async fn get_sized(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    provider: Option<&dyn TokenProvider>,
+    range: Option<(u64, Option<u64>)>,
+    sink: &mut Sink<'_>,
+    sized: &mut (dyn FnMut(u64) -> Result<(), Refusal> + Send + '_),
+) -> Result<Result<HeaderMap, u16>, GetError> {
     let (mut at, through) = range.unwrap_or((0, None));
     let mut backoff = Backoff::transfer();
     let mut attempts_made: u32 = 0;
     loop {
         attempts_made += 1;
         let from = at;
-        let Weather { status, why, wait } = match attempt(client, url, headers, provider, &mut at, through, sink, attempts_made >= 2).await {
+        let Weather { status, why, wait } = match attempt(client, url, headers, provider, &mut at, through, sink, sized, attempts_made >= 2).await {
             Ok(Ok(done)) => return Ok(done),
             Ok(Err(weather)) => weather,
             Err(GetError::Exchange(refusal)) if transient(&refusal) => refusal.into(),
@@ -196,6 +229,7 @@ async fn attempt(
     at: &mut u64,
     through: Option<u64>,
     sink: &mut Sink<'_>,
+    sized: &mut (dyn FnMut(u64) -> Result<(), Refusal> + Send + '_),
     fresh: bool,
 ) -> Result<Tried, GetError> {
     let mut headers = headers.to_vec();
@@ -216,6 +250,13 @@ async fn attempt(
         200 if through.is_none() => *at = 0,
         206 if answer.content_range().is_some_and(|(first, _)| first == *at) => {}
         _ => return Ok(Ok(Err(status))),
+    }
+    let whole = match status {
+        200 => answer.header("content-length").and_then(|length| length.parse().ok()),
+        _ => answer.content_range().and_then(|(_, whole)| whole),
+    };
+    if let Some(whole) = whole {
+        sized(whole).map_err(GetError::Caller)?;
     }
     loop {
         match answer.frame().await {

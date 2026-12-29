@@ -22,6 +22,9 @@ members = [
     "crates/executor-api",
     "crates/models/birefnet",
     "crates/models/flux-3-klein",
+    "crates/models/gemma-lm",
+    "crates/models/ideogram-4-6",
+    "crates/models/ltx-2.5",
     "crates/models/minimax-h3",
     "crates/models/prompt-enhancer",
     "crates/models/qwen-image-2",
@@ -170,6 +173,10 @@ opt-level = 3
 
 # Every pixel of a picture passes through it: unoptimized, shrinking a 12-megapixel photo took 1.2 to 2 s (cr-571).
 [profile.dev.package.strassen-media]
+opt-level = 2
+
+# Each checkpoint reads a project's whole log through it: unoptimized, that takes 4 to 12 times as long, and saves outrun it (cl-1657).
+[profile.dev.package.platform]
 opt-level = 2
 
 # No LTO, 16 codegen units: half the build time of fat LTO, whose binary measured the same on startup and runs

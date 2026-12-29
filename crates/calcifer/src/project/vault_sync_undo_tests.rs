@@ -1,6 +1,6 @@
 //! Undo and Redo on computers that edit one project apart and sync now and then (cl-1572, cl-1583).
 use super::*;
-use api::calcifer::project::{History, HistoryStepped};
+use api::calcifer::project::{Deleted, History, HistoryStepped};
 use serde_json::{Value, json};
 
 /// A computer: the project open in a Calcifer of its own, its folder, and where it answers.
@@ -201,6 +201,220 @@ async fn a_deleted_box_comes_back_with_its_new_name_and_takes() {
     }
 }
 
+/// The takes of box `name` in the project at `dir`, by their number, read as this Cozy reads its own rows or `as_another`'s, from the document.
+fn numbers(dir: &FsPath, name: &str, as_another: bool) -> Vec<u32> {
+    let at = dir.join(db::DB);
+    let mut conn = db::open(&at).unwrap();
+    let tx = conn.transaction().unwrap();
+    if as_another {
+        assert_eq!(tx.execute("UPDATE meta SET value = json_set(value, '$.by', 'another build') WHERE key = 'rows_at'", []).unwrap(), 1);
+    }
+    let stored = db::load(&tx, &at).unwrap();
+    stored.lock.asset(name).into_iter().flat_map(|held| &held.versions).map(|take| take.number).collect()
+}
+
+/// A's box is deleted, its time ends, and Undo brings it back without its take. It gets a new one, with a number of its own, B changes something, and they
+/// sync: the take is on both, also as another build of Cozy reads it. Renamed, deleted and brought back once more, it's there all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_came_back_after_its_time_keeps_what_it_makes() {
+    use crate::project::{now_ms, purge};
+    // The ids of its takes are drawn, and the document goes by them where two have one number.
+    for round in 0..6 {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.stamp_vocab());
+        import(&f.a, MEDIA);
+        add_box(&f.a, "shelf", "files to join");
+        let file = import_on(&f.a, "shelf", b"joined").1;
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
+            let (status, said) = ask(method, of, path, body).await;
+            assert!(status < 300, "{method} {path}: {status} {said}");
+            said
+        };
+        let whole = async |of: &Computer| assert_eq!(ok("GET", of, "integrity", Value::Null).await, r#"{"differences":[]}"#, "round {round}");
+        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1).unwrap());
+        let synced = async |order: [&Computer; 3]| {
+            for of in order {
+                f.sync_open(&of.1, &of.0).await.unwrap();
+            }
+        };
+        // An older edit keeps the row of what's over.
+        ok("PATCH", &a, "canvas", json!({"cards": {"shelf": {"x": 40.0, "y": 60.0}}})).await;
+        ok("DELETE", &a, "assets/one", Value::Null).await;
+        ends(&a);
+        ok("POST", &a, "history/undo", json!({})).await;
+        assert!(numbers(&a.1, "one", false).is_empty());
+        ok("POST", &a, "assets/one/versions", json!({"source": file})).await;
+        whole(&a).await;
+        assert_eq!((numbers(&a.1, "one", false), numbers(&a.1, "one", true)), (vec![2], vec![2]), "round {round}");
+        ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B"}})).await;
+        synced([&a, &b, &a]).await;
+        whole(&a).await;
+        assert_eq!((numbers(&a.1, "one", true), numbers(&b.1, "one", true)), (vec![2], vec![2]), "round {round}");
+
+        ok("POST", &a, "rename", json!({"from": "one", "to": "again"})).await;
+        ok("DELETE", &a, "assets/again", Value::Null).await;
+        ok("PATCH", &b, "assets/shelf", json!({"fields": {"description": "on B, later"}})).await;
+        synced([&b, &a, &b]).await;
+        ok("POST", &a, "history/undo", json!({})).await;
+        synced([&a, &b, &a]).await;
+        assert_eq!((numbers(&a.1, "again", true), numbers(&b.1, "again", true)), (vec![2], vec![2]), "round {round}");
+    }
+}
+
+/// A project as a Cozy before cl-1873 left it: the box that came back and the emptied row of its deletion both have its id, its new take has the number of
+/// the old one, and the document says nothing of it. Read, saved, read by another build, and synced, the take is there, and is still take 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
+    use crate::project::{now_ms, purge};
+    for (round, synced_first) in [false, true, false, true, false, true].into_iter().enumerate() {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.stamp_vocab());
+        import(&f.a, MEDIA);
+        f.replicas().await;
+        edit(&f.b, |_, written| written.boxes[0].set("description", json!("on B")));
+        let at = f.a.join(db::DB);
+        let folder = folder::Folder::at(&f.a);
+        let id = folder.written().unwrap().get("one").unwrap().id.clone();
+        // An edit from before keeps the row of what's over.
+        let older = db::OpRow { uid: "older".into(), id: 1, at_ms: 1, by: r#"{"via": "page"}"#.into(), words: "Moved one".into(), edits: "[]".into(), changes: "[]".into(), undone: None, scope: String::new() };
+        folder.act(|| folder.write_ops(vec![older], vec![])).unwrap();
+        folder.update_lock(|lock| lock.set_aside("one", &id, None, BTreeSet::new())).unwrap();
+        purge::purge(&folder, now_ms() + purge::window_ms() + 1).unwrap();
+        drop(folder);
+        let hash = format!("sha256:{}", write_media(&f.a, "png", b"a new picture"));
+        let conn = db::open(&at).unwrap();
+        conn.execute_batch("CREATE TABLE was_document AS SELECT * FROM crdt_document; CREATE TABLE was_changes AS SELECT * FROM crdt_changes; CREATE TABLE was_rows AS SELECT * FROM lock_assets; CREATE TABLE was_at AS SELECT * FROM meta WHERE key = 'rows_at';").unwrap();
+        edit(&f.a, |lock, _| {
+            lock.assets.retain(|key, _| !key.contains(folder::TOMBSTONE));
+            let take = folder::Version { id: crate::project::new_key(), number: 1, files: [("image".into(), hash.clone())].into(), imported: true, ..Default::default() };
+            lock.asset_mut("one", "image").list(take);
+            lock.asset_mut("one", "image").id = id.clone();
+        });
+        conn.execute_batch("DELETE FROM crdt_document; INSERT INTO crdt_document SELECT * FROM was_document; DELETE FROM crdt_changes; INSERT INTO crdt_changes SELECT * FROM was_changes; INSERT INTO lock_assets SELECT * FROM was_rows WHERE key LIKE '%#%'; INSERT OR REPLACE INTO meta SELECT * FROM was_at; DROP TABLE was_document; DROP TABLE was_changes; DROP TABLE was_rows; DROP TABLE was_at;").unwrap();
+        let rows: u32 = conn.query_row("SELECT count(*) FROM lock_assets WHERE json_extract(record, '$.id') = ?1", [&id], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 2);
+        drop(conn);
+        assert_eq!((numbers(&f.a, "one", false), numbers(&f.a, "one", true)), (vec![1], vec![1]), "read, round {round}");
+        let landed = fs::metadata(f.a.join(folder::FILES).join(format!("{}.png", folder::hex_of(&hash)))).unwrap().modified().unwrap();
+        let landed = landed.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let made = || names::opened(&f.a).lock.asset("one").unwrap().versions[0].created_at_ms;
+        assert_eq!(made(), Some(landed));
+        if synced_first {
+            f.sync(&f.b).await;
+            f.sync(&f.a).await;
+            assert_eq!(numbers(&f.a, "one", true), [1], "synced before any save, round {round}");
+        }
+        for description in ["saved", "saved twice"] {
+            edit(&f.a, |_, written| written.boxes[0].set("name_of_it", json!(description)));
+            assert_eq!((numbers(&f.a, "one", false), numbers(&f.a, "one", true)), (vec![1], vec![1]), "{description}, round {round}");
+        }
+        assert!(db::integrity(&db::open(&at).unwrap(), &at).unwrap().is_empty());
+        assert_eq!(made(), Some(landed), "saved, round {round}");
+        for dir in [&f.a, &f.b, &f.a, &f.b] {
+            f.sync(dir).await;
+        }
+        assert_eq!((numbers(&f.a, "one", true), numbers(&f.b, "one", true)), (vec![1], vec![1]), "on both, round {round}");
+    }
+}
+
+/// B writes in a box that A deletes: brought back from A's list, it says what B wrote. Deleted for good on B, it's gone from A too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_what_was_deleted_keeps_to_what_the_other_computer_did() {
+    use crate::project::{now_ms, purge};
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| written.stamp_vocab());
+    import(&f.a, MEDIA);
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    let synced = async |order: [&Computer; 3]| {
+        for of in order {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+    };
+    let listed = async |of: &Computer| serde_json::from_str::<Deleted>(&ask("GET", of, "deleted", Value::Null).await.1).unwrap().items;
+    assert_eq!(ask("PATCH", &b, "assets/one", json!({"fields": {"description": "B's words"}})).await.0, 200);
+    let left = seen(&b);
+    assert_eq!(ask("DELETE", &a, "assets/one", Value::Null).await.0, 200);
+    synced([&a, &b, &a]).await;
+    let item = listed(&a).await.remove(0);
+    let (status, said) = ask("POST", &a, &format!("deleted/{}", item.id), json!({})).await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(seen(&a), left);
+
+    assert_eq!(ask("DELETE", &a, "assets/one", Value::Null).await.0, 200);
+    synced([&a, &b, &a]).await;
+    let item = listed(&b).await.remove(0);
+    assert_eq!(ask("DELETE", &b, &format!("deleted/{}", item.id), Value::Null).await.0, 204);
+    synced([&b, &a, &b]).await;
+    for of in [&a, &b] {
+        for _ in 0..2 {
+            purge::purge(&of.0.folder, now_ms()).unwrap();
+        }
+        assert!(!names::opened(&of.1).lock.assets.values().any(|held| held.holds()));
+        for step in ["redo", "undo", "undo", "redo"] {
+            ask("POST", of, &format!("history/{step}"), json!({})).await;
+            assert!(seen(of).is_empty() && listed(of).await.is_empty(), "{step}");
+        }
+    }
+}
+
+/// Both computers have a photo of a character. A takes it out and deletes the box, and its time ends. It doesn't come back to A from B, nor with a read
+/// of the whole log, nor in a clone. If B gave the photo to a box of its own before they synced, it does, also if only that box's Undo still names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
+    use crate::project::{now_ms, purge};
+    for on_b in ["a box", "its past", "nothing"] {
+        let f = Fixture::new().await;
+        let hex = write_media(&f.a, "jpg", b"a face");
+        let photo = format!("sha256:{hex}");
+        edit(&f.a, |lock, written| {
+            written.stamp_vocab();
+            lock.files.insert(photo.clone(), folder::File { path: format!("files/{hex}.jpg"), ext: ".jpg".into(), row: true, ..Default::default() });
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        let here = |dir: &FsPath| dir.join(folder::FILES).join(format!("{hex}.jpg")).exists();
+        let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
+        let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": photo}], "looks": looks}});
+        let without = json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}});
+        let ok = async |method: &str, of: &Computer, path: &str, body: Value| {
+            let (status, said) = ask(method, of, path, body).await;
+            assert!(status < 300, "{method} {path}: {status} {said}");
+        };
+        let synced = async |order: [&Computer; 3]| {
+            for of in order {
+                f.sync_open(&of.1, &of.0).await.unwrap();
+            }
+        };
+        ok("POST", &a, "assets", json!({"name": "actor", "exact": true, "kind": "image", "fields": with})).await;
+        synced([&a, &b, &a]).await;
+        if on_b != "nothing" {
+            ok("POST", &b, "assets", json!({"name": "two", "exact": true, "kind": "image", "fields": with})).await;
+        }
+        if on_b == "its past" {
+            ok("PATCH", &b, "assets/two", without.clone()).await;
+        }
+        ok("PATCH", &a, "assets/actor", without).await;
+        ok("DELETE", &a, "assets/actor", Value::Null).await;
+        assert!(serde_json::from_str::<Deleted>(&ask("GET", &a, "deleted", Value::Null).await.1).unwrap().synced);
+        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1).unwrap());
+        ends(&a);
+        assert!(!here(&f.a) && here(&f.b), "its time is over on A");
+        synced([&a, &b, &a]).await;
+        ends(&b);
+        synced([&b, &a, &b]).await;
+        forget_the_entry(&f.a);
+        synced([&a, &b, &a]).await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let names = on_b != "nothing";
+        // What the other computer has, it keeps.
+        assert_eq!([here(&f.a), here(&f.b), here(&c)], [names, true, names], "on B: {on_b}");
+    }
+}
+
 /// An older entry asked for by its id takes no later edit with it: it goes back whole, or is refused until its turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_step_takes_no_later_edit_with_it() {
@@ -376,6 +590,15 @@ fn wrong_step(entry: &str, (was, is): (&BTreeMap<String, Value>, &BTreeMap<Strin
         .then(|| format!("came {came:?} lost {lost:?} set {set:?} moved {moved:?} place {place:?}"))
 }
 
+/// Whether all that a step did is to bring `text`, which another computer wrote and which was told of (cl-1574).
+fn brings(text: &str, was: &BTreeMap<String, Value>, is: &BTreeMap<String, Value>) -> bool {
+    was.keys().any(|id| {
+        let mut with = was.clone();
+        with.get_mut(id).unwrap()["fields"]["description"] = json!(text);
+        with == *is
+    })
+}
+
 /// One project, two or three computers, `seed`'s edits and syncs. What went wrong, if anything did.
 async fn run(seed: u64) -> Vec<String> {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -444,7 +667,7 @@ async fn run(seed: u64) -> Vec<String> {
         for way in ["undo", "redo"] {
             // What was undone before stays so.
             while way == "undo" || steps > 0 {
-                let was = seen(of);
+                let (was, others) = (seen(of), texts::told(of));
                 // As the page does it: by the id of what the history says is next.
                 let told = history(of).await;
                 let next = if way == "undo" { told.undo } else { told.redo };
@@ -469,7 +692,7 @@ async fn run(seed: u64) -> Vec<String> {
                 if way == "undo" {
                     let is = seen(of);
                     let stands = history(of).await.entries.iter().filter(|entry| entry.undone.is_none()).map(|entry| entry.id.clone()).collect();
-                    if let Some(what) = wrong_step(&entry.id, (&was, &is), &own, &stands) {
+                    if let Some(what) = wrong_step(&entry.id, (&was, &is), &own, &stands).filter(|_| !others.iter().any(|text| brings(text, &was, &is))) {
                         wrong.push(format!("{who}: undo of {:?}: {what}\n  was {was:?}\n  is {is:?}", entry.words));
                     }
                 }
@@ -492,7 +715,7 @@ async fn run(seed: u64) -> Vec<String> {
 async fn undo_and_redo_after_any_edits_and_syncs() {
     let mut wrong = BTreeMap::new();
     // Of 256, some that went wrong with the merge that was here before.
-    for seed in [2, 56, 60, 79, 87, 112, 113, 118] {
+    for seed in [2, 32, 56, 60, 79, 87, 112, 113, 118] {
         let found = run(seed).await;
         if !found.is_empty() {
             wrong.insert(seed, found);
@@ -580,6 +803,20 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             let said = save(name, json!({"fields": {field: mine}, "made_on": {field: heads}})).await;
             let right = as_read(field, right.clone());
             assert_eq!((&said["fields"][field], &read(name, field).await.0), (&right, &right), "{case}");
+        }
+        // As a page closes before the save that made it `was` is answered: it names that one, and has the heads from before it. That save was done, or never came.
+        for done in [true, false] {
+            let key = crate::project::new_key();
+            save(name, json!({"fields": {field: if done { theirs.clone() } else { was.clone() }}})).await;
+            let (_, before) = read(name, field).await;
+            if done {
+                let said = reqwest::Client::new().patch(format!("{}/assets/{name}", a.2)).header("idempotency-key", &key).json(&json!({"fields": {field: was}, "made_on": {field: before}})).send().await.unwrap();
+                assert_eq!(said.status(), 200);
+            }
+            save(name, json!({"fields": {field: theirs}})).await;
+            let first = if done { &was } else { &theirs };
+            save(name, json!({"fields": {field: mine}, "made_on": {field: before}, "after": {"key": key, "fields": {field: first}}})).await;
+            assert_eq!(read(name, field).await.0, as_read(field, right.clone()), "{case}, as the page closes, the save before it done: {done}");
         }
         // Made on what it's at, on heads nobody has, or on none, it's what was sent.
         for on in [read(name, field).await.1, nowhere.clone(), Value::Null] {

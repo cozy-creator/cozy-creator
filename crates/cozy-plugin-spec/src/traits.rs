@@ -141,8 +141,8 @@ pub struct RuntimeFieldSpec {
 
 /// Trait-based field classification for `#[derive(ModelInputs)]` (`API-REVISION.md` A8).
 ///
-/// Any primitive, type alias (`Seed`, `Steps`), or facade type (`Prompt`, `Image`, `Video`,
-/// `Audio`, `Mask`, `Loras`, `Canvas`, `TilePolicy`, `Bounded<T, N>`) advertises its canonical
+/// Any primitive, type alias (`Seed`, `Steps`), or facade type (`PromptInput`, `Image`, `Video`,
+/// `Audio`, `Loras`, `TilePolicy`, `Bounded<T, N>`) advertises its canonical
 /// wire schema, parsing, validation, and staged-media resolution through this trait rather than
 /// syntactic type-name matching in `cozy-inputs-derive`.
 pub trait InputFieldSchema: Sized {

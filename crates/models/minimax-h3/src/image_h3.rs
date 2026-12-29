@@ -4,14 +4,18 @@
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use strassen::adapter::AttentionPolicy;
+#[cfg(test)]
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::prelude::*;
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;
 use crate::ref2va::{GaussianRng, frame_position_grid};
+#[cfg(test)]
 use crate::runner::{
     H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec, forward_h3_adaln_block_proj,
     forward_h3_adaln_time_embed, forward_h3_ref2va_dit_velocities, forward_h3_token_refiner,
@@ -811,7 +815,8 @@ pub fn draw_h3_image_rng<R: GaussianRng>(
 }
 
 /// Packed condition + target patch rows together with optional spatial reference compression
-/// metadata produced by [`pack_h3_image_condition_and_target_latents_with_prune`].
+/// metadata produced by [`pack_h3_image_condition_and_target_latents_with_prune`] and
+/// [`pack_h3_image_condition_and_target_latents_with_pruning`].
 #[derive(Debug, Clone)]
 pub struct PackedH3ImageLatents {
     pub cond_rows: Option<Vec<f32>>,
@@ -819,6 +824,8 @@ pub struct PackedH3ImageLatents {
     pub cond_row_count: usize,
     pub ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
     pub spatial_stats: SpatialRefPruneStats,
+    /// The references whose white margins are left out, with what stays of them.
+    pub margins_cut: Vec<(usize, KeptTokens)>,
 }
 
 /// Mix reference conditioning latents with Gaussian `noise_aug` and patchify condition + target
@@ -869,6 +876,41 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
     rgb_guides: Option<&[SpatialRgbGuide]>,
     protect_first_ref: bool,
 ) -> Result<PackedH3ImageLatents> {
+    pack_h3_image_condition_and_target_latents_with_pruning(
+        references,
+        reference_noise,
+        target_init,
+        target_latent_h,
+        target_latent_w,
+        noise_aug,
+        prune_cfg,
+        false,
+        rgb_guides,
+        protect_first_ref,
+    )
+}
+
+/// Mix reference conditioning latents with Gaussian `noise_aug`, patchify, and apply:
+/// 1. [`cut_white_margins`] (`cut_margins`, `cr-677`) on non-edit references
+///    (`!(idx == 0 && protect_first_ref)`);
+/// 2. Optional general [`SpatialRefPruneConfig`] compression (`prune_cfg`, `cr-612`) on
+///    remaining non-lone secondary references that did not activate white-margin pruning.
+///
+/// Target image latents and edit/outpaint/upscale `<Picture 1>` (`protect_first_ref == true`)
+/// are NEVER pruned.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_h3_image_condition_and_target_latents_with_pruning(
+    references: &[(u32, u32, &[f32])],
+    reference_noise: &[(u32, u32, &[f32])],
+    target_init: &[f32],
+    target_latent_h: u32,
+    target_latent_w: u32,
+    noise_aug: f32,
+    prune_cfg: Option<&SpatialRefPruneConfig>,
+    cut_margins: bool,
+    rgb_guides: Option<&[SpatialRgbGuide]>,
+    protect_first_ref: bool,
+) -> Result<PackedH3ImageLatents> {
     if references.len() != reference_noise.len() {
         return Err(MinimaxH3Error::Geometry("references/noise len mismatch".into()));
     }
@@ -886,8 +928,9 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
     let (mut cond_rows, mut ref_row_count) = (Vec::new(), 0usize);
     let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(references.len());
     let mut stats = SpatialRefPruneStats::default();
+    let mut margins_cut = Vec::new();
     let mut any_compressed = false;
-    let protect_first_ref = protect_first_ref || references.len() == 1;
+    let protect_first_general = protect_first_ref || references.len() == 1;
 
     for (idx, (&(rh, rw, r_vals), &(nh, nw, n_vals))) in
         references.iter().zip(reference_noise.iter()).enumerate()
@@ -905,8 +948,38 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
         let (gh, gw) = ((rh / 2) as usize, (rw / 2) as usize);
         let orig_tokens = gh * gw;
 
-        if let Some(cfg) = prune_cfg
+        // 1. The white around a character sheet, not of a picture that's edited.
+        if cut_margins
             && !(idx == 0 && protect_first_ref)
+            && let Some(guides) = rgb_guides
+        {
+            let kept = cut_white_margins(&guides[idx])?;
+            if kept.of() != orig_tokens {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "the pixels of reference {idx} are {} tokens, its latents {orig_tokens}",
+                    kept.of()
+                )));
+            }
+            if !kept.is_all() {
+                stats.refs_compressed += 1;
+                stats.tokens_before = stats.tokens_before.saturating_add(kept.of());
+                stats.tokens_after = stats.tokens_after.saturating_add(kept.len());
+                stats.full_res_tokens = stats.full_res_tokens.saturating_add(kept.len());
+                stats.dropped_uniform_tokens =
+                    stats.dropped_uniform_tokens.saturating_add(kept.of() - kept.len());
+                ref_row_count += kept.len();
+                cond_rows.extend(kept.rows(&mixed_patched, patch_dim)?);
+                let place = |&token: &u32| ((token as usize / gw) as f32, (token as usize % gw) as f32);
+                coords_per_ref.push(Some(kept.indices().iter().map(place).collect()));
+                margins_cut.push((idx, kept));
+                any_compressed = true;
+                continue;
+            }
+        }
+
+        // 2. General spatial reference compression (Fast / Aggressive profiles) on non-lone refs.
+        if let Some(cfg) = prune_cfg
+            && !(idx == 0 && protect_first_general)
         {
             let clean_patched = patchify_video_latents(
                 r_vals,
@@ -979,6 +1052,7 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
         cond_row_count: ref_row_count,
         ref_compressed_coords: any_compressed.then_some(coords_per_ref),
         spatial_stats: stats,
+        margins_cut,
     })
 }
 
@@ -1054,6 +1128,7 @@ pub async fn encode_h3_image_reference_rgb8(
 /// Derive the single-source-of-truth [`WeightManifest`] for `MiniMaxH3ImageTransformer2DModel`
 /// purely from `Ops::record` using the shared [`forward_h3_ref2va_dit_velocities`] forward pass
 /// (with `fold_norm_weights: false` so `norm1.weight`/`norm2.weight` stay in the derived manifest).
+#[cfg(test)]
 pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<WeightManifest> {
     config.validate()?;
     let probe = ProbeWeightResolver;
@@ -1121,7 +1196,7 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
 
     if config.dit.modulation == MinimaxH3Modulation::Full {
         let adaln_g = Ops::record_multi(
-            &[("sin", TensorDesc::contiguous(vec![1, config.dit.freq_dim as usize], DType::Bf16))],
+            &[("sin", TensorDesc::contiguous(vec![1, config.dit.freq_dim as usize], DType::F32))],
             &probe,
             |ops, xs| {
                 let (temb, norm_out) = forward_h3_adaln_time_embed(ops, &config.dit, xs[0])?;

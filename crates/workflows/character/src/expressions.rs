@@ -4,7 +4,13 @@
 use super::{draw, invalid, photos::Views, stitch_side_by_side};
 use strassen::prelude::*;
 
-const SIDE: usize = 1024;
+/// Target resolution per square facial-expression panel (`2 MP` for sharper facial likeness, `cr-677`).
+pub(super) const EXPRESSION_MEGAPIXELS: f64 = 2.0;
+
+#[inline]
+pub(super) fn smile_seed(seed: Option<u64>) -> Option<u64> {
+    seed.map(|s| s.wrapping_add(1))
+}
 
 pub(super) async fn sheet(
     req: &mut Request<'_>,
@@ -14,13 +20,13 @@ pub(super) async fn sheet(
     req.stage("Generating the neutral portrait");
     let neutral = portrait(req, views, false, seed).await?;
     req.stage("Generating the smiling portrait");
-    let smile = portrait(req, views, true, seed).await?;
+    let smile = portrait(req, views, true, smile_seed(seed)).await?;
     for panel in [&neutral, &smile] {
         if panel.width() == 0 || panel.width() != panel.height() {
             return Err(invalid("Expected a square generated portrait."));
         }
     }
-    let sheet = stitch_side_by_side(req, &neutral, &smile, Some((SIDE, SIDE))).await?;
+    let sheet = stitch_side_by_side(req, &neutral, &smile, None).await?;
     Ok((sheet, neutral))
 }
 
@@ -50,5 +56,14 @@ async fn portrait(
         "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. Remove all head and face accessories completely: no hats, caps, beanies, hoods, helmets, glasses, eyeglasses, sunglasses, headbands, headphones, earpieces, or face coverings or masks — show them bare-headed with unobstructed eyes, eyebrows, hairline, and ears. Front-facing, eyes toward camera, full head including hair and chin, neck and clothed shoulders. Soft even light on a plain solid pure white seamless studio background. Remove any props and scenery. No other people, panels, lettering, or borders."
     );
     let source = photo.as_ref().unwrap_or(&views.head);
-    draw(req, &[source.staged_ref()], &prompt, "1:1", seed, 1.0, true).await
+    draw(
+        req,
+        &[source.staged_ref()],
+        &prompt,
+        "1:1",
+        seed,
+        EXPRESSION_MEGAPIXELS,
+        true,
+    )
+    .await
 }

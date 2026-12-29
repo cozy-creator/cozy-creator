@@ -174,13 +174,15 @@ fn warm(hub: &Origin, on: On, agreed: Option<Agreed>, target: String, made: Made
         models: std::iter::once(made.choice).chain(made.base).chain(made.adds).collect(),
         inputs: made.files,
         weights_destination: destination,
+        // Its person named it.
+        downloads: v1::Allowed::any(),
         ..Default::default()
     };
     SubmitRun { project: None,
         agreed,
         stays: vec![],
         placed: false,
-        prompt: Default::default(),
+        prompt: Default::default(), goes: None,
         on,
         hub: hub.to_string(),
         kind: RunKind::Warm,
@@ -388,7 +390,7 @@ async fn from_run(api: &Arc<Api>, reference: &str, destination: &str, lane: &str
         agreed: None,
         stays: vec![],
         placed: false,
-        prompt: Default::default(),
+        prompt: Default::default(), goes: None,
         on: On::Machine(machine),
         hub: run.hub.clone(),
         kind: RunKind::Warm,

@@ -5,17 +5,18 @@ pub mod decoder;
 pub mod encoder;
 pub mod tiling;
 
+#[cfg(test)]
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
-use strassen::prelude::*;
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
+#[cfg(test)]
+use strassen::prelude::*;
 
 pub use decoder::{
-    H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3VaeTileContext, H3ViTDecoderConfig,
-    PH3_IMAGE_FRAME_POSITION, Rgb8FrameChunk, build_h3_vit_decoder_rope_tables,
-    decode_h3_vit_image_rgb8, estimate_h3_video_decode_working_set_bytes,
-    forward_h3_vit_decoder_tiles, is_consumer_int8_vae_arch, prepare_h3_video_tiled_plan,
-    resolve_h3_vae_block_quant_policy, resolve_h3_vae_quant_policy,
-    resolve_h3_vae_tile_batch_size,
+    H3DecoderMode, H3VaeTileContext, H3ViTDecoderConfig, PH3_IMAGE_FRAME_POSITION, Rgb8FrameChunk,
+    build_h3_vit_decoder_rope_tables, decode_h3_vit_image_rgb8,
+    estimate_h3_video_decode_working_set_bytes, forward_h3_vit_decoder_tiles,
+    prepare_h3_video_tiled_plan, resolve_h3_vae_tile_batch_size,
 };
 pub use encoder::{
     H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
@@ -28,13 +29,14 @@ pub use tiling::{
     PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO, TEMPORAL_WINDOW_TOKENS, TILE_SIZE,
     TOKEN_DROP, TOKEN_OVERLAP, TOKENS_CHUNK_SIZE, TemporalDecodePlan, TemporalEncodePlan,
     TemporalWindow, TileGridPlan, AxisTilePlan, blend_f32, concat_axis_f32,
-    denormalize_bf16_ncthw_bytes_to_rgb8_frames, denormalize_ncthw_to_rgb8_frames,
+    denormalize_ncthw_to_rgb8_frames,
     f16_bits_to_f32, f32_to_f16_bits, h3_video_latent_stats, linear_blend_weights,
     normalize_rgb8_frames_to_ncthw, round_trip_f16_f32, round_trip_f16_slice,
     sample_posterior_f32, slice_axis_f32, split_tiles, split_tiles_with,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    stitch_tiles_f32,
 };
 
+#[cfg(test)]
 use crate::{MinimaxH3Error, Result};
 
 /// Canonical tensor count of `AutoencoderKLMiniMaxH3`: 118 encoder + 585 decoder = 703.
@@ -42,6 +44,7 @@ pub const H3_VIDEO_VAE_CANONICAL_TENSOR_COUNT: usize = 703;
 
 /// Derive the exact combined encoder + decoder [`WeightManifest`] purely from `Ops::record`
 /// (single source of truth).
+#[cfg(test)]
 pub fn h3_video_vae_manifest(
     enc_cfg: &H3VaeEncoderConfig,
     dec_cfg: &H3ViTDecoderConfig,
@@ -128,7 +131,7 @@ mod tests {
     fn lifted_strassen_media_f16_and_posterior_match_fixture_bit_exact() {
         for bits in 0..=u16::MAX {
             let a = strassen_media::tiling::f16_bits_to_f32(bits);
-            let b = strassen_components::fixture::f16_bits_to_f32(bits);
+            let b = strassen::diffusion::f16_bits_to_f32(bits);
             assert_eq!(a.to_bits(), b.to_bits(), "f16_bits_to_f32 mismatch at 0x{bits:04x}");
         }
         for v in [
@@ -148,7 +151,7 @@ mod tests {
             f32::NAN,
         ] {
             let a = strassen_media::tiling::f32_to_f16_bits(v);
-            let b = strassen_components::fixture::f32_to_f16_bits(v);
+            let b = strassen::diffusion::f32_to_f16_bits(v);
             assert_eq!(a, b, "f32_to_f16_bits mismatch at {v:?}");
         }
 
@@ -164,6 +167,6 @@ mod tests {
 
         let rgb = vec![12u8, 128, 240, 255, 0, 64];
         let ncthw = normalize_rgb8_frames_to_ncthw(&rgb, 1, 1, 2).unwrap();
-        assert_eq!(denormalize_ncthw_to_rgb8_frames(&ncthw, 1, 1, 2).unwrap(), rgb);
+        assert_eq!(denormalize_ncthw_to_rgb8_frames(&ncthw, 1, 1, 2, f32::round).unwrap(), rgb);
     }
 }

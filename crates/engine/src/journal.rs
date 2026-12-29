@@ -1,17 +1,21 @@
 //! Durable acceptance and transitions. Observation has no lifecycle side effects.
 use platform::process::Birth;
+use crate::plans;
 use crate::private_journal::{self, Change};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     fs, io,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 // Status observation cursor allocation, not a duration or liveness policy.
-const REVISION_WINDOW: u64 = 1 << 32;
+pub(crate) const REVISION_WINDOW: u64 = 1 << 32;
+/// The last of a history's entries (`Execution::history`) until it has its revision.
+const ENTERING: u64 = u64::MAX;
 /// How far past its last kept revision a run goes on once its journal is opened again: a power loss may have cost it routine
 /// revisions its observers had read, each a window (`Engine::with_journal_coalesced`).
 const REOPENED: u64 = REVISION_WINDOW << 16;
@@ -37,6 +41,9 @@ pub(crate) struct Invocation {
     /// Dev-only: the Runtime's attention capture spec, passed to the executor verbatim.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attention_capture: String,
+    /// What of models its person agreed to download for it and what it calls to their own computer (`RunSpec::downloads`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub downloads: api::machine::Allowed,
     /// An explicit run GPU group; zero selects the package's widest supported group.
     #[serde(default)]
     pub gpus: u32,
@@ -96,6 +103,12 @@ pub(crate) struct InputFile {
     pub order: u32,
 }
 
+impl From<api::machine::InputFile> for InputFile {
+    fn from(file: api::machine::InputFile) -> Self {
+        Self { input_id: file.field, digest: file.digest, length: file.length, media_type: file.media_type, order: file.order }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct SubmissionContext {
@@ -131,6 +144,12 @@ pub(crate) struct Installation {
     /// Local code's manifest (`sha256:<hex>`) it was installed from; empty for a release.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub manifest: String,
+}
+impl Installation {
+    /// Plans made for `was` don't serve this.
+    pub(crate) fn replaces(&self, was: &Self) -> bool {
+        self.generation != was.generation || self.interface != was.interface || self.package != was.package
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -264,6 +283,10 @@ pub(crate) struct Execution {
     /// Reserved observation cursor ceiling. Older stored records default to no reservation.
     #[serde(default)]
     pub revision_ceiling: u64,
+    /// Its history's entries (outputs, calls, log lines) since it last changed otherwise: the revision it had before them, and the last
+    /// one's. They change nothing of the run, so what was observed of it meanwhile still counts (`base`).
+    #[serde(default)]
+    pub history: (u64, u64),
     #[serde(default)]
     pub attempt: u32,
     #[serde(default)]
@@ -314,6 +337,9 @@ pub(crate) struct Execution {
     /// under (`timed`) and its measurements say. None: it declares none, and its input is guessed (`JobSize::of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<api::machine::JobSize>,
+    /// `JobSize::declared` of that size, which isn't written with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sized: bool,
     #[serde(default)]
     pub executor: Option<ExecutorFacts>,
     pub result: Option<ResultRecord>,
@@ -381,6 +407,21 @@ impl Execution {
         }
         Some(held)
     }
+    /// The revision of its last change but for its history's entries: what is observed of it is observed on this (`ProgressSnapshot::on`).
+    pub(crate) fn base(&self) -> u64 {
+        match self.history {
+            (base, last) if last == self.revision || last == ENTERING => base,
+            _ => self.revision,
+        }
+    }
+    /// The change under way only adds to its history (`Journal::transition` gives it its revision).
+    fn enters_history(&mut self) {
+        self.history = (self.base(), ENTERING);
+    }
+    /// Its revision as an observation numbered `count` shows it: past its own, and never past the ceiling, which its next change passes.
+    fn observed_at(&mut self, count: u64) {
+        self.revision = self.revision.saturating_add(count).min(self.revision_ceiling).max(self.revision);
+    }
     /// Its progress is observed: an attempt running, or a run preparing inside itself.
     /// A running or queued run carries volatile observations (progress, what it waits for).
     pub(crate) fn observed(&self) -> bool {
@@ -401,92 +442,55 @@ pub(crate) struct FunctionRead {
     pub bytes: u64,
 }
 
-/// What a completed root did with its time, by its own and its calls' records and measurements
-/// (cl-816, release owner 11-09). `compute_ms`: its time running less what it spent, while no call
-/// computed, waiting for a GPU lane (its `gpu` log), for its calls' weights to download (`fetched`),
-/// on their executors' start (claimed to running), and building weights onto the GPUs. What recurs
-/// warm (a call's own preparation, its dispatch, a kept executor) is compute. `load_ms`: its own and
-/// its calls' executor starts and builds, which a machine without its weights quotes again with their
-/// download.
+/// What a completed root did with its time, by its record and its calls as its log has them (cl-816, release owner 11-09).
+/// `waited_ms`: of its time running, that in which its calls only waited and none computed. A call waits from being asked until it
+/// starts, whatever for (a GPU, its weights, its executor), and while its weights download. `load_ms`: its own and its calls' executor
+/// starts, which a machine without its weights quotes again with their download.
 struct Ran {
-    compute_ms: u64,
+    waited_ms: u64,
     load_ms: u64,
 }
 
+/// A settled call of a run, however deep, as the run's log has it (`calls::record_call`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Called {
+    request: String,
+    /// The `request` of whoever called it.
+    parent: String,
+    called_unix_ms: u64,
+    starting_unix_ms: u64,
+    /// 0: answered without running (memoized, refused).
+    started_unix_ms: u64,
+    finished_unix_ms: u64,
+    fetched: Option<Span>,
+}
+
 impl Ran {
-    fn of(tx: &rusqlite::Transaction<'_>, root: &Execution) -> io::Result<Self> {
-        let mut statement = tx
-            .prepare("SELECT e.record,m.measurements FROM executions e LEFT JOIN run_measurements m ON m.execution=e.id WHERE json_extract(e.invocation,'$.parent')=?1")
-            .map_err(db_error)?;
-        let calls = statement
-            .query_map([&root.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)))
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error)?;
-        let own: Option<Vec<u8>> = tx
-            .query_row("SELECT measurements FROM run_measurements WHERE execution=?1", [&root.id], |row| row.get(0))
-            .optional()
-            .map_err(db_error)?;
-        let (mut idle, mut running, mut builds, mut loads) = (lane_waits(tx, &root.id)?, vec![], vec![], vec![]);
-        let mut spent = |record: &Execution, measured: Option<&[u8]>, idle: &mut Vec<Span>| {
-            let start = (record.starting_at_ms > 0).then_some((record.starting_at_ms, record.started_at_ms));
-            let build = built(measured);
-            builds.extend(build);
-            idle.extend(start.into_iter().chain(build));
-            loads.extend(start.into_iter().chain(build));
-        };
-        spent(root, own.as_deref(), &mut idle);
-        for (call, measured) in &calls {
-            let call = decoded_execution(call)?;
-            // A call answered without running (memoized, refused) took no time of its own.
-            if call.started_at_ms == 0 {
-                continue;
+    fn of(connection: &Connection, root: &Execution) -> io::Result<Self> {
+        let calls: Vec<Called> = (stored(connection, CALLS, &root.id, 0)?.iter()).filter_map(|call| serde_json::from_slice(&call.product).ok()).collect();
+        // One that called others computes where they do.
+        let callers: HashSet<&str> = calls.iter().map(|call| call.parent.as_str()).collect();
+        let (mut waited, mut computed, mut loads) = (vec![], vec![], vec![(root.starting_at_ms, root.started_at_ms)]);
+        for call in calls.iter().filter(|call| call.started_unix_ms > 0) {
+            loads.push((call.starting_unix_ms, call.started_unix_ms));
+            waited.push((call.called_unix_ms, call.started_unix_ms));
+            waited.extend(call.fetched);
+            if !callers.contains(call.request.as_str()) {
+                let (from, to) = call.fetched.unwrap_or_default();
+                computed.extend([(call.started_unix_ms, call.finished_unix_ms.min(from)), (call.started_unix_ms.max(to), call.finished_unix_ms)]);
             }
-            running.push((call.started_at_ms, call.finished_at_ms.max(call.started_at_ms)));
-            idle.extend(call.fetched);
-            spent(&call, measured.as_deref(), &mut idle);
         }
         let within = |spans: &[Span], (from, to): Span| -> Vec<Span> {
             spans.iter().map(|&(a, b)| (a.max(from), b.min(to))).collect()
         };
-        let window = (root.started_at_ms, root.finished_at_ms);
-        let (idle, running, builds) = (within(&idle, window), within(&running, window), within(&builds, window));
-        // What of `idle` no call spent computing: builds count as idle even inside a call's run.
-        let lost = covered(&[&idle[..], &running[..]].concat()) - covered(&[&running[..], &builds[..]].concat()) + covered(&builds);
+        let running = (root.started_at_ms, root.finished_at_ms);
+        let (waited, computed) = (within(&waited, running), within(&computed, running));
+        loads.retain(|(starting, _)| *starting > 0);
         Ok(Ran {
-            compute_ms: root.executed_ms.saturating_sub(lost),
+            waited_ms: covered(&[&waited[..], &computed[..]].concat()) - covered(&computed),
             load_ms: covered(&within(&loads, (root.accepted_at_ms, root.finished_at_ms))),
         })
-    }
-}
-
-/// When root `id` waited for a GPU lane, as its `gpu` log says: from each `wait` to the `grant` after it.
-fn lane_waits(tx: &rusqlite::Transaction<'_>, id: &str) -> io::Result<Vec<Span>> {
-    let mut statement = tx.prepare("SELECT at_ms,record FROM run_logs WHERE execution=?1 ORDER BY sequence").map_err(db_error)?;
-    let rows = statement
-        .query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
-        .map_err(db_error)?;
-    let (mut waits, mut since) = (vec![], None);
-    for row in rows {
-        let (at, record) = row.map_err(db_error)?;
-        let Ok(entry) = serde_json::from_slice::<Value>(&record) else { continue };
-        match entry["gpu"]["state"].as_str() {
-            Some("wait") => since = since.or(Some(at.max(0) as u64)),
-            Some("grant") => waits.extend(since.take().map(|from| (from, at.max(0) as u64))),
-            _ => {}
-        }
-    }
-    Ok(waits)
-}
-
-/// A construction's build onto the GPUs, as its measurements say (`execution.construction`), Unix ms.
-/// An executor serving several calls carries its build: a caller keeps what falls in its own time.
-fn built(measured: Option<&[u8]>) -> Option<Span> {
-    let measured: Value = serde_json::from_slice(measured?).ok()?;
-    let construction = &measured["execution"]["construction"];
-    match (construction["prepare_ms"].as_f64(), construction["prepared_unix_ms"].as_f64()) {
-        (Some(ms), Some(end)) if ms > 0.0 => Some(((end - ms).max(0.0) as u64, end as u64)),
-        _ => None,
     }
 }
 
@@ -503,6 +507,24 @@ fn covered(spans: &[Span]) -> u64 {
         reach = reach.max(b);
     }
     total
+}
+
+/// A run's settled calls after a sequence, oldest first.
+const CALLS: &str = "SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence";
+
+/// What `query` reads of run `id` after sequence `after`.
+fn stored(connection: &Connection, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+    let mut statement = connection.prepare(query).map_err(db_error)?;
+    let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
+    let after = i64::try_from(after).unwrap_or(i64::MAX);
+    let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
+    private_journal::all(rows.filter_map(|row| {
+        let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
+            Ok(StoredProduct { sequence, at_ms, product: read_payload(connection, id, &format!("{kind}:{sequence}"), &body)? })
+        });
+        // Lost with the power, as its row might have been.
+        (!matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound)).then_some(read)
+    }))
 }
 
 /// A function's key in `root_times`: `<package>/<entrypoint>`, any release.
@@ -528,7 +550,11 @@ pub(crate) struct ProgressSnapshot {
     pub place: Option<u32>,
     /// The downloads and installs it waits on, shown in `detail` over its own detail, kept here.
     pub waits: Option<(Waits, String)>,
-    pub revision: u64,
+    /// What it was observed on (`Execution::base`), and how many observations there were, with this one: its revision is that many past
+    /// its record's, whatever the run's history has taken since (cl-1707: a log line hid that a run had paused). The count never begins
+    /// anew, so no two observations have one number (cr-648).
+    pub on: u64,
+    pub count: u64,
     /// When it last moved (Unix ms).
     pub at_ms: u64,
 }
@@ -542,6 +568,12 @@ pub(crate) struct Account {
     pub has: u64,
     pub needs: u64,
     pub extras: u64,
+    /// The disk had no room for its needs, and none of them came for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// Its person hasn't agreed to download so much to their own computer (`reclaim::agreed`): for a root, what it calls counts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unagreed: bool,
 }
 
 /// Weights arriving for a run (`access::meter`): their repositories, and the bytes here of their
@@ -564,42 +596,63 @@ pub(crate) struct Waits {
     pub models: Vec<String>,
     pub left: u64,
     pub installs: Vec<(String, String)>,
+    pub paused: Paused,
+}
+
+/// Others have its GPUs between two steps (cl-1707): the run's own, or those of all that was called for it and isn't over (cl-1729).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Paused {
+    pub itself: bool,
+    pub its_calls: bool,
+}
+
+impl Paused {
+    pub(crate) fn any(self) -> bool {
+        self.itself || self.its_calls
+    }
 }
 
 impl Waits {
     /// It waits on the same downloads and installs as `other`, whatever bytes each has left.
     pub(crate) fn same(&self, other: &Waits) -> bool {
-        self.on == other.on && self.models == other.models && self.installs == other.installs
+        self.on == other.on && self.models == other.models && self.installs == other.installs && self.paused == other.paused
     }
 
-    /// `downloads` and `installs` as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`); none once
-    /// it waits on neither.
-    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>) -> Option<Waits> {
-        match (downloads, installs.is_empty()) {
+    /// `downloads`, `installs` and a pause as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`,
+    /// `observe_pause`); none once it waits on none.
+    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>, paused: Paused) -> Option<Waits> {
+        match (downloads, installs.is_empty() && !paused.any()) {
             (None, true) => None,
-            (downloads, _) => Some(Waits { installs, ..downloads.unwrap_or_default() }),
+            (downloads, _) => Some(Waits { installs, paused, ..downloads.unwrap_or_default() }),
         }
     }
 
     /// Its downloads alone, as their observer said them; none: it waits on none.
     pub(crate) fn downloads(&self) -> Option<Waits> {
-        (!self.on.is_empty()).then(|| Waits { installs: vec![], ..self.clone() })
+        (!self.on.is_empty()).then(|| Waits { installs: vec![], paused: Paused::default(), ..self.clone() })
     }
 
     /// The progress detail they show over the run's own `detail`: its enclosing scope (what the stage is part of) and that it waits
     /// on them, by name, with no bytes of its own: they are the downloads'. An install it waits on says first: its weights come
-    /// meanwhile (cl-966).
+    /// meanwhile (cl-966). Paused, it keeps its count of steps and its preview, but no step's time: none runs.
     pub(crate) fn over(&self, detail: &str) -> String {
-        let own: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let mut own: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let scoped = |own: &Value, label: String| match own["stage"].as_str().and_then(|stage| stage.rsplit_once(" / ")) {
+            Some((scope, _)) => format!("{scope} / {label}"),
+            None => label,
+        };
+        if self.paused.any() && self.installs.is_empty() && self.on.is_empty() {
+            own["stage"] = scoped(&own, "paused".to_owned()).into();
+            own["step_ms"] = 0.0.into();
+            own["step_steady_ms"] = 0.0.into();
+            return own.to_string();
+        }
         let packages: Vec<String> = self.installs.iter().map(|(_, package)| package.clone()).collect();
         let label = match packages.is_empty() {
             true => format!("waiting for {} to download", said(&self.models)),
             false => format!("waiting for {} to install", said(&packages)),
         };
-        let stage = match own["stage"].as_str().and_then(|stage| stage.rsplit_once(" / ")) {
-            Some((scope, _)) => format!("{scope} / {label}"),
-            None => label,
-        };
+        let stage = scoped(&own, label);
         let on: Vec<&String> = self.installs.iter().map(|(on, _)| on).chain(&self.on).collect();
         serde_json::json!({"stage": stage, "waiting_on": on, "bytes_left": self.left, "step_ms": 0.0}).to_string()
     }
@@ -616,20 +669,50 @@ fn said(models: &[String]) -> String {
 }
 
 impl ProgressSnapshot {
+    /// `on` and `count` of the observation of `record`, as its journal has it, that comes after `held`.
+    pub(crate) fn next(record: &Execution, held: Option<&Self>) -> (u64, u64) {
+        (record.base(), held.map_or(1, |held| held.count.saturating_add(1)))
+    }
+
+    /// What's shown of a run in line once it's bound, as `record` says: what it still waits on, over its own detail.
+    pub(crate) fn bound(self, record: &Execution) -> Option<Self> {
+        let (on, count) = Self::next(record, Some(&self));
+        let (arriving, own) = self.waits.filter(|_| record.state == State::Queued)?;
+        Some(Self {
+            completed_units: record.completed_units,
+            detail: arriving.over(&own),
+            waiting: record.waiting.clone(),
+            place: record.place,
+            waits: Some((arriving, own)),
+            on,
+            count,
+            at_ms: timestamp().max(0) as u64,
+        })
+    }
+
+    /// It says nothing any more, but the run's next observation is counted after these.
+    pub(crate) fn silence(&mut self) {
+        (self.detail, self.waiting, self.place, self.waits) = (String::new(), None, None, None);
+        self.count = self.count.saturating_add(1);
+    }
+
     pub(crate) fn overlay(&self, record: &mut Execution) -> bool {
         if self.completed_units < record.completed_units {
             return false;
         }
-        if self.revision <= record.revision {
+        if self.on != record.base() {
             // The record has changed since: its width, its needs, a fetch that ended. That takes back nothing a run at work has said.
-            let at_work = matches!(record.state, State::Starting | State::Running) && self.waiting.is_none();
+            if !matches!(record.state, State::Starting | State::Running) || self.waiting.is_some() {
+                return false;
+            }
             let new = self.completed_units > record.completed_units || !self.detail.is_empty() && record.progress.as_ref() != Some(&self.detail);
-            if at_work && new {
+            if new {
                 record.completed_units = self.completed_units;
                 record.progress = Some(self.detail.clone()).filter(|detail| !detail.is_empty()).or(record.progress.take());
                 record.progress_at_ms = self.at_ms;
             }
-            return at_work && new;
+            record.observed_at(self.count);
+            return new;
         }
         record.completed_units = self.completed_units;
         if !self.detail.is_empty() {
@@ -637,7 +720,7 @@ impl ProgressSnapshot {
         }
         record.waiting = self.waiting.clone();
         record.place = self.place;
-        record.revision = record.revision.max(self.revision);
+        record.observed_at(self.count);
         record.progress_at_ms = self.at_ms;
         true
     }
@@ -657,6 +740,8 @@ pub(crate) struct Journal {
     unsaid: std::collections::HashMap<String, String>,
     /// The highest id a run was given, written or not (`insert`).
     last_id: std::cell::Cell<i64>,
+    /// Its WAL, emptied once a retirement deletes a project's rows (cl-984). Its status reader's too.
+    wal: std::sync::Arc<platform::durable::wal::Wal>,
 }
 
 /// Result of purging one or more executions (or releasing terminal inputs / expired leases) from the journal.
@@ -665,6 +750,8 @@ pub(crate) struct PurgedExecution {
     pub execution_ids: Vec<String>,
     pub candidate_objects: Vec<tensorfs::format::ObjectRef>,
     pub owned_uses: Vec<String>,
+    /// What was held for reuse and went too, by signer and computation.
+    pub memos: Vec<(String, String)>,
     pub purged: bool,
 }
 
@@ -695,8 +782,6 @@ pub(crate) enum DeleteLeaseOutcome {
 /// 2: a plan may be kept in memory only (`ahead::Lists::unwritten`).
 pub(crate) const JOURNAL_FORMAT: u32 = 2;
 const FILE: &str = "executions.sqlite3";
-/// The journal's WAL, emptied once a retirement deletes a project's rows (cl-984).
-static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("the machine journal");
 /// One unreadable row (written by a newer machine, or damaged) must not hide every other run.
 fn readable(rows: Vec<String>) -> Vec<Execution> {
     rows.into_iter()
@@ -743,7 +828,7 @@ struct Unrecorded {
 }
 const HELD: &str = "waiting for another program, which has this machine's records open";
 const FULL: &str = "waiting for room: the disk is full";
-const FAILING: &str = "waiting for the disk, which can't be written to now";
+const FAILING: &str = "waiting for the disk, which can't be written to now. If it stays so though the disk is all right again, restart Cozy";
 impl std::fmt::Display for Unrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.said)
@@ -814,8 +899,8 @@ fn execution_context(id: &str) -> String { format!("execution:{id}") }
 fn payload_context(id: &str, slot: &str) -> String { format!("execution:{id}:{slot}") }
 /// Where a run stands. Of a project's run only its row here says it, so changing it asks nothing of the project's folder (cl-1529);
 /// what the run is and what it made is in the payload the row names. An earlier build's row lacks some: its payload still says those.
-pub(crate) const STANDS: [&str; 13] = [
-    "state", "revision", "revision_ceiling", "attempt", "waiting_reason", "process", "width", "starting_at_ms", "started_at_ms",
+pub(crate) const STANDS: [&str; 14] = [
+    "state", "revision", "revision_ceiling", "history", "attempt", "waiting_reason", "process", "width", "starting_at_ms", "started_at_ms",
     "finished_at_ms", "running_revision", "executed_ms", "executor",
 ];
 /// How far a run says it is: as of the last change of its payload, and no change of it by itself.
@@ -952,11 +1037,6 @@ impl InstallationRows {
 fn metadata_actor(actor: &str) -> String {
     crate::private_io::resource_key(actor)
 }
-fn metadata_name(name: &str) -> String {
-    if crate::private_io::current().is_some() {
-        metadata_actor(&tensorfs::sha256::hex_digest(name.as_bytes()))
-    } else { name.to_owned() }
-}
 fn encoded_metadata(value: &impl Serialize, scope: Option<&api::machine::LocalPrivateStorage>, context: &str, mut index: Value) -> io::Result<String> {
     let Some(scope) = scope else { return encoded(value) };
     let pointer = private_journal::write(Some(scope), context, encoded(value)?.as_bytes())?;
@@ -1013,8 +1093,6 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)?;
     connection.execute_batch("BEGIN; CREATE TABLE IF NOT EXISTS machine_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS update_run_ids(actor TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(actor,id));
-            CREATE TABLE IF NOT EXISTS installations(actor TEXT NOT NULL,alias TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,alias));
-            CREATE TABLE IF NOT EXISTS preparations(actor TEXT NOT NULL,id TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,id));
             CREATE TABLE IF NOT EXISTS warm_sets(actor TEXT NOT NULL,position INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(actor,position));
             CREATE TABLE IF NOT EXISTS public_terminals(execution INTEGER PRIMARY KEY REFERENCES executions(id),outcome BLOB NOT NULL,events BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS run_products(execution INTEGER NOT NULL REFERENCES executions(id),sequence INTEGER NOT NULL,at_ms INTEGER NOT NULL,product BLOB NOT NULL,PRIMARY KEY(execution,sequence));
@@ -1027,8 +1105,6 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE TABLE IF NOT EXISTS native_outputs(actor TEXT NOT NULL,owner TEXT NOT NULL,source BLOB NOT NULL,PRIMARY KEY(actor,owner));
             CREATE TABLE IF NOT EXISTS run_native_outputs(execution INTEGER NOT NULL REFERENCES executions(id),actor TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(execution,actor,owner));
             CREATE TABLE IF NOT EXISTS triage(execution INTEGER PRIMARY KEY REFERENCES executions(id),record TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS resolutions(actor TEXT NOT NULL,key TEXT NOT NULL,package TEXT NOT NULL,preparation TEXT NOT NULL,PRIMARY KEY(actor,key));
-            CREATE TABLE IF NOT EXISTS held_names(name TEXT PRIMARY KEY,named TEXT NOT NULL,read_ms INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,client_sealed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,sha256));
             CREATE TABLE IF NOT EXISTS object_uses(sha256 TEXT PRIMARY KEY,length INTEGER NOT NULL,used_ms INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS run_objects(execution INTEGER NOT NULL REFERENCES executions(id),sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(execution,sha256));
@@ -1046,9 +1122,11 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);
             CREATE TABLE IF NOT EXISTS saved_outputs(actor TEXT NOT NULL,sha256 TEXT NOT NULL,run_id TEXT NOT NULL DEFAULT '',output TEXT NOT NULL DEFAULT '',saved_at_ms INTEGER NOT NULL,PRIMARY KEY(actor,sha256));
             CREATE INDEX IF NOT EXISTS saved_outputs_sha256 ON saved_outputs(sha256);
+            CREATE TABLE IF NOT EXISTS purges_owed(name TEXT PRIMARY KEY,length INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_request ON executions(actor,request_id) WHERE actor IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
+    connection.execute_batch(plans::TABLES).map_err(db_error)?;
     crate::project_objects::ensure_objects_client_sealed_column(connection)?;
     ensure_root_times_memory_limit_column(connection)?;
     let existing: Option<String> = connection
@@ -1101,11 +1179,13 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)
 }
 
-/// Every unfinished run's next revision passes each cursor an observer may hold (`REOPENED`): its end is never one already read.
+/// Every unfinished run's next revision passes each cursor an observer may hold (`REOPENED`): its end is never one already read. So does
+/// the run's own, as what was observed of it is counted anew from there (`ProgressSnapshot::count`).
 fn reopened(connection: &Connection) -> io::Result<()> {
     connection
         .execute(
-            "UPDATE executions SET record=json_set(record,'$.revision_ceiling',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1)
+            "UPDATE executions SET record=json_set(record,'$.revision_ceiling',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1,
+                                                         '$.revision',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1)
              WHERE state NOT IN ('completed','failed','canceled')",
             [REOPENED],
         )
@@ -1118,29 +1198,57 @@ fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
     std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
 }
 
+fn owed_wal() -> std::sync::Arc<platform::durable::wal::Wal> {
+    std::sync::Arc::new(platform::durable::wal::Wal::new("the machine journal"))
+}
+
 /// The tables with rows in a project's name (`private_io::resource_key`), and the column that has it.
 const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
     ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
+/// Those of them that only an earlier build wrote a project's rows in (`plans`).
+const PLANS: [(&str, &str); 3] = [("resolutions", "actor"), ("held_names", "name"), ("preparations", "actor")];
+/// An installation of a package that's in its encrypted project, whose row only an earlier build wrote here (`plans`).
+const IN_PROJECT: &str = "json_extract(record,'$.in_project') IS NOT NULL";
+
+/// A connection to the journal's file in `root`, which waits a moment for another's lock.
+fn connect(root: &Path) -> io::Result<Connection> {
+    platform::durable::sealed::open(&root.join(FILE), rusqlite::OpenFlags::default(), std::time::Duration::from_secs(5)).map_err(db_error)
+}
 
 impl Journal {
-    /// What its writes so far wait on to be on disk (`Durable::wait`).
+    /// What its writes so far wait on to be on disk (`Durable::wait`): those of a step that failed or that nobody waited for too.
     pub(crate) fn committed(&self) -> (std::sync::Arc<platform::durable::Durable>, u64) {
-        (self.durable.clone(), self.durable.committed())
+        (self.durable.clone(), self.durable.committed_at(self.changes()))
+    }
+    /// How many rows it wrote since it was opened.
+    pub(crate) fn changes(&self) -> u64 {
+        self.connection.total_changes()
     }
 
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
+        let connection = connect(root)?;
         // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
         platform::durable::set_mode(&root.join(FILE), 0o600)?;
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(db_error)?;
+        // While the disk refuses it, a stop still reaches its run, and nothing that needs the disk counts as done.
+        platform::durable::sealed::goes_on(&connection).map_err(db_error)?;
+        // From here on: it also opens while the disk refuses it.
+        let durable = platform::durable::Durable::on_disk(root.join(FILE));
+        platform::durable::sealed::flushed_by(&connection, &durable).map_err(db_error)?;
+        // What an earlier engine left counts as a commit then, which is waited for like any other.
+        if durable.refused().is_some() { durable.committed(); }
+        // What a torn log leaves beside it is no use to anybody, and would keep rows of a project that locks later (`retire_project`).
+        for kept in platform::durable::torn::kept(&root.join(FILE)) {
+            for file in [kept.database, kept.log] {
+                if let Err(error) = fs::remove_file(file) { tracing::warn!("a damaged copy of the machine journal stays: {error}"); }
+            }
+        }
         let workspace_id = init_schema(&connection)?;
         reopened(&connection)?;
         platform::durable::sync_dir(root)?;
-        let durable = platform::durable::Durable::on_disk(root.join(FILE));
-        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(db_error)?;
         Ok(Self {
             connection,
             workspace_id,
@@ -1149,6 +1257,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1196,6 +1305,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1226,6 +1336,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1263,14 +1374,15 @@ impl Journal {
             .map_err(db_error)?;
         let mut count = 0usize;
         for (sha256, run_id, output) in marks {
-            tx.execute(
+            // A run that was deleted meanwhile leaves none.
+            let stored = stored_id(crate::private_io::current().as_ref(), run_id);
+            count += tx.execute(
                 "INSERT INTO saved_outputs(actor,sha256,run_id,output,saved_at_ms) \
-                 VALUES(?1,?2,?3,?4,?5) \
+                 SELECT ?1,?2,?3,?4,?5 WHERE ?3='' OR EXISTS(SELECT 1 FROM executions WHERE actor IS NOT NULL AND request_id=?6) \
                  ON CONFLICT(actor,sha256) DO UPDATE SET run_id=excluded.run_id, output=excluded.output, saved_at_ms=excluded.saved_at_ms",
-                params![actor, sha256, run_id, output, now_ms],
+                params![actor, sha256, run_id, output, now_ms, stored],
             )
             .map_err(db_error)?;
-            count += 1;
         }
         commit(tx)?;
         Ok(count)
@@ -1482,6 +1594,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1514,6 +1627,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1544,13 +1658,12 @@ impl Journal {
     /// committed state while a commit waits for the disk, so Status and a run's state never wait on a writer. Every write is the
     /// writer's (`Engine::with_journal`); one misplaced here waits on the writer's lock like any second writer, as SQLite allows
     /// (cl-1225). Opened after `open`, which made the schema.
-    pub(crate) fn open_reader(root: &Path) -> io::Result<Self> {
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+    pub(crate) fn open_reader(root: &Path, writer: &Self) -> io::Result<Self> {
+        let connection = connect(root)?;
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default(), last_id: Default::default() })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default(), last_id: Default::default(), wal: writer.wal.clone() })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -1609,10 +1722,18 @@ impl Journal {
             let (project, root) = row.map_err(db_error)?;
             projects.entry(project).or_default().extend(root.map(std::path::PathBuf::from));
         }
-        for (table, column) in KEYED {
+        for project in self.keyed(&KEYED)? {
+            projects.entry(project).or_default();
+        }
+        Ok(projects)
+    }
+    /// The projects in whose name `tables` have rows.
+    fn keyed(&self, tables: &[(&str, &str)]) -> io::Result<std::collections::BTreeSet<String>> {
+        let mut projects = std::collections::BTreeSet::new();
+        for (table, column) in tables {
             let mut statement = self.connection.prepare(&format!("SELECT DISTINCT {column} FROM {table} WHERE {column}>='local-private:' AND {column}<'local-private;'")).map_err(db_error)?;
             for key in statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)? {
-                if let Some(project) = crate::private_io::keyed_by(&key.map_err(db_error)?) { projects.entry(project.to_owned()).or_default(); }
+                projects.extend(crate::private_io::keyed_by(&key.map_err(db_error)?).map(str::to_owned));
             }
         }
         Ok(projects)
@@ -1641,13 +1762,13 @@ impl Journal {
         if self.in_memory {
             return true;
         }
-        WAL.empty(&self.connection)
+        self.wal.empty(&self.connection)
     }
 
     /// Whether this write should retry the WAL's owed emptying now, taking the retry: the first write after it became owed, then
     /// one a second at most (`Wal::retry`).
-    pub(crate) fn wal_retry() -> bool {
-        WAL.retry()
+    pub(crate) fn wal_retry(&self) -> bool {
+        self.wal.retry()
     }
 
     pub(crate) fn workspace_id(&self) -> &str {
@@ -1763,10 +1884,7 @@ impl Journal {
         validate_scope(&record.actor, &record.alias, &record.generation)?;
         let scope = crate::private_io::current().filter(|_| record.package.starts_with("local/"));
         let actor = if scope.is_some() { metadata_actor(&record.actor) } else { record.actor.clone() };
-        let mut index = serde_json::json!({"generation": record.generation});
-        if scope.as_ref().is_some_and(|project| !project.ordinary) {
-            index["in_project"] = 1.into();
-        }
+        let index = serde_json::json!({"generation": record.generation});
         let prior: Option<String> = self
             .connection
             .query_row("SELECT record FROM installations WHERE actor=?1 AND alias=?2", params![actor, record.alias], |row| row.get(0))
@@ -1781,9 +1899,7 @@ impl Journal {
                     if prior == record {
                         return Ok(prior);
                     }
-                    prior.generation != record.generation
-                        || prior.interface != record.interface
-                        || prior.package != record.package
+                    record.replaces(&prior)
                 }
                 Err(error) if private_journal::lacks(&error) => return Err(error),
                 Err(error) => {
@@ -1803,14 +1919,8 @@ impl Journal {
             let scoped_actor = metadata_actor(&record.actor);
             let tx = self.connection.transaction().map_err(db_error)?;
             if changed {
-                for statement in [
-                    "DELETE FROM resolutions WHERE actor=?1 AND preparation IN
-                        (SELECT id FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2)",
-                    "DELETE FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
-                    "DELETE FROM warm_sets WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
-                ] {
-                    tx.execute(statement, params![scoped_actor, record.alias]).map_err(db_error)?;
-                }
+                plans::forget(&tx, &scoped_actor, &record.alias).map_err(db_error)?;
+                tx.execute("DELETE FROM warm_sets WHERE actor=?1 AND json_extract(record,'$.installation')=?2", params![scoped_actor, record.alias]).map_err(db_error)?;
             }
             tx.execute(
                 "UPDATE installations SET record=?3 WHERE actor=?1 AND alias=?2",
@@ -1834,10 +1944,8 @@ impl Journal {
         let owned_actor = if installed.package.starts_with("local/") { metadata_actor(actor) } else { actor.to_owned() };
         let actor = owned_actor.as_str();
         let tx = self.connection.transaction().map_err(db_error)?;
+        plans::forget(&tx, actor, alias).map_err(db_error)?;
         for statement in [
-            "DELETE FROM resolutions WHERE actor=?1 AND preparation IN
-                (SELECT id FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2)",
-            "DELETE FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
             "DELETE FROM warm_sets WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
             "DELETE FROM installations WHERE actor=?1 AND alias=?2",
         ] {
@@ -1847,48 +1955,15 @@ impl Journal {
         Ok(Some(installed))
     }
 
-    pub(crate) fn resolution(&self, actor: &str, key: &str) -> io::Result<Option<String>> {
-        self.connection
-            .query_row(
-                "SELECT preparation FROM resolutions WHERE actor=?1 AND key=?2",
-                params![metadata_actor(actor), key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)
+    /// `read` of what planning left for runs outside any project (`plans`).
+    pub(crate) fn planned<T>(&self, read: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> io::Result<T> {
+        read(&self.connection).map_err(db_error)
     }
-    pub(crate) fn bind_resolution(
-        &mut self,
-        actor: &str,
-        key: &str,
-        package: &str,
-        preparation: &str,
-    ) -> io::Result<()> {
-        let scope = crate::private_io::current();
-        let package = private_journal::write(scope.as_ref(), &format!("resolution:{actor}:{key}:package"), package.as_bytes())?;
-        let package = String::from_utf8(package).map_err(db_error)?;
-        recorded(|| self.connection.execute("INSERT OR REPLACE INTO resolutions(actor,key,package,preparation) VALUES(?1,?2,?3,?4)", params![metadata_actor(actor), key, package, preparation]))?;
-        Ok(())
-    }
-    /// Private preparation warnings share this cache with public Hub names, so both the
-    /// private value and its lookup label must stay outside the global plaintext journal.
-    pub(crate) fn named(&self, name: &str) -> io::Result<Option<(String, i64)>> {
-        let name = metadata_name(name);
-        let row: Option<(String, i64)> = self.connection
-            .query_row("SELECT named,read_ms FROM held_names WHERE name=?1", [&name], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional().map_err(db_error)?;
-        row.map(|(body, read_ms)| {
-            let body = private_journal::read_scoped(&format!("named:{name}"), body.as_bytes())?;
-            Ok((String::from_utf8(body).map_err(db_error)?, read_ms))
-        }).transpose()
-    }
-    /// `name` as read now.
-    pub(crate) fn bind_named(&mut self, name: &str, named: &str) -> io::Result<()> {
-        let name = metadata_name(name);
-        let body = private_journal::write(crate::private_io::current().as_ref(), &format!("named:{name}"), named.as_bytes())?;
-        let body = String::from_utf8(body).map_err(db_error)?;
-        recorded(|| self.connection.execute("INSERT OR REPLACE INTO held_names(name,named,read_ms) VALUES(?1,?2,?3)", params![name, body, timestamp()]))?;
-        Ok(())
+    /// `write` there, all of it or nothing.
+    pub(crate) fn plan_with(&mut self, write: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> io::Result<()> {
+        let tx = self.connection.transaction().map_err(db_error)?;
+        write(&tx).map_err(db_error)?;
+        commit(tx)
     }
     /// This machine's catalog: how many times a held name has resolved anew. Held preparations
     /// are kept per catalog.
@@ -2030,6 +2105,32 @@ impl Journal {
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
+    /// What purges have to take from the store yet, as a stop or a reader came in between: files that nothing here names, and the uses
+    /// that their runs had.
+    pub(crate) fn purges_owed(&self) -> io::Result<(Vec<tensorfs::format::ObjectRef>, Vec<String>)> {
+        let mut statement = self.connection.prepare("SELECT name,length FROM purges_owed WHERE length IS NULL OR NOT (
+            EXISTS(SELECT 1 FROM objects WHERE sha256=name) OR EXISTS(SELECT 1 FROM run_objects WHERE sha256=name)
+            OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=name) OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=name))").map_err(db_error)?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))).map_err(db_error)?;
+        let (mut objects, mut uses) = (vec![], vec![]);
+        for row in rows {
+            let (name, length) = row.map_err(db_error)?;
+            uses.push(name.clone());
+            objects.extend(length.map(|length| tensorfs::format::ObjectRef { sha256: name, length: length as u64 }));
+        }
+        Ok((objects, uses))
+    }
+
+    /// Purges have nothing more to take but `retained`.
+    pub(crate) fn purges_took(&mut self, retained: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        tx.execute("DELETE FROM purges_owed", []).map_err(db_error)?;
+        for object in retained {
+            tx.execute("INSERT OR IGNORE INTO purges_owed(name,length) VALUES(?1,?2)", params![object.sha256, object.length as i64]).map_err(db_error)?;
+        }
+        commit(tx)
+    }
+
     /// Every retained output's record (`bind_native_output`).
     pub(crate) fn native_outputs(&self) -> io::Result<Vec<Vec<u8>>> {
         let mut statement = self.connection.prepare("SELECT actor,owner,source FROM native_outputs").map_err(db_error)?;
@@ -2078,11 +2179,6 @@ impl Journal {
         }).transpose()
     }
 
-    pub(crate) fn preparation(&self, actor: &str, id: &str) -> io::Result<Option<Preparation>> {
-        let body: Option<String> = self.connection.query_row("SELECT record FROM preparations WHERE actor=?1 AND id=?2",params![metadata_actor(actor),id],|row|row.get(0)).optional().map_err(db_error)?;
-        body.map(|body| decoded_metadata(&body,&format!("preparation:{actor}:{id}"))).transpose()
-    }
-
     /// Replace `actor`'s warm set with `members` (each one's record, in its order).
     pub(crate) fn replace_warm_set(&mut self, actor: &str, members: &[String]) -> io::Result<()> {
         let owned_actor = metadata_actor(actor);
@@ -2124,75 +2220,6 @@ impl Journal {
             } else {found.push((actor,body));}
         }
         Ok(found)
-    }
-
-    /// Every preparation `actor` bound to `installation`.
-    pub(crate) fn preparations_of(&self, actor: &str, installation: &str) -> io::Result<Vec<Preparation>> {
-        let mut statement = self.connection.prepare("SELECT id,record FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2").map_err(db_error)?;
-        let rows = statement.query_map(params![metadata_actor(actor),installation],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).map_err(db_error)?;
-        let mut found = Vec::new();
-        for row in rows {
-            let (id, body) = row.map_err(db_error)?;
-            match decoded_metadata(&body, &format!("preparation:{actor}:{id}")) {
-                Ok(preparation) => found.push(preparation),
-                Err(error) if private_journal::lacks(&error) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        error = crate::private_io::kind(&error),
-                        "skipping undecodable cached preparation row"
-                    );
-                }
-            }
-        }
-        Ok(found)
-    }
-    pub(crate) fn bind_preparation(&mut self, record: Preparation) -> io::Result<Preparation> {
-        validate_scope(&record.actor, &record.id, &record.installation)?;
-        if self.installation(&record.actor, &record.installation)?.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "Package installation '{}' is not registered on this machine. Retry the run to reinstall it.",
-                    record.installation
-                ),
-            ));
-        }
-        let prior: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT record FROM preparations WHERE actor=?1 AND id=?2",
-                params![metadata_actor(&record.actor), record.id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if let Some(prior) = prior {
-            match decoded_metadata::<Preparation>(
-                &prior,
-                &format!("preparation:{}:{}", record.actor, record.id),
-            ) {
-                Ok(prior) if prior == record => return Ok(prior),
-                Ok(_) => {}
-                Err(error) if private_journal::lacks(&error) => return Err(error),
-                Err(error) => {
-                    tracing::warn!(
-                        error = crate::private_io::kind(&error),
-                        "overwriting undecodable cached preparation row"
-                    );
-                }
-            }
-            let body = encoded_metadata(
-                &record,
-                crate::private_io::current().as_ref(),
-                &format!("preparation:{}:{}", record.actor, record.id),
-                serde_json::json!({"installation": record.installation}),
-            )?;
-            recorded(|| self.connection.execute("UPDATE preparations SET record=?3 WHERE actor=?1 AND id=?2", params![metadata_actor(&record.actor), record.id, body]))?;
-            return Ok(record);
-        }
-        let body=encoded_metadata(&record,crate::private_io::current().as_ref(),&format!("preparation:{}:{}",record.actor,record.id),serde_json::json!({"installation":record.installation}))?;
-        recorded(|| self.connection.execute("INSERT INTO preparations(actor,id,record) VALUES(?1,?2,?3)",params![metadata_actor(&record.actor),record.id,body]))?;
-        Ok(record)
     }
 
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
@@ -2268,16 +2295,13 @@ impl Journal {
     /// `public_terminals`, `run_products`, `run_logs`, `run_calls`, `triage`, `run_objects`,
     /// `native_outputs`, etc.) from the journal. Used to keep RAM bounded in zero-trace mode and
     /// immediately purge artifacts once Calcifer confirms retrieval.
-    pub(crate) fn purge_execution(&mut self, request_id: &str) -> io::Result<PurgedExecution> {
-        self.purge_execution_for_actor(None, request_id)
-    }
-
-    /// Actor-scoped variant of [`Self::purge_execution`]. When `actor` is `Some`, only a run owned
-    /// by that actor with matching `request_id` is purged.
-    pub(crate) fn purge_execution_for_actor(
+    /// When `actor` is `Some`, only a run owned by that actor with matching `request_id` is purged. `wholly`: what's held of it for
+    /// reuse and the leases on its outputs go too.
+    pub(crate) fn purge_execution(
         &mut self,
         actor: Option<&str>,
         request_id: &str,
+        wholly: bool,
     ) -> io::Result<PurgedExecution> {
         let tx = self
             .connection
@@ -2333,7 +2357,7 @@ impl Journal {
                 all_ids.push((cid, cactor));
             }
         }
-        let purged = purge_execution_ids(&tx, &all_ids)?;
+        let purged = purge_execution_ids(&tx, &all_ids, wholly)?;
         commit(tx)?;
         Ok(purged)
     }
@@ -2811,13 +2835,15 @@ impl Journal {
         if let Err(error) = self.forget_plans(here) {
             tracing::warn!("an earlier build's plans stay until a start that can clear them: {error}");
         }
+        if let Err(error) = self.forget_projects_plans() {
+            tracing::warn!("what an earlier build kept of projects' plans stays until a start that can clear it: {error}");
+        }
         self.rewrite_owed()
     }
 
     /// The plans of an earlier build and what functions read go: they're made anew, but for a plan that an unfinished run or a warm set
     /// names. Of what the Hub answered to a model's name, only what's of a checkpoint whose header is `here` stays: for any other the
-    /// Hub is asked again anyway. A project's rows stay (`metadata_actor`): their answers are in its own storage, and its runs need them
-    /// without a network.
+    /// Hub is asked again anyway. Projects' rows aren't its own to clear (`forget_projects_plans`).
     fn forget_plans(&mut self, here: impl Fn(&tensorfs::format::ObjectRef) -> bool) -> io::Result<()> {
         #[derive(serde::Deserialize)]
         struct Answered {
@@ -2837,7 +2863,6 @@ impl Journal {
                 tx.execute("DELETE FROM held_names WHERE name=?1", [name]).map_err(db_error)?;
             }
         }
-        // A project's name none (`encoded_metadata`).
         tx.execute_batch("DELETE FROM resolutions WHERE actor NOT LIKE 'local-private:%'; DELETE FROM function_reads; DELETE FROM machine_metadata WHERE key='secure_delete';")
             .map_err(db_error)?;
         commit(tx)?;
@@ -2851,6 +2876,32 @@ impl Journal {
         self.connection.execute("UPDATE machine_metadata SET value='2' WHERE key='journal_format'", []).map_err(db_error)?;
         tracing::info!("an earlier build's plans erased: they're made anew");
         Ok(())
+    }
+
+    /// What an earlier build kept here of projects' plans goes: a run that waits is planned again after a restart (`prepare_again`). So do the
+    /// installations of encrypted projects' own packages, but for a project with an unfinished run, which looks them up. They go as it
+    /// locks, or at a later start.
+    fn forget_projects_plans(&mut self) -> io::Result<()> {
+        let owned: Vec<String> = {
+            let mut statement = self.connection.prepare(&format!("SELECT DISTINCT actor FROM installations WHERE {IN_PROJECT}")).map_err(db_error)?;
+            let rows = statement.query_map([], |row| row.get(0)).map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+        let mut unused = vec![];
+        for actor in owned {
+            let project = crate::private_io::keyed_by(&actor).unwrap_or_default();
+            if !self.private_active(project)? { unused.push(actor); }
+        }
+        if unused.is_empty() && self.keyed(&PLANS)?.is_empty() { return Ok(()); }
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        for (table, column) in PLANS {
+            tx.execute(&format!("DELETE FROM {table} WHERE {column}>='local-private:' AND {column}<'local-private;'"), []).map_err(db_error)?;
+        }
+        for actor in &unused {
+            tx.execute(&format!("DELETE FROM installations WHERE actor=?1 AND {IN_PROJECT}"), [actor]).map_err(db_error)?;
+        }
+        tx.execute("DELETE FROM machine_metadata WHERE key='secure_delete'", []).map_err(db_error)?;
+        commit(tx)
     }
 
     /// A restarted machine holds no preparation. A preparing run it kept the spec of prepares
@@ -2874,6 +2925,7 @@ impl Journal {
                 origin: 3,
                 code: "preparation_interrupted".into(),
                 message: "the machine restarted while this run was preparing; run it again".into(),
+                needs_bytes: 0,
             };
             let ended = self.end_preparation(&id, Outcome::Failed(failure));
             if ended.as_ref().is_err_and(private_journal::lacks) {
@@ -3022,8 +3074,10 @@ fn delete_execution(tx: &rusqlite::Transaction<'_>, id: i64) -> io::Result<()> {
 fn purge_execution_ids(
     tx: &rusqlite::Transaction<'_>,
     ids: &[(i64, Option<String>)],
+    wholly: bool,
 ) -> io::Result<PurgedExecution> {
     let mut candidates = std::collections::BTreeMap::<String, u64>::new();
+    let (mut memos, mut saved) = (Vec::new(), Vec::new());
     let mut owned_uses = std::collections::BTreeSet::<String>::new();
     let mut actors = std::collections::BTreeSet::<String>::new();
     let mut execution_ids = Vec::with_capacity(ids.len());
@@ -3043,6 +3097,22 @@ fn purge_execution_ids(
                 let (sha256, length) = row.map_err(db_error)?;
                 if let Ok(length) = u64::try_from(length) {
                     candidates.insert(sha256, length);
+                }
+            }
+        }
+        if wholly {
+            let (actor, computation, request): (Option<String>, Option<String>, Option<String>) = tx
+                .query_row(
+                    "SELECT json_extract(record,'$.submission.actor'), json_extract(record,'$.memo.computation'), request_id FROM executions WHERE id=?1",
+                    [exec_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(db_error)?;
+            if let Some(actor) = actor.map(|actor| crate::private_io::resource_key(&actor)) {
+                saved.extend(request.map(|request| (actor.clone(), request)));
+                if let Some(computation) = computation {
+                    candidates.extend(crate::project_objects::drop_memo(tx, &actor, &computation)?);
+                    memos.push((actor, computation));
                 }
             }
         }
@@ -3084,8 +3154,30 @@ fn purge_execution_ids(
         }
         delete_execution(tx, *exec_id)?;
     }
+    // That its outputs were saved is noted of another run that made the same, or not at all.
+    for (actor, run) in &saved {
+        tx.execute(
+            "UPDATE saved_outputs SET run_id=named.run FROM (SELECT o.sha256, e.request_id AS run FROM run_objects o \
+               JOIN executions e ON e.id=o.execution WHERE e.actor=?1 AND e.request_id IS NOT NULL) named \
+             WHERE actor=?1 AND run_id=?2 AND saved_outputs.sha256=named.sha256",
+            params![actor, run],
+        )
+        .map_err(db_error)?;
+        tx.execute("DELETE FROM saved_outputs WHERE actor=?1 AND run_id=?2", params![actor, run]).map_err(db_error)?;
+    }
     let mut candidate_objects = Vec::new();
     for (sha256, length) in candidates {
+        if wholly {
+            // A lease keeps a run's output here. A run that's left names it too.
+            for actor in &actors {
+                tx.execute(
+                    "DELETE FROM artifact_leases WHERE actor=?1 AND sha256=?2 AND id LIKE 'lease-%' \
+                     AND NOT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?2)",
+                    params![actor, &sha256],
+                )
+                .map_err(db_error)?;
+            }
+        }
         let still_referenced: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
@@ -3120,10 +3212,20 @@ fn purge_execution_ids(
             }
         }
     }
+    // Noted until they're gone from the store. A project's own go with its folder.
+    if crate::private_io::current().is_none() {
+        for object in &candidate_objects {
+            tx.execute("INSERT OR REPLACE INTO purges_owed(name,length) VALUES(?1,?2)", params![object.sha256, object.length as i64]).map_err(db_error)?;
+        }
+        for name in &owned_uses {
+            tx.execute("INSERT OR IGNORE INTO purges_owed(name) VALUES(?1)", [name]).map_err(db_error)?;
+        }
+    }
     Ok(PurgedExecution {
         execution_ids,
         candidate_objects,
         owned_uses: owned_uses.into_iter().collect(),
+        memos,
         purged: true,
     })
 }
@@ -3263,6 +3365,7 @@ fn release_unleased_objects(
             execution_ids: Vec::new(),
             candidate_objects,
             owned_uses: owned_uses.into_iter().collect(),
+            memos: Vec::new(),
             purged,
         },
         native_candidates,
@@ -3398,6 +3501,7 @@ fn insert(
         finished_at_ms: 0,
         acceptance_boot_id: boot.into(),
         revision_ceiling: 1,
+        history: (0, 0),
         attempt: 0,
         waiting_reason: waiting.map(String::from),
         waiting: None,
@@ -3417,6 +3521,7 @@ fn insert(
         needs: None,
         needs_vram: None,
         size: None,
+        sized: false,
         executor: None,
         result: None,
         pending_completion: None,
@@ -3611,7 +3716,7 @@ impl Journal {
         }
         tx.execute(
             "INSERT OR REPLACE INTO root_times(execution,function,width,size,ms,load_ms,memory_limit_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![record.id, function, record.width, size, ran.compute_ms as i64, ran.load_ms as i64, memory_limit_bytes],
+            params![record.id, function, record.width, size, record.executed_ms.saturating_sub(ran.waited_ms) as i64, ran.load_ms as i64, memory_limit_bytes],
         )
         .map_err(db_error)?;
         Ok(())
@@ -3883,6 +3988,9 @@ impl Journal {
             } else {
                 record.revision
             };
+            if record.history.1 == ENTERING {
+                record.history.1 = record.revision;
+            }
             tx.execute(
                 "UPDATE executions SET record=?1,state=?2,updated_ms=?3 WHERE id=?4",
                 params![encoded_execution(&record, was)?, record.state.name(), timestamp(), id],
@@ -3921,6 +4029,7 @@ impl Journal {
                         "only a running execution publishes products",
                     ));
                 }
+                record.enters_history();
                 Ok(true)
             },
             |tx, record| {
@@ -4033,7 +4142,10 @@ impl Journal {
         let record = self.update_with(
             id,
             progress,
-            |record| Ok(!record.state.terminal()),
+            |record| {
+                record.enters_history();
+                Ok(!record.state.terminal())
+            },
             |tx, record| {
                 tx.execute(insert, params![id, record.revision as i64, at_ms, write_payload(tx, id, &format!("log:{}", record.revision), entry)?])
                     .map_err(db_error)?;
@@ -4070,7 +4182,10 @@ impl Journal {
         let record = self.update_with(
             id,
             progress,
-            |record| Ok(!record.state.terminal()),
+            |record| {
+                record.enters_history();
+                Ok(!record.state.terminal())
+            },
             |tx, record| {
                 appended = true;
                 tx.execute(
@@ -4083,13 +4198,17 @@ impl Journal {
         )?;
         Ok(appended.then_some(record.revision))
     }
+    /// Of ended root `record`'s time running, that in which it only waited for its calls (`Ran`), in ms.
+    pub(crate) fn waited(&self, record: &Execution) -> io::Result<u64> {
+        Ok(Ran::of(&self.connection, record)?.waited_ms)
+    }
     /// The execution's settled calls after sequence `after`, oldest first.
     pub(crate) fn calls(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        self.stored("SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
+        stored(&self.connection, CALLS, id, after)
     }
     /// Its log lines, likewise.
     pub(crate) fn logs(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        self.stored("SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
+        stored(&self.connection, "SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
 
     /// What the execution's executor measured of its latest attempt (`run watch`).
@@ -4114,7 +4233,7 @@ impl Journal {
 
     /// Its outputs, likewise.
     pub(crate) fn products(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        self.stored("SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
+        stored(&self.connection, "SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
     /// Does `then` once, as this connection comes to read `table`.
     #[cfg(test)]
@@ -4130,19 +4249,6 @@ impl Journal {
             Authorization::Allow
         };
         self.connection.authorizer(Some(hook)).unwrap();
-    }
-    fn stored(&self, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        let mut statement = self.connection.prepare(query).map_err(db_error)?;
-        let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
-        let after = i64::try_from(after).unwrap_or(i64::MAX);
-        let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
-        private_journal::all(rows.filter_map(|row| {
-            let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
-                Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
-            });
-            // Lost with the power, as its row might have been.
-            (!matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound)).then_some(read)
-        }))
     }
 
     /// Only one dispatcher can claim a never-started attempt, on `width` GPUs.
@@ -4259,7 +4365,7 @@ impl Journal {
     /// was fetched for it too.
     pub(crate) fn needs(&mut self, id: &str, account: Account) -> io::Result<()> {
         self.update(id, |record| {
-            if record.state.terminal() || record.needs.is_some() {
+            if record.state.terminal() || record.needs.is_some() && !account.unagreed {
                 return Ok(false);
             }
             record.needs = Some(account);
@@ -4274,7 +4380,7 @@ impl Journal {
             if record.state.terminal() || record.size.is_some() {
                 return Ok(false);
             }
-            record.size = Some(size);
+            (record.sized, record.size) = (size.declared, Some(size));
             Ok(true)
         })
         .map(drop)
@@ -4504,6 +4610,10 @@ pub(crate) struct Failure {
     pub origin: u8,
     pub code: String,
     pub message: String,
+    /// The bytes of its models still to come as another run's took the disk's room (`access::Fetch::missed`); of one that had no room from
+    /// the start, `Account::refused` says it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub needs_bytes: u64,
 }
 impl Failure {
     pub(crate) fn executor(terminal: &str, origin: &str, code: &str, message: &str) -> Self {
@@ -4519,6 +4629,7 @@ impl Failure {
             origin,
             code: code.to_string(),
             message: message.to_string(),
+            needs_bytes: 0,
         }
     }
     pub(crate) fn machine(code: &str, message: impl Into<String>) -> Self {
@@ -4528,6 +4639,7 @@ impl Failure {
             origin: 3,
             code: code.into(),
             message: message.into(),
+            needs_bytes: 0,
         }
     }
     pub(crate) fn folder_gone() -> Self {
@@ -4540,6 +4652,7 @@ impl Failure {
             origin: 3,
             code: "executor_invalidated".into(),
             message: why.into(),
+            needs_bytes: 0,
         }
     }
     pub(crate) fn custody(why: &str) -> Self {
@@ -4549,6 +4662,7 @@ impl Failure {
             origin: 4,
             code: "result_custody_failed".into(),
             message: why.into(),
+            needs_bytes: 0,
         }
     }
     /// As a run's record keeps it, for a person to read.
@@ -4600,7 +4714,7 @@ impl PendingCompletion {
     }
 }
 
-fn validate_scope(actor: &str, request_id: &str, submission_id: &str) -> io::Result<()> {
+pub(crate) fn validate_scope(actor: &str, request_id: &str, submission_id: &str) -> io::Result<()> {
     if [actor, request_id, submission_id]
         .iter()
         .any(|value| value.is_empty() || value.len() > 512)
@@ -4646,6 +4760,10 @@ fn update_run_reserved(connection: &Connection, actor: &str, id: &str) -> io::Re
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -4716,6 +4834,49 @@ mod tests {
         assert!(!holds(dir.path(), "qz7sunflower"));
     }
 
+    /// A run that another computer asks to delete takes along what's held of it for reuse, with the file this names, and an output that a
+    /// lease kept, unless another run made the same. Purged after a run of this computer's own, all of it stays.
+    #[test]
+    fn a_whole_purge_takes_what_is_held_for_reuse() {
+        for wholly in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut journal = Journal::open(dir.path()).unwrap();
+            let run = Accepting { id: "qz7run", digest: "sha256:1", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+            let id = journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap().0.id;
+            let computation = "sha256:a-caption";
+            let memo = CallMemo { computation: computation.into(), ..Default::default() };
+            journal.bind_prepared(&id, Invocation::default(), "qz7run", memo, None).unwrap();
+            let file = tensorfs::format::ObjectRef::of(b"a cut-out");
+            journal.bind_object("actor", &file).unwrap();
+            let held = HeldMemo { actor: "actor".into(), computation: computation.into(), record: b"a caption of a qz7sunflower".to_vec(), objects: vec![file.sha256.clone()] };
+            let tx = journal.connection.transaction().unwrap();
+            hold_memo(&tx, None, &held).unwrap();
+            tx.commit().unwrap();
+            let other = Accepting { id: "another", digest: "sha256:2", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+            let other = journal.accept_runs("actor", vec![other]).unwrap().remove(0).unwrap().0.id;
+            let leased = ["lease-1", "lease-2"].map(|lease| (lease, tensorfs::format::ObjectRef::of(lease.as_bytes())));
+            for (lease, latents) in &leased {
+                journal.adopt_object("actor", &id, latents).unwrap();
+                journal.create_artifact_lease(lease, "actor", latents, i64::MAX, 0).unwrap();
+            }
+            journal.adopt_object("actor", &other, &leased[1].1).unwrap();
+            let marks = leased.each_ref().map(|(_, latents)| (latents.sha256.clone(), "qz7run".to_owned(), "latents".to_owned()));
+            assert_eq!(journal.mark_outputs_saved("actor", &marks, 0).unwrap(), 2);
+            journal.cancel_observed(&id, "actor", None).unwrap();
+
+            let purged = journal.purge_execution(Some("actor"), "qz7run", wholly).unwrap();
+            assert!(purged.purged);
+            let files: std::collections::BTreeSet<&str> = purged.candidate_objects.iter().map(|object| &*object.sha256).collect();
+            assert_eq!(files, if wholly { [&*file.sha256, &*leased[0].1.sha256].into() } else { [].into() });
+            assert_eq!(leased.each_ref().map(|(lease, _)| journal.get_artifact_lease(lease).unwrap().is_some()), [!wholly, true]);
+            assert_eq!(leased.each_ref().map(|(_, latents)| journal.is_output_saved(&latents.sha256).unwrap()), [!wholly, true]);
+            assert_eq!(journal.mark_outputs_saved("actor", &marks, 0).unwrap(), 0, "it came too late");
+            assert_eq!(journal.held_memo("actor", computation).unwrap().is_some(), !wholly);
+            drop(journal);
+            assert_eq!(["qz7sunflower", "qz7run"].map(|text| holds(dir.path(), text)), [!wholly; 2]);
+        }
+    }
+
     /// An earlier build's plans go once, but for those a run that isn't over or a warm set still needs. What the Hub answered of a model that's here stays.
     #[test]
     fn an_earlier_builds_plans_are_made_anew_once() {
@@ -4725,9 +4886,11 @@ mod tests {
         journal.bind_installation(Installation { actor: "actor".into(), alias: "held".into(), generation: "a".repeat(32), package: "author/package".into(), ..Default::default() }).unwrap();
         let plan = |journal: &mut Journal, id: &str| {
             let document = format!("a plan of qz7{id}").into_bytes();
-            journal.bind_preparation(Preparation { actor: "actor".into(), id: id.into(), installation: "held".into(), document }).unwrap();
-            journal.bind_resolution("actor", &format!("hub-{id}"), "author/package", id).unwrap();
-            journal.bind_named(&format!("[\"warnings\",\"hub-{id}\"]"), "qz7warning").unwrap();
+            journal.plan_with(|at| {
+                plans::bind(at, &Preparation { actor: "actor".into(), id: id.into(), installation: "held".into(), document })?;
+                plans::bind_resolution(at, "actor", &format!("hub-{id}"), "author/package", id)?;
+                plans::bind_named(at, &format!("[\"warnings\",\"hub-{id}\"]"), "qz7warning")
+            }).unwrap();
         };
         for id in ["run", "over", "warm", "guess"] { plan(&mut journal, id); }
         for id in ["run", "over"] {
@@ -4739,20 +4902,45 @@ mod tests {
         journal.replace_warm_set("actor", &[serde_json::json!({ "installation": "held", "preparation": "warm" }).to_string()]).unwrap();
         for header in ["here", "gone"] {
             let answer = serde_json::json!({ "lane": format!("qz7{header}"), "header": ObjectRef::of(header.as_bytes()) }).to_string();
-            journal.bind_named(&format!("[\"resolve-v2\",\"{header}\"]"), &answer).unwrap();
+            journal.plan_with(|at| plans::bind_named(at, &format!("[\"resolve-v2\",\"{header}\"]"), &answer)).unwrap();
         }
         journal.connection.execute("INSERT INTO held_names(name,named,read_ms) VALUES('local-private:4:film:1f','qz7pointer',0)", []).unwrap();
         journal.record_reads("author/package/draw", &[FunctionRead { checkpoint: "sha256:2".into(), model: "author/qz7model".into(), components: vec![], bytes: 1 }]).unwrap();
         journal.connection.execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
-        let plans = |journal: &Journal| journal.preparations_of("actor", "held").unwrap().into_iter().map(|plan| plan.id).collect::<std::collections::BTreeSet<_>>();
+        let ids = |journal: &Journal| journal.planned(|at| plans::all(at, "actor", "held")).unwrap().into_iter().map(|plan| plan.id).collect::<std::collections::BTreeSet<_>>();
         journal.forget_lists(|header| *header == ObjectRef::of(b"here")).unwrap();
-        assert_eq!(plans(&journal), ["run", "warm"].map(String::from).into());
-        assert_eq!((journal.resolution("actor", "hub-run").unwrap(), journal.function_reads().unwrap()), (None, vec![]));
-        for gone in ["qz7over", "qz7guess", "qz7warning", "qz7model", "qz7gone"] { assert!(!holds(dir.path(), gone), "{gone}"); }
-        for kept in ["qz7warm", "qz7here", "qz7pointer"] { assert!(holds(dir.path(), kept), "{kept}"); }
+        assert_eq!(ids(&journal), ["run", "warm"].map(String::from).into());
+        let resolved = journal.planned(|at| plans::resolution(at, "actor", "hub-run")).unwrap();
+        assert_eq!((resolved, journal.function_reads().unwrap()), (None, vec![]));
+        for gone in ["qz7over", "qz7guess", "qz7warning", "qz7model", "qz7gone", "qz7pointer"] { assert!(!holds(dir.path(), gone), "{gone}"); }
+        for kept in ["qz7warm", "qz7here"] { assert!(holds(dir.path(), kept), "{kept}"); }
         plan(&mut journal, "guess");
         journal.forget_lists(|_| true).unwrap();
-        assert_eq!(plans(&journal).len(), 3);
+        assert_eq!(ids(&journal).len(), 3);
+    }
+
+    /// Encrypted projects' own packages that an earlier build installed here go at a start, but for a project with an unfinished run.
+    #[test]
+    fn an_earlier_builds_own_packages_go_unless_a_run_needs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        journal.bind_installation(Installation { actor: "actor".into(), alias: "everybodys".into(), generation: "a".repeat(32), package: "author/package".into(), ..Default::default() }).unwrap();
+        for project in ["going", "without"] {
+            let record = serde_json::json!({ "in_project": project, "package": "local/own" }).to_string();
+            journal.connection.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)", params![format!("local-private:{}:{project}:actor", project.len()), project, record]).unwrap();
+        }
+        let run = Accepting { id: "run", digest: "sha256:1", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap();
+        journal.connection.execute("UPDATE executions SET invocation=json_set(invocation,'$.local_private',json('{\"project_id\":\"going\"}'))", []).unwrap();
+        let left = |journal: &mut Journal| -> Vec<String> {
+            journal.forget_projects_plans().unwrap();
+            let mut statement = journal.connection.prepare("SELECT alias FROM installations ORDER BY alias").unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(left(&mut journal), ["everybodys", "going"]);
+        journal.connection.execute("UPDATE executions SET state='failed'", []).unwrap();
+        assert_eq!(left(&mut journal), ["everybodys"]);
     }
 
     /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
@@ -4798,7 +4986,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_preparation_upserts_cleanly_across_upgrades() {
+    fn a_plan_bound_again_replaces_the_one_before() {
         use crate::gpu_service::{Plan, PlanSlot, PlanSource};
         use executor_api::Binding;
         use std::collections::BTreeMap;
@@ -4846,6 +5034,7 @@ mod tests {
                 lane: "bf16".into(),
                 precision: "bf16".into(),
                 components: vec!["transformer".into()],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,
@@ -4864,7 +5053,11 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&initial_plan).unwrap(),
         };
-        journal.bind_preparation(initial_prep).unwrap();
+        let mut bind = |plan: Preparation| {
+            journal.plan_with(|at| plans::bind(at, &plan)).unwrap();
+            journal.planned(|at| plans::plan(at, "actor-1", &plan.id)).unwrap().unwrap()
+        };
+        bind(initial_prep);
 
         // 2. Subsequent `cozy machine update --strassen` binary swap succeeds cleanly.
         let swapped_plan = make_plan(
@@ -4879,9 +5072,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&swapped_plan).unwrap(),
         };
-        let bound_swapped = journal
-            .bind_preparation(swapped_prep)
-            .expect("strassen binary path swap must not trigger BindingConflict");
+        let bound_swapped = bind(swapped_prep);
         let restored_swapped = Plan::of(&bound_swapped).unwrap();
         assert_eq!(
             restored_swapped.executor_binary.as_deref(),
@@ -4908,9 +5099,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&upgraded_plan).unwrap(),
         };
-        let bound_none = journal
-            .bind_preparation(upgraded_prep)
-            .expect("executor_binary and runtime-field upgrade must not trigger BindingConflict");
+        let bound_none = bind(upgraded_prep);
         assert_eq!(Plan::of(&bound_none).unwrap().executor_binary, None);
 
         // And upgrading back from `None` -> `Some(...)` also succeeds cleanly.
@@ -4926,9 +5115,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&back_to_some).unwrap(),
         };
-        let bound_back = journal
-            .bind_preparation(back_prep)
-            .expect("None -> Some executor_binary upgrade must not trigger BindingConflict");
+        let bound_back = bind(back_prep);
         assert_eq!(
             Plan::of(&bound_back).unwrap().executor_binary.as_deref(),
             Some("/usr/local/bin/cozy:multi_call")
@@ -4948,9 +5135,7 @@ mod tests {
             installation: "birefnet".into(),
             document: serde_json::to_vec(&updated_plan).unwrap(),
         };
-        let bound_updated = journal
-            .bind_preparation(updated_prep)
-            .expect("bind_preparation must upsert cleanly instead of failing with BindingConflict");
+        let bound_updated = bind(updated_prep);
         let restored_updated = Plan::of(&bound_updated).unwrap();
         assert_eq!(restored_updated.entrypoint, "different_entrypoint");
         assert_eq!(restored_updated.slots[0].binding.snapshot, "sha256:different-weights");
@@ -5003,16 +5188,17 @@ mod tests {
             unbound: BTreeMap::new(),
             degree: 1,
         };
+        let prepared = Preparation {
+            actor: "actor-1".into(),
+            id: old_plan.id.clone(),
+            installation: alias.into(),
+            document: serde_json::to_vec(&old_plan).unwrap(),
+        };
         journal
-            .bind_preparation(Preparation {
-                actor: "actor-1".into(),
-                id: old_plan.id.clone(),
-                installation: alias.into(),
-                document: serde_json::to_vec(&old_plan).unwrap(),
+            .plan_with(|at| {
+                plans::bind(at, &prepared)?;
+                plans::bind_resolution(at, "actor-1", "res-key-fir", "_/fire-red", &old_plan.id)
             })
-            .unwrap();
-        journal
-            .bind_resolution("actor-1", "res-key-fir", "_/fire-red", &old_plan.id)
             .unwrap();
 
         // Engine upgrade updates the embedded built-in card interface & generation under the same alias.
@@ -5035,8 +5221,8 @@ mod tests {
             Some(upgraded)
         );
         // Stale preparation and cached resolution for the superseded generation must be cleared.
-        assert!(journal.preparation("actor-1", "plan-fir-v1").unwrap().is_none());
-        assert!(journal.resolution("actor-1", "res-key-fir").unwrap().is_none());
+        assert!(journal.planned(|at| plans::plan(at, "actor-1", "plan-fir-v1")).unwrap().is_none());
+        assert!(journal.planned(|at| plans::resolution(at, "actor-1", "res-key-fir")).unwrap().is_none());
 
         // Rebinding the alias (e.g. after a rename/upgrade) also upserts cleanly and clears stale rows.
         let replaced = Installation {
@@ -5080,6 +5266,7 @@ mod tests {
             finished_at_ms: 1_000 + ms,
             acceptance_boot_id: String::new(),
             revision_ceiling: 1,
+            history: (0, 0),
             attempt: 1,
             waiting_reason: None,
             waiting: None,
@@ -5099,6 +5286,7 @@ mod tests {
             needs: None,
             needs_vram: None,
             size: None,
+            sized: false,
             executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
             result: None,
             pending_completion: None,
@@ -5159,6 +5347,7 @@ mod tests {
             finished_at_ms: 0,
             acceptance_boot_id: String::new(),
             revision_ceiling: 1,
+            history: (0, 0),
             attempt: 1,
             waiting_reason: None,
             waiting: None,
@@ -5178,6 +5367,7 @@ mod tests {
             needs: None,
             needs_vram: None,
             size: None,
+            sized: false,
             executor: None,
             result: None,
             pending_completion: None,

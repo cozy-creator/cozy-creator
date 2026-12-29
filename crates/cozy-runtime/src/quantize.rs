@@ -133,6 +133,19 @@ fn is_llm_arch_tag(tag: &str) -> bool {
             | "Qwen3ForCausalLM"
             | "Qwen3Model"
             | "qwen3"
+            | "Qwen4ExpForCausalLM"
+            | "Qwen4ExpForConditionalGeneration"
+            | "Qwen4ExpModel"
+            | "Qwen4ForCausalLM"
+            | "Qwen4ForConditionalGeneration"
+            | "Qwen4Model"
+            | "Qwen4MoeForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeModel"
+            | "qwen4"
+            | "qwen4exp"
+            | "qwen4_moe"
+            | "qwen4moe"
             | "Mistral3ForConditionalGeneration"
             | "Mistral3Model"
             | "Ministral3ForCausalLM"
@@ -1197,6 +1210,7 @@ mod tests {
                     inputs: BTreeMap::new(),
                     trees: BTreeMap::new(),
                     sources,
+                    strengths: BTreeMap::new(),
                     unbound: BTreeMap::new(),
                     weights,
                     destination: String::new(),
@@ -1414,7 +1428,10 @@ mod tests {
             ("transformer/diffusion_pytorch_model.safetensors", json!(["transformer_blocks.0.attn.to_q.weight"])),
             ("text_encoder/config.json", json!({"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": "qwen3_vl"})),
             ("text_encoder/model.safetensors", json!([
+                "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.language_model.layers.0.self_attn.o_proj.weight",
+                "model.language_model.layers.0.self_attn.q_norm.weight",
+                "model.language_model.layers.0.self_attn.k_norm.weight",
                 "model.language_model.layers.0.mlp.down_proj.weight",
                 "model.language_model.embed_tokens.weight",
                 "model.visual.blocks.0.attn.qkv.weight",
@@ -1422,7 +1439,10 @@ mod tests {
         ]).id();
         let mut iface = api::builtins::find("qwen-image-2").unwrap().interface_value();
         let want = [
+            ("text_encoder.blk.0.attn_k_norm.weight", None),
             ("text_encoder.blk.0.attn_output.weight", Some("ggml.q8_0")),
+            ("text_encoder.blk.0.attn_q.weight", Some("ggml.q8_0")),
+            ("text_encoder.blk.0.attn_q_norm.weight", None),
             ("text_encoder.blk.0.ffn_down.weight", Some("ggml.q8_0")),
             ("text_encoder.token_embd.weight", None),
             ("text_encoder.v.blk.0.attn_qkv.weight", None),
@@ -1816,5 +1836,203 @@ mod tests {
             None,
             "block-256 ggml.q4_k must keep ssm_out.weight plain BF16"
         );
+    }
+
+    #[test]
+    fn qwen4_and_qwen3_5_recipes_quantize_packed_moe_and_protect_sensitive_weights() {
+        // cr-672 [P1-4]: Verify `is_llm_arch_tag` covers Qwen4, `_/qwen4` exposes canonical
+        // `_/qwen3.5`'s `q8_0`/`q4_k` recipes, and that these quantize rank-3 packed MoE experts and
+        // leave `hc_*`, `indexer.*`, `ple_*`, `per_layer_token_embd`, `ssm_beta`/`ssm_alpha`/`ssm_ba`,
+        // `token_embd`, `output`/`lm_head` and the draft head plain.
+        for tag in [
+            "qwen4",
+            "qwen4exp",
+            "qwen4_moe",
+            "qwen4moe",
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpModel",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+            "Qwen4MoeModel",
+        ] {
+            assert!(is_llm_arch_tag(tag), "{tag} must be recognized as an LLM arch tag");
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        let client = Client::new(Config {
+            cache_dir: store_dir.clone(),
+            ..Config::from_env()
+        })
+        .unwrap();
+
+        let ckpt = rt.block_on(async {
+            let mut w = open_writer(
+                &client,
+                WriterOptions {
+                    model_id: Some("local/qwen4-test"),
+                    lane: Some("bf16"),
+                    ..WriterOptions::default()
+                },
+            )
+            .unwrap();
+            {
+                let mut model = w
+                    .component(
+                        "model",
+                        ClassRef::new("cozy", "1", "Qwen4ExpForCausalLM"),
+                        json!({"architectures": ["Qwen4ExpForCausalLM"], "model_type": "qwen4exp"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                        None,
+                    )
+                    .unwrap();
+                model.set_arch("cozy.qwen4.lm/1").unwrap();
+                // Rank-3 packed MoE experts `[E=4, out=8, in=256]`
+                let moe_bytes = synthetic_bf16_bytes(4 * 8, 256, 7);
+                for key in [
+                    "blk.0.ffn_gate_exps.weight",
+                    "blk.0.ffn_up_exps.weight",
+                    "blk.0.ffn_down_exps.weight",
+                    "mtp.ffn_gate_exps.weight",
+                    "mtp.ffn_up_exps.weight",
+                    "mtp.ffn_down_exps.weight",
+                ] {
+                    model
+                        .put(key, Dtype::BF16, &[4, 8, 256], &mut Cursor::new(moe_bytes.clone()))
+                        .unwrap();
+                }
+                // Rank-2 tensors: attention, GDN, shared expert, MTP, and sensitive protected weights
+                for (seed, key) in [
+                    (1usize, "blk.0.attn_qkv.weight"),
+                    (2, "blk.0.ssm_out.weight"),
+                    (3, "blk.0.ffn_gate_shexp.weight"),
+                    (4, "blk.0.ffn_up_shexp.weight"),
+                    (5, "blk.0.ffn_down_shexp.weight"),
+                    (6, "blk.3.attn_q.weight"),
+                    (7, "blk.3.attn_output.weight"),
+                    (8, "mtp.attn_q.weight"),
+                    (9, "mtp.ffn_up.weight"),
+                    (10, "mtp.ffn_up_shexp.weight"),
+                    // Sensitive protected keys:
+                    (11, "token_embd.weight"),
+                    (12, "output.weight"),
+                    (13, "lm_head.weight"),
+                    (14, "blk.0.ssm_beta.weight"),
+                    (15, "blk.0.ssm_alpha.weight"),
+                    (16, "blk.0.ssm_ba.weight"),
+                    (17, "blk.0.hc_attn_down_inject.weight"),
+                    (18, "blk.0.hc_ffn.up.weight"),
+                    (19, "output_hc_down.weight"),
+                    (20, "blk.3.indexer.q_proj.weight"),
+                    (21, "blk.3.indexer.k_proj.weight"),
+                    (22, "blk.1.ple_key.weight"),
+                    (23, "blk.1.ple_value.weight"),
+                    (24, "blk.1.ple.key.weight"),
+                    (25, "per_layer_token_embd.weight"),
+                    (26, "model.embed_tokens_per_layer.weight"),
+                    (27, "blk.0.ffn_gate_inp.weight"),
+                    (28, "blk.0.ffn_gate_inp_shexp.weight"),
+                    (29, "v.blk.0.attn_qkv.weight"),
+                    (30, "mm.fc1.weight"),
+                ] {
+                    let bytes = synthetic_bf16_bytes(8, 256, seed);
+                    model
+                        .put(key, Dtype::BF16, &[8, 256], &mut Cursor::new(bytes))
+                        .unwrap();
+                }
+            }
+            w.commit().await.unwrap()
+        });
+
+        for pkg in ["qwen4", "qwen3.5", "qwen3"] {
+            // Qwen3's recipes quantize the draft head too.
+            let head = |scheme: &'static str| (pkg == "qwen3").then_some(scheme);
+            let iface = api::builtins::find(pkg).unwrap().interface_value();
+            for (lane, exp_moe) in [("q8_0", "ggml.q8_0"), ("q4_k", "ggml.q4_k")] {
+                let req = QuantizeRequest {
+                    lane: lane.into(),
+                    package: format!("_/{pkg}"),
+                    release: "0.1.0".into(),
+                    recipe: String::new(),
+                };
+                let mut sink = Vec::new();
+                let out = execute(
+                    "req-qwen4",
+                    &req,
+                    Some(&iface),
+                    &ckpt.id().id(),
+                    Some(&store_dir),
+                    Some(&store_dir),
+                    None,
+                    0,
+                    Arc::new(AtomicBool::new(false)),
+                    &mut sink,
+                )
+                .unwrap_or_else(|e| panic!("{pkg} {lane} quantize failed: {e}"));
+                let q = rt
+                    .block_on(client.open(
+                        &out.tree_id,
+                        &Open {
+                            gpus: Some(vec![]),
+                            local_files_only: true,
+                            lazy: true,
+                            ..Open::default()
+                        },
+                    ))
+                    .unwrap();
+                let model = q.component("model").unwrap();
+                let scheme_of = |key: &str| -> Option<String> {
+                    let t = model.tensors().iter().find(|t| t.key == key).unwrap();
+                    match &t.body {
+                        Body::Data(_) => None,
+                        Body::Encoded { encoding, .. } => Some(encoding.scheme.clone()),
+                    }
+                };
+                assert_eq!(scheme_of("blk.0.ffn_gate_exps.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_up_exps.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_down_exps.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_gate_shexp.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_up_shexp.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_down_shexp.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.attn_qkv.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ssm_out.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.3.attn_q.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.3.attn_output.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
+                assert_eq!(scheme_of("mtp.attn_q.weight").as_deref(), head("ggml.q8_0"), "{pkg} {lane}");
+                for ffn in ["ffn_up", "ffn_up_shexp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+                    assert_eq!(scheme_of(&format!("mtp.{ffn}.weight")).as_deref(), head(exp_moe), "{pkg} {lane} {ffn}");
+                }
+                for protected in [
+                    "token_embd.weight",
+                    "output.weight",
+                    "lm_head.weight",
+                    "blk.0.ssm_beta.weight",
+                    "blk.0.ssm_alpha.weight",
+                    "blk.0.ssm_ba.weight",
+                    "blk.0.hc_attn_down_inject.weight",
+                    "blk.0.hc_ffn.up.weight",
+                    "output_hc_down.weight",
+                    "blk.3.indexer.q_proj.weight",
+                    "blk.3.indexer.k_proj.weight",
+                    "blk.1.ple_key.weight",
+                    "blk.1.ple_value.weight",
+                    "blk.1.ple.key.weight",
+                    "per_layer_token_embd.weight",
+                    "model.embed_tokens_per_layer.weight",
+                    "blk.0.ffn_gate_inp.weight",
+                    "blk.0.ffn_gate_inp_shexp.weight",
+                    "v.blk.0.attn_qkv.weight",
+                    "mm.fc1.weight",
+                ] {
+                    assert_eq!(scheme_of(protected), None, "{pkg} {lane}: {protected} must stay plain");
+                }
+            }
+        }
     }
 }

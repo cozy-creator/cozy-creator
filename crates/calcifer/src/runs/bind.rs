@@ -131,18 +131,16 @@ impl Terms {
         }
     }
 
-    /// The file `text` names by content or as sent, here now, and its digest; none when it names none.
-    async fn file(&self, text: &str) -> Result<Option<(PathBuf, Digest)>, Error> {
+    /// The file `text` names by content or as sent, here now, and its digest, for `field`; none when it names none.
+    async fn file(&self, field: &str, text: &str) -> Result<Option<(PathBuf, Digest)>, Error> {
         let held = |digest: Digest| self.held(&digest).map(|path| (path, digest));
         if let Some(found) = text.parse().ok().and_then(held) {
             return Ok(Some(found));
         }
-        if let Some(path) = match &self.project {
-            Some(project) => project.file(text).await?,
-            None => None,
-        } {
-            let digest = api::digests::of(self.digests.as_deref(), &path)?;
-            return Ok(Some((path, digest)));
+        if let Some(project) = &self.project
+            && let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await?
+        {
+            return Ok(Some(found));
         }
         Ok(match self.sent(text) {
             Some(Sent::File(digest)) => held(digest),
@@ -301,6 +299,11 @@ pub(crate) async fn bind(
     let positional = binder.read_terms(&inputs)?;
     binder.primary(positional)?;
     binder.loras()?;
+    for field in &callable.request.fields {
+        if let Some(value) = binder.document.get_mut(&field.name) {
+            needs::labels::each(&field.ty, value, &mut |_, prompt| needs::labels::respell(prompt));
+        }
+    }
     let mut files = binder.attach().await?;
     binder.fidelities()?;
     let tree_files = binder.trees(&mut files)?;
@@ -387,7 +390,7 @@ impl Binder<'_> {
                 return Err(shape());
             }
             let text = value.as_str().ok_or_else(shape)?;
-            let Some((path, digest)) = self.terms.file(text).await? else {
+            let Some((path, digest)) = self.terms.file(&format!("{name}'s {kind}"), text).await? else {
                 return Err(usage("reference_file_missing", format!("references: {name}'s {kind}, {text}, isn't a file sent with this run or one Cozy has."))
                     .remedy("A relative path in an --input file starts at that file's folder; one on the command line starts at the working directory."));
             };
@@ -887,7 +890,7 @@ impl Binder<'_> {
                 let remote = resolved.machine.is_some().then_some(resolved);
                 (path, digest, sniffed, remote)
             } else {
-                let (path, digest) = match (self.terms.file(&named).await?, self.terms.sent(&named)) {
+                let (path, digest) = match (self.terms.file(&field, &named).await?, self.terms.sent(&named)) {
                     (Some(found), _) => found,
                     (None, Some(Sent::Tree(_))) => return Err(invalid("asset_not_a_file", format!("{field}: {named} is a folder, not a file"))),
                     (None, Some(Sent::File(_))) | (None, None) if named.starts_with("sha256:") || self.terms.sent(&named).is_some() => {
@@ -1423,8 +1426,11 @@ impl Binder<'_> {
     }
 
     /// An omitted integer `seed` comes from the idempotency key, so a retried key rebuilds the
-    /// same payload. An `int | None` seed is the package's to choose.
+    /// same payload. An `int | None` seed is the package's to choose. A rewrite without one is the same each time, and only made once.
     fn seed(&mut self) {
+        if self.target.trim_start_matches("_/").starts_with("prompt-enhancer/") {
+            return;
+        }
         let declared = self
             .callable
             .field("seed")
@@ -2135,6 +2141,8 @@ fn validate_with_dropped(
             }
         }
     }
+    // The length of what's made in as many goes as it takes.
+    let longest = super::goes::longest(callable, document);
     for field in &callable.request.fields {
         match document.get_mut(&field.name) {
             None if field.wire == Wire::Required => missing.push(describe::signature(field)),
@@ -2145,7 +2153,16 @@ fn validate_with_dropped(
                     problems.push(format!("{err}."));
                 }
             }
-            Some(value) => problems.extend(check_field(field, value, &field.name)),
+            Some(value) => match longest.filter(|(length, _)| *length == field.name) {
+                Some((_, most)) => {
+                    let constraints = Constraints { le: Some(most), lt: None, ..field.constraints.clone() };
+                    problems.extend(check_field(&Field { constraints, ..field.clone() }, value, &field.name));
+                    if let Some(seconds) = value.as_f64().filter(|seconds| super::goes::within(callable, *seconds) < *seconds) {
+                        *value = super::goes::within(callable, seconds).into();
+                    }
+                }
+                None => problems.extend(check_field(field, value, &field.name)),
+            },
         }
     }
     if problems.is_empty()
@@ -2223,6 +2240,7 @@ const PROMPT_REF_KEYS: &[&str] = &[
     "asset_type",
     "use_audio",
     "voice_owner",
+    "began_s",
     "metadata",
 ];
 

@@ -10,10 +10,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{Speaker, Words, project::vault};
+use crate::{Speaker, Words, project::vault, runs};
 use platform::durable::Durable;
 use api::{
-    calcifer::{Agreed, Call, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, PeerTier, Reason, Retry, Run, Status, Warning},
+    calcifer::{Agreed, Call, goes::{FILM, LATENTS, REVISIONS, SHORT}, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, PeerTier, Reason, Retry, Run, Status, Warning},
     config::Origin,
     ids::{Digest, RunId},
     machine as v1,
@@ -194,11 +194,37 @@ pub(crate) enum StoreError {
     ProjectCode(String),
     #[error("{0}")]
     ProjectKey(String),
+    #[error("a project's folder was moved as it was opened there")]
+    ProjectMoved,
     #[error("Calcifer's store could not flush its journal: {0}")]
     Flush(std::io::Error),
 }
 
+impl StoreError {
+    /// Whether the disk refused it (`db::by_disk`).
+    pub(crate) fn by_disk(&self) -> bool {
+        match self {
+            Self::Sqlite(error) => crate::project::by_disk(error),
+            Self::Protected(code) => code == crate::project::DISK_FAILED,
+            Self::Flush(_) => true,
+            _ => false,
+        }
+    }
+}
+
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
+
+fn machines_in(conn: &Connection) -> Result<Vec<MachineRow>> {
+    let mut statement = conn.prepare(&format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY name"))?;
+    let rows = statement.query_map([], machine_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().collect()
+}
+
+fn pending_asks_in(conn: &Connection) -> Result<Vec<Ask>> {
+    let mut statement = conn.prepare(&format!("SELECT {ASK_COLUMNS} FROM asks WHERE state = 'pending' ORDER BY created_at"))?;
+    let rows = statement.query_map([], ask_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    unlocked_rows(rows)
+}
 
 fn unlocked_rows<T>(rows: Vec<Result<T>>) -> Result<Vec<T>> {
     let mut open = Vec::new();
@@ -310,6 +336,16 @@ pub(crate) enum State {
     Settled,
 }
 
+/// A file that a run made: the key the run was sent under, its number, when it ended, and what the file is.
+pub(crate) struct Made {
+    pub key: String,
+    pub run: u64,
+    pub at_ms: i64,
+    pub digest: String,
+    pub length: u64,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RunRow {
     pub project_root: Option<PathBuf>,
@@ -357,10 +393,7 @@ pub(crate) struct RunRow {
 impl RunRow {
     /// The id its machine knows it by: its own, then `<id>~<attempt>` for each time it is sent again (moved, retried).
     pub(crate) fn sent_id(&self) -> Sent {
-        Sent(match self.attempt {
-            0 | 1 => self.id.to_string(),
-            attempt => format!("{}~{attempt}", self.id),
-        })
+        Sent::of(self.id.as_str(), self.attempt)
     }
 
     /// The built-in it runs, its machine's own; none for any other code.
@@ -383,6 +416,18 @@ impl Sent {
         &self.0
     }
 
+    /// One noted before.
+    pub(crate) fn kept(id: String) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn of(id: &str, attempt: u32) -> Self {
+        Self(match attempt {
+            0 | 1 => id.to_owned(),
+            attempt => format!("{id}~{attempt}"),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(id: impl Into<String>) -> Self {
         Self(id.into())
@@ -400,14 +445,16 @@ pub(crate) fn calcifer_id(sent: &str) -> &str {
     sent.rsplit_once('~').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(sent, |(id, _)| id)
 }
 
-/// How many times a run is sent in all when its machine's GPU fails under it (cl-935).
+/// How many times a run is sent in all when its machine's GPU fails under it (cl-935), or other programs take its RAM.
 const ATTEMPTS: u32 = 3;
 
-/// A failure that is the machine's GPU's, not the run's: a driver fault on its GPU, or its GPU's
-/// memory lost to a killed process stuck in the kernel. It is sent again; a model or package
-/// failure never is.
+/// Its machine stopped the run, as other programs needed the RAM. It starts none again before there is some.
+const RAM_TAKEN: &str = "ram_taken";
+
+/// A failure that is the machine's, not the run's: a driver fault on its GPU, its GPU's memory lost to a killed process stuck in the
+/// kernel, or its RAM taken by other programs. It is sent again; a model or package failure never is.
 fn machine_failure(outcome: &v1::Outcome) -> bool {
-    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost"))
+    outcome.status == "failed" && outcome.reason.as_ref().is_some_and(|r| matches!(r.code.as_str(), "gpu_fault" | "gpu_lost" | RAM_TAKEN))
 }
 
 /// Which runs a listing answers, newest first.
@@ -625,6 +672,8 @@ pub(crate) struct Store {
     rewrote: std::sync::atomic::AtomicI64,
     /// Held by a checkpoint while it goes on beside the writer (`checkpoint_beside`).
     checkpoint: std::sync::Arc<Mutex<()>>,
+    /// The release that's tried on a copy of this one now (`begin_trial`).
+    trial: Mutex<Option<std::sync::Arc<crate::cozy::Trial>>>,
 }
 
 /// How many reads go on at once: a slow one (a scan on a cold, busy disk) holds up only itself (cl-1010).
@@ -733,6 +782,8 @@ fn due_once(writer: &mut Connection) -> Result<()> {
 
 /// The WAL's pages that start a checkpoint beside the writer: SQLite's own autocheckpoint size.
 pub(crate) const CHECKPOINT_PAGES: std::ffi::c_int = 1000;
+/// The pages of a WAL (32 MB) past which writes wait for a moment, so that it can begin again (`Shared::checkpoint` of a project).
+pub(crate) const LONG_WAL_PAGES: std::ffi::c_int = 8 * CHECKPOINT_PAGES;
 
 /// Checkpoints run beside the writer, never in a commit: once `writer`'s commit leaves CHECKPOINT_PAGES in the WAL, a passive one of
 /// `path` runs on a thread and a connection of its own, one at a time (the hook replaces SQLite's autocheckpoint). SQLite's own ran in
@@ -784,7 +835,7 @@ fn forget_jobs(tx: &Transaction<'_>, which: &str, values: impl rusqlite::Params)
         statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for (id, key) in &jobs {
-        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1", "DELETE FROM responses WHERE run = ?1",
+        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_came_from WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1", "DELETE FROM responses WHERE run = ?1",
                     "UPDATE asks SET run = NULL WHERE run = ?1", "DELETE FROM ended_jobs WHERE run = ?1"] {
             tx.execute(sql, [id])?;
         }
@@ -838,14 +889,16 @@ pub(crate) trait RunJournal {
     fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool>;
 
     /// Unsettled function runs by machine, how busy its GPUs are (Paul 11-11, cl-889): how many it accepted, and how many wait to
-    /// be sent or accepted. An install, a download, an update or a removal is no job; neither is a copied run.
-    fn machine_load(&self) -> Result<std::collections::HashMap<String, (u32, u32)>> {
+    /// be sent or accepted. An install, a download, an update or a removal is no job; neither is a copied run. `stays`: without those that
+    /// are just being stopped.
+    fn machine_load(&self, stays: bool) -> Result<std::collections::HashMap<String, (u32, u32)>> {
         self.journal_read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT machine, SUM(state = 'accepted'), SUM(state <> 'accepted') FROM runs
-                 WHERE state <> 'settled' AND machine IS NOT NULL AND kind = 'call' AND (?1 IS NULL OR owner=?1) GROUP BY machine",
+                 WHERE state <> 'settled' AND machine IS NOT NULL AND kind = 'call' AND (?1 IS NULL OR owner=?1)
+                 AND NOT (?2 AND cancel_requested <> 0) GROUP BY machine",
             )?;
-            let rows = statement.query_map([self.journal_owner_id()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            let rows = statement.query_map(params![self.journal_owner_id(), stays], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -888,6 +941,11 @@ pub(crate) trait RunJournal {
             )?;
             Ok(!busy)
         })
+    }
+
+    /// The machine run `id` last came back from into the queue.
+    fn came_from(&self, id: &str) -> Result<Option<String>> {
+        self.journal_read(|conn| Ok(conn.query_row("SELECT machine FROM run_came_from WHERE run = ?1", [id], |row| row.get(0)).optional()?))
     }
 
     /// Where the plan sent run `id`, and its offer there (cl-967): the first said stands.
@@ -1015,15 +1073,6 @@ pub(crate) trait RunJournal {
         self.journal_read(|conn| ask_in(conn, key))
     }
 
-    /// When the ask under `key` was first made.
-    fn ask_made_at(&self, key: &str) -> Result<Option<i64>> {
-        self.journal_read(|conn| {
-            Ok(conn
-                .query_row("SELECT created_at FROM asks WHERE key = ?1", [key], |r| r.get(0))
-                .optional()?)
-        })
-    }
-
     /// Replaces a pending ask's body: what it is to do, changed by its asker while it waits.
     fn rewrite_ask(&self, key: &str, body: &[u8]) -> Result<()> {
         self.journal_write(|tx| {
@@ -1042,13 +1091,7 @@ pub(crate) trait RunJournal {
 
     /// Asks not yet answered: what a starting Calcifer asks again.
     fn pending_asks(&self) -> Result<Vec<Ask>> {
-        self.journal_read(|conn| {
-            let mut statement = conn.prepare(&format!(
-                "SELECT {ASK_COLUMNS} FROM asks WHERE state = 'pending' ORDER BY created_at"
-            ))?;
-            let rows = statement.query_map([], ask_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            unlocked_rows(rows)
-        })
+        self.journal_read(pending_asks_in)
     }
 
     /// Forgets a pending ask that was never placed and has no live owner on boot (cl-1367),
@@ -1310,8 +1353,7 @@ pub(crate) trait RunJournal {
     /// The machines' runs not yet settled that their machines haven't begun (cl-1082): a vault's maximum doesn't wait for them.
     fn unsettled_unstarted(&self) -> Result<Vec<RunId>> {
         self.journal_read(|conn| {
-            // A retried attempt (re-queued with `started_at` cleared) counts as begun: its earlier attempt may have.
-            let mut statement = conn.prepare("SELECT id FROM runs WHERE state <> 'settled' AND kind <> 'here' AND started_at IS NULL AND attempt <= 1 AND (?1 IS NULL OR owner=?1) ORDER BY +number")?;
+            let mut statement = conn.prepare(&format!("SELECT id FROM runs WHERE state <> 'settled' AND kind <> 'here' AND {UNBEGUN} AND (?1 IS NULL OR owner=?1) ORDER BY +number"))?;
             let ids = statement
                 .query_map([self.journal_owner_id()], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1442,7 +1484,9 @@ pub(crate) trait RunJournal {
                 )?;
                 events.push(log_event(seq, at_ms, level, text));
             }
-            for product in &batch.products {
+            // Of a run of several goes, a go's files are the run's once the go is made (`settle`).
+            let products = if batch.products.is_empty() || goes_in(tx, id)?.is_some() { &[][..] } else { &batch.products[..] };
+            for product in products {
                 events.extend(put_output(tx, &row, product)?);
             }
             let began = began(&row, batch.started_at_ms.unwrap_or(0), batch.machine_state.as_deref(), false);
@@ -1522,17 +1566,73 @@ pub(crate) trait RunJournal {
         })
     }
 
+    /// The next go of queued run `id`: what it's sent with, which reads `inputs`, as an attempt of its own.
+    fn next_go(&self, id: &str, spec: &v1::RunSpec, inputs: &[(Digest, u64)], attempt: u32, prompt: &runs::Prompt, said: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
+            let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
+            let spec = seal_run(tx, id, &run_context(id, "spec"), &serde_json::to_vec(spec).expect("serializes"))?;
+            let job = prompt.job().map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
+            let inputs = seal_run_text(tx, id, &run_context(id, "inputs"), &serde_json::to_string(inputs).expect("serializes"))?;
+            tx.execute("UPDATE runs SET spec = ?2, job = ?3, inputs = ?4, attempt = ?5 WHERE id = ?1", params![id, spec, job, inputs, attempt])?;
+            // A new go's attempt is no retry of the one before.
+            if attempt != row.attempt {
+                tx.execute("INSERT OR REPLACE INTO run_retries (run, why) VALUES (?1, '')", [id])?;
+            }
+            Ok(vec![note_in(tx, id, "info", said)?])
+        })
+    }
+
+    /// What queued run `id`'s last go made is here, or can't come any more: the run ends if that was all of it or it's to stop, and a go
+    /// whose film didn't come is made again, unless it had its last attempt. No events: its next go can be written.
+    fn went_home(&self, id: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
+            let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
+            let Some(mut prompt) = goes_in(tx, id)? else { return Ok(vec![]) };
+            let Some(goes) = prompt.goes.as_mut() else { return Ok(vec![]) };
+            let made = goes.made.len();
+            here(tx, id, goes)?;
+            if goes.whole() {
+                return end(tx, id, Status::Completed, None);
+            }
+            if row.cancel_requested {
+                return end(tx, id, Status::Canceled, None);
+            }
+            if goes.made.len() == made {
+                return Ok(vec![]);
+            }
+            let why = tx.query_row("SELECT rev, export_error FROM outputs WHERE run = ?1 AND name = ?2", [id, FILM], |r| {
+                let rev: u64 = r.get(0)?;
+                sql_optional_text(r, 1, &output_context(id, FILM, 0, rev, "export_error"))
+            }).optional()?.flatten();
+            let why = format!("the video of {} didn't get here{}", goes.said(), why.map(|why| format!(" ({why})")).unwrap_or_default());
+            tx.execute("DELETE FROM outputs WHERE run = ?1 AND name = ?2", [id, FILM])?;
+            if tries(&row, Some(&prompt)) >= ATTEMPTS {
+                return end(tx, id, Status::Failed, Some(Reason { code: api::calcifer::MACHINE_LOST.into(), message: why, ..Default::default() }));
+            }
+            let job = prompt.job().map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
+            tx.execute("UPDATE runs SET job = ?2, outcome = NULL WHERE id = ?1", params![id, job])?;
+            again(tx, &row, false, &format!("was lost: {why}: sent again"), &why)
+        })
+    }
+
     /// Ends an accepted run with its machine's outcome; one its machine's GPU failed under goes
     /// back to the outbox instead, to be sent again (`machine_failure`).
+    /// A finished go of a run of several (`Goes`) sends the run back into the line: what it made comes home first (`went_home`).
     fn settle(&self, id: &str, outcome: &v1::Outcome, cursor: u64) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Accepted) else {
                 return Ok(vec![]);
             };
-            if machine_failure(outcome) && !row.cancel_requested && row.attempt < ATTEMPTS {
+            let mut prompt = goes_in(tx, id)?;
+            let tries = tries(&row, prompt.as_ref());
+            if machine_failure(outcome) && !row.cancel_requested && tries < ATTEMPTS {
                 let rental = match row.machine.as_deref() { Some(name) => self.journal_rental(tx, name)?, None => false };
                 let reason = outcome.reason.clone().unwrap_or_default();
                 let machine = row.machine.clone().unwrap_or_default();
+                if reason.code == RAM_TAKEN {
+                    let why = format!("other programs needed {machine}'s RAM");
+                    return again(tx, &row, false, &format!("stopped, as {why}: it starts again once some is free"), &why);
+                }
                 // A run asked on its machine (`--on`) is sent again there only, never placed elsewhere (cl-1316).
                 let elsewhere = reason.code == "gpu_lost" && rental && !row.pinned;
                 let whither = match elsewhere {
@@ -1542,7 +1642,39 @@ pub(crate) trait RunJournal {
                 let said = format!("failed on {machine}, the machine's fault ({}: {}): sent again {whither}", reason.code, reason.message);
                 return again(tx, &row, elsewhere, &said, &format!("{machine}'s GPU failed ({})", reason.code));
             }
+            let mut outcome = std::borrow::Cow::Borrowed(outcome);
             let mut events = vec![];
+            if let Some(goes) = prompt.as_mut().and_then(|prompt| prompt.goes.as_mut()) {
+                let (said, outcome) = (goes.said(), outcome.to_mut());
+                match outcome.status == "succeeded" && goes.done(outcome, row.attempt).is_some() {
+                    true => goes.revised(outcome),
+                    // What a go left that failed is no part of the run's film.
+                    false => {
+                        if outcome.status == "succeeded" {
+                            outcome.status = "failed".into();
+                            outcome.reason = Some(Reason { code: "output_missing".into(), message: format!("{said} came back without a video"), ..Default::default() });
+                        }
+                        outcome.outputs.clear();
+                    }
+                }
+                let (made, whole) = (goes.made.last().is_some_and(|made| made.attempt == row.attempt), goes.whole());
+                if made {
+                    let job = prompt.as_ref().and_then(runs::Prompt::job).map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
+                    let last = whole.then(|| seal_run(tx, id, &run_context(id, "outcome"), &serde_json::to_vec(&*outcome).expect("serializes"))).transpose()?;
+                    tx.execute("UPDATE runs SET job = ?2, outcome = ?3 WHERE id = ?1", params![id, job, last])?;
+                    for product in &outcome.outputs {
+                        events.extend(put_output(tx, &row, product)?);
+                    }
+                    tx.execute(
+                        "UPDATE runs SET state = 'queued', cursor = 0, machine_number = NULL, machine_state = NULL,
+                             accepted_at = CASE WHEN ?2 THEN accepted_at END, started_at = CASE WHEN ?2 THEN started_at END WHERE id = ?1",
+                        params![id, whole],
+                    )?;
+                    events.extend([note_in(tx, id, "info", &format!("{said} is made"))?, lifecycle(tx, id)?]);
+                    return Ok(events);
+                }
+            }
+            let outcome = outcome.as_ref();
             for product in &outcome.outputs {
                 events.extend(put_output(tx, &row, product)?);
             }
@@ -1579,7 +1711,7 @@ pub(crate) trait RunJournal {
         const WHY: &str = "its project's folder was moved while it ran";
         self.journal_write(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Accepted && !row.cancel_requested) else { return Ok(vec![]) };
-            if row.attempt < ATTEMPTS { return again(tx, &row, false, &format!("stopped, as {WHY}: sent again"), WHY); }
+            if tries(&row, goes_in(tx, id)?.as_ref()) < ATTEMPTS { return again(tx, &row, false, &format!("stopped, as {WHY}: sent again"), WHY); }
             let message = format!("{WHY}, and this was its last attempt ({ATTEMPTS} of {ATTEMPTS}). Leave the folder where it is and run it again.");
             end(tx, id, Status::Failed, Some(Reason { code: api::calcifer::MACHINE_LOST.into(), message, ..Default::default() }))
         })
@@ -1689,8 +1821,7 @@ pub(crate) trait RunJournal {
     /// there orphaned. Each a guarded statement in this one transaction: a run its machine began meanwhile is left alone.
     fn end_unstarted(&self, id: &str) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
-            const UNBEGUN: &str = "started_at IS NULL AND attempt <= 1 AND cancel_requested = 0";
-            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state = 'queued' AND {UNBEGUN}"), [id])? == 1 {
+            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state = 'queued' AND cancel_requested = 0 AND {UNBEGUN}"), [id])? == 1 {
                 let reason = Reason {
                     code: "vault_locked".into(),
                     message: "the project locked at its deadline before the run's machine began it".into(),
@@ -1699,7 +1830,7 @@ pub(crate) trait RunJournal {
                 };
                 return end(tx, id, Status::Failed, Some(reason));
             }
-            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state IN ('sent', 'accepted') AND {UNBEGUN}"), [id])? == 1 {
+            if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state IN ('sent', 'accepted') AND cancel_requested = 0 AND {UNBEGUN}"), [id])? == 1 {
                 return Ok(vec![lifecycle(tx, id)?]);
             }
             Ok(vec![])
@@ -1811,6 +1942,21 @@ pub(crate) trait RunJournal {
         })
     }
 
+    /// Every file that the runs sent under a key that begins with `prefix` made, each output's newest.
+    fn made(&self, prefix: &str) -> Result<Vec<Made>> {
+        self.journal_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT runs.idempotency_key, runs.number, COALESCE(runs.settled_at, runs.created_at), outputs.digest, outputs.length, outputs.media_type
+                 FROM outputs JOIN runs ON runs.id = outputs.run
+                 WHERE substr(runs.idempotency_key, 1, length(?2)) = ?2 AND outputs.digest <> '' AND (?1 IS NULL OR runs.owner = ?1)",
+            )?;
+            let made = statement.query_map(params![self.journal_owner_id(), prefix], |row| Ok(Made {
+                key: row.get(0)?, run: row.get::<_, i64>(1)? as u64, at_ms: row.get(2)?, digest: row.get(3)?, length: row.get::<_, i64>(4)? as u64, media_type: row.get(5)?,
+            }))?;
+            Ok(made.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The runs, by id and number, with an output whose file lacks its newest revision that
     /// Calcifer has not given up.
     fn exports_owed(&self) -> Result<Vec<(RunId, u64)>> {
@@ -1851,6 +1997,16 @@ pub(crate) trait RunJournal {
         self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {OUTPUT_COLUMNS} FROM outputs WHERE run = ?1 AND {OWED} ORDER BY created_seq"
+            ))?;
+            Ok(statement.query_map([run], output_row)?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The run's outputs that are `KEPT` on its machine.
+    fn outputs_kept_there(&self, run: &str) -> Result<Vec<OutputRow>> {
+        self.journal_read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {OUTPUT_COLUMNS} FROM outputs WHERE run = ?1 AND {KEPT}"
             ))?;
             Ok(statement.query_map([run], output_row)?.collect::<rusqlite::Result<_>>()?)
         })
@@ -1960,14 +2116,23 @@ pub(crate) trait RunJournal {
     }
 
     /// Records the output's file at `path` as holding revision `rev`, and what was measured of it; while that is its current
-    /// revision, the run's next event says it landed.
-    fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Vec<Event>> {
+    /// revision, the run's next event says it landed. Its flush is the one the project's listing of the file waits for, too. It answers
+    /// the hash of what it took the place of in the record, too, if it's a go's film. None: the run ended without that one, or waits for
+    /// another, and nothing is written.
+    fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Option<(Vec<Event>, Option<String>)>> {
         self.journal_write(|tx| {
+            let (name, before) = match name {
+                FILM => match film_landed(tx, run, rev)? {
+                    Some(before) => ("video", before),
+                    None => return Ok(None),
+                },
+                name => (name, None),
+            };
             tx.execute(
                 "UPDATE outputs SET exported_rev = ?4, path = ?5, width = ?6, height = ?7, measured_ms = ?8 WHERE run = ?1 AND name = ?2 AND idx = ?3",
                 params![run, name, index, rev as i64, seal_run_text(tx, run, &output_context(run, name, index, rev, "path"), &stored_output_path(tx,path)?)?, measured.width, measured.height, measured.duration_ms as i64],
             )?;
-            export_settled(tx, run, name, index, rev, true)
+            Ok(Some((export_settled(tx, run, name, index, rev, true)?, before)))
         })
     }
 
@@ -2218,6 +2383,7 @@ impl Store {
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
         writer.execute_batch(crate::project::journal::WORDS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
+        writer.execute_batch(crate::project::journal::CAME_FROM)?;
         writer.execute_batch(crate::project::journal::ROUTES)?;
         writer.execute_batch(crate::project::journal::RESPONSES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
@@ -2227,6 +2393,10 @@ impl Store {
             writer.execute_batch("ALTER TABLE machine_owed ADD COLUMN project TEXT NOT NULL DEFAULT ''")?;
         }
         if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
+        // An earlier Cozy kept where projects that are gone had been.
+        if writer.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects_gone')", [], |row| row.get(0))? {
+            writer.execute_batch("BEGIN IMMEDIATE; DROP TABLE projects_gone; UPDATE erasures SET made = made + 1; COMMIT")?;
+        }
         due_once(&mut writer)?;
         writer.execute_batch(MACHINE_LOGS)?;
         // The store step's parts, in the closed health log: a slow start names its slow part (cl-1010).
@@ -2247,6 +2417,7 @@ impl Store {
             wal: platform::durable::wal::Wal::new("state.db"),
             rewrote: Default::default(),
             checkpoint,
+            trial: Mutex::default(),
         };
         // What an earlier run still owes (`erase`) goes now, before any read here. With nothing owed the WAL stays, as SQLite reads it with
         // the database: only what that run was killed before flushing is flushed, before an answer here says it's kept.
@@ -2337,6 +2508,33 @@ impl Store {
         }
     }
 
+    /// `trial` is of a copy of this one: it ends as soon as the copy would keep what this one lets go of.
+    pub(crate) fn begin_trial(&self, trial: &std::sync::Arc<crate::cozy::Trial>) {
+        *self.trial.lock().unwrap_or_else(|e| e.into_inner()) = Some(trial.clone());
+    }
+
+    pub(crate) fn end_trial(&self) {
+        // Held until its copy is gone: who else asks at the same moment waits for that.
+        let mut trial = self.trial.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(trial) = trial.take() {
+            trial.end();
+        }
+    }
+
+    /// The store at `at`, this one, whole as it is now, written to `to` by SQLite for `trial`.
+    pub(crate) fn copy_to(&self, at: &Path, to: &Path, trial: &crate::cozy::Trial) -> Result<()> {
+        let copier = Connection::open(at)?;
+        register_owner(&copier, None)?;
+        trial.copies(copier.get_interrupt_handle());
+        // Ended just before.
+        if trial.over() {
+            return Ok(());
+        }
+        copier.execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
+        private(to);
+        Ok(())
+    }
+
     /// `write`s a deletion of rows that must leave no trace (cl-984, cl-1031), then finishes it (`erased`). It's owed from the same
     /// transaction until then: what a kill, or a reader outside Calcifer, cuts short is finished by the next write or the next start.
     pub(crate) fn erase<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
@@ -2344,6 +2542,7 @@ impl Store {
             tx.execute("INSERT INTO erasures (one, made, done) VALUES (1, 1, 0) ON CONFLICT (one) DO UPDATE SET made = made + 1", [])?;
             f(tx)
         })?;
+        self.end_trial();
         self.erased();
         Ok(value)
     }
@@ -2527,10 +2726,14 @@ impl Store {
     }
 
     pub(crate) fn machines(&self) -> Result<Vec<MachineRow>> {
+        self.read(machines_in)
+    }
+
+    /// Every machine and every ask not answered, as they were at one moment: an order that becomes a machine meanwhile is one of the two.
+    pub(crate) fn machines_and_asks(&self) -> Result<(Vec<MachineRow>, Vec<Ask>)> {
         self.read(|conn| {
-            let mut statement = conn.prepare(&format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY name"))?;
-            let rows = statement.query_map([], machine_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter().collect()
+            let moment = conn.unchecked_transaction()?;
+            Ok((machines_in(&moment)?, pending_asks_in(&moment)?))
         })
     }
 
@@ -2628,14 +2831,6 @@ impl Store {
                 |r| r.get::<_, String>(0),
             );
             id.optional()?.map_or(Ok(None), |id| run_in(db, &id))
-        })
-    }
-
-    /// Whether an update of `machine` after run `number` has ended: what that run moved may be undone.
-    pub(crate) fn updated_since(&self, machine: &str, number: u64) -> Result<bool> {
-        self.read(|db| {
-            let sql = "SELECT EXISTS(SELECT 1 FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'settled' AND number > ?2)";
-            Ok(db.query_row(sql, params![machine, number as i64], |r| r.get::<_, bool>(0))?)
         })
     }
 
@@ -2869,6 +3064,42 @@ fn export_settled(tx: &Transaction, run: &str, name: &str, index: u32, rev: u64,
 }
 
 
+/// Whether a run's files are on their way to or from this computer's machine: inputs of one that's being sent, or an output that's still to land.
+pub(crate) fn moving_here(conn: &Connection) -> Result<bool> {
+    let moving = format!("SELECT EXISTS(SELECT 1 FROM runs WHERE machine IS 'local' AND state IN ('queued', 'sent'))
+        OR EXISTS(SELECT 1 FROM outputs JOIN runs ON runs.id = outputs.run WHERE runs.machine IS 'local' AND {OWED})");
+    Ok(conn.query_row(&moving, [], |row| row.get(0))?)
+}
+
+/// The inputs that runs had staged and that go with `gone`, files deleted for good: those files, and what only runs read all of whose outputs are among them,
+/// such as a crop. None that an unsettled run names; whether one names any.
+pub(crate) fn staged_for_gone(conn: &Connection, gone: &std::collections::BTreeSet<Digest>) -> Result<(std::collections::BTreeSet<Digest>, bool)> {
+    let mut made: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut statement = conn.prepare("SELECT run, digest FROM outputs WHERE done")?;
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+        let (run, digest) = row?;
+        made.entry(run).or_default().push(digest);
+    }
+    let (mut goes, mut stays, mut reads) = (gone.clone(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let mut statement = conn.prepare("SELECT id, inputs, state <> 'settled' FROM runs")?;
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)))? {
+        let (id, inputs, going) = row?;
+        let inputs: Vec<(Digest, u64)> = serde_json::from_str(&open_text(&run_context(&id, "inputs"), &inputs)?).map_err(|_| corrupt("a run's inputs"))?;
+        let inputs = inputs.into_iter().map(|(digest, _)| digest);
+        let deleted = || made.get(&id).is_some_and(|made| made.iter().all(|digest| digest.parse().is_ok_and(|digest| gone.contains(&digest))));
+        match going {
+            true => reads.extend(inputs),
+            false if deleted() => goes.extend(inputs),
+            false => stays.extend(inputs),
+        }
+    }
+    goes.retain(|digest| gone.contains(digest) || !stays.contains(digest));
+    let all = goes.len();
+    goes.retain(|digest| !reads.contains(digest));
+    let waits = goes.len() < all;
+    Ok((goes, waits))
+}
+
 /// An output owed to this computer: its newest revision neither landed nor given up, no checkpoint, and none that stays on another
 /// machine. A local run's latents land in its project like any output (cl-1046): an ordinary file of its take, there as long as the
 /// take is, which purge takes with it; still unlisted to a person (`STAYS`).
@@ -2876,6 +3107,10 @@ pub(super) const OWED: &str = "outputs.exported_rev IS NOT outputs.rev AND outpu
     AND NOT EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run
         AND (json_each.value = outputs.name OR json_each.value = '*')
         AND held.machine IS NOT 'local')";
+
+/// An output that its machine keeps because its tool does so (latents), not because somebody asked for it, and that isn't here.
+pub(super) const KEPT: &str = "outputs.done AND outputs.exported_rev IS NOT outputs.rev AND outputs.failed_rev IS NOT outputs.rev AND outputs.checkpoint IS NULL
+    AND EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run AND json_each.value = outputs.name)";
 
 const OUTPUT_COLUMNS: &str = "name, idx, rev, length, digest, media_type, done, path, exported_rev,
     CASE WHEN failed_rev = rev THEN export_error END, checkpoint, run, cozy_project_root()";
@@ -3076,6 +3311,7 @@ fn run_row(r: &Row) -> rusqlite::Result<Result<RunRow>> {
         let reason_code = optional_text(&run_context(&id, "reason_code"), reason_code)?;
         let reason = optional_text(&run_context(&id, "reason"), reason)?;
         let outcome = outcome.map(|bytes| open_bytes(&run_context(&id, "outcome"), &bytes)).transpose()?;
+        let outcome: Option<v1::Outcome> = outcome.map(|bytes| serde_json::from_slice(&bytes).map_err(|_| corrupt("an outcome"))).transpose()?;
         Ok(RunRow {
             project_root,
             owner:r.get(27)?,
@@ -3114,11 +3350,6 @@ fn run_row(r: &Row) -> rusqlite::Result<Result<RunRow>> {
                 Some("canceled") => Some(Status::Canceled),
                 Some(_) => return Err(corrupt("a run status")),
             },
-            reason: reason_code.zip(reason).map(|(code, message)| Reason {
-                code,
-                message,
-                ..Default::default()
-            }),
             state_seq: r.get::<_, i64>(16)? as u64,
             created_at_ms: r.get(17)?,
             accepted_at_ms: r.get(18)?,
@@ -3126,10 +3357,13 @@ fn run_row(r: &Row) -> rusqlite::Result<Result<RunRow>> {
             settled_at_ms: r.get(19)?,
             warnings: serde_json::from_str(&warnings).map_err(|_| corrupt("a run's warnings"))?,
             inputs: serde_json::from_str(&inputs).map_err(|_| corrupt("a run's inputs"))?,
-            outcome: match outcome {
-                Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| corrupt("an outcome"))?),
-                None => None,
-            },
+            reason: reason_code.zip(reason).map(|(code, message)| Reason {
+                code,
+                message,
+                needs_bytes: outcome.as_ref().and_then(|outcome| outcome.reason.as_ref()).map_or(0, |reason| reason.needs_bytes),
+                ..Default::default()
+            }),
+            outcome,
             wants: wants.unwrap_or_else(|| "any".into()),
             agreed: (agreed.as_deref().map(serde_json::from_str).transpose()).map_err(|_| corrupt("a run's agreed price"))?,
             attempt: r.get::<_, i64>(28)?.max(1) as u32,
@@ -3153,6 +3387,10 @@ fn cancel_saying(tx: &Transaction, id: &str, why: &str) -> Result<Vec<Event>> {
         _ if row.cancel_requested => Ok(vec![]),
         State::Queued => {
             tx.execute("UPDATE runs SET cancel_requested = 1 WHERE id = ?1", [id])?;
+            // Its last go is made and on its way here: it ends with that (`went_home`).
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM outputs WHERE run = ?1 AND name = ?2 AND failed_rev IS NOT rev)", [id, FILM], |r| r.get(0))? {
+                return Ok(vec![lifecycle(tx, id)?]);
+            }
             let reason = Reason { code: "canceled".into(), message: why.into(), ..Default::default() };
             end(tx, id, Status::Canceled, Some(reason))
         }
@@ -3387,6 +3625,8 @@ impl From<&MachineRow> for Machine {
             rc: None,
             held: None,
             unheld: None,
+            disk_full: None,
+            operations: vec![],
         }
     }
 }
@@ -3419,6 +3659,7 @@ fn next_seq(tx: &Transaction, id: &str) -> Result<u64> {
 /// rather than to its machine: one its machine can't serve (`gpu_lost` on a rental, or a Runtime it can't move to).
 fn again(tx: &Transaction, row: &RunRow, elsewhere: bool, said: &str, why: &str) -> Result<Vec<Event>> {
     let id = row.id.as_str();
+    let tried = tries(row, goes_in(tx, id)?.as_ref());
     retried(tx, id, why)?;
     tx.execute(
         "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
@@ -3427,7 +3668,7 @@ fn again(tx: &Transaction, row: &RunRow, elsewhere: bool, said: &str, why: &str)
          WHERE id = ?1",
         params![id, row.attempt + 1, elsewhere],
     )?;
-    let text = format!("attempt {} {said}, attempt {} of {ATTEMPTS}", row.attempt, row.attempt + 1);
+    let text = format!("attempt {tried} {said}, attempt {} of {ATTEMPTS}", tried + 1);
     let (seq, at_ms) = (next_seq(tx, id)?, now_ms());
     tx.execute(
         "INSERT INTO run_logs (run, seq, at_ms, level, text) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -3446,9 +3687,12 @@ pub(crate) fn ended_why(machine: &str, reason: &str) -> String {
 
 /// Why run `id`'s attempt before this one stopped, in one line: what its record's `retry` says (cl-1173).
 /// Also drops the previous attempt's `outputs` rows in the same transaction so the new attempt's
-/// revisions (numbered from 1 again) are never skipped by `put_output` or mismatched on export (cl-1401).
+/// revisions (numbered from 1 again) are never skipped by `put_output` or mismatched on export (cl-1401). A run of several goes keeps
+/// what its finished ones made, whose revisions are its attempts.
 fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
-    tx.execute("DELETE FROM outputs WHERE run = ?1", [id])?;
+    if goes_in(tx, id)?.is_none() {
+        tx.execute("DELETE FROM outputs WHERE run = ?1", [id])?;
+    }
     tx.execute("INSERT OR REPLACE INTO run_retries (run, why) VALUES (?1, ?2)", params![id, seal_run_text(tx, id, &run_context(id, "retry"), why)?])?;
     Ok(())
 }
@@ -3486,13 +3730,16 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
             false => format!("{why} before it took {run}: it was asked on {machine} (--on), so it runs nowhere else"),
         });
     }
-    if taken && row.attempt >= ATTEMPTS {
+    let tried = tries(row, goes_in(tx, id)?.as_ref());
+    if taken && tried >= ATTEMPTS {
         return lost(format!("{why}, so {run} stopped on its last attempt ({ATTEMPTS} of {ATTEMPTS})"));
     }
     let attempt = row.attempt.max(1) + u32::from(taken);
     if taken {
         retried(tx, id, why)?;
     }
+    // Once it's back in the queue only this says which rental never came up (`never_came`), as whoever asked for it may note it only now (cl-1799).
+    tx.execute("INSERT OR REPLACE INTO run_came_from (run, machine) SELECT id, machine FROM runs WHERE id = ?1 AND machine IS NOT NULL", [id])?;
     tx.execute(
         "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
             machine = NULL, wants = 'any', pinned = 0
@@ -3500,7 +3747,7 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
         params![id, attempt],
     )?;
     let text = match taken {
-        true => format!("attempt {} stopped: {why}; attempt {attempt} of {ATTEMPTS} goes wherever it finishes soonest", row.attempt.max(1)),
+        true => format!("attempt {tried} stopped: {why}; attempt {} of {ATTEMPTS} goes wherever it finishes soonest", tried + 1),
         false => format!("{why} before it took {run}; Cozy places it again, wherever it finishes soonest"),
     };
     let (seq, at_ms) = (next_seq(tx, id)?, now_ms());
@@ -3597,13 +3844,97 @@ pub(crate) fn end_copied(tx: &Transaction<'_>, id: &str) -> Result<()> {
 /// Why a run ended that a lock canceled.
 const LOCKED: &str = "canceled: the project was locked";
 
+/// What run `id`'s record keeps of its prompt, if it's one of several goes (`runs::Prompt::goes`).
+fn goes_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
+    let job: Option<Vec<u8>> = tx.query_row("SELECT job FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+    let Some(job) = job else { return Ok(None) };
+    let prompt: Option<runs::Prompt> = serde_json::from_slice(&open_bytes(&run_context(id, "job"), &job)?).ok();
+    Ok(prompt.filter(|prompt| prompt.goes.is_some()))
+}
+
+/// How many attempts `row` has had, of its go in hand if it has several (`goes_in`).
+fn tries(row: &RunRow, prompt: Option<&runs::Prompt>) -> u32 {
+    prompt.and_then(|prompt| prompt.goes.as_ref()).map_or(row.attempt.max(1), |goes| goes.tries(row.attempt))
+}
+
+/// A run no machine has begun. One sent again (`started_at` is cleared) counts as begun, as its earlier attempt may have, and so does one that
+/// made something: the first of several goes, say, whose next is still to be sent.
+const UNBEGUN: &str = "started_at IS NULL AND attempt <= 1 AND NOT EXISTS (SELECT 1 FROM outputs WHERE outputs.run = runs.id)";
+
+/// Whether run `id` ends because its project locks.
+fn locking(tx: &Transaction, id: &str) -> Result<bool> {
+    Ok(tx.query_row("SELECT cancel_requested = 2 FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or(false))
+}
+
+/// The film of run `run`'s last go is here, at `rev`: it's the run's video from now on, in place of the one whose hash it answers, if there
+/// was one. None: it's no part of the run any more.
+fn film_landed(tx: &Transaction, run: &str, rev: u64) -> Result<Option<Option<String>>> {
+    let label = tx.query_row("SELECT label FROM outputs WHERE run = ?1 AND name = ?2 AND rev = ?3", params![run, FILM, rev as i64], |r| {
+        sql_text(r, 0, &output_context(run, FILM, 0, rev, "label"))
+    }).optional()?;
+    let Some(label) = label else { return Ok(None) };
+    let label = seal_run_text(tx, run, &output_context(run, "video", 0, rev, "label"), &label)?;
+    let before: Option<(i64, String)> = tx.query_row("SELECT created_seq, digest FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [run], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let (created, before) = before.unzip();
+    tx.execute("DELETE FROM outputs WHERE run = ?1 AND name = 'video' AND idx = 0", [run])?;
+    tx.execute(
+        "UPDATE outputs SET name = 'video', label = ?3, created_seq = coalesce(?4, created_seq) WHERE run = ?1 AND name = ?2",
+        params![run, FILM, label, created],
+    )?;
+    Ok(Some(before))
+}
+
+/// `goes` of run `id` as far as what they made is here.
+fn here(tx: &Transaction, id: &str, goes: &mut api::calcifer::goes::Goes) -> Result<()> {
+    let mut statement = tx.prepare("SELECT name, idx, rev FROM outputs WHERE run = ?1 AND name IN ('video', ?2) AND exported_rev = rev")?;
+    let landed = statement.query_map([id, LATENTS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let film = landed.iter().find(|(name, ..)| name == "video").map_or(0, |(.., rev)| (rev / REVISIONS) as u32);
+    goes.keep(film, |number| landed.iter().any(|(name, index, _)| name == LATENTS && *index == number));
+    Ok(())
+}
+
+/// Run `id` of several goes ends, for `why`, with those that are here. False: none is.
+fn keep_goes(tx: &Transaction, id: &str, why: Option<&Reason>) -> Result<bool> {
+    let (Some(mut goes), Some(row)) = (goes_in(tx, id)?.and_then(|prompt| prompt.goes), run_in(tx, id)?) else { return Ok(false) };
+    here(tx, id, &mut goes)?;
+    // Nothing of an ended run is on its way any more: what isn't here is no part of it.
+    tx.execute(
+        "DELETE FROM outputs WHERE run = ?1 AND (name IN (?2, ?3) AND exported_rev IS NOT rev OR name = ?3 AND idx > ?4)",
+        params![id, FILM, LATENTS, goes.made.len() as i64],
+    )?;
+    let Some(result) = goes.result() else { return Ok(false) };
+    let had = row.outcome.unwrap_or_default();
+    let mut warnings = row.warnings;
+    // What was measured is the go that broke off, if one did: the next run isn't estimated by it.
+    let measurements = had.measurements.clone().filter(|_| goes.whole());
+    if !goes.whole() {
+        let said = why.filter(|why| why.code != "canceled").map(|why| format!(" It ended there: {}", why.message)).unwrap_or_default();
+        warnings.push(Warning { code: SHORT.into(), message: format!("{}{said}", goes.short()) });
+    }
+    let execution_ms = goes.made.last().map_or(0, |made| made.execution_ms);
+    let outcome = v1::Outcome { status: "succeeded".into(), reason: None, result: v1::Json::parse(result.to_string()).ok(), execution_ms, measurements, ..had };
+    tx.execute(
+        "UPDATE runs SET outcome = ?2, warnings = ?3 WHERE id = ?1",
+        params![
+            id,
+            seal_run(tx, id, &run_context(id, "outcome"), &serde_json::to_vec(&outcome).expect("serializes"))?,
+            seal_run_text(tx, id, &run_context(id, "warnings"), &serde_json::to_string(&warnings).expect("serializes"))?,
+        ],
+    )?;
+    Ok(true)
+}
+
 /// Settles the run: its outputs can no longer change, and its terminal event is the last.
-fn end(tx: &Transaction, id: &str, status: Status, mut reason: Option<Reason>) -> Result<Vec<Event>> {
-    if status == Status::Canceled && tx.query_row("SELECT cancel_requested = 2 FROM runs WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false) {
+/// A run of several goes has the film that is here as its result, and says how long that is if it isn't all of it.
+fn end(tx: &Transaction, id: &str, mut status: Status, mut reason: Option<Reason>) -> Result<Vec<Event>> {
+    if status == Status::Canceled && locking(tx, id)? {
         reason = Some(Reason { code: "canceled".into(), message: LOCKED.into(), ..Default::default() });
     }
     if tx.query_row("SELECT kind <> 'update' FROM runs WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(true) {
         LAST_ENDED_MS.fetch_max(now_ms(), Ordering::Relaxed);
+    }
+    if keep_goes(tx, id, reason.as_ref())? {
+        (status, reason) = (Status::Completed, None);
     }
     let ended = match status {
         Status::Completed => "completed",
@@ -3774,6 +4105,12 @@ fn run_name(conn: &Connection, row: &RunRow) -> String {
     key.map_or_else(|| row.number.to_string(), |key| api::calcifer::project::run_label(&key, row.number))
 }
 
+/// `path` by its names below `folder`, as every system writes them on the wire.
+fn file_in(folder: Option<&Path>, path: Option<&Path>) -> Option<String> {
+    let names: Vec<&str> = path?.strip_prefix(folder?).ok()?.iter().map(|name| name.to_str()).collect::<Option<_>>()?;
+    Some(names.join("/"))
+}
+
 fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     let mut statement = conn.prepare(&format!(
         "SELECT name, idx, rev, length, digest, media_type, label, done,
@@ -3782,6 +4119,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
          FROM outputs WHERE run = ?1 ORDER BY created_seq"
     ))?;
     let settled_ok = row.status == Some(Status::Completed);
+    let folder = row.project_root.as_deref().filter(|root| !crate::project::vault::encrypted(root));
     // Its outputs that stay on its machine, read once: STAYS read the run's row again for each output, through its outcome (cl-1010).
     let stays: Vec<String> = conn.query_row("SELECT stays FROM runs WHERE id = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional()?
         .and_then(|stays| serde_json::from_str(&stays).ok()).unwrap_or_default();
@@ -3806,7 +4144,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             (true, true) => ItemStatus::Completed,
             (true, false) => ItemStatus::Incomplete,
         };
-        let stays = stays.iter().any(|entry| entry == "*" || entry == &name);
+        // Of no use to a person, like what stays, though it comes here for the run's next go.
+        let stays = name == LATENTS || name == FILM || stays.iter().any(|entry| entry == "*" || entry == &name);
         let label = sql_text(r, 6, &output_context(row.id.as_str(), &name, index, rev, "label"))?;
         let export_error = sql_optional_text(r, 9, &output_context(row.id.as_str(), &name, index, rev, "export_error"))?;
         let sha256: Option<api::ids::Digest> = (status == ItemStatus::Completed && checkpoint.is_none())
@@ -3822,6 +4161,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             name,
             index,
             url,
+            file: file_in(folder, path.as_deref().filter(|_| checkpoint.is_none())),
             width: measured(12)?,
             height: measured(13)?,
             duration_ms: Some(if measured_ms > 0 { measured_ms } else { grown_us / 1000 }).filter(|ms| *ms > 0),
@@ -3851,15 +4191,14 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
         .and_then(|routed| open_text(&run_context(row.id.as_str(), "routed"), &routed).ok())
         .and_then(|plain| serde_json::from_str(&plain).ok());
     // Past its first attempt, why the one before stopped: a store or project.db not yet given the table has none (cl-1173).
-    let retry = (row.attempt > 1).then(|| Retry {
-        attempt: row.attempt,
+    // An empty one: the goes of a run of several, each an attempt of its own (`next_go`).
+    let why = (row.attempt > 1).then(|| conn.query_row("SELECT why FROM run_retries WHERE run = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional().ok().flatten());
+    let tried = || tries(row, goes_in(conn, row.id.as_str()).ok().flatten().as_ref());
+    let retry = why.filter(|why| why.as_deref() != Some("")).map(|why| (tried(), why)).map(|(attempt, why)| Retry {
+        attempt,
         replayed_reasoning: None,
-        attempts: ATTEMPTS.max(row.attempt),
-        why: (conn.query_row("SELECT why FROM run_retries WHERE run = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional())
-            .ok()
-            .flatten()
-            .and_then(|why| open_text(&run_context(row.id.as_str(), "retry"), &why).ok())
-            .unwrap_or_default(),
+        attempts: ATTEMPTS.max(attempt),
+        why: why.and_then(|why| open_text(&run_context(row.id.as_str(), "retry"), &why).ok()).unwrap_or_default(),
     });
     Ok(Run {
         retry,
@@ -3909,7 +4248,10 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             .as_ref()
             .and_then(|outcome| outcome.result.as_ref())
             .and_then(|result| serde_json::from_str(result.get()).ok()),
-        execution_ms: row.outcome.as_ref().map(|outcome| outcome.execution_ms).filter(|ms| *ms > 0),
+        execution_ms: row.outcome.as_ref().map(|outcome| {
+            let shot = outcome.result.as_ref().and_then(|result| api::calcifer::goes::Shot::of(&serde_json::from_str(result.get()).ok()?));
+            shot.map_or(outcome.execution_ms, |shot| shot.segments.iter().map(|part| part.execution_ms).sum())
+        }).filter(|ms| *ms > 0),
         memo: (row.outcome.as_ref())
             .filter(|outcome| !outcome.computation_digest.is_empty())
             .map(|outcome| Memo {
@@ -3929,7 +4271,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     })
 }
 
-fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
+/// How many GPUs the run that ended so had; none: none, or unknown.
+pub(crate) fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
     outcome.gpu_width.filter(|&w| w > 0).or_else(|| {
         let measured: serde_json::Value =
             serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;

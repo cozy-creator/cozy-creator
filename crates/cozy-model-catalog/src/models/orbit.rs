@@ -5,6 +5,7 @@ use cozy_plugin_spec::{
     PromptingSpec, RuntimeKind, SlotKind, SlotSpec, ToolRole, entrypoint_spec,
 };
 
+use crate::models::minimax_h3::H3Quality;
 use crate::shared::{RATIO_4_EXTRA_JSON, RETIRED_INSTRUCTIONS, VIDEO_WARNINGS_OPT_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -14,6 +15,8 @@ pub struct OrbitInput {
     pub prompt: PromptInput,
     #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
+    #[cozy(choice, default)]
+    pub quality: H3Quality,
     pub seed: Option<u64>,
 }
 

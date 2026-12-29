@@ -1,9 +1,9 @@
-//! Declarative `#[entrypoint]` package contract, `EntrypointPackage` (`Owner decision 2026-12-22`,
-//! `GEMINI-NEXT-9` §3.1, `GEMINI-NEXT-10` §4).
+//! Declarative `#[entrypoint]` package contract, [`TypedEntrypointPackage`] (`Owner decision
+//! 2026-12-22`, `cr-455`, `cr-499`).
 //!
-//! Model crates export pure `#[entrypoint]` functions + one static/constructed [`EntrypointPackage`]
-//! carrying catalog [`ModelSpec`], declarative slot mount instructions, and a pure preparation
-//! hook — ZERO store/OOM/scheduler boilerplate.
+//! Model crates export pure `#[entrypoint]` functions + one [`TypedEntrypointPackage`]
+//! carrying catalog [`ModelSpec`], declarative slot mount instructions, and pure typed preparation
+//! hooks — ZERO store/OOM/scheduler or raw request JSON boilerplate.
 
 #![forbid(unsafe_code)]
 
@@ -88,15 +88,15 @@ impl WarmSessionKeySpec {
                     .then_some(primary)
             })
             .or_else(|| weights.checkpoint("vae"));
-        let mut spec = Self::new().with_primary_sha(primary.id().sha256.clone());
+        let mut spec = Self::new().with_primary_sha(primary.base_sha256());
         if let Some(v) = vae {
-            spec = spec.with_vae_tag(v.id().sha256.clone());
+            spec = spec.with_vae_tag(v.base_sha256());
         }
         if let Some(te) = weights
             .checkpoint("text_encoder")
             .or_else(|| weights.checkpoint_by_leaf("text_encoder"))
         {
-            spec = spec.with_flag("text_encoder", te.id().sha256.clone());
+            spec = spec.with_flag("text_encoder", te.base_sha256());
         }
         Some(spec)
     }
@@ -110,7 +110,6 @@ pub struct CompanionSlotSpec {
     pub component_name: &'static str,
     pub fallback_slots: &'static [&'static str],
     pub unbound_leaves: &'static [&'static str],
-    pub include_in_warm_key: bool,
 }
 
 /// Host-side custom slot mount closure executed once per warm [`crate::HostAuthorSession`].
@@ -154,6 +153,43 @@ where
     })
 }
 
+/// Resolve `(checkpoint, component_name)` for a VAE slot (`vae_slot`, `"transformer"`, `dit_slot`,
+/// trying exact then leaf match in order) and enforce `cozytensors/2`.
+pub(crate) fn resolve_vae_checkpoint_component<'a>(
+    weights: &'a WeightSlots, vae_slot: &'a str, dit_slot: &str,
+) -> Result<(&'a Arc<tensorfs::store::Checkpoint>, &'a str)> {
+    let ckpt = [vae_slot, "transformer", dit_slot]
+        .into_iter()
+        .find_map(|s| weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s)))
+        .ok_or_else(|| ModelError::Weights(format!("missing required VAE checkpoint slot `{vae_slot}`")))?;
+    if !ckpt.header().is_v2() {
+        return Err(ModelError::Weights(tensorfs::format::V2_REQUIRED_ERROR.to_owned()));
+    }
+    let comp_name = if ckpt.header().component(vae_slot).is_some() {
+        vae_slot
+    } else {
+        weights.component_name(vae_slot).filter(|c| ckpt.header().component(c).is_some()).unwrap_or(vae_slot)
+    };
+    Ok((ckpt, comp_name))
+}
+
+/// Build a [`CustomSlotMountFn`] that resolves the VAE via [`resolve_vae_checkpoint_component`],
+/// mounts it with `mount`, and stores the serialized config JSON in `slot_configs[vae_slot]`.
+pub fn vae_slot_mount<C: serde::Serialize + 'static, F>(
+    vae_slot: &'static str, dit_slot: &'static str, mount: F,
+) -> CustomSlotMountFn
+where
+    F: Fn(&CheckpointWeightStore, &str, Arc<tensorfs::store::Checkpoint>, &str) -> Result<C> + Send + Sync + 'static,
+{
+    Arc::new(move |_engine, store, weights, slot_configs, _resources| {
+        let (ckpt, comp_name) = resolve_vae_checkpoint_component(weights, vae_slot, dit_slot)?;
+        let cfg = mount(store, vae_slot, Arc::clone(ckpt), comp_name)?;
+        let json = serde_json::to_value(&cfg).map_err(|e| ModelError::Weights(format!("serialize VAE config: {e}")))?;
+        slot_configs.insert(vae_slot.into(), json);
+        Ok(())
+    })
+}
+
 /// Declarative slot mount kind executed by the host inside [`crate::HostAuthorSession`].
 #[derive(Clone)]
 pub enum SlotMountKind {
@@ -181,7 +217,7 @@ pub enum SlotMountKind {
         extract_slot_config: Option<SlotConfigExtractFn>,
     },
     /// Mount a qualified native LLM text encoder (resolved through [`crate::LlmArchRegistry`])
-    /// from either TensorFS `.cozytensors` or standalone `.gguf` (+ sibling `mmproj*.gguf`).
+    /// from a TensorFS `cozytensors/2` checkpoint.
     /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_for_depth`).
     /// When no native TE is present and `fallback_template` is set, configures the fallback
     /// `InvocationEnv::text_encoder()` bridge template cleanly.
@@ -192,7 +228,8 @@ pub enum SlotMountKind {
     /// Model-specific declarative mount executed once when opening a warm session.
     /// Mounts checkpoint weights into the single unified [`CheckpointWeightStore`], records
     /// immutable slot configs for `req.config(slot)`, and optionally populates typed host
-    /// resources accessible via `req.host_resource::<T>(key)`.
+    /// resources accessible via `req.host_resource::<T>(key)`. It's done again only when the slot's own checkpoint changes, so
+    /// whatever else it reads belongs into the plan's `warm_key`.
     Custom { mount: CustomSlotMountFn },
     /// Mount a full generative native LLM / VLM checkpoint (resolved through
     /// [`crate::LlmArchRegistry`]) with LM head, vision tower, tokenizer, optional checkpoint
@@ -215,6 +252,96 @@ pub struct EntrypointSlotMount {
     /// Whether missing this slot is fatal (`true`) or cleanly skipped (`false`).
     pub required: bool,
     pub kind: SlotMountKind,
+}
+
+impl EntrypointSlotMount {
+    /// Declarative builder for a required `cozytensors/2` [`SlotMountKind::CheckpointComponent`]
+    /// slot matching `expected_arch` (defaults `weight_slot = slot_name`,
+    /// `preferred_components = [slot_name]`, `allow_fallback_component = false`).
+    pub fn checkpoint_component(slot: impl Into<String>, expected_arch: &'static str) -> Self {
+        let slot = slot.into();
+        Self {
+            slot_name: slot.clone(),
+            weight_slot: slot.clone(),
+            fallback_weight_slots: Vec::new(),
+            required: true,
+            kind: SlotMountKind::CheckpointComponent {
+                preferred_components: vec![slot],
+                expected_arch: Some(expected_arch),
+                allow_fallback_component: false,
+                align_dense_float_to: None,
+                key_filter: None,
+                validate_config_json: None,
+                extract_slot_config: None,
+            },
+        }
+    }
+
+    pub fn with_weight_slot(mut self, weight_slot: impl Into<String>) -> Self {
+        self.weight_slot = weight_slot.into();
+        self
+    }
+
+    pub fn with_fallbacks(mut self, fallbacks: &[&str]) -> Self {
+        self.fallback_weight_slots = fallbacks.iter().map(|&s| s.to_owned()).collect();
+        self
+    }
+
+    pub fn with_align_dense_float(mut self, rule: fn(&str) -> strassen::prelude::DType) -> Self {
+        if let SlotMountKind::CheckpointComponent {
+            align_dense_float_to,
+            ..
+        } = &mut self.kind
+        {
+            *align_dense_float_to = Some(rule);
+        }
+        self
+    }
+
+    pub fn with_key_filter(mut self, filter: fn(&str) -> bool) -> Self {
+        if let SlotMountKind::CheckpointComponent { key_filter, .. } = &mut self.kind {
+            *key_filter = Some(filter);
+        }
+        self
+    }
+
+    pub fn with_config_extractor<C, E>(
+        mut self,
+        extract: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
+    ) -> Self
+    where
+        C: serde::Serialize + 'static,
+        E: std::fmt::Display + 'static,
+    {
+        if let SlotMountKind::CheckpointComponent {
+            extract_slot_config,
+            ..
+        } = &mut self.kind
+        {
+            *extract_slot_config = Some(slot_config_extractor(extract));
+        }
+        self
+    }
+
+    /// The checkpoint bound to its weight slot, or to the first fallback that has one.
+    pub(crate) fn bound_checkpoint<'a>(&self, weights: &'a WeightSlots) -> Option<&'a Arc<tensorfs::store::Checkpoint>> {
+        std::iter::once(&self.weight_slot)
+            .chain(&self.fallback_weight_slots)
+            .find_map(|s| weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s)))
+    }
+
+    /// What it's mounted from with these `weights`, `None` if they have nothing for it.
+    pub(crate) fn source(&self, weights: &WeightSlots) -> Result<Option<String>> {
+        Ok(match &self.kind {
+            SlotMountKind::CheckpointComponent { .. } => resolve_checkpoint_component_slot(weights, self)?
+                .map(|(ck, component)| format!("{}:{component}", ck.base_sha256())),
+            SlotMountKind::NativeTextEncoder { .. } => self
+                .bound_checkpoint(weights)
+                .or_else(|| weights.checkpoints().map(|(_, ck)| ck).find(|ck| ck.header().component("text_encoder").is_some()))
+                .map(|ck| ck.base_sha256().to_owned()),
+            SlotMountKind::Custom { .. } | SlotMountKind::NativeLlm => self.bound_checkpoint(weights).map(|ck| ck.base_sha256().to_owned()),
+        })
+    }
 }
 
 /// Declarative mount plan executed once per warm [`crate::HostAuthorSession`] by the host.
@@ -326,7 +453,7 @@ impl EntrypointMountPlan {
         let mut first_sha: Option<String> = None;
         for slot in &self.slots {
             if let Ok(Some((ck, comp_name))) = resolve_checkpoint_component_slot(weights, slot) {
-                let sha = ck.id().sha256.clone();
+                let sha = ck.base_sha256().to_owned();
                 if first_sha.is_none() {
                     first_sha = Some(sha.clone());
                 }
@@ -470,7 +597,7 @@ pub(crate) fn resolve_checkpoint_component_slot(
     Ok(Some((Arc::clone(ck), comp_name)))
 }
 
-/// Request-scoped custom adapter bundle resolved by [`EntrypointPackage::resolve_request_adapters`]
+/// Request-scoped custom adapter bundle resolved by [`TypedEntrypointPackage::resolve_request_adapters`]
 /// (e.g. MiniMax-H3 PDD-8 Turbo, Plate, ORB360, or Regenerate-2K overlays + companion tables).
 pub struct ResolvedRequestAdapters {
     /// Deterministic fingerprint of this adapter configuration (reused across warm requests so
@@ -483,16 +610,42 @@ pub struct ResolvedRequestAdapters {
     pub resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 }
 
-/// Optional per-request custom adapter resolver hook on [`EntrypointPackage`].
+/// Optional per-request custom adapter resolver hook on [`TypedEntrypointPackage`].
 ///
-/// Receives `prev_fingerprint`: when the requested adapter stack matches `prev_fingerprint`,
-/// returns `Ok(None)` so warm sessions skip re-parsing safetensors and reuse already-baked GPU
-/// weights + cached resources with zero overhead!
+/// Asks [`HeldAdapters::serve`] with its fingerprint before it reads anything, and returns `Ok(None)` if they do: the warm
+/// session keeps them, merged as they are.
 pub type ResolveRequestAdaptersFn = fn(
     hints: &EntrypointPrepareHints,
     weights: &WeightSlots,
-    prev_fingerprint: Option<&[String]>,
+    held: &mut HeldAdapters<'_>,
 ) -> Result<Option<ResolvedRequestAdapters>>;
+
+/// The adapters a warm session holds from its last request.
+pub struct HeldAdapters<'a> {
+    fingerprint: Option<Vec<String>>,
+    drop: &'a mut dyn FnMut(),
+}
+
+impl<'a> HeldAdapters<'a> {
+    pub fn new(fingerprint: Option<Vec<String>>, drop: &'a mut dyn FnMut()) -> Self {
+        Self { fingerprint, drop }
+    }
+
+    /// Whether they are what `fingerprint` asks for. If not, they go now, so that the next ones aren't read into RAM beside them.
+    pub fn serve(&mut self, fingerprint: &[String]) -> bool {
+        let same = self.fingerprint.as_deref() == Some(fingerprint);
+        if !same {
+            self.let_go();
+        }
+        same
+    }
+
+    pub fn let_go(&mut self) {
+        if self.fingerprint.take().is_some() {
+            (self.drop)();
+        }
+    }
+}
 
 /// Staged input media file to register into `ArtifactStore` before invoking `#[entrypoint]`.
 #[derive(Debug, Clone)]
@@ -509,8 +662,8 @@ impl StagedMediaRegistration {
         artifact_id: impl Into<String>,
         media: &cozy_plugin_spec::StagedMedia,
     ) -> Result<(Self, String)> {
-        let path = crate::media::staged_image_path(media)?.to_path_buf();
-        let digest = crate::media::staged_media_digest(media);
+        let path = crate::staged_media::staged_image_path(media)?.to_path_buf();
+        let digest = crate::staged_media::staged_media_digest(media);
         let media_type = media
             .resolved()
             .map(|r| r.media_type.as_str())
@@ -541,12 +694,13 @@ pub struct StagedVideoRegistration {
     pub video_end: Option<f64>,
 }
 
-/// Pure prepared hints returned by [`EntrypointPackage::prepare`] (both during `PrepareRequest`
-/// with `staged = None` and once staged files arrive on `Invoke` with `staged = Some(...)`).
+/// Pure prepared hints returned by [`TypedEntrypointPackage`] prepare callbacks (both during
+/// `PrepareRequest` with `staged = None` and once staged files arrive on `Invoke` with
+/// `staged = Some(...)`).
 #[derive(Debug, Clone)]
 pub struct EntrypointPrepareHints {
-    /// Optional target package ID when one `EntrypointPackage` serves companion specs (e.g.
-    /// `_/qwen3.5` + `_/qwen3`). Defaults to `pkg.spec().id` when `None`.
+    /// Optional target package ID when one [`TypedEntrypointPackage`] serves companion specs (e.g.
+    /// `_/minimax-h3` + `_/orbit`). Defaults to `pkg.spec().id` when `None`.
     pub target_package: Option<&'static str>,
     /// Canonical `#[entrypoint]` name to dispatch via [`OperationRegistry`].
     pub canonical_entrypoint: String,
@@ -671,7 +825,7 @@ impl EntrypointPrepareHints {
         if !is_staged {
             return Ok((None, String::new()));
         }
-        let dims = crate::media::probe_staged_image_dims(media);
+        let dims = crate::staged_media::probe_staged_image_dims(media);
         let (reg, digest) = StagedMediaRegistration::from_staged_image(artifact_id, media)?;
         if !digest.is_empty() {
             self.staged_media_digests
@@ -774,109 +928,6 @@ pub struct ImageDitPrepareSummary {
     pub staged_media: Vec<StagedMediaRegistration>,
     pub staged_media_digests: BTreeMap<String, String>,
     pub bound_references: Vec<BoundReferenceRecord>,
-}
-
-/// Declarative Strassen `#[entrypoint]` package descriptor registered directly with `cozy-runtime`.
-pub struct EntrypointPackage {
-    pub spec: &'static ModelSpec,
-    pub companion_specs: &'static [&'static ModelSpec],
-    pub companion_slots: &'static [CompanionSlotSpec],
-    pub entrypoints: &'static [&'static OperationRegistration],
-    pub workload: Option<ModelWorkload>,
-    pub resolve_alias:
-        Option<fn(application: &str, entrypoint: &str, payload: &Value) -> Option<&'static str>>,
-    pub wire_fields: Option<fn(entrypoint: &str) -> Option<&'static [InputFieldSpec]>>,
-    pub prepare: fn(
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-        staged: Option<&StagedInputs>,
-    ) -> Result<EntrypointPrepareHints>,
-    pub mount_plan: Option<fn(&WeightSlots, &EntrypointPrepareHints) -> Result<EntrypointMountPlan>>,
-    pub validate_before_load: Option<fn(&EntrypointPrepareHints, &WeightSlots) -> Result<()>>,
-    pub is_excluded_adapter_slot: Option<fn(&str) -> bool>,
-    pub resolve_request_adapters: Option<ResolveRequestAdaptersFn>,
-}
-
-impl EntrypointPackage {
-    #[inline]
-    pub fn spec(&self) -> &'static ModelSpec {
-        self.spec
-    }
-
-    #[inline]
-    pub fn parallel_degrees(&self) -> &'static [usize] {
-        self.spec.parallel_degrees
-    }
-
-    pub fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
-        if let Some(f) = self.wire_fields {
-            return f(entrypoint);
-        }
-        self.spec.entrypoint(entrypoint).map(|ep| ep.fields)
-    }
-
-    pub fn resolve_entrypoint_alias(
-        &self,
-        application: &str,
-        entrypoint: &str,
-        payload: &Value,
-    ) -> Option<&'static str> {
-        self.resolve_alias.and_then(|f| f(application, entrypoint, payload))
-    }
-
-    pub fn is_excluded_adapter_slot(&self, slot_name: &str) -> bool {
-        self.is_excluded_adapter_slot
-            .is_some_and(|f| f(slot_name))
-    }
-
-    pub fn find_registration(&self, entrypoint: &str) -> Option<&'static OperationRegistration> {
-        self.entrypoints
-            .iter()
-            .copied()
-            .find(|reg| reg.name == entrypoint)
-    }
-
-    pub fn build_registry(&self) -> Result<OperationRegistry> {
-        let mut reg = OperationRegistry::new();
-        for &entry in self.entrypoints {
-            reg.register(entry)
-                .map_err(|e| ModelError::Execution(format!("register {}: {e}", entry.name)))?;
-        }
-        Ok(reg)
-    }
-
-    pub fn prepare_invocation(
-        &self,
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-        staged: Option<&StagedInputs>,
-    ) -> Result<EntrypointPrepareHints> {
-        (self.prepare)(entrypoint, payload, meta, staged)
-    }
-
-    pub fn build_mount_plan(
-        &self,
-        weights: &WeightSlots,
-        hints: &EntrypointPrepareHints,
-    ) -> Result<Option<EntrypointMountPlan>> {
-        match self.mount_plan {
-            Some(f) => f(weights, hints).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    pub fn validate_before_load(
-        &self,
-        hints: &EntrypointPrepareHints,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        if let Some(f) = self.validate_before_load {
-            f(hints, weights)?;
-        }
-        Ok(())
-    }
 }
 
 /// Type-erased pure-Rust prepare callback bound to one `#[entrypoint]` operation (`cr-455`).
@@ -1044,6 +1095,31 @@ impl TypedEntrypointPackage {
     #[inline]
     pub fn spec(&self) -> &'static ModelSpec {
         self.spec
+    }
+
+    #[inline]
+    pub fn companion_specs(&self) -> &'static [&'static ModelSpec] {
+        self.companion_specs
+    }
+
+    #[inline]
+    pub fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
+        self.companion_slots
+    }
+
+    #[inline]
+    pub fn entrypoints(&self) -> &[&'static OperationRegistration] {
+        &self.entrypoints
+    }
+
+    #[inline]
+    pub fn workload(&self) -> Option<ModelWorkload> {
+        self.workload
+    }
+
+    #[inline]
+    pub fn resolve_request_adapters(&self) -> Option<ResolveRequestAdaptersFn> {
+        self.resolve_request_adapters
     }
 
     #[inline]
@@ -1243,183 +1319,62 @@ impl TypedEntrypointPackage {
     }
 }
 
-/// Unified runtime registration handle bridging [`TypedEntrypointPackage`] (canonical `cr-455`
-/// zero-JSON path) and legacy raw [`EntrypointPackage`] (retained temporarily ONLY for
-/// `minimax-h3` until Track C converts it).
-pub enum RegisteredPackage {
-    Typed(TypedEntrypointPackage),
-    LegacyRaw(EntrypointPackage),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl From<TypedEntrypointPackage> for RegisteredPackage {
-    fn from(pkg: TypedEntrypointPackage) -> Self {
-        Self::Typed(pkg)
+    fn make_ckpt(store: &tensorfs::store::Store, tag: u8, comp_name: &str, v2: bool) -> Arc<tensorfs::store::Checkpoint> {
+        use tensorfs::format::*;
+        let obj = store.put_bytes(&vec![tag; SLAB_ALIGN as usize]).unwrap();
+        let aligned_bytes = obj.length;
+        let comp = Component {
+            name: comp_name.into(),
+            class: ClassRef::new("test", "1", comp_name),
+            tensors: vec![Tensor { key: "w".into(), dtype: Dtype::BF16, shape: vec![1], body: Body::Data(Location { chunk: 0, offset: 0, length: 2 }) }],
+            ..Default::default()
+        };
+        let header = if v2 {
+            Header::new_v2(vec![obj], None, vec![ComponentV2 {
+                component: comp,
+                arch: "cozy.test.vae/1".into(),
+                groups: BTreeMap::from([(GROUP_PINNED_SHARED, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes })]),
+                tensor_groups: vec![GROUP_PINNED_SHARED],
+            }], Metadata::new()).unwrap()
+        } else {
+            Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap()
+        };
+        let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
     }
-}
 
-impl From<EntrypointPackage> for RegisteredPackage {
-    fn from(pkg: EntrypointPackage) -> Self {
-        Self::LegacyRaw(pkg)
-    }
-}
+    #[test]
+    fn resolve_vae_checkpoint_component_preserves_fallback_order_and_refuses_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
+        assert!(resolve_vae_checkpoint_component(&WeightSlots::new(), "vae", "model").is_err());
 
-impl RegisteredPackage {
-    #[inline]
-    pub fn spec(&self) -> &'static ModelSpec {
-        match self {
-            Self::Typed(p) => p.spec(),
-            Self::LegacyRaw(p) => p.spec(),
+        let mut w_v1 = WeightSlots::new();
+        w_v1.insert_checkpoint("vae", make_ckpt(&store, 1, "vae", false), None);
+        assert!(resolve_vae_checkpoint_component(&w_v1, "vae", "model").unwrap_err().to_string().contains(tensorfs::format::V2_REQUIRED_ERROR));
+
+        let mut w = WeightSlots::new();
+        for (idx, (slot, comp, hint)) in [
+            ("gen.models.model", "vae", None),
+            ("model", "vae", None),
+            ("gen.models.transformer", "vae", None),
+            ("transformer", "vae", None),
+            ("gen.models.vae", "vae", None),
+            ("vae", "custom_vae", Some("custom_vae")),
+        ].into_iter().enumerate() {
+            let ck = make_ckpt(&store, idx as u8 + 2, comp, true);
+            w.insert_checkpoint(slot, Arc::clone(&ck), hint.map(str::to_owned));
+            let (got_ck, got_comp) = resolve_vae_checkpoint_component(&w, "vae", "model").unwrap();
+            assert_eq!((got_ck.id().sha256.as_str(), got_comp), (ck.id().sha256.as_str(), comp));
         }
-    }
 
-    #[inline]
-    pub fn companion_specs(&self) -> &'static [&'static ModelSpec] {
-        match self {
-            Self::Typed(p) => p.companion_specs,
-            Self::LegacyRaw(p) => p.companion_specs,
-        }
-    }
-
-    #[inline]
-    pub fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
-        match self {
-            Self::Typed(p) => p.companion_slots,
-            Self::LegacyRaw(p) => p.companion_slots,
-        }
-    }
-
-    #[inline]
-    pub fn entrypoints(&self) -> &[&'static OperationRegistration] {
-        match self {
-            Self::Typed(p) => &p.entrypoints,
-            Self::LegacyRaw(p) => p.entrypoints,
-        }
-    }
-
-    #[inline]
-    pub fn workload(&self) -> Option<ModelWorkload> {
-        match self {
-            Self::Typed(p) => p.workload,
-            Self::LegacyRaw(p) => p.workload,
-        }
-    }
-
-    #[inline]
-    pub fn parallel_degrees(&self) -> &'static [usize] {
-        self.spec().parallel_degrees
-    }
-
-    #[inline]
-    pub fn is_weightless(&self) -> bool {
-        match self {
-            Self::Typed(p) => p.is_weightless(),
-            Self::LegacyRaw(p) => p.mount_plan.is_none(),
-        }
-    }
-
-    pub fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
-        match self {
-            Self::Typed(p) => p.wire_fields_for_entrypoint(entrypoint),
-            Self::LegacyRaw(p) => p.wire_fields_for_entrypoint(entrypoint),
-        }
-    }
-
-    pub fn resolve_entrypoint_alias(
-        &self,
-        application: &str,
-        entrypoint: &str,
-        payload: &Value,
-    ) -> Option<&'static str> {
-        match self {
-            Self::Typed(p) => p.resolve_entrypoint_alias(application, entrypoint, payload),
-            Self::LegacyRaw(p) => p.resolve_entrypoint_alias(application, entrypoint, payload),
-        }
-    }
-
-    pub fn is_excluded_adapter_slot(&self, slot_name: &str) -> bool {
-        match self {
-            Self::Typed(p) => p.is_excluded_adapter_slot(slot_name),
-            Self::LegacyRaw(p) => p.is_excluded_adapter_slot(slot_name),
-        }
-    }
-
-    pub fn find_registration(&self, entrypoint: &str) -> Option<&'static OperationRegistration> {
-        match self {
-            Self::Typed(p) => p.find_registration(entrypoint),
-            Self::LegacyRaw(p) => p.find_registration(entrypoint),
-        }
-    }
-
-    pub fn resolve_request_adapters(&self) -> Option<ResolveRequestAdaptersFn> {
-        match self {
-            Self::Typed(p) => p.resolve_request_adapters,
-            Self::LegacyRaw(p) => p.resolve_request_adapters,
-        }
-    }
-
-    pub fn begin_prepare(
-        &self,
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-    ) -> Result<(Option<PreparedBoundaryState>, EntrypointPrepareHints)> {
-        match self {
-            Self::Typed(p) => {
-                let (state, hints) = p.begin_prepare(entrypoint, payload, meta)?;
-                Ok((Some(state), hints))
-            }
-            Self::LegacyRaw(p) => {
-                let hints = p.prepare_invocation(entrypoint, payload, meta, None)?;
-                Ok((None, hints))
-            }
-        }
-    }
-
-    pub fn resolve_staged_prepare(
-        &self,
-        state: &mut PreparedBoundaryState,
-        staged: &StagedInputs,
-    ) -> Result<EntrypointPrepareHints> {
-        match self {
-            Self::Typed(p) => p.resolve_staged_prepare(state, staged),
-            Self::LegacyRaw(_) => Err(ModelError::Execution(
-                "resolve_staged_prepare called on legacy raw package".into(),
-            )),
-        }
-    }
-
-    pub fn prepare_invocation(
-        &self,
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-        staged: Option<&StagedInputs>,
-    ) -> Result<EntrypointPrepareHints> {
-        match self {
-            Self::Typed(p) => p.prepare_invocation(entrypoint, payload, meta, staged),
-            Self::LegacyRaw(p) => p.prepare_invocation(entrypoint, payload, meta, staged),
-        }
-    }
-
-    pub fn build_mount_plan(
-        &self,
-        weights: &WeightSlots,
-        hints: &EntrypointPrepareHints,
-    ) -> Result<Option<EntrypointMountPlan>> {
-        match self {
-            Self::Typed(p) => p.build_mount_plan(weights, hints),
-            Self::LegacyRaw(p) => p.build_mount_plan(weights, hints),
-        }
-    }
-
-    pub fn validate_before_load(
-        &self,
-        hints: &EntrypointPrepareHints,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        match self {
-            Self::Typed(p) => p.validate_before_load(hints, weights),
-            Self::LegacyRaw(p) => p.validate_before_load(hints, weights),
-        }
+        let mount_fn = vae_slot_mount("vae", "model", |_st, slot, _ck, comp| Ok(serde_json::json!({ "slot": slot, "comp": comp })));
+        let (mut slot_configs, mut resources) = (BTreeMap::new(), BTreeMap::new());
+        mount_fn(&Engine::cpu(strassen::SmArch::Sm89), &CheckpointWeightStore::new(), &w, &mut slot_configs, &mut resources).unwrap();
+        assert_eq!(slot_configs["vae"], serde_json::json!({ "slot": "vae", "comp": "custom_vae" }));
     }
 }

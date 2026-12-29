@@ -54,6 +54,9 @@ pub(crate) enum LinkError {
     /// Another program has a file open that the machine needs, said in the machine's words. Ask again.
     #[error("{0}")]
     Held(String),
+    /// Its disk, or that of the run's project, has no room for what it was sent, said in its words. Ask again: there may be soon.
+    #[error("{0}")]
+    Full(String),
     /// It answered with an internal failure of its own: its bug, not its being busy.
     #[error("{code}: {message}")]
     Broken { code: String, message: String },
@@ -82,6 +85,7 @@ impl From<Error> for LinkError {
                 LinkError::Broken { code: error.code, message: error.message }
             }
             Error::Refused { error, .. } if error.code == "file_held" => LinkError::Held(error.into_message()),
+            Error::Refused { error, .. } if error.code == "machine_disk_full" => LinkError::Full(error.into_message()),
             Error::Refused { error, .. } => {
                 LinkError::Unanswered(format!("{}: {}", error.code, error.message))
             }
@@ -163,6 +167,10 @@ impl Link {
         self.machine.close_private().await.map_err(LinkError::from)
     }
 
+    pub(crate) async fn clear_private(&self, since_ms: i64, gone: Vec<String>) -> Result<bool, LinkError> {
+        self.machine.clear_private(since_ms, gone).await.map_err(LinkError::from)
+    }
+
     /// Gives the output `digest` a second name, `dest`, where its machine can (`ComputeMachine::link_output`).
     pub(crate) async fn link_output(&self, target: &OutputAt, digest: &str, dest: &std::path::Path) -> bool {
         self.machine.link_output(target, digest, dest).await.unwrap_or(false)
@@ -178,7 +186,7 @@ impl Link {
         range: (u64, u64),
         rev: u64,
     ) -> Result<Output, Error> {
-        self.machine.read_output(lane, fresh, target, range, rev).await
+        self.machine.read_output(lane, fresh, target, range, rev % ::api::calcifer::goes::REVISIONS).await
     }
 
     /// Sends `runs` as one admission (`POST /v1/runs/batch`; one run is a batch of one), with `objects` they read: each one's
@@ -388,9 +396,4 @@ impl Link {
             .write_object(digest, length, path, held, options, &mut progress)
             .await
     }
-}
-
-/// The TLS leaf (DER) the machine at `address` presents, whatever it is.
-pub(crate) async fn presented_leaf(address: &str) -> Result<Vec<u8>, LinkError> {
-    Ok(crate::machine_client::presented_leaf(address).await?)
 }

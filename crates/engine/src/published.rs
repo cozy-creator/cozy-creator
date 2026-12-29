@@ -8,6 +8,7 @@ use crate::{
     hub::{self, Catalog},
     journal::{Installation, Preparation},
     objects::Refused,
+    plans,
     service::Service,
 };
 use base64::Engine as _;
@@ -210,6 +211,8 @@ pub(crate) struct Job {
     pub(crate) within: Mutex<Option<crate::activity::Waiting>>,
     /// Its run's place in this machine's install and download lines (`origin::priority`).
     pub(crate) order: u64,
+    /// Makes room for a model that comes for its run from elsewhere, or for an adapter, if it may come (`Service::room_for`).
+    pub(crate) imports: Option<Box<dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync>>,
     /// The checkpoints its resolutions landed, open until its preparation's plan holds them (`Prepared::held`).
     pub(crate) held: Mutex<Vec<tensorfs::store::Checkpoint>>,
 }
@@ -315,17 +318,22 @@ fn canceled() -> Failure {
 /// A lookup the network could not answer for now: no name resolution, a link refused, reset or
 /// silent, the Hub's 5xx. A definite answer (absent, private, refused, malformed) is never this.
 pub(crate) const UNREACHABLE: &str = "hub_unreachable";
+/// On a person's own computer, a model that isn't here and [`UNREACHABLE`]: an answer, not waited on. A slot the call may never read
+/// stays unbound for it, until the next plan.
+pub(crate) const NEEDS_CONNECTION: &str = "model_needs_connection";
+/// A model of a run that came without a sign-in isn't here ([`hub::Local::Signs`]): the run waits for one.
+pub(crate) const NEEDS_SIGN_IN: &str = "model_needs_sign_in";
 
 /// `prepare` asked again while the network leaves it unanswered ([`UNREACHABLE`]), by the one retry rule
 /// (`tensorfs::fetch::Backoff`): its cancel ends the wait, and the run watchs each attempt and why. Nothing has executed, so
 /// asking again re-executes nothing, and what an earlier ask resolved is held. A hint (no run to
-/// stop) is asked once.
-pub(crate) fn patiently<T>(engine: &crate::execution::Engine, job: &Job, mut prepare: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
+/// stop) is asked once, and so is one that no connection came about for, `offline`: what's missing then is said at once.
+pub(crate) fn patiently<T>(engine: &crate::execution::Engine, job: &Job, offline: impl Fn() -> bool, mut prepare: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
     let Some(stop) = &job.stop else { return prepare() };
     let mut backoff = tensorfs::fetch::Backoff::call();
     loop {
         let why = match prepare() {
-            Err((UNREACHABLE, why)) => why,
+            Err((UNREACHABLE, why)) if !offline() => why,
             answered => return answered,
         };
         let Some((wait, said)) = backoff.again(&format!("can't connect: {why}"), false, None) else {
@@ -396,7 +404,7 @@ struct Answer {
 impl Answer {
     fn ask(machine: &Machine, source: &hub::Source, named: &Named, hardware: &Hardware) -> Result<Self, Failure> {
         let r = origin::resolve(machine, source, &named.model, &named.release, &named.lane, hardware)
-            .map_err(|e| unsigned(source, refused("model_resolution_failed", e.clone()), &e))?;
+            .map_err(|e| not_there(source, named, e))?;
         Ok(Self { release: r.release, lane: r.lane, checkpoint: r.checkpoint, header: r.header, reasons: r.reasons, hardware: hardware.clone() })
     }
     /// Free VRAM would pick another lane now: it lowered this one and more is free, or this one no longer fits.
@@ -469,6 +477,7 @@ impl Publisher {
             order: request.order,
             caller: service.engine.run_name(&run),
             installs: installs_of(&service.engine, &run),
+            imports: Some(self.imports(service, &run)),
             waiting: (!run.is_empty()).then(|| {
                 Box::new(move |reason| {
                     if let Err(error) = engine.waiting(&run, reason) {
@@ -480,8 +489,8 @@ impl Publisher {
             ..Default::default()
         };
         // A disk that can't hold it says what fills it and what would.
-        let mut prepared = patiently(&service.engine, &job, || self.work(service, actor, request, &job)).map_err(|(code, why)| match code {
-            "machine_disk_full" => (code, crate::reclaim::advised(&why, self.store.root(), 0)),
+        let mut prepared = patiently(&service.engine, &job, || request.source.as_ref().is_some_and(|source| self.offline(source)), || self.work(service, actor, request, &job)).map_err(|(code, why)| match code {
+            "machine_disk_full" => (code, crate::reclaim::advised(&why, &self.store, 0)),
             _ => (code, why),
         })?;
         // Its plan's checkpoints held before what its resolutions landed lets go.
@@ -500,6 +509,7 @@ impl Publisher {
         (path, slot): (&str, &Value),
         choice: &stored::ModelChoice,
         providers: &Providers,
+        kept: (&crate::execution::Engine, &str, bool),
         job: &Job,
     ) -> Result<ModelGrant, Failure> {
         if !choice.model.is_empty() || choice.manifest.is_some() {
@@ -509,7 +519,8 @@ impl Publisher {
             ));
         }
         let import = crate::activity::Import::new(&choice.source, job.caller.sent_as());
-        let made = self.make(ModelSource::Named(&choice.source), choice, providers, Some(&Loads::of(slot, &choice.components)), job.ends(&self.machine), &|stage, moved, total| {
+        let only_held = crate::ahead::only_held(&self.store, job.caller.sent_as());
+        let made = self.make(ModelSource::Named(&choice.source), choice, providers, kept, Some(&Loads::of(slot, &choice.components)), only_held, job.imports.as_deref(), job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -599,23 +610,42 @@ impl Publisher {
         &self.machine
     }
 
+    /// Whatever is here of `models`, by any release and lane, stays until `job`'s plan holds what it reads.
+    fn hold_all(&self, models: impl Iterator<Item = String>, job: &Job) {
+        let here = models.filter(|name| !name.is_empty()).filter_map(|name| self.store.get_ref(&name).ok().flatten());
+        let held: Vec<_> = here.flat_map(|model| model.releases.into_iter().flat_map(|release| release.lanes.into_values()).chain(model.checkpoints)).filter_map(|tree| storage::checkpoint(&self.store, &tree.id()).ok()).collect();
+        job.held.lock().unwrap().extend(held);
+    }
+
+    /// `Job::imports` of run `run`.
+    fn imports(&self, service: &Arc<Service>, run: &str) -> Box<dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync> {
+        let (store, service, run) = (self.store.clone(), service.clone(), run.to_owned());
+        // A rental's store makes room for each of its files as it comes.
+        Box::new(move |coming| if store.models_leave() > 0 { service.room_for(&run, coming) } else { Ok(()) })
+    }
+
     /// A provider source or a written file made into a local model (`make_source`), as a run's refusal.
     pub(crate) fn make_source(
         &self,
         source: ModelSource<'_>,
         choice: &stored::ModelChoice,
         providers: &Providers,
+        engine: &crate::execution::Engine,
         stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
-        self.make(source, choice, providers, None, stop, progress)
+        self.make(source, choice, providers, (engine, "", false), None, false, None, stop, progress)
             .map_err(|(code, message)| Refused { code, message, locked: None })
     }
 
     /// A provider source or a written file made into a local model as `choice` asks (`make_source`), one maker per source; `to_run`: for a
-    /// run's slot, so one that can't run is refused before its weights are downloaded.
+    /// run's slot, so one that can't run is refused before its weights are downloaded. `only_held`: one that isn't here yet isn't made.
+    /// `kept`: for which caller, and whether what a provider's source was made into before serves without asking its site, as it does a run
+    /// of this computer's owner: a revision that moved comes with the next install. That's kept with the model, for every project. What an
+    /// encrypted project asked for stays in its own records.
+    #[allow(clippy::too_many_arguments)]
     fn make(&self, source: ModelSource<'_>, choice: &stored::ModelChoice, providers: &Providers,
-        to_run: Option<&Loads>, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
+        (engine, caller, serves): (&crate::execution::Engine, &str, bool), to_run: Option<&Loads>, only_held: bool, imports: Option<&(dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync)>, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
         let (source, written) = match source {
@@ -630,7 +660,28 @@ impl Publisher {
         let mut sorted = choice.profiles.clone();
         sorted.sort();
         let key = json!([source, sorted, choice.trained_on, choice.archs]).to_string();
-        self.making.at(&key, || make_source(&self.store, (source, written), choice, providers, to_run, stop, progress))
+        self.making.at(&key, || {
+            let asked = sha256::hex_digest(format!("source-v1 {key}").as_bytes());
+            let encrypted = crate::sealed_vault::in_project() || crate::private_io::current().is_some_and(|project| !project.ordinary);
+            if serves {
+                let own = if encrypted { engine.named(caller, &asked).map_err(io_failure)?.map(|(model, _)| model) } else { None };
+                let model = own.map_or_else(|| crate::held_models::asked_for(&self.store, &asked), |own| Ok(Some(own))).map_err(io_failure)?;
+                let held = model.map(|model| storage::local(&self.store, &model).map(|local| (model, local))).transpose().map_err(io_failure)?;
+                if let Some((model, Some(local))) = held {
+                    if crate::access::whole(&self.store, &local.header.id(), &[]) {
+                        return Ok(made(&self.store, model, local.header, choice, source.to_owned(), vec![]));
+                    }
+                }
+            }
+            let made = make_source(&self.store, (source, written), choice, providers, to_run, only_held, imports, stop, progress)?;
+            if written.is_none() {
+                match encrypted {
+                    true => engine.keep_named(caller, &asked, made.model.clone()),
+                    false => crate::held_models::keep_asked(&self.store, &made.model, &asked),
+                }.map_err(io_failure)?;
+            }
+            Ok(made)
+        })
     }
 
     /// `named` from its Hub into the store, its ref recording the pull: its tree and header (now: a
@@ -642,7 +693,7 @@ impl Publisher {
     /// resolved it; else one of its commit's components, or its structure).
     #[allow(clippy::too_many_arguments)]
     fn pull(&self, source: &hub::Source, named: &Named, granted: Option<origin::Remote>, components: Option<&[String]>, order: u64, stop: Option<&Stop>,
-        room: Option<&dyn Fn(u64) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
+        room: Option<&dyn Fn(crate::reclaim::Coming) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
         let _inventory = crate::held_models::ModelChange;
         let header = named.header()?;
         let remote = match granted {
@@ -658,9 +709,11 @@ impl Publisher {
             }
         };
         let stop = stop.cloned().unwrap_or_default();
-        let failed = |e: Refusal| match stop.is_cancelled() {
-            true => canceled(),
-            false => unsigned(source, refused("model_download_failed", e.clone()), &e),
+        let failed = |e: Refusal| match (stop.is_cancelled(), e.code) {
+            (true, _) => canceled(),
+            // Room was asked for before, and another download has taken it since (cl-1762).
+            (false, Code::CAPACITY_EXHAUSTED) => ("machine_disk_full", crate::reclaim::advised(&refused("", e).1, &self.store, 0)),
+            (false, _) => unsigned(source, refused("model_download_failed", e.clone()), &e),
         };
         let (started, subject) = (Instant::now(), named.shown());
         let failed = |e: Refusal| {
@@ -682,7 +735,7 @@ impl Publisher {
             }
             let structure = self.machine.objects(&remote, &first, origin::priority::metadata(order), &stop).map_err(failed)?;
             let pulled = Pulled { model: named.model.clone(), release: named.release.clone(), lane: named.lane.clone(), tree: tree.clone() };
-            pulled.record(&self.store).map_err(io_failure)?;
+            pulled.record(&self.store, source.names(), source.local != hub::Local::Asked).map_err(io_failure)?;
             let held = self.store.at_checkpoint(tree).map_err(|e| io_failure(storage::io_error(e)))?;
             let logged = |landed: &Landed| {
                 let (fetched, reused, seconds) = (landed.origin + landed.volume, landed.local, started.elapsed().as_secs_f64());
@@ -760,9 +813,10 @@ impl Publisher {
                     return Err(refuse(format!("{} is not in the Hub's grant for {}", still_unlisted.id(), tree.id())));
                 }
             }
-            let absent: u64 = rest_refs.iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
+            let lacks = || rest_refs.iter().filter(|o| !self.store.holds(o));
+            let absent: u64 = lacks().map(|o| o.length).sum();
             if let Some(room) = room {
-                room(absent).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+                room(crate::reclaim::Coming::of(&self.store, lacks())).map_err(roomless)?;
             }
             let order = origin::priority::with_absent(order, absent);
             let progress = Arc::new(Counted::default());
@@ -798,7 +852,7 @@ impl Publisher {
             storage::transport(&self.store, "pull", &subject, &detail);
         };
         let pulled = Pulled { model: named.model.clone(), release: named.release.clone(), lane: named.lane.clone(), tree: tree.clone() };
-        pulled.record(&self.store).map_err(io_failure)?;
+        pulled.record(&self.store, source.names(), source.local != hub::Local::Asked).map_err(io_failure)?;
         // Held open while it lands: the store never evicts a checkpoint a pull is fetching.
         let held = self.store.at_checkpoint(&tree).map_err(|e| io_failure(storage::io_error(e)))?;
         if components == Some(&[]) {
@@ -827,9 +881,11 @@ impl Publisher {
         }
         // Room for all it lacks first, the machine's own way: one object's at a time freed only a bake or a LoRA, never an
         // idle executor's models, and parallel admissions took it before the next (derived-disk 43857521603).
-        let absent: u64 = storage::chunks(&held, components.unwrap_or(&[])).iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
+        let chunks = storage::chunks(&held, components.unwrap_or(&[]));
+        let lacks = || chunks.iter().filter(|o| !self.store.holds(o));
+        let absent: u64 = lacks().map(|o| o.length).sum();
         if let Some(room) = room {
-            room(absent).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+            room(crate::reclaim::Coming::of(&self.store, lacks())).map_err(roomless)?;
         }
         // Re-band class-0 queued-root pulls (e.g. small LoRA adapters during resolve) by their exact
         // missing bytes so a tiny LoRA never HOL-blocks behind a multi-GiB download (Owner decision 2026-12-13).
@@ -854,9 +910,9 @@ impl Publisher {
 
     /// `named` downloaded whole at `order`, as a request's weights are: what a caller asked for
     /// whole (an adapter).
-    fn ensure(&self, source: &hub::Source, named: &Named, order: u64, stop: Option<&Stop>,
+    fn ensure(&self, source: &hub::Source, named: &Named, order: u64, stop: Option<&Stop>, room: Option<&dyn Fn(crate::reclaim::Coming) -> Result<(), String>>,
         bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<Landed, Failure> {
-        self.pull(source, named, None, None, order, stop, None, bytes).map(|(landed, _)| landed)
+        self.pull(source, named, None, None, order, stop, room, bytes).map(|(landed, _)| landed)
     }
 
     /// A Hub checkpoint's header, landed at once and held by `job` (`Job::held`): which of its chunks come, and when, its calls
@@ -894,21 +950,69 @@ impl Publisher {
 
     /// The checkpoint `named` is: one by hash as given, a name as the Hub resolves its release and
     /// lane (or, with no lane, `hardware`); then that checkpoint's header. Anonymous answers are
-    /// journaled per GPUs; an answer older than `FRESH` is read again behind it (`refresh`).
+    /// journaled per GPUs; an answer older than `FRESH` is read again behind it (`refresh`). For this computer's owner what's here
+    /// serves (`taken`).
     /// A capability's frozen roots are checked at the origin before local bytes are reused.
     /// `kept`: a list item's (`ahead::item`), whose capability's answer is kept a while for it (`ASKED`); a call's is asked fresh,
     /// with the free VRAM its last was asked with while that answer isn't `dated`.
     pub(crate) fn resolve(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, caller: &str) -> Result<Named, Failure> {
-        self.resolve_by(service, source, named, hardware, order, caller, &|named, hardware| Answer::ask(&self.machine, source, named, hardware))
+        self.taken(service, source, named, hardware, order, caller, &|named, hardware| Answer::ask(&self.machine, source, named, hardware))
     }
 
-    /// [`Publisher::resolve`], the Hub asked by `ask` when no held answer serves.
+    /// [`Publisher::resolve`], the Hub asked by `ask`. For the run of a person's own computer that's only what isn't whole here, and what's
+    /// here of it serves if the Hub gives nothing: the part that's missing may be one its call never reads.
+    #[allow(clippy::too_many_arguments)]
+    fn taken(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, caller: &str,
+        ask: &dyn Fn(&Named, &Hardware) -> Result<Answer, Failure>) -> Result<Named, Failure> {
+        if !self.serves(Some(source)) {
+            return self.resolve_by(service, source, named, hardware, order, caller, ask);
+        }
+        match self.kept(source, &named, hardware, true) {
+            Some(held) => Ok(held),
+            None if source.local == hub::Local::Signs => Err(missing_here(&named)),
+            None => self.resolve_by(service, source, named.clone(), hardware, order, caller, ask)
+                .or_else(|failure| self.kept(source, &named, hardware, false).ok_or(failure)),
+        }
+    }
+
+    /// Whether the models and LoRAs that `choices` name for a run's calls are here. Nobody sends a call again, so its run waits for the
+    /// sign-in that one of them may need.
+    fn here_for_calls<'a>(&self, source: &hub::Source, choices: impl Iterator<Item = &'a stored::ModelChoice>, hardware: &Hardware) -> Result<(), Failure> {
+        if source.local != hub::Local::Signs {
+            return Ok(());
+        }
+        for choice in choices {
+            let by_hash = |hash: &str| (!hash.is_empty()).then(|| ObjectRef { sha256: hash.trim_start_matches("sha256:").into(), length: 0 });
+            let loras = choice.adapters.iter().filter(|lora| lora.source.is_empty()).map(|lora| (vec![], Named {
+                model: lora.model.clone(), release: lora.release.clone(), lane: lora.lane.clone(), tree: by_hash(&lora.manifest), ..Named::default()
+            }));
+            let model = choice.source.is_empty().then(|| choose(choice, &choice.parameter).ok()).flatten().map(|model| (choice.components.clone(), model));
+            for (components, named) in model.into_iter().chain(loras).filter(|(_, named)| !named.model.is_empty() && !named.model.starts_with("local/")) {
+                if self.kept(source, &named, &Hardware { components, ..hardware.clone() }, true).is_none() {
+                    return Err(missing_here(&named));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Publisher::resolve`] at the Hub, asked by `ask` when no held answer serves.
     fn resolve_by(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, caller: &str,
         ask: &dyn Fn(&Named, &Hardware) -> Result<Answer, Failure>) -> Result<Named, Failure> {
+        let missing = |failure: Failure| match failure {
+            (UNREACHABLE, why) => self.missing(source, &named, why),
+            failure => failure,
+        };
         if named.tree.is_some() {
-            return self.checkpoint(service, source, named, order, caller);
+            return self.checkpoint(service, source, named.clone(), order, caller).map_err(missing);
         }
-        let (named, forward) = forward(source, named, self.machine.ended());
+        // The release that's asked for is the one of its series that serves now: said in the answer, so a kept one asks nothing.
+        let ask = |named: &Named, hardware: &Hardware| {
+            let (forwarded, said) = forward(source, named.clone(), self.machine.own(), self.machine.ended())?;
+            let mut answer = ask(&forwarded, hardware)?;
+            answer.reasons.splice(0..0, said);
+            Ok(answer)
+        };
         let answer = if let Some(capability) = &source.capability {
             // An account's earlier read does not authorize this capability's frozen root set: what this one read is kept a while for it
             // alone, asked once however many plans want it at once (cl-1123: a list item's slots resolve while its code installs, and
@@ -928,7 +1032,7 @@ impl Publisher {
                 // A call's may read less by now, so the Hub is asked again: with the same free VRAM, or a chat would change lanes.
                 (steady, _) if !crate::ahead::hidden(caller) => {
                     drop(asked);
-                    let answer = ask(&named, steady.as_ref().map_or(hardware, |answer| &answer.hardware))?;
+                    let answer = ask(&named, steady.as_ref().map_or(hardware, |answer| &answer.hardware)).map_err(missing)?;
                     *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), answer.clone()));
                     answer
                 }
@@ -939,11 +1043,11 @@ impl Publisher {
                         answer
                     }
                     (Err(failure), Some(answer)) => stays(answer, hardware, failure),
-                    (Err(failure), None) => return Err(failure),
+                    (Err(failure), None) => return Err(missing(failure)),
                 },
             }
         } else {
-            let origin = hub::origin_key(&source.origin).unwrap_or_default();
+            let origin = crate::held_models::hub_key(source.names());
             // Only anonymous reads fill it. v5 held lanes free memory lowered (cl-1076); a 4-bit floor's answer, which
             // memory still picks, and a slot's that reads only some components (xs-191) are each their own.
             let key = json!([RESOLVE, origin, named.model, named.release, named.lane, hardware.gpus, hardware.plain,
@@ -956,7 +1060,7 @@ impl Publisher {
             let old = here.as_ref().is_some_and(|(_, read)| old(read));
             let dated = here.is_none() || old || held.as_ref().is_some_and(|(answer, _)| answer.dated(&self.store, hardware));
             match held {
-                Some((answer, read)) if !dated && !(stale(read) && service.engine.lists.unwritten(caller)) => {
+                Some((answer, read)) if !dated && !(stale(read) && crate::ahead::hidden(caller)) => {
                     if stale(read) {
                         self.refresh(service, source, &named, name, answer.hardware.clone());
                     }
@@ -972,12 +1076,75 @@ impl Publisher {
                         return Err((code, format!("This copy of {} is from before its conversion on the Hub, and the new one couldn't be fetched: {why}", named.model)));
                     }
                     (Err(failure), Some((answer, _))) => stays(answer, hardware, failure),
-                    (Err(failure), None) => return Err(failure),
+                    (Err(failure), None) => return Err(missing(failure)),
                 },
             }
         };
-        let reasons = forward.into_iter().chain(answer.reasons).collect();
-        Ok(Named { release: answer.release, lane: answer.lane, tree: Some(answer.checkpoint), header: Some(answer.header), reasons, ..named })
+        Ok(Named { release: answer.release, lane: answer.lane, tree: Some(answer.checkpoint), header: Some(answer.header), reasons: answer.reasons, ..named })
+    }
+
+    /// `named` as this machine holds it, whoever may read it at its Hub (written nowhere another's run reads): by hash, else of its series the
+    /// newest release with a lane that `source`'s Hub gave and that serves, `whole` if that's asked, and of these lanes the first in the Hub's order that fits free memory,
+    /// else the smallest.
+    fn kept(&self, source: &hub::Source, named: &Named, hardware: &Hardware, whole: bool) -> Option<Named> {
+        let here = |header: &ObjectRef| !whole || crate::access::whole(&self.store, &header.id(), &hardware.components);
+        if let Some(tree) = &named.tree {
+            let object = storage::held(&self.store, &tree.sha256).ok()?;
+            let (tree, lane, header) = match storage::tree_or_header(&self.store, &object).ok()? {
+                Some(checkpoint) => (Some(object), checkpoint.lane.clone(), checkpoint.header().ok()?.1.clone()),
+                None => (None, named.lane.clone(), object),
+            };
+            return here(&header).then(|| Named { tree, lane, header: Some(header), ..named.clone() });
+        }
+        let model = self.store.get_ref(&named.model).ok()??;
+        let names = crate::held_models::names(&model, source.names());
+        let versions = || names.iter().map(|(release, ..)| release.as_str()).filter(|release| !release.is_empty()).collect::<BTreeSet<_>>();
+        let series = |held: &&str| *held == named.release || api::release::newest_fix(&named.release, [*held]).is_some();
+        let releases = match named.release.is_empty() {
+            // One that's in no release comes after those that are.
+            true => api::release::candidates(versions()).into_iter().chain([""]).collect(),
+            false => tensorfs::format::newest_first(versions().into_iter().filter(series), |held| held),
+        };
+        releases.into_iter().find_map(|release| {
+            let serve = names.iter().filter(|(held, ..)| held == release).filter_map(|(_, lane, tree)| {
+                let lane = match lane { Some(lane) => lane.clone(), None => self.store.tree(tree).ok()?.lane };
+                if !named.lane.is_empty() && lane != named.lane {
+                    return None;
+                }
+                let header = self.store.tree(tree).ok()?.header().ok()?.1.clone();
+                let read = storage::structure(&self.store, &header.id()).ok()?.1;
+                let plain = read.tensors().all(|(_, tensor)| matches!(tensor.body, tensorfs::format::Body::Data(_)));
+                if old(&read) || (hardware.plain && !plain) || !here(&header) {
+                    return None;
+                }
+                let profile = crate::precision::Profile::of(&read);
+                let fits = hardware.free_vram.is_none_or(|free| profile.gpu_bytes <= free);
+                let place = if fits { profile.place() } else { (0, false, profile.gpu_bytes) };
+                let narrow = named.lane.is_empty() && (1..8).contains(&profile.bits);
+                let reasons = narrow.then(|| format!("{}-bit, the version on this computer", profile.bits)).into_iter().collect();
+                Some(((!fits, place), Named { release: release.into(), lane, tree: Some(tree.clone()), header: Some(header), reasons, ..named.clone() }))
+            });
+            serve.min_by_key(|(rank, _)| *rank).map(|(_, best)| best)
+        })
+    }
+
+    /// Whether what's on this computer serves the run that reads `source`: it's a person's own, and its owner's run.
+    fn serves(&self, source: Option<&hub::Source>) -> bool {
+        self.machine.own() && source.is_some_and(|source| source.local != hub::Local::Asked)
+    }
+
+    /// On a person's own computer, whether no connection to `source`'s Hub came about just now. One that's reached but busy is waited for.
+    fn offline(&self, source: &hub::Source) -> bool {
+        self.machine.own() && tensorfs::fetch::just_unreached(source.origin.trim_end_matches('/'))
+    }
+
+    /// Why a run can't have `named`, which its Hub doesn't answer for, as `why` says.
+    fn missing(&self, source: &hub::Source, named: &Named, why: String) -> Failure {
+        if !self.offline(source) {
+            return (UNREACHABLE, why);
+        }
+        tracing::warn!("a model needs its Hub, and no connection came about");
+        (NEEDS_CONNECTION, format!("Cozy can't reach the Hub to download {}. Connect to the internet, then run it again.", named.shown()))
     }
 
     /// Reads held name `name` again at its Hub on a thread of its own, once at a time. An answer
@@ -998,20 +1165,17 @@ impl Publisher {
         let (mut source, named, done, unspawned) = (source.clone(), named.clone(), key.clone(), key);
         source.capability = None;
         let read = move || -> Result<(), String> {
-            let answer = Answer::ask(&machine, &source, &named, &hardware).map_err(|(_, why)| why)?;
+            let (named, said) = forward(&source, named, machine.own(), machine.ended()).map_err(|(_, why)| why)?;
+            let mut answer = Answer::ask(&machine, &source, &named, &hardware).map_err(|(_, why)| why)?;
+            answer.reasons.splice(0..0, said);
             if answer.release.is_empty() {
                 return Err("it has no release now, and its reader's own answer is not every reader's".into());
             }
             let kept = serde_json::to_string(&answer).map_err(|e| e.to_string())?;
-            engine.with_journal(|j| {
-                let moved = j.named(&name)?.is_none_or(|(held, _)| held != kept);
-                j.bind_named(&name, &kept)?;
-                if moved {
-                    tracing::info!(lane = %answer.lane, "a held model name resolves anew");
-                    j.move_catalog()?;
-                }
-                Ok(())
-            }).map_err(|e| e.to_string())
+            if engine.rename(&name, &kept).map_err(|e| e.to_string())? {
+                tracing::info!(lane = %answer.lane, "a held model name resolves anew");
+            }
+            Ok(())
         };
         let spawned = std::thread::Builder::new().name("name-refresh".into()).spawn(move || {
             struct ClearRefreshing(Arc<Mutex<BTreeSet<RefreshKey>>>, Option<RefreshKey>);
@@ -1051,7 +1215,7 @@ impl Publisher {
             readers: BTreeSet<String>,
         }
         let tree = named.tree()?.clone();
-        let key = json!(["commit-v1", hub::origin_key(&source.origin).unwrap_or_default(), named.model, tree.id()]).to_string();
+        let key = json!(["commit-v1", crate::held_models::hub_key(source.names()), named.model, tree.id()]).to_string();
         let held: Option<Held> = service.engine.named(caller, &key).map_err(io_failure)?
             .and_then(|(held, _)| serde_json::from_str(&held).ok());
         let reader = match &source.capability {
@@ -1103,7 +1267,7 @@ impl Publisher {
         structure: bool,
         order: u64,
         stop: Option<&Stop>,
-        room: &dyn Fn(u64) -> Result<(), String>,
+        room: &dyn Fn(crate::reclaim::Coming) -> Result<(), String>,
         warn: &dyn Fn(&str),
         bytes: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<(Named, Landed), Refused> {
@@ -1116,7 +1280,7 @@ impl Publisher {
         let components = structure.then_some(&[][..]);
         let granted = granted.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Asked for room, it has the header.
-        let room = |absent| {
+        let room = |coming: crate::reclaim::Coming| {
             let read = named.header().ok().and_then(|header| storage::structure(&self.store, &header.id()).ok());
             let runs = read.map_or(Ok(()), |(header, read)| match old(&read) {
                 true => Err(("model_outdated", outdated(&read, &header.id(), &named.model))),
@@ -1125,10 +1289,22 @@ impl Publisher {
             if let Err((_, why)) = runs {
                 warn(&why);
             }
-            room(absent)
+            room(coming)
         };
-        let (moved, _) = self.pull(source, &named, granted, components, order, stop, Some(&room), bytes).map_err(failed)?;
+        let (moved, held) = self.pull(source, &named, granted, components, order, stop, Some(&room), bytes).map_err(failed)?;
+        if tensorfs_tools::family::Facts::of(held.header()).is_some_and(|facts| facts.lora) {
+            if self.recommended(source, &named.model, true).is_err() {
+                tracing::warn!("a LoRA's recommended strength wasn't read with its download");
+            }
+        }
         Ok((named, moved))
+    }
+
+    /// The strength that the card of the LoRA `model` recommends, else 1, kept with it. `anew`: whatever was read a while ago.
+    fn recommended(&self, source: &hub::Source, model: &str, anew: bool) -> Result<f64, String> {
+        let strength = release_strength(source, model, anew, self.machine.ended())?.unwrap_or(1.0);
+        crate::held_models::keep_strength(&self.store, source.names(), model, strength).map_err(|error| error.to_string())?;
+        Ok(strength)
     }
 
     /// `named` as one grant of its Hub resolves it, `hardware`'s (with `structure`, a grant of its tree and header alone),
@@ -1138,7 +1314,7 @@ impl Publisher {
         let some = |text: &str| (!text.is_empty()).then(|| text.to_owned());
         let want = Wanted::Model { name: named.model.clone(), release: some(&named.release), lane: some(&named.lane),
             hardware: hardware.clone(), structure };
-        let failed = |e: Refusal| unsigned(source, refused("model_resolution_failed", e.clone()), &e);
+        let failed = |e: Refusal| not_there(source, named, e);
         let remote = origin::remote(&self.machine, source, Some(want)).map_err(failed)?;
         let listing = self.machine.listing(&remote, &stop.cloned().unwrap_or_default()).map_err(failed)?;
         let Some(resolved) = listing.and_then(|listing| listing.resolved.clone()) else {
@@ -1316,7 +1492,7 @@ impl Publisher {
             None,
         );
         let key = Self::resolution_key(&installation, request, &machine_row(&gpu, multi_gpu_group), catalog)?;
-        let Some(id) = service.engine.read_journal(|j| j.resolution(actor, &key))? else {
+        let Some(id) = service.engine.planned(|at| plans::resolution(at, actor, &key))? else {
             return Ok(None);
         };
         let Some(preparation) = (match service.engine.preparation(actor, &id) {
@@ -1341,7 +1517,7 @@ impl Publisher {
                 return Ok(None);
             }
         };
-        if plan.generation != installation.generation {
+        if plan.generation != installation.generation || plan.unbound.values().any(|(code, _)| code == NEEDS_CONNECTION) {
             return Ok(None);
         }
         // Its structure may have been reclaimed since; then the model resolves again. Held from here (tfs-302). An
@@ -1354,7 +1530,7 @@ impl Publisher {
         };
         // Made longer ago than `FRESH`, it is made again, reading its names again behind it, by a
         // run that reaches their Hub; one that reaches none keeps it.
-        let said = service.engine.read_journal(|j| j.named(&warnings_key(&key)))?;
+        let said = service.engine.planned(|at| plans::named(at, &warnings_key(&key)))?;
         let said = match said {
             Some((said, made)) if !stale(made) || request.source.is_none() => serde_json::from_str(&said).ok(),
             None if request.source.is_none() => Some(Said::default()),
@@ -1557,6 +1733,7 @@ impl Publisher {
             sent.take((MAX_WASM_BYTES as u64) + 1).read_to_end(&mut buf).map_err(io_failure)?;
             buf
         } else if !wasm.url.trim().is_empty() {
+            fits_this_cozy(&request.package, release, &card.interface)?;
             let url = wasm.url.clone();
             let download = self.machine.block(job.ends(&self.machine), async move {
                 let mut buf = Vec::new();
@@ -1693,6 +1870,7 @@ impl Publisher {
                 return Ok(held);
             }
         }
+        if !builtin { fits_this_cozy(&request.package, release, &card.interface)?; }
         let normalized_interface = execution_interface(&request.package, &card.interface, Some(&native))?;
         let mut id_doc = json!({
             "native": native.kind_str(),
@@ -1857,7 +2035,7 @@ impl Publisher {
     }
 
     /// The run's plan and its precision warnings, its slots resolved (`grants`) and the plan journaled
-    /// for its installation, unless it's kept in memory only (`ahead::Lists::unwritten`).
+    /// for its installation. One made ahead isn't kept: its call is planned in its own project.
     fn model(
         &self,
         service: &Service,
@@ -1896,7 +2074,7 @@ impl Publisher {
                 native_executor.as_ref(),
             )
             .map_err(|e| ("model_preparation_failed", e.to_string()))?;
-        if service.engine.lists.unwritten(job.caller.sent_as()) {
+        if crate::ahead::hidden(job.caller.sent_as()) {
             return Ok((plan, warnings, imported));
         }
         service
@@ -1916,9 +2094,9 @@ impl Publisher {
             let said = json!(Said { warnings: warnings.clone(), needs, imported: imported.clone() }).to_string();
             service
                 .engine
-                .with_journal(|j| {
-                    j.bind_resolution(actor, &key, &installation.package, &plan.id)?;
-                    j.bind_named(&warnings_key(&key), &said)
+                .plan_with(|at| {
+                    plans::bind_resolution(at, actor, &key, &installation.package, &plan.id)?;
+                    plans::bind_named(at, &warnings_key(&key), &said)
                 })
                 .map_err(io_failure)?;
         }
@@ -1927,13 +2105,13 @@ impl Publisher {
 
     /// The plan of a call of `request`'s function, from its installation's interface alone: each slot resolved and its structure
     /// landed, nothing journaled, so its environment need not be built yet (cl-966). None: it loads no model.
-    pub(crate) fn predicted(&self, service: &Service, request: &Request, observe: Option<Observer>, stop: Option<&Stop>) -> Result<Option<Plan>, Failure> {
+    pub(crate) fn predicted(&self, service: &Arc<Service>, request: &Request, observe: Option<Observer>, stop: Option<&Stop>) -> Result<Option<Plan>, Failure> {
         let installation = request.installed.as_ref().ok_or(("release_root_installation_absent", "This package is not installed on the machine yet.".to_string()))?;
         if !declares_models(installation, &request.entrypoint) {
             return Ok(None);
         }
         let gpu = service.pool().ok_or(("capability_unavailable", "This machine is not configured to run models.".to_string()))?;
-        let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.run_name(&request.run), ..Default::default() };
+        let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.run_name(&request.run), imports: Some(self.imports(service, &request.run)), ..Default::default() };
         let Granted { grants, unbound, choices, .. } = self.grants(service, &gpu, installation, request, &job)?;
         let native_executor = installation_native_executor(service, installation);
         let multi_gpu_group = plan_supports_multi_gpu_group(
@@ -1993,6 +2171,11 @@ impl Publisher {
         );
         let choices = root_choices((&installation.package, native), &entry, &slots, &unneeded, &request.choices)?;
         let slots = bound_slots(&slots, &unneeded);
+        if let Some(source) = &request.source {
+            let root = api::interface::name(&entry).unwrap_or_default();
+            let a_calls = |choice: &&stored::ModelChoice| slot_named(&installation.package, &entry, &choice.parameter).split_once(".models.").is_some_and(|(function, _)| function != root);
+            self.here_for_calls(source, request.choices.iter().filter(a_calls), &hardware)?;
+        }
         let mut granted = Granted::default();
         for param in unneeded {
             let why = format!("{param} is not needed by this request");
@@ -2005,7 +2188,7 @@ impl Publisher {
             job.stage(format!("choosing the model for {path}"));
             let choice = &slot_choice(slot, &choices).ok_or_else(|| choice_absent(&path, &installation.package))?;
             if !choice.source.is_empty() {
-                return Ok((self.source_grant(installation, (&path, slot), choice, &request.providers, job)?, None, vec![], None));
+                return Ok((self.source_grant(installation, (&path, slot), choice, &request.providers, (&service.engine, job.caller.sent_as(), self.serves(request.source.as_ref())), job)?, None, vec![], None));
             }
             if let (Some(reference), true) = (
                 choice.manifest.as_ref().filter(|m| m.digest.len() == 32),
@@ -2014,7 +2197,9 @@ impl Publisher {
                 // A model passed by value (a ModelArtifact a run here produced): held here.
                 let grant = self.held_grant(installation, &path, reference)?;
                 let header = storage::held(&self.store, &sha256::hex(&reference.digest)).map_err(io_failure)?;
-                self.held_for(service, request.source.as_ref(), &header, job.order, job.caller.sent_as())?;
+                if !self.serves(request.source.as_ref()) {
+                    self.held_for(service, request.source.as_ref(), &header, job.order, job.caller.sent_as())?;
+                }
                 return Ok((grant, None, vec![], None));
             }
             if choice.model.starts_with("local/") && choice.manifest.is_none() {
@@ -2054,7 +2239,7 @@ impl Publisher {
             // One Hub call (xs-210): a grant resolves it and lists its tree and header, unless its answer is held.
             let granted_remote = Mutex::new(None);
             let ask = |named: &Named, hardware: &Hardware| self.granted(source, named, hardware, true, job.stop.as_ref(), &granted_remote);
-            let named = self.resolve_by(service, source, named, &hardware, job.order, job.caller.sent_as(), &ask)?;
+            let named = self.taken(service, source, named, &hardware, job.order, job.caller.sent_as(), &ask)?;
             let granted_remote = granted_remote.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             if crate::ahead::hidden(job.caller.sent_as()) {
                 tracing::info!("run {}: the Hub granted a model's reads in {} ms, resolved it in {} ms", job.caller, granted.as_millis(), (began.elapsed() - granted).as_millis());
@@ -2119,13 +2304,17 @@ impl Publisher {
                 if !installation.generation.is_empty() {
                     // Native Strassen/LLM executors always support composed adapter views.
                 }
-                let (said, made) = apply_adapters(self, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?;
+                let (said, made) = apply_adapters(self, service, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?;
                 warnings.extend(said);
                 imported.extend(made);
             }
             let needs = free_vram.and_then(|_| gpu_bytes(&self.store, &grant.manifest));
             Ok((grant, warnings, needs, imported))
         };
+        // A LoRA, or a model from elsewhere, makes room as its slot is bound: what's here for another slot mustn't go for it.
+        if self.store.models_leave() > 0 {
+            self.hold_all(slots.iter().filter_map(|slot| slot_choice(slot, &choices)).map(|choice| choice.model), job);
+        }
         // Each slot on a thread of its own: a cold call's names and headers come in one round, not one after another.
         // Each thread works in the run's project, as this one does.
         let private = crate::private_io::current();
@@ -2153,7 +2342,7 @@ impl Publisher {
                 // A slot the call may never read: a definite answer why it did not bind fails the
                 // call only when its function reads it. A Hub that doesn't answer is waited for
                 // (`patiently`), and a cancel ends the plan.
-                Err(failure) if may_stay_unbound(slot, &mains) && !matches!(failure.0, CANCELED | UNREACHABLE) => {
+                Err(failure) if may_stay_unbound(slot, &mains) && !matches!(failure.0, CANCELED | UNREACHABLE | NEEDS_SIGN_IN | crate::ahead::COMES_WITH_RENDER) => {
                     let (parameter, refusal) = unbound_slot(slot, &choices, failure);
                     let why = crate::private_io::openly(&service.engine, &request.run, format_args!(": {parameter}: {}", refusal.1));
                     tracing::info!(run = %job.caller, code = refusal.0, "an on-demand slot is unbound{why}");
@@ -2170,8 +2359,9 @@ impl Publisher {
 /// Unbound reason code of a slot whose `needs` rule is false for the request (`unneeded_slots`).
 const ON_DEMAND_UNNEEDED_CODE: &str = "on_demand_unneeded";
 
-/// The slots of `entrypoint` a call with `input` never reads: their `needs` rule is false, and they are on demand or
-/// a child's a native parent promoted (H3 `generate` runs one of two trunks). `Value::Null` rules out none.
+/// The slots of `entrypoint` a call with `input` never reads: their `needs` rule is false, and they are on demand, raw
+/// weights (H3 `edit` has a LoRA for each kind of edit) or a child's a native parent promoted (H3 `generate` runs one of
+/// two trunks). `Value::Null` rules out none.
 fn unneeded_slots(interface: &Value, entrypoint: &str, input: &Value) -> BTreeSet<String> {
     let Some(entry) = api::interface::entrypoint(interface, entrypoint).filter(|_| !input.is_null()) else {
         return BTreeSet::new();
@@ -2179,7 +2369,7 @@ fn unneeded_slots(interface: &Value, entrypoint: &str, input: &Value) -> BTreeSe
     let ruled = needs::answers(entry, input);
     api::interface::models(entry)
         .iter()
-        .filter(|slot| slot["on_demand"] == true || promoted_slot(slot))
+        .filter(|slot| slot["on_demand"] == true || !crate::gpu_service::constructed(slot) || promoted_slot(slot))
         .filter_map(api::interface::slot_param)
         .filter(|param| ruled.unneeded.contains(*param))
         .map(str::to_owned)
@@ -2230,31 +2420,35 @@ struct Granted {
 /// A named release as the newest of its series (xs-183): a model republished complete as a patch
 /// serves whatever names the old release, as cargo's `^` and PEP 440's `~=` read a version. The
 /// series is the release's prefix (`0.1` of `0.1.0`), and a prerelease is taken only for one. Its
-/// public releases are read at most once a minute; unread, the release stands. `stop` ends the read.
-fn forward(source: &hub::Source, named: Named, stop: &Stop) -> (Named, Option<String>) {
+/// public releases are read at most once a minute; unread, the release stands, but on a person's `own` computer a Hub that can't be
+/// reached isn't asked the next thing. `stop` ends the read.
+fn forward(source: &hub::Source, named: Named, own: bool, stop: &Stop) -> Result<(Named, Option<String>), Failure> {
     static READ: Mutex<BTreeMap<(String, String), (Instant, Vec<String>)>> = Mutex::new(BTreeMap::new());
     let Some((org, name)) = named.model.split_once('/').filter(|_| !named.release.is_empty() && !named.model.starts_with("local/")) else {
-        return (named, None);
+        return Ok((named, None));
     };
-    let key = (source.origin.clone(), named.model.clone());
+    let key = (source.names().to_owned(), named.model.clone());
     let held = READ.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(_, r)| r.clone());
     let releases = match held {
         Some(releases) => releases,
         None => {
-            let card = hub::Catalog::new(source, stop).ok().and_then(|catalog| catalog.model(org, name).ok());
-            let Some(card) = card else { return (named, None) };
+            let card = match hub::Catalog::new(source, stop).map(|catalog| catalog.at_once(own).model(org, name)) {
+                Ok(Ok(card)) => card,
+                Ok(Err(::api::hub::Error::Unreached(why))) if own => return Err((UNREACHABLE, why)),
+                _ => return Ok((named, None)),
+            };
             let releases: Vec<String> = card.releases.into_iter().map(|r| r.version).collect();
             READ.lock().unwrap().insert(key, (Instant::now(), releases.clone()));
             releases
         }
     };
-    match api::release::newest_fix(&named.release, releases.iter().map(String::as_str)).map(str::to_owned) {
+    Ok(match api::release::newest_fix(&named.release, releases.iter().map(String::as_str)).map(str::to_owned) {
         Some(newer) => {
             let said = format!("{} resolves to {newer}, its newest fix", named.release);
             (Named { release: newer, ..named }, Some(said))
         }
         None => (named, None),
-    }
+    })
 }
 
 fn holds_lora(slot: &Value) -> bool {
@@ -2301,9 +2495,15 @@ impl Loads {
 
     /// Refuses a checkpoint (its model, release and lane; its header `read`) of an architecture its slot doesn't load.
     fn check(&self, (model, release, lane): (&str, &str, &str), read: &Header) -> Result<(), Failure> {
+        use tensorfs_tools::import;
         let parts = read.components().iter().filter(|part| !part.tensors.is_empty());
-        let parts = parts.filter_map(|part| Some((part.name.as_str(), read.component_arch(&part.name)?)));
-        tensorfs_tools::import::cant_load(&self.archs, parts).map_or(Ok(()), |why| Err(self.refusal(&called(model, release, lane), &why)))
+        let parts = parts.filter_map(|part| {
+            let arch = read.component_arch(&part.name)?;
+            let readable = import::experts_readable(arch, part.tensors.iter().map(|t| t.key.as_str()));
+            Some(import::LoadPart { name: &part.name, arch, readable })
+        });
+        let why = import::cant_load(&self.archs, &parts.collect::<Vec<_>>(), " Install it again from its original files.");
+        why.map_or(Ok(()), |why| Err(self.refusal(&called(model, release, lane), &why)))
     }
 
     fn refusal(&self, named: &str, why: &str) -> Failure {
@@ -2465,16 +2665,36 @@ pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result
     })
 }
 
+/// The local `model` that a source was made into, `header` its checkpoint.
+fn made(store: &Store, model: String, header: ObjectRef, choice: &stored::ModelChoice, resolved: String, trigger: Vec<String>) -> Made {
+    let read = store.read(&header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
+    let format = (read.as_ref()).and_then(|h| tensorfs_tools::import::SourceFormat::read(&h.metadata)).map(|f| f.to_string()).unwrap_or_default();
+    let family = read.and_then(|h| tensorfs_tools::family::summary(&h.metadata));
+    let format = family.map_or(format.clone(), |f| format!("{format}; {f}"));
+    Made { model, format, header, resolved, profiles: choice.profiles.clone(), trigger }
+}
+
+fn missing_here(named: &Named) -> Failure {
+    (NEEDS_SIGN_IN, format!("{} isn't whole on this computer", named.shown()))
+}
+
+fn comes_with_render() -> Failure {
+    (crate::ahead::COMES_WITH_RENDER, crate::ahead::COMES_WITH_RENDER_SAID.to_owned())
+}
+
 /// `source` imported into a local model as `choice` asks (normalized at ingest, design §6), or the one already
 /// made from its pinned spelling in the same format by the same converter tables: a moving revision is read again,
 /// a pinned one is reused. A `written` file is pinned by its object, its digest and name: its path
 /// is this machine's alone.
+#[allow(clippy::too_many_arguments)]
 fn make_source(
     store: &Store,
     (source, written): (&str, Option<&str>),
     choice: &stored::ModelChoice,
     providers: &Providers,
     to_run: Option<&Loads>,
+    only_held: bool,
+    imports: Option<&(dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync)>,
     stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
@@ -2500,23 +2720,23 @@ fn make_source(
     let identity = serde_json_canonicalizer::to_vec(&identity)
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
-    let made = |header: ObjectRef| {
-        let read = store.read(&header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
-        let format = (read.as_ref()).and_then(|h| tensorfs_tools::import::SourceFormat::read(&h.metadata)).map(|f| f.to_string()).unwrap_or_default();
-        let family = read.and_then(|h| tensorfs_tools::family::summary(&h.metadata));
-        Made {
-            model: format!("local/{name}"),
-            format: family.map_or(format.clone(), |f| format!("{format}; {f}")),
-            header,
-            resolved: pinned.to_owned(),
-            profiles: choice.profiles.clone(),
-            trigger: listed.trigger.clone(),
-        }
-    };
+    let made = |header: ObjectRef| made(store, format!("local/{name}"), header, choice, pinned.to_owned(), listed.trigger.clone());
     let held = crate::storage::local(store, &format!("local/{name}")).map_err(io_failure)?;
     if let Some(local) = held.filter(|local| store.holds(&local.header)) {
         crate::storage::transport(store, "import", named, &format!("header={} reused", local.header.id()));
         return Ok(made(local.header));
+    }
+    if only_held {
+        return Err(comes_with_render());
+    }
+    if let Some(may) = imports {
+        use tensorfs_tools::import::remote;
+        let read = |member: &remote::Member| remote::Scope::new(&access, None).read_small(member);
+        let taken = remote::parse(source).and_then(|spec| remote::list(&spec, &access)).and_then(|listed| remote::select(listed, None, remote::Files::All, &read)).map_err(failed)?;
+        let far = taken.iter().filter(|member| matches!(member.at, remote::At::Remote { .. }));
+        // One whose provider doesn't say how long it is may be of any length.
+        let objects = far.map(|member| (format!("{pinned}/{}", member.path), member.length.unwrap_or(::api::room::LARGE))).collect();
+        may(crate::reclaim::Coming { objects, cut: 0 }).map_err(roomless)?;
     }
     // What the import downloaded, for its transport line.
     let downloaded = std::sync::atomic::AtomicU64::new(0);
@@ -2589,6 +2809,12 @@ pub(crate) fn outdated(read: &Header, id: &str, model: &str) -> String {
     }
 }
 
+/// Why `reclaim` lets a run's models not come.
+fn roomless(why: String) -> Failure {
+    let (code, said) = crate::access::code_of(&why);
+    (code, said.to_owned())
+}
+
 /// The reader a request with no sign-in reads as: public content only.
 const PUBLIC: &str = "*";
 
@@ -2601,6 +2827,24 @@ fn unsigned(source: &hub::Source, failure: Failure, refusal: &tensorfs::err::Ref
         true => (failure.0, format!("{}; this run carried no sign-in, and a private model reads only under one: `cozy login <email>` on the computer that sent it", failure.1)),
         false => failure,
     }
+}
+
+/// Why its Hub didn't resolve `named`, for a person: a model or release it doesn't have is said by its name (cl-1849). To who isn't signed in,
+/// a private one reads as absent too. Where a lane was asked for, that may be what's missing, and the Hub's own words say which.
+fn not_there(source: &hub::Source, named: &Named, refusal: tensorfs::err::Refusal) -> Failure {
+    use tensorfs::err::Code;
+    if !named.lane.is_empty() || !matches!(refusal.code, Code::REF_NOT_FOUND | Code::REPOSITORY_ABSENT) {
+        return unsigned(source, refused("model_resolution_failed", refusal.clone()), &refusal);
+    }
+    let what = match named.release.as_str() {
+        "" => format!("model {}", named.model),
+        release => format!("release {release} of {}", named.model),
+    };
+    let private = match source.capability.is_none() {
+        true => " If it's private, sign in first on the computer that sent this run: `cozy login <email>`.",
+        false => "",
+    };
+    ("model_resolution_failed", format!("There's no {what} on the Hub.{private}"))
 }
 
 /// `failure` of `named`, a checkpoint by hash, read with no sign-in: it is private (or absent).
@@ -3368,6 +3612,7 @@ pub(crate) fn publish_native_generation(
 #[allow(clippy::too_many_arguments)]
 fn apply_adapters(
     publisher: &Publisher,
+    service: &Service,
     source: Option<&hub::Source>,
     resolve: &dyn Fn(&hub::Source, Named) -> Result<Named, Failure>,
     choice: &stored::ModelChoice,
@@ -3390,6 +3635,7 @@ fn apply_adapters(
         let mut name = if adapter.source.is_empty() { adapter.model.clone() } else { adapter.source.clone() };
         // The Hub model whose card says its recommended strength: a named one's, or a held one's as it was pulled.
         let mut carded = (adapter.source.is_empty() && !adapter.model.starts_with("local/")).then(|| adapter.model.clone());
+        let mut downloads = false;
         let header = if adapter.source.is_empty() && adapter.model.starts_with("local/") {
             // One this machine holds by name (`cozy model install … local/<name>`).
             held_local(store, &adapter.model)?.header.id()
@@ -3419,14 +3665,19 @@ fn apply_adapters(
             })?;
             // An adapter is small and its view composes from all of it (its α are read): it comes whole. A list item's comes while it
             // plans, ahead of Render, and stops when its list drops it before it is in line (`ahead::admit`, cl-1281).
+            if crate::ahead::only_held(store, job.caller.sent_as()) && !publisher.pulled_whole(&named, None) {
+                return Err(comes_with_render());
+            }
+            downloads = !publisher.pulled_whole(&named, None);
             let _download = job.within(crate::activity::Kind::Download, &adapter.model);
-            publisher.ensure(source, &named, job.order, job.stop.as_ref(), &|d, t| job.bytes(d, t))?;
+            let room = job.imports.as_deref().map(|may| may as &dyn Fn(crate::reclaim::Coming) -> Result<(), String>);
+            publisher.ensure(source, &named, job.order, job.stop.as_ref(), room, &|d, t| job.bytes(d, t))?;
             named.header()?.id()
         } else {
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, job.caller.sent_as());
             let asked = stored::ModelChoice { profiles: adapter.profiles.clone(), ..Default::default() };
-            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, None, job.ends(&publisher.machine), &|stage, moved, total| {
+            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, (&service.engine, job.caller.sent_as(), publisher.serves(source)), None, crate::ahead::only_held(store, job.caller.sent_as()), job.imports.as_deref(), job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;
@@ -3437,10 +3688,16 @@ fn apply_adapters(
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
         let strength = if adapter.strength.is_empty() {
-            match carded.zip(source).map(|(model, source)| release_strength(source, &model, publisher.machine.ended())) {
-                Some(Ok(strength)) => strength.unwrap_or(1.0),
+            // Read with its download and kept with it: its card isn't asked for again beside a run of this computer's owner.
+            let recommended = |(model, source): (String, &hub::Source)| match crate::held_models::strength(store, source.names(), &model) {
+                Some(strength) if publisher.serves(Some(source)) => Ok(strength),
+                None if publisher.serves(Some(source)) && !downloads => Err("it isn't kept with it; `cozy lora install` reads it".to_owned()),
+                _ => publisher.recommended(source, &model, false),
+            };
+            match carded.zip(source).map(recommended) {
+                Some(Ok(strength)) => strength,
                 Some(Err(why)) => {
-                    unread.push(format!("{name}: its release's strength wasn't read ({why}), so it ran at 1"));
+                    unread.push(format!("{name}: its recommended strength isn't known ({why}), so it ran at 1"));
                     1.0
                 }
                 None => 1.0,
@@ -3491,11 +3748,11 @@ fn apply_adapters(
 /// A pull records no card (`held_models::Pulled`: model, release, lane, tree), so this is the one read of it. Ok(None): the card names
 /// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1;
 /// one `stop` ended isn't.
-fn release_strength(source: &hub::Source, model: &str, stop: &Stop) -> Result<Option<f64>, String> {
+fn release_strength(source: &hub::Source, model: &str, anew: bool, stop: &Stop) -> Result<Option<f64>, String> {
     type Read = (Instant, Result<Option<f64>, String>);
     static READ: std::sync::LazyLock<Mutex<HashMap<String, Read>>> = std::sync::LazyLock::new(Default::default);
-    let key = format!("{} {model}", source.origin);
-    if let Some((_, strength)) = READ.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
+    let key = format!("{} {model}", source.names());
+    if let Some((_, strength)) = READ.lock().unwrap().get(&key).filter(|(at, _)| !anew && at.elapsed() < Duration::from_secs(600)) {
         return strength.clone();
     }
     let read = (|| {
@@ -3926,6 +4183,15 @@ fn installation_supports_multi_gpu_group(
     }
 }
 
+/// Whether this machine's cozy is one that `package`'s `release` says it needs: asked as it's installed here from the Hub, never of what's here
+/// already or what its controller sends, which installed it.
+fn fits_this_cozy(package: &str, release: &str, interface: &Value) -> Result<(), Failure> {
+    match api::interface::lacked_cozy(interface) {
+        None => Ok(()),
+        Some(cozy) => Err(("cozy_version_incompatible", format!("{}. Update Cozy, then install it again.", api::interface::uninstallable(package, release, &cozy)))),
+    }
+}
+
 /// Installation alias for a native Rust executor (`cozy-runtime`) at `(origin, package, release)`.
 /// Versioned as `native-v1:` so stale cached native installations are invalidated for both pinned
 /// and unpinned requests.
@@ -3996,6 +4262,67 @@ fn select_unpinned_installation<'a>(
 mod tests {
     use super::*;
     use crate::native_executor::NativeExecutor;
+
+    /// Models fill their budget, as they do after a while. For a LoRA, or a model from elsewhere, the one unused longest goes too (cl-1762).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_lora_makes_room_like_any_other_model() {
+        const SIZE: u64 = 3 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        if crate::reclaim::measure(dir.path()).unwrap().available < 12 << 30 {
+            return; // Too small a disk for it.
+        }
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        // As large as it says, though nothing is written.
+        let weights = ObjectRef { length: SIZE, ..ObjectRef::of(b"weights") };
+        let path = store.path(&weights).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rustix::fs::fallocate(std::fs::File::create(&path).unwrap(), rustix::fs::FallocateFlags::empty(), 0, SIZE).unwrap();
+        let header = tensorfs::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+        let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+        store.update_ref("org/old", |_| {
+            let mut model = tensorfs::format::Model::new("org/old");
+            model.set_lane("1.0.0", "bf16", tree.clone());
+            Some(model)
+        }).unwrap();
+        store.used(&header.sha256, [&header, &weights, &tree]).unwrap();
+        let hour_ago = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+        [&header, &tree].iter().map(|object| store.root().join("uses").join(&object.sha256)).filter(|record| record.exists())
+            .for_each(|record| platform::durable::set_times(&record, hour_ago).unwrap());
+        store.share_disk(1, std::time::Duration::MAX, |_| false);
+        store.set_budget(Some(SIZE + SIZE / 2));
+        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store.clone()).unwrap();
+        let publisher = Publisher::new(crate::origin::Machine::new(store.clone(), None).unwrap());
+        service.configure_publisher(publisher.clone());
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), downloads: api::machine::Allowed::any(), ..Default::default() };
+        let run = crate::journal::Accepting { id: "run", digest: "run", invocation, objects: &[], spec: b"{}" };
+        let run = service.engine.accept_runs("u", vec![run], false).unwrap().remove(0).unwrap().0.id;
+        let lora = |bytes: u64| publisher.imports(&service, &run)(crate::reclaim::Coming { objects: [("a look".to_owned(), bytes)].into(), cut: 0 });
+        let refused = lora(2 * SIZE).unwrap_err();
+        assert!(refused.starts_with("machine_disk_full: ") && store.holds(&weights), "{refused}");
+        assert_eq!(service.engine.get(&run).unwrap().needs.map(|account| (account.needs, account.refused)), Some((2 * SIZE, true)));
+        // Not what the same run reads.
+        let job = Job::default();
+        publisher.hold_all(["org/old".to_owned()].into_iter(), &job);
+        assert!(lora(SIZE).is_err() && store.holds(&weights));
+        drop(job);
+        assert_eq!((lora(SIZE), store.holds(&weights)), (Ok(()), false));
+    }
+
+    #[test]
+    fn a_model_the_hub_doesnt_have_is_said_by_its_name() {
+        let source = hub::Source { origin: "https://hub.example".into(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
+        let absent = Refusal { code: tensorfs::err::Code::REF_NOT_FOUND, detail: "POST https://hub.example/v1/models/grants: not_found: no release".into() };
+        let said = |release: &str, lane: &str| {
+            let named = Named { model: "acme/big".into(), release: release.into(), lane: lane.into(), tree: None, header: None, reasons: vec![] };
+            not_there(&source, &named, absent.clone()).1
+        };
+        let private = " If it's private, sign in first on the computer that sent this run: `cozy login <email>`.";
+        assert_eq!(said("", ""), format!("There's no model acme/big on the Hub.{private}"));
+        assert_eq!(said("0.1.2", ""), format!("There's no release 0.1.2 of acme/big on the Hub.{private}"));
+        assert!(said("0.1.2", "fp8").contains("not_found"));
+    }
 
     #[test]
     fn a_part_the_person_names_goes_by_its_own_list() {
@@ -4466,6 +4793,17 @@ mod tests {
         assert!(!h3_pickup_comps.contains(&"transformer".to_string()), "pickup ref2va must not pull fl2va transformer: {h3_pickup_comps:?}");
         assert_eq!(te_pickup_comps, vec!["text_encoder".to_string()]);
         assert_eq!(turbo_pickup_comps, vec!["ref2va_turbo".to_string()]);
+
+        // 4. Pictures at moments of their own are Ref2VA's as well, also with no reference, and one that stands at the start.
+        for at_s in [0.0, 2.5] {
+            let request = json!({"prompt": {"text": "a walk", "references": []}, "duration_s": 5.0, "keyframes": [{"image": "sha256:aa", "at_s": at_s}]});
+            let answers = needs::answers(generate, &request);
+            assert!(answers.unanswered.is_empty(), "unanswered: {:?}", answers.unanswered);
+            let needed = plan.needs(&needs::wants(&promoted, &[], "generate", &answers)).needed;
+            let h3 = comps_for(&needed, &h3_sha);
+            assert!(h3.contains(&"transformer_ref".to_string()) && !h3.contains(&"transformer".to_string()), "{at_s}: {h3:?}");
+            assert_eq!(comps_for(&needed, &turbo_sha), ["ref2va_turbo"]);
+        }
     }
 
     #[test]
@@ -4747,6 +5085,7 @@ mod tests {
                 manifest: orb360_sha.clone(),
                 length: 1024,
                 components: vec![],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,
@@ -4873,7 +5212,7 @@ mod tests {
         let after = install(api::RELEASE, own_card(builtin));
         assert_eq!((&after.alias, &after.generation, after.release.as_str()), (&before.alias, &before.generation, api::RELEASE));
         assert_eq!(service.engine.installations("actor").unwrap().len(), 1);
-        assert_eq!(service.engine.read_journal(|j| j.preparations_of("actor", &after.alias)).unwrap().len(), 1);
+        assert_eq!(service.engine.planned(|at| plans::all(at, "actor", &after.alias)).unwrap().len(), 1);
 
         // Functions that changed are another generation.
         let mut changed = own_card(builtin);
@@ -5260,6 +5599,138 @@ mod tests {
         assert!(tampered.is_err(), "mismatched declared release_digest must be rejected");
     }
 
+    /// What a computer holds serves its owner's run: whoever may read it, and with nobody asked. Another's run is the Hub's to answer.
+    #[test]
+    fn what_a_computer_holds_serves_its_owner_without_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&dir.path().join("service"), &dir.path().join("gens"), 1, store.clone()).unwrap();
+        let publisher = Publisher::new(Machine::with(store.clone(), None, true).unwrap());
+        let held = |release: &str, lane: &str, scheme: Dtype, here: bool| {
+            use tensorfs::format::{Body, ClassRef, Component, Location, Tensor};
+            let weights = format!("{release} {lane}, ").repeat(512).into_bytes()[..4096].to_vec();
+            let chunk = if here { store.put_bytes(&weights).unwrap() } else { ObjectRef::of(&weights) };
+            let tensor = Tensor { key: "w.weight".into(), dtype: scheme, shape: vec![64, 32], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+            let part = Component { name: "model".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+            let part = tensorfs::format::ComponentV2 { component: part, arch: "test.model/1".into(), groups: [(0, tensorfs::format::GroupMeta { kind: tensorfs::format::GroupKind::PinnedShared, aligned_bytes: 4096 })].into(), tensor_groups: vec![0] };
+            let header = tensorfs::format::Header::new_v2(vec![chunk], None, vec![part], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&tensorfs::format::Tree::of(lane, header, &Default::default()).unwrap()).unwrap();
+            crate::held_models::Pulled { model: "acme/demo".into(), release: release.into(), lane: lane.into(), tree: tree.clone() }.record(&store, "https://nobody-holds-this.invalid", true).unwrap();
+            tree
+        };
+        let source = |local| hub::Source { origin: "https://nobody-holds-this.invalid".into(), ca_der: None, capability: None, local, known_as: String::new() };
+        let ask_as = |local, model: &str, release: &str, lane: &str| {
+            let named = Named { model: model.into(), release: release.into(), lane: lane.into(), ..Named::default() };
+            publisher.resolve(&service, &source(local), named, &Hardware::default(), 0, "").map(|named| (named.release, named.tree.unwrap()))
+        };
+        let ask = |release: &str, lane: &str| ask_as(hub::Local::Signs, "acme/demo", release, lane);
+        let code = |asked: Result<(String, ObjectRef), Failure>| asked.unwrap_err().0;
+
+        let first = held("1.0.1", "bf16", Dtype::BF16, true);
+        assert_eq!(ask("1.0.0", "").unwrap(), ("1.0.1".into(), first.clone()), "the newest of its series");
+        let plain = held("1.0.2", "fp16", Dtype::F16, true);
+        assert_eq!(ask("1.0.0", "").unwrap(), ("1.0.2".into(), plain), "a newer one at once");
+        let wide = held("1.0.2", "bf16", Dtype::BF16, true);
+        assert_eq!(ask("1.0.0", "").unwrap(), ("1.0.2".into(), wide.clone()), "the Hub's order of lanes");
+        let part = held("1.0.3", "bf16", Dtype::BF16, false);
+        assert_eq!((ask("1.0.0", "").unwrap().1, ask("", "").unwrap().1), (wide.clone(), wide.clone()), "one that isn't whole waits for its download");
+        assert_eq!([code(ask("1.0.3", "")), code(ask("1.0.0", "int8")), code(ask("2.0.0", ""))], [NEEDS_SIGN_IN; 3], "its sender signs in for what's missing");
+        // Signed out, or refused by its Hub, it takes the part that's here; its call may read no other.
+        assert_eq!(ask_as(hub::Local::Serves, "acme/demo", "1.0.3", "").unwrap().1, part);
+        assert_eq!(code(ask_as(hub::Local::Serves, "acme/other", "1.0.0", "")), NEEDS_CONNECTION);
+        let by_hash = |local, tree: &ObjectRef| {
+            let named = Named { model: "acme/demo".into(), tree: Some(tree.clone()), ..Named::default() };
+            publisher.resolve(&service, &source(local), named, &Hardware::default(), 0, "").map(|named| (named.release, named.tree.unwrap()))
+        };
+        assert_eq!(by_hash(hub::Local::Signs, &first).unwrap().1, first);
+        // What a run's calls take is looked for before it starts: a LoRA too, also where no model is named.
+        let lora = |model: &str| stored::DownloadAdapterRef { model: model.into(), release: "1.0.0".into(), ..Default::default() };
+        let calls = |local, choice: stored::ModelChoice| publisher.here_for_calls(&source(local), [choice].iter(), &Hardware::default()).map_err(|(code, _)| code);
+        let with = |model: &str, adapters| stored::ModelChoice { parameter: "other.models.base".into(), model: model.into(), adapters, ..Default::default() };
+        assert_eq!(calls(hub::Local::Signs, with("acme/demo", vec![lora("acme/demo")])), Ok(()));
+        for missing in [with("acme/other", vec![]), with("", vec![lora("acme/look")]), with("acme/demo", vec![lora("acme/look")])] {
+            assert_eq!(calls(hub::Local::Signs, missing.clone()), Err(NEEDS_SIGN_IN));
+            assert_eq!(calls(hub::Local::Asked, missing), Ok(()), "another's run brings its own access");
+        }
+        // Another's run, after the owner's as before it.
+        for asked in [ask_as(hub::Local::Asked, "acme/demo", "1.0.0", ""), ask_as(hub::Local::Asked, "acme/demo", "", ""), by_hash(hub::Local::Asked, &first)] {
+            assert_eq!(code(asked), NEEDS_CONNECTION);
+        }
+        // Pulled before a Hub's names were kept: a later fix of the release that's named serves all the same, signed in or not.
+        store.update_ref("acme/demo", |model| model.map(|mut model| { model.hubs.clear(); model })).unwrap();
+        for local in [hub::Local::Signs, hub::Local::Serves] {
+            assert_eq!(ask_as(local, "acme/demo", "1.0.0", "").unwrap(), ("1.0.2".into(), wide.clone()));
+        }
+    }
+
+    /// Two Hubs that have a model of the same name: each one's names stay its own, in whichever order they were pulled, by whom, and with
+    /// neither of them there any more. What's from before that was kept serves its owner.
+    #[test]
+    fn a_name_means_what_its_own_hub_has() {
+        use tensorfs::{format::{Body, ClassRef, Component, ComponentV2, GroupKind, GroupMeta, Location, Model, Tensor, Tree}, store::StoreWriter};
+        let make = |store: &tensorfs::store::Store, what: &str| {
+            let weights = store.put_bytes(&what.repeat(4096).into_bytes()[..4096]).unwrap();
+            let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![64, 32], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+            let part = Component { name: "model".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+            let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+            let part = ComponentV2 { component: part, arch: "test.model/1".into(), groups, tensor_groups: vec![0] };
+            let header = store.put_bytes(&Header::new_v2(vec![weights], None, vec![part], Default::default()).unwrap().to_cbor().unwrap()).unwrap();
+            store.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap()
+        };
+        let hub = |releases: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = StoreWriter::open_exclusive(dir.path()).unwrap();
+            writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+            let mut model = Model::new("acme/demo");
+            let trees: Vec<ObjectRef> = releases.iter().map(|(release, what)| {
+                let tree = make(writer.store(), what);
+                model.set_lane(release, "bf16", tree.clone());
+                model.add_checkpoint(tree.clone());
+                tree
+            }).collect();
+            writer.store().update_ref("acme/demo", |_| Some(model.clone())).unwrap();
+            (dir, trees)
+        };
+        let ((ours, our), (other, their)) = (hub(&[("1.0.0", "ours")]), hub(&[("1.0.0", "theirs"), ("1.0.99", "theirs too")]));
+        for (at, order) in [["other", "ours"], ["ours", "other"]].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = storage::open(&dir.path().join("store")).unwrap();
+            let service = Service::open(&dir.path().join("service"), &dir.path().join("gens"), 1, store.clone()).unwrap();
+            let publisher = Publisher::new(Machine::with(store.clone(), None, true).unwrap());
+            let source = |hub: &tempfile::TempDir, local| hub::Source { origin: hub.path().to_string_lossy().into_owned(), ca_der: None, capability: None, local, known_as: String::new() };
+            let (own, guest) = (source(&ours, hub::Local::Serves), source(&other, hub::Local::Asked));
+            let named = |release: &str| Named { model: "acme/demo".into(), release: release.into(), lane: "bf16".into(), ..Named::default() };
+            for hub in order {
+                let (source, releases): (_, &[&str]) = if hub == "ours" { (&own, &["1.0.0"]) } else { (&guest, &["1.0.0", "1.0.99"]) };
+                for release in releases {
+                    publisher.download(&service, source, named(release), &Hardware::default(), false, 0, None, &|_| Ok(()), &|_| (), &|_, _| ()).unwrap_or_else(|refused| panic!("{}", refused.message));
+                }
+            }
+            // Nobody is asked: `Signs` would wait for what isn't here.
+            let own = hub::Source { local: hub::Local::Signs, ..own };
+            let kept = |source: &hub::Source, release: &str| publisher.kept(source, &named(release), &Hardware::default(), true).map(|held| (held.release, held.tree.unwrap()));
+            for release in ["", "1.0.0"] {
+                assert_eq!(kept(&own, release), Some(("1.0.0".into(), our[0].clone())), "{at}: {release:?}");
+                assert_eq!(kept(&guest, release), Some(("1.0.99".into(), their[1].clone())), "{at}: {release:?}");
+            }
+            assert_eq!(kept(&own, "1.0.99"), None);
+            crate::held_models::keep_strength(&store, &own.origin, "acme/demo", 0.6).unwrap();
+            crate::held_models::keep_strength(&store, &guest.origin, "acme/demo", 9.0).unwrap();
+            assert_eq!([&own, &guest].map(|source| crate::held_models::strength(&store, &source.origin, "acme/demo")), [Some(0.6), Some(9.0)]);
+            // From before: its owner's under any Hub's name, also once another has the same or something else under it.
+            store.update_ref("acme/demo", |_| { let mut model = Model::new("acme/demo"); model.set_lane("1.0.0", "bf16", our[0].clone()); Some(model) }).unwrap();
+            let before = |tree: &ObjectRef, release: &str, hub: &hub::Source, owner| {
+                crate::held_models::Pulled { model: "acme/demo".into(), release: release.into(), lane: "bf16".into(), tree: tree.clone() }.record(&store, &hub.origin, owner).unwrap();
+                assert_eq!(kept(&own, "1.0.0"), Some(("1.0.0".into(), our[0].clone())), "{at}: {release}");
+            };
+            assert_eq!(kept(&own, "1.0.0"), Some(("1.0.0".into(), our[0].clone())));
+            before(&our[0], "1.0.0", &guest, false);
+            before(&our[0], "1.0.98", &guest, false);
+            before(&their[0], "1.0.0", &guest, false);
+        }
+    }
+
     #[test]
     fn name_refresh_propagates_encrypted_vault_scope_and_isolates_scopes() {
         use tensorfs::format::{Header, Model, Tree};
@@ -5322,6 +5793,8 @@ mod tests {
             origin: hub_dir.path().to_string_lossy().into_owned(),
             ca_der: None,
             capability: None,
+            local: Default::default(),
+            known_as: String::new(),
         };
         let named = Named {
             model: "acme/demo".into(),
@@ -5330,7 +5803,7 @@ mod tests {
             ..Named::default()
         };
         let hardware = Hardware::default();
-        let origin = hub::origin_key(&source.origin).unwrap_or_default();
+        let origin = crate::held_models::hub_key(source.names());
         let name = json!([
             RESOLVE,
             origin,
@@ -5358,7 +5831,7 @@ mod tests {
             crate::sealed_vault::within_scope(scope.into(), || {
                 service
                     .engine
-                    .with_journal(|j| j.bind_named(&name, &old_kept))
+                    .plan_with(|at| plans::bind_named(at, &name, &old_kept))
                     .unwrap();
                 assert_eq!(service.engine.read_journal(|j| j.catalog()).unwrap(), 0);
             });
@@ -5391,7 +5864,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_a.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_a held name present");
             let updated: Answer = serde_json::from_str(&raw).unwrap();
@@ -5413,7 +5886,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_b.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_b held name present");
             let still_old: Answer = serde_json::from_str(&raw).unwrap();
@@ -5438,7 +5911,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_b.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_b held name present");
             let updated: Answer = serde_json::from_str(&raw).unwrap();
@@ -5460,7 +5933,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_b.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_b held name preserved across lock");
             let held: Answer = serde_json::from_str(&raw).unwrap();
@@ -5470,7 +5943,7 @@ mod tests {
         crate::sealed_vault::within_scope(scope_a.into(), || {
             let (raw, _) = service
                 .engine
-                .read_journal(|j| j.named(&name))
+                .planned(|at| plans::named(at, &name))
                 .unwrap()
                 .expect("scope_a untouched");
             let held: Answer = serde_json::from_str(&raw).unwrap();

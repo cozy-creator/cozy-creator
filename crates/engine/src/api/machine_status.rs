@@ -54,7 +54,7 @@ struct Watching {
     actor: VerifiedActor,
     private: Option<api::machine::LocalPrivateStorage>,
     vault_scope: Option<String>,
-    read: Arc<Mutex<Option<(u64, Held)>>>,
+    read: Arc<Mutex<Option<((u64, (u64, u64)), Held)>>>,
     changes: tokio::sync::watch::Receiver<u64>,
     last: Option<v1::StatusFrame>,
     looked: bool,
@@ -65,7 +65,8 @@ struct Watching {
 
 /// The whole picture, sent again whenever it changes, until the caller leaves: read each `BUSY_LOOK` while something
 /// goes, else on the next event or after `IDLE_LOOK`. What the engine records (runs, environments, the warm set,
-/// models) is read again only after engine activity; each look otherwise reads what the process holds in memory and the
+/// models) is read again only after engine activity, or once the store's models are others (`held_models::news`: one fetched ahead is no
+/// activity, and its disk's free space is read each time); each look otherwise reads what the process holds in memory and the
 /// disk's free space. Every read is on the blocking pool: a disk the machine's run saturates slows its Status, never
 /// the API's own threads.
 pub(crate) fn watch(
@@ -201,7 +202,7 @@ async fn look(
             }
             // Read before the records: activity meanwhile is read again at the next look. Observations count: a queued root's
             // `bytes_left` is its weights' progress (cl-1185).
-            let epoch = runs.service.engine.observed_epoch();
+            let epoch = blocking(&runs, |runs| Ok((runs.service.engine.observed_epoch(), crate::held_models::news(runs.service.engine.store.root())))).await?;
             let kept = read.lock().unwrap().clone();
             let held = match kept.filter(|(at, _)| *at == epoch) {
                 Some((_, held)) => held,
@@ -216,11 +217,15 @@ async fn look(
     ).await
 }
 
-/// Disk use moves all the time; it alone is news once it moved by a hundredth of the disk.
+/// Disk use moves all the time; it alone is news once it moved by a hundredth of the disk, or by as much as a model that a render
+/// waits for may lack. What models may take of it is news at once: a render waits for that too (cl-1762).
 /// Page accounting moves with every allocation: never news alone.
 fn changed(last: &v1::StatusFrame, next: &v1::StatusFrame) -> bool {
     let moved = match (&last.disk, &next.disk) {
-        (Some(a), Some(b)) => (a.free_bytes.abs_diff(b.free_bytes)).max(a.reclaimable_bytes.abs_diff(b.reclaimable_bytes)) >= b.total_bytes / 100,
+        (Some(a), Some(b)) => {
+            let by = (a.free_bytes.abs_diff(b.free_bytes)).max(a.reclaimable_bytes.abs_diff(b.reclaimable_bytes)).max(a.reserve_bytes.abs_diff(b.reserve_bytes));
+            by >= (b.total_bytes / 100).min(::api::room::LARGE) || a.budget_bytes != b.budget_bytes
+        }
         (a, b) => a != b,
     };
     let still = |frame: &v1::StatusFrame| v1::StatusFrame {
@@ -260,7 +265,8 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         },
         boot_id: identity.authority.boot_id.clone(),
         workload_key: crate::hub::workload_key().thumbprint().into(),
-        receipt: identity.readiness.facts().unwrap_or_default(),
+        // A rental on which nothing can run is never ready, so its Hub doesn't accept it, and nobody pays for it (th-482).
+        receipt: identity.readiness.facts().filter(|_| identity.broken.is_none() || !identity.authority.rental).unwrap_or_default(),
         reach_addresses: identity.reach_addresses.read().unwrap().clone(),
         swap: Some(crate::sealed_vault::swap()),
         ..Default::default()
@@ -300,23 +306,22 @@ fn files_memory(service: &crate::service::Service) -> Option<u64> {
 }
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
-    let store = identity.store.clone();
     let identity_limit = identity.gpus.iter()
         .find_map(|g| crate::gpu_service::effective_memory_limit(identity.gpu_memory_limit, g.memory_bytes))
         .unwrap_or(0);
-    blocking(runs, move |runs| held_by(runs, &store, actor, identity_limit)).await
+    blocking(runs, move |runs| held_by(runs, actor, identity_limit)).await
 }
 
 /// Everybody's Status waits for no project's folder; a project's own request may ask its own.
-pub(crate) fn held_by(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
-    let read = || read_held(runs, store, actor, identity_limit);
+pub(crate) fn held_by(runs: &Arc<Runs>, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
+    let read = || read_held(runs, actor, identity_limit);
     match crate::private_io::current() {
         None => crate::private_journal::for_all(read),
         Some(_) => read(),
     }
 }
 
-fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
+fn read_held(runs: &Arc<Runs>, actor: VerifiedActor, identity_limit: u64) -> Result<Held, Error> {
     let service = &runs.service;
     let machine = service.publisher().map(|publisher| publisher.machine().clone());
     let reader = crate::runs::actor_id(actor);
@@ -338,7 +343,7 @@ fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, id
             runs: Vec::new(),
             environments: Vec::new(),
             warm: Vec::new(),
-            models: crate::held_models::listing(store, machine.as_ref()),
+            models: crate::held_models::listing(&service.engine.store, machine.as_ref()),
             memory: runs.memory(),
             lost: runs.lost(),
             out: runs.out_of_service(),
@@ -395,7 +400,7 @@ fn read_held(runs: &Arc<Runs>, store: &std::path::Path, actor: VerifiedActor, id
         runs: runs.live(actor)?,
         environments: runs.environments(actor)?,
         warm: runs.warm(actor)?,
-        models: crate::held_models::listing(store, machine.as_ref()),
+        models: crate::held_models::listing(&service.engine.store, machine.as_ref()),
         memory: runs.memory(),
         lost: runs.lost(),
         out: runs.out_of_service(),
@@ -431,7 +436,9 @@ async fn pictured(
             .as_deref()
             .map(|pool| pool.gpu_status_overlays())
             .unwrap_or_default();
+        crate::reclaim::seen_cut(runs.service.engine.store.cut().unwrap_or(0));
         let mut frame = picture(&identity, held, resident, &overlays);
+        frame.finished = crate::activity::finished(actor.owns_machine);
         if let Some((sha256, schema_hash)) = pool.as_deref().map(|pool| pool.sidecar_identity()) {
             frame.node.sidecar_sha256 = sha256;
             frame.node.sidecar_schema_hash = schema_hash;
@@ -471,7 +478,7 @@ fn drives_display(uuid: &str) -> bool {
     platform::gpu::cached_display_active(uuid).unwrap_or(false)
 }
 
-/// This host's distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`), never a build string, and its memory: read once.
+/// This host's distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`), never a build string, and the memory it may use: read once.
 fn host() -> &'static (String, u64) {
     static HOST: std::sync::OnceLock<(String, u64)> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
@@ -489,7 +496,7 @@ fn host() -> &'static (String, u64) {
             (true, false) => String::new(),
         };
         let os: String = os.chars().filter(|c| c.is_ascii_alphanumeric() || " ._()+/-".contains(*c)).take(64).collect();
-        (os, u64::try_from(platform::contain::host_memory::total()).unwrap_or(0))
+        (os, platform::contain::host_memory::computer().unwrap_or(0))
     })
 }
 
@@ -604,8 +611,8 @@ fn picture(
             .collect(),
         environments,
         warm,
-        disk: disk(&identity.store),
-        models: models.models,
+        disk: disk(&identity.store, if lifecycle.is_local() { ::api::room::KEPT_FREE } else { 0 }),
+        models: with_going(models.models),
         webrtc: identity.webrtc_bound.map(|bound| {
             let cert_der = identity
                 .webrtc_dtls_cert()
@@ -614,12 +621,7 @@ fn picture(
             crate::machine::player::endpoint(bound, &identity.player, cert_der)
         }),
         engine_pid: std::process::id(),
-        broken: identity.broken.clone().or_else(|| {
-            lifecycle.broken_reason().map(|message| v1::Broken {
-                code: "gpu_driver_wedged".into(),
-                message,
-            })
-        }),
+        broken: identity.broken.clone().or_else(|| lifecycle.broken_reason()),
         queue: Some(queue),
         times: Some(times),
         link_bytes_per_s: link,
@@ -633,7 +635,13 @@ fn picture(
     }
 }
 
-fn disk(path: &std::path::Path) -> Option<v1::Disk> {
+/// `models` with what of each may go for a download now.
+fn with_going(mut models: Vec<v1::Model>) -> Vec<v1::Model> {
+    models.iter_mut().flat_map(|model| &mut model.checkpoints).for_each(|held| held.going_bytes = crate::reclaim::going(&held.manifest).min(held.held_bytes));
+    models
+}
+
+fn disk(path: &std::path::Path, models_leave: u64) -> Option<v1::Disk> {
     let disk = crate::reclaim::measure(path).ok()?;
     crate::reclaim::seen_free(disk.available);
     let usage = crate::reclaim::usage().unwrap_or_default();
@@ -644,8 +652,9 @@ fn disk(path: &std::path::Path) -> Option<v1::Disk> {
         environments_bytes: usage.environments,
         runtime_bytes: usage.runtime,
         runs_bytes: usage.runs,
-        reserve_bytes: disk.reserve(),
+        reserve_bytes: disk.reserve().max(models_leave).max(usage.leaves),
         reclaimable_bytes: usage.reclaimable,
+        budget_bytes: usage.budget,
     })
 }
 
@@ -697,6 +706,18 @@ mod tests {
         apply_remote_build_fields(&mut with_marker, || engine_sha.clone());
         assert_eq!(with_marker.engine_sha256, engine_sha);
         assert_eq!(with_marker.executor_sha256, engine_sha);
+    }
+
+    /// A render that waits for its room goes on as a person raises the budget, or once a model of a few GB can go, however large the disk is.
+    #[test]
+    fn a_disk_with_room_for_a_render_that_waits_is_news() {
+        const GB: u64 = 1_000_000_000;
+        let frame = |disk: v1::Disk| v1::StatusFrame { disk: Some(disk), ..Default::default() };
+        let was = v1::Disk { total_bytes: 4000 * GB, free_bytes: 300 * GB, reserve_bytes: 50 * GB, budget_bytes: 100 * GB, ..Default::default() };
+        let news = |next: v1::Disk| super::changed(&frame(was.clone()), &frame(next));
+        assert!(news(v1::Disk { budget_bytes: 200 * GB, ..was.clone() }));
+        assert!(news(v1::Disk { reclaimable_bytes: 3 * GB, ..was.clone() }));
+        assert!(!news(v1::Disk { free_bytes: was.free_bytes - GB / 2, ..was.clone() }));
     }
 
     #[test]

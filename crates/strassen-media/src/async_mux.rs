@@ -22,6 +22,33 @@ pub struct ThreadedMp4Muxer {
 }
 
 impl ThreadedMp4Muxer {
+    /// Build the [`Mp4StreamWriterConfig`] used by [`Self::start`] (matching
+    /// [`Mp4StreamWriterConfig::for_keeping`] so upscaled videos get full H.264 deblocking,
+    /// CABAC, 8x8dct, B-frames, and AQ instead of `ultrafast` macroblocking, `cr-711`).
+    pub(crate) fn build_config(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        fps_rational: Option<(u32, u32)>,
+    ) -> (Mp4StreamWriterConfig, f64) {
+        let base = Mp4StreamWriterConfig::new(output_path, width, height).for_keeping();
+        match fps_rational {
+            Some((num, den)) if num > 0 && den > 0 => (
+                base.with_fps_rational(num, den),
+                f64::from(num) / f64::from(den),
+            ),
+            _ => {
+                let rounded = if fps.is_finite() && fps > 0.0 {
+                    fps.round().clamp(1.0, 240.0) as u32
+                } else {
+                    24
+                };
+                (base.with_fps(rounded), f64::from(rounded))
+            }
+        }
+    }
+
     /// Start a bounded-channel background MP4 writer writing to `output_path`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -34,27 +61,8 @@ impl ThreadedMp4Muxer {
         audio: Option<&DecodedAudioStereoF32>,
         channel_depth: usize,
     ) -> Result<Self> {
-        let (mut mux_cfg, exact_fps) = match fps_rational {
-            Some((num, den)) if num > 0 && den > 0 => (
-                Mp4StreamWriterConfig::new(output_path, width, height)
-                    .with_preset("ultrafast")
-                    .with_fps_rational(num, den),
-                f64::from(num) / f64::from(den),
-            ),
-            _ => {
-                let rounded = if fps.is_finite() && fps > 0.0 {
-                    fps.round().clamp(1.0, 240.0) as u32
-                } else {
-                    24
-                };
-                (
-                    Mp4StreamWriterConfig::new(output_path, width, height)
-                        .with_preset("ultrafast")
-                        .with_fps(rounded),
-                    f64::from(rounded),
-                )
-            }
-        };
+        let (mut mux_cfg, exact_fps) =
+            Self::build_config(output_path, width, height, fps, fps_rational);
         let max_audio_samples = |sample_rate: u32| -> usize {
             ((expected_frames as f64 / exact_fps) * f64::from(sample_rate))
                 .round()
@@ -179,6 +187,34 @@ impl Drop for ThreadedMp4Muxer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_config_uses_for_keeping_high_quality_h264_settings() {
+        let out = Path::new("/tmp/test_upscale.mp4");
+        let keeping = Mp4StreamWriterConfig::new(out, 1920, 1080).for_keeping();
+
+        let (rat_cfg, rat_fps) =
+            ThreadedMp4Muxer::build_config(out, 1920, 1080, 29.97, Some((30_000, 1001)));
+        assert_eq!(rat_cfg.preset, keeping.preset);
+        assert_eq!(rat_cfg.crf, keeping.crf);
+        assert_ne!(rat_cfg.preset, "ultrafast");
+        assert_eq!(rat_cfg.fps_rational, Some((30_000, 1001)));
+        assert!((rat_fps - 30_000.0 / 1001.0).abs() < 1e-9);
+
+        let (int_cfg, int_fps) =
+            ThreadedMp4Muxer::build_config(out, 1920, 1080, 59.94, None);
+        assert_eq!(int_cfg.preset, keeping.preset);
+        assert_eq!(int_cfg.crf, keeping.crf);
+        assert_eq!(int_cfg.fps, 60);
+        assert_eq!(int_cfg.fps_rational, None);
+        assert_eq!(int_fps, 60.0);
+
+        let (fallback_cfg, fallback_fps) =
+            ThreadedMp4Muxer::build_config(out, 1920, 1080, f64::NAN, Some((0, 1)));
+        assert_eq!(fallback_cfg.fps, 24);
+        assert_eq!(fallback_fps, 24.0);
+    }
+
     #[test]
     fn a_threaded_muxer_can_be_dropped_and_its_file_read() {
         if !crate::mux::ffmpeg_available() { return; }
@@ -204,6 +240,16 @@ mod tests {
         }
         let bytes = m.finish_bytes().unwrap();
         assert!(!bytes.is_empty());
+        // Verify libx264 SEI options reflect full deblocking, CABAC, 8x8dct, AQ, and kept CRF
+        // (never `ultrafast`'s `cabac=0` / `deblock=0:0:0` / `aq=0`).
+        let sei = String::from_utf8_lossy(&bytes);
+        if sei.contains("cabac=") {
+            assert!(sei.contains("cabac=1"), "expected CABAC enabled in x264 SEI");
+            assert!(sei.contains("deblock=1:"), "expected deblocking enabled in x264 SEI");
+            assert!(sei.contains("8x8dct=1"), "expected 8x8dct enabled in x264 SEI");
+            assert!(sei.contains("aq=1:"), "expected AQ enabled in x264 SEI");
+            assert!(sei.contains("crf=14.0"), "expected for_keeping CRF 14.0 in x264 SEI");
+        }
         let decoded = crate::video::decode_video_file_rgb8_with_audio(&threaded_mp4, None).unwrap();
         assert_eq!((decoded.width, decoded.height, decoded.frames.len()), (16, 16, 4));
         assert!(decoded.audio.is_some());

@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -319,7 +319,7 @@ impl Host {
     }
 
     /// A published package, by `[org/]package[@release]`, for a call on one of `machines`, which moves to a Runtime that runs it
-    /// first, as cozy updates itself for a release only a newer cozy runs; none: as this computer knows it, for a read that runs nothing.
+    /// first; none: as this computer knows it, for a read that runs nothing.
     pub(crate) async fn published(&self, hub: &str, with: &str, machines: &[On]) -> Result<Package, Error> {
         let on = machines.first();
         let at = (hub.to_owned(), with.to_owned(), on.map(On::to_string).unwrap_or_default());
@@ -331,30 +331,14 @@ impl Host {
         let resolved = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await?;
         // Which of several it runs on isn't known yet.
         let moved = resolved.moved(&self.api, if let [one] = machines { one } else { &On::Any });
-        let Resolved::Release { package, function, card, cozy, wasm, .. } = resolved;
-        // cozy updates itself first for a release only a newer cozy's line runs (cl-978): the render waits behind it, and Calcifer
-        // restarts on the new cozy, whose walk takes it up again.
-        if let Some(wanted) = &cozy {
-            let (run, note) = match crate::cozy::update(&self.api, wanted).await {
-                // Installed already: this Calcifer restarts on it.
-                Err(e) if e.code == api::error::STOPPING => return std::future::pending().await,
-                updating => updating?,
-            };
-            tracing::info!("{}: the render waits for run {}", note.message, run.number);
-            let ended = self.own_ended(&run.id).await?;
-            if ended.status != RunStatus::Completed {
-                return Err(crate::cozy::update(&self.api, wanted).await.err().unwrap_or_else(|| Error::new(Kind::Unavailable, "cozy_update_failed", note.message)));
-            }
-            // Its walk ends with this Calcifer, which restarts on the updated cozy; the next takes the render up where it stands.
-            return std::future::pending().await;
-        }
+        let Resolved::Release { package, function, card, wasm, .. } = resolved;
         let found = Package::of_card(package, function, &card, wasm.is_some());
         self.packages.lock().expect("packages lock").insert(at, found.clone());
         Ok(Package { moved, ..found })
     }
 
     /// A published package by `[org/]package[@release]` as a run `on` its machine would bind it, read only: that machine as it last
-    /// said, none started for it, no Runtime moved and cozy not updated (`published` does those, for a call). Read once a walk.
+    /// said, none started for it, no Runtime moved (`published` does that, for a call). Read once a walk.
     pub(crate) async fn read_published(&self, hub: &str, with: &str, on: &On) -> Result<Package, Error> {
         let at = (hub.to_owned(), with.to_owned(), format!("read {on}"));
         if let Some(found) = self.packages.lock().expect("packages lock").get(&at) {
@@ -385,9 +369,9 @@ impl Host {
         Ok(self.api.calcifer.submit_under(key, key, run, crate::store::Task::None, None).await.map_err(refused)?.run)
     }
 
-    /// Runs a turn of its walk sends `on` one machine: they go together (`Together`).
-    pub(crate) fn together(&self, on: On) -> Arc<Together> {
-        Arc::new(Together { api: self.api.clone(), on, members: Mutex::default() })
+    /// Runs a turn of `project`'s walk sends `on` one machine: they go together (`Together`).
+    pub(crate) fn together(&self, project: &Arc<super::Project>, on: On) -> Arc<Together> {
+        Together::new(self.api.clone(), project.clone(), on)
     }
 
     /// The run sent under `key`, if one was.
@@ -429,21 +413,6 @@ impl Host {
     /// The run once it ended on its machine, whatever of its outputs is still on its way here.
     pub(crate) async fn ended(&self, id: &RunId) -> Result<Run, Error> {
         self.until(id, |_| true).await
-    }
-
-    /// Calcifer's own run `id` once it ended: cozy's update (cl-978), kept in no project's journal.
-    async fn own_ended(&self, id: &RunId) -> Result<Run, Error> {
-        let calcifer = &self.api.calcifer;
-        let mut tail = calcifer.subscribe();
-        loop {
-            let row = calcifer.maintenance_store().run(id.as_str()).map_err(|e| refused(e.into()))?;
-            let row = row.ok_or_else(|| Error::new(Kind::NotFound, "run_not_found", format!("Cozy has no run {id}.")))?;
-            let run = calcifer.record(&row).map_err(refused)?;
-            if matches!(run.status, RunStatus::Completed | RunStatus::Failed | RunStatus::Canceled) {
-                return Ok(run);
-            }
-            crate::Calcifer::moved(&mut tail, id).await;
-        }
     }
 
     async fn until(&self, id: &RunId, and: impl Fn(&Run) -> bool) -> Result<Run, Error> {
@@ -488,22 +457,43 @@ impl Host {
         None
     }
 
-    /// Whether `machine` is there to fetch `sha256` from: it hasn't ended, its Hub isn't ending it, and it hasn't evicted them.
-    pub(crate) async fn fetchable(&self, sha256: &str, machine: &str) -> bool {
+    /// Whether `machine` is there to fetch `sha256` of the project in `folder` from: it hasn't ended, its Hub isn't ending it, and it
+    /// hasn't evicted them.
+    pub(crate) async fn fetchable(&self, folder: &Path, sha256: &str, machine: &str) -> bool {
         let machines = &self.api.machines;
+        // A project that's closing says nothing of what the machine has.
+        let Ok(scope) = crate::private_io::of_path(folder) else { return true };
         machines.named(machine).is_ok_and(|row| row.is_some_and(|row| row.state != MachineState::Ended))
             && machines.closing(machine).is_none()
-            && self.api.calcifer.still_holds(sha256, machine).await
+            && crate::private_io::context(scope, self.api.calcifer.still_holds(sha256, machine)).await
     }
 
-    /// `sha256`, which `machine` keeps, brought here now as an export brings an output: into its project's `files/`. Err: why not.
-    pub(crate) async fn fetch(&self, sha256: &str, machine: &str) -> Result<(), String> {
-        self.api.calcifer.bring(sha256, machine).await
+    /// `sha256`, which `machine` keeps for the project in `folder`, brought here now as an export brings an output: into its `files/`.
+    /// Err: why not.
+    pub(crate) async fn fetch(&self, folder: &Path, sha256: &str, machine: &str) -> Result<(), String> {
+        let scope = crate::private_io::of_path(folder).map_err(|e| e.into_message())?;
+        crate::private_io::context(scope, self.api.calcifer.bring(sha256, machine)).await
     }
 
-    /// One file of `project` from `hub`, when it holds it. Err: why not.
-    pub(super) async fn pull_one(&self, project: &super::Project, hub: &str, file: super::folder::File) -> Result<(), String> {
-        super::remote::pull_one(&self.api, project, hub, file).await
+    /// How much of `sha256`, which `machine` keeps for the project in `folder`, has come here in this try. 0 while nothing fetches it.
+    pub(super) async fn come(&self, folder: &Path, sha256: &str, machine: &str) -> u64 {
+        let Ok(scope) = crate::private_io::of_path(folder) else { return 0 };
+        crate::private_io::context(scope, async { self.api.calcifer.come(sha256, machine) }).await
+    }
+
+    /// Someone waits to send work to `machine`: if it's a rental, its idle clock starts over.
+    pub(super) async fn keeps(&self, machine: &str) {
+        let machines = &self.api.machines;
+        if machines.named(machine).is_ok_and(|row| row.is_some_and(|row| row.kind == api::calcifer::MachineKind::Rental))
+            && let Err(e) = machines.keepalive(machine).await
+        {
+            tracing::warn!(machine, "the keepalive for a box whose files are still coming: {}", e.message);
+        }
+    }
+
+    /// One file of `project`, a take of box `name`, from `hub`, when it holds it. Err: why not.
+    pub(super) async fn pull_one(&self, project: &super::Project, hub: &str, file: super::folder::File, name: &str) -> Result<(), String> {
+        super::remote::pull_one(&self.api, project, hub, file, name).await
     }
 
     /// Cancels run `number` on `machine` if it has not begun.
@@ -550,9 +540,12 @@ fn refused(error: crate::Error) -> Error {
 /// quoted them. Each member submits its run or leaves, as it drops; once each has, they go. No clock: every member's send ends.
 pub(crate) struct Together {
     api: Arc<Api>,
+    project: Arc<super::Project>,
     /// The machine they go to, as their quotes chose it.
     pub on: On,
     members: Mutex<Members>,
+    /// Those of them that wait for their prompts' rewrites, which go together too.
+    rewritten: OnceLock<Arc<Together>>,
 }
 
 #[derive(Default)]
@@ -568,12 +561,20 @@ type Submitted = (String, SubmitRun, tokio::sync::oneshot::Sender<Result<Run, Er
 pub(crate) const UNSENT: &str = "run_unsent";
 
 /// One run's place among those that go together, until it submits or leaves.
-pub(crate) struct Member(Mutex<Option<Arc<Together>>>);
+pub(crate) struct Member {
+    held: Mutex<Option<Arc<Together>>>,
+    /// The machine it goes to, also once it left them.
+    pub(crate) goes: On,
+}
 
 impl Together {
+    fn new(api: Arc<Api>, project: Arc<super::Project>, on: On) -> Arc<Self> {
+        Arc::new(Self { api, project, on, members: Mutex::default(), rewritten: OnceLock::new() })
+    }
+
     pub(crate) fn member(self: &Arc<Self>) -> Member {
         self.members.lock().expect("members lock").left += 1;
-        Member(Mutex::new(Some(self.clone())))
+        Member { held: Mutex::new(Some(self.clone())), goes: self.on.clone() }
     }
 
     /// One member submitted `run`, or left: the last sends what was submitted.
@@ -587,8 +588,9 @@ impl Together {
                 false => return,
             }
         };
-        let (Ok(runtime), calcifer) = (tokio::runtime::Handle::try_current(), self.api.calcifer.clone()) else { return };
-        runtime.spawn(async move {
+        let (Ok(_), calcifer) = (tokio::runtime::Handle::try_current(), self.api.calcifer.clone()) else { return };
+        // The project's own: stopped with its walk, or a run would be recorded here once the project is open elsewhere and has sent it anew.
+        self.project.spawn(async move {
             let (asks, answers): (Vec<_>, Vec<_>) = runs.into_iter().map(|(key, run, answer)| ((key, run), answer)).unzip();
             for (answer, submitted) in answers.into_iter().zip(calcifer.submit_batch(asks).await) {
                 let _ = answer.send(submitted.map(|submitted| submitted.run).map_err(refused));
@@ -599,17 +601,26 @@ impl Together {
 
 impl Member {
     fn take(&self) -> Option<Arc<Together>> {
-        self.0.lock().expect("member lock").take()
+        self.held.lock().expect("member lock").take()
     }
 
     /// The machine its run goes to with the others; none once it left them.
     pub(crate) fn on(&self) -> Option<On> {
-        self.0.lock().expect("member lock").as_ref().map(|together| together.on.clone())
+        self.held.lock().expect("member lock").as_ref().map(|together| together.on.clone())
     }
 
     /// Leaves the others, which go without it: it waits for an install, and is sent alone once that's done (owner, cl-973).
     pub(crate) fn leave(&self) {
         if let Some(together) = self.take() {
+            together.left(None);
+        }
+    }
+
+    /// Its prompt's rewrite is in line: it goes with those that wait for theirs, and what's ready goes without them (cl-1714).
+    pub(crate) fn awaits_rewrite(&self) {
+        let mut held = self.held.lock().expect("member lock");
+        if let Some(together) = held.take() {
+            *held = together.rewritten.get_or_init(|| Together::new(together.api.clone(), together.project.clone(), together.on.clone())).member().take();
             together.left(None);
         }
     }

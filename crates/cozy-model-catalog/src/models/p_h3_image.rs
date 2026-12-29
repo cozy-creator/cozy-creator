@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/p-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON,
@@ -28,7 +28,7 @@ pub struct UpscaleInput {
     pub image: StagedMedia,
     #[cozy(default = 8, range(1.0..=16.0), extra_json = "{\"step\":1,\"unit\":\"MP\"}")]
     pub megapixels: f64,
-    #[cozy(default = 0.85, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.85, gt = 0.0, le = 1.0, hidden)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }
@@ -136,9 +136,9 @@ const fn ph3_recipe(
 }
 
 const RECIPES: &[RecipeSpec] = &[
-    ph3_recipe("fp8", "fp8", "FP8", "sha256:8d46baf07bbbaa9cd14d65bc4f16a051e0fb47bfa9384b04fcbfea1bf84999d1", "fp8.rowwise", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
-    ph3_recipe("int8", "int8", "INT8", "sha256:bfc877e45a72f4b9943e0fe8936393e5feefc1c96e1ed7940a236315e99b5302", "int8.convrot", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
-    ph3_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:1a26132d2b27648d057c57d6e9eef99d9ec91fac818ed733bedc7cb064f5fb95", "int8.convrot", &[
+    ph3_recipe("fp8", "fp8", "FP8", "sha256:6e77db9560d1018db809e57ee8f00361fc25cb677bc29633260f38f2352aa12e", "fp8.rowwise", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
+    ph3_recipe("int8", "int8", "INT8", "sha256:8a2e49e2dec6cda123bfb47ecda15de74793229b8c3844d4700c8466e4029b99", "int8.convrot", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
+    ph3_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:c09070e87cf219095d5c12472e74b8d7601654e6bc9869b5d8e68d69b51f4ec9", "int8.convrot", &[
         ("text_encoder.*", "ggml.q8_0"),
         ("prompt_upsampler.*", "ggml.q8_0"),
         ("transformer.transformer_blocks.0.ff.net.2.weight", "int8.convrot"),
@@ -165,9 +165,9 @@ pub const SPEC: ModelSpec = ModelSpec {
     entrypoints: ENTRYPOINTS,
     slots: GENERATE_SLOTS,
     parallel_degrees: &[1],
-    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 8.0, default_mp: 4.0 }),
+    canvas: Some(CanvasPolicy { grid: 32, min_side: 256, max_side: 8192, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
-        dialect: "natural",
+        form: Some(PromptForm::Words),
         edit_first: true,
         capabilities: &["t2i", "edit", "ref"],
         styles: &["realistic", "cinematic", "illustration"],
@@ -192,13 +192,14 @@ pub const SPEC: ModelSpec = ModelSpec {
             },
             user_i2i: NativeUserFormat::MediaHeaderPrefix {
                 item_template: "<Picture {n}>: <__media__>",
+                draft_prefix: Some("Edit <Picture 1>. "),
             },
             temperature: 0.0,
-            max_tokens: 1024,
-            edit_max_tokens: Some(1536),
+            max_tokens: 4096,
+            edit_max_tokens: Some(4096),
             top_p: Some(1.0),
             thinking: Some(true),
-            unwrap: NativeOutputUnwrapSpec::None,
+            unwrap: NativeOutputUnwrapSpec::Ph3Upsampler,
             ..NativeRewriterSpec::DEFAULT
         }),
     },

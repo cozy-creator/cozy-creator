@@ -8,10 +8,11 @@ import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "
 import { carryOnMove } from "../carry"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
+import { AsksNotice, NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
 import { SlowNotice } from "../RenderTime"
-import { ContinueFrom, Segments } from "../Segments"
+import { Segments } from "../Segments"
 import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
@@ -121,7 +122,8 @@ export function hasStatusNotice(view: NodeRecord, will: string | null | undefine
     view.ui.waiting ||
       (asset.standing === "making" && view.run?.stalled) ||
       view.ui.noRoom ||
-      view.ui.noMachine,
+      view.ui.noMachine ||
+      view.ui.asks,
   )
 }
 
@@ -168,14 +170,9 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
       </div>
     )
   }
-  // Its models fit on none of its machines' disks (cl-1175): how much room it lacks, and where to get a machine with room.
-  if (view.ui.noRoom) {
-    return (
-      <div className="status mak">
-        {view.ui.noRoom.line} <Act label="Machines" onClick={store.ports.askMachine} />
-      </div>
-    )
-  }
+  // Its models fit on none of its machines' disks (cl-1175): how much room it lacks, and the ways out.
+  if (view.ui.noRoom) return <NoRoomNotice key={view.ui.noRoom.missed?.line} name={name} held={view.ui.noRoom} />
+  if (view.ui.asks) return <AsksNotice key={view.ui.asks.missed?.line} name={name} asks={view.ui.asks} />
   // Its machines lack a GPU or memory for it (cl-1279, cl-1585): why, and where to get one that can run it.
   if (view.ui.noMachine) {
     return (
@@ -271,7 +268,6 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
               <>
                 {/* Slow here, opened from Render's row: first under the frame (cl-1004). */}
                 <SlowNotice name={name} view={view} />
-                {vm.showContinueFrom && <ContinueFrom name={name} view={view} />}
                 {vm.showBar && <Bar view={view} name={name} />}
                 {/* Looking at a take an image tool made, hide its tool and words: they belong to the next take. */}
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}

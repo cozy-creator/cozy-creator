@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/minimax-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON,
@@ -33,10 +33,26 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
             ("decode", &["vae_decoder"]),
             ("denoise", &["transformer"]),
         ],
+        archs: &[("transformer", &["cozy.minimax_h3_image.dit/1"])],
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),
         primary: Some(true),
+        ..SlotSpec::EMPTY
+    },
+    SlotSpec {
+        name: "vae",
+        kind: SlotKind::Vae,
+        required: false,
+        default_ref: None,
+        class: Some("H3ImageDecoder"),
+        components: &["vae_decoder"],
+        component_use: &[
+            ("decode", &["vae_decoder"]),
+        ],
+        loras: Some(&[]),
+        encoded_leaves: Some("accept"),
+        label: Some("VAE decoder"),
         ..SlotSpec::EMPTY
     },
     SlotSpec {
@@ -127,10 +143,6 @@ const H3_IMAGE_DIT_INCLUDE: &[&str] = &[
     "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight",
     "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight",
     "transformer.context_embedder.weight",
-    "vae_decoder.decoder.transformer_blocks.*.attn.to_[qkv].weight",
-    "vae_decoder.decoder.transformer_blocks.*.attn.to_out.0.weight",
-    "vae_decoder.decoder.transformer_blocks.*.ff.net.0.proj.weight",
-    "vae_decoder.decoder.transformer_blocks.*.ff.net.2.weight",
 ];
 
 const fn h3_image_pe_recipe(
@@ -156,7 +168,7 @@ const fn h3_image_dit_recipe(
         name, lane, export, fingerprint, calibrate: None, model_class: "H3Image",
         component_use: &[("decode", &["vae_decoder"]), ("denoise", &["transformer"])],
         plan: QuantizePlanSpec {
-            kind: "quantization", encoding: "int8.convrot", components: &["transformer", "vae_decoder"],
+            kind: "quantization", encoding: "int8.convrot", components: &["transformer"],
             include: H3_IMAGE_DIT_INCLUDE, exclude: &[], encodings,
             output_precision: Some("preserve"), hook: None,
         },
@@ -164,10 +176,21 @@ const fn h3_image_dit_recipe(
 }
 
 const RECIPES: &[RecipeSpec] = &[
-    h3_image_pe_recipe("expander_q8_0", "q8_0", "EXPANDER_Q8_0", "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9", &[]),
-    h3_image_pe_recipe("expander_q4_k", "q4_k", "EXPANDER_Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.blk.*.ffn_*", "ggml.q4_k")]),
-    h3_image_dit_recipe("int8", "int8", "INT8", "sha256:73bdfd546d21e3a31b41cc19303128a8dc2d6f4a46b11b62ab5167929c06db81", &[]),
-    h3_image_dit_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:70f67e244d9be510f0473e289a7ee23274e3332482eecf3f0b014032be2ec99b", &[("transformer.transformer_blocks.*", "nvfp4")]),
+    h3_image_pe_recipe("expander_q8_0", "q8_0", "EXPANDER_Q8_0", "sha256:7daf0f84e1e7797d3721e70b463ad720422574d862f2871fe4b134fdae307a72", &[]),
+    h3_image_pe_recipe("expander_q4_k", "q4_k", "EXPANDER_Q4_K", "sha256:475275bbd89e7fd2dc5b06dfd06f858ca4d4d03384b9159824c2fe8881d8be97", &[("model.blk.*.ffn_*", "ggml.q4_k")]),
+    h3_image_dit_recipe("int8", "int8", "INT8", "sha256:c7a5150efd168a3ea1878fe9babd4e1840e53842d860b9385f296eb635929e97", &[]),
+    h3_image_dit_recipe(
+        "nvfp4",
+        "nvfp4",
+        "NVFP4",
+        "sha256:3e75ae4844df9030b0e28195e3648f81fe75dd04f8f2dfc2caf91f3cb1705120",
+        &[
+            ("transformer.transformer_blocks.0.ff.net.2.weight", "int8.convrot"),
+            ("transformer.transformer_blocks.1.ff.net.2.weight", "int8.convrot"),
+            ("transformer.transformer_blocks.2.ff.net.2.weight", "int8.convrot"),
+            ("transformer.transformer_blocks.*", "nvfp4"),
+        ],
+    ),
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
@@ -187,9 +210,9 @@ pub const SPEC: ModelSpec = ModelSpec {
     entrypoints: ENTRYPOINTS,
     slots: GENERATE_SLOTS,
     parallel_degrees: &[1],
-    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4608, max_mp: 20.0, default_mp: 4.0 }),
+    canvas: Some(CanvasPolicy { grid: 32, min_side: 512, max_side: 8192, max_mp: 20.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
-        dialect: "natural",
+        form: Some(PromptForm::Words),
         edit_first: true,
         capabilities: &["t2i", "edit", "ref", "typography"],
         styles: &["realistic", "cinematic", "illustration", "editorial"],
@@ -229,7 +252,11 @@ pub const SPEC: ModelSpec = ModelSpec {
             edit_presence_penalty: Some(0.0),
             thinking: Some(true),
             stop: &["<|im_end|>", "<|endoftext|>"],
-            unwrap: NativeOutputUnwrapSpec::JsonField(&["expanded_caption", "caption", "prompt"]),
+            unwrap: NativeOutputUnwrapSpec::LastJsonObject {
+                prompt_keys: &["expanded_caption", "caption", "prompt"],
+                aspect_key: Some("target_aspect_ratio"),
+                ratio_follow_key: Some("aspect_ratio"),
+            },
             ..NativeRewriterSpec::DEFAULT
         }),
     },

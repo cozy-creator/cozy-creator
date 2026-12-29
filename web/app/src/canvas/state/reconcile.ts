@@ -1,4 +1,4 @@
-import type { Asset, NoMachine, NoRoom, Standing } from "../../api/calcifer"
+import type { Asks, Asset, NoMachine, NoRoom, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 import { transitionOverlay, type OverlayEffect } from "./nodeOverlay"
 import {
@@ -18,6 +18,9 @@ export interface ProjectSnapshot {
   readonly queued: ReadonlySet<string>
   readonly noRoom: ReadonlyMap<string, NoRoom>
   readonly noMachine: ReadonlyMap<string, NoMachine>
+  readonly asks: ReadonlyMap<string, Asks>
+  readonly rewriting: ReadonlySet<string>
+  readonly fetching: ReadonlyMap<string, string>
   readonly warnings: ReadonlyMap<string, string[]>
   readonly entityLinked: ReadonlyMap<string, Standing | "failed">
   /** The project's revision that what's here of a name is from: a box, or that there's none by it. */

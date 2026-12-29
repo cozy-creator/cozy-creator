@@ -1057,13 +1057,9 @@ impl Machine {
     }
 
     /// Immediately purges a terminal run's artifacts, input/output blobs, staging/scratch, and
-    /// journal rows on the machine. Tolerates `404` for older engines that do not serve this route.
+    /// journal rows on the machine, and one it doesn't know too. A `404` is an engine that can't.
     pub(crate) async fn purge_artifacts(&self, id: &str) -> Result<(), Error> {
-        match self.send(|| self.request(Method::DELETE, path::RUN_ARTIFACTS, &[id])).await {
-            Ok(_) => Ok(()),
-            Err(Error::Refused { status: 404, .. }) => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.send(|| self.request(Method::DELETE, path::RUN_ARTIFACTS, &[id])).await.map(drop)
     }
 
     /// Marks exported outputs as durably saved on the client (`POST /v1/outputs/saved`) so
@@ -1748,8 +1744,6 @@ fn transport(error: reqwest::Error) -> Error {
     }
 }
 
-/// How long `presented_leaf` waits for TCP connect + TLS handshake.
-const LEAF_WAIT: Duration = Duration::from_secs(10);
 /// Stagger delay between starting successive candidate peer endpoints (Happy Eyeballs).
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 /// Per-candidate TCP + pinned-TLS handshake timeout when racing multiple peer endpoints.
@@ -1860,31 +1854,6 @@ pub(crate) async fn race_pinned_connect(
     }
 
     Err(Error::Unreachable(errors.join("; ")))
-}
-
-/// The TLS leaf (DER) the machine at `address` presents, whatever it is. Nothing is sent: the
-/// handshake is refused once the leaf is seen.
-pub(crate) async fn presented_leaf(address: &str) -> Result<Vec<u8>, Error> {
-    let unreachable = |e: std::io::Error| Error::Unreachable(format!("{address}: {e}"));
-    let timed_out = || Error::Unreachable(format!("{address}: TLS probe timed out after {}s", LEAF_WAIT.as_secs()));
-    let pinned = Arc::new(Pinned::new([0; 32]));
-    let tcp = tokio::time::timeout(LEAF_WAIT, tokio::net::TcpStream::connect(address))
-        .await
-        .map_err(|_| timed_out())?
-        .map_err(unreachable)?;
-    let name = ServerName::try_from(SERVER_NAME).expect("a DNS name");
-    let refused = tokio::time::timeout(
-        LEAF_WAIT,
-        tokio_rustls::TlsConnector::from(Arc::new(tls(pinned.clone()))).connect(name, tcp),
-    )
-    .await
-    .map_err(|_| timed_out())?;
-    let seen = pinned.seen.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match (seen, refused) {
-        (Some(leaf), _) => Ok(leaf),
-        (None, Err(e)) => Err(unreachable(e)),
-        (None, Ok(_)) => Err(Error::Unreachable(format!("{address} presented no TLS leaf"))),
-    }
 }
 
 /// TLS that admits exactly the leaf whose sha256 is the pin, whatever its name or dates say.

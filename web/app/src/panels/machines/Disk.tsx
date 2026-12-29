@@ -1,6 +1,7 @@
-import type { Machine, MachineStatus } from "../../api/calcifer"
+import type { DiskFull, Machine, MachineStatus } from "../../api/calcifer"
 import { Section } from "../common"
-import { bytes } from "../format"
+import { diskBytes as bytes } from "../format"
+import { useRemovable } from "./removable"
 
 /** Nearly full (cl-1100, cl-1175): its room for downloads (free past what Cozy keeps free, with the models nothing uses, which a download
  *  clears) is less than its usual models need, as Calcifer judges it. Null when it isn't, or doesn't say. */
@@ -48,6 +49,7 @@ export function Disk({ machine, status }: { machine: Machine; status: MachineSta
             <li key={kind} data-kind={kind}>
               <i className={`dpart ${kind}`} />
               {label} <b>{bytes(parts[kind])}</b>
+              {kind === "models" && status.disk_budget_bytes > 0 && ` of the ${bytes(status.disk_budget_bytes)} they may take`}
             </li>
           ))}
         </ul>
@@ -56,10 +58,22 @@ export function Disk({ machine, status }: { machine: Machine; status: MachineSta
       )}
       {full && (
         <p className="disk-full">
-          Nearly full: {bytes(full.room)} of room for models, and its usual models need {bytes(full.needs)}. A render whose models don't fit
-          waits: {machine.kind === "rental" ? "rent a machine with a bigger disk" : `free up space on ${machine.kind === "local" ? "this" : "that"} computer`}, or render on a new rental.
+          Nearly full: there's room for {bytes(full.room)} of models{status.disk_leaves_bytes ? `, as Cozy leaves ${bytes(status.disk_leaves_bytes)} free` : ""}. A render whose models don't fit waits: {machine.kind === "rental" ? "rent a machine with a bigger disk" : `free up space on ${machine.kind === "local" ? "this" : "that"} computer`}, or render on a new rental.
         </p>
       )}
+    </Section>
+  )
+}
+
+/** This computer's disk with no room for its machine to start: that, and the models that can go for it (cl-1857). */
+export function FullDisk({ machine, full }: { machine: Machine; full: DiskFull }) {
+  const { models, rows } = useRemovable(machine.name, full.models)
+  return (
+    <Section title="Disk">
+      <p className="warn" role="alert">
+        {full.line} {models.length ? "Remove a model you don't need, or free some room otherwise." : "Free some room on it."}
+      </p>
+      {rows}
     </Section>
   )
 }

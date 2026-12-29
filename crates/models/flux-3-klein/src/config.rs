@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{COZY_ARCH_FLUX3_KLEIN_DIT, Component, Header, V2_REQUIRED_ERROR};
+use tensorfs::format::{COZY_ARCH_FLUX3_KLEIN_DIT, Component, Header};
 
 pub const FLUX3_PATCH_PX: u32 = 16;
 pub const FLUX3_DEFAULT_ALPHA: f64 = 16.0;
@@ -23,7 +23,7 @@ pub const FLUX3_TURBO_DEFAULT_STEPS: usize = 16;
 pub const FLUX3_TURBO_MAX_STEPS: usize = 100;
 pub const FLUX3_BASE_DEFAULT_GUIDANCE: f32 = 4.0;
 pub const FLUX3_MAX_GUIDANCE: f32 = 20.0;
-pub const FLUX3_UPSCALE_DEFAULT_DENOISE: f64 = 0.6;
+pub const FLUX3_UPSCALE_DEFAULT_DENOISE: f64 = 0.35;
 pub const FLUX3_MIN_SIDE: u32 = 64;
 pub const FLUX3_MAX_SIDE: u32 = 4096;
 pub const FLUX3_MATCH_MAX_PIXELS: u64 = 4 * 1024 * 1024;
@@ -117,19 +117,12 @@ impl Flux3KleinConfig {
     /// Validate a `cozytensors/2` header's `arch` tag (`cozy.flux_3_klein.dit/1`) and deserialize
     /// [`Flux3KleinConfig`] from `component_name`.
     pub fn from_v2_header(header: &Header, component_name: &str) -> strassen::Result<Self> {
-        if !header.is_v2() {
-            return Err(strassen::Error::Weights(V2_REQUIRED_ERROR.to_owned()));
-        }
-        let arch = header.component_arch(component_name);
-        if arch != Some(COZY_ARCH_FLUX3_KLEIN_DIT) {
-            return Err(strassen::Error::Config(format!(
-                "component {component_name:?}: expected arch {COZY_ARCH_FLUX3_KLEIN_DIT:?}, found {arch:?}"
-            )));
-        }
-        let comp = header.component(component_name).ok_or_else(|| {
-            strassen::Error::Weights(format!("missing component {component_name:?}"))
-        })?;
-        Self::from_config(comp)
+        strassen_model::component_config_of_arch(
+            header,
+            component_name,
+            COZY_ARCH_FLUX3_KLEIN_DIT,
+            Self::from_config,
+        )
     }
 }
 

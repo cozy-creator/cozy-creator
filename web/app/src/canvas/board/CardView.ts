@@ -16,7 +16,7 @@ export interface Hit { name: string; part: Part }
 /** Every colour comes from the page's tokens (tokens.css), read once per theme. */
 export interface Palette {
   card: number; well: number; line: number; ink: number; mute: number; select: number
-  queued: number; running: number; unseen: number; failed: number; ember: number; ember2: number; slot: number; check: string; check2: string
+  queued: number; paused: number; running: number; unseen: number; failed: number; ember: number; ember2: number; slot: number; check: string; check2: string
   box: number; edge: number; edgeAlpha: number; shade: number; shadeAlpha: number
   line2: number; mark: number; markAlpha: number; mark2: number; mark2Alpha: number
   noteBg: number; noteEdge: number; noteEdgeAlpha: number; noteLatch: number; noteLatchAlpha: number
@@ -354,14 +354,17 @@ export class CardView {
     }
     const progress = show.progress
     if (!progress || progress.phase === "local") return
-    const time = progress.time
+    const cancel = progress.cancel ? 70 : 0
+    // A size that leaves its words too little room goes to the end of the line above, where no time stands: the words name what is waited for.
+    const fits = !progress.count || width(progress.state, BODY, false, true) + 6 + width(progress.count, BODY, false, true) <= w - cancel - 8
+    const above = !fits && Boolean(progress.leads) && !progress.time
+    const time = above ? progress.count : progress.time
     const timeWidth = time ? width(time, SMALL) : 0
     label("machine", ellipsis(progress.machine, w - timeWidth - 8, SMALL), 0, y, w - timeWidth - 8, { size: SMALL, color: colors.mute })
     if (time) label("time", time, w - timeWidth, y, timeWidth, { size: SMALL, color: colors.mute })
-    y += UNDER.machine
-    const cancel = progress.cancel ? 70 : 0
-    const count = progress.count ? width(progress.count, BODY, false, true) : 0
-    const words = ellipsis(progress.state, Math.max(0, w - cancel - count - (count ? 6 : 0) - 8), BODY, false, true, true)
+    if (progress.machine || time) y += UNDER.machine
+    const count = progress.count && !above ? width(progress.count, BODY, false, true) : 0
+    const words = ellipsis(above ? progress.state.replace(/,$/, "") : progress.state, Math.max(0, w - cancel - count - (count ? 6 : 0) - 8), BODY, false, true, true)
     // Waiting on a download or an install, its words lead to it on its machine (cl-1205, cl-1218).
     const color = progress.phase === "failed" ? colors.failed : progress.leads ? colors.ember2 : colors.ink
     label("progress", words, 0, y + 4, w - cancel - count, { size: BODY, color, bold: true })
@@ -813,7 +816,7 @@ export class CardView {
         anim.load.visible = false
       }
       if (rendering) {
-        const color = show.state === "queued" ? env.palette.queued : env.palette.running
+        const color = show.state === "queued" || show.state === "paused" ? env.palette.queued : env.palette.running
         const zoomBand = Math.round(Math.max(0.05, env.zoom) * 16)
         const ringKey = `${body.w}:${body.h}:${color}:${still ? 1 : 0}:${zoomBand}`
         if (anim.ringKey !== ringKey) {

@@ -19,7 +19,8 @@ pub mod host_cache;
 pub use host_cache::{
     PinnedHostBudget, PinnedHostReservation, compute_host_cache_limit_bytes,
     detect_total_host_ram_bytes, global_pinned_host_budget, host_admission_allows,
-    live_host_admission_allows, live_host_ram_suffices, most_pinned_bytes, most_pinned_host_bytes,
+    live_host_admission_allows, live_host_ram_suffices, live_host_shortage, most_pinned_bytes, most_pinned_host_bytes,
+    runs_slow_down, when_runs_slow_down,
 };
 
 /// Deterministic 4-regime execution selector (`FullResident` / `DoubleBuffered` / `SingleBlock` /
@@ -27,7 +28,7 @@ pub use host_cache::{
 /// `PrefixPinSummary`).
 pub mod regime;
 pub use regime::{
-    ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
+    DRIVER_ROOM_BYTES, ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
     PhysicalFloor, PinClass, PrefixPinSummary, RegimeDecision, RegimeInput, ResidencyPriority,
     check_physical_fit_against, measured_usable_vram_bytes, select_regime,
 };

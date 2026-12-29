@@ -31,12 +31,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
     BlockId, DType, ElementwiseOp, GateMode, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode,
-    SlotId, StateId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_weights_bytes,
+    SlotId, StateId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_bytes,
 };
 use crate::exec::kernels::{ExecTarget, is_cuda_ggml_linear_kernel, select_kernel};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
-    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
+    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, copied_bytes, tiled_tensor_desc,
 };
 use crate::exec::schedule_opt::{
     F32DecodeSlot, ScheduleOptPlan, act_quant_layout, collect_zero_copy_reshape_aliases,
@@ -238,6 +238,8 @@ pub enum CheckError {
         ready_event: EventId,
         free_event: EventId,
     },
+    #[error("a wait on {0} comes before the event is recorded, and so waits for nothing")]
+    WaitBeforeRecord(EventId),
     #[error("copy stream has undrained SignalCopyReady event(s) at TerminalJoin: {undrained:?}")]
     UndrainedCopyStream { undrained: Vec<EventId> },
     #[error(
@@ -305,7 +307,8 @@ fn check_input_in_backing(
     }
 }
 
-/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only a `by_segment` value may lie outside.
+/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only an `unwritten` value may lie outside, or a copy
+/// that waits in RAM.
 fn check_output_in_backing(
     graph: &OpGraph,
     val: ValId,
@@ -313,10 +316,49 @@ fn check_output_in_backing(
     arena_backing_bytes: u64,
     context: &str,
 ) -> Result<(u64, u64), CheckError> {
-    match graph.by_segment.contains(&val) {
+    match graph.unwritten.contains(&val) || graph.in_ram(val) {
         true => check_input_in_backing(slice, arena_backing_bytes, context),
         false => check_slice_in_backing(slice, arena_backing_bytes, context),
     }
+}
+
+/// What waits in RAM lies in the step's own page-locked RAM, within the bytes that the plan takes, and nothing else does.
+fn check_place_in_ram(graph: &OpGraph, plan: &CompiledPlan, val: ValId, slice: &ArenaSlice) -> Result<(), CheckError> {
+    if slice.in_ram().is_some() != graph.in_ram(val) {
+        return Err(CheckError::InvalidVmmReservation { context: format!("{val} is planned in RAM, or elsewhere, and the graph says the other") });
+    }
+    if let Some(at) = slice.in_ram() {
+        check_slice_in_backing(&ArenaSlice { offset: at, ..*slice }, plan.arena.ram_bytes, &format!("{val} in RAM"))?;
+    }
+    Ok(())
+}
+
+/// Only [`OpKind::FromRam`] reads what waits in RAM, and it reads one piece of it. That nobody reads a place there before it's
+/// written, or writes one that is still to be read, is what the check of the arena finds: the places in RAM are compared like
+/// all others, in the order of the computing stream, on which these copies run.
+fn check_copies_to_and_from_ram(graph: &OpGraph, node: &OpNode) -> Result<(), CheckError> {
+    let refuse = |detail: String| Err(CheckError::InvalidNodeBinding { node_id: node.id, detail });
+    let reads = matches!(node.op, OpKind::FromRam { .. });
+    if let Some(input) = node.inputs.iter().find(|&&input| graph.in_ram(input) != reads) {
+        return refuse(format!("{} reads {input}, which {} in RAM", node.op.tag(), if reads { "isn't" } else { "waits" }));
+    }
+    let (&[input], &[output]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return if reads || matches!(node.op, OpKind::ToRam) { refuse("a copy to or from RAM has one value on each side".to_owned()) } else { Ok(()) };
+    };
+    let (Some(from), Some(to)) = (graph.value_desc(input), graph.value_desc(output)) else { return refuse("missing descriptor".to_owned()) };
+    let as_expected = match node.op {
+        OpKind::ToRam => from == to,
+        OpKind::FromRam { axis, start, len } => {
+            axis < from.shape.len()
+                && from.shape[..axis].iter().all(|&len| len == 1)
+                && start.checked_add(len).is_some_and(|end| end <= from.shape[axis])
+                && to.dtype == from.dtype
+                && to.shape.len() == from.shape.len()
+                && to.shape.iter().zip(&from.shape).enumerate().all(|(at, (&to, &from))| to == if at == axis { len } else { from })
+        }
+        _ => true,
+    };
+    if as_expected { Ok(()) } else { refuse(format!("{} of {:?} gives {:?}", node.op.tag(), from.shape, to.shape)) }
 }
 
 /// The labels are written out only for an error: every output is compared with every live value.
@@ -452,6 +494,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut pinned_non_block_backing: u64 = 0;
     let mut has_pinned_non_block_res = false;
     let mut pinned_block_backing: BTreeMap<BlockId, u64> = BTreeMap::new();
+    let mut block_values_backing: BTreeMap<BlockId, u64> = BTreeMap::new();
     let mut ring_slot_backing: BTreeMap<SlotId, u64> = BTreeMap::new();
     let mut ulysses_comm_backing: u64 = 0;
     let mut has_ulysses_comm_res = false;
@@ -499,6 +542,13 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 {
                     return Err(CheckError::InvalidVmmReservation {
                         context: format!("duplicate PinnedBlock({block_id}) reservation"),
+                    });
+                }
+            }
+            VmmHandleRole::BlockValues(block_id) => {
+                if block_values_backing.insert(block_id, res.aligned_bytes).is_some() {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: format!("duplicate BlockValues({block_id}) reservation"),
                     });
                 }
             }
@@ -583,10 +633,14 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         });
     }
     for (&val_id, slice) in &plan.arena.value_slices {
-        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.by_segment.contains(&val_id) || graph.inputs.contains(&val_id))) {
+        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.unwritten.contains(&val_id) || graph.inputs.contains(&val_id) || graph.in_ram(val_id))) {
             return Err(CheckError::InvalidVmmReservation {
                 context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
             });
+        }
+        check_place_in_ram(graph, plan, val_id, slice)?;
+        if graph.in_ram(val_id) && graph.outputs.contains(&val_id) {
+            return Err(CheckError::InvalidVmmReservation { context: format!("{val_id} waits in RAM, and the graph gives it out") });
         }
         let _ = check_input_in_backing(
             slice,
@@ -629,6 +683,15 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
+    for (at, block) in graph.blocks.iter().enumerate().filter(|&(at, _)| !plan.streams(at)) {
+        let required_bytes = graph.travelling(at).map(|(_, bytes)| bytes).sum();
+        let reservation_bytes = block_values_backing.get(&block.id).copied().unwrap_or(0);
+        if required_bytes > reservation_bytes {
+            let context = format!("what travels with block {}", block.id);
+            return Err(CheckError::BackingOutOfBounds { context, required_bytes, reservation_bytes });
+        }
+    }
+
     // Build exact pinned weight identity set `(slot, key, bytes, encoding)`.
     let mut pinned_weight_set: BTreeSet<WeightIdentity> = BTreeSet::new();
     for w in &graph.pinned_weights {
@@ -640,8 +703,8 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
-    let blocks_by_id: BTreeMap<BlockId, &crate::exec::graph::BlockSummary> =
-        graph.blocks.iter().map(|b| (b.id, b)).collect();
+    let blocks_by_id: BTreeMap<BlockId, usize> =
+        graph.blocks.iter().enumerate().map(|(at, block)| (block.id, at)).collect();
 
     // 1. Partition into independent Copy and Compute stream timelines while checking stream tags.
     let mut copy_ops: Vec<(usize, &ScheduleOp)> = Vec::new();
@@ -702,6 +765,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut copy_free_waits: Vec<(EventId, SlotRef)> = Vec::new();
     let mut running_free_waits: Vec<EventId> = Vec::new();
     let mut slot_gen_weights: BTreeMap<SlotRef, BTreeSet<WeightIdentity>> = BTreeMap::new();
+    let mut slot_of_input: BTreeMap<ValId, SlotRef> = BTreeMap::new();
     let mut h2d_node_exec_counts: BTreeMap<NodeId, usize> = BTreeMap::new();
 
     for (copy_pos, (_, op)) in copy_ops.iter().enumerate() {
@@ -710,6 +774,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 node_id,
                 block,
                 weights,
+                inputs,
                 slot,
                 bytes,
                 ..
@@ -753,7 +818,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
 
                 // Verify ring/staging slot VMM reservation covers this H2D transfer including the
                 // 256-byte per-weight staging alignment applied by `weight_h2d` (`#5365` MF1).
-                let staged_required = staged_weights_bytes(weights).unwrap_or(u64::MAX).max(*bytes);
+                let staged_required = staged_bytes(weights, inputs).unwrap_or(u64::MAX).max(*bytes);
                 if staged_required > 0 {
                     let backed = ring_slot_backing.get(&slot.slot).copied().unwrap_or(0);
                     if staged_required > backed {
@@ -794,7 +859,10 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                                 ),
                             });
                         }
-                        if weights.len() != 1 || &weights[0] != expected_w || *bytes != expected_w.bytes
+                        if weights.len() != 1
+                            || &weights[0] != expected_w
+                            || *bytes != expected_w.bytes
+                            || !inputs.is_empty()
                         {
                             return Err(CheckError::WeightBindingMismatch {
                                 context: format!("WeightH2D({slot}, node {nid})"),
@@ -807,17 +875,20 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         *h2d_node_exec_counts.entry(*nid).or_insert(0) += 1;
                     }
                     (None, Some(bid)) => {
-                        let blk = blocks_by_id.get(bid).ok_or_else(|| {
+                        let &at = blocks_by_id.get(bid).ok_or_else(|| {
                             CheckError::WeightBindingMismatch {
                                 context: format!("WeightH2D({slot})"),
                                 detail: format!("unknown block {bid}"),
                             }
                         })?;
-                        if weights != &blk.weights || *bytes != blk.weight_bytes {
+                        if *weights != graph.blocks[at].weights
+                            || *inputs != graph.block_takes(at)
+                            || *bytes != copied_bytes(graph, at)
+                        {
                             return Err(CheckError::WeightBindingMismatch {
                                 context: format!("WeightH2D({slot}, block {bid})"),
                                 detail: format!(
-                                    "streamed weights/bytes do not match block {bid} descriptor"
+                                    "streamed weights/inputs/bytes do not match block {bid} descriptor"
                                 ),
                             });
                         }
@@ -834,6 +905,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 let staged_ids: BTreeSet<WeightIdentity> =
                     weights.iter().map(weight_identity).collect();
                 slot_gen_weights.insert(*slot, staged_ids);
+                slot_of_input.extend(inputs.iter().map(|&(val, _)| (val, *slot)));
 
                 state.live_generation = Some(slot.generation);
                 state.signaled_ready = false;
@@ -968,7 +1040,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
             }
         }
         let final_compute_pos = compute_ops.len();
-        for &out_val in &graph.outputs {
+        for &out_val in graph.outputs.iter().filter(|out| !graph.leaving.contains(out)) {
             last_use_compute_pos.insert(out_val, final_compute_pos);
         }
         tile_last_use_per_op.push(last_use_compute_pos);
@@ -1345,6 +1417,10 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         detail: "OpKind::WeightH2D cannot execute as ComputeNode".to_owned(),
                     });
                 }
+                check_copies_to_and_from_ram(graph, node)?;
+                for (val, slice) in input_slices.iter().chain(output_slices) {
+                    check_place_in_ram(graph, plan, *val, slice)?;
+                }
                 if is_tiled && active_tile.is_none() {
                     return Err(CheckError::InvalidTileSchedule {
                         context: ctx.clone(),
@@ -1611,9 +1687,17 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     }
                 }
 
-                // B. Verify weight staging slot readiness, live generation, non-freed state, AND
+                // B. Verify staging slot readiness, live generation, non-freed state, AND
                 //    exact `(slot, key, bytes, encoding)` weight bindings against OpGraph.
-                if let Some(slot_ref) = weight_slot {
+                let away = |val: &&ValId| graph.in_place.contains(*val) && plan.away(graph, **val);
+                let read = node.inputs.iter().filter(away).map(|val| {
+                    slot_of_input.get(val).ok_or_else(|| CheckError::WeightBindingMismatch {
+                        context: ctx.clone(),
+                        detail: format!("input {val} is in RAM and no slot has it"),
+                    })
+                });
+                for slot_ref in read.chain(weight_slot.iter().map(Ok)) {
+                    let slot_ref = slot_ref?;
                     let Some(&live_ready) = ready_gen.get(&slot_ref.slot) else {
                         return Err(CheckError::MissingCopyReadyWait {
                             node_id: *node_id,
@@ -1699,13 +1783,23 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         && input_slices.get(i).is_some_and(|(_, in_s)| {
                             in_s.offset == out_slice.offset && in_s.len == out_slice.len
                         });
+                    // Over an operand that is read here for the last time, and by nothing else in this step.
+                    let over = node.op.may_write_over().iter().filter(|_| i == 0).filter_map(|&at| input_slices.get(at).map(|(val, s)| (at, val, s))).find(
+                        |&(at, val, s)| {
+                            (s.offset, s.len) == (out_slice.offset, out_slice.len)
+                                && !graph.inputs.contains(val)
+                                && input_slices.iter().enumerate().all(|(other, (_, o))| {
+                                    other == at || o.offset + o.len <= s.offset || s.offset + s.len <= o.offset
+                                })
+                        },
+                    );
                     for (&live_val, live_slice) in &live_slices {
                         let exact_same_slice =
                             live_slice.offset == out_slice.offset && live_slice.len == out_slice.len;
                         if is_readonly_reshape_alias && exact_same_slice {
                             continue;
                         }
-                        if is_inplace_qknorm_alias
+                        if (is_inplace_qknorm_alias || over.is_some())
                             && exact_same_slice
                             && last_use_compute_pos.get(&live_val).copied().unwrap_or(0) <= c_pos
                         {
@@ -1850,6 +1944,22 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
+    // A wait issued before its event is recorded waits for nothing.
+    let mut recorded: BTreeSet<EventId> = BTreeSet::new();
+    for op in &plan.schedule {
+        match op {
+            ScheduleOp::SignalCopyReady { event, .. } | ScheduleOp::SignalCopyFree { event, .. } => {
+                recorded.insert(*event);
+            }
+            ScheduleOp::WaitCopyReady { event, .. } | ScheduleOp::WaitCopyFree { event, .. }
+                if !recorded.contains(event) =>
+            {
+                return Err(CheckError::WaitBeforeRecord(*event));
+            }
+            _ => {}
+        }
+    }
+
     // 8. Verify TerminalJoin drained 100% of Copy-stream work.
     let undrained: Vec<EventId> = copy_ready_events
         .keys()
@@ -1985,16 +2095,28 @@ fn verify_segment_opts(
         }
     }
 
+    // Which merged norm `QuantActScratch` holds, and for which stretch.
+    let mut in_8_bits: Option<(usize, ValId)> = None;
     for (idx, op) in plan.schedule.iter().enumerate() {
-        let ScheduleOp::ComputeNode { input_slices, output_slices, .. } = op else { continue };
-        let opt = plan.segment_opts.iter().find(|seg| (seg.start_op..seg.end_op).contains(&idx)).map(|seg| &seg.plan);
+        let ScheduleOp::ComputeNode { node_id, kernel_id, input_slices, output_slices, .. } = op else { continue };
+        let seg = plan.segment_opts.iter().find(|seg| (seg.start_op..seg.end_op).contains(&idx));
+        let (opt, start) = (seg.map(|seg| &seg.plan), seg.map_or(usize::MAX, |seg| seg.start_op));
         let skipped = opt.is_some_and(|opt| opt.skip_ops.contains(&idx));
-        let by_segment = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val));
-        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && !skipped);
-        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && !graph.in_place.contains(val) && !skipped && !by_segment(val));
+        let merged = opt.and_then(|opt| opt.fused_mod_quant.get(&idx));
+        if let Some(&norm) = merged {
+            in_8_bits = Some((start, norm));
+        }
+        let quantizes = matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "cublaslt_matmul_nvfp4") || opt.is_some_and(|opt| opt.swiglu_linear_out.contains_key(&idx));
+        let of_norm = graph.node(*node_id).is_some_and(|node| matches!(node.op, OpKind::Linear { .. })) && kernel_id == "gemm_int8_mma";
+        let has_it = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val)) || (of_norm && in_8_bits == Some((start, *val)));
+        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && slice.in_ram().is_none() && !skipped && merged.is_none());
+        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && slice.in_ram().is_none() && !graph.in_place.contains(val) && !skipped && !has_it(val));
+        if quantizes && !skipped && in_8_bits.is_some_and(|(_, norm)| input_slices.iter().all(|&(val, _)| val != norm)) {
+            in_8_bits = None;
+        }
         if let Some((val, _)) = written.or(read) {
             return Err(CheckError::InvalidScheduleOpt {
-                context: format!("by_segment[{val}]"),
+                context: format!("unwritten[{val}]"),
                 detail: format!("op {idx} needs it whole, and the plan has no room for it"),
             });
         }
@@ -2046,7 +2168,8 @@ fn verify_segment_opts(
             else {
                 return Ok(());
             };
-            let in_scratch = scratch.is_some_and(|(_, need)| plan.quant_act_scratch_bytes >= need);
+            let unpacks = node_at(op_i)?.op.unpacks().is_some();
+            let in_scratch = !unpacks && scratch.is_some_and(|(_, need)| plan.quant_act_scratch_bytes >= need);
             let results = output_slices
                 .iter()
                 .map(|(v, s)| opt.alias_slice.get(v).copied().unwrap_or(*s));
@@ -2061,6 +2184,19 @@ fn verify_segment_opts(
             }
             Ok(())
         };
+
+        for (i, op) in plan.schedule[seg.start_op..seg.end_op].iter().enumerate() {
+            let at = seg.start_op + i;
+            if let ScheduleOp::ComputeNode { output_slices, .. } = op
+                && output_slices.iter().any(|(v, _)| graph.leaving.contains(v))
+                && (opt.skip_ops.contains(&at) || opt.decode_fusions.skip_ops.contains(&at))
+            {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.skip_ops[{at}]"),
+                    detail: "an output that leaves the arena is made by a merged step".to_owned(),
+                });
+            }
+        }
 
         // Check every alias slice is backed and never aliases a graph output or graph input.
         for (&val, slice) in &opt.alias_slice {
@@ -2094,7 +2230,7 @@ fn verify_segment_opts(
             };
             let dim = *x_d.shape.last().unwrap_or(&0);
             let rows = x_d.numel().unwrap_or(0) / dim.max(1);
-            let need = act_quant_layout(rows, dim).map_or(u64::MAX, |(_, n)| n);
+            let need = act_quant_layout(WeightEncoding::Int8, rows, dim).map_or(u64::MAX, |(_, n)| n);
             if need > quant_act_scratch_backing {
                 return Err(CheckError::BackingOutOfBounds {
                     context: format!("{seg_ctx}.fused_mod_quant[{op_i}]"),
@@ -2134,7 +2270,7 @@ fn verify_segment_opts(
             for &c_op in &spec.consumer_ops {
                 let _ = node_at(c_op)?;
                 for &(_, input) in &spec.input_vals {
-                    keeps_unread(c_op, input, act_quant_layout(spec.m, spec.k), "fused_act_prologues")?;
+                    keeps_unread(c_op, input, act_quant_layout(WeightEncoding::Int8, spec.m, spec.k), "fused_act_prologues")?;
                 }
                 if opt.split_linear_in.contains_key(&c_op)
                     || opt.swiglu_linear_out.contains_key(&c_op)
@@ -2173,7 +2309,7 @@ fn verify_segment_opts(
         }
         for (&op_i, (h_slice, rows, ff)) in &opt.swiglu_linear_out {
             let _ = node_at(op_i)?;
-            keeps_unread(op_i, *h_slice, act_quant_layout(*rows, *ff), "swiglu_linear_out")?;
+            keeps_unread(op_i, *h_slice, act_quant_layout(WeightEncoding::Int8, *rows, *ff), "swiglu_linear_out")?;
             let _ = check_slice_in_backing(
                 h_slice,
                 arena_backing_bytes,
@@ -3431,6 +3567,7 @@ fn verify_decode_fusions(
                     ElementwiseOp::Sigmoid | ElementwiseOp::Add | ElementwiseOp::Softplus
                 ) | OpKind::WeightConst { .. }
                     | OpKind::Expand { .. }
+                    | OpKind::Cast { target: DType::F32 }
             ) {
                 return Err(err(
                     &sub,
@@ -3735,6 +3872,7 @@ fn verify_decode_fusions(
                     | OpKind::WeightConst { .. }
                     | OpKind::Expand { .. }
                     | OpKind::Reshape { .. }
+                    | OpKind::Cast { target: DType::F32 }
             ) {
                 return Err(err(
                     &sub,

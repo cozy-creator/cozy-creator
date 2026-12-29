@@ -52,6 +52,28 @@ pub(super) struct PinnedWeightCache<V> {
     entries: BTreeMap<WeightKey, PinnedEntry<V>>,
     total_bytes: u64,
     steps: u64,
+    models: BTreeMap<String, ModelReads>,
+    /// When those that left were last read, as long as [`ModelReads::again`] can learn from it.
+    left: BTreeMap<WeightKey, u64>,
+    /// The last step of the model that a draft head writes for.
+    target_step: Option<u64>,
+}
+
+/// Whether a weight belongs to a model that `plan` reads, without being named there.
+fn beside<W>(plan: &BTreeMap<WeightKey, W>) -> impl Fn(&WeightKey) -> bool {
+    let slots: BTreeSet<&str> = plan.keys().map(|(slot, _)| slot.as_str()).collect();
+    move |key| slots.contains(key.0.as_str()) && !plan.contains_key(key)
+}
+
+/// When a model's weights (those of a slot) were read.
+#[derive(Default)]
+struct ModelReads {
+    /// The last step prepared that reads any of them, and the one before.
+    last: u64,
+    before: u64,
+    /// The newest step whose weights were read again since, with others in between, so a round after it. Weights that
+    /// weren't read since before it have been passed over.
+    again: u64,
 }
 
 impl<V: PinnedAllocation> Default for PinnedWeightCache<V> {
@@ -62,7 +84,7 @@ impl<V: PinnedAllocation> Default for PinnedWeightCache<V> {
 
 impl<V: PinnedAllocation> PinnedWeightCache<V> {
     pub(super) fn new() -> Self {
-        Self { entries: BTreeMap::new(), total_bytes: 0, steps: 0 }
+        Self { entries: BTreeMap::new(), total_bytes: 0, steps: 0, models: BTreeMap::new(), left: BTreeMap::new(), target_step: None }
     }
 
     #[inline] pub(super) fn len(&self) -> usize { self.entries.len() }
@@ -89,9 +111,8 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
 
     /// Bytes of the weights that `plan` doesn't name, of the models it reads.
     pub(super) fn bytes_beside<W>(&self, plan: &BTreeMap<WeightKey, W>) -> u64 {
-        let slots: BTreeSet<&str> = plan.keys().map(|(slot, _)| slot.as_str()).collect();
-        let beside = self.entries.iter().filter(|(key, _)| slots.contains(key.0.as_str()) && !plan.contains_key(*key));
-        beside.map(|(_, e)| e.bytes).sum()
+        let beside = beside(plan);
+        self.entries.iter().filter(|(key, _)| beside(key)).map(|(_, e)| e.bytes).sum()
     }
 
     pub(super) fn insert(&mut self, key: WeightKey, buf: V, bytes: u64) {
@@ -109,7 +130,41 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
 
     /// Notes that the step reads this weight. Says whether it is here.
     pub(super) fn read(&mut self, key: &WeightKey) -> bool {
-        self.entries.get_mut(key).map(|entry| entry.last_read = self.steps).is_some()
+        if !self.models.contains_key(&key.0) {
+            self.models.insert(key.0.clone(), ModelReads::default());
+        }
+        let model = self.models.get_mut(&key.0).expect("inserted above");
+        if model.last < self.steps {
+            (model.before, model.last) = (model.last, self.steps);
+        }
+        let here = self.entries.get_mut(key).map(|entry| std::mem::replace(&mut entry.last_read, self.steps));
+        // A step that is tried again reads the same as the one before.
+        if let Some(read) = here.or_else(|| self.left.remove(key)).filter(|&read| read < model.before) {
+            model.again = model.again.max(read);
+        }
+        here.is_some()
+    }
+
+    /// What is needed last leaves first, which is the lower number here: weights of models that the last step didn't read,
+    /// unread longest first. Then those of its own model that a round has passed over. Then its others, read last first:
+    /// a model that goes round its blocks needs the one it just read last. What the last step itself read leaves after
+    /// all others, as a chat's next step reads it again. Just before that goes what a draft head's target read last, the
+    /// head's own first: a head's step only runs if the target's weights stay ([`Self::unread_since`]).
+    fn leaves(&self, key: &WeightKey, last_read: u64) -> (u8, u64) {
+        match self.models.get(&key.0) {
+            Some(model) if model.last == self.steps => match last_read {
+                last if last == self.steps => (4, 0),
+                last if self.target_step.is_some_and(|step| last >= step) => (3, u64::MAX - last),
+                last if last < model.again => (1, last),
+                last => (2, u64::MAX - last),
+            },
+            _ => (0, last_read),
+        }
+    }
+
+    /// Says which step was the last of the model that a draft head writes for, if there is one.
+    pub(super) fn set_target_step(&mut self, step: Option<u64>) {
+        self.target_step = step;
     }
 
     /// The last step prepared.
@@ -149,12 +204,14 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         for key in &removed {
             if let Some(old) = self.entries.remove(key) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                self.left.insert(key.clone(), old.last_read);
             }
         }
+        self.left.retain(|key, last| self.models.get(&key.0).is_some_and(|model| *last > model.again));
         removed.into_iter().collect()
     }
 
-    /// Pick whole allocations, unread longest first. Rank a slab by its last-read sibling; one with a weight that
+    /// Pick whole allocations in the order of [`Self::leaves`]. Rank a slab by its last-read sibling; one with a weight that
     /// `stays` stays whole. Collect while all references are still alive, before invalidating the graph cache.
     pub(super) fn idle_victims(&self, target: u64, stays: impl Fn(&WeightKey) -> bool) -> BTreeSet<WeightKey> {
         if target == 0 {
@@ -166,6 +223,7 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
             owners: usize,
             stays: bool,
             touched: u64,
+            leaves: (u8, u64),
             bytes: u64,
         }
         let mut groups = Vec::<Group<'_>>::new();
@@ -182,16 +240,18 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
             g.keys.push(key);
             g.owners = g.owners.max(entry.buf.owners());
             g.stays |= stays(key);
-            g.touched = g.touched.max(entry.last_read);
+            if g.keys.len() == 1 || entry.last_read > g.touched {
+                (g.touched, g.leaves) = (entry.last_read, self.leaves(key, entry.last_read));
+            }
             g.bytes = g.bytes.saturating_add(entry.bytes);
         }
         // A separate borrower still pins this allocation. Removing cache entries
         // would cause a reload without releasing the physical slab.
         groups.retain(|g| !g.stays && g.owners == g.keys.len());
-        groups.sort_by_key(|g| (g.touched, g.bytes));
+        groups.sort_by_key(|g| (g.leaves, g.bytes));
         let mut need = target;
         let mut removed = BTreeSet::new();
-        for cohort in groups.chunk_by(|a, b| a.touched == b.touched) {
+        for cohort in groups.chunk_by(|a, b| a.leaves == b.leaves) {
             let mut left = cohort;
             while need > 0 && !left.is_empty() {
                 // Smallest adequate victim, otherwise take the largest remaining.
@@ -208,9 +268,28 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         removed
     }
 
+    /// [`Self::idle_victims`] for a step whose plan leaves room for the weights that only other steps of its model read: of
+    /// its model those leave first that it `reads` itself, as it copies them in.
+    pub(super) fn idle_victims_for<W>(
+        &self,
+        target: u64,
+        reads: Option<&BTreeMap<WeightKey, W>>,
+        stays: impl Fn(&WeightKey) -> bool,
+    ) -> BTreeSet<WeightKey> {
+        let Some(reads) = reads else { return self.idle_victims(target, stays) };
+        let beside = beside(reads);
+        let mut victims = self.idle_victims(target, |key| stays(key) || beside(key));
+        let freed: u64 = victims.iter().map(|key| self.entries[key].bytes).sum();
+        let more = self.idle_victims(target.saturating_sub(freed), |key| stays(key) || victims.contains(key));
+        victims.extend(more);
+        victims
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.models.clear();
+        self.left.clear();
     }
 
     pub(super) fn evict_where(&mut self, evicts: impl Fn(&WeightKey) -> bool) -> (Vec<WeightKey>, u64) {
@@ -400,7 +479,8 @@ mod tests {
     use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, Stays, execute_plan};
     use crate::exec::graph::{DType, GraphBuilder, OpGraph, PrecisionReq, TensorDesc, ValId, WeightEncoding, WeightRef};
     use crate::exec::kernels::ExecTarget;
-    use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder};
+    use crate::exec::planner::{CompiledPlan, HardwareBudget, PlanLadder, compile_plan_ladder};
+    use crate::exec::tensor_store::{ExecInput, ExecOutputBinding};
     use crate::engine::{Engine, GraphSlotTable};
     use std::sync::Arc;
 
@@ -457,6 +537,139 @@ mod tests {
         assert_eq!(cache.idle_victims(u64::MAX, |key| key.1 == "k"), BTreeSet::from([wkey("cold"), wkey("v")]));
         cache.insert(("another model".to_owned(), "k".to_owned()), Arc::new(()), 64);
         assert_eq!(cache.bytes_beside(&BTreeMap::from([(wkey("k"), ())])), 3 + 4 + 2);
+    }
+
+    /// Steps on a card with room for `room` weights of one byte.
+    struct Card {
+        cache: PinnedWeightCache<Vec<u8>>,
+        room: u64,
+    }
+
+    impl Card {
+        fn new(room: u64) -> Self {
+            Self { cache: PinnedWeightCache::new(), room }
+        }
+
+        /// Runs a step that reads `model`'s weights and says how many it loads.
+        fn step(&mut self, model: &str, weights: impl IntoIterator<Item = usize>) -> u64 {
+            let reads: BTreeSet<WeightKey> = weights.into_iter().map(|w| (model.to_owned(), w.to_string())).collect();
+            self.cache.begin_step();
+            let missing: Vec<&WeightKey> = reads.iter().filter(|key| !self.cache.read(key)).collect();
+            let lacking = (self.cache.total_bytes() + missing.len() as u64).saturating_sub(self.room);
+            let victims = self.cache.idle_victims(lacking, |key| reads.contains(key));
+            self.cache.evict_where(|key| victims.contains(key));
+            for key in &missing {
+                self.cache.insert((*key).clone(), vec![0], 1);
+            }
+            assert!(self.cache.total_bytes() <= self.room);
+            missing.len() as u64
+        }
+
+        /// One round of a model that computes each of its `blocks` by itself.
+        fn round(&mut self, model: &str, blocks: usize) -> u64 {
+            (0..blocks).map(|block| self.step(model, [block])).sum()
+        }
+    }
+
+    #[test]
+    fn a_model_that_goes_round_its_blocks_loads_only_those_without_room() {
+        for (blocks, room) in [(32, 24), (50, 21), (32, 31)] {
+            let mut card = Card::new(room);
+            // A text encoder and a refiner, read once.
+            card.step("text", [0]);
+            card.step("model", [1000]);
+            let without_room = blocks as u64 - room;
+            let rounds = [blocks as u64, without_room + 1, without_room, without_room];
+            assert_eq!([(); 4].map(|()| card.round("model", blocks)), rounds);
+
+            // As many if each block is computed twice, or tried again for lack of room.
+            let mut card = Card::new(room);
+            card.step("model", [1000]);
+            let twice = |card: &mut Card| (0..blocks).map(|b| card.step("model", [b]) + card.step("model", [b])).sum::<u64>();
+            assert_eq!([(); 4].map(|()| twice(&mut card)), rounds);
+        }
+    }
+
+    /// By size alone the output matrix left for a prompt's larger step, and with it blocks that the last step loaded again.
+    #[test]
+    fn what_only_other_steps_read_leaves_after_what_the_step_copies_in() {
+        let mut cache = PinnedWeightCache::new();
+        let key = |slot: &str, name: &str| (slot.to_owned(), name.to_owned());
+        let weights = [("picture", "c", 1), ("chat", "a", 2), ("chat", "b", 2), ("chat", "matrix", 5), ("chat", "stays", 9)];
+        for (slot, name, bytes) in weights {
+            cache.insert(key(slot, name), Arc::new(()), bytes);
+        }
+        for step in [&weights[..1], &weights[1..], &weights[4..]] {
+            cache.begin_step();
+            assert!(step.iter().all(|&(slot, name, _)| cache.read(&key(slot, name))));
+        }
+        let reads = ["a", "b", "stays"].map(|name| (key("chat", name), ())).into();
+        let leave = |target, reads: Option<&BTreeMap<_, ()>>| -> Vec<String> {
+            let victims = cache.idle_victims_for(target, reads, |key| key.1 == "stays");
+            victims.into_iter().map(|(_, name)| name).collect()
+        };
+        assert_eq!(leave(5, None), ["matrix", "c"]);
+        assert_eq!(leave(5, Some(&reads)), ["a", "b", "c"]);
+        assert_eq!(leave(6, Some(&reads)), ["a", "b", "matrix", "c"]);
+    }
+
+    #[test]
+    fn other_models_weights_leave_first_then_those_passed_over_then_the_block_just_read() {
+        let mut card = Card::new(8);
+        card.step("text", [0]);
+        card.step("model", [9]);
+        card.round("model", 4);
+        card.step("model", [0]);
+        card.step("model", [1]);
+        let mut gone = BTreeSet::new();
+        let order: Vec<_> = (1..=6)
+            .map(|n| {
+                let before = std::mem::replace(&mut gone, card.cache.idle_victims(n, |_| false));
+                gone.difference(&before).cloned().collect::<Vec<_>>()
+            })
+            .collect();
+        // A round has passed 9 by. Of the blocks, 0 was read before 1, and 2 comes next. The last step's own leaves last.
+        let expected = [("text", 0), ("model", 9), ("model", 0), ("model", 3), ("model", 2), ("model", 1)];
+        assert_eq!(order, expected.map(|(model, weight)| vec![(model.to_owned(), weight.to_string())]));
+    }
+
+    /// The numbers behind each are what it loaded when the weights unread for longest left first.
+    #[test]
+    fn models_that_take_turns_load_no_more_than_when_the_unread_left_first() {
+        let turns = |room, turn: &dyn Fn(&mut Card) -> u64| {
+            let mut card = Card::new(room);
+            let _first = turn(&mut card);
+            [(); 4].map(|()| turn(&mut card))
+        };
+        let whole = turns(5, &|card| card.step("chat", 0..4) + card.step("picture", 0..3));
+        assert_eq!(whole, [4; 4]); // 4
+        let chat_and_blocks = turns(5, &|card| card.step("chat", 0..2) + card.round("picture", 4));
+        assert_eq!(chat_and_blocks, [2; 4]); // 5
+        let two_in_blocks = turns(6, &|card| card.round("a", 4) + card.round("b", 4));
+        assert_eq!(two_in_blocks, [4; 4]); // 8
+        // A prompt and three steps of the answer, which share all but one weight.
+        let answers = turns(6, &|card| card.step("chat", 0..6) + (0..3).map(|_| card.step("chat", (0..5).chain([6]))).sum::<u64>());
+        assert_eq!(answers, [2; 4]); // 2
+    }
+
+    /// A picture encoder, a model and its draft head share a slot, and one of nine weights has no room. The encoder makes
+    /// way for the head's step, and the head for the encoder's, but the model that both work for for neither.
+    #[test]
+    fn a_draft_heads_target_stays_while_encoder_and_head_make_way_for_each_other() {
+        let mut card = Card::new(8);
+        let (encoder, target, head) = (0..2, 2..8, 8..9);
+        let mut target_step = None;
+        let mut step = |weights: &std::ops::Range<usize>, of_head: bool| {
+            card.cache.set_target_step(target_step);
+            let loaded = card.step("chat", weights.clone());
+            target_step = if of_head { target_step } else { Some(card.cache.step()) };
+            loaded
+        };
+        let message = |step: &mut dyn FnMut(&std::ops::Range<usize>, bool) -> u64| {
+            [step(&encoder, false), step(&target, false), step(&head, true), step(&target, false), step(&head, true), step(&target, false)]
+        };
+        assert_eq!(message(&mut step), [2, 6, 1, 0, 0, 0]);
+        assert_eq!([message(&mut step), message(&mut step)], [[1, 0, 1, 0, 0, 0]; 2]);
     }
 
     fn budget() -> HardwareBudget {
@@ -558,6 +771,58 @@ mod tests {
         be.running.clear();
         be.enforce_persistent_host_ram_tier(peak, 0, &none).unwrap();
         assert!(be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
+    }
+
+    /// Fails if weights are loaded, or leave, for a step whose outputs don't fit beside its smallest plan.
+    #[test]
+    fn a_step_whose_outputs_never_fit_moves_no_weight() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        for (name, b) in ["a", "b"].into_iter().flat_map(|name| (0..3).map(move |b| (name, b))) {
+            be.insert_weight_f32("model", format!("{name}.{b}"), &vec![1.0; 256]);
+        }
+        let (graph, ladder, inputs) = three_layers("model", "a", 16);
+        OomStepDownRunner::run(&graph, &ladder, &mut be, &inputs).unwrap();
+        let loaded = be.stats().pinned_bytes_uploaded_total;
+
+        let (graph, ladder, inputs) = three_layers("model", "b", 16);
+        let inputs = inputs.iter().map(|(&id, bytes)| (id, ExecInput::Host(bytes))).collect();
+        let on_card = BTreeMap::from([(graph.outputs[0], ExecOutputBinding::Device)]);
+        let least = ladder.peak(ladder.last()) + CompiledPlan::surviving_output_bytes(&graph, [graph.outputs[0]]);
+        let run = |be: &mut LiveExecBackend| OomStepDownRunner::new().run_bound(&graph, &ladder, be, &inputs, &on_card);
+        be.config.oom_limit_bytes = Some(least - 1);
+        assert!(matches!(run(&mut be), Err(ExecError::OutOfMemory { .. })));
+        assert_eq!((be.resident_pinned_weight_count(), be.stats().pinned_bytes_uploaded_total), (3, loaded));
+        be.config.oom_limit_bytes = Some(least);
+        run(&mut be).unwrap();
+    }
+
+    /// Once a request that ended near the limit threw away what it had worked with, and the next one made it again. Fails if that
+    /// comes back, or if whoever lacks room gets weights before it.
+    #[test]
+    fn what_a_request_worked_with_stays_until_somebody_lacks_room() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        for b in 0..3 {
+            be.insert_weight_f32("model", format!("a.{b}"), &vec![1.0; 256]);
+        }
+        let (g, ladder, inputs) = three_layers("model", "a", 16);
+        be.config.oom_limit_bytes = Some(ladder.primary().unwrap().peak_total_vram_bytes);
+        let request = |be: &mut LiveExecBackend| {
+            OomStepDownRunner::run(&g, &ladder, be, &inputs).unwrap();
+            be.settle_request_keep_warm(true);
+            (be.stats().total_device_allocations, be.stats().pinned_bytes_uploaded_total)
+        };
+        let first = request(&mut be);
+        assert_eq!(request(&mut be), first, "the second one has it all");
+        let worked_with = be.idle_scratch_bytes();
+        assert!(worked_with > 0);
+        be.reclaim_idle_storage(worked_with);
+        assert_eq!((be.idle_scratch_bytes(), be.resident_pinned_weight_count()), (0, 3));
+
+        // The next one of an image model starts with another stage.
+        OomStepDownRunner::run(&g, &ladder, &mut be, &inputs).unwrap();
+        be.settle_request_keep_warm(false);
+        assert_eq!((be.idle_scratch_bytes(), be.resident_pinned_weight_count()), (0, 3));
     }
 
     /// The GPU in a step, and RAM where a tensor should have gone there before it.
@@ -662,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_weights_unread_longest_leave_and_only_as_many_as_lack_room() {
+    fn only_the_weights_needed_last_leave_and_only_as_many_as_lack_room() {
         // As large as two pages, so that the planner rounds nothing up.
         const WEIGHT: u64 = 4 << 20;
         let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
@@ -684,12 +949,16 @@ mod tests {
         };
         assert_eq!([0, 1, 2].map(|i| run(&mut be, i)), [3 * WEIGHT; 3]);
         assert_eq!(be.stats().pinned_weights_evicted_total, 1);
-        // `a` was unread longest, so it is what lacks one; then `b` is, and so on.
-        assert_eq!([1, 2, 1, 2].map(|i| run(&mut be, i)), [0; 4]);
-        assert_eq!([0, 1, 2, 0].map(|i| run(&mut be, i)), [WEIGHT; 4]);
+        // `b` lacks one, as it was read last when `c` needed room. Now `a` is passed over, so it makes way.
+        assert_eq!([1, 2, 1, 2].map(|i| run(&mut be, i)), [WEIGHT, 0, 0, 0]);
+        // Round after round, not each of them lacks one.
+        let rounds = [(); 4].map(|()| [0, 1, 2].map(|i| run(&mut be, i)).iter().sum::<u64>());
+        assert_eq!(rounds, [2 * WEIGHT, WEIGHT, 2 * WEIGHT, WEIGHT]);
         // Two that take turns.
         be.config.oom_limit_bytes = Some(steps[0].1.arena.total_arena_bytes + 6 * WEIGHT);
-        run(&mut be, 1);
+        for i in [1, 0, 1] {
+            run(&mut be, i);
+        }
         assert_eq!([0, 1, 0, 1].map(|i| run(&mut be, i)), [WEIGHT; 4]);
         be.release_tensor(&state).unwrap();
     }

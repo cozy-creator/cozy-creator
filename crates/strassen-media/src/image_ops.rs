@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use crate::mask::{InpaintFeatherConfig, MaskBlurKernel, feather_inpaint_mask_f32};
-use crate::resize::{CropRegion, PadMode, RoundingMode, center_crop_rgb_u8, crop_rgb_u8, downsample_rgb8_max_pixels, pad_rgb8, resize_bicubic_interleaved_f32, resize_cover_crop_bicubic_interleaved_f32, resize_lanczos_rgba8_premultiplied, resize_lanczos3_rgb8};
+use crate::resize::{CropRegion, PadMode, RoundingMode, center_crop_rgb_u8, crop_rgb_u8, downsample_rgb8_max_pixels, pad_rgb8, resize_lanczos_rgba8_premultiplied, resize_lanczos3_rgb8};
 use crate::{MediaError, Result};
 
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
@@ -29,12 +29,11 @@ fn map_bf16_ncthw(t: usize, h: usize, w: usize, luts: [&[u8]; 3], read_u16: impl
     Ok(out)
 }
 
-/// Convert `[-1, 1]` BF16 `[1, 3, T, H, W]` bits to packed `[T, H, W, 3]` RGB8 via 65,536-entry LUT.
+/// Convert `[-1, 1]` BF16 `[1, 3, T, H, W]` bits to packed `[T, H, W, 3]` RGB8 via shared 65,536-entry LUT.
 pub fn bf16_ncthw_to_rgb8(bf16_bits: &[u16], t: usize, h: usize, w: usize) -> Result<Vec<u8>> {
-    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
     let thw = t.checked_mul(h).and_then(|n| n.checked_mul(w)).ok_or_else(|| MediaError::Geometry("overflow".into()))?;
     if bf16_bits.len() != thw.saturating_mul(3) { return Err(MediaError::Geometry("bf16_ncthw_to_rgb8 length mismatch".into())); }
-    let l = LUT.get_or_init(|| build_bf16_lut(0.5, 0.5)).as_slice();
+    let l = crate::image::bf16_neg1_1_to_u8_lut().as_slice();
     map_bf16_ncthw(t, h, w, [l, l, l], |c, idx| bf16_bits[c * thw + idx])
 }
 
@@ -47,16 +46,6 @@ pub fn bf16_ncthw_bytes_imagenet_to_rgb8(raw_bf16: &[u8], t: usize, h: usize, w:
     map_bf16_ncthw(t, h, w, [&luts[0], &luts[1], &luts[2]], |c, idx| {
         let o = (c * thw + idx) * 2; u16::from_le_bytes([raw_bf16[o], raw_bf16[o + 1]])
     })
-}
-
-/// Catmull-Rom bicubic resize for packed RGB8 (zero-stretch cover-crop when `cover_crop = true`).
-pub fn resize_bicubic_rgb8(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, cover_crop: bool) -> Result<Vec<u8>> {
-    let exp = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(3)).ok_or_else(|| MediaError::Geometry("overflow".into()))?;
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgb.len() != exp { return Err(MediaError::Geometry("resize_bicubic_rgb8 invalid dims".into())); }
-    if (src_w, src_h) == (dst_w, dst_h) { return Ok(rgb.to_vec()); }
-    let src_f32: Vec<f32> = rgb.iter().map(|&b| f32::from(b) / 255.0).collect();
-    let res = if cover_crop { resize_cover_crop_bicubic_interleaved_f32(&src_f32, src_w, src_h, dst_w, dst_h, 3)? } else { resize_bicubic_interleaved_f32(&src_f32, src_w, src_h, dst_w, dst_h, 3)? };
-    Ok(res.into_iter().map(|v| (v * 255.0).clamp(0.0, 255.0).round() as u8).collect())
 }
 
 /// Lanczos-3 resize RGB8 to `fit_size`, then center-crop and/or reflect/symmetric pad into `canvas_size`.
@@ -225,7 +214,7 @@ mod tests {
         let blended = apply_inpaint_mask_rgba8(&[200u8; 16], &[100u8; 16], &[0.0, 0.5, 1.0, 0.25], 2, 2).unwrap();
         assert_eq!([blended[0], blended[4], blended[8], blended[12]], [100, 150, 200, 125]);
         let (padded, box_opt) = resize_lanczos_reflect_pad_center_crop_rgb8(&[120u8; 12 * 12 * 3], (12, 12), (10, 10), (16, 16), PadMode::Reflect, RoundingMode::HalfAwayFromZero).unwrap();
-        assert!(padded.len() == 16 * 16 * 3 && box_opt == Some((3, 3, 13, 13)) && resize_bicubic_rgb8(&[77u8; 96], 8, 4, 4, 8, true).unwrap() == [77u8; 96]);
+        assert!(padded.len() == 16 * 16 * 3 && box_opt == Some((3, 3, 13, 13)));
         let tile = crop_face_tile_with_padding(&[90u8; 64 * 64 * 3], 64, 64, [20.0, 20.0, 40.0, 40.0], &PaddedTileCropConfig { target_size: Some(32), grid: 16, ..Default::default() }).unwrap();
         let mut canvas = [50u8; 16 * 16 * 4];
         composite_feathered_tile_rgba8(&mut canvas, 16, 16, CropRegion { x: 4, y: 4, width: 8, height: 8 }, &[250u8; 8 * 8 * 4], 8, 8, &[1.0f32; 64], 1.0).unwrap();

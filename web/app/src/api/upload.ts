@@ -1,5 +1,6 @@
 import { uploadRanges, type ByteSource } from "../../../../sdk/ts/src/upload"
 import type { Client } from "./client"
+import { listed } from "./moving"
 import type { Outbox } from "./outbox"
 
 // Small enough that hashing a chunk fits between frames, on a page that may be panning.
@@ -115,18 +116,22 @@ export function moveBytes(
   projectId?: string,
   outbox?: Outbox,
 ): Promise<string> {
-  const moved = inLine(file.size, async () => {
-    onMoving({ stage: "reading", done: 0 })
+  const moved = listed(file, projectId, signal, (signal, told) => inLine(file.size, async () => {
+    const say = (stage: Moving["stage"], done: number) => {
+      told(stage, done)
+      onMoving({ stage, done })
+    }
+    say("reading", 0)
     let shown = 0
     const digest = await hashFile(file, signal, (done) => {
       if (done - shown < 0.01 && done < 1) return
       shown = done
-      onMoving({ stage: "reading", done })
+      say("reading", done)
     })
-    onMoving({ stage: "sending", done: 0 })
-    await sendFile(client, file, digest, signal, (done) => onMoving({ stage: "sending", done }), onAttempt, projectId)
+    say("sending", 0)
+    await sendFile(client, file, digest, signal, (done) => say("sending", done), onAttempt, projectId)
     return digest
-  }, signal)
+  }, signal))
   const ended = moved.then(() => {}, () => {})
   outbox?.add({ until: () => ended, send: () => ended })
   return moved

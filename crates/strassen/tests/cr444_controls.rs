@@ -92,8 +92,8 @@ mod probe_pkg {
 
     #[entrypoint(package = "author-probe")]
     async fn roundtrip_image(req: &mut Request<'_>, x: Image) -> Result<Image> {
-        let tensor = req.import_image(&x, &PixelSpec::nchw_f32_neg1_1()).await?;
-        req.image(&tensor, &ImageEncode::png()).await
+        let host = req.open_image(&x).await?;
+        req.image_from_host(host, &ImageEncode::png()).await
     }
 }
 

@@ -784,10 +784,36 @@ impl Priority {
     }
 }
 
+/// What a guess waits for (`RunState::waiting`) on a person's own computer while its models aren't there: they come once it's asked for.
+pub const ITS_RENDER: &str = "its render";
+
 /// What a waiting reason waits on, for a log, which says each once: a run on the GPU is one wait, whichever runs hold it meanwhile.
 pub fn waits_on(why: &str) -> &str {
     let on_a_run = why.starts_with("waiting for ") && (why.ends_with(" to pause") || why.ends_with(" to finish"));
     if on_a_run { "waiting for a run" } else { why }
+}
+
+/// How much of models may be downloaded to a person's own computer, as they agreed (cl-1762). One yes counts once: whatever is sent with the
+/// same `word` shares it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Allowed {
+    /// `u64::MAX`: any that their budget has room for.
+    pub bytes: u64,
+    /// Empty: the run has it alone.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub word: String,
+}
+
+impl Allowed {
+    /// Whatever their budget has room for.
+    pub fn any() -> Self {
+        Self { bytes: u64::MAX, word: String::new() }
+    }
+
+    fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// What a run runs and how: its kind, source, function, payload, inputs, models, Hub and GPUs.
@@ -805,6 +831,10 @@ pub struct RunSpec {
     pub inputs: Vec<InputFile>,
     pub models: Vec<ModelChoice>,
     pub attention_kernel: String,
+    /// On a person's own computer: what of models they agreed to download for it and what it calls. Where they have to be asked, a run that
+    /// would bring more ends with `download_unagreed` (cl-1762).
+    #[serde(skip_serializing_if = "Allowed::is_none")]
+    pub downloads: Allowed,
     /// Dev-only: the Runtime's attention capture spec (JSON); empty: none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attention_capture: String,
@@ -989,6 +1019,9 @@ pub struct ModelChoice {
     /// `prunaai/p-h3-image@0.2.1:prompt_upsampler` overriding a generic `model` slot).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// Where the slot's model is itself a LoRA: how strongly it's applied, as [`Adapter::strength`]. None for any other model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<String>,
 }
 
 /// An adapter (a LoRA) on one component of a slot's model, at `strength`: a Hub model or a provider source.
@@ -1027,6 +1060,13 @@ pub struct HubAccess {
     /// jwt-bearer grant). Empty for runs that read only public releases.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub capability: String,
+    /// What its sender calls this Hub, whatever address it's read at: what's kept of its models goes by that. Only to this computer's own
+    /// machine; empty: its origin.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// It carries no capability, and its sender sends one if a model isn't on the machine: the run waits for it, `needs_access`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub signs: bool,
 }
 
 impl std::fmt::Debug for HubAccess {
@@ -1340,6 +1380,10 @@ pub struct Outcome {
     pub measurements: Option<Json>,
     /// Its own time running its callable, every attempt summed; 0: unknown.
     pub execution_ms: u64,
+    /// Of that, the time in which it only waited for its calls: for a GPU, their weights or their executors, while none of them
+    /// computed. The next run needn't wait so (cl-1822).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub waited_ms: u64,
     /// A memoizable callable's computation (`sha256:<hex>`), whether it ran or was answered.
     pub computation_digest: String,
     /// Answered from a result this machine held: nothing ran.
@@ -1409,6 +1453,19 @@ pub struct Reason {
     /// The exact commands to run next, when a refusal leaves one; at most two.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
+    /// With `machine_disk_full`, of a run that began nothing, and with `download_unagreed`: the bytes its models still take there (cl-1762).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub needs_bytes: u64,
+}
+
+/// What a machine without room for a job's models said they take there (`Reason::needs_bytes`), where its quote had counted less.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskNeeds {
+    /// The machine that said it, and all that its models took then (`NodeStatus`): once it holds more, some of these may be there.
+    pub worker_id: String,
+    pub models_bytes: u64,
+    pub bytes: u64,
 }
 
 /// One settled call the run made: a child run, or an effect such as its weights publication.
@@ -1533,6 +1590,9 @@ pub struct EstimateJob {
     /// About what its files take where a machine keeps them in memory (`StatusFrame::files_memory_bytes`). 0: its project isn't encrypted.
     #[serde(skip_serializing_if = "is_zero")]
     pub files_bytes: u64,
+    /// What a machine that refused it for its disk said it takes there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskNeeds>,
     #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
     pub priority: Priority,
 }
@@ -1577,7 +1637,7 @@ pub struct ModelRef {
 /// What a job makes, by the variables a function's time scales with: its function's own (`estimate.size`, cl-1286: `needs::Cost`),
 /// else those `of` guesses from its input (each above 0). A declared one may be 0, a switch off, which no ratio scales by; each unknown
 /// one is absent.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct JobSize {
     #[serde(flatten)]
@@ -1586,6 +1646,16 @@ pub struct JobSize {
     /// measured request it is most like (`estimate::References`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refs: Option<u32>,
+    /// Its variables are its function's own (`needs::Cost`), and nothing but them says its time: the function has no formula, which
+    /// would say itself what it reads of a run. Never sent.
+    #[serde(skip)]
+    pub declared: bool,
+}
+
+impl PartialEq for JobSize {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values && self.refs == other.refs
+    }
 }
 
 /// On the wire a whole value is written whole, and `frames`, `steps` and `tokens` always are (rounded): a cozy before named variables
@@ -1612,6 +1682,12 @@ impl JobSize {
     /// Its variable `name`.
     pub fn get(&self, name: &str) -> Option<f64> {
         self.values.get(name).copied()
+    }
+
+    /// Whether a run of size `ran` times this one. One from before the function declared a variable lacks it, and how far apart the two
+    /// are in it can't be told, so it doesn't.
+    pub fn timed_by(&self, ran: &JobSize) -> bool {
+        !self.declared || self.values.keys().all(|name| ran.values.contains_key(name))
     }
 
     /// The guess, for a function that declares no size: `megapixels`, else `width` by `height` or
@@ -1694,7 +1770,7 @@ impl JobSize {
             ("tokens", count("tokens").map(|n| n as f64)),
             ("seconds", seconds),
         ];
-        JobSize { values: guessed.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(), refs: None }
+        JobSize { values: guessed.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(), ..Default::default() }
     }
 
     /// How much longer `self` takes than `other`: the product of each variable both know above 0 (a switch off scales nothing).
@@ -1711,7 +1787,7 @@ pub struct Quote {
     pub key: String,
     /// It can run here at all; one that can't has no times.
     pub fits: bool,
-    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_memory_small` (its files, which
+    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `gpu_unusable` (one that Cozy can't use), `machine_memory_small` (its files, which
     /// an encrypted project keeps only in memory there: `StatusFrame::files_memory_bytes`), `machine_disk_full` (its weights,
     /// the disk).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1863,6 +1939,9 @@ pub struct StatusFrame {
     /// What it does for the caller's runs besides their own work, each once however many wait on it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<Operation>,
+    /// What it did that took a moment and is over, newest first: a model removed for another (cl-1762). None of it is going.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub finished: Vec<Operation>,
     /// Every root here not ended, every caller's, in acceptance order: what a job sent now waits behind (cl-967). On a stream,
     /// absent: as its last frame said.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2012,6 +2091,9 @@ pub struct Queued {
     /// `<package>/<function>`, as `Timed::function` names it; empty: an encrypted project's run.
     pub function: String,
     pub size: JobSize,
+    /// `JobSize::declared` of that size.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sized: bool,
     /// The widths it may run at, smallest first; none: no GPU.
     pub widths: Vec<u32>,
     /// It gives the machine its width: no count asked, and more than one width.
@@ -2095,7 +2177,7 @@ pub struct Read {
     pub components: Vec<ReadComponent>,
 }
 
-/// One component of a checkpoint a function reads: its bytes, and of them those this machine lacks now.
+/// One component of a checkpoint: its bytes, and of them those this machine lacks now.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReadComponent {
@@ -2113,10 +2195,16 @@ impl Read {
         if components.is_empty() || self.components.is_empty() {
             return Some((self.bytes, self.missing, self.drive));
         }
-        let parts: Vec<&ReadComponent> = self.components.iter().filter(|part| components.contains(&part.name)).collect();
-        let sum = |of: fn(&ReadComponent) -> u64| parts.iter().map(|part| of(part)).sum();
-        (parts.len() == components.len()).then(|| (sum(|part| part.bytes), sum(|part| part.missing), sum(|part| part.drive)))
+        parts(&self.components, components)
     }
+}
+
+/// Of the components `held` names, the bytes of those `asked`, of them those missing, and of those the ones on its machine's NFS drive;
+/// None when it doesn't name each of them.
+pub fn parts(held: &[ReadComponent], asked: &[String]) -> Option<(u64, u64, u64)> {
+    let parts: Vec<&ReadComponent> = held.iter().filter(|part| asked.contains(&part.name)).collect();
+    let sum = |of: fn(&ReadComponent) -> u64| parts.iter().map(|part| of(part)).sum();
+    (parts.len() == asked.len()).then(|| (sum(|part| part.bytes), sum(|part| part.missing), sum(|part| part.drive)))
 }
 
 /// What one completed root took: its width, its size as its input said, its compute, and what it spent putting weights on its
@@ -2182,7 +2270,8 @@ pub struct GpuHeat {
 pub struct Operation {
     /// The same for as long as it lasts: its kind and subject.
     pub id: String,
-    /// `download` or `install`.
+    /// `download` or `install`; of what's over (`StatusFrame::finished`), `remove` (a model) or `clear` (caches and old results), whose
+    /// `bytes_done` were freed.
     pub kind: String,
     /// The model's repository (or provider source), or the package.
     pub subject: String,
@@ -2192,6 +2281,9 @@ pub struct Operation {
     pub release: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// Of a model that was removed: which lane of its release went, and comes again if it's wanted back.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lane: String,
     /// Where it is, in words; empty when only its bytes say.
     pub stage: String,
     /// Bytes fetched of those it has to fetch (0: unknown), never what was here already: a download's each object once, however
@@ -2206,6 +2298,12 @@ pub struct Operation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eta_s: Option<i64>,
     pub started_at_unix_ms: i64,
+    /// When it was over (`StatusFrame::finished`).
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub ended_at_unix_ms: i64,
+    /// When a run last read the model that was removed (0: another kind).
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub used_ms: i64,
     /// The runs waiting on it, by the caller's ids: a call's root, the run its caller knows. Only the caller's own.
     pub runs: Vec<String>,
     /// The runs waiting on it the caller can't read (another project's, another client's), counted: a download or an install is the
@@ -2216,7 +2314,7 @@ pub struct Operation {
 
 /// Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
 /// before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
-/// hasn't answered since an update restarted it, `silent_after_update`.
+/// hasn't answered since an update restarted it, `silent_after_update`, or whose key is gone from this computer, `key_lost`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
@@ -2286,6 +2384,8 @@ pub struct Model {
     pub total_bytes: u64,
     /// Reached by no other held repository.
     pub unique_bytes: u64,
+    /// When a run last read one of its checkpoints, or it came (Unix ms); 0 from an older machine.
+    pub used_ms: i64,
     pub checkpoints: Vec<Checkpoint>,
 }
 
@@ -2313,9 +2413,16 @@ pub struct Checkpoint {
     /// Its closure's bytes, and of them those held.
     pub bytes: u64,
     pub held_bytes: u64,
+    /// Of those held, the ones that may go for a download (`Disk::reclaimable_bytes` has them): no room for a call that reads this one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub going_bytes: u64,
     /// Of those not held, the ones its machine's NFS drive holds (cl-1282).
     #[serde(skip_serializing_if = "is_zero")]
     pub drive_bytes: u64,
+    /// Of one held in part, each component: a call that reads one of them fetches what that one lacks (cl-1763). None: it is complete,
+    /// or its machine is older.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ReadComponent>,
 }
 
 /// Concise per-GPU residency & preemption summary carried on [`Gpu`] in [`StatusFrame`]
@@ -2488,24 +2595,45 @@ pub struct Disk {
     pub environments_bytes: u64,
     pub runtime_bytes: u64,
     pub runs_bytes: u64,
-    /// What TensorFS keeps free and no download writes into (cl-1175); 0 from an older machine.
+    /// What TensorFS keeps free and no download writes into (cl-1175): 2% of a rental's disk, 50 GB of a person's own computer's
+    /// (cl-1762); 0 from an older machine.
     pub reserve_bytes: u64,
     /// What its store could free for a download: models no process holds and nothing queued or running uses, never one an
-    /// executor has open (cl-1175); 0 from an older machine.
+    /// executor has open (cl-1175); on a person's own computer, where no model goes for another unasked, only what nothing keeps
+    /// (cl-1762). 0 from an older machine.
     pub reclaimable_bytes: u64,
+    /// The most its models may take in all, as the person whose computer it is set it (`machine.models_budget`); 0: not set. What it
+    /// allows is in `reserve_bytes`: what's still free once they take that much.
+    pub budget_bytes: u64,
 }
 
 impl Disk {
+    /// Its budget, where that's what keeps models out before the disk does.
+    pub fn tight_budget(&self) -> Option<u64> {
+        Some(self.budget_bytes).filter(|most| *most > 0 && self.reserve_bytes > crate::room::KEPT_FREE)
+    }
+
+    /// What a download leaves free here, whatever its budget allows.
+    pub fn leaves(&self) -> u64 {
+        if self.tight_budget().is_some() { crate::room::KEPT_FREE } else { self.reserve_bytes }
+    }
+
     /// The bytes a download may take here (cl-1175): free past the reserve, with what the store could free.
     pub fn room(&self) -> u64 {
         (self.free_bytes + self.reclaimable_bytes).saturating_sub(self.reserve_bytes)
+    }
+
+    /// What a download of `bytes` lacks here, after all the store could free: below the reserve, what's missing of that too. 0: it fits.
+    pub fn lacks(&self, bytes: u64) -> u64 {
+        if bytes == 0 { 0 } else { self.reserve_bytes.saturating_add(bytes).saturating_sub(self.free_bytes + self.reclaimable_bytes) }
     }
 
     /// The room for downloads its usual models need, when it has less (cl-1175, cl-1100): a model the size of its `biggest`, and a tenth
     /// of the disk. None: it has room, or doesn't say.
     pub fn short_of(&self, biggest: u64) -> Option<u64> {
         let needs = biggest.max(self.total_bytes / 10);
-        (self.total_bytes > 0 && self.room() < needs).then_some(needs)
+        let room = (self.free_bytes + self.reclaimable_bytes).saturating_sub(self.leaves());
+        (self.total_bytes > 0 && room < needs).then_some(needs)
     }
 }
 

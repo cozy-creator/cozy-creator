@@ -1184,6 +1184,7 @@ fn hash_te_request_key(
     hash_bool(h, req.concat_layers);
     hash_bool(h, req.add_special_tokens);
     hash_bool(h, req.parse_special);
+    hash_bool(h, req.fail_on_overflow);
     hash_opt_str(h, req.drop_prefix.as_deref());
 
     hash_u64(h, req.references.len() as u64);
@@ -1249,10 +1250,10 @@ fn hash_f64(h: &mut Sha256, v: f64) {
     hash_u64(h, bits);
 }
 
+/// Its pixels, not its `id`: the encoder never reads that, and each run stages the same picture under a new one.
 fn hash_rgb_image(h: &mut Sha256, img: &TextEncodeRgbImage) {
     hash_u64(h, u64::from(img.width));
     hash_u64(h, u64::from(img.height));
-    hash_opt_str(h, img.id.as_deref());
     hash_bytes(h, &img.rgb);
 }
 
@@ -1522,6 +1523,13 @@ mod tests {
             key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_a),
             key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_b)
         );
+        // The same picture staged by another run.
+        let mut q_ref_again = q_ref_a.clone();
+        q_ref_again.references = vec![TextEncodeRefMedia::Image(TextEncodeRgbImage { id: Some("img-7-aaaa".into()), ..img_a.clone() })];
+        assert_eq!(
+            key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_a),
+            key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_again)
+        );
         // Different drop_prefix produces a distinct memo key.
         assert_ne!(
             base_key,
@@ -1539,9 +1547,10 @@ mod tests {
             key(STAGE_TE_HIDDEN_STATES_F32, N, &base_te, &q_inline_b)
         );
 
-        // 5. Different max_layer, drop_idx or resolved layers.
+        // 5. Different max_layer, drop_idx, fail_on_overflow, or resolved layers.
         assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_max_layer(29)));
         assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_drop_idx(34)));
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_fail_on_overflow(true)));
         assert_ne!(
             base_key,
             StageMemoKey::for_text_encoding(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q, Some(&[9, 19, 29]))

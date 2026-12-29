@@ -481,6 +481,35 @@ pub enum OutpaintBlendMode {
     None,
 }
 
+/// Exact patch-aligned sub-rectangle placement for an unpadded source overlap inside a target
+/// canvas (Workflow (2) Edit + Canvas Expansion, `cr-665`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnpaddedOverlapPlacement {
+    /// Exact `(crop_x, crop_y, crop_w, crop_h)` sub-rectangle cropped from `(src_w, src_h)`
+    /// (handles both pure outpaint and combined crop + outpaint).
+    pub src_crop_rect: (u32, u32, u32, u32),
+    /// Exact `(dst_x, dst_y, dst_w, dst_h)` pixel sub-rectangle inside `(target_w, target_h)`
+    /// snapped cleanly to `patch_stride` (`dst_w >= patch_stride`, `dst_h >= patch_stride`,
+    /// `dst_x + dst_w <= target_w`, `dst_y + dst_h <= target_h`).
+    pub dst_rect: (u32, u32, u32, u32),
+    /// Exact `(tok_x, tok_y, tok_w, tok_h)` patch-token rectangle inside `(target_w /
+    /// patch_stride, target_h / patch_stride)`.
+    pub tok_rect: (u32, u32, u32, u32),
+}
+
+impl UnpaddedOverlapPlacement {
+    /// Target pixel dimensions `(dst_w, dst_h)` of the unpadded overlap reference.
+    #[inline]
+    pub const fn dst_dims(&self) -> (u32, u32) {
+        (self.dst_rect.2, self.dst_rect.3)
+    }
+
+    /// Patch-token RoPE `(row_offset, col_offset)` = `(tok_y, tok_x)` inside the target canvas.
+    #[inline]
+    pub const fn rope_offset_hw(&self) -> (u32, u32) {
+        (self.tok_rect.1, self.tok_rect.0)
+    }
+}
 /// Result of preparing a source RGB8 image for crop / outpaint conditioning at `(width, height)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedEditFrame {
@@ -539,6 +568,81 @@ enum FrameOp {
     },
 }
 
+fn plan_edit_frame_geometry(
+    src_w: u32,
+    src_h: u32,
+    frame: &EditFrame,
+    target_w: u32,
+    target_h: u32,
+) -> Result<FrameOp, String> {
+    if src_w == 0 || src_h == 0 {
+        return Err("source image dimensions must be positive".to_owned());
+    }
+    if target_w == 0 || target_h == 0 {
+        return Err("target image dimensions must be positive".to_owned());
+    }
+    frame.validate()?;
+
+    let src_wf = f64::from(src_w);
+    let src_hf = f64::from(src_h);
+    let frame_x0 = frame.x * src_wf;
+    let frame_y0 = frame.y * src_hf;
+    let frame_w_px = frame.w * src_wf;
+    let frame_h_px = frame.h * src_hf;
+
+    if !frame.has_outpaint() {
+        if frame.is_identity() {
+            return Ok(FrameOp::Identity);
+        }
+        let sx = f64::from(target_w) / frame_w_px;
+        let sy = f64::from(target_h) / frame_h_px;
+        let s = sx.max(sy);
+
+        let vis_w = (f64::from(target_w) / s).min(src_wf);
+        let vis_h = (f64::from(target_h) / s).min(src_hf);
+        let center_x = frame_x0 + frame_w_px * 0.5;
+        let center_y = frame_y0 + frame_h_px * 0.5;
+        let vx0 = (center_x - vis_w * 0.5).clamp(0.0, (src_wf - vis_w).max(0.0));
+        let vy0 = (center_y - vis_h * 0.5).clamp(0.0, (src_hf - vis_h).max(0.0));
+
+        let crop_x = vx0.round().clamp(0.0, f64::from(src_w - 1)) as u32;
+        let crop_y = vy0.round().clamp(0.0, f64::from(src_h - 1)) as u32;
+        let crop_w = vis_w.round().clamp(1.0, f64::from(src_w - crop_x)) as u32;
+        let crop_h = vis_h.round().clamp(1.0, f64::from(src_h - crop_y)) as u32;
+        return Ok(FrameOp::PureCrop {
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+        });
+    }
+
+    let (fw, fh) = frame.framed_dimensions(src_w, src_h);
+    let (sx, sy) = (f64::from(target_w) / frame_w_px, f64::from(target_h) / frame_h_px);
+    let x_open = [frame.x < -FRAME_EPS, frame.x + frame.w > 1.0 + FRAME_EPS];
+    let y_open = [frame.y < -FRAME_EPS, frame.y + frame.h > 1.0 + FRAME_EPS];
+    // A canvas on the model's grid has seldom exactly the frame's shape. A canvas of another shape on purpose has its own margins.
+    let (s, x_open, y_open) = if aspect_ratio_mismatches(fw, fh, target_w, target_h) {
+        (sx.min(sy), [true; 2], [true; 2])
+    } else {
+        let filled = [(sx, x_open), (sy, y_open)].iter().filter(|(_, open)| *open == [false; 2]).map(|(s, _)| *s).fold(0.0, f64::max);
+        (sx.min(sy).max(filled), x_open, y_open)
+    };
+    let (crop_x, crop_w, dst_x, dst_w) = place_on_canvas((frame_x0, frame_w_px), src_w, target_w, s, x_open);
+    let (crop_y, crop_h, dst_y, dst_h) = place_on_canvas((frame_y0, frame_h_px), src_h, target_h, s, y_open);
+
+    Ok(FrameOp::Outpaint {
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        dst_x,
+        dst_y,
+        dst_w,
+        dst_h,
+    })
+}
+
 fn plan_edit_frame_op(
     src_len: usize,
     src_w: u32,
@@ -567,73 +671,8 @@ fn plan_edit_frame_op(
         .checked_mul(target_h as usize)
         .and_then(|px| px.checked_mul(channels))
         .ok_or_else(|| "target byte count overflow".to_owned())?;
-
-    frame.validate()?;
-
-    let src_wf = f64::from(src_w);
-    let src_hf = f64::from(src_h);
-    let frame_x0 = frame.x * src_wf;
-    let frame_y0 = frame.y * src_hf;
-    let frame_w_px = frame.w * src_wf;
-    let frame_h_px = frame.h * src_hf;
-
-    if !frame.has_outpaint() {
-        if frame.is_identity() {
-            return Ok((FrameOp::Identity, out_bytes));
-        }
-        let sx = f64::from(target_w) / frame_w_px;
-        let sy = f64::from(target_h) / frame_h_px;
-        let s = sx.max(sy);
-
-        let vis_w = (f64::from(target_w) / s).min(src_wf);
-        let vis_h = (f64::from(target_h) / s).min(src_hf);
-        let center_x = frame_x0 + frame_w_px * 0.5;
-        let center_y = frame_y0 + frame_h_px * 0.5;
-        let vx0 = (center_x - vis_w * 0.5).clamp(0.0, (src_wf - vis_w).max(0.0));
-        let vy0 = (center_y - vis_h * 0.5).clamp(0.0, (src_hf - vis_h).max(0.0));
-
-        let crop_x = vx0.round().clamp(0.0, f64::from(src_w - 1)) as u32;
-        let crop_y = vy0.round().clamp(0.0, f64::from(src_h - 1)) as u32;
-        let crop_w = vis_w.round().clamp(1.0, f64::from(src_w - crop_x)) as u32;
-        let crop_h = vis_h.round().clamp(1.0, f64::from(src_h - crop_y)) as u32;
-        return Ok((
-            FrameOp::PureCrop {
-                crop_x,
-                crop_y,
-                crop_w,
-                crop_h,
-            },
-            out_bytes,
-        ));
-    }
-
-    let (fw, fh) = frame.framed_dimensions(src_w, src_h);
-    let (sx, sy) = (f64::from(target_w) / frame_w_px, f64::from(target_h) / frame_h_px);
-    let x_open = [frame.x < -FRAME_EPS, frame.x + frame.w > 1.0 + FRAME_EPS];
-    let y_open = [frame.y < -FRAME_EPS, frame.y + frame.h > 1.0 + FRAME_EPS];
-    // A canvas on the model's grid has seldom exactly the frame's shape. A canvas of another shape on purpose has its own margins.
-    let (s, x_open, y_open) = if aspect_ratio_mismatches(fw, fh, target_w, target_h) {
-        (sx.min(sy), [true; 2], [true; 2])
-    } else {
-        let filled = [(sx, x_open), (sy, y_open)].iter().filter(|(_, open)| *open == [false; 2]).map(|(s, _)| *s).fold(0.0, f64::max);
-        (sx.min(sy).max(filled), x_open, y_open)
-    };
-    let (crop_x, crop_w, dst_x, dst_w) = place_on_canvas((frame_x0, frame_w_px), src_w, target_w, s, x_open);
-    let (crop_y, crop_h, dst_y, dst_h) = place_on_canvas((frame_y0, frame_h_px), src_h, target_h, s, y_open);
-
-    Ok((
-        FrameOp::Outpaint {
-            crop_x,
-            crop_y,
-            crop_w,
-            crop_h,
-            dst_x,
-            dst_y,
-            dst_w,
-            dst_h,
-        },
-        out_bytes,
-    ))
+    let op = plan_edit_frame_geometry(src_w, src_h, frame, target_w, target_h)?;
+    Ok((op, out_bytes))
 }
 
 /// Where the source goes on one axis of the canvas, at scale `s`: `(crop_start, crop_len, dst_start, dst_len)`. What the canvas has more or
@@ -949,6 +988,171 @@ pub fn prepare_edit_frame_rgba8_with_fill(
     }
 }
 
+fn snap_overlap_to_stride(
+    dst_x: u32,
+    dst_y: u32,
+    dst_w: u32,
+    dst_h: u32,
+    target_w: u32,
+    target_h: u32,
+    patch_stride: u32,
+) -> Result<(u32, u32, u32, u32), String> {
+    if patch_stride == 0 {
+        return Err("patch_stride must be non-zero".to_owned());
+    }
+    if !target_w.is_multiple_of(patch_stride) || !target_h.is_multiple_of(patch_stride) {
+        return Err(format!(
+            "target dimensions ({target_w}x{target_h}) must be multiples of patch_stride {patch_stride}"
+        ));
+    }
+    let snap = |v: u32, hi: u32| -> u32 {
+        let q = ((u64::from(v) + u64::from(patch_stride) / 2) / u64::from(patch_stride)) as u32;
+        (q * patch_stride).min(hi)
+    };
+    let sw = snap(dst_w, target_w).max(patch_stride);
+    let sh = snap(dst_h, target_h).max(patch_stride);
+    let sx = snap(dst_x, target_w - sw);
+    let sy = snap(dst_y, target_h - sh);
+    Ok((sx, sy, sw, sh))
+}
+
+/// Plan exact `patch_stride`-aligned unpadded overlap placement for an outpaint (or combined
+/// crop + outpaint) `frame` inside `(target_w, target_h)` with ZERO border padding (`cr-665`).
+pub fn plan_unpadded_overlap_placement(
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+    frame: &EditFrame,
+    patch_stride: u32,
+) -> Result<UnpaddedOverlapPlacement, String> {
+    let FrameOp::Outpaint {
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        dst_x,
+        dst_y,
+        dst_w,
+        dst_h,
+    } = plan_edit_frame_geometry(src_w, src_h, frame, target_w, target_h)?
+    else {
+        return Err("plan_unpadded_overlap_placement requires an outpaint edit_frame".to_owned());
+    };
+    let (sx, sy, sw, sh) =
+        snap_overlap_to_stride(dst_x, dst_y, dst_w, dst_h, target_w, target_h, patch_stride)?;
+    Ok(UnpaddedOverlapPlacement {
+        src_crop_rect: (crop_x, crop_y, crop_w, crop_h),
+        dst_rect: (sx, sy, sw, sh),
+        tok_rect: (
+            sx / patch_stride,
+            sy / patch_stride,
+            sw / patch_stride,
+            sh / patch_stride,
+        ),
+    })
+}
+
+fn validate_interleaved_src(src_len: usize, w: u32, h: u32, channels: usize) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("source image dimensions must be positive".to_owned());
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or_else(|| "source buffer dimensions overflow".to_owned())?;
+    if src_len != expected {
+        return Err(format!(
+            "source buffer length {src_len} does not match {w}x{h}x{channels} ({expected})"
+        ));
+    }
+    Ok(())
+}
+
+/// Crop `src_rgb` (`src_w x src_h`, RGB8) to `placement.src_crop_rect` without adding any border
+/// padding (`cr-665`).
+pub fn crop_unpadded_overlap_rgb8(
+    src_rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    placement: &UnpaddedOverlapPlacement,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    validate_interleaved_src(src_rgb.len(), src_w, src_h, 3)?;
+    let (cx, cy, cw, ch) = placement.src_crop_rect;
+    if cw == 0 || ch == 0 || cx.saturating_add(cw) > src_w || cy.saturating_add(ch) > src_h {
+        return Err(format!(
+            "src_crop_rect {:?} exceeds source dimensions {src_w}x{src_h}",
+            placement.src_crop_rect
+        ));
+    }
+    Ok((
+        crop_interleaved_slice(src_rgb, src_w, src_h, 3, cx, cy, cw, ch),
+        cw,
+        ch,
+    ))
+}
+
+/// Resize a cropped overlap RGB8 buffer (`crop_w x crop_h`) to `placement.dst_dims()` with
+/// Lanczos-3 (zero-copy identity when dimensions already match, `cr-665`).
+pub fn resize_unpadded_overlap_rgb8(
+    cropped_rgb: &[u8],
+    crop_w: u32,
+    crop_h: u32,
+    placement: &UnpaddedOverlapPlacement,
+) -> Result<Vec<u8>, String> {
+    validate_interleaved_src(cropped_rgb.len(), crop_w, crop_h, 3)?;
+    let (dst_w, dst_h) = placement.dst_dims();
+    if dst_w == 0 || dst_h == 0 {
+        return Err("placement dst_dims must be positive".to_owned());
+    }
+    if crop_w == dst_w && crop_h == dst_h {
+        return Ok(cropped_rgb.to_vec());
+    }
+    resize_lanczos3_rgb8(
+        cropped_rgb,
+        crop_w as usize,
+        crop_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Crop `src_rgba` (`src_w x src_h`, RGBA8) to `placement.src_crop_rect` and resize with
+/// premultiplied Lanczos-3 to `placement.dst_dims()` with ZERO border padding (`cr-665`).
+pub fn prepare_unpadded_overlap_rgba8(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    placement: &UnpaddedOverlapPlacement,
+) -> Result<Vec<u8>, String> {
+    validate_interleaved_src(src_rgba.len(), src_w, src_h, 4)?;
+    let (cx, cy, cw, ch) = placement.src_crop_rect;
+    if cw == 0 || ch == 0 || cx.saturating_add(cw) > src_w || cy.saturating_add(ch) > src_h {
+        return Err(format!(
+            "src_crop_rect {:?} exceeds source dimensions {src_w}x{src_h}",
+            placement.src_crop_rect
+        ));
+    }
+    let (dst_w, dst_h) = placement.dst_dims();
+    if dst_w == 0 || dst_h == 0 {
+        return Err("placement dst_dims must be positive".to_owned());
+    }
+    let cropped = crop_interleaved_slice(src_rgba, src_w, src_h, 4, cx, cy, cw, ch);
+    if cw == dst_w && ch == dst_h {
+        return Ok(cropped);
+    }
+    resize_lanczos_rgba8_premultiplied(
+        &cropped,
+        cw as usize,
+        ch as usize,
+        dst_w as usize,
+        dst_h as usize,
+        RoundingMode::TiesToEven,
+    )
+    .map_err(|e| e.to_string())
+}
 /// Build per-token keep weights (`[rows * cols]`, `1.0` = interior original overlap, `0.0` =
 /// outpaint margin) with optional cosine inward feathering (`inner_feather_tokens`) along sides
 /// that touch an outpaint margin so early-step latent clamping blends smoothly without a hard box.
@@ -1725,5 +1929,84 @@ mod tests {
             crop_edit_frame_overlap_rgb8(&src, 100, 160, &headlock_frame).unwrap();
         assert_eq!((ov_w, ov_h), (100, 150));
         assert_eq!(ov_rgb, &src[..100 * 150 * 3]);
+    }
+
+    #[test]
+    fn unpadded_overlap_placement_handles_all_geometries_and_strides() {
+        // 1. Symmetric horizontal expand (`-0.25..+1.25`) on both H3 (32px) and Klein (16px) grids.
+        let sym = EditFrame::rect(-0.25, 0.0, 1.50, 1.0);
+        let p32 = plan_unpadded_overlap_placement(1024, 1024, 2496, 1664, &sym, 32).unwrap();
+        assert_eq!(p32.src_crop_rect, (0, 0, 1024, 1024));
+        assert_eq!(p32.dst_rect, (416, 0, 1664, 1664));
+        assert_eq!(p32.tok_rect, (13, 0, 52, 52));
+        assert_eq!(p32.rope_offset_hw(), (0, 13));
+        let p16 = plan_unpadded_overlap_placement(1024, 1024, 2496, 1664, &sym, 16).unwrap();
+        assert_eq!(p16.dst_rect, (416, 0, 1664, 1664));
+        assert_eq!(p16.tok_rect, (26, 0, 104, 104));
+        assert_eq!(p16.rope_offset_hw(), (0, 26));
+
+        // 2. Right-only expand pins left edge at `dst_x = 0` (`tok_x = 0`).
+        let right = EditFrame::rect(0.0, 0.0, 1.50, 1.0);
+        let pr = plan_unpadded_overlap_placement(1024, 1024, 2496, 1664, &right, 32).unwrap();
+        assert_eq!(pr.dst_rect, (0, 0, 1664, 1664));
+        assert_eq!(pr.tok_rect, (0, 0, 52, 52));
+
+        // 3. Left-only expand reaches the exact right canvas edge (`dst_x + dst_w == target_w`).
+        let left = EditFrame::rect(-0.50, 0.0, 1.50, 1.0);
+        let pl = plan_unpadded_overlap_placement(1024, 1024, 2496, 1664, &left, 32).unwrap();
+        assert_eq!(pl.dst_rect, (832, 0, 1664, 1664));
+        assert_eq!(pl.dst_rect.0 + pl.dst_rect.2, 2496);
+        assert_eq!(pl.tok_rect, (26, 0, 52, 52));
+
+        // 4. 4-sided zoom-out (`-0.25, -0.10, 1.50, 1.20`) centers cleanly with < 1% aspect drift.
+        let zoom4 = EditFrame::rect(-0.25, -0.10, 1.50, 1.20);
+        let pz = plan_unpadded_overlap_placement(1000, 1200, 2112, 2016, &zoom4, 32).unwrap();
+        assert_eq!(pz.src_crop_rect, (0, 0, 1000, 1200));
+        assert_eq!(pz.dst_rect, (352, 160, 1408, 1696));
+        assert_eq!(pz.tok_rect, (11, 5, 44, 53));
+        assert_eq!(pz.rope_offset_hw(), (5, 11));
+        let dst_ar = f64::from(pz.dst_rect.2) / f64::from(pz.dst_rect.3);
+        let src_ar = 1000.0 / 1200.0;
+        assert!(((dst_ar / src_ar) - 1.0).abs() < 0.01);
+
+        // 5. Combined crop + outpaint (`x=0.20, w=1.20`: crops left 20%, extends right 40%).
+        let combo = EditFrame::rect(0.20, 0.0, 1.20, 1.0);
+        let pc = plan_unpadded_overlap_placement(1000, 1000, 2240, 1856, &combo, 32).unwrap();
+        assert_eq!(pc.src_crop_rect, (200, 0, 800, 1000));
+        assert_eq!(pc.dst_rect.0, 0);
+        assert_eq!(pc.dst_rect.1, 0);
+        assert_eq!(pc.dst_rect.3, 1856);
+        assert_eq!(pc.dst_rect.2, 1472);
+        assert_eq!(pc.tok_rect, (0, 0, 46, 58));
+
+        // Verify RGB8 & RGBA8 crop/resize helpers preserve only the right 80% (no left 20% leak).
+        let mut split_rgb = Vec::with_capacity(100 * 100 * 3);
+        let mut split_rgba = Vec::with_capacity(100 * 100 * 4);
+        for _y in 0..100 {
+            for x in 0..100 {
+                if x < 20 {
+                    split_rgb.extend_from_slice(&[255, 0, 0]);
+                    split_rgba.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    split_rgb.extend_from_slice(&[0, 220, 0]);
+                    split_rgba.extend_from_slice(&[0, 220, 0, 255]);
+                }
+            }
+        }
+        let pc_small = plan_unpadded_overlap_placement(100, 100, 192, 160, &combo, 32).unwrap();
+        let (ov_rgb, cw, ch) = crop_unpadded_overlap_rgb8(&split_rgb, 100, 100, &pc_small).unwrap();
+        assert_eq!((cw, ch), (80, 100));
+        assert!(ov_rgb.chunks_exact(3).all(|px| px == [0, 220, 0]));
+        let resized_rgb = resize_unpadded_overlap_rgb8(&ov_rgb, cw, ch, &pc_small).unwrap();
+        assert_eq!(resized_rgb.len(), (pc_small.dst_rect.2 * pc_small.dst_rect.3 * 3) as usize);
+        assert!(resized_rgb.chunks_exact(3).all(|px| px[1] > 200 && px[0] < 20));
+        let resized_rgba = prepare_unpadded_overlap_rgba8(&split_rgba, 100, 100, &pc_small).unwrap();
+        assert_eq!(resized_rgba.len(), (pc_small.dst_rect.2 * pc_small.dst_rect.3 * 4) as usize);
+        assert!(resized_rgba.chunks_exact(4).all(|px| px[1] > 200 && px[0] < 20 && px[3] == 255));
+
+        // 6. Pure crop and non-aligned target fail cleanly.
+        let pure_crop = EditFrame::rect(0.20, 0.05, 0.55, 0.65);
+        assert!(plan_unpadded_overlap_placement(1000, 1000, 1024, 1024, &pure_crop, 32).is_err());
+        assert!(plan_unpadded_overlap_placement(1000, 1000, 1000, 1000, &sym, 32).is_err());
     }
 }

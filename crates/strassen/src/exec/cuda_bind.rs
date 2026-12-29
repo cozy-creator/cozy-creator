@@ -8,12 +8,12 @@
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
-    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef,
+    AttentionMask, DType, ElementwiseOp, FramesBefore, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
+    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
 use crate::exec::kernels::ggml_kernel;
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
-use crate::exec::schedule_opt::act_quant_layout;
+use crate::exec::schedule_opt::{act_quant_layout, shares_quantized_input};
 use crate::exec::ulysses::{UlyssesRankConfig, UlyssesShardPlan};
 
 const BF16: &[DType] = &[DType::Bf16];
@@ -45,7 +45,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
         "cublaslt_matmul_fp8" => (OpTag::Linear, BF16),
-        "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
+        "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_nvfp4" => (OpTag::Linear, BF16),
         "cuda_backend::modulate" => (OpTag::Modulate, DENSE),
         "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, DENSE),
         "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
@@ -63,12 +63,14 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::rope" => (OpTag::RoPE, BF16),
         "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
         "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
-        "cudnn_conv2d_bf16" => (OpTag::Conv2d, BF16),
-        "cudnn_conv2d_f16" => (OpTag::Conv2d, FP16),
+        "cudnn_conv2d_bf16_ex" => (OpTag::Conv2d, BF16),
+        "cudnn_conv2d_f16_ex" => (OpTag::Conv2d, FP16),
         "cuda_backend::conv2d_f32" => (OpTag::Conv2d, F32),
         "cudnn_conv3d_bf16_ex" | "conv3d_bf16" => (OpTag::Conv3d, BF16),
         "cudnn_conv3d_f16_ex" | "conv3d_f16" => (OpTag::Conv3d, FP16),
         "cudnn_conv3d_f32_ex" | "conv3d_f32" => (OpTag::Conv3d, F32),
+        "cudnn_conv3d_ndhwc_bf16" => (OpTag::CausalConv3d, BF16),
+        "cudnn_conv3d_ndhwc_f16" => (OpTag::CausalConv3d, FP16),
         "cuda_backend::elementwise" => (OpTag::Elementwise, DENSE),
         "cuda_backend::quick_gelu" => (OpTag::QuickGelu, DENSE),
         "cuda_backend::expand" => (OpTag::Expand, ANY),
@@ -98,6 +100,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
         "cuda_backend::slice_at" => (OpTag::SliceAt, ANY),
         "cuda_backend::write_slice" => (OpTag::WriteSlice, ANY),
+        "cuda_backend::to_ram" => (OpTag::ToRam, ANY),
+        "cuda_backend::from_ram" => (OpTag::FromRam, ANY),
         "cuda_backend::concat" => (OpTag::Concat, ANY),
         "cuda_backend::pad" => (OpTag::Pad, ANY),
         "cuda_backend::upsample_nearest_2x" => (OpTag::UpsampleNearest2x, ANY),
@@ -184,15 +188,16 @@ pub(crate) fn bind_cuda_plan_with_ulysses(
 
 /// Whether a plan's `QuantActScratch` of `bytes` holds the quantized input of `node`.
 fn in_quant_act_scratch(node: &OpNode, kernel_id: &str, inputs: &[&TensorDesc], bytes: u64) -> bool {
-    let (OpKind::Linear { in_features, .. }, "gemm_int8_mma" | "gemm_fp8_tma") = (&node.op, kernel_id) else {
+    let OpKind::Linear { in_features, weight, .. } = &node.op else { return false };
+    if !shares_quantized_input(kernel_id) {
         return false;
-    };
+    }
     let rows = inputs.first().and_then(|x| x.numel().ok()).map_or(0, |numel| numel / (*in_features).max(1));
-    act_quant_layout(rows, *in_features).is_some_and(|(_, need)| need <= bytes)
+    act_quant_layout(weight.encoding, rows, *in_features).is_some_and(|(_, need)| need <= bytes)
 }
 
 /// Strict compound-op parameter broadcast classification (`A16`, `review-5400-ulysses-kernels.md` S5):
-/// accepts ONLY PerBatch (`[B, 1, ..., D]`, `[B, D]`, or `[D]` when `B == 1`), Full (`== x.shape`),
+/// accepts ONLY PerBatch (`[B, 1, ..., D]`, `[B, D]`, or `[D]` when `B == 1`), Full (`== x.shape`, or `[rows, D]` when `B == 1`),
 /// or scalar `[1]` (only when `allow_scalar == true`). Cyclic `rows % mod_rows` broadcast is refused!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModBroadcast {
@@ -220,7 +225,8 @@ pub(crate) fn validate_mod_param_shape(
     if allow_scalar && param_shape == [1] {
         return Ok(ModBroadcast::Scalar);
     }
-    if param_shape == x_shape {
+    // Without a batch, `[rows, D]` is the same rows: it's what `Rows::Full` lets a model pass.
+    if param_shape == x_shape || (batch == 1 && param_shape == [rows, dim]) {
         return Ok(ModBroadcast::Full { rows });
     }
     let is_per_batch_2d =
@@ -283,7 +289,7 @@ fn bind_node(
     if node.sequence_partitioned
         && matches!(
             kernel_id,
-            "gemm_nvfp4" | "attention_int8_mma" | "block_sparse_attention_int8_mma"
+            "cublaslt_matmul_nvfp4" | "attention_int8_mma" | "block_sparse_attention_int8_mma"
         )
     {
         return Err(format!(
@@ -423,15 +429,15 @@ fn quant_gemm_encoding(kernel_id: &str) -> Option<WeightEncoding> {
     match kernel_id {
         "gemm_int8_mma" => Some(WeightEncoding::Int8),
         "gemm_fp8_tma" | "cublaslt_matmul_fp8" => Some(WeightEncoding::Fp8),
-        "gemm_nvfp4" => Some(WeightEncoding::NvFp4),
+        "cublaslt_matmul_nvfp4" => Some(WeightEncoding::NvFp4),
         _ => None,
     }
 }
 
 /// A quantized GEMM reads `w` (`[n, k]`) packed per [`WeightEncoding::quant_layout`]: its label
 /// must be the kernel's encoding, its declared bytes that layout's, `(rows, n, k)` strictly
-/// non-zero (avoiding host SIGFPE in `quantize_activations.cu`), `n % 8 == 0` for `Int8`/`Fp8`
-/// CUTLASS epilogues (`AlignC = 8` / `AlignmentD = 8`), and `k` within the kernel's block size.
+/// non-zero (avoiding host SIGFPE in `quantize_activations.cu`), `n % 8 == 0` for the
+/// CUTLASS epilogues (`AlignC = 8` / `AlignmentD = 8`) and cuBLASLt, and `k` within the kernel's block size.
 fn check_quant_weight(
     kernel_id: &str,
     enc: WeightEncoding,
@@ -441,7 +447,7 @@ fn check_quant_weight(
     k: usize,
     has_workspace: bool,
 ) -> Result<(), String> {
-    ensure(w.encoding == enc, || {
+    ensure(w.encoding.computed() == enc, || {
         format!(
             "weight '{}' is {}; {kernel_id} reads {enc}",
             w.key, w.encoding
@@ -450,29 +456,27 @@ fn check_quant_weight(
     ensure(rows > 0 && n > 0 && k > 0, || {
         format!("{kernel_id} requires non-zero rows/n/k, got rows={rows}, n={n}, k={k}")
     })?;
-    if matches!(enc, WeightEncoding::Int8 | WeightEncoding::Fp8) {
-        ensure(n.is_multiple_of(8), || {
-            format!("{kernel_id} requires n a multiple of 8, got {n}")
-        })?;
-    }
+    ensure(n.is_multiple_of(8), || {
+        format!("{kernel_id} requires n a multiple of 8, got {n}")
+    })?;
     let in_all = w.rows_in_all(n);
-    let expected = enc.device_bytes(&[in_all, k]);
+    let expected = w.encoding.device_bytes(&[in_all, k]);
     ensure(expected == Some(w.bytes), || {
         format!(
-            "weight '{}' declares {} B; {enc} [{in_all}, {k}] with its scales needs {expected:?} B",
-            w.key, w.bytes
+            "weight '{}' declares {} B; {} [{in_all}, {k}] with its scales needs {expected:?} B",
+            w.key, w.bytes, w.encoding
         )
     })?;
-    // int8 rotates the activation in 256-wide Hadamard blocks; fp8 and nvfp4 read 16-wide blocks.
+    // int8 rotates the activation in 256-wide Hadamard blocks, fp8 reads 16-wide ones, and cuBLASLt takes NVFP4 by 16 bytes.
     let (align, max_k) = match enc {
         WeightEncoding::Int8 => (256, 32_768),
         WeightEncoding::Fp8 => (16, 32_768),
-        _ => (16, i32::MAX as usize),
+        _ => (32, i32::MAX as usize),
     };
     ensure(k.is_multiple_of(align) && k <= max_k, || {
         format!("{kernel_id} needs k a multiple of {align} up to {max_k}, got {k}")
     })?;
-    ensure(has_workspace || enc == WeightEncoding::NvFp4, || {
+    ensure(has_workspace, || {
         format!("{kernel_id} needs a workspace for the quantized activation")
     })
 }
@@ -812,8 +816,6 @@ fn check_operands(
                             x.dtype
                         )
                     })?;
-                    // Even `gemm_nvfp4` (which needs zero workspace for plain `Linear`) requires
-                    // a scratch workspace for `SwiGluLinear`'s `silu_mul_bf16` intermediate.
                     ensure(has_workspace, || {
                         format!("{kernel_id} SwiGluLinear needs a scratch workspace")
                     })?;
@@ -1323,6 +1325,41 @@ fn check_operands(
             )?;
             let per_out = in_channels * kernel[0] * kernel[1] * kernel[2];
             check_weight(weight, x.dtype, out_channels * per_out)?;
+            check_weights(&[bias.as_ref()], x.dtype, *out_channels)
+        }
+        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias } => {
+            let given = usize::from(padding.before == FramesBefore::Given);
+            ensure((1 + given..=2 + given).contains(&ins.len()) && outs.len() == 1 + usize::from(*keep > 0), || {
+                format!("causal_conv3d with {:?} got {} inputs and {} outputs", padding.before, ins.len(), outs.len())
+            })?;
+            let (x, y) = (ins[0], outs[0]);
+            let before = (given == 1).then(|| ins[1]);
+            let expect = causal_conv3d_shapes(&x.shape, before.map(|b| b.shape.as_slice()), *out_channels, *kernel, *stride, *padding);
+            let Some((read, _)) = expect.filter(|(read, out)| {
+                x.layout == Layout::Contiguous && read[4] == *in_channels && x.dtype == y.dtype && *out == y.shape && *keep <= read[1]
+            }) else {
+                return Err(format!("causal_conv3d {:?} -> {:?} disagrees with its geometry", x.shape, y.shape));
+            };
+            let frames = |t: usize| TensorDesc::contiguous(vec![read[0], t, read[2], read[3], read[4]], x.dtype);
+            if let Some(before) = before {
+                same(before, &frames(before.shape[1]), "causal_conv3d's frames before")?;
+            }
+            if let Some(kept) = outs.get(1) {
+                same(kept, &frames(*keep), "causal_conv3d's kept frames")?;
+            }
+            if let Some(sum) = ins.get(1 + given) {
+                same(sum, y, "causal_conv3d's sum")?;
+            }
+            ensure(in_channels.is_multiple_of(8) || norm.is_none() && read[..] == x.shape, || {
+                format!("{in_channels} channels can't be padded with channels last: not a multiple of 8")
+            })?;
+            if let Some(norm) = norm {
+                ensure(norm.groups > 0 && in_channels.is_multiple_of(norm.groups), || {
+                    format!("{in_channels} channels do not split into {} groups", norm.groups)
+                })?;
+                check_weights(&[Some(&norm.weight), Some(&norm.bias)], x.dtype, *in_channels)?;
+            }
+            check_weight(weight, x.dtype, out_channels * in_channels * kernel.iter().product::<usize>())?;
             check_weights(&[bias.as_ref()], x.dtype, *out_channels)
         }
         OpKind::Elementwise(ElementwiseOp::ScaleBy) => {
@@ -2119,6 +2156,8 @@ fn check_operands(
                 || format!("kaiser_sinc_resample1d filter must be F32, got {} ({} B)", filter.encoding, filter.bytes),
             )
         }
+        // `verify_schedule` has compared the shapes.
+        OpKind::ToRam | OpKind::FromRam { .. } => arity(ins, outs, 1, 1),
         OpKind::SliceAt { axis, len } => {
             arity(ins, outs, 2, 1)?;
             ensure(
@@ -2448,22 +2487,25 @@ fn check_operands(
             let [b, s, hk, d] = bshd(ins[0], "q")?;
             same(ins[0], ins[1], "k vs q")?;
             let [vb, vs, hv, vd] = bshd(ins[2], "v")?;
+            let ok_dt = |dt: DType| dt == ins[2].dtype || dt == DType::F32;
             ensure(
                 (b, hk, d) == (1, *num_k_heads, *head_dim)
                     && (vb, vs, hv, vd) == (b, s, *num_v_heads, *head_dim)
+                    && matches!(ins[2].dtype, DType::F32 | DType::Bf16 | DType::Fp16)
                     && *num_k_heads > 0
                     && *num_v_heads > 0
                     && num_v_heads.is_multiple_of(*num_k_heads)
                     && matches!(*head_dim, 16 | 32 | 64 | 128)
-                    && ins[2].dtype == ins[0].dtype
+                    && ok_dt(ins[0].dtype)
                     && ins[3].shape == [b, s, hv]
                     && ins[4].shape == [b, s, hv]
-                    && ins[3].dtype == ins[0].dtype
-                    && ins[4].dtype == ins[0].dtype,
+                    && ok_dt(ins[3].dtype)
+                    && ok_dt(ins[4].dtype),
                 || {
                     format!(
-                        "delta_net invalid inputs q={:?} v={:?} gate={:?} beta={:?}",
-                        ins[0].shape, ins[2].shape, ins[3].shape, ins[4].shape
+                        "delta_net invalid inputs q={:?}({}) v={:?}({}) gate={:?}({}) beta={:?}({})",
+                        ins[0].shape, ins[0].dtype, ins[2].shape, ins[2].dtype,
+                        ins[3].shape, ins[3].dtype, ins[4].shape, ins[4].dtype
                     )
                 },
             )?;
@@ -2511,7 +2553,16 @@ fn check_operands(
             dt_bias,
         } => {
             arity(ins, outs, 1, 1)?;
-            same(ins[0], outs[0], "gdn_decay_gate output")?;
+            ensure(
+                outs[0].shape == ins[0].shape
+                    && (outs[0].dtype == ins[0].dtype || outs[0].dtype == DType::F32),
+                || {
+                    format!(
+                        "gdn_decay_gate output {:?} {} incompatible with input {:?} {}",
+                        outs[0].shape, outs[0].dtype, ins[0].shape, ins[0].dtype
+                    )
+                },
+            )?;
             ensure(ins[0].shape.last().copied() == Some(*num_v_heads), || {
                 format!(
                     "gdn_decay_gate last dim {:?} != num_v_heads={num_v_heads}",
@@ -3263,17 +3314,20 @@ mod tests {
         let (n, k) = (64, 256);
         for (enc, kernel) in [
             (WeightEncoding::Int8, "gemm_int8_mma"),
+            (WeightEncoding::W4a8, "gemm_int8_mma"),
             (WeightEncoding::Fp8, "gemm_fp8_tma"),
-            (WeightEncoding::NvFp4, "gemm_nvfp4"),
+            (WeightEncoding::NvFp4, "cublaslt_matmul_nvfp4"),
         ] {
             let g = linear_graph(&quant_resolver(enc, n, k), n, k);
             let plan = plan_on_sm120(&g).unwrap_or_else(|e| panic!("{enc} plans on sm_120: {e}"));
             assert_eq!(compute_kernel(&plan), kernel);
             bind_cuda_plan(&g, &plan).unwrap_or_else(|e| panic!("{enc} binds: {e}"));
         }
-        // NVFP4 handles arbitrary non-multiple-of-8 scalar tails (`n = 12`).
-        let nvfp4_tail = linear_graph(&quant_resolver(WeightEncoding::NvFp4, 12, 256), 12, 256);
-        bind_on_sm120(&nvfp4_tail).expect("nvfp4 allows arbitrary n > 0");
+        // What cuBLASLt has no NVFP4 product for is refused beforehand.
+        for (n, k) in [(12, 256), (16, 240)] {
+            let odd = linear_graph(&quant_resolver(WeightEncoding::NvFp4, n, k), n, k);
+            assert!(bind_on_sm120(&odd).unwrap_err().to_string().contains("multiple of"), "[{n}, {k}]");
+        }
         // sm_103 has no INT8 tensor cores: refused at planning, before Ready.
         let int8 = linear_graph(&quant_resolver(WeightEncoding::Int8, n, k), n, k);
         assert!(matches!(
@@ -3493,7 +3547,7 @@ mod tests {
             "got {err:?}"
         );
 
-        // 2. Per-tensor activation scale kernel (`gemm_nvfp4`) refused on sequence-partitioned tensor (`A14`).
+        // 2. Per-tensor activation scale kernel (`cublaslt_matmul_nvfp4`) refused on sequence-partitioned tensor (`A14`).
         let mut b2 = GraphBuilder::new();
         b2.set_ulysses_rank(rank2);
         let x = b2.input("x", bf16(&[4, 256]));
@@ -3584,6 +3638,11 @@ mod tests {
         let g_bad = b_bad.finish().unwrap();
         let detail = refusal(&g_bad);
         assert!(detail.contains("cyclic broadcast refused"), "{detail}");
+
+        // 3. A row for each token without the batch dimension, for one batch only.
+        assert_eq!(validate_mod_param_shape(&[1, 4, 8], &[4, 8], false), Ok(ModBroadcast::Full { rows: 4 }));
+        assert!(validate_mod_param_shape(&[1, 4, 8], &[2, 8], false).is_err());
+        assert!(validate_mod_param_shape(&[2, 4, 8], &[8, 8], false).is_err());
     }
 
     #[test]
@@ -3657,10 +3716,10 @@ mod tests {
         .unwrap();
 
         let plan = plan_on_sm120(&g).expect("nvfp4 swiglu plans on sm_120");
-        assert_eq!(plan.arena.kernel_choices[0].kernel_id, "gemm_nvfp4");
+        assert_eq!(plan.arena.kernel_choices[0].kernel_id, "cublaslt_matmul_nvfp4");
         assert_eq!(
             plan.arena.kernel_choices[0].workspace_query.as_deref(),
-            Some("swiglu_linear_workspace_bytes")
+            Some("quantize_nvfp4")
         );
         bind_cuda_plan(&g, &plan).expect("nvfp4 swiglu binds with workspace");
 

@@ -39,6 +39,13 @@ fn stood(job: &Job) -> Option<&str> {
     (job.state == JobState::Done && job.run.is_none() && job.number.is_some() && job.seconds.is_none() && !MADE_NOTHING.contains(&why)).then_some(why)
 }
 
+/// What's said of a job that ended with no take of its box: a shot made alone, say.
+fn without_a_take(job: &Job) -> (&str, Value) {
+    let what = job.why.as_deref().unwrap_or("done");
+    let state = if MADE_NOTHING.contains(&what) { json!("stands") } else { json!(job.state) };
+    (what, json!({"name": job.asset, "job_id": job.id, "state": state, "why": job.why}))
+}
+
 const EXAMPLES: &str = "Examples
   cozy render shot_1 --detach --action-id cut1
   cozy run wait render:cut1 --timeout 30s
@@ -86,13 +93,15 @@ pub(crate) struct Args {
     /// Pick up from here: keep a take up to a frame and render the rest again. One node.
     #[arg(long, value_name = "<NAME.N>@FRAME")]
     pickup: Option<String>,
-    /// Render one saved video edit and keep the rest of the source footage.
-    #[arg(long, value_name = "SPAN_ID", conflicts_with = "pickup")]
-    video_span: Option<String>,
+    /// Render one shot of a video's timeline alone, and before it only what it can't be made without.
+    #[arg(long = "video-shot", visible_alias = "video-span", value_name = "SHOT_ID", conflicts_with = "pickup")]
+    video_shot: Option<String>,
     /// Prompt enhancer override for this render (`auto`, `native`, `qwen4` or `off`).
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
     /// Skip automatic prompt enhancement for this render and send Original verbatim.
+    ///
+    /// MiniMax-H3-Image and P-H3-Image want a full description that also names what is to stay. Without one, a person can vanish from an edit.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
 }
@@ -118,7 +127,7 @@ pub(crate) async fn render_node(
             n: 1,
             seeds: vec![],
             pickup: None,
-            video_span: None,
+            video_shot: None,
             rewriter,
             no_enhance,
         },
@@ -176,7 +185,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             join: false,
             pickup,
             question: None,
-            character_look: None, video_span: args.video_span.clone(),
+            pasted: vec![],
+            character_look: None, video_shot: args.video_shot.clone(), video_span: None, video_makes: None,
             returned: vec![],
             seeds: args.seeds.clone(),
             takes: vec![],
@@ -184,6 +194,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             agreed: None,
             rewriter: args.rewriter.clone(),
             no_enhance: args.no_enhance,
+            downloads: true,
         };
         return action::submit(ctx, &project, &args, runs).await;
     }
@@ -199,7 +210,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         join: true,
         pickup,
         question: None,
-        character_look: None, video_span: args.video_span.clone(),
+        pasted: vec![],
+        character_look: None, video_shot: args.video_shot.clone(), video_span: None, video_makes: None,
         returned: vec![],
         seeds: args.seeds.clone(),
         takes: vec![],
@@ -207,6 +219,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         agreed: None,
         rewriter: args.rewriter.clone(),
         no_enhance: args.no_enhance,
+        downloads: true,
     };
     // One rental for all it sends, quoted and agreed first as `cozy run --on new:<card>` is (cl-1066). None: it sends nothing to a machine.
     if matches!(runs.on.as_slice(), [On::New(_)]) {
@@ -287,9 +300,7 @@ async fn landed(
             _ = tokio::time::sleep_until(check), if !follow.missing.is_empty() => continue,
         };
         match change {
-            Some(StreamEvent::BoardUpdated { project: of, board }) if of == project.id => follow.board(*board),
-            Some(StreamEvent::JobUpdated { project: of, job, seq }) if of == project.id => follow.job(*job, seq),
-            Some(_) => {}
+            Some(event) => follow.heard(&project.id, event)?,
             // Behind or closed, Calcifer restarting too: a new stream first, then the board as it stands, so nothing falls between.
             None => {
                 let (reconnected, board) = reconnect(project, deadline)
@@ -572,6 +583,19 @@ impl<'a> Follow<'a> {
         ExitCode::SUCCESS
     }
 
+    /// What `project`'s stream says. Err: it's being locked. That cancels its renders, and nothing more is heard of them.
+    fn heard(&mut self, project: &str, event: StreamEvent) -> Result<(), Error> {
+        match event {
+            StreamEvent::BoardUpdated { project: of, board } if of == project => self.board(*board),
+            StreamEvent::JobUpdated { project: of, job, seq } if of == project => self.job(*job, seq),
+            StreamEvent::ProjectVault { id, state } if id == project && matches!(state.as_str(), "locking" | "locked") => {
+                return Err(Error::new(Kind::Conflict, "project_locked", "the project was locked, so its render was canceled").next("cozy vault unlock"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Every adopted job needs a terminal observation, including joins and jobs from an earlier walk.
     fn done(&self) -> bool {
         self.mine.iter().all(|id| self.said.contains(id))
@@ -653,7 +677,8 @@ impl<'a> Follow<'a> {
     async fn landed(&mut self, project: &Project, job: &Job, file: Option<&Path>) -> Result<(), Error> {
         let label = label(job);
         let Some(number) = job.number else {
-            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id": job.id, "state": job.state}));
+            let (what, about) = without_a_take(job);
+            self.line(&label, what, about);
             return Ok(());
         };
         let held = project.versions(&job.asset).await.ok();
@@ -989,6 +1014,21 @@ mod tests {
         assert_eq!(follow.mine, ["mine", "plate-1"]);
     }
 
+    /// A lock of its project ends it, with the reason. Another project's lock, or an unlock, doesn't.
+    #[test]
+    fn a_lock_of_the_project_ends_its_render() {
+        let ctx = context();
+        let mut follow = Follow::new(&ctx, &["film".into()], &Board::default());
+        let vault = |id: &str, state: &str| StreamEvent::ProjectVault { id: id.into(), state: state.into() };
+        for (id, state) in [("another", "locking"), ("mine", "unlocked")] {
+            follow.heard("mine", vault(id, state)).unwrap();
+        }
+        for state in ["locking", "locked"] {
+            let error = follow.heard("mine", vault("mine", state)).unwrap_err();
+            assert_eq!((error.code.as_str(), error.message.as_str()), ("project_locked", "the project was locked, so its render was canceled"));
+        }
+    }
+
     #[test]
     fn restarted_walker_cannot_finish_a_join_with_an_empty_board() {
         let ctx = context();
@@ -1029,7 +1069,7 @@ mod tests {
     #[test]
     fn durable_recovery_requires_the_same_take() {
         let mut job = shot("requested", None);
-        let pending = TakeNow { id: job.id.clone(), number: None, run: Some(9), queued: true, asked: None, after: None, character_look: None, why: None, summing: None, summary: None };
+        let pending = TakeNow { id: job.id.clone(), number: None, created_at_ms: None, run: Some(9), queued: true, asked: None, after: None, character_look: None, why: None, summing: None, summary: None };
         assert!(!recovered(&mut job, &[pending], &[]).unwrap());
         assert_eq!(job.run, Some(9));
         let mut version: VersionPrefix = serde_json::from_value(json!({
@@ -1058,6 +1098,17 @@ mod tests {
         follow.board(Board { seq: 2, ..Board::default() });
         assert!(follow.done());
         assert!(follow.missing.is_empty());
+    }
+
+    /// Told as "nothing new", a shot that was made and paid would be asked for again.
+    #[test]
+    fn a_shot_made_alone_is_told_as_made() {
+        let made = Job { state: JobState::Done, noun: "shot".into(), why: Some("the shot is made".into()), ..shot("a", Some(9)) };
+        let made = Job { number: None, run: None, ..made };
+        assert_eq!((label(&made), without_a_take(&made).0, stood(&made)), (made.asset.clone(), "the shot is made", None));
+        assert_eq!(without_a_take(&made).1["state"], "done");
+        let nothing = Job { why: Some("nothing to do".into()), ..made };
+        assert_eq!((without_a_take(&nothing).0, &without_a_take(&nothing).1["state"]), ("nothing to do", &json!("stands")));
     }
 
     #[test]

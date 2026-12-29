@@ -104,7 +104,7 @@ impl Hub {
             ::api::hub::Error::Hub { status: 401, code, .. } if code == "worker.ended" => Refusal::Ended,
             error @ ::api::hub::Error::Hub { status: 401 | 403, .. } => Refusal::Denied(error.to_string()),
             ::api::hub::Error::Hub { status: 425, .. } => Refusal::NotReady,
-            ::api::hub::Error::Call(why) => Refusal::Transport(format!("reach Tensorhub: {why}"), None),
+            ::api::hub::Error::Call(why) | ::api::hub::Error::Unreached(why) => Refusal::Transport(format!("reach Tensorhub: {why}"), None),
             other => {
                 let wait = other.stated_wait();
                 Refusal::Transport(other.to_string(), wait)
@@ -176,9 +176,9 @@ impl Hub {
         unreachable!("the last attempt returns")
     }
 
-    /// Ends this rental's allocation; acceptance is the Hub's 204.
-    pub(crate) async fn release(&self) -> Result<(), Refusal> {
-        let answer = self.client.release_worker_rental(&self.grant.worker_id).await;
+    /// Ends this rental's allocation, for `cause` if nothing can run here; acceptance is the Hub's 204.
+    pub(crate) async fn release(&self, cause: Option<&str>) -> Result<(), Refusal> {
+        let answer = self.client.release_worker_rental(&self.grant.worker_id, cause).await;
         self.heard(answer)
     }
 }
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(state.requests.load(Ordering::SeqCst), 3);
 
         // Sibling Hub client shares the synced offset and lands on the first try too.
-        hub.release()
+        hub.release(None)
             .await
             .expect("release via sibling Hub client succeeds on first try");
         assert_eq!(state.requests.load(Ordering::SeqCst), 4);

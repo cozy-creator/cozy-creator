@@ -19,6 +19,18 @@ const GIB: u64 = 1 << 30;
 pub const MACHINE_ROOM: u64 = GIB;
 /// The least a contained machine's processes keep free for growth between looks.
 const LEAST_HEADROOM: u64 = 512 << 20;
+/// With less than this left to other programs, runs stop if nothing gives RAM back.
+pub const LAST_ROOM: u64 = GIB;
+
+/// How much of `reserve` other programs have to have free, even if a run gets many times slower for it. The rest is given back
+/// only where that costs little. Well above [`LAST_ROOM`], so that a run has the time to get slower before it's stopped.
+///
+/// Once `swap` (all, free) is nearly full it's more: then systemd-oomd ends whichever program swapped the most, as soon as nine tenths of
+/// the RAM are used too.
+pub fn needed(reserve: u64, (swap, free): (u64, u64), computer: u64) -> u64 {
+    let least = (reserve / 4).max(2 * LAST_ROOM);
+    if swap > 0 && free < swap / 100 * 15 { least.max((computer / 10 + LAST_ROOM).min(reserve)) } else { least }
+}
 
 /// What stays free for programs outside cozy to grow into: a quarter of the memory in play for
 /// cozy (what it holds plus what is available), from 4 to 16 GiB, plus what free swap is short of a
@@ -38,14 +50,17 @@ pub(crate) fn idle_reserve(ram: u64) -> u64 {
 /// A contained machine's number and the reserve kept outside it: what it holds that the kernel
 /// cannot take back plus what the computer has available outside it, less the reserve. Never more
 /// than the computer less the reserve, never less than its own processes plus [`MACHINE_ROOM`].
-/// When programs outside grow into the reserve the number falls below what the executors hold:
-/// their tiers give pages back as they look, then the kernel takes page cache, then kills inside
-/// the machine. A run may fail; the computer stays up.
-pub fn machine(facts: &MachineFacts) -> (u64, u64) {
+///
+/// When programs outside grow into the reserve the kernel would kill inside the machine at that
+/// number. So it follows what the machine holds down, with room for what its calls grow by
+/// (`grows`), and Engine has the executors give memory back meanwhile. If none of them can and
+/// others have less than [`LAST_ROOM`], Engine stops what runs: the kernel could take Engine with it.
+pub fn machine(facts: &MachineFacts, grows: u64) -> (u64, u64) {
     let in_play = facts.held + facts.outside;
     let reserve = reserve(in_play);
-    let max = in_play.saturating_sub(reserve).min(facts.computer.saturating_sub(reserve));
-    (max.max(facts.own + MACHINE_ROOM), reserve)
+    let fair = in_play.saturating_sub(reserve).min(facts.computer.saturating_sub(reserve));
+    let held = facts.held + grows.max(LEAST_HEADROOM);
+    (fair.max(held).max(facts.own + MACHINE_ROOM), reserve)
 }
 
 /// In-process serialization lock for atomic host pending-pin checks (`RS-10`).
@@ -382,6 +397,15 @@ mod tests {
     }
 
     #[test]
+    fn with_swap_nearly_full_runs_give_back_before_nine_tenths_of_the_ram_are_used() {
+        let needed = |free, reserve| super::needed(reserve, (20 * GIB, free), 60 * GIB);
+        assert_eq!([needed(10 * GIB, 15 * GIB), needed(3 * GIB, 15 * GIB)], [15 * GIB / 4; 2]);
+        assert_eq!(needed(GIB, 15 * GIB), 7 * GIB);
+        assert_eq!(needed(0, 4 * GIB), 4 * GIB, "never more than the reserve");
+        assert_eq!(super::needed(15 * GIB, (0, 0), 60 * GIB), 15 * GIB / 4, "a computer without swap");
+    }
+
+    #[test]
     fn machine_honors_computer_cap_and_own_floor() {
         let tight = MachineFacts {
             computer: 8 * GIB,
@@ -389,7 +413,7 @@ mod tests {
             held: 1 * GIB,
             own: 6 * GIB,
         };
-        let (max, res) = machine(&tight);
+        let (max, res) = machine(&tight, 0);
         assert!(res >= 4 * GIB);
         assert_eq!(max, tight.own + MACHINE_ROOM);
 
@@ -399,8 +423,16 @@ mod tests {
             held: 10 * GIB,
             own: 512 << 20,
         };
-        let (max, res) = machine(&roomy);
+        let (max, res) = machine(&roomy, 0);
         assert!(max <= roomy.computer.saturating_sub(res));
         assert!(max >= roomy.own + MACHINE_ROOM);
+    }
+
+    #[test]
+    fn the_limit_never_falls_below_what_is_held_and_grows() {
+        for outside in [4 * GIB, GIB / 2, 0] {
+            let facts = MachineFacts { computer: 31 * GIB, outside, held: 16 * GIB, own: GIB };
+            assert_eq!(machine(&facts, GIB).0, 17 * GIB);
+        }
     }
 }

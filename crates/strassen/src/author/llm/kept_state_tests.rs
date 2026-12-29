@@ -14,12 +14,15 @@ use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
+use crate::author::sampler::{Grid, PredictionKind, Sampler, SamplerKind};
+use crate::author::saved_chats::{drop_saved_chats, forget_saved_chats, saved_chats_bytes};
 use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
-use crate::exec::HardwareBudget;
-use crate::exec::cuda_backend::attention::ASKED;
+use crate::exec::{ExecBackend, HardwareBudget};
+use crate::exec::cuda_backend::attention::{ASKED, READ_ONCE};
 use crate::exec::expert_slots::tests::{DIM, insert_mixture, moe};
+use crate::exec::graph::NodeId;
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::compile_plan_ladder_prepared;
 use crate::{Engine, SmArch};
@@ -318,6 +321,40 @@ static STACKED: Lm = Lm {
         mode: DraftMode::ShiftedOwnKv,
         round_cost: |_| Some(1.86),
     }),
+    chat_dialect: None,
+};
+
+/// The output matrix of [`TOPPED`], in parts as large as a block, so that no step has larger activations than another.
+const OUT_PARTS: [&str; 3] = ["heavy_out.0", "heavy_out.1", "heavy_out.2"];
+
+/// What its encoder of pictures reads.
+const EYE_PARTS: [&str; 3] = ["heavy_eye.0", "heavy_eye.1", "heavy_eye.2"];
+
+/// [`STACKED`] with a large output matrix, which only a step that returns logits reads, and a large encoder of pictures.
+static TOPPED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        x = block(o, x, p, kv, average, true)?;
+        for part in OUT_PARTS.iter().filter(|_| p.needs_logits()) {
+            x = weighed(o, x, part, LAYER)?;
+        }
+        out(o, x, p, "lm_head")
+    },
+    media: Some(MediaModel {
+        layout: picture_layout,
+        encode: |o, a| {
+            let mut rows = picture_rows(o, a)?;
+            for part in EYE_PARTS {
+                rows.primary = weighed(o, rows.primary, part, LAYER)?;
+            }
+            Ok(rows)
+        },
+        positions: None,
+    }),
+    draft: None,
     chat_dialect: None,
 };
 
@@ -974,6 +1011,77 @@ fn only_the_first_word_tries_a_plan_that_finds_no_room() {
     }
 }
 
+/// Only the last step of a prompt reads the output matrix. Once the one before pushed that out for blocks of its own, and the last
+/// one those for the matrix: 1.3 GB for each question to a 27B at 15 GiB. Fails if a question loads anything again.
+///
+/// A long prompt's earlier pieces have no use for that room: each would copy the blocks in that it could have kept. Fails if they
+/// copy more than where the matrix isn't loaded yet.
+#[test]
+fn a_question_pushes_nothing_out_that_its_answer_reads() {
+    let (store, names) = weights();
+    let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
+    for weight in layers.chain(OUT_PARTS.map(str::to_owned)).chain(EYE_PARTS.map(str::to_owned)) {
+        store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let ask = |session: &mut AuthorSession, limit, prompt: &dyn Fn(&SessionRequestHost<'_>) -> Tokens| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let moved = |session: &AuthorSession| {
+            let stats = session.stats();
+            [stats.pinned_bytes_uploaded_total, stats.streamed_bytes_h2d_total]
+        };
+        let before = moved(session);
+        let mut host = host_of(session, &store, &names);
+        let prompt = prompt(&host);
+        let said = with_request(&mut host, |req| {
+            let mut s = in_pieces(req, 8);
+            say(&TOPPED, req, &mut s, Prompt(prompt), 6, DraftPolicy::Off).unwrap()
+        });
+        drop(host);
+        let [loaded, copied] = moved(session);
+        (said.tokens, loaded - before[0], copied - before[1])
+    };
+    let answer = |session: &mut AuthorSession, limit, ids: &[u32]| ask(session, limit, &|_| Tokens::from_ids(ids));
+    let questions: Vec<_> = (2..6).map(|first| [first, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12]).collect();
+    let mut whole = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let want: Vec<_> = questions.iter().map(|ids| answer(&mut whole, None, ids).0).collect();
+    let long = words(43);
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let first = [7, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12];
+        // What a card holds that isn't counted one by one, such as whole pages, is more than a few of these blocks.
+        const LIMIT: u64 = 1 << 30;
+        answer(&mut session, Some(LIMIT), &first);
+        let beside = LIMIT - session.backend().room_for_model().unwrap();
+        let limit = Some(whole.peak_plan_vram_bytes() - 2 * LAYER_BYTES + beside);
+        answer(&mut session, limit, &first);
+        for (ids, want) in questions.iter().zip(&want) {
+            let (said, loaded, _) = answer(&mut session, limit, ids);
+            assert_eq!(&said, want);
+            assert!(session.stats().streamed_bytes_h2d_last_run > 0, "all blocks have room");
+            assert_eq!(loaded, 0, "{} blocks", loaded as f64 / LAYER_BYTES as f64);
+        }
+        // What encoded a new picture leaves for the blocks before the answer comes.
+        let (_, _, copied) = answer(&mut session, limit, &words(9));
+        for shade in [3, 5] {
+            let about = |host: &SessionRequestHost<'_>| about_a_picture(host, shade);
+            let (said, _, with_picture) = ask(&mut session, limit, &about);
+            assert_eq!(said, ask(&mut whole, None, &about).0);
+            let blocks = [with_picture, copied].map(|bytes| bytes / LAYER_BYTES);
+            assert!(with_picture <= copied, "{blocks:?} blocks copied with a picture and without");
+        }
+        let (said, _, copied) = answer(&mut session, limit, &long);
+        if engine.is_cuda() {
+            let page_locked = || varena::global_pinned_host_budget().used_bytes();
+            let before = page_locked();
+            session.backend_mut().drain_for_another_try();
+            assert!(before > 0 && page_locked() == before, "{before} bytes to copy through, then {}", page_locked());
+        }
+        let first = answer(&mut session_with(engine, &store), limit, &long);
+        assert_eq!(said, first.0);
+        assert!(copied <= first.2, "{} blocks copied, {} at first", copied / LAYER_BYTES, first.2 / LAYER_BYTES);
+    }
+}
+
 /// Once blocks took all the room, the draft head never got any, and answers went on undrafted. But where all blocks stay
 /// without it none leaves for it, also if the answer was to be drafted: copying one for each step costs far more.
 #[test]
@@ -1488,6 +1596,41 @@ fn the_plans_built_ahead_are_those_of_the_next_piece() {
     });
 }
 
+/// [`COPIED`]'s block, for a text encoder.
+static TAPPED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let x = t.embed(o, "token_embd", 1.0)?;
+        let x = o.tap_layer("result_pre_norm", None, block(o, x, p, kv, copied, true)?);
+        out(o, x, p, "lm_head")
+    },
+    media: None,
+    draft: None,
+    chat_dialect: None,
+};
+
+/// An encoder merges no steps (`cr-699`). A chat isn't taken for one: not its first prompt, read whole or in pieces, nor a
+/// word, drafted or not.
+#[test]
+fn only_an_encoder_reads_a_text_once() {
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            for (piece, draft) in [(64, DraftPolicy::Off), (3, DraftPolicy::Off), (3, DraftPolicy::Auto)] {
+                READ_ONCE.take();
+                let mut s = in_pieces(req, piece);
+                for prompt in [words(9), words(23)] {
+                    say(model, req, &mut s, &prompt, 4, draft).unwrap();
+                }
+                let chat = READ_ONCE.take();
+                assert!(!chat.is_empty() && !chat.contains(&true), "{chat:?}");
+            }
+            let text = SCRIPT[..9].join(" ");
+            let spec = TextEncode::raw(&TAPPED, &text).with_taps(crate::author::text::Taps::single(Tap::PreFinalNorm));
+            block_on(req.encode_text("m", &spec)).unwrap();
+            assert_eq!(READ_ONCE.take(), [true]);
+        });
+    });
+}
+
 #[test]
 fn a_prompt_read_in_pieces_is_saved_where_a_turn_starts() {
     everywhere(|host, model| {
@@ -1587,6 +1730,87 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
         assert!(own < many - few);
         assert!(large - small <= own, "{small} {large}, of {few} {many}");
     });
+}
+
+/// As a picture's references are read: a pass makes keys, and every step reads them all, each in a block of its own. Outside of
+/// blocks they'd be copied into the plan. Only a card runs this.
+#[test]
+fn large_keys_are_held_once_and_read_where_they_lie() {
+    const ROWS: usize = 5 << 16;
+    const LAYERS: usize = 8;
+    const NEW: usize = 1024;
+    /// Small whole numbers, so that every sum is exact.
+    fn row(at: usize) -> f32 {
+        (at % 97) as f32
+    }
+    fn keys_of<'r>(req: &mut Request<'r>, times: f32) -> AuthorResult<Vec<Tensor<'r>>> {
+        let x: Vec<f32> = (0..ROWS * D).map(|at| times * row(at)).collect();
+        let x = block_on(req.import(HostTensor::from_f32(&x, [ROWS, D])?))?;
+        let mut keys = block_on(req.compute_many(&x, |o, x| {
+            let (o, mut h, mut keys) = (o.slot("m")?, x, Vec::new());
+            for i in 0..LAYERS {
+                h = o.block(i, "layers", |o| {
+                    let key = o.reshape(o.linear("same", h, D)?, [1, ROWS, D])?;
+                    keys.push(key);
+                    o.add(o.reshape(key, [ROWS, D])?, x)
+                })?;
+            }
+            keys.push(h);
+            Ok(keys)
+        }))?;
+        keys.pop();
+        Ok(keys)
+    }
+    let (store, names) = weights();
+    let same: Vec<f32> = (0..D * D).map(|i| (i % (D + 1) == 0) as u8 as f32).collect();
+    for i in 0..LAYERS {
+        store.insert_f32("m", format!("layers.{i}.same.weight"), [D, D], &same).unwrap();
+    }
+    // As it is, with each captured graph that moved compared to a new one, and with a first pass that lacks memory
+    // halfway, so that a lower plan makes the keys.
+    let ways = [(false, None), (true, None), (false, Some(NodeId(9)))];
+    for engine in engines().into_iter().filter(|engine| engine.is_cuda()) {
+        let drains = ways.map(|(check, lacks)| {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            session.backend_mut().check_followed_graphs = check;
+            let mut host = host_of(&mut session, &store, &names);
+            host.session_mut().backend_mut().inject_oom_once_at_node = lacks;
+            let grid = Grid::Times { t: vec![0.0, 0.25, 0.5, 0.75, 1.0], increasing: true };
+            let sampler = Sampler::new(SamplerKind::Euler, grid, PredictionKind::Velocity).unwrap();
+            with_request(&mut host, |req| {
+                // Both at once, so that the second picture's are in other places.
+                let keys = [keys_of(req, 1.0)?, keys_of(req, 2.0)?];
+                for (i, key) in keys.iter().flatten().enumerate() {
+                    let got = block_on(req.readback(key))?.to_f32()?;
+                    let of = ((i / LAYERS + 1) * (i % LAYERS + 1)) as f32;
+                    assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(at)), "key {i}");
+                }
+                for (times, keys) in [(1.0, &keys[0]), (2.0, &keys[1]), (1.0, &keys[0])] {
+                    let x = req.zeros(TensorDesc::contiguous([1, NEW, D], DType::F32))?;
+                    let done = block_on(req.sample(x, &sampler, keys, |o, x, _, keys| {
+                        let mut sum = x;
+                        for (i, key) in keys.into_iter().enumerate() {
+                            sum = o.block(i, "layers", |o| {
+                                let all = o.concat(&[key, sum], 1)?;
+                                o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)
+                            })?;
+                        }
+                        o.add(sum, o.scale(x, -1.0)?)
+                    }))?;
+                    let got = block_on(req.readback(&done))?.to_f32()?;
+                    let of = times * (LAYERS * (LAYERS + 1) / 2) as f32;
+                    let first = (ROWS - NEW) * D;
+                    assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(first + at)), "the sum of picture {times}");
+                }
+                AuthorResult::Ok(())
+            })
+            .unwrap();
+            let keys = (LAYERS * ROWS * D * 4) as u64;
+            assert!(host.session().peak_plan_vram_bytes() < keys, "a plan has room for all keys");
+            host.session().backend().stats().drain_count
+        });
+        assert!(drains[2] > drains[0], "the pass didn't lack memory: {drains:?}");
+    }
 }
 
 #[test]
@@ -2115,7 +2339,7 @@ fn kept_graphs_leave_before_weights_do() {
         let (want, before) = answer(host);
         assert!(before.captured_graph_count > 0);
         // The prompt, which has no graph of its own, lacks memory.
-        let first = crate::exec::graph::NodeId(0);
+        let first = NodeId(0);
         host.session_mut().backend_mut().inject_oom_once_at_node = Some(first);
         let (said, after) = answer(host);
         assert_eq!(said, want);
@@ -2406,6 +2630,425 @@ fn multimodal_aba_rebind_weights_and_authority_scope_invalidate_cached_state() {
     assert_eq!(run_scoped(&mut sess_scope, "proj-a"), 0, "proj-a misses after forget");
 }
 
+/// [`weights`] as they're loaded from a file, `last` in one place of the last tensor.
+fn loaded(dir: &std::path::Path, last: f32) -> Arc<CheckpointWeightStore> {
+    use crate::exec::cuda_backend::WeightByteSource as _;
+    use tensorfs::format::{ALIGN, Body, Component, ComponentV2, Dtype as Stored, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, Tensor};
+
+    let files = tensorfs::store::Store::shared(dir).unwrap();
+    let (inline, _) = weights();
+    let mut bytes: Vec<u8> = vec![];
+    let tensors: Vec<Tensor> = [("token_embd.weight", VOCAB), ("lm_head.weight", VOCAB), ("draft_head.weight", VOCAB), ("idx_norm.weight", 1)]
+        .into_iter()
+        .map(|(key, rows)| {
+            let shape: Vec<u64> = if rows == 1 { vec![D as u64] } else { vec![rows as u64, D as u64] };
+            let offset = bytes.len().next_multiple_of(ALIGN as usize);
+            bytes.resize(offset, 0);
+            bytes.extend(inline.load_weight_bytes("m", key).unwrap());
+            let data = Location { chunk: 0, offset: offset as u64, length: (bytes.len() - offset) as u64 };
+            Tensor { key: key.into(), dtype: Stored::F32, shape, body: Body::Data(data) }
+        })
+        .collect();
+    let end = bytes.len() - 4;
+    bytes[end..].copy_from_slice(&last.to_le_bytes());
+    let chunk = files.put_bytes(&bytes).unwrap();
+    let groups = BTreeMap::from([(GROUP_PINNED_SHARED, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: chunk.length })]);
+    let tensor_groups = vec![GROUP_PINNED_SHARED; tensors.len()];
+    let component = Component { name: "m".into(), tensors, ..Default::default() };
+    let component = ComponentV2 { component, arch: "cozy.test.lm/1".into(), groups, tensor_groups };
+    let header = Header::new_v2(vec![chunk], None, vec![component], Metadata::new()).unwrap();
+    let header = files.put_bytes(&header.to_cbor().unwrap()).unwrap();
+    let checkpoint = Arc::new(files.checkpoint(&header).unwrap());
+    Arc::new(CheckpointWeightStore::from_checkpoint("m", checkpoint, "m").unwrap())
+}
+
+/// Chats without their model are the whole process's.
+static LEAVES_CHATS: Mutex<()> = Mutex::new(());
+
+/// Of the chats in RAM the one used longest ago goes first, also once it was back with its model.
+#[test]
+fn a_chat_that_came_back_is_no_newer_than_it_was() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 3.0);
+    // The next question of a chat. How much of it was known.
+    let asks = |session: &mut AuthorSession, ids: &mut Vec<u32>| {
+        let mut prompt = Tokens::from_ids(ids);
+        prompt.turn_boundaries = vec![ids.len() - 2];
+        let mut host = host_of(session, &store, &names).with_authority_scope(Some("project:order:chat".into()));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap()
+        });
+        ids.extend(said.tokens);
+        ids.extend([7, 3]);
+        said.usage.cached
+    };
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let [mut oldest, mut older, mut last] = [2, 3, 5].map(|first| vec![first, 9, 4, 11, 6, 13, 8, 15, 10]);
+        for chat in [&mut oldest, &mut older, &mut last] {
+            assert_eq!(asks(&mut session, chat), 0);
+        }
+        // Another model needs a byte more than there is.
+        let some_leave = |session: &mut AuthorSession| {
+            session.reclaim_idle_storage(session.backend().idle_scratch_bytes() + 1);
+            assert!(saved_chats_bytes() > 0);
+        };
+        some_leave(&mut session);
+        assert!(asks(&mut session, &mut last) >= 7);
+        assert_eq!(saved_chats_bytes(), 0, "all are back");
+        some_leave(&mut session);
+        assert!(drop_saved_chats(1) > 0);
+        assert_eq!([&mut older, &mut oldest].map(|chat| asks(&mut session, chat) >= 7), [true, false]);
+        drop(session);
+        forget_saved_chats("order");
+    }
+}
+
+/// A model leaves with the copies made ahead of its chats, but not with one that's older than what the chat went on to say. They go first
+/// when RAM is short, and with their project.
+#[test]
+fn a_copy_made_ahead_is_worth_what_the_card_has() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 4.0);
+    let copies = |session: &mut AuthorSession| while session.copy_chats_ahead() {};
+    for engine in engines() {
+        // Each question goes on from all that was said before it.
+        let talks = |copied_after: &[usize]| {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            let (mut ids, mut known) = (vec![2, 9, 4, 11, 6, 13, 8, 15, 10], 0);
+            for turn in 0..4 {
+                if turn == 3 {
+                    session = session_with(Arc::clone(&engine), &store);
+                }
+                let mut prompt = Tokens::from_ids(&ids);
+                prompt.turn_boundaries = vec![ids.len() - 2];
+                let said = {
+                    let mut host = host_of(&mut session, &store, &names).with_authority_scope(Some("project:copied:chat".into()));
+                    with_request(&mut host, |req| {
+                        let mut chat = req.session("m").reusable();
+                        say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 6, DraftPolicy::Off).unwrap()
+                    })
+                };
+                assert!(said.usage.cached as usize >= known, "{turn}: {} of {known}", said.usage.cached);
+                known = ids.len() - 2;
+                ids.extend(said.tokens);
+                ids.extend([7, 3 + turn]);
+                if copied_after.contains(&(turn as usize)) {
+                    copies(&mut session);
+                    assert!(saved_chats_bytes() > 0);
+                }
+            }
+            drop(session);
+            forget_saved_chats("copied");
+            assert_eq!(saved_chats_bytes(), 0);
+            ids
+        };
+        let plain = talks(&[]);
+        assert_eq!(talks(&[0, 1, 2]), plain, "each time anew");
+        assert_eq!(talks(&[0]), plain, "the copy is older than the chat");
+
+        let mut session = session_with(Arc::clone(&engine), &store);
+        {
+            let mut host = host_of(&mut session, &store, &names).with_authority_scope(Some("project:copied:chat".into()));
+            with_request(&mut host, |req| {
+                let mut chat = req.session("m").reusable();
+                say(&AVERAGE, req, &mut chat, Prompt(Tokens::from_ids(&[2, 9, 4])), 2, DraftPolicy::Off).unwrap();
+            });
+        }
+        copies(&mut session);
+        assert!(drop_saved_chats(1) > 0);
+        copies(&mut session);
+        // Locked: there's nothing to copy any more.
+        forget_saved_chats("copied");
+        copies(&mut session);
+        assert_eq!(saved_chats_bytes(), 0);
+        drop(session);
+        assert_eq!(saved_chats_bytes(), 0);
+    }
+}
+
+/// A chat that grows gets tensors of its new size. The copies of the old ones go first, so there's room for the new ones: half as much again
+/// as the chat takes is enough.
+#[test]
+fn copies_of_a_chat_that_grew_make_way_for_the_new_ones() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 5.0);
+    let asks = |session: &mut AuthorSession, tokens: usize| {
+        let ids: Vec<u32> = (0..tokens).map(|n| 2 + (n * 7 % 13) as u32).collect();
+        let mut prompt = Tokens::from_ids(&ids);
+        prompt.turn_boundaries = vec![tokens - 2];
+        {
+            let mut host = host_of(session, &store, &names).with_authority_scope(Some("project:grows:chat".into()));
+            with_request(&mut host, |req| {
+                let mut chat = req.session("m").reusable();
+                say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap();
+            });
+        }
+        while session.copy_chats_ahead() {}
+        // What copies are for: the state of the chat's last point, each tensor once.
+        let earlier = session.llm_prefix_cache.only_in_earlier_points(&[]);
+        let states = session.llm_prefix_cache.latest_first().into_iter().flat_map(|entry| entry.state.values());
+        states.filter(|tensor| !earlier.contains(&tensor.id())).map(|tensor| (tensor.id(), tensor.byte_len())).collect::<BTreeMap<_, _>>()
+    };
+    for engine in engines() {
+        let size = |state: &BTreeMap<u64, u64>| state.values().sum::<u64>();
+        let last = {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            let first = asks(&mut session, 40);
+            assert_eq!(saved_chats_bytes(), size(&first));
+            let last = asks(&mut session, 900);
+            assert!(first.keys().all(|id| !last.contains_key(id)), "it didn't grow");
+            assert_eq!(saved_chats_bytes(), size(&last), "none of the old ones is left");
+            size(&last)
+        };
+        forget_saved_chats("grows");
+
+        let mut session = session_with(Arc::clone(&engine), &store);
+        session.backend_mut().set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit((last * 3 / 2) as usize));
+        asks(&mut session, 40);
+        asks(&mut session, 900);
+        assert_eq!(saved_chats_bytes(), last);
+        drop(session);
+        forget_saved_chats("grows");
+    }
+}
+
+/// A chat that came back with its model goes on from what lies in RAM. Once later points replace that, its RAM is kept for the next copy, as
+/// unlocking it holds up the question that is being read.
+#[test]
+fn the_ram_of_a_replaced_point_goes_to_the_next_copy() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 7.0);
+    let asks = |session: &mut AuthorSession, ids: &mut Vec<u32>| {
+        let mut prompt = Tokens::from_ids(ids);
+        prompt.turn_boundaries = vec![ids.len() - 2];
+        let mut host = host_of(session, &store, &names).with_authority_scope(Some("project:replaced:chat".into()));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap()
+        });
+        ids.extend(said.tokens);
+        ids.extend([7, 3]);
+        said.usage.cached
+    };
+    for engine in engines() {
+        let mut ids = vec![2, 9, 4, 11, 6, 13, 8, 15, 10];
+        asks(&mut session_with(Arc::clone(&engine), &store), &mut ids);
+        assert!(saved_chats_bytes() > 0);
+        let mut session = session_with(Arc::clone(&engine), &store);
+        assert!(asks(&mut session, &mut ids) >= 7);
+        assert_eq!(saved_chats_bytes(), 0, "all are back");
+        assert!(asks(&mut session, &mut ids) >= 7);
+        assert!(saved_chats_bytes() > 0, "the first point is replaced");
+        while session.copy_chats_ahead() {}
+        let earlier = session.llm_prefix_cache.only_in_earlier_points(&[]);
+        let states = session.llm_prefix_cache.latest_first().into_iter().flat_map(|entry| entry.state.values());
+        let on_device = |tensor: &DeviceTensorId| session.tensor_store().idle_bytes_on_device(tensor).expect("only the saved chat has it");
+        let latest: BTreeMap<_, _> = states.filter(|tensor| !earlier.contains(&tensor.id())).map(|tensor| (tensor.id(), on_device(tensor))).collect();
+        assert!(latest.values().any(|&bytes| bytes > 0));
+        assert_eq!(saved_chats_bytes(), latest.values().sum::<u64>(), "each has its copy, and nothing of an old one is left");
+        session.forget_llm_prefix_scope("replaced");
+        assert_eq!(saved_chats_bytes(), 0);
+        drop(session);
+        forget_saved_chats("replaced");
+    }
+}
+
+/// A message was stopped while it was read, so the point it went on from is still the chat's last: its copy stays, and it leaves as one.
+#[test]
+fn a_stopped_message_leaves_no_earlier_point() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 6.0);
+    for engine in engines() {
+        for copied in [true, false] {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            {
+                let mut host = host_of(&mut session, &store, &names).with_authority_scope(Some("project:stopped:chat".into()));
+                with_request(&mut host, |req| {
+                    let mut chat = req.session("m").reusable();
+                    say(&AVERAGE, req, &mut chat, Prompt(Tokens::from_ids(&[2, 9, 4])), 2, DraftPolicy::Off).unwrap();
+                });
+            }
+            while copied && session.copy_chats_ahead() {}
+            let copies = saved_chats_bytes();
+            assert_eq!(copies > 0, copied);
+
+            let saved = session.llm_prefix_cache.latest_first()[0].clone();
+            let tensors: Vec<u64> = saved.state.values().map(DeviceTensorId::id).collect();
+            let end = saved.consumed + 1;
+            let message = LlmPrefixQuery {
+                authority_scope: saved.authority_scope,
+                role: saved.role,
+                model_ptr: saved.model_ptr,
+                config_digest: saved.config_digest,
+                weights_revision: saved.weights_revision,
+                adapter_digest: saved.adapter_digest,
+                template_id: saved.template_id,
+                tokens: [&saved.tokens[..], &[7, 3]].concat(),
+                positions: [&saved.positions[..], &[end as i32 - 1, end as i32]].concat(),
+                mrope_positions: None,
+                kinds: [&saved.kinds[..], &[TokenKind::Text; 2]].concat(),
+                media_spans: Vec::new(),
+                drafts: DraftPolicy::Off,
+            };
+            let reads = session.will_be_saved(message, end);
+            assert!(tensors.iter().all(|&tensor| session.tensor_store().is_earlier_point(tensor)));
+            drop(reads);
+            while copied && session.copy_chats_ahead() {}
+            assert_eq!(saved_chats_bytes(), copies);
+            drop(session);
+            let left = crate::author::saved_chats::take(&store.content().unwrap());
+            let earlier: Vec<bool> = left.iter().flat_map(|left| &left.chats).map(|chat| chat.earlier).collect();
+            assert_eq!(earlier, [false], "copied before: {copied}");
+        }
+    }
+}
+
+/// What a model had read of a chat is there again after another model had the card (cr-663), also when it's loaded anew then: for that
+/// chat's project and those weights, until that project is locked or RAM is short.
+#[test]
+fn a_saved_chat_outlives_its_model() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let mut prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13, 8, 15, 10]);
+    prompt.turn_boundaries = vec![7];
+    let asks = |session: &mut AuthorSession, store: &Arc<CheckpointWeightStore>, project: &str| {
+        let mut host = host_of(session, store, &names).with_authority_scope(Some(format!("project:{project}:chat")));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 6, DraftPolicy::Off).unwrap()
+        });
+        (said.tokens, said.usage.cached)
+    };
+    for engine in engines() {
+        // The model is loaded anew for each question, and nothing of it is left after.
+        let anew = |last: f32, project: &str| {
+            let store = loaded(dir.path(), last);
+            asks(&mut session_with(Arc::clone(&engine), &store), &store, project)
+        };
+        let (first, read) = anew(1.0, "mine");
+        assert_eq!(read, 0);
+        for _ in 0..2 {
+            let (again, read) = anew(1.0, "mine");
+            assert_eq!(again, first);
+            assert!(read >= 7, "{read}");
+        }
+        assert_eq!((anew(2.0, "mine").1, anew(1.0, "other").1), (0, 0));
+
+        assert!(forget_saved_chats("mine") > 0);
+        assert_eq!(anew(1.0, "mine").1, 0);
+        assert!(anew(1.0, "other").1 >= 7);
+        assert!(saved_chats_bytes() > 0);
+        drop_saved_chats(usize::MAX);
+        assert_eq!((anew(1.0, "mine").1, anew(1.0, "other").1), (0, 0));
+
+        let store = loaded(dir.path(), 1.0);
+        let mut session = session_with(Arc::clone(&engine), &store);
+        assert!(asks(&mut session, &store, "mine").1 >= 7);
+        // Another model needs a byte more than there is, then all it can get.
+        for needs in [session.backend().idle_scratch_bytes() + 1, usize::MAX] {
+            assert_eq!(saved_chats_bytes(), 0, "all are with their model");
+            session.reclaim_idle_storage(needs);
+            assert!(saved_chats_bytes() > 0);
+            let (again, read) = asks(&mut session, &store, "mine");
+            assert_eq!(again, first);
+            assert!(read >= 7, "{read}");
+        }
+        // Locked while its model answers another project, which can't hear of it then.
+        forget_saved_chats("mine");
+        assert!(asks(&mut session, &store, "other").1 >= 7);
+        session.settle_request_keep_warm(true);
+        assert_eq!(asks(&mut session, &store, "mine").1, 0);
+        drop(session);
+        for project in ["mine", "other"] {
+            forget_saved_chats(project);
+        }
+    }
+}
+
+/// With and without a LoRA a model has one session. What it read of a chat with the LoRA is for the LoRA alone, on the card and in RAM.
+#[test]
+fn a_saved_chat_is_for_the_lora_it_was_read_with() {
+    use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use crate::author::weights::AdapterOverlay;
+
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let mut prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13, 8, 15, 10]);
+    prompt.turn_boundaries = vec![7];
+    // Every token's row in the table, so what is kept of a chat is another too.
+    let up: Vec<f32> = (0..VOCAB).map(|i| (i * 31 % 17) as f32 - 8.0).collect();
+    let layer = LoraLayerDelta::new("token_embd", D, VOCAB, 1, 1.0, vec![0.5; D], up, None, LoraFormat::StandardLora).unwrap();
+    let lora = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("lora", LoraFormat::StandardLora, 1.0, vec![layer])));
+    let binds = |session: &mut AuthorSession, with: bool| {
+        let stack = with.then(|| ("lora".to_owned(), AdapterOverlay::from_lora_set(Arc::clone(&lora))));
+        session.set_adapter_stack(stack.into_iter().collect()).unwrap();
+    };
+    let asks = |session: &mut AuthorSession, store: &CheckpointWeightStore, project: &str| {
+        let mut host = host_of(session, store, &names).with_authority_scope(Some(format!("project:{project}:chat")));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 6, DraftPolicy::Off).unwrap()
+        });
+        (said.tokens, said.usage.cached)
+    };
+    for engine in engines() {
+        let fresh = [false, true].map(|with| {
+            let store = loaded(dir.path(), 1.0);
+            let mut session = session_with(Arc::clone(&engine), &store);
+            binds(&mut session, with);
+            asks(&mut session, &store, "fresh").0
+        });
+        forget_saved_chats("fresh");
+        assert_ne!(fresh[0], fresh[1], "the LoRA changes nothing here");
+
+        // Its chats stay on the card, or leave it at every change.
+        for leaves in [false, true] {
+            let store = loaded(dir.path(), 1.0);
+            let mut session = session_with(Arc::clone(&engine), &store);
+            for (turn, with) in [true, false, true, false].into_iter().enumerate() {
+                binds(&mut session, with);
+                let (said, read) = asks(&mut session, &store, "turns");
+                assert_eq!(said, fresh[usize::from(with)], "turn {turn}, chats leave: {leaves}");
+                // Those in RAM are there again once their LoRA is.
+                assert_eq!(read >= 7, leaves && turn >= 2, "turn {turn}, chats leave: {leaves}: {read}");
+                assert!(asks(&mut session, &store, "turns").1 >= 7);
+                if leaves {
+                    session.reclaim_idle_storage(usize::MAX);
+                }
+            }
+            drop(session);
+            forget_saved_chats("turns");
+        }
+
+        // The LoRA goes, and before the session hears of it, its model has to leave the card.
+        let store = loaded(dir.path(), 1.0);
+        let mut session = session_with(Arc::clone(&engine), &store);
+        binds(&mut session, true);
+        asks(&mut session, &store, "between");
+        store.clear_adapters();
+        session.reclaim_idle_storage(usize::MAX);
+        assert_eq!(saved_chats_bytes(), 0, "nothing says whose they are");
+        binds(&mut session, false);
+        assert_eq!(asks(&mut session, &store, "between"), (fresh[0].clone(), 0));
+        drop(session);
+        forget_saved_chats("between");
+    }
+}
+
 #[test]
 fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_stop() {
     let (store, names) = weights();
@@ -2472,5 +3115,133 @@ fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_st
         });
         assert!(matches!(out.stop, StopReason::Capacity { retryable: true, .. }), "{:?}", out.stop);
         assert!(!out.tokens.is_empty() && out.tokens.len() < 16, "got {} tokens", out.tokens.len());
+    }
+}
+
+/// Two chats of a model that can't cut its state back, so each has two points, in turns. While one is answered, RAM is asked for all
+/// that didn't lie there before. What goes is the older point of a chat, not the only one of the other, from RAM or still on the device.
+/// Where the device has room for little more than one, RAM is asked as a question begins: then the point goes that it went on from.
+/// Or RAM has room for one and isn't asked: what leaves the device then takes only the places it lacks.
+#[test]
+fn two_chats_in_turns_both_stay() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Asked {
+        Within,
+        First,
+        Never,
+    }
+    use Asked::*;
+    let (store, names) = weights();
+    for (eighths_on_device, eighths_in_ram, when) in
+        [(18, 99, Within), (20, 99, Within), (22, 99, Within), (12, 99, First), (13, 8, Never), (14, 8, Never)]
+    {
+        let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let ram = varena::PinnedHostBudget::with_limit(1 << 30);
+        session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
+        let host = &mut host_of(&mut session, &store, &names);
+        let mut chats = [1, 2].map(|seed| text(host, seed, 64));
+        let turn = |host: &mut SessionRequestHost<'_>, ids: &mut Vec<u32>, room: usize, owed: usize| {
+            let mut prompt = Tokens::from_ids(ids);
+            prompt.turn_boundaries = vec![ids.len() - 2];
+            let mut asked = usize::from(owed > 0);
+            ram.owe(owed, 0);
+            let said = with_request(host, |req| {
+                let mut s = req.session("m").reusable();
+                let opts = GenerateOptions { max_tokens: 6, draft: DraftPolicy::Off, ..GenerateOptions::default() };
+                let mut writes = req.generate(&mut s, &prompt, &AVERAGE, &opts);
+                while writes.step_one() {
+                    let over = ram.used_bytes().saturating_sub(room);
+                    if over > 0 {
+                        ram.owe(over, 0);
+                        asked += 1;
+                    }
+                }
+                block_on(writes).unwrap()
+            });
+            ids.extend(&said.tokens);
+            ids.extend([20, 9]);
+            (said.usage.cached, asked)
+        };
+        turn(host, &mut chats[0], usize::MAX, 0);
+        let chat = saved_size(host.session());
+        let steps = host.session().peak_plan_vram_bytes();
+        host.session_mut().backend_mut().config_mut().oom_limit_bytes = Some(steps + chat * eighths_on_device / 8);
+        ram.set_limit_bytes((chat * eighths_in_ram / 8) as usize);
+        turn(host, &mut chats[1], usize::MAX, 0);
+        let (room, owed) = (if when == Within { ram.used_bytes() } else { usize::MAX }, usize::from(when == First));
+        let mut asked = 0;
+        for question in 0..6 {
+            // The point saved last is before the last two words of the message then.
+            let saved = chats[question % 2].len() - 10;
+            let (cached, times) = turn(host, &mut chats[question % 2], room, owed);
+            assert_eq!(cached as usize, saved, "question {question}, {eighths_on_device}/8 of a chat on the device, {eighths_in_ram}/8 in RAM");
+            asked += times;
+        }
+        assert!(when == Never || asked >= 5, "RAM was asked {asked} times");
+    }
+}
+
+/// Two answers go on from the same point of a chat. It's an earlier one until neither is left, saved or not. While they read it, it
+/// counts as given back, and another chat's only point stays, unless others have to have the RAM. Not if one writes on behind it.
+#[test]
+fn a_point_is_an_earlier_one_while_a_message_will_be_saved_behind_it() {
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &weights().0);
+    let point = session.import_tensor(TensorDesc::contiguous([1], DType::F32), &[0; 4]).unwrap();
+    session.retain_saved(&point, 2).unwrap();
+    session.release_tensor(&point).unwrap();
+    let kept = BTreeMap::from([((0, "average"), (Keep::Latest, point.clone()))]);
+    let kinds = vec![TokenKind::Text; 4];
+    session.store_llm_prefix(CachedPrefixEntry {
+        consumed: 2,
+        next_turn_at: 2,
+        tokens: vec![1, 2],
+        positions: vec![0, 1],
+        kinds: kinds[..2].to_vec(),
+        state: ModelState { target: State { cap: 0, kept }, head: None },
+        ..Default::default()
+    });
+    let message = LlmPrefixQuery {
+        authority_scope: None,
+        role: String::new(),
+        model_ptr: 0,
+        config_digest: [0; 32],
+        weights_revision: 0,
+        adapter_digest: 0,
+        template_id: None,
+        tokens: vec![1, 2, 3, 4],
+        positions: vec![0, 1, 2, 3],
+        mrope_positions: None,
+        kinds,
+        media_spans: Vec::new(),
+        drafts: DraftPolicy::Off,
+    };
+    let mut answers = Vec::from([(); 2].map(|()| session.will_be_saved(message.clone(), 3)));
+
+    let ram = varena::PinnedHostBudget::with_limit(8);
+    session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
+    session.retain_tensor(&point).unwrap();
+    session.backend_mut().tensor_store_and_engine_mut().0.evict_to_host_ram_cpu(&point).unwrap();
+    let another_chat = |session: &mut AuthorSession| {
+        let other = session.import_tensor(TensorDesc::contiguous([1], DType::F32), &[0; 4]).unwrap();
+        session.retain_saved(&other, 2).unwrap();
+        session.release_tensor(&other).unwrap();
+        session.backend_mut().tensor_store_and_engine_mut().0.evict_to_host_ram_cpu(&other).unwrap();
+        other
+    };
+    let mut other = another_chat(&mut session);
+    for (needed, writes_behind, stays) in [(0, false, true), (1, false, false), (0, true, false)] {
+        if !session.tensor_store().has(&other) {
+            other = another_chat(&mut session);
+        }
+        assert!(!writes_behind || session.backend_mut().write_behind(&point, (1, 1), 2));
+        ram.owe(1, needed);
+        session.give_back_idle();
+        assert_eq!((session.tensor_store().has(&other), ram.owed_bytes()), (stays, (0, 0)), "{needed} B can't wait, writes: {writes_behind}");
+        assert!(session.tensor_store().has(&point));
+    }
+    for left in [2, 1, 0] {
+        answers.truncate(left);
+        session.give_back_idle();
+        assert_eq!(session.tensor_store().is_earlier_point(point.id()), left > 0, "{left} answers");
     }
 }

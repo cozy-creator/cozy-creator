@@ -7,13 +7,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use strassen::author::CheckpointWeightStore;
 use strassen::author::net::BiasMode;
 use strassen::prelude::*;
-use strassen_components::fixture::convert_bytes_to_f32;
+use strassen_model::align_checkpoint_tensors_on_store;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
@@ -161,7 +161,8 @@ impl H3AudioVaeConfig {
 
 /// Mount strict-FP32 Audio VAE tensors from `checkpoint`'s `"audio_vae"` component onto `store`
 /// under `slot` (expects canonical `cozytensors/2` pre-folded `.weight` and pre-concatenated
-/// `pre_block.attn.qkv.bias` emitted by `tfs migrate-v2`).
+/// `pre_block.attn.qkv.bias` emitted by `tfs migrate-v2`), aligning any non-F32 tensors to `F32`
+/// in parallel batches and inserting the synthetic `pre_block.attn.pool.weight` projection.
 pub fn mount_h3_audio_vae_checkpoint(
     cfg: &H3AudioVaeConfig,
     checkpoint: &Checkpoint,
@@ -174,120 +175,16 @@ pub fn mount_h3_audio_vae_checkpoint(
             tensorfs::format::V2_REQUIRED_ERROR.into(),
         ));
     }
-    let comp = checkpoint
-        .component("audio_vae")
-        .map_err(|e| MinimaxH3Error::Config(format!("missing `audio_vae` component: {e}")))?;
-
-    let mut raw_f32: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-    for tensor in &comp.tensors {
-        let raw = checkpoint
-            .read("audio_vae", &tensor.key)
-            .map_err(|e| MinimaxH3Error::Config(format!("read audio_vae.{}: {e}", tensor.key)))?;
-        let dtype_str = match &tensor.dtype {
-            tensorfs::format::Dtype::F32 => "F32",
-            tensorfs::format::Dtype::BF16 => "BF16",
-            tensorfs::format::Dtype::F16 => "F16",
-            other => {
-                return Err(MinimaxH3Error::Config(format!(
-                    "unsupported audio_vae tensor {} dtype {other:?}",
-                    tensor.key
-                )));
-            }
-        };
-        let vals = convert_bytes_to_f32(dtype_str, &raw)
-            .map_err(|e| MinimaxH3Error::Config(format!("decode audio_vae.{}: {e}", tensor.key)))?;
-        raw_f32.insert(tensor.key.clone(), vals);
-    }
-
-    let get = |k: &str| -> Result<&[f32]> {
-        raw_f32
-            .get(k)
-            .map(Vec::as_slice)
-            .ok_or_else(|| MinimaxH3Error::Config(format!("missing audio_vae tensor {k:?}")))
-    };
-    let ins = |k: &str, shape: &[usize], vals: &[f32]| -> Result<()> {
-        store
-            .insert_f32(slot, k, shape.to_vec(), vals)
-            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-        Ok(())
-    };
-    let fold_c1d = |prefix: &str, out_c: usize, in_c: usize, k: usize, has_bias: bool| -> Result<()> {
-        let weight_key = format!("{prefix}.weight");
-        ins(&weight_key, &[out_c, in_c, k], get(&weight_key)?)?;
-        if has_bias {
-            ins(&format!("{prefix}.bias"), &[out_c], get(&format!("{prefix}.bias"))?)?;
-        }
-        Ok(())
-    };
-    let fold_ct1d = |prefix: &str, in_c: usize, out_c: usize, k: usize| -> Result<()> {
-        let weight_key = format!("{prefix}.weight");
-        ins(&weight_key, &[in_c, out_c, k], get(&weight_key)?)?;
-        ins(&format!("{prefix}.bias"), &[out_c], get(&format!("{prefix}.bias"))?)
-    };
-
-    // 1. DAC Encoder
-    fold_c1d("encoder.block.0", cfg.encoder_dim, 1, 7, true)?;
-    let mut ch = cfg.encoder_dim;
-    for (stage_idx, &stride) in cfg.encoder_rates.iter().enumerate() {
-        let block_idx = stage_idx + 1;
-        let out_c = ch * 2;
-        for res_idx in 0..3 {
-            let base = format!("encoder.block.{block_idx}.block.{res_idx}.block");
-            ins(&format!("{base}.0.alpha"), &[1, ch, 1], get(&format!("{base}.0.alpha"))?)?;
-            fold_c1d(&format!("{base}.1"), ch, ch, 7, true)?;
-            ins(&format!("{base}.2.alpha"), &[1, ch, 1], get(&format!("{base}.2.alpha"))?)?;
-            fold_c1d(&format!("{base}.3"), ch, ch, 1, true)?;
-        }
-        ins(
-            &format!("encoder.block.{block_idx}.block.3.alpha"),
-            &[1, ch, 1],
-            get(&format!("encoder.block.{block_idx}.block.3.alpha"))?,
-        )?;
-        fold_c1d(&format!("encoder.block.{block_idx}.block.4"), out_c, ch, 2 * stride, true)?;
-        ch = out_c;
-    }
-    let post_snake = cfg.encoder_rates.len() + 1;
-    let post_conv = cfg.encoder_rates.len() + 2;
-    ins(
-        &format!("encoder.block.{post_snake}.alpha"),
-        &[1, ch, 1],
-        get(&format!("encoder.block.{post_snake}.alpha"))?,
-    )?;
-    fold_c1d(&format!("encoder.block.{post_conv}"), cfg.latent_dim, ch, 3, true)?;
-
-    // 2. pre_block + latent projections
-    let (ld, lc, mlp_h) = (cfg.latent_dim, cfg.latent_channels, cfg.latent_channels * cfg.mlp_ratio);
-    for (k, sh) in [
-        ("pre_block.norm1.weight", vec![ld]),
-        ("pre_block.norm1.bias", vec![ld]),
-        ("pre_block.attn.qkv.weight", vec![3 * ld, ld]),
-        ("pre_block.attn.proj.weight", vec![lc, lc]),
-        ("pre_block.attn.proj.bias", vec![lc]),
-        ("pre_block.proj.weight", vec![lc, ld]),
-        ("pre_block.proj.bias", vec![lc]),
-        ("pre_block.norm3.weight", vec![ld]),
-        ("pre_block.norm3.bias", vec![ld]),
-        ("pre_block.norm2.weight", vec![lc]),
-        ("pre_block.norm2.bias", vec![lc]),
-        ("pre_block.mlp.norm.weight", vec![lc]),
-        ("pre_block.mlp.norm.bias", vec![lc]),
-        ("pre_block.mlp.w0.weight", vec![mlp_h, lc]),
-        ("pre_block.mlp.w0.bias", vec![mlp_h]),
-        ("pre_block.mlp.w1.weight", vec![mlp_h, lc]),
-        ("pre_block.mlp.w1.bias", vec![mlp_h]),
-        ("pre_block.mlp.w2.weight", vec![lc, mlp_h]),
-        ("pre_block.mlp.w2.bias", vec![lc]),
-        ("mean_proj.weight", vec![lc, lc, 1]),
-        ("mean_proj.bias", vec![lc]),
-        ("dec_in_proj.weight", vec![ld, lc, 1]),
-        ("dec_in_proj.bias", vec![ld]),
-    ] {
-        ins(k, &sh, get(k)?)?;
-    }
-    ins("pre_block.attn.qkv.bias", &[3 * ld], get("pre_block.attn.qkv.bias")?)?;
+    store
+        .mount_checkpoint(slot, Arc::new(checkpoint.clone()), "audio_vae")
+        .map_err(|e| MinimaxH3Error::Runtime(format!("mount audio_vae: {e}")))?;
+    align_checkpoint_tensors_on_store(store, slot, checkpoint, "audio_vae", |meta| {
+        (meta.dtype != tensorfs::format::Dtype::F32).then_some(tensorfs::format::Dtype::F32)
+    })?;
 
     // Uniform head-mean & adaptive-avg-pool projection matrix `[lc, ld]` (combines head mean-pool
     // across `num_attention_heads` with `adaptive_avg_pool1d(head_dim -> lc)` in one F32 linear!).
+    let (ld, lc) = (cfg.latent_dim, cfg.latent_channels);
     let hd = ld / cfg.num_attention_heads;
     let inv_h = 1.0_f64 / (cfg.num_attention_heads as f64);
     let mut pool_w = vec![0.0_f32; lc * ld];
@@ -301,41 +198,9 @@ pub fn mount_h3_audio_vae_checkpoint(
             }
         }
     }
-    ins("pre_block.attn.pool.weight", &[lc, ld], &pool_w)?;
-
-    // 3. BigVGAN Decoder
-    fold_c1d("decoder.conv_pre", cfg.decoder_dim, ld, 7, true)?;
-    let num_kernels = cfg.resblock_kernel_sizes.len();
-    let act_k = cfg.activation_kernel_size;
-    let ins_act = |prefix: &str, channels: usize| -> Result<()> {
-        ins(&format!("{prefix}.act.alpha"), &[channels], get(&format!("{prefix}.act.alpha"))?)?;
-        ins(&format!("{prefix}.act.beta"), &[channels], get(&format!("{prefix}.act.beta"))?)?;
-        ins(&format!("{prefix}.upsample.filter"), &[act_k], get(&format!("{prefix}.upsample.filter"))?)?;
-        ins(
-            &format!("{prefix}.downsample.lowpass.filter"),
-            &[act_k],
-            get(&format!("{prefix}.downsample.lowpass.filter"))?,
-        )
-    };
-    for (i, &k_up) in cfg.decoder_kernel_sizes.iter().enumerate() {
-        let in_c = cfg.decoder_dim >> i;
-        let out_c = cfg.decoder_dim >> (i + 1);
-        fold_ct1d(&format!("decoder.ups.{i}.0"), in_c, out_c, k_up)?;
-        for j in 0..num_kernels {
-            let rb_idx = i * num_kernels + j;
-            let rk = cfg.resblock_kernel_sizes[j];
-            let num_dil = cfg.resblock_dilation_sizes[j].len();
-            for d_idx in 0..num_dil {
-                fold_c1d(&format!("decoder.resblocks.{rb_idx}.convs1.{d_idx}"), out_c, out_c, rk, true)?;
-                fold_c1d(&format!("decoder.resblocks.{rb_idx}.convs2.{d_idx}"), out_c, out_c, rk, true)?;
-                ins_act(&format!("decoder.resblocks.{rb_idx}.activations.{}", 2 * d_idx), out_c)?;
-                ins_act(&format!("decoder.resblocks.{rb_idx}.activations.{}", 2 * d_idx + 1), out_c)?;
-            }
-        }
-    }
-    let final_c = cfg.decoder_final_channels();
-    ins_act("decoder.activation_post", final_c)?;
-    fold_c1d("decoder.conv_post", 1, final_c, 7, false)?;
+    store
+        .insert_f32(slot, "pre_block.attn.pool.weight", [lc, ld], &pool_w)
+        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
     Ok(())
 }
 
@@ -641,4 +506,128 @@ pub fn unpack_and_denormalize_stereo_audio_latents(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use strassen::author::WeightResolver as _;
+    use strassen::exec::WeightEncoding;
+    use tensorfs::format::{
+        Body, COZY_ARCH_MINIMAX_H3_AUDIO_VAE, ClassRef, Component, ComponentV2, Config, Dtype,
+        GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, SLAB_ALIGN,
+        Tensor as TfsTensor,
+    };
+
+    use super::*;
+
+    #[test]
+    fn mount_h3_audio_vae_checkpoint_mounts_f32_aligns_bf16_and_accepts_3d_kaiser_filters() {
+        let cfg = H3AudioVaeConfig {
+            sampling_rate: 32_000,
+            encoder_dim: 2,
+            encoder_rates: vec![2],
+            latent_dim: 4,
+            latent_channels: 2,
+            num_attention_heads: 2,
+            mlp_ratio: 2,
+            decoder_dim: 4,
+            decoder_rates: vec![2],
+            decoder_kernel_sizes: vec![4],
+            resblock_kernel_sizes: vec![3],
+            resblock_dilation_sizes: vec![vec![1]],
+            activation_upsample_ratio: 2,
+            activation_kernel_size: 4,
+            latents_mean: vec![0.0; 2],
+            latents_std: vec![1.0; 2],
+        };
+        let mut specs: Vec<(String, Dtype, Vec<u64>, Vec<f32>)> = Vec::new();
+        let mut push = |k: &str, dt: Dtype, sh: Vec<u64>, val: f32| {
+            let n: usize = sh.iter().map(|&d| d as usize).product();
+            specs.push((k.to_owned(), dt, sh, vec![val; n]));
+        };
+        // Mix BF16 + F32 tensors and 3D `[1, 1, K]` Kaiser filters (exact cozytensors/2 shape).
+        push("dec_in_proj.weight", Dtype::BF16, vec![4, 2, 1], 0.5);
+        push("dec_in_proj.bias", Dtype::F32, vec![4], 0.0);
+        push("decoder.conv_pre.weight", Dtype::F32, vec![4, 4, 7], 0.01);
+        push("decoder.conv_pre.bias", Dtype::F32, vec![4], 0.0);
+        push("decoder.ups.0.0.weight", Dtype::F32, vec![4, 2, 4], 0.01);
+        push("decoder.ups.0.0.bias", Dtype::F32, vec![2], 0.0);
+        push("decoder.resblocks.0.convs1.0.weight", Dtype::F32, vec![2, 2, 3], 0.01);
+        push("decoder.resblocks.0.convs1.0.bias", Dtype::F32, vec![2], 0.0);
+        push("decoder.resblocks.0.convs2.0.weight", Dtype::F32, vec![2, 2, 3], 0.01);
+        push("decoder.resblocks.0.convs2.0.bias", Dtype::F32, vec![2], 0.0);
+        for pfx in [
+            "decoder.resblocks.0.activations.0",
+            "decoder.resblocks.0.activations.1",
+            "decoder.activation_post",
+        ] {
+            push(&format!("{pfx}.act.alpha"), Dtype::F32, vec![2], 0.0);
+            push(&format!("{pfx}.act.beta"), Dtype::F32, vec![2], 0.0);
+            push(&format!("{pfx}.upsample.filter"), Dtype::F32, vec![1, 1, 4], 0.25);
+            push(&format!("{pfx}.downsample.lowpass.filter"), Dtype::F32, vec![1, 1, 4], 0.25);
+        }
+        push("decoder.conv_post.weight", Dtype::F32, vec![1, 2, 7], 0.01);
+
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
+        let mut blob = Vec::new();
+        let mut tensors = Vec::with_capacity(specs.len());
+        for (key, dtype, shape, vals) in specs {
+            let off = blob.len().next_multiple_of(256);
+            blob.resize(off, 0);
+            let bytes: Vec<u8> = match dtype {
+                Dtype::BF16 => vals
+                    .iter()
+                    .flat_map(|v| strassen::diffusion::f32_to_bf16_bits(*v).to_le_bytes())
+                    .collect(),
+                _ => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            };
+            let length = bytes.len() as u64;
+            blob.extend_from_slice(&bytes);
+            tensors.push(TfsTensor {
+                key,
+                dtype,
+                shape,
+                body: Body::Data(Location { chunk: 0, offset: off as u64, length }),
+            });
+        }
+        let aligned = (blob.len() as u64).max(SLAB_ALIGN).next_multiple_of(SLAB_ALIGN);
+        blob.resize(aligned as usize, 0);
+        let obj = tfs.put_bytes(&blob).unwrap();
+        let n_t = tensors.len();
+        let comp = ComponentV2 {
+            component: Component {
+                name: "audio_vae".into(),
+                class: ClassRef::new("test", "1", "AudioVae"),
+                config: Config::default(),
+                tensors,
+                ..Default::default()
+            },
+            arch: COZY_ARCH_MINIMAX_H3_AUDIO_VAE.into(),
+            groups: BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: obj.length },
+            )]),
+            tensor_groups: vec![GROUP_PINNED_SHARED; n_t],
+        };
+        let header = Header::new_v2(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let href = tfs.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = tfs.checkpoint_by_digest(&href.sha256).unwrap();
+
+        let store = CheckpointWeightStore::new();
+        mount_h3_audio_vae_checkpoint(&cfg, &ck, &store, H3_AUDIO_VAE_SLOT).unwrap();
+        assert_eq!(store.resolve(H3_AUDIO_VAE_SLOT, "dec_in_proj.weight").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(store.resolve(H3_AUDIO_VAE_SLOT, "pre_block.attn.pool.weight").unwrap().shape.as_deref(), Some(&[2, 4][..]));
+
+        // Verify Ops::record accepts mounted 3D `[1, 1, 4]` Kaiser filters directly!
+        let g = Ops::record(
+            &[("z", TensorDesc::contiguous(vec![1, 2, 4], DType::F32))],
+            &store,
+            |ops, xs| forward_h3_audio_decode(&ops.slot(H3_AUDIO_VAE_SLOT)?, &cfg, xs[0]),
+        )
+        .unwrap();
+        assert_eq!(g.value_desc(g.outputs[0]).unwrap().shape, vec![1, 1, 8]);
+    }
 }

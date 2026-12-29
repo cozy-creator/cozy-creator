@@ -16,7 +16,6 @@ mod disk;
 #[cfg(feature = "sqlite")]
 mod log;
 mod private;
-mod soon;
 mod sys;
 #[cfg(feature = "sqlite")]
 pub mod sealed;
@@ -32,7 +31,6 @@ pub use disk::{
     open_direct, page_size, renames_after_data, uncached_runs, will_need,
 };
 pub use private::{create_private_new, make_private_dir, open_to_others, shut_to_others};
-pub use soon::soon;
 
 static TEMPS: AtomicU64 = AtomicU64::new(0);
 
@@ -203,28 +201,86 @@ fn renamed(path: &Path, bytes: &[u8], mode: u32, flush: Flush) -> Result<()> {
 
 /// Writes `file`'s bytes to the disk and waits for those alone, so a name given it after can't
 /// name what isn't there: on Linux not for a journal commit, which waits for every file's.
-/// Elsewhere, and where the disk is behind FUSE or a network, a flush. `soon` makes the file durable.
+/// Elsewhere, and where the disk is behind FUSE or a network, a flush. `for_good` makes the file durable.
 /// After a failure the file goes: another flush can succeed though its bytes aren't on the disk.
 pub fn ordered(file: &File) -> io::Result<()> {
     sys::ordered(file)
 }
 
-/// Paces a bulk writer to the disk: each `Paced::WINDOW` it writes starts for the disk at once,
-/// and the one before it is waited for, so at most two of its windows are ever unwritten. ext4
-/// commits its journal with every file's data in it: unpaced, a download leaves gigabytes for any
-/// fsync to wait behind, and its own last flush takes as long. Linux only; elsewhere nothing.
-/// Waiting takes the disk's word for what it waited for: a failure here is the only one there is.
+/// Returns once `path`, a file or a folder with all in it, outlives a power loss as it is now: its bytes, its size, and the name it was
+/// given last. After `ordered` none of that is sure yet. A busy disk can hold it for seconds: ext4's journal commits every process's data
+/// at once. So nobody else may wait for whoever calls this.
+pub fn for_good(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            for_good(&entry?.path())?;
+        }
+    }
+    sys::for_good(path)?;
+    #[cfg(feature = "flush-watch")]
+    commits::told(path, u64::MAX);
+    Ok(())
+}
+
+/// Paces a bulk writer to the disk: each step it writes starts for the disk at once and is waited for, so little of it is ever unwritten.
+/// ext4 commits its journal with every file's data in it, and all share the disk's queue: unpaced, a download leaves gigabytes for any fsync to
+/// wait behind, a person's save too, and its own last flush takes as long. Linux only; elsewhere nothing.
+/// Each waits for its own file only, as waiting takes the disk's word for what it waited for: a failure here is the only one there is.
 /// The last flush succeeds, and what is kept of the file looks whole until it leaves memory.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 pub struct Paced {
     /// Written, not yet started.
     open: Option<(u64, u64)>,
-    /// Started, not yet waited for.
+    /// Started, not yet waited for: the next step is written meanwhile.
     started: Option<(u64, u64)>,
+    /// One of many that write at once (`one_of_many`).
+    many: bool,
+}
+
+/// The steps that the disk has of all `Paced::one_of_many` now, and how many it may have: as many as it takes within `Turn::WAIT`. So a slow
+/// disk has few of them before a person's save, and a fast or distant one enough to be kept busy.
+/// 100 ms is measured (cl-1792): at 250 a save waits twice as long on a slow disk, and the download is no faster.
+struct Turns {
+    taken: usize,
+    most: usize,
+}
+
+static TURNS: (std::sync::Mutex<Turns>, std::sync::Condvar) = (std::sync::Mutex::new(Turns { taken: 0, most: 8 }), std::sync::Condvar::new());
+
+struct Turn(std::time::Instant);
+
+impl Turn {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+    fn take() -> Self {
+        let turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        TURNS.1.wait_while(turns, |turns| turns.taken >= turns.most).unwrap_or_else(|e| e.into_inner()).taken += 1;
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.elapsed() >= Self::WAIT {
+            turns.most = (turns.most - 1).max(4);
+        } else if turns.taken >= turns.most {
+            turns.most += 1;
+        }
+        turns.taken -= 1;
+        drop(turns);
+        TURNS.1.notify_all();
+    }
 }
 
 impl Paced {
-    pub(crate) const WINDOW: u64 = 8 << 20;
+    const STEP: u64 = 8 << 20;
+    const STEP_OF_MANY: u64 = 1 << 20;
+
+    /// For a download's requests, and nobody else: a write that hangs keeps its turn. Each waits for its steps at once, and takes turns with the others (`Turns`).
+    pub fn one_of_many() -> Self {
+        Self { many: true, ..Self::default() }
+    }
 
     /// `len` bytes were just written to `file` at `offset`. Err: the disk refused some of what
     /// was written before, and nothing of `file` may be kept.
@@ -237,14 +293,24 @@ impl Paced {
             }
         };
         self.open = Some((start, offset + len));
-        if offset + len - start >= Self::WINDOW {
+        if offset + len - start >= if self.many { Self::STEP_OF_MANY } else { Self::STEP } {
             self.start(file)?;
         }
         Ok(())
     }
 
+    /// Returns once the disk has all that was written: a writer that ends leaves nothing for others to wait behind.
+    pub fn finish(&mut self, file: &File) -> io::Result<()> {
+        self.start(file)?;
+        self.started.take().map_or(Ok(()), |started| sys::wait_range(file, started))
+    }
+
     fn start(&mut self, file: &File) -> io::Result<()> {
         let Some(open) = self.open.take() else { return Ok(()) };
+        if self.many {
+            let _turn = Turn::take();
+            return sys::wait_range(file, open);
+        }
         let before = self.started.replace(open);
         sys::pace_range(file, open, before)
     }
@@ -482,6 +548,7 @@ fn file_name(path: &Path) -> std::ffi::os_str::Display<'_> {
 
 /// Makes a file's bytes survive a crash, by name. Unix syncs through any descriptor; Windows'
 /// `FlushFileBuffers` needs a writable handle.
+#[cfg(feature = "sqlite")]
 pub(crate) fn sync_file(path: &Path) -> Result<()> {
     sys::sync_file(path)
 }
@@ -526,6 +593,50 @@ fn create_new(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder that a run made is on the disk with every file in it, however deep.
+    #[cfg(feature = "flush-watch")]
+    #[test]
+    fn a_folder_is_there_for_good_with_all_in_it() {
+        static WHOLE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+        Durable::watch(|path, _| WHOLE.lock().unwrap().push(path.to_owned()));
+        let dir = scratch_dir("for-good");
+        let made = ["a.txt", "deeper/b.txt", "deeper/still/c.txt"].map(|file| dir.join(file));
+        for file in &made {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"made").unwrap();
+        }
+        for_good(&dir).unwrap();
+        let whole = WHOLE.lock().unwrap().clone();
+        assert!(made.iter().chain([&dir]).all(|file| whole.contains(file)), "{whole:?}");
+        assert!(for_good(&dir.join("gone")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One of many waits for each step as it's whole and for the rest as it ends, and gives its turn back. A single writer has one step on its
+    /// way while it writes the next.
+    #[test]
+    fn a_bulk_writer_leaves_nothing_unwritten_behind() {
+        let file = tempfile::tempfile().unwrap();
+        for (mut paced, step, on_its_way) in [(Paced::one_of_many(), Paced::STEP_OF_MANY, None), (Paced::default(), Paced::STEP, Some((0, Paced::STEP)))] {
+            paced.wrote(&file, 0, step - 1).unwrap();
+            assert_eq!(paced.open, Some((0, step - 1)));
+            paced.wrote(&file, step - 1, 1).unwrap();
+            assert_eq!((paced.open, paced.started), (None, on_its_way));
+            paced.wrote(&file, step, 1).unwrap();
+            paced.finish(&file).unwrap();
+            assert_eq!((paced.open, paced.started), (None, None));
+        }
+        // Each step was waited for, and none is left. Quick ones let more in once every turn is taken, slow ones fewer.
+        let most = || { let turns = TURNS.0.lock().unwrap(); assert_eq!(turns.taken, 0); turns.most };
+        let before = most();
+        drop(Turn::take());
+        assert_eq!(most(), before);
+        drop((0..before).map(|_| Turn::take()).collect::<Vec<_>>());
+        assert_eq!(most(), before + 1);
+        for _ in 0..300 { Turn::take().0 -= Turn::WAIT; }
+        assert_eq!(most(), 4);
+    }
 
     fn scratch_dir(label: &str) -> PathBuf {
         let n = TEMPS.fetch_add(1, Ordering::Relaxed);

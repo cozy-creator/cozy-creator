@@ -74,10 +74,18 @@ pub(in crate::durable) fn pace_range(
             ) => {}
         started => drop(started?),
     }
-    match before {
-        Some(before) => sync_range(file, before, WAITED).map(drop),
-        None => Ok(()),
-    }
+    before.map_or(Ok(()), |before| wait_range(file, before))
+}
+
+/// Returns once the disk has what was written to `range`.
+#[cfg(target_os = "linux")]
+pub(in crate::durable) fn wait_range(file: &File, range: (u64, u64)) -> io::Result<()> {
+    sync_range(file, range, WAITED).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(in crate::durable) fn wait_range(_file: &File, _range: (u64, u64)) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -224,8 +232,20 @@ pub(in crate::durable) fn write_at(file: &File, buf: &[u8], offset: u64) -> io::
     FileExt::write_at(file, buf, offset)
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     File::open(path)?.sync_data()?;
+    Ok(())
+}
+
+/// `fsync`: `fdatasync` leaves out a name that the file was given since its bytes went to the disk. Linux' own file systems put that name
+/// on the disk with the file; elsewhere its folder is flushed too.
+pub(in crate::durable) fn for_good(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()?;
+    #[cfg(not(target_os = "linux"))]
+    if let Some(folder) = path.parent() {
+        File::open(folder)?.sync_all()?;
+    }
     Ok(())
 }
 

@@ -116,6 +116,16 @@ pub(crate) struct FreeMemory {
     pub(crate) others: Option<u64>,
 }
 
+impl FreeMemory {
+    /// `read` as a card of `limit` bytes would tell it, of which the worker holds `ours`. What the worker holds counts toward the
+    /// limit, and what others hold beyond it brings nothing back.
+    pub(crate) fn of(asked: std::time::Instant, read: &platform::gpu::Reading, ours: Option<u64>, limit: Option<u64>) -> Self {
+        let left = limit.filter(|&limit| limit > 0).unwrap_or(read.total).min(read.total).saturating_sub(ours.unwrap_or(0));
+        let free = read.free.min(left);
+        Self { asked, free, used: read.used.min(left - free), others: ours.map(|ours| read.used.saturating_sub(ours).min(left - free)) }
+    }
+}
+
 /// Canonical sorted GPU UUID tuple identifying a lazy per-gang NCCL communicator (`cl-1444`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -298,6 +308,15 @@ pub struct PausedJob {
     pub grows_from: Option<(Tick, Vec<PhysicalGpuId>)>,
 }
 
+/// External GPU lease granted by an external coordinator (`--gpu-arbiter-socket`, `cr-721`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExternalGpuLease {
+    pub lease_id: String,
+    pub gpu_indices: Vec<u32>,
+    pub vram_cap_bytes: u64,
+    pub time_slice_ms: u64,
+}
+
 /// Pure input events processed by [`super::Core::apply`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
@@ -360,6 +379,8 @@ pub enum Event {
     FilesHeld { job_id: JobId, bytes: u64 },
     /// A run's folder in memory is gone.
     FilesGone { job_id: JobId },
+    /// Other programs have the last of the computer's RAM: what runs pauses at its next step, and nothing starts until there is some.
+    HostRam { gone: bool },
     PlanFailed {
         job_id: JobId,
         reason: String,
@@ -432,6 +453,18 @@ pub enum Event {
     ParentGpuReacquireRequested {
         job_id: JobId,
         grant_token: String,
+    },
+    // External GPU lease arbiter lifecycle (`--gpu-arbiter-socket`, `cr-721`).
+    ExternalArbiterConfigured {
+        required: bool,
+    },
+    ExternalLeaseGranted(ExternalGpuLease),
+    ExternalLeaseYieldRequested {
+        lease_id: String,
+        reason: String,
+    },
+    ExternalLeaseReleased {
+        lease_id: String,
     },
 }
 

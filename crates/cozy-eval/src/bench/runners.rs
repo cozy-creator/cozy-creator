@@ -10,8 +10,8 @@
 //!   availability probe, pre-rent announcement, graceful `"unavailable"` handling, background
 //!   `cozy machine keepalive` thread, and guaranteed RAII `Drop` teardown (`cozy machine end <pod> -y`).
 //! - [`ComfyRunner`]: probes ComfyUI git SHA + `custom_nodes` + `comfy_kitchen` + `torch` via
-//!   `cozy machine ssh` FIRST, skips execution on cache hit, and retries `--lowvram` / `--novram`
-//!   on OOM for 12–16 GiB GPUs.
+//!   `cozy machine ssh` FIRST, skips execution on cache hit, and tries its low-memory settings
+//!   under a memory limit and where a 12–16 GiB GPU runs out.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 use strassen_media::decode_image_file_rgb;
 
 use super::cache::{BenchCache, cozy_kernel_cache_key, fal_cache_key};
+use super::words;
 use super::schema::{
     CacheRecord, KernelTelemetry, ModelBenchSpec, PromptCase, compare_semver_versions,
     find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
@@ -424,13 +425,17 @@ impl CozyRunner {
         let cache_key = super::cache::with_edit_roles(cache_key, &roles)?;
         let cache_key = super::cache::with_gpu_memory_limit(cache_key, self.cfg.gpu_memory_limit)?;
         let expected_steps = model.default_steps;
+        let fits = |hit: &CacheRecord| {
+            hit.status == "ok"
+                && words::of(hit).is_some()
+                && words::all_new(hit)
+                && (roles.is_empty() || hit.metadata.get("edit_roles") == Some(&json!(roles)))
+                // Require cached records for models with a declared step schedule to carry a
+                // matching observed receipt step count rather than trusting requested steps (#5077).
+                && cached_metadata_matches_expected_steps(&hit.metadata, expected_steps)
+        };
         if !self.cfg.refresh
-            && let Some(hit) = cache.get_record("cozy", &cache_key)?
-            && hit.status == "ok"
-            && (roles.is_empty() || hit.metadata.get("edit_roles") == Some(&json!(roles)))
-            // Require cached records for models with a declared step schedule to carry a
-            // matching observed receipt step count rather than trusting requested steps (#5077).
-            && cached_metadata_matches_expected_steps(&hit.metadata, expected_steps)
+            && let Some(hit) = cache.find_cozy(&cache_key, fits)?
         {
             return Ok(hit);
         }
@@ -500,20 +505,20 @@ impl CozyRunner {
         init_scratch_project(&self.cfg.cozy_bin, scratch_proj.path())?;
 
         // Build request payload JSON and matching `--file NAME=PATH` attachments.
-        let payload = build_cozy_bench_payload(model, case, &prompt_sent);
         let file_args = build_cozy_bench_file_args(model, case, &prompt_sent, cache);
         let req_path = scratch_proj.path().join("request.json");
-        fs::write(&req_path, serde_json::to_string_pretty(&payload)?)?;
 
         let total_iters = 1 + self.cfg.warm_runs;
         let mut cold_s: Option<f64> = None;
         let mut warm_times_s: Vec<f64> = Vec::new();
         let mut warm_exec_times_s: Vec<f64> = Vec::new();
-        let mut last_run_id: Option<String> = None;
-        let mut last_output_blob: Option<String> = None;
-        let mut last_output_sha: Option<String> = None;
-        let mut last_width = case.width;
-        let mut last_height = case.height;
+        let mut pictures: Vec<Value> = Vec::new();
+        let mut kept_run_id: Option<String> = None;
+        let mut kept_show: Option<Value> = None;
+        let mut output_blob: Option<String> = None;
+        let mut output_sha: Option<String> = None;
+        let mut width = case.width;
+        let mut height = case.height;
         let mut last_telemetry = KernelTelemetry::default();
         let mut last_exec_s: Option<f64> = None;
         let mut last_worker_sha = self.cfg.worker_sha.clone();
@@ -535,6 +540,14 @@ impl CozyRunner {
         for iter in 0..total_iters {
             let export_dir = scratch_proj.path().join(format!("export_{iter}"));
             fs::create_dir_all(&export_dir)?;
+            // Each run computes everything: the same request again is answered from the machine's memory, and the same words' encoding is too.
+            // ComfyUI's runs have the same words and seeds.
+            let (words, seed) = (words::of_run(&prompt_sent, iter), case.seed + iter as u64);
+            let mut payload = build_cozy_bench_payload(model, case, &words);
+            if let Some(field) = payload.get_mut("seed") {
+                *field = json!(seed);
+            }
+            fs::write(&req_path, serde_json::to_string_pretty(&payload)?)?;
 
             let run_once = |lane_opt: Option<&str>| -> Result<(std::process::Output, f64)> {
                 let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
@@ -615,8 +628,13 @@ impl CozyRunner {
             observed_steps = None;
             let mut last_show_val: Option<Value> = None;
             if let Some(run_id) = completion_id(&stdout).or_else(|| extract_run_id(&stderr)) {
-                last_run_id = Some(run_id.clone());
-                if let Ok(show_val) = self.fetch_run_show_in(&run_id, Some(scratch_proj.path())) {
+                kept_run_id.get_or_insert_with(|| run_id.clone());
+                let shown = self.fetch_run_show_in(&run_id, Some(scratch_proj.path()));
+                if let Err(err) = &shown {
+                    last_err = Some(format!("nobody can tell whether {} was rendered anew: {err}", model.id));
+                    break;
+                }
+                if let Ok(show_val) = shown {
                     observed_steps = receipt_steps(&show_val);
                     if let Err(err) = verify_fresh_completed_receipt(&model.id, &run_id, &show_val)
                     {
@@ -627,6 +645,12 @@ impl CozyRunner {
                         last_steps = observed_steps;
                     }
                     last_telemetry = KernelTelemetry::extract_from_run_show(&show_val);
+                    // ComfyUI is timed on the machine. The whole time here also has the way there and the result's way back.
+                    let on_machine = show_val["settled_at_ms"].as_f64().zip(show_val["started_at_ms"].as_f64()).map(|(end, start)| round3((end - start) / 1000.0));
+                    pictures.push(json!({
+                        "prompt": words, "seed": seed, "e2e_s": elapsed, "on_machine_s": on_machine,
+                        "text_encoded_s": last_telemetry.stages_ms.get("encoding prompt").map(|ms| round3(ms / 1000.0)),
+                    }));
                     if let Some(ms) = show_val
                         .get("execution_ms")
                         .and_then(Value::as_f64)
@@ -682,22 +706,30 @@ impl CozyRunner {
                             last_precision = Some(p.to_owned());
                         }
                     }
+                    if iter == 0 {
+                        kept_show = Some(show_val.clone());
+                    }
                     last_show_val = Some(show_val);
                 }
+            } else {
+                last_err = Some(format!("nobody can tell whether {} was rendered anew: the run gave no id", model.id));
+                break;
             }
             if let Err(err) = verify_observed_steps(&model.id, expected_steps, observed_steps) {
                 last_err = Some(err);
                 break;
             }
 
-            // Capture exported media or text output blob.
+            // Kept is what the first run made, the one with the case's own seed.
             let is_text = model.media_kind.eq_ignore_ascii_case("text")
                 || case.media_kind.eq_ignore_ascii_case("text");
             if is_text {
                 if let Some(text) = extract_text_output(last_show_val.as_ref(), &export_dir) {
-                    let (sha, rel) = cache.put_blob_bytes(text.as_bytes(), "txt")?;
-                    last_output_sha = Some(sha);
-                    last_output_blob = Some(rel);
+                    if iter == 0 {
+                        let (sha, rel) = cache.put_blob_bytes(text.as_bytes(), "txt")?;
+                        output_sha = Some(sha);
+                        output_blob = Some(rel);
+                    }
                 } else {
                     last_err = Some(format!(
                         "text/LLM run for `{}/{}` produced no text output in receipt or export dir",
@@ -705,7 +737,7 @@ impl CozyRunner {
                     ));
                     break;
                 }
-            } else {
+            } else if iter == 0 {
                 let exported = if case.media_kind.eq_ignore_ascii_case("video") {
                     find_exported_video(&export_dir)
                 } else {
@@ -715,12 +747,11 @@ impl CozyRunner {
                     if !case.media_kind.eq_ignore_ascii_case("video")
                         && let Ok((w, h, _)) = decode_image_file_rgb(&media_path)
                     {
-                        last_width = Some(w);
-                        last_height = Some(h);
+                        (width, height) = (Some(w), Some(h));
                     }
                     let (sha, rel) = cache.put_blob_file(&media_path)?;
-                    last_output_sha = Some(sha);
-                    last_output_blob = Some(rel);
+                    output_sha = Some(sha);
+                    output_blob = Some(rel);
                 }
             }
         }
@@ -735,7 +766,7 @@ impl CozyRunner {
         } else {
             "ok".to_owned()
         };
-        let mut metadata = BTreeMap::new();
+        let mut metadata = BTreeMap::from([(words::PICTURES.to_owned(), Value::Array(pictures))]);
         if !roles.is_empty() {
             metadata.insert("edit_roles".into(), json!(roles));
         }
@@ -773,13 +804,22 @@ impl CozyRunner {
                 &ref_sha256s,
                 Some(case.seed),
                 last_steps,
-                last_width,
-                last_height,
+                width,
+                height,
             )?;
             super::cache::with_gpu_memory_limit(super::cache::with_edit_roles(effective, &roles)?, self.cfg.gpu_memory_limit)?
         } else {
-            cache_key
+            cache_key.clone()
         };
+
+        let read = kept_show.map(|show| words::keep(&mut metadata, model.cozy_target_for_case(case), &prompt_sent, &show));
+        let final_cache_key = match read.filter(|read| *read != prompt_sent) {
+            Some(read) => super::cache::with_words(final_cache_key, &read)?,
+            None => final_cache_key,
+        };
+        if final_cache_key != cache_key {
+            metadata.insert(super::cache::ASKED.into(), json!(cache_key));
+        }
 
         if !warm_exec_times_s.is_empty() {
             metadata.insert("warm_exec_times_s".to_owned(), json!(warm_exec_times_s));
@@ -825,22 +865,22 @@ impl CozyRunner {
             fal_endpoint: None,
             gpu_sku: gpu_norm,
             gpu_memory_limit: self.cfg.gpu_memory_limit,
-            height: last_height,
+            height,
             kernel_setting: kernel_setting_norm,
             lane: last_lane,
             media_kind: case.media_kind.clone(),
             metadata,
             model: model.id.clone(),
             notes,
-            output_blob: last_output_blob,
-            output_sha256: last_output_sha,
+            output_blob,
+            output_sha256: output_sha,
             precision: last_precision,
             prompt_original: case.prompt.clone(),
             prompt_sent,
             ref_paths: case.ref_paths.clone(),
             ref_sha256s,
             rewrite_s,
-            run_id: last_run_id,
+            run_id: kept_run_id,
             seed: Some(case.seed),
             source: "live".to_owned(),
             status,
@@ -850,7 +890,7 @@ impl CozyRunner {
             wall_s,
             warm_median_s,
             warm_times_s,
-            width: last_width,
+            width,
             worker_sha: last_worker_sha,
         };
         cache.put_record(&rec)?;
@@ -858,22 +898,33 @@ impl CozyRunner {
     }
 
     fn fetch_run_show_in(&self, run_id: &str, dir: Option<&Path>) -> Result<Value> {
-        let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
-        if let Some(path) = dir {
-            cmd.current_dir(path);
-        }
-        let out = cmd.args(["run", "show", run_id, "--full", "--json"])
-            .output()
-            .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
-        if !out.status.success() {
-            return Err(EvalError::Runner(format!(
-                "cozy run show {run_id} exited {:?}",
-                out.status.code()
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str::<Value>(stdout.trim()).map_err(EvalError::Json)
+        show_run(&self.cfg.cozy_bin, run_id, dir)
     }
+}
+
+/// A run's whole record, by its name, or by its number or id in the project of `dir`. One that didn't complete is an error.
+pub(super) fn show_run(cozy_bin: &Path, run: &str, dir: Option<&Path>) -> Result<Value> {
+    let mut cmd = cozy_cmd(cozy_bin);
+    if let Some(path) = dir {
+        cmd.current_dir(path);
+    }
+    let out = cmd
+        .args(["run", "show", run, "--full", "--json"])
+        .output()
+        .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let said = serde_json::from_str::<Value>(stdout.trim());
+    if !out.status.success() {
+        // It says why on stdout, or gives the record of a run that failed or was canceled. That has the prompt in it, so it's never quoted.
+        let said = said.unwrap_or_default();
+        let why = match (said["error"]["message"].as_str(), said["status"].as_str()) {
+            (Some(why), _) => why.to_owned(),
+            (None, Some(status)) => format!("{status}: {}", said["reason"]["message"].as_str().unwrap_or_default()),
+            (None, None) => format!("exited {:?}. {}", out.status.code(), tail_chars(&String::from_utf8_lossy(&out.stderr), 300)),
+        };
+        return Err(EvalError::Runner(format!("cozy run show {run}: {}", why.trim_end_matches([' ', ':']))));
+    }
+    said.map_err(EvalError::Json)
 }
 
 fn receipt_steps(show: &Value) -> Option<u32> {
@@ -928,7 +979,7 @@ fn completion_id(stdout: &str) -> Option<String> {
     }).or_else(|| extract_run_id(stdout))
 }
 
-fn lookup_builtin_callable(target: &str) -> Option<api::interface::Callable> {
+pub(super) fn lookup_builtin_callable(target: &str) -> Option<api::interface::Callable> {
     let (pkg, fn_name) = target.split_once('/')?;
     let builtin = api::builtins::find(pkg)?;
     builtin
@@ -1014,7 +1065,8 @@ fn resolve_megapixels_value(
     height: u32,
 ) -> Option<Value> {
     use api::interface::Type;
-    let raw_mp = (f64::from(width) * f64::from(height)) / 1_000_000.0;
+    // As the models count them: 2048 x 2048 is 4.
+    let raw_mp = (f64::from(width) * f64::from(height)) / strassen_media::BINARY_MEGAPIXEL;
     if !raw_mp.is_finite() || raw_mp <= 0.0 {
         return None;
     }
@@ -1057,6 +1109,28 @@ fn resolve_megapixels_value(
     }
     let rounded = (mp * 100.0).round() / 100.0;
     Some(json!(rounded))
+}
+
+/// `case` at the size that our arm makes of it: a model has a least and a most number of pixels, so it can be another than was asked for.
+pub(crate) fn at_our_size(model: &ModelBenchSpec, case: &PromptCase) -> PromptCase {
+    let mut case = case.clone();
+    let target = model.cozy_target_for_case(&case);
+    let callable = lookup_builtin_callable(target);
+    let canvas = target.split('/').next().and_then(api::builtins::find).and_then(|b| b.spec.canvas);
+    if let (Some(w), Some(h), Some(canvas)) = (case.width, case.height, canvas)
+        && let Some(sent) = callable
+            .as_ref()
+            .and_then(|c| resolve_megapixels_value(target, c.field("megapixels")?, w, h)?.as_f64())
+    {
+        let asked = f64::from(w) * f64::from(h) / strassen_media::BINARY_MEGAPIXEL;
+        // It's sent in hundredths.
+        if (sent - asked).abs() > 0.01 {
+            let grid = f64::from(canvas.grid);
+            let side = |px: u32| ((f64::from(px) * (sent / asked).sqrt() / grid).round().max(1.0) * grid) as u32;
+            (case.width, case.height) = (Some(side(w)), Some(side(h)));
+        }
+    }
+    case
 }
 
 fn uses_inline_prompt_references(
@@ -2424,6 +2498,111 @@ esac
         assert!(rewriter.rewrite(&model, &case, "qwen4", None, &cache).unwrap_err().to_string().contains("another order"));
     }
 
+    /// The seed counts up from run to run, so none is answered from memory, and the picture kept is that of the case's own seed.
+    #[test]
+    fn each_warm_run_has_its_own_seed_and_the_first_picture_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+        let case = synthetic_test_cases().into_iter().find(|case| case.id == "t2i").unwrap();
+        let mut model = find_model_spec("flux.3-klein").unwrap();
+        model.default_steps = None;
+        // Each run writes a picture of its own grey and size.
+        for run in 0..3u32 {
+            let side = 32 + 32 * run;
+            let png = strassen_media::encode_png_rgb(&vec![90 + run as u8; (side * side * 3) as usize], side, side).unwrap();
+            fs::write(dir.path().join(format!("out-{run}.png")), png).unwrap();
+        }
+        let script = format!(
+            r#"#!/bin/sh
+cd "{}" || exit 1
+case "$1 $2" in
+  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\", \"started_at_ms\": 1000, \"settled_at_ms\": 3500, \"measurements\": {{\"attribution\": {{\"stages\": {{\"encoding prompt\": {{\"total_ms\": 1250.0}}}}}}}}}}" ;;
+  "run "*)
+    n=$(ls sent-*.json 2>/dev/null | wc -l | tr -d ' ')
+    while [ $# -gt 0 ]; do
+      case "$1" in --input) cp "$2" "sent-$n.json" ;; -o) cp "out-$n.png" "$2/out.png" ;; esac
+      shift
+    done
+    echo "{{\"type\": \"run.completed\", \"run\": {{\"id\": \"R-$n\"}}}}" ;;
+esac
+"#,
+            dir.path().display()
+        );
+        fs::write(dir.path().join("cozy.sh"), script).unwrap();
+        let cozy_bin = dir.path().join("cozy");
+        // `install` writes it, so no process forked here meanwhile holds it open.
+        assert!(Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(&cozy_bin).status().unwrap().success());
+
+        let bench = CozyRunner::new(CozyRunnerConfig { cozy_bin, warm_runs: 2, ..Default::default() });
+        let saved = bench.run_case(&cache, &model, &case, "raw", None).unwrap();
+        assert_eq!((saved.status.as_str(), saved.warm_times_s.len()), ("ok", 2), "{:?}", saved.error);
+        let sent = |run: u32| serde_json::from_slice::<Value>(&fs::read(dir.path().join(format!("sent-{run}.json"))).unwrap()).unwrap();
+        assert_eq!([0, 1, 2].map(|run| sent(run)["seed"].as_u64().unwrap()), [case.seed, case.seed + 1, case.seed + 2]);
+        let prompts = [0, 1, 2].map(|run| sent(run)["prompt"].clone());
+        assert_eq!(prompts, [0, 1, 2].map(|run| json!(words::of_run(&case.prompt, run))));
+        let kept = saved.metadata[words::PICTURES].as_array().unwrap().iter().map(|picture| (picture["prompt"].clone(), picture["on_machine_s"].as_f64(), picture["text_encoded_s"].as_f64()));
+        assert_eq!(kept.collect::<Vec<_>>(), prompts.map(|prompt| (prompt, Some(2.5), Some(1.25))));
+        assert_eq!((saved.seed, saved.run_id.as_deref(), saved.width, saved.height), (Some(case.seed), Some("R-0"), Some(32), Some(32)));
+        let kept = cache.blob_abs_path(saved.output_blob.as_deref().unwrap());
+        assert_eq!(fs::read(kept).unwrap(), fs::read(dir.path().join("out-0.png")).unwrap());
+
+        // Without its record a run could be an answer from memory.
+        fs::write(dir.path().join("no-record"), "").unwrap();
+        let bench = CozyRunner::new(CozyRunnerConfig { refresh: true, ..bench.cfg.clone() });
+        let failed = bench.run_case(&cache, &model, &case, "raw", None).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.as_deref().unwrap().contains("rendered anew"), "{:?}", failed.error);
+    }
+
+    /// The Calcifer that sends a run writes the labels, so one machine's rows can hold either: `cozy` here reads the words as typed until there's a
+    /// file `labels`. A row with names isn't found again, and one with labels is, each under a key of its own. The run says in which lane it ran,
+    /// which nobody asked for.
+    #[test]
+    fn a_row_keeps_what_its_model_read_and_one_with_names_isnt_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+        let png = strassen_media::encode_png_rgb(&[90; 32 * 32 * 3], 32, 32).unwrap();
+        fs::write(dir.path().join("out.png"), &png).unwrap();
+        let mut case = synthetic_test_cases().into_iter().find(|case| case.id == "edit").unwrap();
+        case.ref_paths = vec![cache.put_blob_bytes(&png, "png").unwrap().1];
+        case.cozy_prompt = Some("Edit <edit:ref1>: a red scarf".to_owned());
+        let mut model = find_model_spec("flux.3-klein").unwrap();
+        model.default_steps = None;
+        let script = format!(
+            r#"#!/bin/sh
+cd "{}" || exit 1
+case "$1 $2" in
+  "run show") read='Edit <edit:ref1>: a red scarf'; [ -e labels ] && read='Edit image 1: a red scarf'
+    echo "{{\"id\": \"$3\", \"status\": \"completed\", \"result\": {{\"prompt\": \"$read\"}}, \"measurements\": {{\"models\": [{{\"slot\": \"model\", \"lane\": \"int8\"}}]}}}}" ;;
+  "run "*)
+    echo >> runs
+    while [ $# -gt 0 ]; do
+      case "$1" in -o) cp out.png "$2/out.png" ;; esac
+      shift
+    done
+    echo '{{"type": "run.completed", "run": {{"id": "R-1"}}}}' ;;
+esac
+"#,
+            dir.path().display()
+        );
+        fs::write(dir.path().join("cozy.sh"), script).unwrap();
+        let cozy_bin = dir.path().join("cozy");
+        // `install` writes it, so no process forked here meanwhile holds it open.
+        assert!(Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(&cozy_bin).status().unwrap().success());
+        let bench = CozyRunner::new(CozyRunnerConfig { cozy_bin, warm_runs: 0, ..Default::default() });
+        let row = || bench.run_case(&cache, &model, &case, "raw", None).unwrap();
+        let runs = || fs::read_to_string(dir.path().join("runs")).unwrap().lines().count();
+
+        let typed = row();
+        assert_eq!((typed.status.as_str(), typed.metadata["prompt_read"].as_str(), words::of(&typed)), ("ok", Some("Edit <edit:ref1>: a red scarf"), None), "{:?}", typed.error);
+        fs::write(dir.path().join("labels"), "").unwrap();
+        let labelled = row();
+        assert_eq!((words::of(&labelled), labelled.lane.as_deref(), runs()), (Some("Edit image 1: a red scarf"), Some("int8"), 2));
+        assert_eq!((row().cache_key == labelled.cache_key, runs()), (true, 2), "found again");
+        assert_eq!(cache.list_records("cozy").unwrap().len(), 2, "the old row stays");
+        assert_eq!(cache.status().unwrap().apart, 1);
+    }
+
     struct Asked {
         method: String,
         target: String,
@@ -3180,13 +3359,38 @@ esac
         assert!(!h3_img.supports_comfyui_case("edit"));
         assert!(klein.comfyui_cells.is_empty());
 
-        // 7. Canvas max_mp clamping matches `cozy-model-catalog` (qwen-image-2 caps at 4.0 MP).
-        let qwen = find_model_spec("qwen-image-2").unwrap();
-        let mut huge_case = t2i.clone();
-        huge_case.width = Some(4096);
-        huge_case.height = Some(4096);
-        let qwen_huge = build_cozy_bench_payload(&qwen, &huge_case, &huge_case.prompt);
-        assert_eq!(qwen_huge["megapixels"], json!(4.0));
+        // 7. Our arm makes the size that the case asks of ComfyUI, up to the model's own limit.
+        for (id, asked, sent) in [
+            ("qwen-image-2", (1024, 1024), 1.0),
+            ("qwen-image-2", (2048, 2048), 4.0),
+            ("qwen-image-2", (4096, 4096), 16.0),
+            ("qwen-image-2", (8192, 8192), 16.0),
+            ("minimax-h3-image", (2048, 2048), 4.0),
+            ("p-h3-image", (2048, 2048), 4.0),
+        ] {
+            let case = PromptCase { width: Some(asked.0), height: Some(asked.1), ..t2i.clone() };
+            let payload = build_cozy_bench_payload(&find_model_spec(id).unwrap(), &case, &case.prompt);
+            assert_eq!(payload["megapixels"], json!(sent), "{id} {asked:?}");
+        }
+        // What ComfyUI is asked for. H3-Image makes no less than 4 MP; these are the sizes of pictures it made of such cases.
+        for (id, asked, made) in [
+            ("minimax-h3-image", (1024, 1024), (2048, 2048)),
+            ("minimax-h3-image", (1248, 832), (2496, 1664)),
+            ("minimax-h3-image", (832, 1248), (1664, 2496)),
+            ("minimax-h3-image", (896, 1200), (1760, 2368)),
+            ("minimax-h3-image", (2048, 2048), (2048, 2048)),
+            ("p-h3-image", (1024, 1024), (1024, 1024)),
+            ("qwen-image-2", (1024, 1024), (1024, 1024)),
+            ("qwen-image-2", (896, 1200), (896, 1200)),
+        ] {
+            let case = PromptCase { width: Some(asked.0), height: Some(asked.1), ..t2i.clone() };
+            let ours = at_our_size(&find_model_spec(id).unwrap(), &case);
+            assert_eq!((ours.width, ours.height), (Some(made.0), Some(made.1)), "{id} {asked:?}");
+        }
+        // Of all models only that one can't make the usual square.
+        let square = PromptCase { width: Some(1024), height: Some(1024), ..t2i.clone() };
+        let others: Vec<_> = default_model_specs().into_iter().filter(|model| at_our_size(model, &square).width != Some(1024)).map(|model| model.id).collect();
+        assert_eq!(others, ["minimax-h3-image"]);
 
         // 8. Text receipt output extraction handles `result.texts`, `result.text`, `result.prompt`,
         //    and export files without mistaking echoed top-level input `prompt` for output.

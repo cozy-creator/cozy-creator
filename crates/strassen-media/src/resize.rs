@@ -45,7 +45,7 @@ impl RoundingMode {
 }
 
 /// Axis-aligned pixel bounding box for crop/restore operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CropRegion {
     pub x: usize,
     pub y: usize,
@@ -204,38 +204,15 @@ fn apply_separable_rgb8(
     dst
 }
 
-/// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for a single `u8` plane.
-pub fn resize_lanczos3_plane_u8(
+fn apply_separable_plane_u8(
     src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
+    (src_w, src_h): (usize, usize),
+    (dst_w, dst_h): (usize, usize),
+    wx: &AxisWeights,
+    wy: &AxisWeights,
     rounding: RoundingMode,
-) -> Result<Vec<u8>> {
-    let expected_src = src_w
-        .checked_mul(src_h)
-        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 src overflow".into()))?;
-    let horiz_len = src_h
-        .checked_mul(dst_w)
-        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 horiz overflow".into()))?;
-    let dst_len = dst_h
-        .checked_mul(dst_w)
-        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 dst overflow".into()))?;
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
-        return Err(MediaError::Geometry(format!(
-            "resize_lanczos3_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
-            src.len()
-        )));
-    }
-    if src_w == dst_w && src_h == dst_h {
-        return Ok(src.to_vec());
-    }
-
-    let wx = build_lanczos3_axis_weights(src_w, dst_w);
-    let wy = build_lanczos3_axis_weights(src_h, dst_h);
-
-    let mut horiz = vec![0.0_f64; horiz_len];
+) -> Vec<u8> {
+    let mut horiz = vec![0.0_f64; src_h * dst_w];
     horiz
         .par_chunks_mut(dst_w)
         .enumerate()
@@ -253,7 +230,7 @@ pub fn resize_lanczos3_plane_u8(
             }
         });
 
-    let mut dst = vec![0u8; dst_len];
+    let mut dst = vec![0u8; dst_h * dst_w];
     dst.par_chunks_mut(dst_w)
         .enumerate()
         .for_each(|(r, drow)| {
@@ -268,7 +245,292 @@ pub fn resize_lanczos3_plane_u8(
                 *out_px = rounding.round_f64_to_u8(acc);
             }
         });
-    Ok(dst)
+    dst
+}
+
+/// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for a single `u8` plane.
+pub fn resize_lanczos3_plane_u8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 src overflow".into()))?;
+    let _horiz_len = src_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 horiz overflow".into()))?;
+    let _dst_len = dst_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 dst overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_lanczos3_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_lanczos3_axis_weights(src_w, dst_w);
+    let wy = build_lanczos3_axis_weights(src_h, dst_h);
+    Ok(apply_separable_plane_u8(
+        src,
+        (src_w, src_h),
+        (dst_w, dst_h),
+        &wx,
+        &wy,
+        rounding,
+    ))
+}
+
+/// Separable bilinear resize (strictly non-negative, monotone non-ringing tent kernel matching
+/// PIL `Image.Resampling.BILINEAR`) for a single `u8` plane such as an RGBA alpha matte.
+pub fn resize_bilinear_plane_u8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_plane_u8 src overflow".into()))?;
+    let _horiz_len = src_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_plane_u8 horiz overflow".into()))?;
+    let _dst_len = dst_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_plane_u8 dst overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_bilinear_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_bilinear_axis_weights(src_w, dst_w);
+    let wy = build_bilinear_axis_weights(src_h, dst_h);
+    Ok(apply_separable_plane_u8(
+        src,
+        (src_w, src_h),
+        (dst_w, dst_h),
+        &wx,
+        &wy,
+        rounding,
+    ))
+}
+
+/// Precomputed separable Lanczos-3 (`a = 3`) resampling plan for `(src_w, src_h) -> (dst_w, dst_h)`
+/// supporting fast ROI-only resizing that is bit-identical to full-frame [`resize_lanczos3_rgb8`].
+pub struct Lanczos3Plan {
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    wx: AxisWeights,
+    wy: AxisWeights,
+}
+
+impl Lanczos3Plan {
+    /// Precompute horizontal and vertical Lanczos-3 filter weights for `(src_w, src_h) -> (dst_w, dst_h)`.
+    pub fn new(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Result<Self> {
+        let _ = src_w
+            .checked_mul(src_h)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("Lanczos3Plan src overflow".into()))?;
+        let _ = src_h
+            .checked_mul(dst_w)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("Lanczos3Plan horiz overflow".into()))?;
+        let _ = dst_h
+            .checked_mul(dst_w)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("Lanczos3Plan dst overflow".into()))?;
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Err(MediaError::Geometry(format!(
+                "Lanczos3Plan invalid dims: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+            )));
+        }
+        Ok(Self {
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            wx: build_lanczos3_axis_weights(src_w, dst_w),
+            wy: build_lanczos3_axis_weights(src_h, dst_h),
+        })
+    }
+
+    /// Resize ONLY the destination rectangle `roi` (inside `0..dst_w, 0..dst_h`) from packed
+    /// `src` (`src_w x src_h x 3`) into `out` (`roi.width * roi.height * 3`), reusing
+    /// `horiz_scratch` across frames (serial — ideal inside a per-frame Rayon loop).
+    ///
+    /// Every output pixel `(roi.x + dx, roi.y + dy)` is bit-for-bit identical to the
+    /// corresponding pixel of full-frame [`resize_lanczos3_rgb8`].
+    pub fn resize_roi_rgb8_into(
+        &self,
+        src: &[u8],
+        roi: CropRegion,
+        rounding: RoundingMode,
+        horiz_scratch: &mut Vec<f64>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.resize_roi_rgb8_impl(src, roi, rounding, horiz_scratch, out, false)
+    }
+
+    /// Rayon-parallel row variant of [`Self::resize_roi_rgb8_into`] (ideal when resizing a single
+    /// frame on the calling thread).
+    pub fn resize_roi_rgb8_par_into(
+        &self,
+        src: &[u8],
+        roi: CropRegion,
+        rounding: RoundingMode,
+        horiz_scratch: &mut Vec<f64>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.resize_roi_rgb8_impl(src, roi, rounding, horiz_scratch, out, true)
+    }
+
+    fn resize_roi_rgb8_impl(
+        &self,
+        src: &[u8],
+        roi: CropRegion,
+        rounding: RoundingMode,
+        horiz_scratch: &mut Vec<f64>,
+        out: &mut Vec<u8>,
+        parallel: bool,
+    ) -> Result<()> {
+        let expected_src = self.src_w * self.src_h * 3;
+        if src.len() != expected_src {
+            return Err(MediaError::Geometry(format!(
+                "Lanczos3Plan::resize_roi_rgb8 src len {} != expected {expected_src} ({}x{}x3)",
+                src.len(),
+                self.src_w,
+                self.src_h
+            )));
+        }
+        if roi.width == 0
+            || roi.height == 0
+            || roi.x.saturating_add(roi.width) > self.dst_w
+            || roi.y.saturating_add(roi.height) > self.dst_h
+        {
+            return Err(MediaError::Geometry(format!(
+                "Lanczos3Plan::resize_roi_rgb8 roi {roi:?} out of bounds for {}x{}",
+                self.dst_w, self.dst_h
+            )));
+        }
+
+        let roi_w = roi.width;
+        let roi_h = roi.height;
+        out.resize(roi_w * roi_h * 3, 0);
+
+        if self.src_w == self.dst_w && self.src_h == self.dst_h {
+            for dy in 0..roi_h {
+                let s_off = ((roi.y + dy) * self.src_w + roi.x) * 3;
+                let d_off = dy * roi_w * 3;
+                out[d_off..d_off + roi_w * 3].copy_from_slice(&src[s_off..s_off + roi_w * 3]);
+            }
+            return Ok(());
+        }
+
+        // Exact tight source-row span needed by `wy` over `roi.y..roi.y + roi_h`.
+        let mut sy_lo = self.src_h;
+        let mut sy_hi = 0usize;
+        for ry in roi.y..roi.y + roi_h {
+            let s = self.wy.starts[ry];
+            let e = s + self.wy.counts[ry];
+            if e > s {
+                sy_lo = sy_lo.min(s);
+                sy_hi = sy_hi.max(e);
+            }
+        }
+        if sy_lo >= sy_hi {
+            out.fill(0);
+            return Ok(());
+        }
+
+        let needed_src_rows = sy_hi - sy_lo;
+        let horiz_len = needed_src_rows * roi_w * 3;
+        horiz_scratch.resize(horiz_len, 0.0);
+
+        let horiz_row = |hr: usize, drow: &mut [f64]| {
+            let sy = sy_lo + hr;
+            let srow = &src[sy * self.src_w * 3..(sy + 1) * self.src_w * 3];
+            for dx in 0..roi_w {
+                let c = roi.x + dx;
+                let start = self.wx.starts[c];
+                let count = self.wx.counts[c];
+                let w_off = self.wx.offsets[c];
+                let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for k in 0..count {
+                    let w = self.wx.weights[w_off + k];
+                    let idx = (start + k) * 3;
+                    a0 += f64::from(srow[idx]) * w;
+                    a1 += f64::from(srow[idx + 1]) * w;
+                    a2 += f64::from(srow[idx + 2]) * w;
+                }
+                let dp = dx * 3;
+                drow[dp] = a0;
+                drow[dp + 1] = a1;
+                drow[dp + 2] = a2;
+            }
+        };
+
+        let use_par = parallel && roi_w.saturating_mul(roi_h) >= 16_384;
+        if use_par {
+            horiz_scratch
+                .par_chunks_mut(roi_w * 3)
+                .enumerate()
+                .for_each(|(hr, drow)| horiz_row(hr, drow));
+        } else {
+            for (hr, drow) in horiz_scratch.chunks_mut(roi_w * 3).enumerate() {
+                horiz_row(hr, drow);
+            }
+        }
+
+        let horiz_ref: &[f64] = horiz_scratch.as_slice();
+        let vert_row = |dy: usize, drow: &mut [u8]| {
+            let r = roi.y + dy;
+            let start = self.wy.starts[r];
+            let count = self.wy.counts[r];
+            let w_off = self.wy.offsets[r];
+            for dx in 0..roi_w {
+                let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for k in 0..count {
+                    let w = self.wy.weights[w_off + k];
+                    let hr = (start + k) - sy_lo;
+                    let idx = (hr * roi_w + dx) * 3;
+                    a0 += horiz_ref[idx] * w;
+                    a1 += horiz_ref[idx + 1] * w;
+                    a2 += horiz_ref[idx + 2] * w;
+                }
+                let dp = dx * 3;
+                drow[dp] = rounding.round_f64_to_u8(a0);
+                drow[dp + 1] = rounding.round_f64_to_u8(a1);
+                drow[dp + 2] = rounding.round_f64_to_u8(a2);
+            }
+        };
+
+        if use_par {
+            out.par_chunks_mut(roi_w * 3)
+                .enumerate()
+                .for_each(|(dy, drow)| vert_row(dy, drow));
+        } else {
+            for (dy, drow) in out.chunks_mut(roi_w * 3).enumerate() {
+                vert_row(dy, drow);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for packed RGB8.
@@ -409,39 +671,121 @@ pub fn resize_bilinear_rgb8(
     dst_h: usize,
     rounding: RoundingMode,
 ) -> Result<Vec<u8>> {
-    let expected_src = src_w
-        .checked_mul(src_h)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| MediaError::Geometry("resize_bilinear_rgb8 src overflow".into()))?;
-    let horiz_len = src_h
-        .checked_mul(dst_w)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| MediaError::Geometry("resize_bilinear_rgb8 horiz overflow".into()))?;
-    let out_len = dst_w
-        .checked_mul(dst_h)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| MediaError::Geometry("resize_bilinear_rgb8 dst overflow".into()))?;
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+    resize_separable_rgb8(src, (src_w, src_h), (dst_w, dst_h), build_bilinear_axis_weights, rounding)
+}
+
+/// The whole picture stretched to `dst_w x dst_h`, as Pillow's `Image.resize(size, BICUBIC)` does: across first, then down,
+/// with bytes in between.
+pub fn resize_bicubic_rgb8(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Result<Vec<u8>> {
+    let pass = |src: &[u8], from, to| {
+        let weights = |src_len, dst_len| build_axis_weights(src_len, dst_len, 2.0, cubic_weight_pillow);
+        resize_separable_rgb8(src, from, to, weights, RoundingMode::HalfAwayFromZero)
+    };
+    let across = pass(src, (src_w, src_h), (dst_w, src_h))?;
+    pass(&across, (dst_w, src_h), (dst_w, dst_h))
+}
+
+fn resize_separable_rgb8(
+    src: &[u8],
+    (src_w, src_h): (usize, usize),
+    (dst_w, dst_h): (usize, usize),
+    weights: impl Fn(usize, usize) -> AxisWeights,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let bytes = |w: usize, h: usize| w.checked_mul(h)?.checked_mul(3);
+    let sizes = (bytes(src_w, src_h), bytes(dst_w, src_h), bytes(dst_w, dst_h));
+    let (Some(expected @ 1..), Some(1..), Some(1..)) = sizes else {
+        return Err(MediaError::Geometry(format!("RGB8 resize: invalid size {src_w}x{src_h} -> {dst_w}x{dst_h}")));
+    };
+    if src.len() != expected {
+        return Err(MediaError::Geometry(format!("RGB8 resize: {} bytes for {src_w}x{src_h}", src.len())));
+    }
+    if (src_w, src_h) == (dst_w, dst_h) {
+        return Ok(src.to_vec());
+    }
+    let (wx, wy) = (weights(src_w, dst_w), weights(src_h, dst_h));
+    Ok(apply_separable_rgb8(src, (src_w, src_h), (dst_w, dst_h), &wx, &wy, rounding))
+}
+
+/// Antialiased separable bilinear resize over `num_planes` contiguous `[in_h, in_w]` `f32` planes
+/// (matching Pillow `Image.Resampling.BILINEAR` — exact 2-tap bilinear on upscales and widened
+/// antialiased triangle filter on downscales to avoid aliasing/jaggies on soft alpha mattes).
+pub fn resize_bilinear_planes_f32(
+    src: &[f32],
+    num_planes: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<f32>> {
+    let in_hw = in_h
+        .checked_mul(in_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 in_hw overflow".into()))?;
+    let expected = num_planes
+        .checked_mul(in_hw)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 input overflow".into()))?;
+    let tmp_plane = in_h
+        .checked_mul(out_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 tmp overflow".into()))?;
+    let out_hw = out_h
+        .checked_mul(out_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 out_hw overflow".into()))?;
+    let out_len = num_planes
+        .checked_mul(out_hw)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 output overflow".into()))?;
+    if num_planes == 0 || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 || src.len() != expected
+    {
         return Err(MediaError::Geometry(format!(
-            "resize_bilinear_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            "resize_bilinear_planes_f32 invalid shape: len={} for {num_planes}x{in_h}x{in_w} -> {out_h}x{out_w}",
             src.len()
         )));
     }
-    if src_w == dst_w && src_h == dst_h {
+    if in_h == out_h && in_w == out_w {
         return Ok(src.to_vec());
     }
 
-    let _ = (horiz_len, out_len);
-    let wx = build_bilinear_axis_weights(src_w, dst_w);
-    let wy = build_bilinear_axis_weights(src_h, dst_h);
-    Ok(apply_separable_rgb8(
-        src,
-        (src_w, src_h),
-        (dst_w, dst_h),
-        &wx,
-        &wy,
-        rounding,
-    ))
+    let wx = build_bilinear_axis_weights(in_w, out_w);
+    let wy = build_bilinear_axis_weights(in_h, out_h);
+
+    let mut out = vec![0.0_f32; out_len];
+    let mut horiz = vec![0.0_f64; tmp_plane];
+    for p in 0..num_planes {
+        let s_plane = &src[p * in_hw..(p + 1) * in_hw];
+        horiz
+            .par_chunks_mut(out_w)
+            .enumerate()
+            .for_each(|(r, drow)| {
+                let srow = &s_plane[r * in_w..(r + 1) * in_w];
+                for (c, out_px) in drow.iter_mut().enumerate().take(out_w) {
+                    let start = wx.starts[c];
+                    let count = wx.counts[c];
+                    let w_off = wx.offsets[c];
+                    let mut acc = 0.0_f64;
+                    for k in 0..count {
+                        acc += f64::from(srow[start + k]) * wx.weights[w_off + k];
+                    }
+                    *out_px = acc;
+                }
+            });
+
+        let o_plane = &mut out[p * out_hw..(p + 1) * out_hw];
+        o_plane
+            .par_chunks_mut(out_w)
+            .enumerate()
+            .for_each(|(r, drow)| {
+                let start = wy.starts[r];
+                let count = wy.counts[r];
+                let w_off = wy.offsets[r];
+                for (c, out_px) in drow.iter_mut().enumerate().take(out_w) {
+                    let mut acc = 0.0_f64;
+                    for k in 0..count {
+                        acc += horiz[(start + k) * out_w + c] * wy.weights[w_off + k];
+                    }
+                    *out_px = acc as f32;
+                }
+            });
+    }
+    Ok(out)
 }
 
 /// Bilinear interpolation over `num_planes` contiguous `[in_h, in_w]` `f32` planes
@@ -909,10 +1253,14 @@ pub fn resize_area_chw_f32(
             (x0, x1)
         })
         .collect();
-    for c in 0..channels {
-        let s_base = c * src_h * src_w;
-        let o_base = c * dst_h * dst_w;
-        for (dy, &(y0, y1)) in y_bounds.iter().enumerate() {
+    out.par_chunks_mut(dst_w)
+        .enumerate()
+        .for_each(|(row_idx, out_row)| {
+            let c = row_idx / dst_h;
+            let dy = row_idx % dst_h;
+            let (y0, y1) = y_bounds[dy];
+            let s_base = c * src_h * src_w;
+            let row_count = y1 - y0;
             for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
                 let mut sum = 0.0_f64;
                 for sy in y0..y1 {
@@ -921,11 +1269,10 @@ pub fn resize_area_chw_f32(
                         sum += f64::from(v);
                     }
                 }
-                let area = ((y1 - y0) * (x1 - x0)) as f64;
-                out[o_base + dy * dst_w + dx] = (sum / area) as f32;
+                let area = (row_count * (x1 - x0)) as f64;
+                out_row[dx] = (sum / area) as f32;
             }
-        }
-    }
+        });
     Ok(out)
 }
 
@@ -1773,6 +2120,28 @@ pub fn fit_crop_rgba8_to_grid(rgba8: &[u8], width: u32, height: u32, grid: u32, 
 mod tests {
     use super::*;
 
+    /// Against Pillow 12's `Image.resize(size, Image.Resampling.BICUBIC)`.
+    #[test]
+    fn bicubic_bytes_are_pillows() {
+        let src: Vec<u8> = (0..4 * 5 * 3).map(|i| ((i / 15 * 53 + i / 3 % 5 * 97 + i % 3 * 31) % 256) as u8).collect();
+        let smaller = [
+            52, 83, 121, 159, 144, 67, 100, 140, 170, 126, 157, 126, 147, 104, 109, 174, 125, 165, 105, 136, 138, 92, 134, 98, 132,
+            117, 65,
+        ];
+        let larger = [
+            0, 25, 56, 67, 97, 146, 170, 208, 59, 131, 169, 20, 44, 74, 123, 134, 165, 196, 31, 61, 92, 102, 147, 198, 219, 113, 103,
+            180, 73, 54, 79, 128, 163, 170, 220, 251, 75, 106, 143, 171, 211, 120, 172, 106, 82, 124, 65, 124, 138, 146, 190, 232,
+            114, 144, 123, 154, 193, 151, 181, 41, 79, 123, 69, 81, 135, 148, 173, 158, 128, 186, 7, 41, 168, 199, 229, 22, 53, 93,
+            41, 72, 127, 154, 184, 95, 165, 198, 4, 20, 62, 104,
+        ];
+        for (w, h, pillow) in [(3, 3, &smaller[..]), (6, 5, &larger[..])] {
+            let ours = resize_bicubic_rgb8(&src, 5, 4, w, h).unwrap();
+            assert_eq!(ours.len(), pillow.len());
+            assert!(ours.iter().zip(pillow).all(|(a, b)| a.abs_diff(*b) <= 1), "{w}x{h}: {ours:?}");
+        }
+        assert!(resize_bicubic_rgb8(&src, 5, 4, 0, 3).is_err());
+    }
+
     #[test]
     fn resizers_preserve_constant_fields_and_rounding_modes() {
         assert_eq!(RoundingMode::HalfAwayFromZero.round_f64_to_u8(2.5), 3);
@@ -2180,6 +2549,108 @@ mod tests {
                 got_plane, ref_plane,
                 "Plane Lanczos3 mismatch for {sw}x{sh}->{dw}x{dh}"
             );
+        }
+    }
+
+    #[test]
+    fn resize_bilinear_planes_f32_antialiases_high_freq_downscale_and_preserves_constants() {
+        // 64x64 1px alternating stripes downscaled 4x to 16x16: antialiased bilinear must average
+        // smoothly to ~0.5 instead of aliasing to 0.0 or 1.0 like un-antialiased 2-tap bilinear.
+        let mut stripes = vec![0.0_f32; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                stripes[y * 64 + x] = if (x + y) % 2 == 0 { 1.0 } else { 0.0 };
+            }
+        }
+        let down = resize_bilinear_planes_f32(&stripes, 1, 64, 64, 16, 16).unwrap();
+        assert_eq!(down.len(), 16 * 16);
+        for (i, &v) in down.iter().enumerate() {
+            assert!(
+                (v - 0.5).abs() < 0.08,
+                "antialiased bilinear downscale aliased at pixel {i}: got {v}"
+            );
+        }
+
+        // Upscaling a constant plane preserves value exactly.
+        let constant = vec![0.37_f32; 8 * 8];
+        let up = resize_bilinear_planes_f32(&constant, 1, 8, 8, 25, 31).unwrap();
+        assert!(up.iter().all(|&v| (v - 0.37).abs() < 1e-6));
+    }
+
+    #[test]
+    fn resize_bilinear_plane_u8_is_monotone_without_lanczos_ghost_rings() {
+        // Sharp 32x32 cutout (solid 255 square [10..22, 10..22], 0 exterior) upscaled 4x to 128x128.
+        let (sw, sh, dw, dh) = (32usize, 32usize, 128usize, 128usize);
+        let mut mask = vec![0u8; sw * sh];
+        for y in 10..22 {
+            for x in 10..22 {
+                mask[y * sw + x] = 255;
+            }
+        }
+        let lanczos =
+            resize_lanczos3_plane_u8(&mask, sw, sh, dw, dh, RoundingMode::HalfAwayFromZero)
+                .unwrap();
+        let bilinear =
+            resize_bilinear_plane_u8(&mask, sw, sh, dw, dh, RoundingMode::HalfAwayFromZero)
+                .unwrap();
+
+        // Confirm Lanczos-3 exhibits positive ghost rings well outside the square (8..12 px away)
+        // and dips below 255 inside the opaque region, whereas bilinear is strictly monotone.
+        let far_exterior_y = 64;
+        assert!(
+            (28..36).any(|x| lanczos[far_exterior_y * dw + x] > 0),
+            "expected Lanczos-3 positive ghost ring outside sharp cutout"
+        );
+        for y in 0..dh {
+            for x in 0..dw {
+                let v = bilinear[y * dw + x];
+                // Strictly zero beyond the 1-src-px (4 dst px) edge band around [40..88].
+                if !(38..90).contains(&x) || !(38..90).contains(&y) {
+                    assert_eq!(v, 0, "bilinear alpha leaked ghost ring {v} at ({x},{y})");
+                }
+                // Strictly 255 inside the opaque interior [42..86].
+                if (42..86).contains(&x) && (42..86).contains(&y) {
+                    assert_eq!(v, 255, "bilinear alpha dipped to {v} inside opaque core ({x},{y})");
+                }
+            }
+        }
+        // Horizontal row across the left edge is monotonically non-decreasing.
+        let row = &bilinear[64 * dw..64 * dw + 64];
+        for w in row.windows(2) {
+            assert!(w[0] <= w[1], "bilinear ramp not monotone: {} > {}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn resize_area_chw_f32_rayon_matches_serial_reference_bit_for_bit() {
+        let (ch, sh, sw, dh, dw) = (3usize, 47usize, 63usize, 19usize, 29usize);
+        let src: Vec<f32> = (0..(ch * sh * sw))
+            .map(|i| ((i * 73 + 17) % 1009) as f32 / 504.0 - 1.0)
+            .collect();
+        let got = resize_area_chw_f32(&src, ch, sh, sw, dh, dw).unwrap();
+        assert_eq!(got.len(), ch * dh * dw);
+        for c in 0..ch {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = ((dy + 1) * sh).div_ceil(dh).max(y0 + 1).min(sh);
+                for dx in 0..dw {
+                    let x0 = (dx * sw) / dw;
+                    let x1 = ((dx + 1) * sw).div_ceil(dw).max(x0 + 1).min(sw);
+                    let mut sum = 0.0_f64;
+                    for sy in y0..y1 {
+                        for sx in x0..x1 {
+                            sum += f64::from(src[(c * sh + sy) * sw + sx]);
+                        }
+                    }
+                    let want = (sum / ((y1 - y0) * (x1 - x0)) as f64) as f32;
+                    let actual = got[(c * dh + dy) * dw + dx];
+                    assert_eq!(
+                        actual.to_bits(),
+                        want.to_bits(),
+                        "bit mismatch at ({c},{dy},{dx})"
+                    );
+                }
+            }
         }
     }
 }

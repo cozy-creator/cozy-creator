@@ -247,6 +247,84 @@ impl Noise {
     }
 }
 
+/// Stateless SplitMix64 mixing step (`x -> splitmix64(x)`).
+#[inline]
+pub fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministic zero-dependency standard-normal `N(0, 1)` PRNG driven by SplitMix64 + Box-Muller.
+#[derive(Debug, Clone)]
+pub struct DeterministicNormalRng {
+    state: u64,
+    spare: Option<f64>,
+}
+
+impl DeterministicNormalRng {
+    /// Create a deterministic Gaussian RNG initialized directly at `seed`.
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: seed,
+            spare: None,
+        }
+    }
+
+    /// Create a deterministic Gaussian RNG pre-offset by the golden-ratio constant
+    /// (`seed.wrapping_add(0x9E37_79B9_7F4A_7C15)`).
+    pub fn with_offset_seed(seed: u64) -> Self {
+        Self::new(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    /// Advance SplitMix64 state and return the next pseudo-random `u64`.
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let z = splitmix64(self.state);
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z
+    }
+
+    /// Draw a 53-bit uniform `f64` strictly inside `(0, 1)`, safe for `ln()`.
+    #[inline]
+    pub fn next_open_unit(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Draw one `N(0, 1)` variate using Box-Muller with a cached spare variate.
+    pub fn next_f32(&mut self) -> f32 {
+        if let Some(s) = self.spare.take() {
+            return s as f32;
+        }
+        let u1 = self.next_open_unit();
+        let u2 = self.next_open_unit();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        self.spare = Some(r * theta.sin());
+        (r * theta.cos()) as f32
+    }
+
+    /// Draw `count` i.i.d. `N(0, 1)` FP32 samples in fresh Box-Muller pairs (clearing any cached
+    /// spare first so each batch draw starts cleanly on a pair boundary).
+    pub fn next_gaussian_vec(&mut self, count: usize) -> Vec<f32> {
+        self.spare = None;
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            let u1 = self.next_open_unit();
+            let u2 = self.next_open_unit();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = std::f64::consts::TAU * u2;
+            out.push((r * theta.cos()) as f32);
+            if out.len() < count {
+                out.push((r * theta.sin()) as f32);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +406,20 @@ mod tests {
             / (samples.len() as f64);
         assert!(mean.abs() < 0.03, "mean out of range: {mean}");
         assert!((var - 1.0).abs() < 0.05, "variance out of range: {var}");
+    }
+
+    #[test]
+    fn deterministic_normal_rng_matches_scalar_and_batch_and_is_finite() {
+        let mut r1 = DeterministicNormalRng::new(1337);
+        let mut r2 = DeterministicNormalRng::new(1337);
+        let scalar: Vec<f32> = (0..100).map(|_| r1.next_f32()).collect();
+        let batch = r2.next_gaussian_vec(100);
+        assert_eq!(scalar, batch);
+        assert!(batch.iter().all(|v| v.is_finite()));
+
+        let mut r3 = DeterministicNormalRng::with_offset_seed(1337);
+        let off = r3.next_gaussian_vec(16);
+        assert_ne!(&off[..], &batch[..16]);
+        assert!(off.iter().all(|v| v.is_finite()));
     }
 }

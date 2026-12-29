@@ -80,6 +80,8 @@ pub(crate) struct Spec {
     pub attention_kernel: String,
     /// Dev-only: the Runtime's attention capture spec; its run, and every child, always runs.
     pub attention_capture: String,
+    /// `RunSpec::downloads`; a child has its root's.
+    pub downloads: api::machine::Allowed,
     /// Project authority scope for isolating cross-request KV prefix caches across projects.
     pub project_scope: Option<String>,
     pub gpus: u32,
@@ -108,6 +110,12 @@ pub(crate) struct Spec {
     /// The spec as sent less its access, kept in the journal while it prepares so a restart
     /// prepares it again; empty for a child run.
     pub journaled: Vec<u8>,
+}
+
+/// Why `Service::room_for` lets a run's models not come.
+fn roomless(why: String) -> Refused {
+    let (code, said) = crate::access::code_of(&why);
+    refused(code, said)
 }
 
 /// What `Runs::draft` makes of a run sent.
@@ -193,6 +201,7 @@ impl Runs {
             crate::sealed_vault::within_scope(scope.to_owned(), || {
                 let _ = self.service.engine.reconcile();
                 let _ = crate::objects::restore(&self.service.engine);
+                self.service.engine.finish_purges();
                 if let Some(pool) = self.service.pool() {
                     let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(&self.service.engine, Some(scope));
                 }
@@ -714,6 +723,24 @@ fn unescape(name: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+/// Why the built-in `package` won't do `request`, sent with `files`, in the words its worker would use once everything is downloaded
+/// (cr-760). None: it takes it, or something else is to be said of it later.
+pub fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &Value, files: &[api::machine::InputFile]) -> Option<String> {
+    let files: Vec<InputFile> = files.iter().cloned().map(Into::into).collect();
+    refused_by_its_package(package, function, attention_kernel, request, &files)
+}
+
+/// `request` as `Runs::prepare` tidies it up for the worker: a package is stricter with names than Cozy is. One that can't be tidied up,
+/// or whose function isn't there, is refused later in the words for that.
+fn refused_by_its_package(package: &str, function: &str, attention_kernel: &str, request: &Value, files: &[InputFile]) -> Option<String> {
+    let builtin = api::builtins::find(package)?;
+    let interface = builtin.cached_descriptor().interface.clone();
+    let entry = api::interface::entrypoint(&interface, function)?;
+    let mut request = request.clone();
+    inputs::validate_and_normalize_request_with_interface(Some(&interface), entry, Some(builtin.package), &mut request, files).ok()?;
+    api::builtins::refuses(builtin.package, function, attention_kernel, &request)
+}
+
 fn refused(code: &'static str, message: impl Into<String>) -> Refused {
     Refused {
         code,
@@ -971,7 +998,7 @@ impl Runs {
     #[allow(clippy::too_many_arguments)]
     fn needs(
         &self, id: &str, installation: &Installation, hub: Option<hub::Source>, asker: &Asker,
-        entrypoint: &str, wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
+        (entrypoint, input): (&str, &Value), wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
         stop: Option<&Stop>,
     ) -> Result<crate::access::Needs, Refused> {
         let predicted = |named: &str| -> Result<Option<Plan>, Refused> {
@@ -979,7 +1006,9 @@ impl Runs {
                 return Err(refused("child_undeclared", format!("this environment holds no package {distribution}")));
             }
             let own = predicted_choices(installation, entrypoint, named, models)?;
-            let request = self.request(id, Some(installation.clone()), None, hub.clone(), asker, named, &own, lane, &Value::Null);
+            // Of what it calls nobody knows yet what they'll be asked.
+            let input = if named == entrypoint { input } else { &Value::Null };
+            let request = self.request(id, Some(installation.clone()), None, hub.clone(), asker, named, &own, lane, input);
             let report = observe.cloned().map(|report| Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total)) as crate::published::Observer);
             self.publisher.predicted(&self.service, &request, report, stop).map_err(|(code, message)| refused(code, message))
         };
@@ -1197,6 +1226,7 @@ impl Runs {
             },
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
+            downloads: spec.downloads.clone(),
             project_scope: spec.project_scope.clone(),
             gpus: if spec.parent.is_empty() { 0 } else { spec.gpus },
             lane: spec.lane.clone(),
@@ -1287,6 +1317,10 @@ impl Runs {
                 // What the machine's stop may have cut short counts for nothing. A removal reads no Hub, and removes nothing a second time.
                 _ if stoppable.interrupted() && !removes => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
+                Err(Refused { code: crate::published::NEEDS_SIGN_IN, .. }) => this.service.engine.park(&run).or_else(|error| {
+                    let why = format!("This run lacks a model, and the machine couldn't write down that it waits for it ({}). Run it again.", crate::private_io::kind(&error));
+                    this.service.engine.end_preparation(&run, Outcome::Failed(Failure::machine("preparation_failed", why))).map(drop)
+                }),
                 Err(Refused { code, message, .. }) => {
                     let origin = if code.starts_with("invalid")
                         || code.ends_with("_absent")
@@ -1297,7 +1331,7 @@ impl Runs {
                     } else {
                         3
                     };
-                    let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message };
+                    let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message, needs_bytes: 0 };
                     this.service.engine.end_preparation(&run, Outcome::Failed(failure)).map(drop)
                 }
             };
@@ -1683,7 +1717,7 @@ impl Runs {
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, caller.sent_as());
-            let made = publisher.make_source(source, choice, &spec.providers, &stoppable.stop, &|stage, done, total| {
+            let made = publisher.make_source(source, choice, &spec.providers, &self.service.engine, &stoppable.stop, &|stage, done, total| {
                 // Said before the model is downloaded, so that who reads it can still stop.
                 if let Some(warning) = stage.strip_prefix("warning: ") {
                     if let Err(error) = self.service.engine.append_warning(id, warning) {
@@ -1742,7 +1776,7 @@ impl Runs {
             // 'downloading weights... installing...' but those are just phases it's skipping").
             let engine = &self.service.engine;
             let waits: std::sync::Mutex<std::collections::BTreeMap<String, crate::activity::Waiting>> = std::sync::Mutex::default();
-            let room = |absent| self.service.room_for(id, absent);
+            let room = |coming| self.service.room_for(id, coming);
             let warn = |warning: &str| {
                 if let Err(error) = engine.append_warning(id, warning) {
                     crate::private_io::warning(engine, id, format_args!("{warning} ({error})"));
@@ -1808,6 +1842,21 @@ impl Runs {
         }
         Ok(named)
     }
+    /// Each picture that run `id` reads as `spec`, its megapixels, by its file's header.
+    fn pictures(&self, id: &str, spec: &Spec) -> needs::Pictures {
+        use std::io::Read as _;
+        const HEADER: u64 = 1 << 20;
+        let bare = |digest: &str| digest.trim_start_matches("sha256:").to_owned();
+        needs::pictures(&spec.input, &|digest| {
+            let file = spec.inputs.iter().find(|file| bare(&file.digest) == bare(digest) && file.media_type.starts_with("image/"))?;
+            let object = tensorfs::format::ObjectRef { sha256: bare(digest), length: file.length };
+            let mut head = vec![];
+            self.service.engine.open_run_part(Some(id), &object).ok()?.take(HEADER).read_to_end(&mut head).ok()?;
+            let picture = strassen_media::image::probe_bytes(&head)?;
+            Some((picture.width.into(), picture.height.into()))
+        })
+    }
+
     /// A warning of run `id` by its `code`, which its controller keeps among the run's warnings (`cozy run watch --once`): on its root
     /// run's log, a call's led by its function, as `Engine::append_warning` says one.
     fn warn(&self, id: &str, code: &str, text: &str) {
@@ -1828,14 +1877,16 @@ impl Runs {
     /// absent bytes for the slot's, cl-1104).
     fn record_reads(&self, id: &str, installation: Option<&Installation>, selected: &[(String, Vec<String>)]) {
         let Ok(record) = self.service.engine.get(id) else { return };
-        let unwritten = record.submission.as_ref().is_some_and(|sent| self.service.engine.lists.unwritten(&sent.request_id));
-        if record.invocation.local_private.is_some() || unwritten {
+        let caller = record.submission.as_ref().map(|sent| sent.request_id.as_str()).unwrap_or_default();
+        if record.invocation.local_private.is_some() || self.service.engine.lists.unwritten(caller) {
             return;
         }
         let sent = crate::journal::function_key(&record.invocation.package, &record.invocation.entrypoint);
         let entrypoint = std::slice::from_ref(&record.invocation.entrypoint);
         let timed = installation.and_then(|installation| crate::estimate::functions(&self.service, installation, entrypoint).pop()).map(|held| held.timed_as);
         let before = self.service.engine.function_reads().unwrap_or_default();
+        // A run's are to be in the journal, though an item noted the same.
+        let written = (!crate::ahead::hidden(caller)).then(|| self.service.engine.read_journal(|journal| journal.function_reads()).unwrap_or_default());
         for function in timed.into_iter().filter(|timed| *timed != sent).chain([sent.clone()]) {
             // Each checkpoint's components with those its function's runs here read of it before (cl-1104): another box of the
             // function may read other parts of it (one slot a fine-tune's transformer, another the base's VAE).
@@ -1849,11 +1900,11 @@ impl Runs {
                 .collect();
             let reads = crate::access::reads(&self.service.engine.store, &merged);
             // What it read the run before is no write (cl-1172): a warm repeat's journal waits on no flush for it.
-            let known = |read: &crate::journal::FunctionRead| before.iter().any(|(held, was)| *held == function && was == read);
+            let known = |read: &crate::journal::FunctionRead| written.as_ref().unwrap_or(&before).iter().any(|(held, was)| *held == function && was == read);
             if reads.iter().all(known) {
                 continue;
             }
-            if let Err(error) = self.service.engine.record_reads(&function, &reads) {
+            if let Err(error) = self.service.engine.record_reads(caller, &function, &reads) {
                 crate::private_io::failed(&self.service.engine, id, "what it reads", &error);
             }
         }
@@ -1923,6 +1974,14 @@ impl Runs {
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        // What the package itself won't do is said before its weights are lined up (cr-760).
+        let takes_it = |package: &str| match refused_by_its_package(package, &spec.entrypoint, &spec.attention_kernel, &spec.input, &spec.inputs) {
+            Some(why) if !spec.warm => Err(refused("invalid_request", why)),
+            _ => Ok(()),
+        };
+        if let Source::Release { package, .. } = &spec.source {
+            takes_it(package)?;
+        }
         // Its weights come at its place in the download line while its code installs (cl-966).
         let planning = std::time::Instant::now();
         let mut early = self.early(actor, id, &spec, hub.clone(), &stoppable.stop);
@@ -1948,6 +2007,9 @@ impl Runs {
             Some(installed) => Some(self.callee_view(installed, &spec.application)?),
             None => None,
         };
+        if let Some(installed) = &held {
+            takes_it(&installed.package)?;
+        }
         let installed_ms = planning.elapsed().as_millis();
         let release = match &spec.source {
             Source::Release { package, release, digest, card } => Some((package.clone(), release.clone(), digest.clone(), card.clone())),
@@ -2025,11 +2087,15 @@ impl Runs {
         }
         // Its size by its function's own variables (cl-1286): what its time here is kept under. One that gives none is left out, said once.
         if !spec.warm && api::interface::entrypoint(&interface, &spec.entrypoint).is_some() {
-            let cost = admitted.cost(&spec.entrypoint, &spec.input);
+            let mut cost = admitted.cost(&spec.entrypoint, &spec.input, &needs::Pictures::new());
+            if cost.unmeasured() {
+                cost = admitted.cost(&spec.entrypoint, &spec.input, &self.pictures(id, &spec));
+            }
             if let Some(fault) = cost.faults.first() {
                 self.warn(id, "estimate_invalid", &format!("its estimate can't be read ({fault}), so it is sized and timed as if it declared none."));
             }
-            for (name, why) in &cost.size_unanswered {
+            // A picture whose header says no size (AVIF, HEIC) is no fault of the package.
+            for (name, why) in cost.size_unanswered.iter().filter(|_| !cost.unmeasured()) {
                 self.warn(id, "size_unanswered", &format!("its size variable {name} gives no value for this request ({why}), so its time leaves it out."));
             }
             if cost.sized() {
@@ -2066,11 +2132,11 @@ impl Runs {
                     false => call_order(&record),
                 });
                 let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), order);
-                let room = |missing| self.service.room_for(id, missing);
+                let room = |coming| self.service.room_for(id, coming);
                 // What came before its install comes on until its executor asks; else its extras come now, behind every run's
                 // needs, while they fit on the disk beside them (Paul, 11-12: never waited on).
                 let before = early.take();
-                let free = crate::reclaim::Disk::measure(self.publisher.store().root()).map_or(0, |disk| disk.free());
+                let free = crate::reclaim::for_models(self.publisher.store()).map_or(0, |disk| disk.free());
                 let guess: &dyn Fn(u32) -> u64 = &|rank| self.order_guess(id, rank);
                 let extras = match before {
                     Some(_) => None,
@@ -2170,24 +2236,19 @@ impl Runs {
                 own => {
                     let observer: Report = observe.clone();
                     let chosen = (spec.models.as_slice(), spec.lane.as_str());
-                    self.needs(id, &installation, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
+                    self.needs(id, &installation, hub.clone(), &self.asker(id, &spec), (&spec.entrypoint, asked(&spec)), &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
                 }
             };
             let mut moved = tensorfs::fetch::Landed::default();
             if !reads.needed.is_empty() || !reads.extras.is_empty() {
-                let fits = |absent: u64| {
-                    let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
-                    match absent > free {
-                        true => Err(refused("machine_disk_full", format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}",
-                            crate::reclaim::size(absent), crate::reclaim::size(free), crate::reclaim::advice(self.publisher.store().root(), absent)))),
-                        false => Ok(()),
-                    }
-                };
+                let fits = |coming: crate::reclaim::Coming| self.fits(id, &coming);
                 let (sure, guess) = (|rank| self.order(id, &spec, rank), |rank| self.order_guess(id, rank));
                 // A caller's guess (cl-1104): what nothing of was here is its own to bring, the first to go on a short disk, and
                 // its download ends for a run's need that has to make room.
                 let guessed = crate::ahead::guess(caller.sent_as()).then(|| {
-                    crate::ahead::brought(self.publisher.store(), &all_of(&reads), true);
+                    if !crate::ahead::only_held(self.publisher.store(), caller.sent_as()) {
+                        crate::ahead::brought(self.publisher.store(), &all_of(&reads), true);
+                    }
                     crate::ahead::needs(self.publisher.store(), caller.sent_as(), &reads.needed);
                     self.record_reads(id, Some(&installation), &reads.needed);
                     crate::ahead::downloading(&stoppable.stop)
@@ -2279,7 +2340,7 @@ impl Runs {
                     .native_executor
                     .as_ref()
                     .is_some_and(crate::native_executor::NativeExecutor::is_wasm),
-                hub,
+                hub: hub.map(hub::Source::for_calls),
                 providers: spec.providers.clone(),
                 tensorfs: spec.tensorfs.clone(),
                 weights_destination: spec.weights_destination.clone(),
@@ -2347,16 +2408,19 @@ impl Runs {
     /// all in the download line.
     #[allow(clippy::too_many_arguments)]
     fn download(&self, hub: Option<hub::Source>, reads: &crate::access::Needs, order: (&dyn Fn(u32) -> u64, &dyn Fn(u32) -> u64),
-        room: impl FnOnce(u64) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
+        room: impl FnOnce(crate::reclaim::Coming) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub, u64::MAX);
         let (engine, caller) = (&self.service.engine, self.service.engine.run_name(id));
         crate::ahead::lines(caller.sent_as(), &fetch, reads);
         let free = match reads.extras.is_empty() {
             true => 0,
-            false => crate::reclaim::Disk::measure(self.publisher.store().root())?.free(),
+            false => crate::reclaim::for_models(self.publisher.store())?.free(),
         };
         let lined = fetch.lined(reads, order.0, order.1, free)?;
-        room(lined.account.needs)?;
+        if lined.account.needs > 0 && crate::ahead::only_held(self.publisher.store(), caller.sent_as()) {
+            return Err(refused(crate::ahead::COMES_WITH_RENDER, crate::ahead::COMES_WITH_RENDER_SAID));
+        }
+        room(fetch.coming(&lined))?;
         for note in &lined.held_back {
             if let Err(error) = self.service.engine.append_warning(id, note) {
                 crate::private_io::warning(&self.service.engine, id, format_args!("{note} ({error})"));
@@ -2380,7 +2444,7 @@ impl Runs {
             false => {
                 let text = e.to_string();
                 match crate::access::code_of(&text) {
-                    ("machine_disk_full", why) => refused("machine_disk_full", crate::reclaim::advised(why, self.publisher.store().root(), 0)),
+                    ("machine_disk_full", why) => refused("machine_disk_full", crate::reclaim::advised(why, self.publisher.store(), 0)),
                     (code, why) => refused(code, why),
                 }
             }
@@ -2418,6 +2482,9 @@ impl Runs {
         if spec.entrypoint.is_empty() || !spec.parent.is_empty() || spec.set.is_some() || spec.remove {
             return None;
         }
+        if crate::ahead::only_held(self.publisher.store(), self.service.engine.run_name(id).sent_as()) {
+            return None;
+        }
         let asker = self.asker(id, spec);
         let mut request = self.request(id, None, Some((package.clone(), release.clone(), digest.clone(), card.clone())), hub.clone(), &asker, "", &[], "", &Value::Null);
         request.card = self.sent_card(actor, card).ok()?;
@@ -2430,7 +2497,7 @@ impl Runs {
             let interface: Value = serde_json::from_slice(&installation.interface)
                 .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
             // Its static reading: other packages' functions come once its environment, which holds them, is built (`fetch_internal`).
-            let reads = self.needs(id, &installation, hub, &asker, &spec.entrypoint, &wants_of(&interface, spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
+            let reads = self.needs(id, &installation, hub, &asker, (&spec.entrypoint, asked(spec)), &wants_of(&interface, spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
             self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
         })();
         match wanted {
@@ -2440,6 +2507,16 @@ impl Runs {
                 crate::private_io::warning(&self.service.engine, id, format_args!("its weights aren't fetched before it installs: {}", refusal.message));
                 None
             }
+        }
+    }
+
+    /// Whether `coming`, which run `id` fetches ahead of any need, may come and fits as the disk is: it makes no room.
+    fn fits(&self, id: &str, coming: &crate::reclaim::Coming) -> Result<(), Refused> {
+        let store = self.publisher.store();
+        crate::reclaim::agreed(store, &self.service.engine, id, coming).map_err(roomless)?;
+        match coming.bytes() - coming.cut > crate::reclaim::for_models(store)?.free() {
+            true => Err(refused("machine_disk_full", crate::reclaim::no_room(store, coming.bytes()))),
+            false => Ok(()),
         }
     }
 
@@ -2458,7 +2535,7 @@ impl Runs {
             self.record_reads(id, None, &reads.needed);
         }
         crate::ahead::lines(caller.sent_as(), fetch, reads);
-        let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
+        let free = crate::reclaim::for_models(self.publisher.store())?.free();
         // Preserve `priority::STARTED` when `fetch` belongs to an active GPU family (e.g.
         // `Runs::prefetch` with `family.is_some()`), rather than downgrading it into a queued-root
         // SRDF band via the parent's root_seq.
@@ -2468,14 +2545,10 @@ impl Runs {
         };
         let lined = fetch.lined_sized(reads, &sure, &|rank| self.order_guess(id, rank), free)?;
         // What another download under way has taken its room for already isn't asked again (cl-1256).
-        let needed = lined.account.needs.saturating_sub(fetch.under_way(&lined));
+        let coming = fetch.coming(&lined);
         match ahead {
-            false => self.service.room_for(id, needed).map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")))?,
-            true if needed > free => {
-                return Err(refused("machine_disk_full", format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}",
-                    crate::reclaim::size(needed), crate::reclaim::size(free), crate::reclaim::advice(self.publisher.store().root(), needed))));
-            }
-            true => {}
+            false => self.service.room_for(id, coming).map_err(roomless)?,
+            true => self.fits(id, &coming)?,
         }
         for note in &lined.held_back {
             crate::private_io::warning(&self.service.engine, id, format_args!("{note}"));
@@ -2499,7 +2572,7 @@ impl Runs {
         let (private, wants, own) = (spec.local_private.clone(), wants_of(&interface, spec), own.cloned());
         let vault_scope = crate::sealed_vault::current_scope();
         let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
-            let wanted = runs.needs(&id, &installation, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
+            let wanted = runs.needs(&id, &installation, hub, &asker, (&entrypoint, &Value::Null), &wants, (&models, &lane), own.as_ref(), None, None)
                 .and_then(|reads| runs.want_reads(&id, false, &held, &reads, true));
             if let Err(refusal) = wanted {
                 crate::private_io::warning(&runs.service.engine, &id, format_args!("its functions' weights aren't fetched ahead: {}", refusal.message));
@@ -2663,8 +2736,7 @@ impl Runs {
                 // `downloaded` is all the function may read on this disk once its warm run ends, its on-demand models'
                 // too, so its first call waits on no download (cl-790). Room is made for it as for a run.
                 if let (Level::Downloaded, Some(plan)) = (item.level, &plan) {
-                    let room = |absent| self.service.room_for(id, absent)
-                        .map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")));
+                    let room = |coming| self.service.room_for(id, coming).map_err(roomless);
                     let reads = crate::access::Needs { needed: plan.read(), ..Default::default() };
                     let (sure, guess) = (|rank| self.order(id, spec, rank), |rank| self.order_guess(id, rank));
                     self.download(hub.clone(), &reads, (&sure, &guess), room, stoppable, id, &|| ())?;
@@ -2853,7 +2925,8 @@ impl Runs {
         }
         // Its caller's rule said this request doesn't call it (cl-1103), so nothing of it came ahead: that rule's miss.
         let parent_key = self.service.engine.run_key(&parent.id);
-        if self.contexts.lock().unwrap().get(&parent_key).is_some_and(|context| context.uncalled.contains(entrypoint)) {
+        let names = [entrypoint.to_owned(), needs::behind(&target.package, entrypoint)];
+        if self.contexts.lock().unwrap().get(&parent_key).is_some_and(|context| names.iter().any(|name| context.uncalled.contains(name))) {
             self.warn(&parent.id, "needs_rule_missed", &format!("{entrypoint} is called, though its caller's needs rule says this request doesn't call it, so its weights weren't fetched ahead. The rule is wrong for this request."));
         }
         let spec =
@@ -3014,6 +3087,7 @@ impl Runs {
             input: spec.input.clone(),
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
+            downloads: spec.downloads.clone(),
             project_scope: spec.project_scope.clone(),
             gpus: spec.gpus,
             lane: spec.lane.clone(),
@@ -3163,6 +3237,7 @@ impl Runs {
                 .as_ref()
                 .map(|c| c.attention_capture.clone())
                 .unwrap_or_default(),
+            downloads: Default::default(),
             project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
             gpus: context.as_ref().map_or(0, |c| c.gpus),
             lane: String::new(),
@@ -3486,6 +3561,7 @@ impl Runs {
             },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
+            downloads: Default::default(),
             project_scope: context.project_scope,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
@@ -3751,6 +3827,7 @@ impl Runs {
                 }
             }
         }
+        crate::reclaim::agreed(store, engine, id, &crate::reclaim::Coming::of(store, &absent)).map_err(roomless)?;
         crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {}", crate::reclaim::size(bytes)));
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
@@ -3806,7 +3883,7 @@ impl Runs {
                 &run_stop,
                 move |stop| {
                     fetch_machine
-                        .objects(&fetch_remote, &fetch_absent, crate::origin::priority::EMERGENCY, &stop)
+                        .weights(&fetch_remote, &fetch_absent, crate::origin::priority::EMERGENCY, &stop)
                         .map(|_| ())
                 },
             );
@@ -4011,22 +4088,32 @@ mod model_need_tests {
         let opens = || open_private(&runs, &project, &marker.token, "actor").unwrap();
         opens();
         let accepted = || engine.read_journal(|journal| journal.private_active_ids(&project.project_id)).unwrap();
-        std::thread::scope(|threads| {
-            // Whoever asks the folder waits for its answer here, until the run is accepted.
-            let silent = Silent::at(&view);
+        // Whoever asks the folder waits for its answer here, until the run is accepted. One that got all its answers before that has ended, or
+        // was refused as two shared one, and another is sent.
+        let silent = Silent::at(&view);
+        let goes = |n: usize| std::thread::scope(|threads| {
             let spec = Spec { local_private: Some(project.clone()), journaled: b"{}".to_vec(), ..asked_of("", json!({}), &[], (true, "")) };
-            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", "run", spec)).map(drop));
-            loop {
-                let mut asks = silent.looked();
-                if !accepted().is_empty() {
-                    std::fs::remove_file(&at).unwrap();
-                    break;
+            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", &format!("run{n}"), spec)).map(drop));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let caught = loop {
+                assert!(std::time::Instant::now() < until, "nobody asks for the folder of a run that was accepted");
+                match silent.looks() {
+                    Ok(_asks) if !accepted().is_empty() => {
+                        std::fs::remove_file(&at).unwrap();
+                        break true;
+                    }
+                    Ok(mut asks) => {
+                        silent.again();
+                        std::io::Write::write_all(&mut asks, &held).unwrap();
+                    }
+                    Err(_) if sent.is_finished() && accepted().is_empty() => break false,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
                 }
-                silent.again();
-                std::io::Write::write_all(&mut asks, &held).unwrap();
-            }
-            sent.join().unwrap().unwrap();
+            };
+            let _ = sent.join().unwrap();
+            caught
         });
+        assert!((0..100).any(goes), "each run ended before its folder went");
         let run = accepted().remove(0);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while engine.owns_key(&engine.run_key(&run)) {
@@ -4034,9 +4121,13 @@ mod model_need_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::fs::write(&at, &held).unwrap();
-        opens();
-        // Taken up, it ends: nothing it was sent with says what to run.
-        assert_eq!(engine.get(&run).unwrap().state, crate::journal::State::Failed);
+        // Taken up, it ends: nothing it was sent with says what to run. One that opens the project just as the run is let go finds it open, and
+        // the next one takes the run up.
+        while engine.get(&run).unwrap().state != crate::journal::State::Failed {
+            assert!(std::time::Instant::now() < until, "nothing took it up: {:?}", engine.get(&run).unwrap().state);
+            opens();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
@@ -4047,7 +4138,7 @@ mod model_need_tests {
         let store = runs.publisher.store();
         let chunk = store.put_bytes(&[0u8; 2 * 4096]).unwrap();
         // Each part's tensors are in a chunk of its own.
-        let hold = |name: &str, parts: &[(&str, &[(&str, u64, u64)])]| {
+        let hold_as = |arch: &str, name: &str, parts: &[(&str, &[(&str, u64, u64)])]| {
             let components = (0..).zip(parts).map(|(chunk, (part, tensors))| ComponentV2 {
                 component: Component {
                     name: (*part).into(),
@@ -4058,7 +4149,7 @@ mod model_need_tests {
                     }).collect(),
                     ..Default::default()
                 },
-                arch: "cozy.unrecognized/1".into(),
+                arch: arch.into(),
                 groups: [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 2 * 4096 })].into(),
                 tensor_groups: vec![0; tensors.len()],
             }).collect();
@@ -4066,10 +4157,14 @@ mod model_need_tests {
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             crate::storage::set_local(store, name, &header, &BTreeMap::new(), "bf16").unwrap();
         };
+        let hold = |name: &str, parts: &[(&str, &[(&str, u64, u64)])]| hold_as("cozy.unrecognized/1", name, parts);
         let (trunk, other) = (("blocks.0.to_q.weight", 8, 8), ("conv.weight", 4, 4));
         hold("base", &[("transformer", &[trunk]), ("transformer_ref", &[trunk]), ("vae", &[other]), ("audio_vae", &[other])]);
         hold("other", &[("text_encoder", &[other]), ("fl2va_turbo", &[other]), ("ref2va_turbo", &[other])]);
         hold("single", &[("model", &[other])]);
+        hold_as("cozy.minimax_h3_image.dit/1", "h3-image-whole", &[("transformer", &[trunk]), ("vae", &[other])]);
+        hold_as("cozy.minimax_h3_image.dit/1", "h3-image-halves", &[("transformer", &[trunk]), ("vae_decoder", &[other]), ("vae_encoder", &[other])]);
+        hold_as("cozy.minimax_h3.dit/1", "h3-video", &[("transformer", &[trunk]), ("vae", &[other])]);
         for (name, rank) in [("look", 2), ("grain", 4)] {
             hold(name, &[("transformer", &[("blocks.0.to_q.lora_A.weight", rank, 8), ("blocks.0.to_q.lora_B.weight", 8, rank)])]);
         }
@@ -4097,7 +4192,7 @@ mod model_need_tests {
         Spec {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), project_scope: None, gpus: 0, lane: String::new(),
+            attention_capture: String::new(), downloads: Default::default(), project_scope: None, gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
             owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
         }
@@ -4117,7 +4212,7 @@ mod model_need_tests {
         runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], caller: (bool, &str),
     ) -> Result<(Plan, String), Refused> {
         let engine = &runs.service.engine;
-        let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+        let plans = || engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
         let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
         let run = prepare(runs, asked_of(function, input, models, caller))?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
@@ -4141,6 +4236,63 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// cr-760: with an empty store, 38 GB came first and the package's no after them. In a process of its own: a process declares its
+    /// local origins once.
+    #[test]
+    fn what_a_package_refuses_asks_nothing_of_the_hub() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::refused_before_the_hub", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by what_a_package_refuses_asks_nothing_of_the_hub"]
+    #[test]
+    fn refused_before_the_hub() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"] == 20).then(|| "up to 12 seconds".into()));
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Its connections count, whatever is said on them.
+        let (origin, asked) = (format!("http://{}", hub.local_addr().unwrap()), Arc::new(AtomicUsize::new(0)));
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        std::thread::spawn({
+            let asked = asked.clone();
+            move || hub.incoming().for_each(|_| _ = asked.fetch_add(1, Ordering::SeqCst))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = read::lease_tests::test_runs_and_pool(dir.path());
+        runs.service.configure_pool(pool).unwrap();
+        let runs = Arc::new(runs);
+        // A guess ahead of its render, which a rental would download for, is asked about as the run itself is.
+        for (at, id) in (1..).zip(["sent", "cozy:prepare:guess"]) {
+            let source = Source::Release { package: "_/ltx-2.5".into(), release: String::new(), digest: String::new(), card: String::new() };
+            let hub = Some(hub::Source::new(&origin, None, None).unwrap());
+            let request = json!({"prompt": "Rain.", "resolution": "1080p", "duration_s": 20});
+            let spec = Spec { source, hub, warm: false, ..asked_of("generate", request, &[], (true, "")) };
+            let run = read::lease_tests::accept_claimed(&runs, "actor", id, at, "", 0).id;
+            let no = runs.prepare("actor", &run, spec, &runs.service.engine.stoppable(&run)).map(drop).unwrap_err();
+            assert_eq!((no.code, no.message.as_str(), asked.load(Ordering::SeqCst)), ("invalid_request", "up to 12 seconds", 0), "{id}");
+        }
+    }
+
+    /// cr-760: a field that there isn't is refused by Cozy as it was before anybody asked the package, not in the package's words.
+    #[test]
+    fn a_field_that_does_not_exist_is_refused_in_the_same_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let request = json!({"prompt": "Rain.", "nonsense": 1});
+        let interface = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let entry = api::interface::entrypoint(&interface, "generate").unwrap();
+        let today = inputs::validate_and_normalize_request_with_interface(Some(&interface), entry, Some("_/minimax-h3"), &mut request.clone(), &[]).unwrap_err();
+        assert_eq!(request_refused("_/minimax-h3", "generate", "", &request, &[]), None);
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let refused = prepare(&runs, Spec { warm: false, ..asked_of("generate", request, &models, (true, "")) }).unwrap_err();
+        assert_eq!((refused.code, refused.message), (today.code, today.message));
     }
 
     /// cl-1671: a run, or a call whose caller goes on, is canceled while it's prepared, after the last look at its stop. Its preparation ends
@@ -4197,7 +4349,7 @@ mod model_need_tests {
         use std::io::{Read as _, Write as _};
         let dir = tempfile::tempdir().unwrap();
         let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let source = hub::Source { origin: format!("http://{}", hub.local_addr().unwrap()), ca_der: None, capability: None };
+        let source = hub::Source { origin: format!("http://{}", hub.local_addr().unwrap()), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
         let (ask, asked) = std::sync::mpsc::channel();
         std::thread::spawn(move || for (nth, socket) in hub.incoming().enumerate() {
             let (mut socket, ask) = (socket.unwrap(), ask.clone());
@@ -4215,14 +4367,14 @@ mod model_need_tests {
         let spec = |runs: &Arc<Runs>| {
             let store = runs.publisher.store();
             let look = crate::storage::local(store, "local/look").unwrap().unwrap();
-            crate::held_models::Pulled { model: "author/look".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: look.tree.clone() }.record(store).unwrap();
+            crate::held_models::Pulled { model: "author/look".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: look.tree.clone() }.record(store, "https://hub.example", true).unwrap();
             let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
             models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
             models[2].adapters = vec![stored::DownloadAdapterRef { manifest: look.header.id(), ..Default::default() }];
             Spec { hub: Some(source.clone()), ..asked_of("generate", json!({}), &models, (true, "")) }
         };
         let strengths = |runs: &Arc<Runs>| -> Vec<f64> {
-            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
             let plans = plans.iter().map(|plan| serde_json::from_slice::<Plan>(&plan.document).unwrap());
             plans.flat_map(|plan| plan.slots).filter_map(|slot| slot.adapted).flat_map(|adapted| adapted.adapters).map(|lora| lora.strength).collect()
         };
@@ -4254,7 +4406,7 @@ mod model_need_tests {
         stoppable.stop.cancel();
         let answer = runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable);
         assert_eq!(answer.map(drop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
-        assert!(runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap().is_empty());
+        assert!(runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap().is_empty());
         assert!(prepared(&runs, "generate", json!({}), &models).is_ok());
 
         // Nor does a video run take an ffmpeg it stopped waiting for as one that works.
@@ -4294,7 +4446,7 @@ mod model_need_tests {
         let runs = local_package(dir.path(), "_/minimax-h3");
         let store = runs.publisher.store();
         let base = crate::storage::local(store, "local/base").unwrap().unwrap();
-        crate::held_models::Pulled { model: "author/first".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: base.tree }.record(store).unwrap();
+        crate::held_models::Pulled { model: "author/first".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: base.tree }.record(store, "https://hub.example", true).unwrap();
         let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [
             {"name": "make", "models": [{"path": "make.models.first", "class": "Model", "components": ["transformer"]}], "calls": [{"package": "acme/two", "function": "draw"}]},
             {"name": "draw", "internal": true, "models": [{"path": "draw.models.second", "class": "Model", "default": "author/second@0.1.0"}]},
@@ -4341,71 +4493,79 @@ mod model_need_tests {
         assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
-    /// The plan of an item kept only while its computer is connected, what the Hub answered for it and what its function reads are
-    /// nowhere in the journal. Any other's are kept for its call; and once an earlier build's plans are cleared, what the Hub answered
-    /// still makes them again without it.
-    #[test]
-    fn a_connected_items_plan_is_kept_in_memory() {
+    /// Runs in `dir` of a function of `signer`'s whose model and LoRA aren't here, but on the Hub in `at`; what's published there; and a call
+    /// of it. A signer's lists are the whole process's.
+    fn models_at_a_hub(signer: crate::api::auth::VerifiedActor, dir: &std::path::Path, at: &std::path::Path) -> (Arc<Runs>, [ObjectRef; 2], api::machine::RunSpec) {
         use api::machine as v1;
         use tensorfs::format::{Model, Tree};
+        let mut runs = local_package(dir, "_/minimax-h3");
+        // Its Hub holds a model and a LoRA that aren't here.
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(at).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let hub = writer.store().clone();
+        let released = [("base", 1), ("look", 2)].map(|(name, byte)| {
+            let store = runs.publisher.store();
+            let mine = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
+            let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
+            let parts: Vec<_> = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
+            let weights = hub.put_bytes(&[byte; 2 * 4096]).unwrap();
+            let header = Header::new_v2(vec![weights; parts.len()], None, parts, Default::default()).unwrap();
+            let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = hub.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+            let name = format!("author/{name}");
+            hub.update_ref(&name, |_| {
+                let mut model = Model::new(&name);
+                model.set_lane("1.0", "bf16", tree.clone());
+                model.add_checkpoint(tree.clone());
+                Some(model)
+            }).unwrap();
+            tree
+        });
+        Arc::get_mut(&mut runs).unwrap().own_hub = Some(hub::Source { origin: at.to_string_lossy().into_owned(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() });
+        let engine = runs.service.engine.clone();
+        let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
+        let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
+        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.join("cozy-runtime")));
+        crate::published::publish_native_generation(&dir.join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        engine.bind_installation(Installation {
+            actor: actor_id(signer), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        // One by its release with a LoRA, the other by its commit.
+        let look = v1::Adapter { model: "author/look".into(), release: "1.0".into(), strength: "1".into(), ..Default::default() };
+        let base = |parameter: &str| v1::ModelChoice { parameter: parameter.into(), model: "author/base".into(), ..Default::default() };
+        let first = v1::ModelChoice { release: "1.0".into(), adapters: vec![look], ..base("first") };
+        let second = v1::ModelChoice { manifest: released[0].id(), ..base("second") };
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Installation("two".into())),
+            entrypoint: "make".into(),
+            payload: Some(v1::Json::parse("{}").unwrap()),
+            models: vec![first, second],
+            ..Default::default()
+        };
+        (runs, released, spec)
+    }
+
+    /// What's planned ahead, what the Hub answered for it and what its function reads are nowhere in the journal. Quotes know what it reads,
+    /// but for an item kept only while its computer is connected, or on no list any more.
+    #[test]
+    fn what_is_planned_ahead_stays_in_memory() {
+        use api::machine as v1;
         let signer = crate::api::auth::VerifiedActor { public_key: [7; 32], owner: true, owns_machine: true };
         let actor = actor_id(signer);
         for connected in [false, true] {
             let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            let mut runs = local_package(dir.path(), "_/minimax-h3");
-            // Its Hub holds a model and a LoRA that aren't here.
-            let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
-            writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
-            let hub = writer.store().clone();
-            let released = [("base", 1), ("look", 2)].map(|(name, byte)| {
-                let store = runs.publisher.store();
-                let mine = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
-                let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
-                let parts: Vec<_> = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
-                let weights = hub.put_bytes(&[byte; 2 * 4096]).unwrap();
-                let header = Header::new_v2(vec![weights; parts.len()], None, parts, Default::default()).unwrap();
-                let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
-                let tree = hub.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
-                let name = format!("author/{name}");
-                hub.update_ref(&name, |_| {
-                    let mut model = Model::new(&name);
-                    model.set_lane("1.0", "bf16", tree.clone());
-                    model.add_checkpoint(tree.clone());
-                    Some(model)
-                }).unwrap();
-                tree
-            });
-            let source = hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None };
-            Arc::get_mut(&mut runs).unwrap().own_hub = Some(source.clone());
+            let (runs, released, spec) = models_at_a_hub(signer, dir.path(), at.path());
             let engine = runs.service.engine.clone();
-            let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
-            let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
-            let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
-            crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
-            let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
-            engine.bind_installation(Installation {
-                actor: actor.clone(), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
-            }).unwrap();
-            // One by its release with a LoRA, the other by its commit.
-            let look = v1::Adapter { model: "author/look".into(), release: "1.0".into(), strength: "1".into(), ..Default::default() };
-            let base = |parameter: &str| v1::ModelChoice { parameter: parameter.into(), model: "author/base".into(), ..Default::default() };
-            let first = v1::ModelChoice { release: "1.0".into(), adapters: vec![look], ..base("first") };
-            let second = v1::ModelChoice { manifest: released[0].id(), ..base("second") };
-            let spec = v1::RunSpec {
-                kind: v1::RunKind::Call,
-                source: Some(v1::Source::Installation("two".into())),
-                entrypoint: "make".into(),
-                payload: Some(v1::Json::parse("{}").unwrap()),
-                models: vec![first, second],
-                ..Default::default()
-            };
             let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
             let item = v1::Predicted { key: "guess".into(), spec, connected, ..Default::default() };
-            let prepared = |runs: &Arc<Runs>| {
-                crate::ahead::put(runs, signer, crate::ahead::PREPARE, vec![item.clone()], lifecycle.admit().unwrap()).unwrap();
+            let prepared = |runs: &Arc<Runs>, item: v1::Predicted| {
+                let id = format!("{}{}", crate::ahead::PREPARE, item.key);
+                crate::ahead::put(runs, signer, crate::ahead::PREPARE, vec![item], lifecycle.admit().unwrap()).unwrap();
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 let run = loop {
-                    match runs.service.engine.get_public(Some(&actor), "cozy:prepare:guess") {
+                    match runs.service.engine.get_public(Some(&actor), &id) {
                         Ok(run) if run.state.terminal() => break run,
                         _ => std::thread::sleep(std::time::Duration::from_millis(10)),
                     }
@@ -4413,25 +4573,138 @@ mod model_need_tests {
                 };
                 assert_eq!(run.state, crate::journal::State::Completed, "{:?}", run.failure);
             };
-            prepared(&runs);
+            prepared(&runs, item.clone());
             let told = [released[0].sha256.as_str(), "author/base", "author/look", "resolve-v2", "commit-v1"];
             let written = || told.map(|text| crate::journal::holds(dir.path(), text));
             let journal = engine.root.join("executions.sqlite3");
             let open = || rusqlite::Connection::open(&journal).unwrap();
             let rows = || ["preparations", "resolutions", "held_names", "function_reads"]
                 .map(|table| open().query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0)).unwrap());
-            assert_eq!((rows(), written()), ([!connected; 4], [!connected; 5]));
-            drop((engine, runs));
-            assert_eq!(written(), [!connected; 5]);
-            if !connected {
-                open().execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
-                drop(at);
-                let mut runs = local_package(dir.path(), "_/minimax-h3");
-                Arc::get_mut(&mut runs).unwrap().own_hub = Some(source);
-                assert_eq!(rows(), [false, false, true, false]);
-                prepared(&runs);
+            assert_eq!((rows(), written()), ([false; 4], [false; 5]));
+            let nobodys = || engine.lists.unwritten("cozy:prepare:guess");
+            assert_eq!(nobodys(), connected);
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !done() {
+                    assert!(std::time::Instant::now() < until, "{what}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+            if connected {
+                assert_eq!(engine.function_reads().unwrap(), []);
+                assert!(engine.lists.answers(true) > 0);
+                // An item of an ordinary project takes its place: what the Hub answered for it goes all the same.
+                prepared(&runs, v1::Predicted { key: "other".into(), connected: false, ..item });
+                until("its answers go", &|| engine.lists.answers(true) == 0);
+                assert!(engine.lists.answers(false) > 0);
+                assert_eq!(written(), [false; 5]);
+            } else {
+                // A run that reads the same has it in the journal, and one that reads more of a checkpoint says so from then on.
+                let function = crate::journal::function_key("acme/two", "make");
+                let noted = engine.function_reads().unwrap();
+                let mut read = noted.iter().find(|(of, _)| *of == function).unwrap().1.clone();
+                let invocation = crate::journal::Invocation { package: "acme/two".into(), entrypoint: "make".into(), ..Default::default() };
+                let run = crate::journal::Accepting { id: "a run", digest: "sha256:1", invocation, objects: &[], spec: b"{}" };
+                let run = engine.accept_runs(&actor, vec![run], true).unwrap().remove(0).unwrap().0.id;
+                runs.record_reads(&run, None, &[(read.checkpoint.clone(), read.components.clone())]);
+                assert_eq!((rows()[3], engine.function_reads().unwrap()), (true, noted));
+                read.components.push("more".into());
+                engine.record_reads("a run", &function, std::slice::from_ref(&read)).unwrap();
+                let reads = engine.function_reads().unwrap();
+                let its: Vec<_> = reads.iter().filter(|(of, held)| *of == function && held.checkpoint == read.checkpoint).collect();
+                assert_eq!(its, [&(function.clone(), read.clone())]);
             }
+            crate::ahead::put(&runs, signer, crate::ahead::PREPARE, vec![], lifecycle.admit().unwrap()).unwrap();
+            until("it's on no list", &nobodys);
+            drop((engine, runs));
+            // The run above wrote its own.
+            if connected { assert_eq!(written(), [false; 5]); }
         }
+    }
+
+    /// On a person's own computer a guess downloads nothing, neither a model nor its LoRA. Once they're here, it makes its function ready (cl-1762).
+    #[test]
+    fn a_guess_brings_no_model_to_a_persons_own_computer() {
+        use api::machine as v1;
+        let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let signer = crate::api::auth::VerifiedActor { public_key: [8; 32], owner: true, owns_machine: true };
+        let (runs, released, with_lora) = models_at_a_hub(signer, dir.path(), at.path());
+        let (engine, store) = (runs.service.engine.clone(), runs.publisher.store());
+        store.share_disk(1, std::time::Duration::MAX, |_| true);
+        let mut plain = with_lora.clone();
+        plain.models[0].adapters.clear();
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+        // Lists them, and waits until their runs have ended.
+        let listed = |list: &'static str, items: &[(&str, &v1::RunSpec)]| {
+            let predicted = items.iter().map(|(key, spec)| v1::Predicted { key: (*key).into(), spec: (*spec).clone(), ..Default::default() }).collect();
+            crate::ahead::put(&runs, signer, list, predicted, lifecycle.admit().unwrap()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let over = |key: &str| engine.get_public(Some(&actor_id(signer)), &format!("{list}{key}")).is_ok_and(|run| run.state.terminal());
+            while !items.iter().all(|(key, _)| over(key)) {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let stands = |id: &str| {
+            let said = crate::ahead::standing(&engine.store, false, vec![runs.listed_state(signer, id).unwrap()]).remove(0);
+            (said.state, said.waiting, said.reason.map(|reason| reason.code))
+        };
+        let weights = || [1u8, 2].map(|byte| store.holds(&ObjectRef::of(&[byte; 2 * 4096])));
+        let waits = || ("evicted".to_owned(), v1::ITS_RENDER.to_owned(), None);
+
+        listed(crate::ahead::PREPARE, &[("lora", &with_lora), ("plain", &plain)]);
+        assert_eq!((["cozy:prepare:lora", "cozy:prepare:plain"].map(stands), weights()), ([waits(), waits()], [false; 2]));
+
+        // Nor does a render bring what it only may read.
+        let may = crate::access::Needs { needed: vec![], extras: vec![("draw".into(), vec![(released[0].id(), vec![])])] };
+        let fetch = crate::access::Fetch::new(runs.publisher.machine().clone(), runs.own_hub.clone(), u64::MAX);
+        let lined = fetch.lined(&may, &|_| 0, &|_| 0, u64::MAX).unwrap();
+        assert_eq!((lined.account.extras, lined.held_back.len()), (0, 0));
+        drop(fetch);
+
+        // While a person is asked first, neither does a render that waits, until it's sent.
+        listed(crate::ahead::UPCOMING, &[("waits", &with_lora)]);
+        assert_eq!((stands("cozy:upcoming:waits"), weights()), (waits(), [false; 2]));
+
+        // Within a budget both come once they're asked for.
+        store.set_budget(Some(1 << 60));
+        listed(crate::ahead::UPCOMING, &[("asked", &with_lora)]);
+        assert_eq!((stands("cozy:upcoming:asked").0.as_str(), weights()), ("succeeded", [true; 2]));
+        assert_eq!(stands("cozy:prepare:plain"), ("evicted".to_owned(), String::new(), None), "its caller sends it again");
+        listed(crate::ahead::PREPARE, &[("again", &with_lora)]);
+        assert_eq!(stands("cozy:prepare:again"), ("succeeded".to_owned(), String::new(), None));
+    }
+
+    /// Only a project has its runs' plan, what they came to and what the Hub answered, and there's one for all that ask the same.
+    #[test]
+    fn a_projects_runs_are_planned_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let engine = &runs.service.engine;
+        let view = platform::durable::canonical(dir.path()).unwrap().join("film");
+        std::fs::create_dir(&view).unwrap();
+        let storage = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+        std::fs::write(view.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        crate::private_io::register(&storage, &marker.token, "actor").unwrap();
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let count = |at: &rusqlite::Connection| -> rusqlite::Result<[i64; 3]> {
+            let of = |table: &str| at.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0));
+            Ok([of("preparations")?, of("resolutions")?, of("held_names")?])
+        };
+        for number in 1..=2 {
+            let run = read::lease_tests::accept_claimed(&runs, "actor", &format!("project-{number}"), number, "", 0).id;
+            let stoppable = engine.stoppable(&run);
+            crate::private_io::within(Some(storage.clone()), || runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable)).unwrap();
+            assert_eq!(engine.planned(count).unwrap(), [0; 3]);
+            let [plans, resolutions, names] = crate::private_io::within(Some(storage.clone()), || engine.planned(count)).unwrap();
+            assert_eq!((plans, resolutions, names >= 1), (1, 1, true));
+        }
+        let request: String = crate::private_io::within(Some(storage), || engine.planned(|at| at.query_row("SELECT key FROM resolutions", [], |row| row.get(0)))).unwrap();
+        assert!(!crate::journal::holds(dir.path(), &request));
+        prepare(&runs, asked_of("generate", json!({}), &models, (true, ""))).unwrap();
+        assert!(crate::journal::holds(dir.path(), &request), "of the same request in no project");
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
@@ -4632,6 +4905,30 @@ mod model_need_tests {
         assert_eq!(reads(named).unwrap(), ["transformer"]);
     }
 
+    /// MiniMax-H3-Image's `bf16-full` has its VAE in one part, its other lanes in two. H3's video model has the same parts and is refused.
+    /// A slot for a VAE alone takes no whole one unless it's named.
+    #[test]
+    fn a_models_vae_is_read_whole_or_by_halves() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3-image");
+        let plan = |model: &str, vae: stored::ModelChoice| {
+            let models = [local_choice("model", model, &[]), local_choice("text_encoder", "other", &[]), vae];
+            prepared(&runs, "generate", json!({}), &models).map(|(plan, _)| plan)
+        };
+        let whole_vae = |components: Vec<String>| stored::ModelChoice { components, ..local_choice("vae", "h3-image-whole", &[]) };
+        let read = |plan: &Plan, name: &str| plan.slots.iter().find(|slot| slot.binding.model_parameter_name == name).map(|slot| slot.binding.components.clone());
+        let whole = plan("h3-image-whole", whole_vae(vec![])).unwrap();
+        assert_eq!(read(&whole, "model").unwrap(), ["transformer", "vae"]);
+        assert_eq!(read(&whole, "vae"), None);
+        assert!(whole.unbound["vae"].1.contains("does not hold (it holds transformer, vae)"), "{:?}", whole.unbound);
+        let halves = plan("h3-image-halves", whole_vae(vec!["vae".into()])).unwrap();
+        assert_eq!(read(&halves, "model").unwrap(), ["transformer", "vae_decoder"]);
+        assert_eq!(read(&halves, "vae").unwrap(), ["vae"]);
+        let refused = plan("h3-video", whole_vae(vec![])).unwrap_err();
+        assert_eq!(refused.code, "model_arch_unsupported");
+        assert_eq!(refused.message, "local/h3-video in bf16 can't run: its transformer is of a kind that this version of Cozy can't run here. Take minimaxai/minimax-h3-image@0.1.1 instead");
+    }
+
     /// A lane of a Hub's model that can't run is refused when its header is here, before its weights. A plain download only says so.
     #[test]
     fn a_lane_that_cant_run_is_refused_before_its_weights_come() {
@@ -4662,7 +4959,7 @@ mod model_need_tests {
             (header, weights)
         });
         hub.update_ref("acme/encoder", |_| Some(model)).unwrap();
-        let source = || hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+        let source = || hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
         let chosen = |lane: &str| stored::ModelChoice { release: "1.0".into(), lane: lane.into(), model: "acme/encoder".into(), ..local_choice("text_encoder", "", &[]) };
         let ask = |lane: &str| prepare(&runs, Spec { hub: Some(source()), ..asked_of("generate", json!({}), &with_encoder(chosen(lane)), (true, "")) });
 
@@ -4693,15 +4990,24 @@ mod model_need_tests {
         let hub = writer.store().clone();
         let mut model = Model::new("acme/chat");
         let (other, runs_here) = ("cozy.qwen4_hf.mm/1", "cozy.qwen4.lm/1");
-        let releases: [(&str, &[(&str, &str, bool)]); 7] = [
+        // Two whose experts Cozy stored otherwise before 0.1.0.
+        let (apart, from_a_gguf) = ("cozy.qwen3_5.lm/1", "cozy.qwen3_5_moe.lm/1");
+        let releases: [(&str, &[(&str, &str, bool)]); 12] = [
             ("1.0", &[("model", other, true)]), ("2.0", &[("model", runs_here, true)]), ("3.0", &[("model", "cozy.unrecognized/1", true)]),
             ("4.0", &[("model", "cozy.metadata/1", false), ("text_encoder", runs_here, true)]), ("5.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
             ("6.0", &[("model", other, true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]), ("7.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
+            ("8.0", &[("model", apart, true)]), ("9.0", &[("model", apart, true), ("text_encoder", runs_here, true)]), ("10.0", &[("model", from_a_gguf, true)]),
+            ("11.0", &[("model", "cozy.qwen5.lm/1", true)]), ("12.0", &[("model", "cozy.qwen5.lm/1", true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]),
         ];
         let [(header, weights), ..] = releases.map(|(release, parts)| {
             let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
             let parts = (0..).zip(parts).map(|(chunk, (name, arch, filled))| {
-                let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk, offset: 0, length: 4096 }) };
+                let key = match *arch {
+                    arch if arch == apart => "layers.0.mlp.experts.0.gate_and_up_proj.weight",
+                    arch if arch == from_a_gguf => "blk.0.ffn_gate_exps",
+                    _ => "w.weight",
+                };
+                let tensor = Tensor { key: key.into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk, offset: 0, length: 4096 }) };
                 let component = Component { name: (*name).into(), class: ClassRef::new("test", "1", "Weights"), tensors: filled.then_some(tensor).into_iter().collect(), ..Default::default() };
                 let groups = filled.then_some((0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })).into_iter().collect();
                 ComponentV2 { component, arch: (*arch).into(), groups, tensor_groups: filled.then_some(0).into_iter().collect() }
@@ -4717,7 +5023,7 @@ mod model_need_tests {
         let ask_of = |runs: &Arc<Runs>, release: &str, parts: &[&str]| {
             let components = parts.iter().map(|part| part.to_string()).collect();
             let chosen = stored::ModelChoice { release: release.into(), lane: "bf16".into(), model: "acme/chat".into(), components, ..local_choice("model", "", &[]) };
-            let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+            let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
             let said = json!({"messages": [{"role": "user", "content": "Hello"}]});
             prepare(runs, Spec { hub: Some(source), ..asked_of("write", said, &[chosen], (true, "")) })
         };
@@ -4728,6 +5034,11 @@ mod model_need_tests {
         assert!(refused.message.starts_with(says) && refused.message.ends_with(" instead"), "{}", refused.message);
         let store = runs.publisher.store();
         assert!(store.holds(&header) && !store.holds(&weights));
+        // A language model of a kind that this version doesn't know may run in a newer one.
+        for release in ["11.0", "12.0"] {
+            let refused = ask(release, &[]).unwrap_err().message;
+            assert!(refused.contains(" here. A newer Cozy may run it (`cozy update`). Take openuncensored/qwen4-"), "{refused}");
+        }
         ask("2.0", &[]).unwrap();
         ask("3.0", &[]).unwrap();
         // Only parts with weights count. Qwen4's chat takes whichever part it can load, unless the person names one; Qwen3's takes `model`.
@@ -4736,6 +5047,13 @@ mod model_need_tests {
         assert!(ask("6.0", &[]).unwrap_err().message.contains("can't run: none of its parts is of a kind that this version of Cozy can run here."));
         assert_eq!(ask("7.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
         assert_eq!(ask_of(&names_a_part, "5.0", &[]).unwrap_err().code, "model_arch_unsupported");
+        let experts = "can't run: its model's experts are stored in a way that this version of Cozy doesn't read. Install it again from its original files.";
+        for refused in [ask("8.0", &[]), ask("10.0", &[]), ask("9.0", &[]), ask("9.0", &["model"]), ask_of(&names_a_part, "9.0", &[])] {
+            let refused = refused.unwrap_err();
+            assert!(refused.code == "model_arch_unsupported" && refused.message.contains(experts), "{}", refused.message);
+        }
+        // Its other part runs, if a person names it: the loader takes the first one it knows.
+        ask("9.0", &["text_encoder"]).unwrap();
         ask_of(&names_a_part, "2.0", &[]).unwrap();
     }
 
@@ -4779,7 +5097,7 @@ mod model_need_tests {
             let runs = local_package(dir.path(), "_/qwen4");
             let store = runs.publisher.store();
             let ask = |choice: &stored::ModelChoice| {
-                let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+                let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
                 let spec = Spec { hub: Some(source), ..asked_of(function, input.clone(), std::slice::from_ref(choice), (true, "")) };
                 prepare(&runs, spec).map(drop).map_err(|refused| (refused.code, refused.message))
             };
@@ -4791,7 +5109,7 @@ mod model_need_tests {
             assert!(!store.holds(&weights));
             publish(Some(&now_tree));
             ask(&named).unwrap();
-            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
             let mut plans: Vec<Plan> = plans.iter().map(|plan| serde_json::from_slice(&plan.document).unwrap()).collect();
             let files = plans.iter().flat_map(|plan| &plan.slots).map(|slot| slot.binding.snapshot.to_string());
             assert_eq!(files.collect::<Vec<_>>(), [now.id()], "the answer kept from before isn't used");
@@ -4928,6 +5246,69 @@ mod model_need_tests {
         assert_eq!(refused(&[local_choice("base_model", "base", &["look"]), grain.clone()]).code, "model_choice_conflict");
         let both = local_choice("fl2va_segment.models.base_model", "base", &["grain", "look"]);
         assert!(refused(&[grain, both]).message.contains("LoRA local/look"));
+    }
+
+    /// Nobody can look up another edit's LoRA here: there's no Hub.
+    #[test]
+    fn an_h3_edit_asks_only_for_its_own_lora() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let shared = [("base_model", "base"), ("text_encoder", "other"), ("turbo_lora", "other")].map(|(slot, model)| local_choice(slot, model, &[]));
+        let kinds = ["character_swap", "head_swap", "style_transfer", "vfx_edit", "motion_transfer"];
+        let installation = runs.service.engine.installation("actor", "held").unwrap().unwrap();
+        let interface: Value = serde_json::from_slice(&installation.interface).unwrap();
+        let ahead = |input: Value, models: &[stored::ModelChoice]| {
+            let spec = asked_of("edit", input, models, (true, ""));
+            runs.needs("ahead", &installation, None, &runs.asker("ahead", &spec), ("edit", asked(&spec)), &wants_of(&interface, &spec), (&spec.models, ""), None, None, None)
+                .map_err(|refused| refused.message)
+        };
+        for edit in kinds {
+            let plan = prepared(&runs, "edit", json!({"edit": edit}), &[&shared[..], &[local_choice(edit, "other", &[])]].concat()).unwrap().0;
+            assert_eq!(plan.sources.iter().map(|source| source.parameter.as_str()).collect::<Vec<_>>(), [edit]);
+            // Nor does what's looked up before its package is installed: there it would wait for the others.
+            let models = [&shared[..], &[local_choice(edit, "other", &[])]].concat();
+            assert!(!ahead(json!({"edit": edit}), &models).unwrap().needed.is_empty());
+            // A warm run with no request is for any kind.
+            assert!(ahead(json!({}), &models).is_err());
+            // Its own is still asked for, by name, though every other one is here.
+            let others: Vec<_> = kinds.iter().filter(|other| **other != edit).map(|other| local_choice(other, "other", &[])).collect();
+            let refused = prepared(&runs, "edit", json!({"edit": edit}), &[&shared[..], &others].concat()).unwrap_err().message;
+            assert!(refused.contains(edit), "{edit}: {refused}");
+        }
+        // Without a word of the kind, that of `vfx_edit`.
+        let refused = prepared(&runs, "edit", json!({"seed": 1}), &shared).unwrap_err().message;
+        assert!(refused.contains("vfx_edit"), "{refused}");
+    }
+
+    /// The strength of an edit's own LoRA reaches the plan, and with it the executor and the memo: no run gets what another strength made.
+    #[test]
+    fn a_lora_in_a_slot_of_its_own_runs_at_the_strength_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let shared = ["base_model", "text_encoder", "turbo_lora"].map(|slot| local_choice(slot, if slot == "base_model" { "base" } else { "other" }, &[]));
+        // What's chosen for the other kinds of edit, a strength included, has no part in this one.
+        let beside = |strength: Option<&str>, others: &str| {
+            let slot = |slot: &str, strength: Option<&str>| stored::ModelChoice { strength: strength.map(Into::into), ..local_choice(slot, "other", &[]) };
+            let others = ["character_swap", "head_swap", "style_transfer", "motion_transfer"].map(|kind| slot(kind, Some(others)));
+            [&shared[..], &others, &[slot("vfx_edit", strength)]].concat()
+        };
+        let ask = |strength: Option<&str>| prepared(&runs, "edit", json!({"edit": "vfx_edit"}), &beside(strength, "0.3"));
+        let plans = || runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap().len();
+        let mut memos = BTreeSet::new();
+        for (asked, strength) in [(None, None), (Some("0.7"), Some(0.7)), (Some("0"), Some(0.0))] {
+            let plan = ask(asked).unwrap().0;
+            assert_eq!(plan.sources.iter().map(|source| (source.parameter.as_str(), source.strength)).collect::<Vec<_>>(), [("vfx_edit", strength)]);
+            let memo = call_memo::models(Some(&plan), &[]).to_string();
+            let made = plans();
+            prepare(&runs, asked_of("edit", json!({"edit": "vfx_edit"}), &beside(asked, "0.9"), (true, ""))).unwrap();
+            assert_eq!(plans(), made, "another kind's strength makes no other plan");
+            assert_eq!(memo.contains("strength"), strength.is_some(), "one that says nothing keeps its memo");
+            memos.insert(memo);
+        }
+        assert_eq!(memos.len(), 3);
+        for wrong in ["1e39", "1e-50", "strong"] {
+            assert!(ask(Some(wrong)).unwrap_err().message.contains(wrong));
+        }
     }
 
     #[test]
@@ -5671,6 +6052,9 @@ mod model_need_tests {
         };
 
         let root_a = accept_exec("alice", "req-a", "", "acme/parent-wf", &gen_parent, "orchestrate", "inst-parent");
+        // What's here serves the calls of its owner's run too, which nobody sends again with a sign-in (cr-798).
+        let owners = hub::Source { local: hub::Local::Signs, ..hub::Source::new("https://hub.example", None, None).unwrap() };
+        runs.contexts.lock().unwrap().get_mut(&service.engine.run_key(&root_a.id)).unwrap().hub = Some(owners.for_calls());
 
         // 1. `.wasm` parent calling another installed `.wasm` child succeeds via `Runs::child_spec`!
         let child_target = ChildTarget {
@@ -5688,6 +6072,7 @@ mod model_need_tests {
         );
         assert_eq!(spec.entrypoint, "apply");
         assert_eq!(spec.parent, root_a.id);
+        assert_eq!(spec.hub.unwrap().local, hub::Local::Serves);
         assert_eq!(spec.priority, api::machine::Priority::Interactive, "a call has its caller's priority");
 
         // 2. `.wasm` parent calling declared remote release resolves uniformly to `Source::Release` with pins!

@@ -220,11 +220,12 @@ pub(crate) fn failed(refusal: Refusal) -> io::Error {
     io::Error::other(failure)
 }
 
-/// A failure as `failed` words it: its code (a full disk, one that failed, else a failed fetch) and what it says.
+/// A failure as `failed` or `Fetch::missed` words it: its code (a full disk, one that failed, no connection, else a failed fetch) and
+/// what it says.
 pub(crate) fn code_of(failure: &str) -> (&'static str, &str) {
     let words = |code: &str| failure.strip_prefix(code).and_then(|rest| rest.strip_prefix(": "));
-    match ["machine_disk_full", "machine_disk_failed"].into_iter().find_map(|code| Some((code, words(code)?))) {
-        Some(disk) => disk,
+    match ["machine_disk_full", "machine_disk_failed", crate::published::NEEDS_CONNECTION, crate::reclaim::UNAGREED].into_iter().find_map(|code| Some((code, words(code)?))) {
+        Some(said) => said,
         None => ("model_fetch_failed", ["model_fetch_failed", "hub_credential_refused"].into_iter().find_map(words).unwrap_or(failure)),
     }
 }
@@ -235,13 +236,16 @@ pub(crate) fn code_of(failure: &str) -> (&'static str, &str) {
 pub(crate) enum Ready {
     Yes,
     Waiting(String),
-    Failed(String),
+    /// Why, and if it's that models have no room on the disk, the bytes that are still to come.
+    Failed(String, u64),
 }
 
 #[derive(Default)]
 struct Required {
     pending: usize,
     failure: Option<String>,
+    /// What was still to come as the disk had no room for it (`Fetch::missed`).
+    short: u64,
     /// Each required component's want, in `ahead`'s order.
     wants: Vec<RequiredWant>,
     /// What the machine had of its needs and what it fetches, as `ahead` reckoned it.
@@ -372,6 +376,7 @@ pub(crate) fn waits_of(waits: &BTreeMap<String, crate::activity::Waiting>, left:
         models: waits.keys().cloned().collect(),
         left,
         installs: vec![],
+        paused: Default::default(),
     })
 }
 
@@ -512,20 +517,15 @@ impl Fetch {
         self.hinted.lock().unwrap().clear();
     }
 
-    /// The bytes of `lined`'s needed objects absent here whose download is under way, each once: the store took each one's whole
-    /// length as it began (`Store::partial`), so the disk's free bytes have them already.
-    pub(crate) fn under_way(&self, lined: &Lined) -> u64 {
-        let mut seen = HashSet::new();
-        let mut bytes = 0;
-        for (_, part) in &lined.wants {
-            for (object, state) in part.absent.iter().zip(self.machine.fetching(&part.remote, &part.absent)) {
-                let taken = state.is_some_and(|state| !matches!(state.phase, tensorfs::fetch::Phase::Queued | tensorfs::fetch::Phase::Starting));
-                if taken && seen.insert(object.sha256.clone()) {
-                    bytes += object.length;
-                }
-            }
-        }
-        bytes
+    /// What of `lined`'s needs isn't here and no download under way brings: the store took each one's whole length as it began
+    /// (`Store::partial`).
+    pub(crate) fn coming(&self, lined: &Lined) -> crate::reclaim::Coming {
+        let begun = |state: Option<&tensorfs::fetch::Phase>| state.is_some_and(|phase| !matches!(phase, tensorfs::fetch::Phase::Queued | tensorfs::fetch::Phase::Starting));
+        let absent = lined.wants.iter().flat_map(|(_, part)| {
+            let states = self.machine.fetching(&part.remote, &part.absent);
+            part.absent.iter().zip(states).filter(|(_, state)| !begun(state.as_ref().map(|state| &state.phase))).map(|(object, _)| object).collect::<Vec<_>>()
+        });
+        crate::reclaim::Coming::of(self.machine.store(), absent)
     }
 
     /// Want what a call `needs` (cl-1102), before its executor reads it. What of `needed` isn't here (Y) comes next, in Runtime's
@@ -536,7 +536,7 @@ impl Fetch {
     /// chunks already on disk are read into the page cache in the same order meanwhile, for any other only its tables (`read_ahead`).
     /// Answers what the machine had and fetches (`Account`), and each extra held back, in words.
     pub(crate) fn ahead(
-        self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(u64) -> Result<(), String>,
+        self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(crate::reclaim::Coming) -> Result<(), String>,
         extras: Option<(&dyn Fn(u32) -> u64, u64)>,
     ) -> io::Result<(Account, Vec<String>)> {
         self.read_ahead(&needs.needed, cold);
@@ -558,7 +558,7 @@ impl Fetch {
         // Its checkpoints are held from `lined` on: making room never evicts its own. What of it a download under way has taken its
         // room for (its early fetch's, cl-966) isn't asked for again (cl-1256: counted twice, a call that fit failed mid-download).
         let account = lined.account;
-        room(account.needs.saturating_sub(self.under_way(&lined))).map_err(|why| refuse(why))?;
+        room(self.coming(&lined)).map_err(|why| refuse(why))?;
         let wanted: Vec<(u64, Lining)> = std::mem::take(&mut lined.wants).into_iter().filter(|(_, part)| !part.absent.is_empty()).collect();
         {
             let mut state = self.required.lock().unwrap();
@@ -569,7 +569,6 @@ impl Fetch {
                 label: part.label.clone(), remote: part.remote.clone(), objects: part.absent.clone(), rank: part.rank, settled: false,
             }).collect();
         }
-        let missing = account.needs;
         let mut kept = self.kept.lock().unwrap();
         for (rank, (order, part)) in wanted.into_iter().enumerate() {
             let weak = Arc::downgrade(self);
@@ -582,12 +581,7 @@ impl Fetch {
                         want.settled = true;
                     }
                     if let Err(error) = result {
-                        // A full disk says what fills it and the disk that would hold the call.
-                        let advice = match error.code == Code::CAPACITY_EXHAUSTED {
-                            true => crate::reclaim::advice(fetch.store().root(), missing),
-                            false => String::new(),
-                        };
-                        state.failure.get_or_insert_with(|| failed(error.clone()).to_string() + &advice);
+                        fetch.missed(&mut state, rank, error);
                     }
                 }
                 if let Some(engine) = wake.upgrade() { engine.notify_activity(); }
@@ -622,16 +616,44 @@ impl Fetch {
         crate::stage::start(self.store(), chunks, |_| varena::ledger::host::budget().cache(), live, false, |_| {});
     }
 
+    /// A part of its needs didn't come. A full disk says what fills it, and the disk that would hold the call. Where it's models that have no
+    /// room (`Store::partial_of_model`), as another run took what this one was judged by, it says what is still to come and the room there is,
+    /// as before any of it was wanted. On a person's own computer without a network it says which it lacks.
+    fn missed(&self, state: &mut Required, rank: usize, error: &Refusal) {
+        if state.failure.is_some() {
+            return;
+        }
+        let full = error.code == Code::CAPACITY_EXHAUSTED;
+        if let Some(want) = state.wants.get(rank).filter(|_| self.machine.own() && matches!(error.code, Code::HUB_UNREACHABLE | Code::TRANSFER_FAILED)) {
+            tracing::warn!("a model's download ends: its origin can't be reached");
+            state.failure = Some(format!("{}: {} isn't whole on this computer, and Cozy can't reach the Hub to download the rest. Connect to the internet, then run it again.",
+                crate::published::NEEDS_CONNECTION, want.label));
+            return;
+        }
+        state.failure = Some(match full && self.store().models_leave() > 0 {
+            true => {
+                let mut seen = HashSet::new();
+                let absent = state.wants.iter().flat_map(|want| &want.objects).filter(|object| !self.store().holds(object) && seen.insert(&object.sha256));
+                state.short = absent.map(|object| object.length).sum();
+                format!("machine_disk_full: {}", crate::reclaim::no_room(self.store(), state.short))
+            }
+            false => {
+                let advice = if full { crate::reclaim::advice(self.store(), state.account.needs) } else { String::new() };
+                failed(error.clone()).to_string() + &advice
+            }
+        });
+    }
+
     pub(crate) fn ready(&self) -> Ready {
         let failure = {
             let state = self.required.lock().unwrap();
             if state.pending == 0 && state.failure.is_none() {
                 return Ready::Yes;
             }
-            state.failure.clone()
+            state.failure.clone().map(|error| (error, state.short))
         };
         match failure {
-            Some(error) => Ready::Failed(error),
+            Some((error, short)) => Ready::Failed(error, short),
             None => Ready::Waiting(self.needs()),
         }
     }
@@ -715,7 +737,8 @@ impl Fetch {
             } else {
                 components
             };
-            if let Some(remote) = self.source(checkpoint.id(), grant_components)? {
+            // On a person's own computer nothing comes back by itself for what is only to be ready (cl-1762).
+            if let Some(remote) = self.source(checkpoint.id(), grant_components)?.filter(|_| self.store().models_leave() == 0) {
                 kept.push(self.machine.want(&remote, resolved.objects, priority::BEHIND).map_err(failed)?);
             }
             self.held.lock().unwrap().push(checkpoint);
@@ -782,6 +805,10 @@ impl Fetch {
                 .filter(|o| !counted.contains(&o.sha256) && new.insert(o.sha256.clone()))
                 .map(|o| o.length)
                 .sum();
+            // On a person's own computer nothing downloads that may not be read (cl-1762).
+            if guessed.is_some() && absent > 0 && self.store().models_leave() > 0 {
+                continue;
+            }
             if let Some(name) = guessed.filter(|_| taken + absent > free) {
                 lined.held_back.push(format!("{name} ({}) isn't downloaded ahead of time: only {} of disk is free beside what's needed first", gib(absent), gib(free.saturating_sub(taken))));
                 continue;
@@ -792,7 +819,7 @@ impl Fetch {
                 None => {
                     // What of its needs is here already, each object once.
                     let whole: u64 = (parts.iter().flat_map(|part| &part.objects)).filter(|o| all.insert(o.sha256.clone())).map(|o| o.length).sum();
-                    lined.account = Account { has: whole.saturating_sub(absent), needs: absent, extras: 0 };
+                    lined.account = Account { has: whole.saturating_sub(absent), needs: absent, ..Account::default() };
                     let new_holds: Vec<Arc<Hold>> = held
                         .iter()
                         .filter_map(|ck| storage::hold_checkpoint(self.store(), &ck.id().sha256).ok())
@@ -1237,7 +1264,7 @@ mod tests {
         {
             let mut state = fetch.required.lock().unwrap();
             state.pending = 1;
-            state.account = Account { has: 0, needs: moss_bytes, extras: 0 };
+            state.account = Account { needs: moss_bytes, ..Account::default() };
             state.band = priority::size_band(moss_bytes);
             state.wants.push(RequiredWant {
                 label: "moss text_encoder".into(),
@@ -1274,7 +1301,7 @@ mod tests {
         {
             let mut state = started_fetch.required.lock().unwrap();
             state.pending = 1;
-            state.account = Account { has: 0, needs: moss_bytes, extras: 0 };
+            state.account = Account { needs: moss_bytes, ..Account::default() };
             state.band = 4;
             state.wants.push(RequiredWant {
                 label: "child".into(),
@@ -1285,6 +1312,27 @@ mod tests {
             });
         }
         assert!(!started_fetch.promote_if_needed(Some(0), Duration::from_secs(120)));
+    }
+
+    /// Two runs each judged alone, and the disk then refuses one's download: it says what it still needs, for its run to wait for (cl-1762).
+    #[test]
+    fn a_download_the_disk_refuses_says_what_is_still_to_come() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::shared(tmp.path().join("store")).unwrap());
+        store.share_disk(1 << 60, Duration::MAX, |_| true);
+        let machine = Machine::new(store.clone(), None).unwrap();
+        let fetch = Fetch::new(machine, None, 101);
+        let object = |n: u8, length| ObjectRef { length, ..ObjectRef::of(&[n]) };
+        let (here, first, second) = (store.put_bytes(b"here").unwrap(), object(1, 2_000_000_000), object(2, 1_000_000_000));
+        let want = |objects: &[&ObjectRef]| RequiredWant {
+            label: "transformer".into(), remote: Remote { origin: Arc::new(DummyOrigin), trust: None }, objects: objects.iter().map(|o| (*o).clone()).collect(), rank: 0, settled: false,
+        };
+        let mut state = fetch.required.lock().unwrap();
+        (state.pending, state.wants) = (2, vec![want(&[&here, &first]), want(&[&first, &second])]);
+        fetch.missed(&mut state, 0, &Refusal { code: Code::CAPACITY_EXHAUSTED, detail: "admit".into() });
+        drop(state);
+        let Ready::Failed(why, 3_000_000_000) = fetch.ready() else { panic!("{:?}", fetch.ready()) };
+        assert!(why.starts_with("machine_disk_full: This needs 3 GB of models, and this computer has no more room."), "{why}");
     }
 
     #[test]

@@ -17,24 +17,20 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         flags: Flags,
     }
     let serve = <Serve as clap::Parser>::parse_from(args);
-    machine_with_flags(
-        serve.flags.lifetime(),
-        serve.flags.home.as_deref(),
-        serve.flags.allow_unpinned_kernels,
-    )
+    machine_with_flags(&serve.flags)
 }
 
 /// The machine's stable parent and supervised service. Exits the process on failure.
 pub fn machine(lifetime: Lifetime) -> ExitCode {
-    machine_with_flags(lifetime, None, false)
+    let flags = Flags {
+        rental: lifetime == Lifetime::Rental,
+        ..Flags::default()
+    };
+    machine_with_flags(&flags)
 }
 
-fn machine_with_flags(
-    lifetime: Lifetime,
-    explicit_home: Option<&std::path::Path>,
-    allow_unpinned_kernels: bool,
-) -> ExitCode {
-    if let Err(error) = run(lifetime, explicit_home, allow_unpinned_kernels) {
+fn machine_with_flags(flags: &Flags) -> ExitCode {
+    if let Err(error) = run(flags) {
         config::init_logs(None);
         tracing::error!("{error}");
         crate::machine::supervise::leave(1);
@@ -42,11 +38,10 @@ fn machine_with_flags(
     ExitCode::SUCCESS
 }
 
-fn run(
-    lifetime: Lifetime,
-    explicit_home: Option<&std::path::Path>,
-    allow_unpinned_kernels: bool,
-) -> io::Result<()> {
+fn run(flags: &Flags) -> io::Result<()> {
+    let lifetime = flags.lifetime();
+    let explicit_home = flags.home.as_deref();
+    let allow_unpinned_kernels = flags.allow_unpinned_kernels;
     use crate::machine::{identity, provider::ProviderSelf, ssh, supervise, update};
     // Sanitize the daemon environment before any thread starts (cl-1379): retired security env
     // vars fail loudly; on Unix, off-allowlist vars trigger one clean re-exec.
@@ -72,12 +67,17 @@ fn run(
         platform::process::reserve_handed()?;
     }
     let mut config = config::load(lifetime, explicit_home)?;
+    let (gpu_arbiter_socket, idle_vram_release_secs, idle_exit_secs) =
+        config::arbiter_flags(flags)?;
     validate_allow_unpinned_kernels(
         allow_unpinned_kernels,
         strassen_kernels::pins::allow_unpinned_kernels_build_allowed(),
         config.dev,
     )?;
     config.allow_unpinned_kernels = allow_unpinned_kernels;
+    config.gpu_arbiter_socket = gpu_arbiter_socket;
+    config.idle_vram_release_secs = idle_vram_release_secs;
+    config.idle_exit_secs = idle_exit_secs;
     config::init_logs(Some(&config.logs));
     for warning in pre_warnings.iter().chain(config.warnings.iter()) {
         tracing::warn!("{warning}");
@@ -94,7 +94,7 @@ fn run(
     // this re-executes the machine without the key in its environment, before any thread.
     if lifetime == Lifetime::Rental {
         grant.provider = ProviderSelf::take(
-            &grant.layout.root,
+            &grant.system_root,
             &config.provider,
             config.provider_api_origin.as_deref(),
         );
@@ -205,6 +205,7 @@ fn run_machine(
         grant,
         visible_devices,
         gpu_memory_limit,
+        models_budget,
         mode,
         display_pace,
         endpoint,
@@ -215,6 +216,9 @@ fn run_machine(
         vault_quota_bytes,
         encrypt_objects,
         allow_unpinned_kernels,
+        gpu_arbiter_socket,
+        idle_vram_release_secs,
+        idle_exit_secs,
         ..
     } = config;
     if allow_unpinned_kernels {
@@ -280,13 +284,14 @@ fn run_machine(
     }
     let zero_trace = !lifecycle.is_local();
     let (_owner_lock, store_writer, store) = own(&engine, &layout.store, zero_trace, holder.as_deref())?;
+    if lifecycle.is_local() { crate::reclaim::share(&store, models_budget); }
     if holder.is_some() {
         take_over_install_locks(&generations);
     }
     // The machine's one downloader, held for its life: it reads the datacenter volume before the
     // Hub and fills it. A variable naming no mount point (the volume was not delivered) is none.
     boot.at("cache");
-    let machine = Machine::new(store.clone(), layout.cache.as_deref())?;
+    let machine = Machine::with(store.clone(), layout.cache.as_deref(), lifecycle.is_local())?;
     boot.at("journal");
     // Before the sweep: earlier executor scopes are found where this machine's go.
     if mode == api::config::MachineMode::Shared {
@@ -373,7 +378,7 @@ fn run_machine(
     let (mut gpus, mut gpu_problems, opened) = receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
     // A driver below CUDA 13.0's floor serves no GPU; the machine stays for CPU work.
     if let Some(why) = gpus.first().and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version)) {
-        gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+        gpu_problems.push(why);
         gpus.clear();
     }
     gpu_problems.iter().for_each(|problem| tracing::error!("{problem}"));
@@ -398,7 +403,7 @@ fn run_machine(
         ::api::machine::Broken { code: code.into(), message }
     });
     if let Some(broken) = &broken {
-        lifecycle.broken(&broken.message);
+        lifecycle.broken(broken.clone());
     }
     updates.set_sidecar_context(
         grant.home.clone(),
@@ -462,11 +467,74 @@ fn run_machine(
             .map_err(io::Error::other)?
             .checked()?;
         let store = store.clone();
-        service.configure_pool(crate::gpu_service::Pool::new(
-            &engine.join("gpu"),
-            config,
-            store,
-        )?)?;
+        let pool = crate::gpu_service::Pool::new(&engine.join("gpu"), config, store)?;
+        // Attach the external GPU lease arbiter BEFORE `service.configure_pool` so no persisted
+        // queued GPU run can ever dispatch unleased on startup (`P0-2`).
+        if let Some(socket_path) = gpu_arbiter_socket.clone() {
+            let mut arbiter_cfg = crate::arbiter_client::ArbiterClientConfig::new(&socket_path);
+            arbiter_cfg.idle_vram_release =
+                idle_vram_release_secs.map(std::time::Duration::from_secs);
+            arbiter_cfg.idle_exit = idle_exit_secs.map(std::time::Duration::from_secs);
+            let (used, engine) = (lifecycle.clone(), service.engine.clone());
+            let unused_for: Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync> = Arc::new(move || {
+                let epoch = used.epoch();
+                let (working, ended_ms) = engine.jobs(used.ended_ms()).ok()?;
+                let working = working || crate::private_io::working(&engine.projects());
+                used.unused_for(crate::machine::lifecycle::Jobs { working, ended_ms }, epoch)
+            });
+            let park_service = service.clone();
+            let on_park_now: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |reason| {
+                tracing::info!(
+                    target: crate::config::MACHINE,
+                    reason,
+                    "clean park shutdown requested; draining engine state and exiting cleanly"
+                );
+                if reason == "idle_exit_timeout" {
+                    // Never abort live non-GPU CPU/install runs on idle-exit timeout (`P0-5`).
+                    // Returning `false` tells `ArbiterClient` to clear its park fence and wake
+                    // `NodeScheduler` for any queued GPU work (`P1-2`).
+                    match park_service.stop_unused() {
+                        Ok(true) => crate::machine::supervise::leave(0),
+                        Ok(false) => {
+                            tracing::info!(
+                                target: crate::config::MACHINE,
+                                "idle exit deferred: non-GPU work became active"
+                            );
+                            return false;
+                        }
+                        Err(error) => {
+                            tracing::warn!("idle exit stop failed ({error}); deferring exit");
+                            return false;
+                        }
+                    }
+                }
+                match park_service.stop() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = park_service.force_stop();
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "clean park stop reported error ({error}); forcing state flush"
+                        );
+                        let _ = park_service.force_stop();
+                    }
+                }
+                crate::machine::supervise::leave(0);
+            });
+            let client =
+                pool.attach_arbiter(arbiter_cfg, Some(on_park_now), Some(unused_for))?;
+            tracing::info!(
+                target: crate::config::MACHINE,
+                socket = %socket_path.display(),
+                server = %client.welcome().server_version,
+                heartbeat_ms = client.welcome().heartbeat_interval_ms,
+                idle_vram_release_secs = ?idle_vram_release_secs,
+                idle_exit_secs = ?idle_exit_secs,
+                "connected to external GPU lease arbiter"
+            );
+        }
+        service.configure_pool(pool)?;
         service.complete_store_reconciliation()?;
         if let Some(pool) = service.pool() {
             if !gpus.is_empty() && broken.is_none() {
@@ -484,9 +552,11 @@ fn run_machine(
                     pool.set_sidecar_healer(Arc::new(healer));
                 }
             }
-            let pool = Arc::downgrade(&pool);
+            let pool_weak = Arc::downgrade(&pool);
             updates.on_retire_native(Arc::new(move || {
-                pool.upgrade().map_or(Ok(()), |pool| pool.retire_native_executors())
+                pool_weak
+                    .upgrade()
+                    .map_or(Ok(()), |pool| pool.retire_native_executors())
             }));
         }
     }
@@ -516,6 +586,7 @@ fn run_machine(
                 engine,
                 move || released.release_idle(),
                 move || stopped.stop(),
+                gpu_arbiter_socket.is_none(),
                 // Kept up for its admitted peers and for a warm set member it holds, unless
                 // `cozy update` replaced its binary: it exits idle and Calcifer starts the new one.
                 move || {
@@ -895,7 +966,7 @@ pub(crate) fn reach(
 fn contain(engine: &std::path::Path) {
     use platform::contain;
     let contained = contain::contain(&contain::namespace(engine))
-        .and_then(|root| match contain::follow(varena::ledger::host::machine) {
+        .and_then(|root| match contain::follow(|facts| varena::ledger::host::machine(facts, 0)) {
             Some(Ok(budget)) => Ok((root, budget)),
             Some(Err(error)) => Err(format!("its limit was not written: {error}")),
             None => Err("not contained".into()),
@@ -1009,7 +1080,14 @@ mod tests {
 
         // Once the last writable store handle drops, takeover acquires real OS locks and excludes C.
         drop(store_a);
-        let (lock_b, writer_b, store_b) = own(&state_root, &store_root, false, Some("stuck pid 99")).unwrap();
+        // A process that another test starts just then holds its locks too, until it runs its own program.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (lock_b, writer_b, store_b) = loop {
+            match own(&state_root, &store_root, false, Some("stuck pid 99")) {
+                Err(why) if why.kind() == io::ErrorKind::AlreadyExists && std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(5)),
+                owned => break owned.unwrap(),
+            }
+        };
         let err_c = own(&state_root, &store_root, false, None).unwrap_err();
         assert_eq!(err_c.kind(), io::ErrorKind::AlreadyExists);
         drop((lock_b, writer_b, store_b));

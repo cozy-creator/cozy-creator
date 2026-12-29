@@ -31,7 +31,7 @@ async fn character_take_survives_source_edit_and_stale_patch() {
         walk.pending.insert(key.clone(), folder::Pending {
             kind:"image".into(), job:key.clone(), ask:plan.ask.id.clone(), asset:"Actor".into(),
             version:folder::Version { id:key.clone(), number:1, fields:Some(fields), ..Default::default() },
-            run:42, take:Some(Box::new(request)), words:None, target:folder::Target::default(), stopped:false,
+            run:42, take:Some(Box::new(request)), words:None, target:folder::Target::default(), stopped:false, box_id:String::new(),
         });
     }).unwrap();
     // The sources change while the job is running. The version must still land with what it saw.
@@ -112,7 +112,7 @@ async fn character_and_raw_cleanup_survive_delete_and_undo() {
         assert!(folder.written().unwrap().get(first).is_some());
         for (name,keep) in [(first,true),(last,false)] {
             assert!(delete(name).await.unwrap().status().is_success());
-            purge::purge(folder,super::now_ms()+purge::window_ms()+1,&[]).unwrap();
+            purge::purge(folder,super::now_ms()+purge::window_ms()+1).unwrap();
             let lock = folder.lock().unwrap();
             assert_eq!(lock.files.contains_key(&raw),keep);
             assert_eq!(kept_files(&Doc::load(folder).unwrap(),&lock).contains(&raw),keep);
@@ -221,6 +221,33 @@ async fn stage_character_with_looks(
         super::character::attach(written, "Actor", "winter", &v3)
     }).unwrap();
     (api, project, raw, ids, [face1, face2])
+}
+
+/// The page shows it under the take (cl-1827).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_function_says_of_a_characters_sheets_is_in_their_row() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, ..) = stage_character_with_looks(root.path(), true).await;
+    let run: api::calcifer::Run = serde_json::from_value(json!({
+        "id": "run-1", "number": 101, "name": "", "kind": "call", "target": "_/character/prepare", "hub": "", "machine": "rental", "status": "completed", "cancel_requested": false,
+        "output": [], "created_at_ms": 1, "adjustments": [
+            {"field": "photos", "kind": "warn", "reason": "The face is small.", "source": "handler"},
+            {"field": "steps", "kind": "clamp", "requested": "90", "applied": "50", "reason": "At most 50.", "source": "policy"}
+        ]
+    })).unwrap();
+    project.folder.update_lock(|lock| {
+        let said = super::said_by(&run).iter().map(|said| format!("Actor: {said}")).collect();
+        lock.asset_mut("Actor", "image").versions[0].warnings = said;
+    }).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let state: api::calcifer::project::State = reqwest::get(&at).await.unwrap().json().await.unwrap();
+    let actor = state.assets.iter().find(|asset| asset.name == "Actor").unwrap();
+    let said: Vec<_> = actor.prefixes.iter().map(|take| take.said.as_slice()).collect();
+    assert_eq!(said, [&["The face is small.".to_owned()][..], &[], &[], &[]]);
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -654,7 +681,7 @@ async fn character_unpinned_raw_rename_copy_and_purge_retention() {
     for name in ["Hero", hero_copy.as_str(), "TempPhoto"] {
         assert!(http.delete(format!("{at}/assets/{name}")).send().await.unwrap().status().is_success());
     }
-    purge::purge(folder, super::now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    purge::purge(folder, super::now_ms() + purge::window_ms() + 1).unwrap();
     {
         let lock = folder.lock().unwrap();
         let kept = kept_files(&Doc::load(folder).unwrap(), &lock);

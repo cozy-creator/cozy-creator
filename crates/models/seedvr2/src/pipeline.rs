@@ -4,21 +4,18 @@
 use rayon::prelude::*;
 use strassen::prelude::*;
 use strassen::toolkit::noise::Noise;
-use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas};
-use strassen_media::color::{ColorCorrection, correct_frame_chw_f32};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas_by_area};
+use strassen_media::color::{ColorCorrection, correct_frame_chw_f32_masked};
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, letterbox_rgb8, resize_lanczos3_rgb8};
 use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
+use strassen_model::media_err;
 
 use crate::config::SeedVr2Config;
 use crate::dit::{
     DitStaticState, dit_denoise_latent, dit_precompute_static, timestep_transform_latent_noise,
 };
 use crate::vae::{vae_decode_video, vae_encode_video};
-
-fn media_err(err: strassen_media::MediaError) -> AuthorError {
-    AuthorError::Strassen(strassen::Error::Config(err.to_string()))
-}
 
 /// Restoration options for one window (`restore_window`).
 #[derive(Debug, Clone, Copy)]
@@ -41,7 +38,7 @@ impl Default for RestoreOptions {
 }
 
 /// Restore one temporal window of RGB8 frames at `(width, height)` via SeedVR2 7B:
-/// temporal mirror extend to `4n+1`, Lanczos3 resize + black-border pad to multiple of 16,
+/// temporal mirror extend to `4n+1`, Lanczos3 resize + edge-replicate pad to multiple of 16,
 /// causal FP16 VAE encode, 1-step BF16 NaDiT denoise, causal FP16 VAE decode, crop, and
 /// colour correction against the resized source frames.
 #[allow(clippy::too_many_arguments)]
@@ -54,6 +51,34 @@ pub async fn restore_window<'r>(
     height: usize,
     options: RestoreOptions,
     dit_dtype: DType,
+) -> AuthorResult<Vec<RgbImage>> {
+    restore_window_with_alpha_mask(
+        req,
+        cfg,
+        static_state,
+        frames,
+        width,
+        height,
+        options,
+        dit_dtype,
+        None,
+    )
+    .await
+}
+
+/// Same as [`restore_window`], additionally accepting an optional target-resolution `alpha_mask`
+/// (`[width * height]` `u8`) so colour-correction statistics are computed over `alpha > 0` pixels only.
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_window_with_alpha_mask<'r>(
+    req: &mut Request<'r>,
+    cfg: &SeedVr2Config,
+    static_state: &DitStaticState<'r>,
+    frames: &[RgbImage],
+    width: usize,
+    height: usize,
+    options: RestoreOptions,
+    dit_dtype: DType,
+    alpha_mask: Option<&[u8]>,
 ) -> AuthorResult<Vec<RgbImage>> {
     req.check_cancelled()?;
     if frames.is_empty() {
@@ -71,9 +96,9 @@ pub async fn restore_window<'r>(
     let left = (canvas_w - width) / 2;
     let top = (canvas_h - height) / 2;
 
-    // Lanczos3 resize each frame to `(width, height)` + centered black-border pad to `(canvas_w, canvas_h)`.
+    // Lanczos3 resize each frame to `(width, height)` + centered edge-replicate pad to `(canvas_w, canvas_h)`.
     let mut resized_src_rgb: Vec<Vec<u8>> = Vec::with_capacity(t);
-    let mut pixels_cthw = vec![-1.0_f32; 3 * t * canvas_h * canvas_w];
+    let mut pixels_cthw = vec![0.0_f32; 3 * t * canvas_h * canvas_w];
     for (ti, f) in padded_frames.iter().enumerate() {
         req.check_cancelled()?;
         let resized = if f.width == width && f.height == height {
@@ -89,12 +114,12 @@ pub async fn restore_window<'r>(
             )
             .map_err(media_err)?
         };
-        for y in 0..height {
-            let cy = top + y;
-            let src_row = y * width * 3;
-            for x in 0..width {
-                let cx = left + x;
-                let s = src_row + x * 3;
+        for cy in 0..canvas_h {
+            let sy = cy.saturating_sub(top).min(height - 1);
+            let src_row = sy * width * 3;
+            for cx in 0..canvas_w {
+                let sx = cx.saturating_sub(left).min(width - 1);
+                let s = src_row + sx * 3;
                 let r = f32::from(resized[s]) / 127.5 - 1.0;
                 let g = f32::from(resized[s + 1]) / 127.5 - 1.0;
                 let b = f32::from(resized[s + 2]) / 127.5 - 1.0;
@@ -168,6 +193,7 @@ pub async fn restore_window<'r>(
         width,
         height,
         options.color_correction,
+        alpha_mask,
     )
 }
 
@@ -181,8 +207,8 @@ pub(crate) struct Decoded<'a> {
     pub top: usize,
 }
 
-/// Crops each decoded frame, matches its colors to its source and quantizes it to RGB8 (truncating toward zero like `torchvision`'s
-/// `to(torch.uint8)`). The processor does it, which gives no signs of its own, so each frame is counted (cr-607).
+/// Crops each decoded frame, matches its colors to its source (optionally restricting statistics
+/// to `alpha_mask > 0` pixels), and rounds it cleanly to RGB8. Each frame is counted (cr-607).
 pub(crate) fn match_colors(
     req: &mut Request<'_>,
     decoded: &Decoded<'_>,
@@ -190,6 +216,7 @@ pub(crate) fn match_colors(
     width: usize,
     height: usize,
     method: ColorCorrection,
+    alpha_mask: Option<&[u8]>,
 ) -> AuthorResult<Vec<RgbImage>> {
     let hw = width * height;
     let mut out_frames = Vec::with_capacity(sources.len());
@@ -211,12 +238,13 @@ pub(crate) fn match_colors(
                     src[x] = f32::from(src_rgb[(y * width + x) * 3 + ch]) / 127.5 - 1.0;
                 }
             });
-        let corrected = correct_frame_chw_f32(&res_chw, &src_chw, height, width, method);
+        let corrected =
+            correct_frame_chw_f32_masked(&res_chw, &src_chw, height, width, method, alpha_mask);
         let mut data = vec![0u8; hw * 3];
         data.par_chunks_mut(width * 3).enumerate().for_each(|(y, out)| {
             for (k, px) in out.iter_mut().enumerate() {
                 let v = corrected[(k % 3) * hw + y * width + k / 3];
-                *px = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0) as u8;
+                *px = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         });
         out_frames.push(RgbImage { width, height, data });
@@ -251,14 +279,8 @@ where
     }
     let src_w = frames[0].width;
     let src_h = frames[0].height;
-    let ((fit_w, fit_h), (canvas_w, canvas_h)) = fit_video_canvas(
-        src_w,
-        src_h,
-        resolution,
-        aspect_ratio,
-        CanvasOrientation::FixedLandscape,
-    )
-    .map_err(media_err)?;
+    let ((fit_w, fit_h), (canvas_w, canvas_h)) =
+        fit_video_canvas_by_area(src_w, src_h, resolution, aspect_ratio).map_err(media_err)?;
 
     let mut warnings = Vec::new();
     let mut size = batch_size.unwrap_or(usize::MAX);

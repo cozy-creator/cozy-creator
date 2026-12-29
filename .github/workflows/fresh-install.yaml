@@ -1,0 +1,47 @@
+name: fresh-install
+# A step before a release, never in a PR (cl-1849): the candidate installed as a stranger does it, by its own installer, on computers without
+# a Cozy: it starts, its page draws, signing in works at a stand-in Hub, and what the README says removes it (scripts/fresh-install.sh).
+#   gh workflow run fresh-install.yaml -f tag=v0.1.0        a candidate, or what's Latest
+#   gh workflow run fresh-install.yaml -f run=<run id>      a dry run of cozy-publish.yaml, from its artifacts
+on:
+  workflow_dispatch:
+    inputs:
+      tag: {description: The release's tag, type: string, default: ""}
+      run: {description: "Instead: a cozy-publish.yaml run's id", type: string, default: ""}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  fresh:
+    strategy:
+      fail-fast: false
+      matrix: {os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest, windows-11-arm]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: {persist-credentials: false}
+      - if: inputs.run != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: {pattern: artifacts-*, path: release, merge-multiple: true, run-id: "${{ inputs.run }}", github-token: "${{ github.token }}"}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: {node-version: 24}
+      - uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
+        with: {package-json-file: web/app/package.json, install: false}
+      - shell: bash
+        run: |
+          pnpm --dir web/journeys install --frozen-lockfile
+          pnpm --dir web/journeys exec playwright install chromium $([ "$RUNNER_OS" != Linux ] || echo --with-deps)
+      - shell: bash
+        env:
+          OUT: ${{ github.workspace }}/seen
+          TAG: ${{ inputs.tag }}
+        run: |
+          release=$PWD/release
+          [ -z "$TAG" ] || release=https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG
+          bash scripts/fresh-install.sh "$release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with: {name: "seen-${{ matrix.os }}", path: seen, retention-days: 14, if-no-files-found: ignore}

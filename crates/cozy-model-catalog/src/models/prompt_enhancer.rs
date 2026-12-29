@@ -6,7 +6,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::Value;
 
-use crate::shared::RETIRED_INSTRUCTIONS;
+use crate::shared::{OPT_FLOAT_TYPE_JSON, RETIRED_INSTRUCTIONS};
 
 /// Ordered media item schema matching `api::canonical_prompt::CanonicalMedia`.
 pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"name":"slot","type":"int","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"","name":"label","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"}]}}"#;
@@ -55,6 +55,13 @@ pub struct EnhanceInput {
     pub negative_prompt: Option<String>,
     /// Optional video-plate edit mode when editing a video plate.
     pub edit_mode: Option<String>,
+    /// Optional target clip duration in seconds (e.g. `5.0`, `10.0`, `15.0`) so video rewriters pace actions and dialogue cleanly.
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
+    pub duration_s: Option<f64>,
+    /// Optional target audio-synthesis flag (`true` = synthesize synchronized audio, `false` = do not synthesize audio).
+    pub generate_audio: Option<bool>,
+    /// Optional source-audio conditioning flag (`true` = condition on source video or `<Audio N>` audio, `false` = ignore source audio).
+    pub hear_source_audio: Option<bool>,
     /// Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`).
     pub checkpoint: Option<String>,
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
@@ -63,13 +70,15 @@ pub struct EnhanceInput {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[cozy(default, max_length = 32)]
     pub inferable_params: Vec<Value>,
+    /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
+    pub seed: Option<u64>,
 }
 
 /// The times one shot's segments cover, in seconds of the whole shot.
 pub const DIVIDE_SEGMENTS_TYPE_JSON: &str = r#"{"list":{"fields":[{"name":"start_s","type":"float"},{"name":"end_s","type":"float"}]}}"#;
 
 /// Typed JSON output schema for `_/prompt-enhancer/divide`.
-pub const DIVIDE_RESULT_JSON: &str = r#"{"fields":[{"name":"same","type":{"fields":[{"name":"look","type":"str"},{"name":"people","type":{"list":"str"}},{"name":"place","type":"str"},{"name":"light","type":"str"},{"name":"camera","type":"str"},{"name":"sound","type":"str"},{"name":"music","type":"str"}]}},{"name":"segments","type":{"list":{"fields":[{"name":"happens","type":"str"},{"name":"ends","type":"str"}]}}},{"name":"warnings","type":{"list":"str"}}]}"#;
+pub const DIVIDE_RESULT_JSON: &str = r#"{"fields":[{"name":"same","type":{"fields":[{"name":"look","type":"str"},{"name":"people","type":{"list":"str"}},{"name":"place","type":"str"},{"name":"light","type":"str"},{"name":"camera","type":"str"},{"name":"sound","type":"str"},{"name":"music","type":"str"}]}},{"name":"segments","type":{"list":{"fields":[{"name":"happens","type":"str"},{"name":"ends","type":"str"},{"name":"in_picture","type":{"list":"str"}},{"name":"place_in_picture","type":"bool"}]}}},{"name":"warnings","type":{"list":"str"}}]}"#;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -95,7 +104,7 @@ const ENHANCE_CALLS: &[CallSpec] = &[
         package: "qwen4",
         function: "ask",
         accelerator: Some(true),
-        needs: None,
+        needs: Some("request.mode != \"official\""),
         gpus: &[],
         models: &[],
     },
@@ -103,7 +112,7 @@ const ENHANCE_CALLS: &[CallSpec] = &[
         package: "qwen3.5",
         function: "ask",
         accelerator: Some(true),
-        needs: None,
+        needs: Some("request.mode == \"official\""),
         gpus: &[],
         models: &[],
     },
@@ -146,7 +155,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     id: "_/prompt-enhancer",
     aliases: &[],
     title: "Prompt Enhancer",
-    summary: "Weightless composable prompt enhancer calling Qwen-4 or a target model's official upsampler with 1024 px image capping and strict output validation",
+    summary: "Turns a few words into the full description that a picture or video model works best with, and divides a long shot into parts",
     runtime: RuntimeKind::Strassen,
     family: "prompt-enhancer",
     application: "prompt_enhancer:app",
@@ -161,3 +170,43 @@ pub const SPEC: ModelSpec = ModelSpec {
     capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY
         .with_backends(cozy_plugin_spec::BACKENDS_ALL),
 };
+
+#[cfg(test)]
+mod tests {
+    use cozy_plugin_spec::ModelInputs as _;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn enhance_input_parses_and_validates_duration_and_audio_flags() {
+        let parsed = EnhanceInput::from_wire_value(json!({
+            "prompt": "A woman walks down a rainy street.",
+            "target_model": "minimax-h3/generate",
+            "duration_s": 15.0,
+            "generate_audio": true,
+            "hear_source_audio": false
+        }))
+        .expect("parse EnhanceInput with duration_s and audio flags");
+        assert_eq!(parsed.duration_s, Some(15.0));
+        assert_eq!(parsed.generate_audio, Some(true));
+        assert_eq!(parsed.hear_source_audio, Some(false));
+
+        let omitted = EnhanceInput::from_wire_value(json!({
+            "prompt": "A red fox in snow."
+        }))
+        .expect("parse EnhanceInput without optional video fields");
+        assert_eq!(omitted.duration_s, None);
+        assert_eq!(omitted.generate_audio, None);
+        assert_eq!(omitted.hear_source_audio, None);
+
+        assert!(
+            EnhanceInput::from_wire_value(json!({
+                "prompt": "Bad duration",
+                "duration_s": 0.0
+            }))
+            .is_err(),
+            "non-positive duration_s must be rejected"
+        );
+    }
+}

@@ -16,29 +16,26 @@ default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / NCCL Ulysses / varena VMM GPU execution.
 cuda = [
     "strassen/cuda",
-    "strassen-components/cuda",
     "strassen-model/cuda",
     "qwen-lm/cuda",
 ]
 
 [dependencies]
-base64.workspace = true
 cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
-rayon = "1.12.0"
 strassen = { path = "../../strassen" }
-strassen-components.workspace = true
 qwen-lm = { path = "../qwen-lm" }
 strassen-media.workspace = true
 strassen-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+strassen = { path = "../../strassen", features = ["test-hooks"] }
+tempfile.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]

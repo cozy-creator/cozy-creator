@@ -116,6 +116,9 @@ fn human(ctx: &Context, list: &MachineList, out: &mut impl Write) -> io::Result<
     if let Some(note) = super::local_note() {
         writeln!(out, "{note}")?;
     }
+    for note in live().filter_map(unconfirmed) {
+        writeln!(out, "{note}")?;
+    }
     for note in live().filter_map(closing) {
         writeln!(out, "{note}")?;
     }
@@ -352,6 +355,9 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
             "it did not answer just now ({why}); its facts are from its last report"
         ));
     }
+    for (key, value) in m.operations.iter().map(operation_line) {
+        record = record.field(&key, value);
+    }
     match &m.status {
         Some(status) => {
             // What makes its runs slow now, red (cl-913).
@@ -445,8 +451,8 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
     if let Some(note) = end_failed(m) {
         record = record.note(note);
     }
-    if let Some(why) = m.end_unconfirmed.as_deref().filter(|_| m.state == MachineState::Ending) {
-        record = record.note(format!("{} is not confirmed gone: {why}", m.called()));
+    if let Some(note) = unconfirmed(m) {
+        record = record.note(note);
     }
     record
 }
@@ -481,13 +487,15 @@ pub(crate) fn operation_line(operation: &Operation) -> (String, String) {
         false => operation.names.clone(),
     };
     let jobs = |n: u32| format!("{n} job{}", if n == 1 { "" } else { "s" });
-    cells.push(match (runs.is_empty(), operation.unnamed) {
-        (true, others) => format!("for {}", jobs(others)),
-        (false, 0) => format!("for {}", runs.join(", ")),
-        (false, others) => format!("for {} and {} more", runs.join(", "), jobs(others)),
+    cells.extend(match (runs.is_empty(), operation.unnamed) {
+        // What Calcifer does for no run.
+        (true, 0) => None,
+        (true, others) => Some(format!("for {}", jobs(others))),
+        (false, 0) => Some(format!("for {}", runs.join(", "))),
+        (false, others) => Some(format!("for {} and {} more", runs.join(", "), jobs(others))),
     });
     // The Hub's own package without its `_/`, as a run's target is said.
-    (format!("{} {}", operation.kind, operation.subject.strip_prefix("_/").unwrap_or(&operation.subject)), cells.join(" · "))
+    (format!("{} {}", operation.kind, operation.subject.strip_prefix("_/").unwrap_or(&operation.subject)).trim_end().to_owned(), cells.join(" · "))
 }
 
 /// A run the machine holds: its state there, target, stage and why it waits. One whose record
@@ -579,7 +587,7 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
         fields.push(("commit".into(), status.node.commit.clone()));
     }
     if status.gpus.is_empty() {
-        fields.push(("gpus".into(), "none: runs use the CPU".into()));
+        fields.push(("gpus".into(), "none that Cozy can use".into()));
     }
     for gpu in &status.gpus {
         let mut cell = format!("{} · {} GiB", gpu.name, gpu.memory_bytes >> 30);
@@ -632,7 +640,10 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
                     !(strassen && matches!(*kind, "package environments" | "Runtime"))
                 })
                 .chain([("other", other)])
-                .map(|(kind, bytes)| format!("{kind} {}", crate::output::bytes(bytes)))
+                .map(|(kind, bytes)| match status.disk_budget_bytes {
+                    most if most > 0 && kind == "models" => format!("{kind} {} of the {} they may take", crate::output::bytes(bytes), ::api::room::bytes(most)),
+                    _ => format!("{kind} {}", crate::output::bytes(bytes)),
+                })
                 .collect();
             fields.push(("disk use".into(), parts.join(" · ")));
         }
@@ -843,11 +854,21 @@ fn end_failed(m: &Machine) -> Option<String> {
     Some(format!("{} was not shut down{billing}: {why}. `cozy machine end {}` asks again.", m.called(), m.handle()))
 }
 
+/// A rental whose end is asked and that its Hub hasn't confirmed gone (cl-1889): it still bills.
+pub(crate) fn unconfirmed(m: &Machine) -> Option<String> {
+    if m.kind != MachineKind::Rental || m.state != MachineState::Ending {
+        return None;
+    }
+    let why = m.end_unconfirmed.as_deref().map(|why| format!(" {why}")).unwrap_or_default();
+    Some(format!("Shutting down {}. It bills until {} confirms that it's gone.{why}", m.called(), m.hub))
+}
+
 /// Why nothing runs on it, and what becomes of it (cl-977).
 pub(crate) fn broken(m: &Machine) -> Option<String> {
     let broken = m.broken.as_ref().filter(|_| m.state != MachineState::Ended)?;
     let then = match m.kind {
         MachineKind::Rental if m.status.as_ref().is_some_and(|s| s.node.phase == api::calcifer::NodePhase::Releasing) => "it is releasing itself",
+        MachineKind::Rental if broken.code == "key_lost" => "nothing can be sent to it any more, and it costs money until you end it",
         MachineKind::Rental if broken.code == "silent_after_update" => "it takes no new work; its Hub releases it if it stays silent",
         MachineKind::Rental => "it releases itself once nothing runs there",
         _ => "it takes no work, stops after 2 idle minutes, and its next use starts it and checks again",
@@ -932,6 +953,24 @@ mod tests {
             let mut full_device = &mut [][..];
             assert_eq!(print(&ctx, &list, &mut full_device).unwrap_err().code, "stdout_write");
         }
+    }
+
+    /// Who asked for a rental's end reads that it still bills until the Hub confirms it, in the list and on the machine (cl-1889).
+    #[test]
+    fn an_ending_rental_says_that_it_still_bills() {
+        let (ctx, mut list) = (test_ctx(), listing());
+        let said = "Shutting down test-machine. It bills until https://tensorhub.com confirms that it's gone.";
+        let printed = |list: &MachineList| {
+            let mut bytes = Vec::new();
+            print(&ctx, list, &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(!printed(&list).contains(said));
+        list.machines[0].state = MachineState::Ending;
+        assert!(printed(&list).contains(said), "{}", printed(&list));
+        assert_eq!(unconfirmed(&list.machines[0]).as_deref(), Some(said));
+        list.machines[0].kind = MachineKind::Local;
+        assert_eq!(unconfirmed(&list.machines[0]), None);
     }
 
     #[test]

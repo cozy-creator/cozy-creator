@@ -411,7 +411,10 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
         output::say(ctx, &format!("ended the project's runs {} before locking", runs.join(", ")));
     }
     show(ctx, &changed.vault);
-    if request.action == "encrypt" && changed.unfinished.is_none() { output::say(ctx, "The unencrypted project was removed."); }
+    if request.action == "encrypt" && changed.unfinished.is_none() {
+        output::say(ctx, "The unencrypted project was removed. Special tools can still read it until the disk reuses its space.");
+        output::say(ctx, "If it was open in a normal browser window, clear that browser's cache and its data for Cozy too.");
+    }
     for line in keys_changed(&request.action, &changed.stale_copies) { output::say(ctx, &line); }
     if changed.recovery_secret.is_some_and(|secret| !show_recovery(ctx, &secret)) { return Err(recovery_unshown()); }
     client.vault_read(&operation).await;
@@ -896,6 +899,7 @@ mod tests {
             holding: String::new(),
             held_by: String::new(),
             kept: vec![],
+            joined: vec![],
         };
         assert!(super::is_unlockable(&status(true, "locked")));
         assert!(super::is_unlockable(&status(true, "locking")));

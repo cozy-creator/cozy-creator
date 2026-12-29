@@ -12,11 +12,14 @@ use std::collections::BTreeMap;
 
 use api::{
     calcifer::{EtaBasis, Progress},
-    machine::{Basis, InputFile, JobSize, RunSpec, TimedRun},
+    machine::{Basis, InputFile, JobSize, Outcome, RunSpec, TimedRun},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+/// The size variable a function's step takes in proportion to, where it declares one (`EstimateSpec::size`): attention over a picture's
+/// tokens takes the square of them, so three times the pixels can take seven times as long.
+const WORK: &str = "work";
 /// How many of the newest runs like it a prior stands on.
 const RECENT: usize = 5;
 /// A run within this share of another's megapixels is its size.
@@ -76,17 +79,9 @@ struct Measured {
     #[serde(default)]
     attribution: Attribution,
     #[serde(default)]
-    execution: Execution,
-    #[serde(default)]
     size: JobSize,
     #[serde(default)]
     memory_limit_bytes: u64,
-}
-
-#[derive(Deserialize, Default)]
-struct Execution {
-    #[serde(default)]
-    degree: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -117,15 +112,16 @@ struct Track {
 }
 
 impl Took {
-    /// A completed run's phases from its executor's `measurements` (JSON), its machine's start (ms) and its execution's time; none
-    /// without them.
-    pub(crate) fn of(machine: &str, gpu: &str, started_at_ms: i64, execution_ms: u64, measurements: &str, megapixels: Option<f64>) -> Option<Self> {
-        if started_at_ms <= 0 || execution_ms == 0 {
+    /// A completed run's phases, by its machine's start (ms) and how it ended there. One that waited for its calls has none, as they
+    /// hold the waits: it's timed as a whole, without them (cl-1822). So is a `.wasm` package's, which has no `measurements`.
+    pub(crate) fn of(machine: &str, started_at_ms: i64, outcome: &Outcome, megapixels: Option<f64>) -> Option<Self> {
+        let own_ms = outcome.execution_ms.saturating_sub(outcome.waited_ms);
+        if started_at_ms <= 0 || own_ms == 0 {
             return None;
         }
-        let measured: Measured = serde_json::from_str(measurements).ok()?;
-        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + execution_ms as f64);
-        let attribution = measured.attribution;
+        let measured: Measured = outcome.measurements.as_ref().map_or(Ok(Measured::default()), |own| serde_json::from_str(own.get())).ok()?;
+        let (started, end) = (started_at_ms as f64, started_at_ms as f64 + own_ms as f64);
+        let attribution = if outcome.waited_ms == 0 { measured.attribution } else { Attribution::default() };
         let mut spans: Vec<(&String, &Span)> = attribution.stages.iter().filter(|(name, _)| !name.starts_with("host · ")).collect();
         spans.sort_by(|a, b| a.1.started_unix_ms.total_cmp(&b.1.started_unix_ms));
         let stages: Vec<StageTook> = spans
@@ -138,9 +134,9 @@ impl Took {
         };
         Some(Took {
             machine: machine.into(),
-            gpu: gpu.into(),
+            gpu: outcome.gpu.clone(),
             megapixels,
-            width: measured.execution.degree.max(1),
+            width: crate::store::outcome_gpu_width(outcome).unwrap_or(1),
             lead_ms,
             stages,
             tail_ms,
@@ -152,6 +148,13 @@ impl Took {
 
     pub(crate) fn total_ms(&self) -> f64 {
         self.lead_ms + self.stages.iter().map(|stage| stage.ms).sum::<f64>() + self.tail_ms
+    }
+
+    /// Its `work` in place of its megapixels, for a run whose own is known; none where its function declared none, or where it's timed as
+    /// a whole, of which nothing scales.
+    pub(crate) fn by_work(self) -> Option<Self> {
+        let work = work(&self.size).filter(|_| !self.stages.is_empty())?;
+        Some(Took { megapixels: Some(work), ..self })
     }
 
     /// As it would have been at `megapixels`: its steps and what follows them scale with the picture, what comes before doesn't.
@@ -172,6 +175,11 @@ impl Took {
         scaled.megapixels = Some(want);
         (scaled, true)
     }
+}
+
+/// What a step of a run of `size` takes, where its function says.
+pub(crate) fn work(size: &JobSize) -> Option<f64> {
+    size.get(WORK).filter(|work| *work > 0.0)
 }
 
 /// What a run is asked.
@@ -295,7 +303,9 @@ impl Prior {
         };
         let chosen: Vec<(Took, bool)> = if sized.is_empty() { like.iter().map(|took| took.at(megapixels)).collect() } else { sized.iter().map(|took| ((*took).clone(), false)).collect() };
         let scaled = chosen.iter().any(|(_, scaled)| *scaled);
-        let tooks: Vec<&Took> = chosen.iter().map(|(took, _)| took).collect();
+        // Those timed as the newest is, by phases or as a whole: a whole run is all lead, and beside it the lead of another says nothing.
+        let whole = chosen[0].0.stages.is_empty();
+        let tooks: Vec<&Took> = chosen.iter().map(|(took, _)| took).filter(|took| took.stages.is_empty() == whole).collect();
         let of = |pick: &dyn Fn(&Took) -> Option<f64>| median(&tooks.iter().filter_map(|took| pick(took)).collect::<Vec<_>>());
         let newest = tooks[0];
         let stages = newest
@@ -383,11 +393,12 @@ pub(crate) fn like(history: &[Took], machine: &str, gpu: &str) -> Option<(Vec<Ti
 
 /// What a run's machine quoted as it was sent (cl-816), on this computer's clock: when it would start and finish, and what that
 /// stands on. Either unknown where nothing measured times it there.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Quoted {
     pub start_at: Option<f64>,
     pub finish_at: Option<f64>,
     pub basis: Basis,
+    pub size: JobSize,
 }
 
 /// An estimate of what a run has left.
@@ -439,6 +450,8 @@ pub(crate) struct Clock {
     fetching_ms: Option<f64>,
     /// It waits for GPUs another run or its machine's own work holds, and its machine can't say for how long (cl-1247).
     gpus_untimed: bool,
+    /// Others have its GPUs until its next report, for as long as they take (cl-1707).
+    paused: bool,
     /// What was last shown, and when.
     shown: Option<(f64, f64)>,
     /// How far this computer's clock is ahead of its machine's, as the least lag of a report seen.
@@ -452,6 +465,8 @@ pub(crate) struct Clock {
     /// Bytes it moves now at a known rate, its own stage's or a segment's in it (`… / loading model`), on its machine's clock: when, and
     /// what they had left then. Its time left is at least that.
     moving: Option<(f64, f64)>,
+    /// Since when it only waits for its calls' downloads (`Progress::waiting_on`), on its machine's clock: nothing of its own time passes.
+    waits_since: Option<f64>,
 }
 
 impl Clock {
@@ -481,13 +496,19 @@ impl Clock {
             .map(|rate| (at, (progress.bytes_total - progress.bytes_done) as f64 / rate * 1000.0));
     }
 
-    /// It waits on downloads with `ms` left at `at`, on its machine's clock (cl-1205): its time left is at least theirs, as bytes it
-    /// moved itself were, and before it starts that is what it waits for.
-    pub(crate) fn waits(&mut self, at: f64, ms: f64) {
-        self.moving = Some((at, ms));
+    /// It waits on downloads with `ms` left `here`, on this computer's clock (cl-1205); none: nobody knows. That comes before all it has
+    /// left itself.
+    pub(crate) fn waits(&mut self, here: f64, ms: Option<f64>) {
+        self.moving = ms.map(|ms| (here - self.ahead.unwrap_or(0.0), ms));
         if self.started.is_none() {
-            self.fetching_ms = Some(ms);
+            self.fetching_ms = ms.or(self.fetching_ms);
         }
+    }
+
+    /// It stood still for `ms`, and goes on from where it was.
+    fn stood(&mut self, ms: f64) {
+        let since = [self.started.as_mut(), self.stage.as_mut().map(|(_, _, since)| since), self.steps.as_mut().map(|steps| &mut steps.last_at), self.parts.as_mut().map(|parts| &mut parts.since)];
+        since.into_iter().flatten().for_each(|since| *since += ms);
     }
 
     /// It waits for GPUs, `timed` when its machine can say for how long (cl-1247). Nothing of it moves, so while it can't, its time
@@ -501,9 +522,14 @@ impl Clock {
         self.gpus_untimed = false;
     }
 
-    /// Whether its time left isn't known only because it waits for GPUs its machine can't time.
-    pub(crate) fn gpus_unknown(&self) -> bool {
-        self.gpus_untimed
+    /// Whether its time left isn't known only because it waits for GPUs its machine can't time, or is paused.
+    fn gpus_unknown(&self) -> bool {
+        self.gpus_untimed || self.paused
+    }
+
+    /// Whether what it waits for is all that keeps its time left from being known: that, or a download nobody has timed yet.
+    pub(crate) fn wait_unknown(&self) -> bool {
+        self.gpus_unknown() || self.waits_since.is_some() && self.prior.is_some()
     }
 
     /// Its results take `ms` to come here once it ends.
@@ -529,6 +555,11 @@ impl Clock {
         // that passes inside a stage (a model paged in each step, a kernel compiling) is that stage still: it never starts it again.
         let (stage, passing) = steady(&progress.stage);
         let own = stage.rsplit(" / ").next().unwrap_or(stage);
+        // It's where it was, and goes on from there (cl-1707).
+        self.paused = own == "paused";
+        if self.paused {
+            return;
+        }
         if self.started.is_none() && self.prior.as_ref().is_some_and(|prior| prior.stages.iter().any(|stage| stage.name == own)) {
             self.started = Some(at);
         }
@@ -536,6 +567,14 @@ impl Clock {
             self.fetching_ms = (progress.bytes_per_s.filter(|rate| *rate >= 1.0))
                 .map(|rate| progress.bytes_total.saturating_sub(progress.bytes_done) as f64 / rate * 1000.0);
             return;
+        }
+        // While its calls' downloads come it's where it was, and goes on from there (cl-1832).
+        if !progress.waiting_on.is_empty() {
+            self.waits_since.get_or_insert(at);
+            return;
+        }
+        if let Some(since) = self.waits_since.take() {
+            self.stood((at - since).max(0.0));
         }
         if progress.stage.is_empty() {
             return;
@@ -588,11 +627,19 @@ impl Clock {
     }
 
     /// What it has left at `now` (this computer's), as best known: never less than the bytes it moves now have left at their rate,
-    /// which alone, with nothing else known, are its time left at least (`bytes`, cl-921); none with no basis.
+    /// which alone, with nothing else known, are its time left at least (`bytes`, cl-921); none with no basis. While it only waits for
+    /// downloads, theirs and then its own; none as long as nobody knows theirs.
     pub(crate) fn estimate(&self, here: f64) -> Option<Estimate> {
         let now = here - self.ahead.unwrap_or(0.0);
         // Bytes still moving have a time left, even one they've all but used up (e2e 43175004564: the last 0.1 s of a download said none).
         let floor = self.moving.map(|(at, ms)| (ms - (now - at)).max(0.0) + self.result_ms);
+        if self.waits_since.is_some() {
+            let download = floor?;
+            return match self.estimated(here) {
+                Some(own) => Some(Estimate { left_ms: own.left_ms + download - self.result_ms, ..own }),
+                None => Some(Estimate { left_ms: download, confidence: 0.2, basis: EtaBasis::Bytes }),
+            };
+        }
         match (self.estimated(here), floor) {
             (Some(estimate), Some(floor)) if estimate.left_ms < floor => Some(Estimate { left_ms: floor, ..estimate }),
             (None, Some(floor)) => Some(Estimate { left_ms: floor, confidence: 0.2, basis: EtaBasis::Bytes }),
@@ -609,7 +656,7 @@ impl Clock {
 
     /// What it has left at `now` (this computer's) by what ran before it and its own steps; none with no basis.
     fn estimated(&self, here: f64) -> Option<Estimate> {
-        let now = here - self.ahead.unwrap_or(0.0);
+        let now = self.waits_since.unwrap_or(here - self.ahead.unwrap_or(0.0));
         let prior = self.prior.as_ref();
         // In parts, once one has ended: those left each as long as those that took, what's left of this one, then its tail. The whole
         // render, never one part's.
@@ -626,7 +673,7 @@ impl Clock {
         // What's left of the phase it's in, and how well that phase keeps to what was expected of it.
         let ((current, fit), rest) = match (self.started, &self.stage, whole) {
             (None, ..) => {
-                let queued = self.quoted.and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
+                let queued = self.quoted.as_ref().and_then(|quoted| quoted.finish_at).map_or(0.0, |finish| finish - here);
                 let fetching = self.fetching_ms.unwrap_or(0.0);
                 ((fetching, 1.0), (prior?.total_ms()).max(queued - fetching))
             }
@@ -691,8 +738,9 @@ impl Clock {
             (Some(before), Some(own)) if seen >= 1.0 => (weight * before.steady_ms + seen * own) / (weight + seen),
             (Some(before), _) => before.steady_ms,
             (None, Some(own)) if seen >= 1.0 => own,
-            // Nothing like it before and one step of its own: that step's pace, warm-up and all, until another says more.
-            (None, _) if steps.first_ms > 0.0 => steps.first_ms,
+            // Nothing like it before and one step of its own: that step's pace, warm-up and all, until another says more. A sampler
+            // that computes its first step before its stage begins counts it there at once: that says no pace (cl-1823).
+            (None, _) if steps.first_ms >= 1.0 => steps.first_ms,
             _ => return None,
         };
         let (current, fit) = match steps.completed {
@@ -703,13 +751,16 @@ impl Clock {
     }
 
     /// What to show at `now`, in seconds: the estimate, eased from what was shown when it moved a lot; nothing while it waits for
-    /// GPUs its machine can't time (cl-1247: "17s of 17s" through such a wait). A quote of its machine (`left_there`) is unchanged.
+    /// GPUs its machine can't time (cl-1247: "17s of 17s" through such a wait) or is paused. A quote of its machine (`left_there`) is unchanged.
     pub(crate) fn shown(&mut self, now: f64) -> Option<(i64, f64, EtaBasis)> {
-        if self.gpus_untimed {
+        if self.gpus_unknown() {
             self.shown = None;
             return None;
         }
-        let estimate = self.estimate(now)?;
+        let Some(estimate) = self.estimate(now) else {
+            self.shown = None;
+            return None;
+        };
         let next = match self.shown {
             None => estimate.left_ms,
             Some((was, at)) => {
@@ -748,6 +799,92 @@ fn left_of(expected: f64, ran: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run on `gpus` GPUs as its machine said it ended, after `execution_ms`.
+    fn ended(gpus: u32, execution_ms: u64, measured: &Value) -> Outcome {
+        let measurements = api::machine::Json::parse(&measured.to_string()).ok();
+        Outcome { status: "succeeded".into(), gpu: "RTX 4090".into(), gpu_width: Some(gpus), execution_ms, measurements, ..Default::default() }
+    }
+
+    /// SeedVR2 on one photo three times, as an RTX 4090 reported it. The kernels of a warm run have nothing new to say, so its `execution`
+    /// is null: it counts all the same, and with as many GPUs as it had (cl-1828).
+    #[test]
+    fn a_warm_run_times_the_next() {
+        let first = serde_json::json!({ "execution": { "degree": 1, "gpus": [{ "gpu": 0 }] } });
+        let warm = serde_json::json!({ "execution": null });
+        let took = |gpus, ms, measured: &Value| Took::of("here", 1_000, &ended(gpus, ms, measured), None).unwrap();
+        let ran = [took(1, 7_082, &warm), took(4, 2_100, &warm), took(1, 7_114, &warm), took(1, 9_734, &first)];
+        let (runs, own) = like(&ran, "here", "RTX 4090").unwrap();
+        assert_eq!((runs.iter().map(|run| run.ms).collect::<Vec<_>>(), own), (vec![7_082.0, 7_114.0, 9_734.0], 3));
+    }
+
+    /// Ideogram's first run on a machine, as an RTX 4090 reported it: "sampling" begins with its first step done (cl-1823).
+    #[test]
+    fn a_first_step_done_as_its_stage_begins_says_no_time_left() {
+        let mut clock = Clock::new(None);
+        clock.started(0.0);
+        let mut left = |stage: &str, completed, total, step_ms, at| {
+            let step_steady_ms = if completed > 1 { step_ms } else { 0.0 };
+            clock.observe(&Progress { stage: stage.into(), completed, total, step_ms, step_steady_ms, ..Default::default() }, at, at);
+            clock.shown(at).map(|(seconds, ..)| seconds)
+        };
+        assert_eq!(left("denoising", 0, 0, 0.0, 3_145.0), None);
+        assert_eq!(left("sampling", 0, 0, 0.0, 6_500.0), None);
+        assert_eq!(left("sampling", 1, 12, 0.02364, 6_500.0), None);
+        // It took 25 s from here, 2 of them after its steps.
+        assert_eq!(left("sampling", 2, 12, 2_221.4, 8_721.0), Some(22));
+        assert_eq!(left("sampling", 3, 12, 2_221.1, 10_942.0), Some(20));
+        assert_eq!(left("sampling", 12, 12, 2_228.3, 30_969.0), Some(0));
+    }
+
+    /// `character/find_in_video` by its record: of 54 s it waits 38 for Qwen4's download, 2 s after its start. Meanwhile its own 14 s stand
+    /// still and the download's come before them, as its machine says them anew (cl-1832).
+    #[test]
+    fn a_run_stands_still_while_it_only_waits_for_a_download() {
+        let phase = StageTook { name: "Looking".into(), ms: 13_000.0, steps: None };
+        let (whole, phases) = (Took { machine: "here".into(), width: 1, lead_ms: 14_000.0, ..Default::default() }, Took { machine: "here".into(), width: 1, lead_ms: 1_000.0, stages: vec![phase], ..Default::default() });
+        let report = |stage: &str, on: &[&str]| Progress { stage: stage.into(), waiting_on: on.iter().map(|on| (*on).into()).collect(), ..Default::default() };
+        for ran in [whole, phases] {
+            let mut clock = Clock::new(Prior::of(&[ran], "here", "", None));
+            clock.started(0.0);
+            clock.observe(&report("Looking", &[]), 1_000.0, 1_000.0);
+            let left = |clock: &Clock, at| clock.estimate(at).map(|estimate| estimate.left_ms);
+            assert_eq!(left(&clock, 2_000.0), Some(12_000.0));
+            clock.observe(&report("waiting for qwen4 to download", &["download qwen4"]), 2_000.0, 2_000.0);
+            clock.waits(2_000.0, None);
+            assert_eq!((clock.shown(3_000.0), clock.wait_unknown()), (None, true));
+            clock.waits(5_000.0, Some(20_000.0));
+            assert_eq!(left(&clock, 6_000.0), Some(31_000.0));
+            clock.waits(25_000.0, Some(15_000.0));
+            assert_eq!(left(&clock, 25_000.0), Some(27_000.0));
+            clock.observe(&report("Looking", &[]), 40_000.0, 40_000.0);
+            clock.moving(&report("Looking", &[]), 40_000.0);
+            assert_eq!((left(&clock, 40_000.0), left(&clock, 47_000.0)), (Some(12_000.0), Some(5_000.0)));
+        }
+        // Nothing like it has run: at least the download's.
+        let mut first = Clock::new(None);
+        first.started(0.0);
+        first.observe(&report("waiting for qwen4 to download", &["download qwen4"]), 2_000.0, 2_000.0);
+        first.waits(2_000.0, Some(38_000.0));
+        let least = first.estimate(3_000.0).unwrap();
+        assert_eq!((least.left_ms, least.basis), (37_000.0, EtaBasis::Bytes));
+    }
+
+    #[test]
+    fn a_paused_run_keeps_the_pace_of_its_steps() {
+        let mut clock = Clock::new(None);
+        clock.started(0.0);
+        let mut step = |stage: &str, completed, step_ms, at| {
+            clock.observe(&Progress { stage: stage.into(), completed, total: 8, step_ms, ..Default::default() }, at, at);
+            clock.shown(at).map(|(seconds, ..)| seconds)
+        };
+        for completed in 1..=4 {
+            step("denoising", completed, 1_000.0, completed as f64 * 1_000.0);
+        }
+        assert_eq!(step("paused", 4, 0.0, 4_000.0), None, "nobody knows how long the others take");
+        // The step after it is slow: its model came back to the GPU.
+        assert_eq!(step("denoising", 5, 9_000.0, 30_000.0), Some(3));
+    }
 
     #[test]
     fn only_steps_say_how_long_a_run_nothing_is_known_of_still_takes() {
@@ -812,9 +949,43 @@ mod tests {
                 "denoising": { "count": 20, "first_ms": 1_000.0, "total_ms": 20_000.0 }
             }
         } });
-        let took = Took::of("here", "", 1_000, 32_000, &measured.to_string(), None).unwrap();
+        let took = Took::of("here", 1_000, &ended(1, 32_000, &measured), None).unwrap();
         let of = |steps| Prior::of(&[took.clone()], "here", "", None).unwrap().with_steps(steps).total_ms();
         assert_eq!((of(None), of(Some(40))), (32_000.0, 52_000.0));
+    }
+
+    /// `character/find_in_video` before and after its waits were taken off: three runs by their phases, with 94 ms before the first, and one
+    /// as a whole. The next goes by those timed as the newest is.
+    #[test]
+    fn a_run_timed_as_a_whole_doesnt_mix_with_phases() {
+        let phase = StageTook { name: "Looking through the video".into(), ms: 53_794.0, steps: None };
+        let phases = Took { machine: "here".into(), width: 1, lead_ms: 94.0, stages: vec![phase], ..Default::default() };
+        let whole = Took { lead_ms: 14_000.0, stages: vec![], ..phases.clone() };
+        let next = |ran: &[&Took]| {
+            let ran: Vec<Took> = ran.iter().map(|took| (*took).clone()).collect();
+            let prior = Prior::of(&ran, "here", "", None).unwrap();
+            (prior.total_ms(), prior.runs)
+        };
+        assert_eq!(next(&[&whole, &phases, &phases, &phases]), (14_000.0, 1));
+        assert_eq!(next(&[&phases, &whole, &whole]), (53_888.0, 1));
+    }
+
+    /// Ideogram's edit at 4 megapixels (35.6 s) times its edit of a 12 megapixel photo, which took 237.5 s.
+    #[test]
+    fn a_run_is_timed_by_what_a_step_of_it_takes() {
+        let measured = serde_json::json!({ "size": { "steps": 12, "work": 38.2 }, "attribution": {
+            "stages": {
+                "encoding prompt": { "started_unix_ms": 1_000.0, "ended_unix_ms": 1_546.0, "total_ms": 546.0 },
+                "denoising": { "started_unix_ms": 1_546.0, "ended_unix_ms": 4_356.0, "total_ms": 2_810.0 },
+                "sampling": { "started_unix_ms": 4_356.0, "ended_unix_ms": 34_906.0, "total_ms": 30_550.0 },
+                "decoding": { "started_unix_ms": 34_906.0, "ended_unix_ms": 36_561.0, "total_ms": 1_655.0 }
+            },
+            "steps": { "sampling": { "count": 12, "first_ms": 0.03, "total_ms": 30_550.0 } }
+        } });
+        let took = Took::of("here", 1_000, &ended(1, 35_634, &measured), Some(4.2)).unwrap().by_work().unwrap();
+        let photo = Prior::of(&[took], "here", "", Some(259.5)).unwrap().total_ms();
+        assert!((photo / 237_500.0 - 1.0).abs() < 0.1, "{photo}");
+        assert!(Took::default().by_work().is_none());
     }
 
     #[test]
@@ -831,8 +1002,7 @@ mod tests {
                     "denoising": { "count": 40, "first_ms": 400.0, "total_ms": 8000.0, "series": [[1.0, 400.0], [2.0, 200.0], [3.0, 200.0]] }
                 }
             }
-        })
-        .to_string();
+        });
         let capped_json = serde_json::json!({
             "memory_limit_bytes": CAP_6G,
             "execution": { "degree": 1 },
@@ -845,10 +1015,9 @@ mod tests {
                     "denoising": { "count": 40, "first_ms": 5000.0, "total_ms": 180000.0, "series": [[1.0, 5000.0], [2.0, 4500.0], [3.0, 4500.0]] }
                 }
             }
-        })
-        .to_string();
+        });
 
-        let uncapped = Took::of("pod-1", "RTX 4090", 1000, 11_000, &uncapped_json, Some(1.0)).unwrap();
+        let uncapped = Took::of("pod-1", 1_000, &ended(1, 11_000, &uncapped_json), Some(1.0)).unwrap();
         assert_eq!(uncapped.memory_limit_bytes, 0);
 
         // Before any 6 GiB run completes, filtering history for 6 GiB yields no prior -> Clock uses live steps (`EtaBasis::Steps`).
@@ -878,7 +1047,7 @@ mod tests {
         assert_eq!(clock.estimate(196_000.0).unwrap().left_ms, 0.0);
 
         // After the 6 GiB run completes, warm 6 GiB runs get the 6 GiB Machine prior while uncapped remains isolated.
-        let capped = Took::of("pod-1", "RTX 4090", 1_000, 204_000, &capped_json, Some(1.0)).unwrap();
+        let capped = Took::of("pod-1", 1_000, &ended(1, 204_000, &capped_json), Some(1.0)).unwrap();
         assert_eq!(capped.memory_limit_bytes, CAP_6G);
         let history_after = vec![capped, uncapped];
         let warm_6g: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == CAP_6G).cloned().collect();

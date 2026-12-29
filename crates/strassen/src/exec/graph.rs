@@ -278,6 +278,8 @@ pub enum WeightEncoding {
     Int8,
     Fp8,
     NvFp4,
+    /// `w4a8.convrot`: stored in 4 bits, unpacked for its layer's step and multiplied as `Int8`.
+    W4a8,
     GgmlQ8_0,
     GgmlQ4_0,
     GgmlQ4_1,
@@ -297,6 +299,7 @@ impl WeightEncoding {
         Self::Int8,
         Self::Fp8,
         Self::NvFp4,
+        Self::W4a8,
         Self::GgmlQ8_0,
         Self::GgmlQ4_0,
         Self::GgmlQ4_1,
@@ -317,6 +320,7 @@ impl WeightEncoding {
             Self::Int8 => "int8",
             Self::Fp8 => "fp8",
             Self::NvFp4 => "nvfp4",
+            Self::W4a8 => "w4a8",
             Self::GgmlQ8_0 => "ggml_q8_0",
             Self::GgmlQ4_0 => "ggml_q4_0",
             Self::GgmlQ4_1 => "ggml_q4_1",
@@ -336,6 +340,7 @@ impl WeightEncoding {
             Self::Int8 => WeightFidelity::Int8,
             Self::Fp8 => WeightFidelity::Fp8,
             Self::NvFp4 => WeightFidelity::NvFp4,
+            Self::W4a8 => WeightFidelity::W4a8,
             Self::GgmlQ8_0 => WeightFidelity::GgmlQ8_0,
             Self::GgmlQ4_0 => WeightFidelity::GgmlQ4_0,
             Self::GgmlQ4_1 => WeightFidelity::GgmlQ4_1,
@@ -344,6 +349,15 @@ impl WeightEncoding {
             Self::GgmlQ4K => WeightFidelity::GgmlQ4K,
             Self::GgmlQ5K => WeightFidelity::GgmlQ5K,
             Self::GgmlQ6K => WeightFidelity::GgmlQ6K,
+        }
+    }
+
+    /// What the matrix product reads: `Int8` for `W4a8`, else the encoding itself.
+    #[inline]
+    pub const fn computed(self) -> Self {
+        match self {
+            Self::W4a8 => Self::Int8,
+            other => other,
         }
     }
 
@@ -365,7 +379,7 @@ impl WeightEncoding {
             Self::GgmlQ4K => GgmlQuant::Q4K,
             Self::GgmlQ5K => GgmlQuant::Q5K,
             Self::GgmlQ6K => GgmlQuant::Q6K,
-            Self::Bf16 | Self::F16 | Self::F32 | Self::Int8 | Self::Fp8 | Self::NvFp4 => return None,
+            Self::Bf16 | Self::F16 | Self::F32 | Self::Int8 | Self::Fp8 | Self::NvFp4 | Self::W4a8 => return None,
         })
     }
 
@@ -377,26 +391,25 @@ impl WeightEncoding {
 
     /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
     /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
-    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, E4M3 `scale`
-    /// `[n, k/16]` and F32 `scale_2`. `None` for other encodings or a shape that is not `[n, k]`.
+    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, an E4M3 `scale` per 16
+    /// values in cuBLASLt's order ([`nvfp4_scale_at`]) and F32 `scale_2`; `W4a8` is `weight` `[n, k/2]`, E4M3 `group_scale` `[n, k/16]`, F32 `scale` per row
+    /// and the 16 levels of `codebook`. `None` for other encodings or a shape that is not `[n, k]`.
     pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
         let &[n, k] = shape else { return None };
         let (n, k) = (n as u64, k as u64);
-        let sizes = match self {
-            Self::Int8 | Self::Fp8 => [("weight", n.checked_mul(k)), ("scale", n.checked_mul(4))],
-            Self::NvFp4 => [
-                ("weight", n.checked_mul(k.div_ceil(2))),
-                ("scale", n.checked_mul(k.div_ceil(16))),
-            ],
+        let (codes, groups, rows) = (n.checked_mul(k.div_ceil(2)), n.checked_mul(k.div_ceil(16)), n.checked_mul(4));
+        let sizes: &[(&'static str, Option<u64>)] = match self {
+            Self::Int8 | Self::Fp8 => &[("weight", n.checked_mul(k)), ("scale", rows)],
+            Self::NvFp4 => &[("weight", codes), ("scale", nvfp4_scale_bytes(n, k)), ("scale_2", Some(4))],
+            Self::W4a8 => &[("weight", codes), ("group_scale", groups), ("scale", rows), ("codebook", Some(64))],
             _ => return None,
         };
-        let tail = (self == Self::NvFp4).then_some(("scale_2", Some(4)));
         let mut layout = QuantLayout {
-            parts: [QuantPart::default(); 3],
+            parts: [QuantPart::default(); 4],
             count: 0,
             bytes: 0,
         };
-        for (role, bytes) in sizes.into_iter().chain(tail) {
+        for &(role, bytes) in sizes {
             let offset = layout.bytes.checked_next_multiple_of(QUANT_PART_ALIGN)?;
             let bytes = bytes?;
             layout.parts[layout.count] = QuantPart {
@@ -419,13 +432,101 @@ impl WeightEncoding {
         match self {
             Self::F32 => numel.checked_mul(4),
             Self::Bf16 | Self::F16 => numel.checked_mul(2),
-            Self::Int8 | Self::Fp8 | Self::NvFp4 => self.quant_layout(shape).map(|l| l.bytes),
+            Self::Int8 | Self::Fp8 | Self::NvFp4 | Self::W4a8 => self.quant_layout(shape).map(|l| l.bytes),
             _ => {
                 let quant = self.ggml()?;
                 numel.div_ceil(quant.block_size()).checked_mul(quant.struct_bytes())
             }
         }
     }
+}
+
+/// Where cuBLASLt reads the scale of block `blk` (16 values) of `row`, of a matrix with `num_blocks` in a row: tiles of 128 rows and 4
+/// blocks. As `nvfp4_scales.cuh` has it for the kernels.
+pub fn nvfp4_scale_at(row: usize, blk: usize, num_blocks: usize) -> usize {
+    let tile = row / 128 * num_blocks.div_ceil(4) + blk / 4;
+    (tile * 32 + row % 32) * 16 + row % 128 / 32 * 4 + blk % 4
+}
+
+/// Bytes of the scales of `[n, k]` in that order: whole tiles.
+pub(crate) fn nvfp4_scale_bytes(n: u64, k: u64) -> Option<u64> {
+    n.checked_next_multiple_of(128)?.checked_mul(k.div_ceil(16).checked_next_multiple_of(4)?)
+}
+
+/// The scales of an NVFP4 weight `[n, k]` in cuBLASLt's order, from a file that has them row by row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nvfp4ScaleOrder {
+    rows: usize,
+    num_blocks: usize,
+}
+
+impl Nvfp4ScaleOrder {
+    pub(crate) fn new(n: usize, k: usize) -> Self {
+        Self { rows: n, num_blocks: k.div_ceil(16) }
+    }
+
+    /// Bytes in the file.
+    pub(crate) fn file_bytes(self) -> usize {
+        self.rows * self.num_blocks
+    }
+
+    /// Writes the bytes from `at` on. `read` gives those of the file from an offset on; it is asked for the rows of 128 at a time.
+    pub(crate) fn write<E>(self, at: usize, mut out: &mut [u8], mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>) -> Result<(), E> {
+        let (blocks, group) = (self.num_blocks, self.num_blocks.div_ceil(4) * 512);
+        let (mut rows, mut part) = (vec![0u8; 128 * blocks], Vec::new());
+        let mut at = at;
+        while !out.is_empty() {
+            let (nth, skip) = (at / group, at % group);
+            let have = (128 * blocks).min(self.file_bytes().saturating_sub(nth * 128 * blocks));
+            read(nth * 128 * blocks, &mut rows[..have])?;
+            let now = (group - skip).min(out.len());
+            let (to, rest) = std::mem::take(&mut out).split_at_mut(now);
+            if now == group {
+                self.order(&rows[..have], to);
+            } else {
+                part.resize(group, 0);
+                self.order(&rows[..have], &mut part);
+                to.copy_from_slice(&part[skip..skip + now]);
+            }
+            (at, out) = (at + now, rest);
+        }
+        Ok(())
+    }
+
+    /// Up to 128 rows of the file, as `nvfp4_scale_at` has them.
+    fn order(self, rows: &[u8], out: &mut [u8]) {
+        let blocks = self.num_blocks;
+        if rows.len() < 128 * blocks || !blocks.is_multiple_of(4) {
+            out.fill(0);
+            for (row, scales) in rows.chunks_exact(blocks).enumerate() {
+                for (blk, scale) in scales.iter().enumerate() {
+                    out[nvfp4_scale_at(row, blk, blocks)] = *scale;
+                }
+            }
+            return;
+        }
+        // Tile by tile, four scales at once: five times as fast as row by row. A streamed weight comes by in every step.
+        for (nth, tile) in out.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            for (row, line) in tile.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                for (quarter, four) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let at = (quarter * 32 + row) * blocks + nth * 4;
+                    four.copy_from_slice(&rows[at..at + 4]);
+                }
+            }
+        }
+    }
+}
+
+/// A file's scales, row by row, in cuBLASLt's order.
+pub fn nvfp4_scales_in_order(rows: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<(), String> {
+    let order = Nvfp4ScaleOrder::new(n, k);
+    if n == 0 || k == 0 || order.file_bytes() != rows.len() || nvfp4_scale_bytes(n as u64, k as u64) != Some(out.len() as u64) {
+        return Err(format!("{} scales into {} bytes for an NVFP4 weight of [{n}, {k}]", rows.len(), out.len()));
+    }
+    order.write(0, out, |at, to| {
+        to.copy_from_slice(&rows[at..at + to.len()]);
+        Ok(())
+    })
 }
 
 /// Alignment of every part, and of the total, in a quantized weight's device buffer.
@@ -447,7 +548,7 @@ pub struct QuantPart {
 /// Packed device layout of a quantized linear weight ([`WeightEncoding::quant_layout`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuantLayout {
-    parts: [QuantPart; 3],
+    parts: [QuantPart; 4],
     count: usize,
     /// Buffer length, a multiple of [`QUANT_PART_ALIGN`].
     pub bytes: u64,
@@ -478,6 +579,13 @@ pub fn staged_weights_bytes(weights: &[WeightRef]) -> Option<u64> {
         }
     }
     Some(cursor)
+}
+
+/// The slot that `weights` and, behind them, a block's `inputs` take, laid out as `LiveExecBackend::weight_h2d` does.
+pub fn staged_bytes(weights: &[WeightRef], inputs: &[(ValId, u64)]) -> Option<u64> {
+    inputs.iter().try_fold(staged_weights_bytes(weights)?, |end, &(_, bytes)| {
+        end.checked_next_multiple_of(QUANT_PART_ALIGN)?.checked_add(bytes)
+    })
 }
 
 impl From<GgmlQuant> for WeightEncoding {
@@ -640,6 +748,7 @@ pub enum WeightFidelity {
     Fp8,
     Int8,
     NvFp4,
+    W4a8,
     GgmlQ8_0,
     GgmlQ4_0,
     GgmlQ4_1,
@@ -658,6 +767,7 @@ impl WeightFidelity {
             Self::Fp8 => WeightFidelityMask::FP8,
             Self::Int8 => WeightFidelityMask::INT8,
             Self::NvFp4 => WeightFidelityMask::NVFP4,
+            Self::W4a8 => WeightFidelityMask::W4A8,
             Self::GgmlQ8_0 => WeightFidelityMask::GGML_Q8_0,
             Self::GgmlQ4_0 => WeightFidelityMask::GGML_Q4_0,
             Self::GgmlQ4_1 => WeightFidelityMask::GGML_Q4_1,
@@ -687,7 +797,8 @@ impl WeightFidelityMask {
     pub const GGML_Q6K: Self = Self(1 << 9);
     pub const GGML_Q4_0: Self = Self(1 << 10);
     pub const GGML_Q4_1: Self = Self(1 << 11);
-    pub const ANY: Self = Self(0x0FFF);
+    pub const W4A8: Self = Self(1 << 12);
+    pub const ANY: Self = Self(0x1FFF);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -972,13 +1083,13 @@ impl PrecisionReq {
             WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
                 OperandQuantMask::FULL
             }
-            WeightEncoding::Int8 => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
+            WeightEncoding::Int8 | WeightEncoding::W4a8 => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
             WeightEncoding::Fp8 => OperandQuantMask::FULL.union(OperandQuantMask::FP8),
             WeightEncoding::NvFp4 => OperandQuantMask::FULL.union(OperandQuantMask::NVFP4),
             _ => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
         };
         let allowed_accumulation = match encoding {
-            WeightEncoding::Int8 => AccumulationMask::F32_OR_I32,
+            WeightEncoding::Int8 | WeightEncoding::W4a8 => AccumulationMask::F32_OR_I32,
             ggml if ggml.is_ggml() => AccumulationMask::F32_OR_I32,
             _ => AccumulationMask::F32,
         };
@@ -1414,12 +1525,15 @@ pub enum OpTag {
     SiluMul,
     Conv2d,
     Conv3d,
+    CausalConv3d,
     Elementwise,
     Cast,
     Reshape,
     Slice,
     SliceAt,
     WriteSlice,
+    ToRam,
+    FromRam,
     Concat,
     Pad,
     UpsampleNearest2x,
@@ -1485,12 +1599,15 @@ impl OpTag {
         Self::SiluMul,
         Self::Conv2d,
         Self::Conv3d,
+        Self::CausalConv3d,
         Self::Elementwise,
         Self::Cast,
         Self::Reshape,
         Self::Slice,
         Self::SliceAt,
         Self::WriteSlice,
+        Self::ToRam,
+        Self::FromRam,
         Self::Concat,
         Self::Pad,
         Self::UpsampleNearest2x,
@@ -1556,12 +1673,15 @@ impl OpTag {
             Self::SiluMul => "silu_mul",
             Self::Conv2d => "conv2d",
             Self::Conv3d => "conv3d",
+            Self::CausalConv3d => "causal_conv3d",
             Self::Elementwise => "elementwise",
             Self::Cast => "cast",
             Self::Reshape => "reshape",
             Self::Slice => "slice",
             Self::SliceAt => "slice_at",
             Self::WriteSlice => "write_slice",
+            Self::ToRam => "to_ram",
+            Self::FromRam => "from_ram",
             Self::Concat => "concat",
             Self::Pad => "pad",
             Self::UpsampleNearest2x => "upsample_nearest_2x",
@@ -1620,6 +1740,67 @@ impl fmt::Display for OpTag {
 
 fn one() -> usize {
     1
+}
+
+/// The frames an [`OpKind::CausalConv3d`] sees ahead of its input's first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FramesBefore {
+    /// One less than the kernel's length in time, all zero.
+    Zeros,
+    /// As many times the input's first frame.
+    First,
+    /// `inputs[1]`: the last frames that the op kept of the piece before, so that both pieces come out as one would.
+    Given,
+    /// None: the input begins with them.
+    Included,
+}
+
+/// What surrounds the input of an [`OpKind::CausalConv3d`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CausalPadding {
+    pub before: FramesBefore,
+    /// Pixels to the left, right, top and bottom.
+    pub edges: [usize; 4],
+    /// The edges mirror the picture; else they're zero.
+    pub mirror: bool,
+}
+
+/// What an [`OpKind::CausalConv3d`] convolves, `[N, T, H, W, C]` with norm and padding, and what it makes of that.
+/// `given` is the shape of the frames before it if they're [`FramesBefore::Given`]. `None` if the kernel doesn't fit.
+pub fn causal_conv3d_shapes(
+    x: &[usize],
+    given: Option<&[usize]>,
+    out_channels: usize,
+    kernel: [usize; 3],
+    stride: [usize; 3],
+    padding: CausalPadding,
+) -> Option<([usize; 5], Vec<usize>)> {
+    let &[n, t, h, w, c] = x else { return None };
+    let [left, right, top, bottom] = padding.edges;
+    // A mirrored edge needs a pixel beyond the outermost one.
+    if padding.mirror && (left.max(right) >= w || top.max(bottom) >= h) {
+        return None;
+    }
+    let (h, w) = (h + top + bottom, w + left + right);
+    let front = match (padding.before, given) {
+        (FramesBefore::Given, Some(&[gn, front, gh, gw, gc])) if [gn, gh, gw, gc] == [n, h, w, c] => front,
+        (FramesBefore::Zeros | FramesBefore::First, None) => kernel[0].checked_sub(1)?,
+        (FramesBefore::Included, None) => 0,
+        _ => return None,
+    };
+    let dim = |padded: usize, k: usize, s: usize| Some(padded.checked_sub(k)?.checked_div(s)? + 1);
+    let out = [dim(front + t, kernel[0], stride[0])?, dim(h, kernel[1], stride[1])?, dim(w, kernel[2], stride[2])?];
+    Some(([n, front + t, h, w, c], vec![n, out[0], out[1], out[2], out_channels]))
+}
+
+/// GroupNorm over each frame, then SiLU, ahead of an [`OpKind::CausalConv3d`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FrameNorm {
+    pub groups: usize,
+    pub eps: CanonicalF32,
+    pub weight: WeightRef,
+    pub bias: WeightRef,
 }
 
 /// Strongly-typed operation descriptor (zero string parsing, explicit composites per D17).
@@ -1741,6 +1922,22 @@ pub enum OpKind {
         weight: WeightRef,
         bias: Option<WeightRef>,
     },
+    /// 3D convolution with channels last, `[N, T, H, W, C] -> [N, T', H', W', K]`, together with what surrounds it in a
+    /// residual block: GroupNorm over each frame, SiLU and the padding before it, and the sum with the last input, if there
+    /// is one more than the padding takes, after it. Its temporal kernel sees only the past.
+    CausalConv3d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        padding: CausalPadding,
+        /// The second output, if this isn't 0: as many of the last frames that were convolved, padded as they were, for
+        /// the next piece's [`FramesBefore::Given`].
+        keep: usize,
+        norm: Option<FrameNorm>,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
     Elementwise(ElementwiseOp),
     Cast {
         target: DType,
@@ -1756,6 +1953,16 @@ pub enum OpKind {
     /// Contiguous slice along `axis` starting at a runtime-bound `i64` scalar `inputs[1]` (`A5`).
     SliceAt {
         axis: usize,
+        len: usize,
+    },
+    /// Copies a value of the step to page-locked RAM. Its output is that copy: it lies there and nowhere else, neither on the
+    /// card nor in a file, and only [`Self::FromRam`] reads it.
+    ToRam,
+    /// The rows `start..start + len` along `axis` of what [`Self::ToRam`] left in RAM. In front of the axis all lengths are 1, so
+    /// they're one piece.
+    FromRam {
+        axis: usize,
+        start: usize,
         len: usize,
     },
     /// Update a sub-region of `inputs[0]` (`base`) with `inputs[1]` (`update`) at `(axis, start)`
@@ -2113,12 +2320,15 @@ impl OpKind {
             Self::SiluMul | Self::SwiGluPacked { .. } => OpTag::SiluMul,
             Self::Conv2d { .. } => OpTag::Conv2d,
             Self::Conv3d { .. } => OpTag::Conv3d,
+            Self::CausalConv3d { .. } => OpTag::CausalConv3d,
             Self::Elementwise(_) => OpTag::Elementwise,
             Self::Cast { .. } => OpTag::Cast,
             Self::Reshape { .. } => OpTag::Reshape,
             Self::Slice { .. } => OpTag::Slice,
             Self::SliceAt { .. } => OpTag::SliceAt,
             Self::WriteSlice { .. } => OpTag::WriteSlice,
+            Self::ToRam => OpTag::ToRam,
+            Self::FromRam { .. } => OpTag::FromRam,
             Self::Concat { .. } => OpTag::Concat,
             Self::Pad { .. } => OpTag::Pad,
             Self::UpsampleNearest2x => OpTag::UpsampleNearest2x,
@@ -2180,6 +2390,7 @@ impl OpKind {
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
             | Self::Conv3d { weight, .. }
+            | Self::CausalConv3d { weight, .. }
             | Self::Conv1d { weight, .. }
             | Self::ConvTranspose1d { weight, .. }
             | Self::WeightH2D { weight, .. }
@@ -2215,6 +2426,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2249,6 +2462,20 @@ impl OpKind {
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
+    }
+
+    /// The matrix that a [`WeightEncoding::W4a8`] step unpacks before it multiplies, and its bytes as `Int8`. They are the
+    /// end of the step's workspace.
+    pub fn unpacks(&self) -> Option<(&WeightRef, [usize; 2], u64)> {
+        let (Self::Linear { weight, in_features, out_features, .. }
+        | Self::SwiGluLinear { weight, in_features, out_features, .. }
+        | Self::ModulateLinear { weight, in_features, out_features, .. }) = self
+        else {
+            return None;
+        };
+        let shape = [weight.rows_in_all(*out_features), *in_features];
+        (weight.encoding == WeightEncoding::W4a8).then_some(())?;
+        Some((weight, shape, WeightEncoding::Int8.device_bytes(&shape)?))
     }
 
     /// All weight tensors referenced by this op.
@@ -2295,6 +2522,13 @@ impl OpKind {
                 if let Some(b) = bias {
                     out.push(b);
                 }
+            }
+            Self::CausalConv3d { norm, weight, bias, .. } => {
+                if let Some(FrameNorm { weight, bias, .. }) = norm {
+                    out.extend([weight, bias]);
+                }
+                out.push(weight);
+                out.extend(bias);
             }
             Self::Snake1d { alpha, beta, .. } => {
                 out.push(alpha);
@@ -2379,6 +2613,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2416,6 +2652,18 @@ impl OpKind {
         out
     }
 
+    /// The operands in whose place a card may write the result: its kernels read each number before they write there, or skip what
+    /// is there already. The planner takes one of them in a tight plan, if nothing reads it any more.
+    pub const fn may_write_over(&self) -> &'static [usize] {
+        match self {
+            Self::GroupNorm { .. }
+            | Self::GateResidual { .. }
+            | Self::WriteSlice { .. }
+            | Self::Elementwise(ElementwiseOp::Silu | ElementwiseOp::Add | ElementwiseOp::Mul) => &[0],
+            _ => &[],
+        }
+    }
+
     /// Encoding of the primary weight tensor (if any).
     pub fn weight_encoding(&self) -> Option<WeightEncoding> {
         self.primary_weight().map(|w| w.encoding)
@@ -2451,10 +2699,13 @@ impl OpKind {
             | Self::TimestepEmbedding { .. }
             | Self::Conv2d { .. }
             | Self::Conv3d { .. }
+            | Self::CausalConv3d { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2999,6 +3250,27 @@ impl CanonicalHasher {
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
             }
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias } => {
+                self.write_usize(*in_channels);
+                self.write_usize(*out_channels);
+                for &v in kernel.iter().chain(stride).chain(&padding.edges).chain([keep]) {
+                    self.write_usize(v);
+                }
+                self.write_u8(padding.before as u8);
+                self.write_u8(u8::from(padding.mirror));
+                match norm {
+                    Some(FrameNorm { groups, eps, weight, bias }) => {
+                        self.write_u8(1);
+                        self.write_usize(*groups);
+                        self.write_u32(eps.to_bits());
+                        self.write_weight_ref(weight);
+                        self.write_weight_ref(bias);
+                    }
+                    None => self.write_u8(0),
+                }
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
             OpKind::Elementwise(ew) => match ew {
                 ElementwiseOp::Add => self.write_u8(1),
                 ElementwiseOp::Sub => self.write_u8(2),
@@ -3033,6 +3305,12 @@ impl CanonicalHasher {
                 }
             }
             OpKind::Slice { axis, start, len } => {
+                self.write_usize(*axis);
+                self.write_usize(*start);
+                self.write_usize(*len);
+            }
+            OpKind::ToRam => {}
+            OpKind::FromRam { axis, start, len } => {
                 self.write_usize(*axis);
                 self.write_usize(*start);
                 self.write_usize(*len);
@@ -3588,15 +3866,29 @@ pub struct OpGraph {
     /// A plan gives them no room.
     #[serde(default)]
     pub in_place: BTreeSet<ValId>,
-    /// Values that repeat single rows for a norm or a gate, which on a card reads those rows where they lie: nothing writes
-    /// these, and a plan gives them no room there.
+    /// Values that nothing writes on a card, and that a plan gives no room there: those that repeat single rows for a norm or
+    /// a gate, which reads the rows where they lie, and norms that go straight to 8 bits for the projections that read them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub by_segment: BTreeSet<ValId>,
+    pub unwritten: BTreeSet<ValId>,
     /// Those a run may bind with fewer rows than they have here, and the axis of the rows: the plan
     /// stays, the kernels work on the rows there are.
     #[serde(default)]
     pub growing: BTreeMap<ValId, usize>,
     pub outputs: Vec<ValId>,
+    /// The outputs copied to where they stay as soon as they're made: once this graph has read them, a plan gives
+    /// their room to others.
+    #[serde(default)]
+    pub leaving: BTreeSet<ValId>,
+    /// Those of `in_place` that only one block reads and of `leaving` that one makes, and its place in `blocks`. They're
+    /// on the card while the block's weights stay there. If a plan copies those in for each run, such an input is copied
+    /// with them from RAM, and such an output goes to RAM.
+    #[serde(default)]
+    pub travels: BTreeMap<ValId, usize>,
+    /// The GPU memory of the others in `in_place` and `leaving`, if plans are to leave room for them beside their own.
+    /// Language models' graphs say nothing here or in `travels`: where their experts have slots, their session makes that
+    /// room.
+    #[serde(default)]
+    pub beside: u64,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
     pub blocks: Vec<BlockSummary>,
@@ -3628,9 +3920,15 @@ impl OpGraph {
         Ok(cloned)
     }
 
+    /// Whether `val` is what [`OpKind::ToRam`] left in RAM.
+    pub fn in_ram(&self, val: ValId) -> bool {
+        let maker = self.values.get(val.index()).and_then(|value| value.producer).and_then(|maker| self.nodes.get(maker.index()));
+        maker.is_some_and(|maker| matches!(maker.op, OpKind::ToRam))
+    }
+
     /// Whether a plan for `target` gives `val` no room.
     pub fn has_no_room(&self, val: ValId, target: ExecTarget) -> bool {
-        self.in_place.contains(&val) || (target != ExecTarget::CpuRef && self.by_segment.contains(&val))
+        self.in_place.contains(&val) || self.in_ram(val) || (target != ExecTarget::CpuRef && self.unwritten.contains(&val))
     }
 
     /// This graph with `inputs` read and written in place.
@@ -3638,6 +3936,77 @@ impl OpGraph {
         self.in_place = inputs;
         self.fingerprint = self.compute_fingerprint();
         self
+    }
+
+    /// The large inputs that blocks read: those a step gains by reading where they lie. Its working memory is fullest in its
+    /// blocks, and a copy of an input stays in it until the last read. What is used up before the blocks would take its own room
+    /// on the card from them for nothing.
+    pub fn large_inputs_of_blocks(&self) -> BTreeSet<ValId> {
+        // Small ones may be what a kernel looks up in the arena before it launches.
+        let large = |val: &ValId| self.value_desc(*val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+        let read = self.nodes.iter().filter(|node| node.block.is_some()).flat_map(|node| node.inputs.iter().copied());
+        let inputs: BTreeSet<ValId> = self.inputs.iter().copied().filter(|val| large(val) && !self.outputs.contains(val)).collect();
+        read.filter(|val| inputs.contains(val)).collect()
+    }
+
+    /// See [`Self::leaving`].
+    pub fn with_leaving(mut self, outputs: BTreeSet<ValId>) -> Self {
+        self.leaving = outputs;
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
+
+    /// See [`Self::travels`] and [`Self::beside`].
+    pub fn with_room_beside(mut self) -> Self {
+        self.travels = self.of_one_block(self.in_place.union(&self.leaving).copied().collect());
+        self.with_the_rest_beside()
+    }
+
+    /// This graph with nothing in [`Self::travels`]: all of it is on the card for the whole run.
+    pub(crate) fn with_all_beside(mut self) -> Self {
+        self.travels.clear();
+        self.with_the_rest_beside()
+    }
+
+    /// This graph where the card has no room for all of that during the whole run: what belongs to a block goes with it. If
+    /// nothing does, the inputs are copied in when they're read, and can be in RAM.
+    pub(crate) fn with_less_beside(self) -> Self {
+        if self.travels.is_empty() { self.with_in_place(BTreeSet::new()).with_room_beside() } else { self }
+    }
+
+    fn with_the_rest_beside(mut self) -> Self {
+        let held = self.in_place.union(&self.leaving).filter(|val| !self.travels.contains_key(*val));
+        let taken = held.filter_map(|&val| super::planner::round_vmm_window(self.value_desc(val)?.byte_len().ok()?).ok());
+        self.beside = taken.sum();
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
+
+    /// Those of `vals` that are inputs only one block reads, or outputs it makes, and its place in `blocks`.
+    pub(crate) fn of_one_block(&self, vals: BTreeSet<ValId>) -> BTreeMap<ValId, usize> {
+        let places: BTreeMap<BlockId, usize> = self.blocks.iter().enumerate().map(|(at, block)| (block.id, at)).collect();
+        let mut blocks: BTreeMap<ValId, BTreeSet<Option<usize>>> = BTreeMap::new();
+        for node in &self.nodes {
+            let read = node.inputs.iter().filter(|val| self.inputs.contains(val) && !self.outputs.contains(val));
+            let made = node.outputs.iter().filter(|val| self.outputs.contains(val));
+            for &val in read.chain(made).filter(|val| vals.contains(*val)) {
+                blocks.entry(val).or_default().insert(node.block.and_then(|id| places.get(&id).copied()));
+            }
+        }
+        let one = |(val, of): (ValId, BTreeSet<Option<usize>>)| Some((val, of.first().copied().flatten().filter(|_| of.len() == 1)?));
+        blocks.into_iter().filter_map(one).collect()
+    }
+
+    /// The inputs that travel with the block at `at`, and the bytes of each.
+    pub fn block_takes(&self, at: usize) -> Vec<(ValId, u64)> {
+        self.travelling(at).filter(|(val, _)| self.in_place.contains(val)).collect()
+    }
+
+    /// The inputs and outputs that travel with the block at `at`, and the bytes of each.
+    pub(crate) fn travelling(&self, at: usize) -> impl Iterator<Item = (ValId, u64)> + '_ {
+        let held = |val: &ValId| self.in_place.contains(val) || self.leaving.contains(val);
+        let of_block = self.travels.iter().filter(move |&(val, &block)| block == at && held(val));
+        of_block.filter_map(|(&val, _)| Some((val, self.value_desc(val)?.byte_len().ok()?)))
     }
 
     /// This graph for runs that have fewer rows along the axes of `inputs` than were recorded. It
@@ -3792,6 +4161,15 @@ impl OpGraph {
         rooms.collect()
     }
 
+    /// Whether it reads a text once, as an encoder does: its attention keeps nothing for a next step.
+    pub(crate) fn reads_once(&self) -> bool {
+        let mut keeps = self.nodes.iter().filter_map(|node| match node.op {
+            OpKind::KvAttention { has_prefix, .. } => Some(has_prefix),
+            _ => None,
+        });
+        keeps.next() == Some(false) && !keeps.any(|keeps| keeps)
+    }
+
     /// The packed weights of every mixture, how many experts they are, and its slots.
     pub(crate) fn expert_weights(&self) -> impl Iterator<Item = (&MoeExpertWeights, usize, Option<&ExpertSlots>)> + Clone {
         self.nodes.iter().filter_map(|node| match &node.op {
@@ -3850,9 +4228,9 @@ impl OpGraph {
         for &inp in &self.in_place {
             h.write_u32(inp.0);
         }
-        if !self.by_segment.is_empty() {
-            h.write_str("by_segment");
-            for &val in &self.by_segment {
+        if !self.unwritten.is_empty() {
+            h.write_str("unwritten");
+            for &val in &self.unwritten {
                 h.write_u32(val.0);
             }
         }
@@ -3866,6 +4244,16 @@ impl OpGraph {
         for &out in &self.outputs {
             h.write_u32(out.0);
         }
+        h.write_usize(self.leaving.len());
+        for &out in &self.leaving {
+            h.write_u32(out.0);
+        }
+        h.write_usize(self.travels.len());
+        for (&val, &block) in &self.travels {
+            h.write_u32(val.0);
+            h.write_usize(block);
+        }
+        h.write_u64(self.beside);
 
         h.write_usize(self.states.len());
         for st in &self.states {
@@ -4587,9 +4975,12 @@ impl GraphBuilder {
             values: self.values,
             inputs: self.inputs,
             in_place: BTreeSet::new(),
-            by_segment: BTreeSet::new(),
+            unwritten: BTreeSet::new(),
             growing: BTreeMap::new(),
             outputs: self.outputs,
+            leaving: BTreeSet::new(),
+            travels: BTreeMap::new(),
+            beside: 0,
             states: self.states,
             nodes: self.nodes,
             blocks: self.blocks,

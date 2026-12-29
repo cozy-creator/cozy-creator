@@ -4,7 +4,7 @@ pub mod subjects;
 
 use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, GoesOnSpec, InputFieldSchema, MediaKind, ModelChoice,
-    ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
+    ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
     RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec,
     StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
@@ -412,6 +412,40 @@ impl InputFieldSchema for H3SegmentClipRef {
     }
 }
 
+/// A picture the video shows at a moment of its own (`minimax-h3/generate`'s `keyframes`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct H3KeyframeInput {
+    pub image: StagedMedia,
+    pub at_s: f64,
+}
+
+impl InputFieldSchema for H3KeyframeInput {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        let wrong = |field: String, message: &str| SchemaError::InvalidType { field, message: message.into() };
+        let Value::Object(mut obj) = value else { return Err(wrong(field.to_owned(), "expected object `{ image, at_s }`")) };
+        let image = obj.remove("image").filter(|v| !v.is_null()).ok_or_else(|| wrong(format!("{field}.image"), "missing required `image`"))?;
+        let image = StagedMedia::from_wire_value(&format!("{field}.image"), image)?;
+        let at_s = obj.remove("at_s").as_ref().and_then(Value::as_f64).filter(|at| at.is_finite() && *at >= 0.0)
+            .ok_or_else(|| wrong(format!("{field}.at_s"), "expected the seconds from the video's start, 0 or more"))?;
+        if let Some((unknown, _)) = obj.into_iter().next() {
+            return Err(wrong(field.to_owned(), &format!("unexpected key `{unknown}` in keyframe object")));
+        }
+        Ok(Self { image, at_s })
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.image.validate_ref(&format!("{field}.image"))
+    }
+
+    fn resolve_staged_field(&mut self, field: &str, _allowed_kinds: &[MediaKind], staged: &StagedInputs) -> Result<(), SchemaError> {
+        self.image.resolve(&format!("{field}.image"), MediaKind::Image, staged)
+    }
+}
+
 /// Typed reference asset item on `minimax-h3/ref2va_segment` (`assets`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct H3SegmentAssetInput {
@@ -550,6 +584,27 @@ pub enum H3Quality {
     Full,
 }
 
+/// Non-destructive layered VFX video compositing mode (`xs-293` Phase 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
+pub enum VideoCompositeMode {
+    #[default]
+    #[cozy(
+        label = "Off",
+        description = "Deliver the generated video directly without layered source-plate compositing"
+    )]
+    Off,
+    #[cozy(
+        label = "Auto",
+        description = "Composite localized edits over the untouched native-resolution source plate and automatically bypass on global edits, relights, or framing changes"
+    )]
+    Auto,
+    #[cozy(
+        label = "On",
+        description = "Always composite the boundary-color-matched edit over the untouched native-resolution source plate"
+    )]
+    On,
+}
+
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "edit",
@@ -565,20 +620,28 @@ pub enum H3Quality {
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    #[cozy(choice, default, extra_json = "{\"label\":\"Edit\"}")]
+    #[cozy(choice, default, hidden, inferable, extra_json = "{\"label\":\"Edit\"}")]
     pub edit: H3EditMode,
-    #[cozy(default = true, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
+    #[cozy(default = true, hidden, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,
-    #[cozy(default = false, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize new synchronized audio through MiniMax-H3 instead of keeping the original track or rendering silent\"}")]
+    #[cozy(default = false, hidden, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize new synchronized audio through MiniMax-H3 instead of keeping the original track or rendering silent\"}")]
     pub generate_audio: bool,
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(range(5.0..=15.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
+    // Unset, it's as long as its clip. Not `inferable`: nobody tells the rewriter how long that is, and a shorter guess loses the rest (cl-1844).
+    #[cozy(range(5.0..=15.0), alias = "duration", hidden, extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub duration_s: Option<f64>,
     #[cozy(default = true)]
     pub turbo: bool,
     #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
+    #[cozy(
+        choice,
+        default,
+        hidden,
+        extra_json = "{\"label\":\"Composite\",\"description\":\"Non-destructive layered VFX compositing against the untouched native-resolution source plate (`off`, `auto`, or `on`)\"}"
+    )]
+    pub composite: VideoCompositeMode,
     pub seed: Option<u64>,
 }
 
@@ -611,7 +674,7 @@ pub struct Fl2vaSegmentInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
-    summary = "One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+    summary = "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
     retired(
         "instructions" => "The `instructions` field is retired; use `prompt` instead.",
         "summary" => "The `summary` field is retired; use `prompt` instead.",
@@ -623,28 +686,31 @@ pub struct Fl2vaSegmentInput {
 pub struct GenerateInput {
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(default = 5.0, range(5.0..=15.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}")]
+    #[cozy(default = 5.0, range(5.0..=15.0), alias = "duration", hidden, inferable, extra_json = "{\"step\":1,\"unit\":\"s\"}")]
     pub duration_s: f64,
     #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), hidden)]
     pub first_frame: Option<StagedMedia>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), hidden)]
     pub last_frame: Option<StagedMedia>,
+    #[cozy(default, hidden, max_length = 16, type_json = "{\"list\":{\"fields\":[{\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"constraints\":{\"ge\":0},\"name\":\"at_s\",\"type\":\"float\"}]}}", extra_json = "{\"label\":\"Keyframes\",\"description\":\"Pictures the video shows at moments of their own, each with its seconds from the start, in a pickup from the start of the new part: it moves towards each one and on from it. The first and last frame are such pictures too, with a field each. For one shot of up to 15 seconds.\"}")]
+    pub keyframes: Vec<H3KeyframeInput>,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(default = false, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
+    #[cozy(default = false, hidden, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,
-    #[cozy(default = true, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
+    #[cozy(default = true, hidden, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
     pub generate_audio: bool,
     #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
-    #[cozy(range(1..=100), advanced, extra_json = "{\"visible_when\":\"!turbo\"}", type_json = OPT_INT_TYPE_JSON)]
+    #[cozy(range(1..=100), hidden, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(choices(22, 39, 56), default = 22)]
+    // Without a pickup too it says how many frames its latents keep for what goes on from it (`successor_carry_frames`).
+    #[cozy(choices(22, 39, 56), default = 22, hidden, inferable, extra_json = "{\"when\":{\"field\":\"pickup\",\"for_rewriter\":true}}")]
     pub carried_frames: i64,
     pub seed: Option<u64>,
-    #[cozy(type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":1,\"first\":22,\"offset\":0}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
+    #[cozy(hidden, type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":1,\"first\":22,\"offset\":0}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
     pub pickup: Option<H3PickupInput>,
 }
 
@@ -750,8 +816,9 @@ pub struct UpscaleInput {
     pub prompt: PromptInput,
     #[cozy(choices("1080p", "1440p", "2160p"), default = "1440p")]
     pub to: String,
-    #[cozy(default = 0.7, range(0.7..=0.909), advanced)]
+    #[cozy(default = 0.7, range(0.7..=0.909), hidden)]
     pub denoise: f64,
+    pub seed: Option<u64>,
 }
 
 const fn h3_plate_slot(
@@ -919,8 +986,8 @@ const EDIT_CALLS: &[CallSpec] = &[
 ];
 
 const GENERATE_CALLS: &[CallSpec] = &[
-    h3_call("fl2va_segment", Some("size(request.prompt.references) == 0 && request.pickup == null"), FL2VA_SEGMENT_SLOTS),
-    h3_call("ref2va_segment", Some("size(request.prompt.references) > 0 || request.pickup != null"), REF2VA_SEGMENT_SLOTS),
+    h3_call("fl2va_segment", Some("size(request.prompt.references) == 0 && request.pickup == null && size(request.keyframes) == 0"), FL2VA_SEGMENT_SLOTS),
+    h3_call("ref2va_segment", Some("size(request.prompt.references) > 0 || request.pickup != null || size(request.keyframes) > 0"), REF2VA_SEGMENT_SLOTS),
 ];
 
 const RETAKE_CALLS: &[CallSpec] = &[
@@ -979,12 +1046,15 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_step_yieldable(true)
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
         .with_goes_on(GoesOnSpec {
-            length: "duration_s", pickup: "pickup", fps: 24, every: 17, offset: 5, least: 124, most: 362, carries: 22,
+            length: "duration_s", pickup: "pickup", alone: &["keyframes"], fps: 24, every: 17, offset: 5, least: 124, most: 362, carries: 22,
+            words: "integrated_multimodal_description: [Shot 1] {on}{look}{camera}{people}{light}{place}{happens}{ends}\n\
+                    overall_soundscape: {sound}\nnon_diegetic_music: {music}",
         })
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
-        .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0)"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
+        // Each picture it's pinned to is one latent frame more in a step, of which 17 frames have five.
+        .with_estimate(EstimateSpec { size: &[("seconds", "min(double(request.duration_s) + (request.pickup != null ? double(request.carried_frames) / 24.0 : 0.0), 15.0) + double(size(request.keyframes) + (request.first_frame != null ? 1 : 0) + (request.last_frame != null ? 1 : 0)) * 17.0 / 5.0 / 24.0"), ("steps", "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(size.seconds / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)
@@ -1092,6 +1162,10 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     },
 ];
 
+/// Canonical Qwen-4 MiniMax-H3 Director & Timeline Guide (`cl-1846`), embedded once here and
+/// re-exported to Calcifer and prompt-enhancer consumers.
+pub const DIRECTOR_GUIDE: &str = include_str!("../../../models/minimax-h3/DIRECTOR_GUIDE.md");
+
 /// Canonical specification for `_/minimax-h3`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/minimax-h3",
@@ -1106,7 +1180,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1, 2, 4, 7, 8],
     canvas: None,
     prompting: PromptingSpec {
-        dialect: "six_section",
+        form: Some(PromptForm::H3Sections),
         edit_first: true,
         capabilities: &["t2v", "i2v", "ref2v", "edit"],
         styles: &["cinematic", "realistic", "anime", "commercial"],

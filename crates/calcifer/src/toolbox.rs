@@ -33,7 +33,7 @@ use api::{
     builtins,
     calcifer::tool::{
         self, Browsed, BrowsedPackage, CatalogCheckpoint, CatalogLora, CatalogTool,
-        CatalogToolField, CatalogToolSlot, InstallPackageRequest, InstalledPackage,
+        CatalogToolField, CatalogToolSlot, InstallAnswer, InstallPackageRequest, InstalledPackage,
         InstalledPackages, Tool, ToolCatalog, Tools, UninstalledPackage,
     },
     choices::{self, Choices},
@@ -59,8 +59,9 @@ const MOST_BROWSED: u32 = 200;
 const LISTED: u32 = 50;
 /// How many cards `browse` reads at once; each is read once, then kept.
 const READS: usize = 8;
-/// A Hub slower than this leaves callers with local facts.
-pub(crate) const HUB_LATE: Duration = Duration::from_secs(5);
+/// A Hub slower than this leaves callers with local facts. Longer than a connection is given, so that one that didn't come about is known
+/// to the next (`tensorfs::fetch::just_unreached`).
+pub(crate) const HUB_LATE: Duration = Duration::from_secs(6);
 /// Body limit for `POST /v1/packages/install` (accommodates 32 MiB `.wasm` base64-encoded + JSON metadata).
 pub(crate) const MAX_INSTALL_BODY: usize = 48 << 20;
 /// Timeout for downloading a `.wasm` artifact from TensorHub during `POST /v1/packages/install`.
@@ -193,7 +194,7 @@ async fn list_catalog(
         },
     )
     .await?;
-    let entries = api.model_tags.entries_for_hub(&hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&hub);
     Ok(Json(build_tool_catalog(&tools, &entries, kind.as_deref())))
 }
 
@@ -325,7 +326,11 @@ pub(crate) fn build_tool_catalog(
             let fields: Vec<CatalogToolField> = tool
                 .fields
                 .iter()
-                .filter(|f| !f.hidden)
+                .filter(|f| {
+                    !f.hidden
+                        || (f.inferable && f.when.is_none())
+                        || matches!(f.field.as_str(), "first_frame" | "last_frame")
+                })
                 .map(|f| CatalogToolField {
                     field: f.field.clone(),
                     ty: f.ty,
@@ -469,6 +474,10 @@ pub(crate) async fn browse(
                 || crate::packages_store::validate_package_name(&package)
                     .is_ok_and(|canonical| installed_wasm.contains(&canonical));
             let is_wasm = card.has_wasm_artifact();
+            let needs_cozy = match api::interface::lacked_cozy(card.interface_document()).filter(|_| is_wasm && !is_installed) {
+                Some(cozy) if !older_fits(&api, &hub, &package).await => cozy,
+                _ => String::new(),
+            };
             let summary = card.summary().to_owned();
             (!tools.is_empty()).then(|| BrowsedPackage {
                 package: shown(&package),
@@ -478,6 +487,8 @@ pub(crate) async fn browse(
                 installed: is_installed,
                 builtin: is_builtin,
                 wasm: is_wasm,
+                updates_cozy: !needs_cozy.is_empty() && !crate::cozy::by_hand(&api),
+                needs_cozy,
             })
         }
     });
@@ -491,6 +502,14 @@ pub(crate) async fn browse(
     Ok(Json(Browsed { packages, older }))
 }
 
+/// Whether some release of `package` runs on this cozy.
+async fn older_fits(api: &Arc<Api>, hub: &str, package: &str) -> bool {
+    let Ok(reader) = api.machines.hubs.reader(hub) else { return false };
+    let Ok(read) = cards::releases(&reader, package).await else { return false };
+    let candidates: Vec<String> = api::release::candidates(read.open()).into_iter().map(str::to_owned).collect();
+    runs::target::fitting(api, hub, package, &candidates, &[]).await.is_ok()
+}
+
 /// `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm`
 /// package under `~/.cozy/packages/<sha256>/`.
 pub(crate) async fn installed_packages(
@@ -502,20 +521,38 @@ pub(crate) async fn installed_packages(
 
 /// `POST /v1/packages/install`: validate and install a `.wasm` package from a local file path,
 /// inline base64 bytes, or a TensorHub release carrying a `.wasm` artifact, then emit
-/// `tools.changed`.
+/// `tools.changed`. One from the Hub of which no release runs on this cozy updates cozy first (`cozy::update`).
 pub(crate) async fn install_package(
     State(api): State<Arc<Api>>,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Json<InstalledPackage>, Refusal> {
+) -> Result<Json<InstallAnswer>, Refusal> {
     let asked: InstallPackageRequest = parse(&body?)?;
-    let install_input = resolve_install_input(&api, asked).await.map_err(Refusal)?;
+    let given = |field: &Option<String>| field.as_deref().is_some_and(|field| !field.trim().is_empty());
+    let from_hub = (!given(&asked.path) && !given(&asked.wasm_base64)).then(|| asked.clone());
+    match (install(&api, asked).await, from_hub) {
+        (Err(e), Some(asked)) if e.code == crate::cozy::LACKING => {
+            let (cozy, run) = crate::cozy::update(&api, &shown(&asked.package), e, Some(asked)).await.map_err(Refusal)?;
+            Ok(Json(InstallAnswer::Updating { cozy, run }))
+        }
+        (installed, _) => Ok(Json(InstallAnswer::Installed(installed.map_err(Refusal)?))),
+    }
+}
+
+/// Installs the package `asked`, on this cozy as it is.
+pub(crate) async fn install(api: &Arc<Api>, asked: InstallPackageRequest) -> Result<InstalledPackage, Error> {
+    let row = crate::doing::Listed::of(api.calcifer.clone(), "local", None, ::api::calcifer::OperationKind::Install, &shown(&asked.package), 0);
+    let mut note = None;
+    let install_input = resolve_install_input(api, asked, &mut note).await?;
     let packages = api.packages.clone();
     // It finishes when its caller leaves, so it's what tells the pages.
-    let installed = tokio::task::spawn_blocking(move || packages.install(install_input).inspect(|_| crate::events::tools_changed()))
+    let mut installed = tokio::task::spawn_blocking(move || {
+        let _row = row;
+        packages.install(install_input).inspect(|_| crate::events::tools_changed())
+    })
         .await
-        .map_err(|e| Refusal(Error::internal("package_install_task", e.to_string())))?
-        .map_err(Refusal)?;
-    Ok(Json(installed))
+        .map_err(|e| Error::internal("package_install_task", e.to_string()))??;
+    installed.note = note;
+    Ok(installed)
 }
 
 /// `DELETE /v1/packages/installed/{org}/{name}`: uninstall a `.wasm` package and garbage-collect
@@ -535,6 +572,7 @@ pub(crate) async fn uninstall_package(
 async fn resolve_install_input(
     api: &Arc<Api>,
     asked: InstallPackageRequest,
+    note: &mut Option<String>,
 ) -> Result<InstallInput, Error> {
     let has_path = asked.path.as_deref().is_some_and(|p| !p.trim().is_empty());
     let has_b64 = asked
@@ -574,7 +612,7 @@ async fn resolve_install_input(
             Ok((wasm_bytes, interface_doc))
         })
         .await
-        .map_err(|e| Error::internal("package_read_local", e.to_string()))??;
+        .map_err(|e| crate::project::unfinished(&e, "package_read_local"))??;
 
         return Ok(InstallInput {
             package: asked.package,
@@ -650,9 +688,14 @@ async fn resolve_install_input(
         .filter(|v| !v.is_empty())
     {
         Some(v) => v.to_owned(),
-        None => cards::releases(&reader, &canonical_pkg)
-            .await?
-            .newest(&canonical_pkg)?,
+        None => {
+            let read = cards::releases(&reader, &canonical_pkg).await?;
+            read.newest(&canonical_pkg)?;
+            let candidates: Vec<String> = api::release::candidates(read.open()).into_iter().map(str::to_owned).collect();
+            let (card, why) = runs::target::fitting(api, &hub, &canonical_pkg, &candidates, &[]).await?;
+            *note = why;
+            card.release
+        }
     };
     let root = api.machines.hubs.home().root();
     let card = cards::card(
@@ -664,6 +707,7 @@ async fn resolve_install_input(
     )
     .await?;
 
+    crate::packages_store::fits_this_cozy(&canonical_pkg, &card.release, card.interface_document())?;
     let wasm_meta = card
         .wasm_artifact()
         .ok_or_else(|| wasm_artifact_required_error(&canonical_pkg, &card.release))?;
@@ -850,12 +894,11 @@ async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
         .get(parsed)
         .send()
         .await
-        .map_err(|e| Error::unavailable("wasm_download_failed", format!("Failed to fetch .wasm artifact: {e}")))?;
+        .map_err(|e| Error::unavailable("wasm_download_failed", format!("Cozy couldn't reach the Hub for its file: {e}")))?;
+    let status = response.status().as_u16();
     if !response.status().is_success() {
-        return Err(Error::unavailable(
-            "wasm_download_failed",
-            format!("Hub returned HTTP {} while fetching .wasm artifact.", response.status()),
-        ));
+        let said = if matches!(status, 404 | 410) { "The Hub doesn't have its file any more" } else { "The Hub didn't give out its file" };
+        return Err(Error::unavailable("wasm_download_failed", format!("{said} (HTTP {status}).")));
     }
     if let Some(len) = response.content_length()
         && len > MAX_WASM_BYTES as u64
@@ -873,7 +916,7 @@ async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| {
-            Error::unavailable("wasm_download_failed", format!("Interrupted while reading .wasm artifact: {e}"))
+            Error::unavailable("wasm_download_failed", format!("Its download broke off: {e}"))
         })?;
         if out.len().saturating_add(chunk.len()) > MAX_WASM_BYTES {
             return Err(Error::validation(
@@ -1100,7 +1143,7 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use serde_json::json;
@@ -1117,11 +1160,11 @@ mod tests {
         (root, api)
     }
 
-    fn sample_wasm() -> Vec<u8> {
+    pub(crate) fn sample_wasm() -> Vec<u8> {
         vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     }
 
-    fn sample_interface() -> Value {
+    pub(crate) fn sample_interface() -> Value {
         json!({
             "format": "cozy.package.interface/1",
             "application": "acme_filter:app",
@@ -1200,9 +1243,9 @@ mod tests {
             "path": wasm_path.to_string_lossy(),
         }))
         .unwrap();
-        let Json(installed) = install_package(State(api.clone()), Ok(Bytes::from(body)))
-            .await
-            .unwrap();
+        let Json(InstallAnswer::Installed(installed)) = install_package(State(api.clone()), Ok(Bytes::from(body))).await.unwrap() else {
+            panic!("it updates cozy")
+        };
         assert_eq!(installed.package, "acme/filter");
         assert_eq!(installed.source, tool::PackageSource::Wasm);
         assert_eq!(installed.tools, vec!["acme/filter/apply"]);
@@ -1420,8 +1463,10 @@ mod tests {
                 triggers: vec![],
                 strength: None,
                 expert: Some(klein_expert.clone()),
+                whole: true,
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/anime-klein".into(),
                 role: Some("model".into()),
                 family: Some("flux-3-klein".into()),
@@ -1436,6 +1481,7 @@ mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/cinematic-motion".into(),
                 role: Some("model".into()),
                 family: Some("minimax-h3".into()),
@@ -1449,6 +1495,7 @@ mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
                 family: Some("flux-3-klein".into()),
@@ -1507,6 +1554,10 @@ mod tests {
         // Filtering by `kind = Some("video")` keeps video tools and video checkpoints.
         let videos = build_tool_catalog(&tools, &entries, Some("video"));
         assert!(videos.tools.iter().all(|t| t.makes == "video"));
+        let ltx = videos.tools.iter().find(|t| t.id == "ltx-2.5/generate").expect("ltx-2.5/generate");
+        assert!(ltx.fields.iter().any(|f| f.field == "duration_s"), "hidden inferable duration_s stays routable for cozy/auto");
+        let seedvr2 = videos.tools.iter().find(|t| t.id == "seedvr2/upscale").expect("seedvr2/upscale");
+        assert!(!seedvr2.fields.iter().any(|f| matches!(f.field.as_str(), "batch_size" | "temporal_overlap" | "aspect_ratio")));
         assert!(
             videos
                 .checkpoints

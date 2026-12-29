@@ -5,7 +5,8 @@
 //!
 //! A shared machine is also contained ([`contain`]): it and its executors in one cgroup with a
 //! memory limit the kernel enforces, so a run that outgrows the computer is killed inside it. The
-//! limit is varena's number ([`follow`]); this only applies it.
+//! limit is varena's number ([`follow`]); this only applies it. A person's own computer has no such limit: there its executors only
+//! get a group of their own ([`apart`]).
 use super::{MachineFacts, Stuck, TOKEN_ENV};
 use super::host_memory::{available_outside, computer, events, number};
 use crate::process::{Birth, Exact, State, gone, in_kernel};
@@ -29,10 +30,21 @@ const ROOT: &str = "/sys/fs/cgroup";
 static CONTAINED: OnceLock<Contained> = OnceLock::new();
 
 struct Contained {
-    /// `<own>/cozy-<namespace>`: `machine` (its processes) and every executor scope.
+    /// `<own>/cozy-<namespace>`: every executor scope, and `machine` (its processes) if it's [`contain`]ed.
     root: PathBuf,
+    /// The machine's processes if they're [`apart`], beside `root`.
+    apart: Option<PathBuf>,
     written: Mutex<Option<Budget>>,
 }
+
+/// The group of the machine's own processes.
+const MACHINE: &str = "machine";
+
+/// The `oom_score_adj` of an executor that is [`apart`]: before a browser's tabs, which have 300.
+const FIRST_TO_GO: &str = "500";
+
+/// Whether [`stay_in_ram`] was called. Held while a group is told.
+static STAYS: Mutex<bool> = Mutex::new(false);
 
 /// A budget below this much movement is not written again.
 const MOVED: u64 = 64 << 20;
@@ -170,12 +182,34 @@ fn family() -> BTreeSet<u32> {
     family
 }
 
+/// Whether systemd leaves the cgroups below `unit` to it. `cgroup`: where it is, below a person's manager or the system's.
+fn delegated(unit: &str, cgroup: &Path) -> bool {
+    let mut ask = std::process::Command::new("systemctl");
+    if cgroup.components().any(|c| c.as_os_str().to_string_lossy().starts_with("user@")) {
+        ask.arg("--user");
+    }
+    let said = ask.args(["show", unit, "--property=Delegate", "--value"]).output();
+    said.is_ok_and(|said| said.status.success() && said.stdout.trim_ascii() == b"yes")
+}
+
 /// Contains this machine: its processes move to `<own>/cozy-<namespace>/machine`, the memory
 /// controller is enabled down to its executor scopes, and none of them swaps. Its budget is then
 /// [`follow`]ed. The reason when the host gives no such hierarchy: read-only or v1 (a container),
 /// the memory controller not delegated, or programs other than this machine's in its cgroup (it
 /// moves no one else's).
 pub fn contain(namespace: &str) -> std::result::Result<PathBuf, String> {
+    grouped(namespace, false)
+}
+
+/// The executors of a person's own computer go to a group of their own, `<own>/cozy-<namespace>`, and this process with its others
+/// beside it, to `<own>/machine`. There is no limit on either. So where RAM and swap are used up, the kernel or systemd-oomd ends an
+/// executor and not all of cozy, and one of it before other programs. The reason where that can't be had: as with [`contain`], or a
+/// unit that systemd hasn't delegated.
+pub fn apart(namespace: &str) -> std::result::Result<PathBuf, String> {
+    grouped(namespace, true)
+}
+
+fn grouped(namespace: &str, apart: bool) -> std::result::Result<PathBuf, String> {
     if let Some(contained) = CONTAINED.get() {
         return Ok(contained.root.clone());
     }
@@ -185,21 +219,30 @@ pub fn contain(namespace: &str) -> std::result::Result<PathBuf, String> {
     let own = own_cgroup().map_err(|error| format!("no cgroup of its own: {error}"))?;
     let name = format!("cozy-{namespace}");
     // A machine restarted in place is already inside.
-    let inside = own.file_name().is_some_and(|n| n == "machine")
-        && own.parent().and_then(Path::file_name).is_some_and(|n| n.to_string_lossy() == name);
-    let root = if inside { own.parent().unwrap().to_path_buf() } else { own.join(&name) };
-    let outer = root.parent().unwrap().to_path_buf();
+    let inside = own.file_name().is_some_and(|n| n == MACHINE)
+        && (apart || own.parent().and_then(Path::file_name).is_some_and(|n| n.to_string_lossy() == name));
+    let outer = match (inside, apart) {
+        (false, _) => own.clone(),
+        (true, true) => own.parent().unwrap().to_path_buf(),
+        (true, false) => own.parent().and_then(Path::parent).unwrap().to_path_buf(),
+    };
+    let root = outer.join(&name);
     let failed = |what: &str, path: &Path, error: io::Error| format!("{what} {}: {error}", path.display());
-    let delegated = fs::read_to_string(outer.join("cgroup.controllers")).map_err(|e| failed("read", &outer, e))?;
-    if !delegated.split_whitespace().any(|c| c == "memory") {
+    let controllers = fs::read_to_string(outer.join("cgroup.controllers")).map_err(|e| failed("read", &outer, e))?;
+    if !controllers.split_whitespace().any(|c| c == "memory") {
         return Err(format!("the memory controller is not delegated to {}", outer.display()));
     }
-    let machine = root.join("machine");
+    let unit = outer.file_name().map(|n| n.to_string_lossy()).filter(|n| n.ends_with(".service") || n.ends_with(".scope"));
+    if apart && let Some(unit) = &unit && !delegated(unit, &outer) {
+        return Err(format!("systemd has not delegated {unit}"));
+    }
+    let machine = if apart { outer.join(MACHINE) } else { root.join(MACHINE) };
     if !inside {
         let ours = family();
         let others: Vec<String> = pids(&own)
             .into_iter()
-            .filter(|pid| !ours.contains(pid))
+            // All that is in a unit of cozy's own is cozy's, what a killed one left too.
+            .filter(|pid| !(apart && unit.as_ref().is_some_and(|unit| unit.starts_with("cozy-"))) && !ours.contains(pid))
             .map(|pid| format!("{pid} {}", fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim()))
             .collect();
         if !others.is_empty() {
@@ -229,20 +272,63 @@ pub fn contain(namespace: &str) -> std::result::Result<PathBuf, String> {
         }
     }
     write(&root.join("cgroup.subtree_control"), "+memory").map_err(|e| failed("enable memory under", &root, e))?;
+    if apart {
+        // systemd-oomd ends whole groups when memory gets short, and takes this one only if there is no other.
+        if let Err(error) = rustix::fs::setxattr(&machine, "user.oomd_avoid", b"1", rustix::fs::XattrFlags::empty()) {
+            tracing::debug!("{}: user.oomd_avoid: {error}", machine.display());
+        }
+        let stays = STAYS.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = CONTAINED.set(Contained { root: root.clone(), apart: Some(machine), written: Mutex::new(None) });
+        // Groups can outlive a cozy that was killed. One updated in its place still has the executors of the version before, so what was
+        // set for those stays.
+        if (*stays || !inside) && let Err(why) = swaps(!*stays) {
+            tracing::debug!("{why}");
+        }
+        drop(stays);
+        return Ok(root);
+    }
     // No swap accounting (a kernel built or booted without it): nothing of its swaps to bound.
     match write(&root.join("memory.swap.max"), "0") {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed("write memory.swap.max of", &root, error)),
         _ => (),
     }
-    let _ = CONTAINED.set(Contained { root: root.clone(), written: Mutex::new(None) });
+    let _ = CONTAINED.set(Contained { root: root.clone(), apart: None, written: Mutex::new(None) });
     Ok(root)
+}
+
+/// Whether the memory of a machine that is [`apart`] may go to swap, its own and its executors'. The reason if that can't be set.
+fn swaps(may: bool) -> std::result::Result<(), String> {
+    let Some(contained) = CONTAINED.get() else { return Err("no cgroup of its own".into()) };
+    let groups = contained.apart.iter().flat_map(|machine| [machine, &contained.root]);
+    // Each is told, whatever becomes of the others.
+    let failed: Vec<String> = groups
+        .filter_map(|group| write(&group.join("memory.swap.max"), if may { "max" } else { "0" }).err().map(|e| format!("{}: {e}", group.display())))
+        .collect();
+    if failed.is_empty() { Ok(()) } else { Err(format!("write memory.swap.max of {}", failed.join(", "))) }
+}
+
+/// From now on until this process ends, nothing of this machine's memory goes to swap, whenever its groups are made. Not only until what
+/// asked for it is over: memory that was let go of keeps its bytes. The reason where that can't be had.
+pub fn stay_in_ram() -> std::result::Result<(), String> {
+    let mut stays = STAYS.lock().unwrap_or_else(|e| e.into_inner());
+    *stays = true;
+    swaps(false)
+}
+
+/// Whether the memory of the cozy that process `pid` is may go to swap now. None where cozy can't set that: its executors have no group of
+/// their own, or the kernel doesn't count swap.
+pub fn may_swap(pid: u32) -> Option<bool> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let own = Path::new(ROOT).join(text.lines().find_map(|line| line.strip_prefix("0::"))?.trim_start_matches('/'));
+    let said = fs::read_to_string(own.join("memory.swap.max")).ok().filter(|_| own.file_name().is_some_and(|name| name == MACHINE))?;
+    Some(said.trim() != "0")
 }
 
 /// Applies varena's number to a contained machine's cgroup: `size` turns what the kernel accounts
 /// into (`memory.max`, the reserve kept outside it). Written once it moved [`MOVED`]. None when not
 /// contained. This sizes nothing.
 pub fn follow(size: impl FnOnce(&MachineFacts) -> (u64, u64)) -> Option<io::Result<Budget>> {
-    let contained = CONTAINED.get()?;
+    let contained = CONTAINED.get().filter(|contained| contained.apart.is_none())?;
     let read = || -> io::Result<(MachineFacts, u64)> {
         let root = &contained.root;
         let (Ok(outside), Some(computer)) = (u64::try_from(available_outside()), computer()) else {
@@ -350,9 +436,10 @@ impl Scope {
             let _ = fs::remove_dir(&path);
             return Ok(None);
         }
-        // Contained: it never swaps, and the kernel's OOM killer ends all of it, not one member.
-        if CONTAINED.get().is_some() {
-            for (file, value) in [("memory.swap.max", "0"), ("memory.oom.group", "1")] {
+        // The kernel's OOM killer ends all of it, not one member. Contained, it never swaps; apart, that is its group's.
+        if let Some(contained) = CONTAINED.get() {
+            let never_swaps = contained.apart.is_none().then_some(("memory.swap.max", "0"));
+            for (file, value) in never_swaps.into_iter().chain([("memory.oom.group", "1")]) {
                 if let Err(error) = write(&path.join(file), value) {
                     tracing::warn!("executor scope {}: {file}: {error}", path.display());
                 }
@@ -365,14 +452,17 @@ impl Scope {
         })))
     }
 
-    /// Whether the kernel's OOM killer ended a member: its own `memory.events` counts it (the
-    /// machine's limit or the host's); without one, only that the host killed something since it
+    /// Whether the kernel's OOM killer or systemd-oomd ended a member: its own `memory.events` counts it (the
+    /// machine's limit or the host's), or systemd-oomd's mark on it; without one, only that the host killed something since it
     /// was made, which its caller pairs with a member's death by SIGKILL.
     pub fn oom_killed(&self) -> bool {
         let before = match &self.0 {
             Backend::Cgroup { relative, inode, oom_before } => {
-                let own = Self::path(relative, *inode).and_then(|path| fs::read_to_string(path.join("memory.events")));
-                if let Ok(text) = own {
+                let path = Self::path(relative, *inode);
+                if path.as_ref().is_ok_and(|path| rustix::fs::getxattr(path, "user.oomd_kill", &mut [0u8; 32][..]).is_ok()) {
+                    return true;
+                }
+                if let Ok(text) = path.and_then(|path| fs::read_to_string(path.join("memory.events"))) {
                     return events(&text, &["oom_kill", "oom_group_kill"]) > 0;
                 }
                 *oom_before
@@ -421,8 +511,14 @@ impl Scope {
         }
     }
 
-    /// Move a running process into a cgroup scope (a fork starts in its parent's).
+    /// Move a running process into a cgroup scope (a fork starts in its parent's). On a person's own computer the kernel takes it before
+    /// other programs from then on, when RAM and swap are used up.
     pub fn adopt(&self, pid: u32) -> crate::Result<()> {
+        // Only apart: systemd may stop a whole unit for one member's end (`OOMPolicy=stop`).
+        if CONTAINED.get().is_some_and(|contained| contained.apart.is_some()) {
+            // Ended meanwhile: whoever waits for it sees that.
+            let _ = write(Path::new(&format!("/proc/{pid}/oom_score_adj")), FIRST_TO_GO);
+        }
         match &self.0 {
             Backend::Cgroup { relative, inode, .. } => Ok(OpenOptions::new()
                 .write(true)
@@ -533,7 +629,10 @@ impl Scope {
             return Ok(held);
         }
         let prefix = format!("cozy-executor-{namespace}-");
-        for entry in fs::read_dir(scopes_parent()?)? {
+        let parent = scopes_parent()?;
+        // A version before had them beside the machine, not in a group of their own.
+        let before = CONTAINED.get().filter(|contained| contained.apart.is_some()).and_then(|_| parent.parent()).map(fs::read_dir).transpose()?;
+        for entry in fs::read_dir(&parent)?.chain(before.into_iter().flatten()) {
             let entry = entry?;
             if !entry.file_name().to_string_lossy().starts_with(&prefix) {
                 continue;

@@ -99,14 +99,16 @@ pub(super) enum How<'a> {
     /// `waited`: someone waits for the answer. The question's place is among the runs sent with it, which don't wait for a summary.
     Question { waited: bool, member: &'a host::Member },
     Ahead,
+    /// Not a summary: something else the model is asked beside the conversation, which the chat waits for (`chat_asked`).
+    Beside,
 }
 
 /// One of a package's functions as a chat calls it.
-struct Model {
-    package: Package,
+pub(super) struct Model {
+    pub package: Package,
     made: Map<String, Value>,
-    prompt: String,
-    input: Map<String, Value>,
+    pub prompt: String,
+    pub input: Map<String, Value>,
     /// It's the question's own, so its machine was chosen for it.
     own: bool,
 }
@@ -185,6 +187,75 @@ fn function(tool: &str) -> &str {
 /// It was stopped, or its machine went: that says nothing about the conversation.
 fn passes(error: &Error) -> bool {
     error.code == STOPPED || GONE.contains(&error.code.as_str())
+}
+
+/// Project context scale and token usage for a conversation whose prior `view` ended with `last_room`
+/// (or a model refusal `refused`), matching `Walk::fitted`. Returns `None` when the conversation still
+/// fits within `room.target` for an answer of up to `most` tokens.
+pub(super) fn fit_budget(
+    base_input: &Map<String, Value>,
+    view: &View,
+    pending: &[Value],
+    last_room: Option<Room>,
+    refused: Option<Room>,
+    most: Option<u64>,
+) -> Option<(Scale, Room)> {
+    let (said, returned) = view.messages.split_at(view.answered());
+    let (scale, room) = match (refused, last_room) {
+        (Some(room), _) => (
+            Scale::new(base_input, view.messages.iter().chain(pending.iter()), room.tokens),
+            room,
+        ),
+        (None, Some(room)) => {
+            let scale = Scale::new(base_input, said, room.tokens);
+            (
+                scale,
+                Room {
+                    tokens: room.tokens + scale.part(returned) + scale.part(pending),
+                    ..room
+                },
+            )
+        }
+        (None, None) => return None,
+    };
+    if refused.is_none() && room.answers(most) {
+        return None;
+    }
+    Some((scale, room))
+}
+
+/// Compact a conversation's `view` using `compaction::compact`, returning `(Compacted, chat::Summed)`
+/// so callers (canvas chats and node-scoped Director Chat) share the exact same summarization path.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compact_view<'a>(
+    base_input: &'a Map<String, Value>,
+    prompt: Option<&'a str>,
+    view: &View,
+    earlier: Option<compaction::Summary>,
+    asked: Option<Value>,
+    scale: Scale,
+    next: u64,
+    (limit, reads): (u64, u64),
+    run: &'a (dyn Fn(Map<String, Value>) -> futures_util::future::BoxFuture<'a, Result<Value, Error>> + Send + Sync),
+) -> Result<Option<(compaction::Compacted, chat::Summed)>, Error> {
+    let talk = Talk {
+        input: base_input,
+        prompt,
+        max_tokens: true,
+        messages: view.messages.clone(),
+        earlier,
+        asked,
+        scale,
+        next,
+        limit,
+        reads,
+    };
+    Ok(compaction::compact(talk, run)
+        .await?
+        .map(|compacted| {
+            let summed = view.summed(compacted.clone());
+            (compacted, summed)
+        }))
 }
 
 impl Walk {
@@ -283,8 +354,9 @@ impl Walk {
                 }
                 Ok(None) if refused.is_none() => Ok(view.clone()),
                 Ok(None) => Err(too_long()),
-                // Stopped, or its machine went: the question is placed again, and all of this with it.
-                Err(error) if passes(&error) => Err(error),
+                // Stopped, or its machine went: the question is placed again, and all of this with it. What fails as its project
+                // locks isn't a summary that failed.
+                Err(error) if passes(&error) || stops(&self.project).await => Err(error),
                 Err(error) => {
                     if error.code != MACHINE_LOST {
                         let unsummed = Unsummed { why: inner(&error.message).to_owned(), tokens: room.tokens, stopped: false };
@@ -328,7 +400,7 @@ impl Walk {
     }
 
     /// The call of its model that gave chat `asking`'s answer `last`, without a question. Its box may have another model by now.
-    async fn answered(&self, asking: &Asking<'_>, last: &Version) -> Result<Model, Error> {
+    pub(super) async fn answered(&self, asking: &Asking<'_>, last: &Version) -> Result<Model, Error> {
         let Asking { key, name, doc, i, stand, lock, target, .. } = *asking;
         let tool = last.tool.clone().unwrap_or_default();
         let gone = |why: &str| {
@@ -350,17 +422,18 @@ impl Walk {
         let gone_files = BTreeSet::new();
         let call = binder::Call { name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone_files, pickup: None, inline: &[], enhanced: None };
         let mut input = binder::bind(&call)?.payload;
-        functions::offered(name, &mut input, true)?;
+        functions::offered(&mut input, &maker.accepts, true);
         Ok(Model { package, made, prompt, input, own: false })
     }
 
     /// `input` answered by `model`, in a run of its own: its result. The same asked again is the same run, for another take of a question or
     /// after a restart, unless that one came to nothing.
-    async fn summed(&self, asking: &Asking<'_>, model: &Model, input: Map<String, Value>) -> Result<Value, Error> {
+    pub(super) async fn summed(&self, asking: &Asking<'_>, model: &Model, input: Map<String, Value>) -> Result<Value, Error> {
         let Asking { key, name, target, stands, how, .. } = *asking;
         let maker = model.package.maker()?.ok_or_else(|| Error::new(Kind::NotFound, compaction::FAILED, "its model isn't there"))?;
         let digest = hex::encode(Sha256::digest(json!([maker.target(), model.made, input]).to_string()));
-        let wanted = || self.folder().walk_now().map(|walk| stands(&walk.walk));
+        // Not while its project locks: that ends its run, and another would keep it open.
+        let wanted = || Ok::<_, Error>(!vault::hidden(&self.project.root) && stands(&self.folder().walk_now()?.walk));
         let mut n = 0;
         loop {
             let under = format!("compact-{}-{n}", &digest[..32]);
@@ -371,13 +444,20 @@ impl Walk {
                 }
                 Some(run) => (run, None),
                 None => {
+                    if !wanted()? {
+                        return Err(stopped());
+                    }
                     let priority = match how {
                         How::Question { waited: false, .. } => Priority::Normal,
                         How::Ahead if !self.project.sums.borrow().awaited(key) => Priority::Batch,
                         _ => Priority::Interactive,
                     };
                     let job = if model.own { key } else { &under };
-                    let ready = self.ready(&under, job, input.clone(), &model.package, name, &model.made, target, priority, None).await?;
+                    let member = match how {
+                        How::Question { member, .. } => Some(member),
+                        _ => None,
+                    };
+                    let ready = self.ready(&under, job, input.clone(), &model.package, name, &model.made, target, priority, &[], member).await?;
                     let submit = self.of_project(ready.submit);
                     let on_the_way = OnTheWay::new(&self.on_the_way, key);
                     (self.again(|| self.host.submit_same(&under, submit.clone())).await?, Some(on_the_way))
@@ -396,7 +476,7 @@ impl Walk {
                 continue;
             }
             let ended = match how {
-                How::Question { .. } => self.host.ended(&run.id).await?,
+                How::Question { .. } | How::Beside => self.host.ended(&run.id).await?,
                 How::Ahead => match self.out_of_the_way(asking, &run).await? {
                     Some(ended) => ended,
                     None => continue,
@@ -540,9 +620,9 @@ impl Unsummed {
     }
 }
 
-/// Whether nothing goes on for `project` here: it's closing, or its folder was moved.
+/// Whether nothing goes on for `project` here: it's locking or closing, or its folder was moved.
 async fn stops(project: &Arc<Project>) -> bool {
-    !project.in_place() || vault::admit_work(project).await.is_err()
+    !project.in_place() || vault::closes(project).await
 }
 
 /// Goes on with every summary `project` owes ahead of time, each in a task of its own.
@@ -574,8 +654,12 @@ pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     }
 }
 
-/// What `wanted` names, by its box and answer, was stopped by a person: no summary of it is made ahead of time any more.
+/// What `wanted` names, by its box and answer, was stopped by a person: no summary of it is made ahead of time any more. A lock stops
+/// everything, but its project still owes those summaries: they're asked for again once it's open.
 pub(super) fn halted(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool) -> Result<(), Error> {
+    if vault::hidden(&project.root) {
+        return Ok(());
+    }
     let sums = project.folder.walk_now()?.walk.sums;
     let stops: Vec<String> = sums.into_iter().filter(|(answer, sum)| wanted(&sum.name, answer)).map(|(answer, _)| answer).collect();
     if stops.is_empty() {

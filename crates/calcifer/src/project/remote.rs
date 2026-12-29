@@ -4,7 +4,7 @@ use std::{fs::File, sync::Arc};
 
 use ::api::hub::{Client, Credential};
 use platform::durable::FileAt as _;
-use api::{config::Origin, error::{Error, Kind}};
+use api::{calcifer::OperationKind, config::Origin, error::{Error, Kind}};
 use tensorfs::{
     err::{Code, Refusal as Failed},
     fetch::{self, Endpoint, Request, SourcePolicy, TokenProvider},
@@ -12,7 +12,7 @@ use tensorfs::{
 };
 
 use super::{Project, folder};
-use crate::api::Api;
+use crate::{Calcifer, api::Api, doing::Listed};
 
 /// A signed-in client's Bearer on each request.
 struct Signed(Client);
@@ -64,7 +64,7 @@ async fn held(endpoint: &Endpoint, file: &folder::File) -> Result<Option<Vec<Obj
 }
 
 /// One file fetched as a real file: resuming any partial download, held to its digest, then named.
-async fn fetch(project: &Project, endpoint: &Endpoint, wanted: folder::File) -> Result<(), Failed> {
+async fn fetch(project: &Project, endpoint: &Endpoint, wanted: folder::File, row: &Listed<&Calcifer>) -> Result<(), Failed> {
     let (path, sha256) = (wanted.path.clone(), wanted.sha256.clone());
     let Some(objects) = held(endpoint, &wanted).await? else {
         return Err(Failed { code: Code::REF_NOT_FOUND, detail: format!("{path} is not stored at the Hub") });
@@ -79,12 +79,15 @@ async fn fetch(project: &Project, endpoint: &Endpoint, wanted: folder::File) -> 
     let from = file.metadata().map_err(named)?.len();
     let from = if from > total { 0 } else { from };
     file.set_len(from).map_err(named)?;
+    row.sized(total);
     let mut start = 0;
     for object in &objects {
         let end = start + object.length;
         if from < end {
             let mut landing = |within: u64, frame: &[u8]| {
-                file.write_all_at(frame, start + within).map_err(named)
+                file.write_all_at(frame, start + within).map_err(named)?;
+                row.moved(start + within + frame.len() as u64);
+                Ok::<_, Failed>(())
             };
             endpoint.read(object, from.saturating_sub(start), &mut landing).await?;
         }
@@ -116,8 +119,8 @@ async fn fetch(project: &Project, endpoint: &Endpoint, wanted: folder::File) -> 
     Ok(())
 }
 
-/// One file of `project` fetched from `hub`, when it holds it: what a cut needs of a piece. Err: why not.
-pub(super) async fn pull_one(api: &Api, project: &Project, hub: &str, file: folder::File) -> Result<(), String> {
+/// One file of `project` fetched from `hub`, when it holds it: what a cut needs of a piece, a take of box `name`. Err: why not.
+pub(super) async fn pull_one(api: &Api, project: &Project, hub: &str, file: folder::File, name: &str) -> Result<(), String> {
     let hub = match hub {
         "" => api.machines.hubs.hub.clone(),
         hub => Origin::parse(hub).map_err(|e| e.into_message())?,
@@ -126,8 +129,9 @@ pub(super) async fn pull_one(api: &Api, project: &Project, hub: &str, file: fold
     let held = project.moving.lock().await;
     crate::events::project_settled(&project.folder.dir);
     let store = project.folder.dir.join(folder::FILES);
+    let row = api.calcifer.listed("local", Some(&project.located()), OperationKind::Import, name, file.length);
     let fetched = match std::fs::create_dir_all(&store) {
-        Ok(()) => fetch(project, &endpoint, file).await.map_err(|e| failed(e).into_message()),
+        Ok(()) => fetch(project, &endpoint, file, &row).await.map_err(|e| failed(e).into_message()),
         Err(e) => Err(format!("{}: {e}", store.display())),
     };
     // Its move ended: a transition waiting on it looks again.

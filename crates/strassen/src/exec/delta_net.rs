@@ -12,8 +12,8 @@
 //!   [`ConvHistoryState`]) supporting `checkpoint()`, `restore()`,
 //!   `rollback_to(consumed_rows)`, and O(1) copy-on-write `fork()` so speculative rejection
 //!   replays ONLY the kept valid inputs and produces bit-exact equivalence to serial execution.
-//! - CUDA dispatch parameter builders targeting unmodified upstream `ggml/src/ggml-cuda/`
-//!   `gated_delta_net.cu` and `ssm-conv.cu` shims via `cuda_ffi` (`n_tokens = valid_rows` only).
+//! - A CUDA dispatch parameter builder targeting the unmodified upstream `ggml/src/ggml-cuda/`
+//!   `gated_delta_net.cu` shim via `cuda_ffi` (`n_tokens = valid_rows` only).
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CuDevicePtr, GgmlGdnLaunch, GgmlSsmConvLaunch};
+use crate::cuda_ffi::{CuDevicePtr, GgmlGdnLaunch};
 
 /// Typed errors emitted by Gated DeltaNet and causal convolution state operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1176,7 +1176,7 @@ pub fn causal_depthwise_conv1d_f32(
 }
 
 // ============================================================================
-// CUDA Dispatch Plan & Launch Builders (`ggml_gdn` + `ggml_ssm_conv`)
+// CUDA Dispatch Plan & Launch Builder (`ggml_gdn`)
 // ============================================================================
 
 /// Backend-neutral validated launch plan for dispatching Gated DeltaNet to the unmodified
@@ -1315,110 +1315,6 @@ impl DeltaNetCudaPlan {
             rq3: self.rq3,
             kda: false,
             allow_mma_prefill: self.allow_mma_prefill,
-        }
-    }
-}
-
-/// Backend-neutral validated launch plan for dispatching causal depthwise Conv1d (`dilation == 1`)
-/// to unmodified upstream `ggml/src/ggml-cuda/ssm-conv.cu` (`strassen_ggml_ssm_conv`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SsmConvCudaPlan {
-    pub nc: i32,
-    pub nr: i32,
-    pub n_t: i32,
-    pub n_s: i32,
-    pub src0_nb0: i32,
-    pub src0_nb1: i32,
-    pub src0_nb2: i32,
-    pub src1_nb1: i32,
-    pub dst_nb0: i32,
-    pub dst_nb1: i32,
-    pub dst_nb2: i32,
-    pub apply_silu: bool,
-}
-
-impl SsmConvCudaPlan {
-    /// Build a validated single-sequence `ssm_conv` CUDA launch plan over ONLY valid prefix rows.
-    pub fn single_sequence(
-        spec: &ConvHistorySpec,
-        bucket_rows: usize,
-        mask: RowMask<'_>,
-        apply_silu: bool,
-    ) -> DeltaNetResult<Option<Self>> {
-        spec.validate()?;
-        if spec.dilation != 1 {
-            return Err(DeltaNetError::CudaDispatchRefused(format!(
-                "ggml_ssm_conv requires dilation == 1 (got {}); route dilated conv1d through dilated_causal_conv1d_silu_f32",
-                spec.dilation
-            )));
-        }
-        if !matches!(spec.kernel_size, 2 | 3 | 4 | 5 | 7 | 9 | 15) {
-            return Err(DeltaNetError::CudaDispatchRefused(format!(
-                "ggml_ssm_conv unsupported kernel_size={} (supported: 2, 3, 4, 5, 7, 9, 15)",
-                spec.kernel_size
-            )));
-        }
-        if !spec.channels.is_multiple_of(128) {
-            return Err(DeltaNetError::CudaDispatchRefused(format!(
-                "ggml_ssm_conv requires channels divisible by 128, got {}",
-                spec.channels
-            )));
-        }
-        let Some(valid_rows) = mask.contiguous_prefix_len(bucket_rows)? else {
-            return Err(DeltaNetError::CudaDispatchRefused(
-                "non-contiguous valid-row mask must be split or compacted before ggml_ssm_conv launch"
-                    .into(),
-            ));
-        };
-        if valid_rows == 0 {
-            return Ok(None);
-        }
-        let nc = to_i32_checked(spec.kernel_size, "kernel_size")?;
-        let nr = to_i32_checked(spec.channels, "channels")?;
-        let n_t = to_i32_checked(valid_rows, "valid_rows")?;
-        let total_t = spec.kernel_size - 1 + valid_rows;
-        Ok(Some(Self {
-            nc,
-            nr,
-            n_t,
-            n_s: 1,
-            src0_nb0: 4,
-            src0_nb1: to_i32_checked(total_t * 4, "src0_nb1")?,
-            src0_nb2: to_i32_checked(spec.channels * total_t * 4, "src0_nb2")?,
-            src1_nb1: to_i32_checked(spec.kernel_size * 4, "src1_nb1")?,
-            dst_nb0: 4,
-            dst_nb1: to_i32_checked(spec.channels * 4, "dst_nb1")?,
-            dst_nb2: to_i32_checked(valid_rows * spec.channels * 4, "dst_nb2")?,
-            apply_silu,
-        }))
-    }
-
-    /// Construct the safe `cuda_ffi::GgmlSsmConvLaunch` descriptor for device pointers.
-    #[cfg(feature = "cuda")]
-    pub fn to_ggml_launch(
-        self,
-        src0: CuDevicePtr,
-        src1: CuDevicePtr,
-        bias: Option<CuDevicePtr>,
-        dst: CuDevicePtr,
-    ) -> GgmlSsmConvLaunch {
-        GgmlSsmConvLaunch {
-            src0,
-            src1,
-            bias,
-            dst,
-            src0_nb0: self.src0_nb0,
-            src0_nb1: self.src0_nb1,
-            src0_nb2: self.src0_nb2,
-            src1_nb1: self.src1_nb1,
-            dst_nb0: self.dst_nb0,
-            dst_nb1: self.dst_nb1,
-            dst_nb2: self.dst_nb2,
-            nc: self.nc,
-            nr: self.nr,
-            n_t: self.n_t,
-            n_s: self.n_s,
-            apply_silu: self.apply_silu,
         }
     }
 }
@@ -1950,13 +1846,5 @@ mod tests {
             Err(DeltaNetError::CudaDispatchRefused(_))
         ));
 
-        let conv_spec = ConvHistorySpec::new(256, 4, 1, 5).unwrap();
-        let conv_plan =
-            SsmConvCudaPlan::single_sequence(&conv_spec, 16, RowMask::ValidPrefix(13), true)
-                .unwrap()
-                .expect("valid ssm_conv plan");
-        assert_eq!(conv_plan.n_t, 13);
-        assert_eq!(conv_plan.nc, 4);
-        assert_eq!(conv_plan.nr, 256);
     }
 }

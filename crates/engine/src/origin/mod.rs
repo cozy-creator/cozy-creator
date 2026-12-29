@@ -217,6 +217,8 @@ pub(crate) struct Machine {
     fetchers: Mutex<Vec<(Key, Arc<Fetcher>)>>,
     near: Mutex<Near>,
     ended: Stop,
+    /// A person's own computer, which may have no network: what can't be reached isn't waited for.
+    own: bool,
 }
 
 /// What the datacenter volume holds of what was asked (cl-1282): objects by sha256 (`Machine::near`) and headers by id
@@ -248,9 +250,14 @@ async fn drive_header(volume: &VolumeOrigin, id: &str) -> Option<Option<Arc<(Obj
 impl Machine {
     /// Fetches into `store`, reading the datacenter volume mounted at `volume` first.
     pub(crate) fn new(store: Arc<Store>, volume: Option<&Path>) -> io::Result<Arc<Machine>> {
+        Machine::with(store, volume, false)
+    }
+
+    /// `new`, on a person's own computer when it's `own`.
+    pub(crate) fn with(store: Arc<Store>, volume: Option<&Path>, own: bool) -> io::Result<Arc<Machine>> {
         let runtime = tensorfs::fetch::runtime().map_err(io::Error::other)?;
         let volume = volume.and_then(|path| VolumeOrigin::mounted(path, VOLUME_TTL));
-        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default(), ended: Stop::default() }))
+        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default(), ended: Stop::default(), own }))
     }
 
     /// The machine stops: every wait on a Hub or a download ends now, and any begun later at once.
@@ -260,6 +267,10 @@ impl Machine {
 
     pub(crate) fn ended(&self) -> &Stop {
         &self.ended
+    }
+
+    pub(crate) fn own(&self) -> bool {
+        self.own
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {
@@ -448,9 +459,9 @@ impl Machine {
         let (fetcher, origin) = (self.of(remote)?, remote.origin.clone());
         let (header, components) = (header.clone(), components.map(<[String]>::to_vec));
         self.block(stop, async move {
-            let want = |components| Want { components, priority, progress: progress.as_deref() };
+            let want = |components| Want { components, priority, progress: progress.as_deref(), model: true };
             // Its structure is what a resolve reads: ahead of the weights in line (`priority::metadata`).
-            let shape = Want { components: Some(&[]), priority: priority::metadata(priority), progress: progress.as_deref() };
+            let shape = Want { components: Some(&[]), priority: priority::metadata(priority), progress: progress.as_deref(), model: false };
             let structure = fetcher.pull_header(&origin, &header, &shape).await?;
             if components.as_deref() == Some(&[]) {
                 return Ok(structure);
@@ -470,7 +481,7 @@ impl Machine {
             .map(|(remote, objects, priority)| Ok((self.of(&remote)?, remote.origin, objects, priority)))
             .collect::<Result<Vec<_>>>()?;
         let mut all = Box::pin(async move {
-            let lines: Vec<Want> = wants.iter().map(|(.., priority)| Want { components: None, priority: *priority, progress: Some(progress.as_ref()) }).collect();
+            let lines: Vec<Want> = wants.iter().map(|(.., priority)| Want { components: None, priority: *priority, progress: Some(progress.as_ref()), model: true }).collect();
             let each = wants.iter().zip(&lines).map(|((fetcher, origin, objects, _), want)| fetcher.objects(origin, objects, want));
             let mut landed = Landed::default();
             for one in futures_util::future::try_join_all(each).await? {
@@ -494,16 +505,25 @@ impl Machine {
         wanted.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
     }
 
-    /// Each of `objects` here, fetched from `remote` when absent.
+    /// Each of `objects` here, fetched from `remote` when absent: records, code, the machine's own release. A model's are `weights`.
     pub(crate) fn objects(&self, remote: &Remote, objects: &[ObjectRef], priority: u64, stop: &Stop) -> Result<Landed> {
+        self.fetch(remote, objects, priority, false, stop)
+    }
+
+    /// `objects` of a model, which leave its room on the disk (`Store::models_leave`).
+    pub(crate) fn weights(&self, remote: &Remote, objects: &[ObjectRef], priority: u64, stop: &Stop) -> Result<Landed> {
+        self.fetch(remote, objects, priority, true, stop)
+    }
+
+    fn fetch(&self, remote: &Remote, objects: &[ObjectRef], priority: u64, model: bool, stop: &Stop) -> Result<Landed> {
         let (fetcher, origin) = (self.of(remote)?, remote.origin.clone());
         let objects = objects.to_vec();
         self.block(stop, async move {
-            fetcher.objects(&origin, &objects, &Want { priority, ..Want::default() }).await
+            fetcher.objects(&origin, &objects, &Want { priority, model, ..Want::default() }).await
         })
     }
 
-    /// Wants `objects` at `priority` until the returned handle is aborted or they land.
+    /// Wants a model's `objects` at `priority` until the returned handle is aborted or they land.
     pub(crate) fn want(&self, remote: &Remote, objects: Vec<ObjectRef>, priority: u64) -> Result<tokio::task::JoinHandle<Result<Landed>>> {
         self.want_observed(remote, objects, priority, |_| {})
     }
@@ -517,7 +537,7 @@ impl Machine {
         let completion = FetchCompletion(Some(settled));
         let mut wanted = Box::pin(async move {
             let mut completion = completion;
-            let result = fetcher.objects(&origin, &objects, &Want { priority, ..Want::default() }).await;
+            let result = fetcher.objects(&origin, &objects, &Want { priority, model: true, ..Want::default() }).await;
             if let Some(settled) = completion.0.take() { settled(&result); }
             result
         });
@@ -713,6 +733,48 @@ mod tests {
         let prepare = priority::prepare(5, false, 0);
         assert_eq!(priority::with_absent(prepare, lora_bytes), prepare);
         assert_eq!(priority::with_absent(priority::BEHIND, lora_bytes), priority::BEHIND);
+    }
+
+    /// Where models leave more free than there is, no way to a model's bytes asks its origin for any, whoever wants them and whatever a
+    /// quote said of them (cl-1762); a record, code and the machine's own release still come.
+    #[test]
+    fn no_way_to_a_models_bytes_passes_its_floor() {
+        use tensorfs::{fetch::{Boxed, Location}, format::{Body, Component, Dtype, Location as At, Tensor}};
+        struct Folder(std::path::PathBuf, Arc<Mutex<Vec<String>>>);
+        impl Origin for Folder {
+            fn locate<'a>(&'a self, objects: &'a [ObjectRef]) -> Boxed<'a, Result<Vec<Location>>> {
+                self.1.lock().unwrap().extend(objects.iter().map(|object| object.sha256.clone()));
+                Box::pin(async move { Ok(objects.iter().map(|object| Location::File(self.0.join(&object.sha256))).collect()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::shared(dir.path().join("store")).unwrap());
+        store.share_disk(crate::reclaim::measure(dir.path()).unwrap().available + GIB, Duration::ZERO, |_| false);
+        let put = |bytes: &[u8]| {
+            let object = ObjectRef::of(bytes);
+            std::fs::write(dir.path().join(&object.sha256), bytes).unwrap();
+            object
+        };
+        let (weights, code) = (put(&[7; 4096]), put(b"code"));
+        let weight = Tensor { key: "weight".into(), dtype: Dtype::BF16, shape: vec![2048], body: Body::Data(At { chunk: 0, offset: 0, length: weights.length }) };
+        let whole = Component { name: "transformer".into(), tensors: vec![weight], ..Default::default() };
+        let header = put(&Header::new(vec![weights.clone()], None, vec![whole], Default::default()).unwrap().to_cbor().unwrap());
+        let asked = Arc::<Mutex<Vec<String>>>::default();
+        let remote = Remote { origin: Arc::new(Folder(dir.path().into(), asked.clone())), trust: None };
+        let machine = Machine::new(store.clone(), None).unwrap();
+        let (stop, one) = (Stop::default(), vec![weights.clone()]);
+        let ways = [
+            machine.weights(&remote, &one, priority::EMERGENCY, &stop),
+            machine.all(vec![(remote.clone(), one.clone(), 0)], Arc::default(), &|| {}, &stop),
+            machine.runtime.block_on(machine.want(&remote, one, 0).unwrap()).unwrap(),
+            machine.pull(&remote, &header, None, 0, None, &stop).map(|pulled| pulled.landed),
+        ];
+        for way in ways {
+            assert_eq!(way.unwrap_err().code, Code::CAPACITY_EXHAUSTED);
+        }
+        machine.objects(&remote, std::slice::from_ref(&code), 0, &stop).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [header.sha256, code.sha256]);
+        assert!(!store.holds(&weights));
     }
 
     #[test]

@@ -23,9 +23,13 @@ fn removal_keeps_shared_and_unrelated_cached_models() {
     let unrelated = store.put_bytes(b"unrelated weights").unwrap();
     let (header, tree) = model(&store, "test/first", "1", vec![shared.clone(), first.clone()]);
     let (_, second_tree) = model(&store, "test/second", "1", vec![shared.clone(), second.clone()]);
-    model(&store, "test/unrelated", "1", vec![unrelated.clone()]);
+    let (_, unrelated_tree) = model(&store, "test/unrelated", "1", vec![unrelated.clone()]);
+    let last_used = store.root().join("uses").join(&unrelated_tree.sha256);
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    platform::durable::set_times(&last_used, fs::FileTimes::new().set_modified(long_ago)).unwrap();
     let removed = store.remove_cached_model("test/first").unwrap();
     assert!(removed.removed);
+    assert!(fs::metadata(&last_used).unwrap().modified().unwrap() <= long_ago, "removing one is no use of another");
     assert_eq!(removed.cache_bytes_removed, header.length + tree.length + first.length);
     assert_eq!(removed.retained_bytes, shared.length);
     assert!(store.get_ref("test/first").unwrap().is_none());

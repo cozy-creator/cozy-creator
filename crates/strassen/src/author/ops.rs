@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::author::needs::SlotConfig;
 use crate::author::net::{
-    AuthorError, AuthorResult, BiasMode, Index, InputRecorder, Net, RecordedSeq, RecordedSeqSeg,
+    AuthorError, AuthorResult, BiasMode, CausalConv3d, Index, InputRecorder, Net, RecordedSeq, RecordedSeqSeg,
     Value, WeightResolver, WeightSlot,
 };
 use crate::exec::graph::{
@@ -452,6 +452,26 @@ impl DenseAttention {
     #[doc(hidden)]
     pub fn from_policy(policy: crate::adapter::AttentionPolicy) -> Self {
         Self(policy)
+    }
+
+    /// Return a copy of this attention selection with additional layer indices protected at
+    /// lossless 16-bit precision whenever attention was resolved automatically (i.e. not
+    /// explicitly pinned by the caller via `--attention-backend`).
+    pub fn with_outlier_layers(mut self, layers: impl IntoIterator<Item = usize>) -> Self {
+        if !self.0.explicit_backend {
+            for layer in layers {
+                if !self.0.outlier_layers.contains(&layer) {
+                    self.0.outlier_layers.push(layer);
+                }
+            }
+        }
+        self
+    }
+
+    /// Returns `true` if `layer` is currently protected as a 16-bit lossless outlier layer.
+    #[inline]
+    pub fn is_outlier_layer(&self, layer: usize) -> bool {
+        self.0.outlier_layers.contains(&layer)
     }
 
     fn resolve_params<'g>(
@@ -1733,6 +1753,52 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<Value<'g>> {
         self.net.linear_opt_bias(name, x, out_features)
     }
+    fn cast_for_linear_weight(&self, name: &str, x: Value<'g>) -> AuthorResult<Value<'g>> {
+        let x_dt = self.dtype(x)?;
+        let w_dt = match self.weight_encoding(&format!("{name}.weight"))? {
+            WeightEncoding::F32 => DType::F32,
+            WeightEncoding::Bf16 => DType::Bf16,
+            WeightEncoding::F16 => DType::Fp16,
+            _ => x_dt,
+        };
+        if x_dt != w_dt {
+            self.cast(x, w_dt)
+        } else {
+            Ok(x)
+        }
+    }
+    /// Linear projection `y = x @ W^T` casting `x` to match the stored dense weight dtype
+    /// (`F32`, `Bf16`, or `Fp16`; quantized weights keep `x`'s dtype).
+    pub fn linear_auto_cast(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        out_features: usize,
+    ) -> AuthorResult<Value<'g>> {
+        let x_in = self.cast_for_linear_weight(name, x)?;
+        self.net.linear(name, x_in, out_features)
+    }
+    /// Linear projection with required bias `y = x @ W^T + b` casting `x` to match the stored
+    /// dense weight dtype (`F32`, `Bf16`, or `Fp16`; quantized weights keep `x`'s dtype).
+    pub fn linear_bias_auto_cast(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        out_features: usize,
+    ) -> AuthorResult<Value<'g>> {
+        let x_in = self.cast_for_linear_weight(name, x)?;
+        self.net.linear_bias(name, x_in, out_features)
+    }
+    /// Linear projection with optional bias casting `x` to match the stored dense weight dtype.
+    pub fn linear_opt_bias_auto_cast(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        out_features: usize,
+    ) -> AuthorResult<Value<'g>> {
+        let x_in = self.cast_for_linear_weight(name, x)?;
+        self.net.linear_opt_bias(name, x_in, out_features)
+    }
     pub fn linear_with_keys(
         &self,
         name: &str,
@@ -1888,6 +1954,20 @@ impl<'g> Ops<'g> {
             groups,
             bias_mode,
         )
+    }
+    /// 3D convolution with channels last (`[N, T, H, W, C]`) whose temporal kernel sees only the past, in one op with what
+    /// surrounds it in a residual block: GroupNorm over each frame, SiLU and padding before it, and a sum after it. The
+    /// second value is there if [`CausalConv3d::keep`] asks for frames. On a card, norm and padding take a number of
+    /// channels that 8 divides.
+    pub fn causal_conv3d(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        out_channels: usize,
+        kernel: [usize; 3],
+        with: CausalConv3d<'g, '_>,
+    ) -> AuthorResult<(Value<'g>, Option<Value<'g>>)> {
+        self.net.causal_conv3d(name, x, out_channels, kernel, with)
     }
     pub fn qk_norm_rope(
         &self,
@@ -2353,6 +2433,15 @@ impl<'g> Ops<'g> {
     pub fn cast(&self, x: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
         self.net.cast(x, target)
     }
+    /// Cast `x` to `target` only when `self.dtype(x)? != target` (zero-op when dtypes already match).
+    #[inline]
+    pub fn cast_if_needed(&self, x: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
+        if self.dtype(x)? != target {
+            self.net.cast(x, target)
+        } else {
+            Ok(x)
+        }
+    }
     pub fn reshape(
         &self,
         x: Value<'g>,
@@ -2434,5 +2523,51 @@ impl<'g> Ops<'g> {
             });
         }
         self.net.concat(inputs, axis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::author::net::MemoryWeightResolver;
+    use crate::exec::graph::OpKind;
+
+    #[test]
+    fn linear_auto_cast_and_cast_if_needed_match_dense_weight_encoding() {
+        let mut weights = MemoryWeightResolver::new();
+        weights.insert(WeightSlot::DEFAULT, "w_f32.weight", 4 * 4 * 4, WeightEncoding::F32);
+        weights.insert(WeightSlot::DEFAULT, "w_f32.bias", 4 * 4, WeightEncoding::F32);
+        weights.insert(WeightSlot::DEFAULT, "w_bf16.weight", 4 * 4 * 2, WeightEncoding::Bf16);
+        weights.insert(WeightSlot::DEFAULT, "w_f16.weight", 4 * 4 * 2, WeightEncoding::F16);
+        weights.insert(WeightSlot::DEFAULT, "w_i8.weight", 4 * 4, WeightEncoding::Int8);
+
+        let g = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![2, 4], DType::Bf16))],
+            &weights,
+            |ops, xs| {
+                let x_same = ops.cast_if_needed(xs[0], DType::Bf16)?;
+                assert_eq!(x_same, xs[0], "cast_if_needed must be a no-op when dtype matches");
+                let y_f32 = ops.linear_bias_auto_cast("w_f32", x_same, 4)?;
+                assert_eq!(ops.dtype(y_f32)?, DType::F32);
+                let y_bf16 = ops.linear_auto_cast("w_bf16", y_f32, 4)?;
+                assert_eq!(ops.dtype(y_bf16)?, DType::Bf16);
+                let y_f16 = ops.linear_opt_bias_auto_cast("w_f16", y_bf16, 4)?;
+                assert_eq!(ops.dtype(y_f16)?, DType::Fp16);
+                let y_i8 = ops.linear_auto_cast("w_i8", ops.cast_if_needed(y_f16, DType::Bf16)?, 4)?;
+                assert_eq!(ops.dtype(y_i8)?, DType::Bf16);
+                Ok(y_i8)
+            },
+        )
+        .unwrap();
+
+        let cast_targets: Vec<DType> = g
+            .nodes
+            .iter()
+            .filter_map(|op| match op.op {
+                OpKind::Cast { target } => Some(target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cast_targets, vec![DType::F32, DType::Bf16, DType::Fp16, DType::Bf16]);
     }
 }

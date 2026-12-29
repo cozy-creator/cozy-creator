@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::gc::Collected;
+use super::gc::{Collected, For};
 use super::writer::LeaseGate;
 use super::{fail, invalid, is_digest, platform, Result, Store};
 use crate::format::{Header, Model, ObjectRef};
@@ -261,14 +261,32 @@ impl Store {
     /// bytes and a reserve, drop the least recently used (nothing is ever evicted for age alone,
     /// tfs-311). False when `incoming` still does not fit.
     ///
+    /// On a disk that models share (`share_disk`) no model goes here: a person hears of each that does, and here nobody would say it. Files
+    /// go there only once it's really full (`lacks`), or an upload would push out what came just before it.
+    ///
     /// Order (cl-1081): machine garbage (`on_short`, ending idle executors whose open models alone
     /// keep room), cut fetches' partials, speculative guesses (`collect_guessed`, cl-1104), derived
     /// pages (`crate::derived::give_back`), then LRU models no active hold or lease pins.
     pub fn maintain(&self, incoming: u64) -> Result<bool> {
+        self.keeps_free(incoming, false)
+    }
+
+    /// What the disk lacks for `incoming` bytes of a `model`'s, or of anything else: that keeps free what models do elsewhere, but on a disk
+    /// they share, where they leave far more, only what no write may take (`room_for_files`).
+    fn lacks(&self, incoming: u64, model: bool) -> Result<u64> {
+        if model || self.models_leave() == 0 {
+            return shortfall(&self.root, incoming, 0);
+        }
+        let (free, leaves) = super::room_for_files(&self.root)?;
+        Ok(leaves.saturating_add(incoming.max(1)).saturating_sub(free))
+    }
+
+    /// `maintain` for bytes that are a `model`'s, or not.
+    pub(super) fn keeps_free(&self, incoming: u64, model: bool) -> Result<bool> {
         if !self.cache {
             return Ok(true);
         }
-        let short = || shortfall(&self.root, incoming);
+        let short = || self.lacks(incoming, model);
         if short()? == 0 {
             return Ok(true);
         }
@@ -305,7 +323,7 @@ impl Store {
         }
         if !fits && incoming > 0 {
             tracing::warn!(
-                "tensorfs: {} doesn't fit in {} ({} short): what's left is in use",
+                "tensorfs: {} doesn't fit in {} ({} short): what's left is in use, or goes only when a person says so",
                 super::gc::size(incoming),
                 self.root.display(),
                 super::gc::size(short()?)
@@ -315,20 +333,33 @@ impl Store {
     }
 
     /// Frees room for `incoming` bytes now: cut fetches' partials, guesses, derived pages, then LRU
-    /// unheld lanes until it fits. Never call from inside `on_short`.
+    /// unheld lanes until it fits, but no model on a disk they share. Never call from inside `on_short`.
     pub fn make_room(&self, incoming: u64) -> Result<Collected> {
+        self.room_made(incoming, 0, For::Files)
+    }
+
+    /// `make_room` for a model's bytes. On a disk this store shares (`share_disk`) what nobody chose goes for them (cut fetches'
+    /// partials, guesses, derived pages, what nothing refers to), and then the models that go unasked, if they make the room.
+    pub fn make_room_for_model(&self, incoming: u64) -> Result<Collected> {
+        self.room_made(incoming, self.models_leave(), For::Model)
+    }
+
+    fn room_made(&self, incoming: u64, leaves: u64, room_for: For) -> Result<Collected> {
         if !self.cache {
             return Ok(Collected::default());
         }
         self.ensure_not_reconciling()?;
-        let short = || shortfall(&self.root, incoming);
+        let short = || match room_for {
+            For::Files => self.lacks(incoming, false),
+            _ => shortfall(&self.root, incoming, leaves),
+        };
         let mut collections = self.gc_write();
         let mut all = Collected::default();
         if short()? > 0 {
             self.drop_partials()?;
         }
         if short()? > 0 {
-            all.add(self.collect_guessed(short()?)?);
+            all.add(self.collect_guessed(short()?, room_for)?);
         }
         if short()? > 0 {
             crate::derived::give_back(&self.root, short()?);
@@ -338,7 +369,7 @@ impl Store {
             if need == 0 {
                 break;
             }
-            let collected = self.collect_locked(need, Duration::ZERO)?;
+            let collected = self.collect(need, Duration::ZERO, false, room_for)?;
             let done = collected.uses.is_empty();
             all.add(collected);
             if done {
@@ -361,30 +392,18 @@ impl Store {
         let lanes = super::gc::lanes(&uses);
         let count = super::gc::keepers(&lanes);
         let kept: BTreeSet<&str> = count.keys().copied().collect();
-        let mut spare: u64 = objects
+        let spare: u64 = objects
             .iter()
             .filter(|(sha, _)| !kept.contains(sha.as_str()) && !roots.contains(*sha))
             .map(|(_, (length, _))| length)
             .sum::<u64>()
-            + crate::derived::spare(&self.root);
-        let active_partials = self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.clone();
-        for entry in list(&self.root.join("tmp"))? {
-            if let Some(rest) = entry.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("partial-")) {
-                let sha = rest.strip_suffix(".held").unwrap_or(rest);
-                if !active_partials.contains(sha) {
-                    spare += fs::metadata(&entry).map(|m| platform::durable::allocated(&m)).unwrap_or(0);
-                }
-            }
-        }
+            + crate::derived::spare(&self.root)
+            + self.cut()?;
         let lanes = lanes
             .iter()
             .map(|lane| RoomLane {
-                name: lane
-                    .uses
-                    .iter()
-                    .find_map(|u| names.get(&u.name))
-                    .cloned()
-                    .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12])),
+                name: lane.name(&names),
+                names: lane.names(&names),
                 used: lane.used,
                 holders: holders
                     .iter()
@@ -395,7 +414,17 @@ impl Store {
             })
             .collect();
         let lengths = objects.into_iter().map(|(sha, (length, _))| (sha, length)).collect();
-        Ok(Room { lanes, spare, lengths, roots })
+        Ok(Room { lanes, spare, lengths, holders })
+    }
+
+    /// What fetches that were cut have of the disk.
+    pub fn cut(&self) -> Result<u64> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.clone();
+        let cut = |entry: &PathBuf| {
+            let rest = entry.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("partial-"));
+            rest.is_some_and(|rest| !active.contains_key(rest.strip_suffix(".held").unwrap_or(rest)))
+        };
+        Ok(list(&self.root.join("tmp"))?.iter().filter(|entry| cut(entry)).filter_map(|entry| fs::metadata(entry).ok()).map(|m| platform::durable::allocated(&m)).sum())
     }
 
     /// When a collection last removed an object (`stamp_eviction`).
@@ -414,14 +443,14 @@ impl Store {
             self.drop_partials()?;
         }
         if short()? > 0 {
-            self.collect_guessed(short()?)?;
+            self.collect_guessed(short()?, For::Files)?;
         }
         if short()? > 0 {
             crate::derived::give_back(&self.root, short()?);
         }
         loop {
             let need = short()?;
-            if need == 0 || self.collect_locked(need, Duration::ZERO)?.uses.is_empty() {
+            if need == 0 || self.collect(need, Duration::ZERO, false, For::Files)?.uses.is_empty() {
                 return Ok(());
             }
         }
@@ -435,13 +464,16 @@ pub struct Room {
     /// What nothing keeps, freed by any collection.
     pub spare: u64,
     lengths: HashMap<String, u64>,
-    roots: BTreeSet<String>,
+    /// The processes that hold each object.
+    holders: HashMap<String, BTreeSet<u32>>,
 }
 
 /// One lane of a `Room`: its model as people name it, its last use, and the processes whose live
 /// holds/leases keep it (0: a root no process ending lets go).
 pub struct RoomLane {
     pub name: String,
+    /// All that it's called; none: a run's files.
+    pub names: BTreeSet<String>,
     pub used: SystemTime,
     pub holders: BTreeSet<u32>,
     digests: BTreeSet<String>,
@@ -456,17 +488,29 @@ impl RoomLane {
 
 impl Room {
     /// The bytes dropping every lane `may` takes would free, with what nothing keeps: an object
-    /// goes only once no other lane keeps it and no active hold, lease, or root pins it.
+    /// goes only once no other lane keeps it, and each process that holds it holds one of those lanes that keep it, and lets it go.
     pub fn freed(&self, may: impl Fn(&RoomLane) -> bool) -> u64 {
+        self.spare + self.gone(may).values().sum::<u64>()
+    }
+
+    /// The objects that would go so, and the bytes of each.
+    pub fn gone(&self, may: impl Fn(&RoomLane) -> bool) -> HashMap<&str, u64> {
         let kept: BTreeSet<&str> = self.lanes.iter().filter(|l| !may(l)).flat_map(|l| l.digests.iter().map(String::as_str)).collect();
-        let gone: BTreeSet<&str> = self
-            .lanes
-            .iter()
-            .filter(|l| may(l))
-            .flat_map(|l| l.digests.iter().map(String::as_str))
-            .filter(|d| !kept.contains(d) && !self.roots.contains(*d))
-            .collect();
-        self.spare + gone.iter().map(|d| self.lengths.get(*d).copied().unwrap_or(0)).sum::<u64>()
+        let mut gone: HashMap<&str, BTreeSet<u32>> = HashMap::new();
+        for lane in self.lanes.iter().filter(|l| may(l)) {
+            for digest in lane.digests.iter().map(String::as_str).filter(|d| !kept.contains(d)) {
+                gone.entry(digest).or_default().extend(&lane.holders);
+            }
+        }
+        gone.retain(|digest, lets| self.holders.get(*digest).is_none_or(|holders| holders.is_subset(lets)));
+        gone.into_keys().map(|digest| (digest, self.lengths.get(digest).copied().unwrap_or(0))).collect()
+    }
+
+    /// What each lane `may` takes keeps, and the bytes of it that would go (`gone`).
+    pub fn going(&self, may: impl Fn(&RoomLane) -> bool) -> Vec<(BTreeSet<String>, u64)> {
+        let gone = self.gone(&may);
+        let each = self.lanes.iter().filter(|lane| may(lane));
+        each.map(|lane| (lane.digests.clone(), lane.digests.iter().filter_map(|digest| gone.get(digest.as_str())).sum())).collect()
     }
 
     /// Bytes exclusively kept by `lane` (not kept by any other lane in this `Room`), ignoring
@@ -492,16 +536,20 @@ fn local(model: &Model) -> bool {
     model.name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("local/"))
 }
 
-/// Bytes missing for `incoming` and a reserve of 2% of the disk, within 1 to 10 GiB.
-fn shortfall(root: &Path, incoming: u64) -> Result<u64> {
+/// Bytes missing for `incoming` and a reserve of 2% of the disk, within 1 to 10 GiB, or `leaves` where that's more.
+fn shortfall(root: &Path, incoming: u64, leaves: u64) -> Result<u64> {
     let (free, reserve) = room_on(root)?;
-    Ok(reserve.saturating_add(incoming.max(1)).saturating_sub(free))
+    Ok(reserve.max(leaves).saturating_add(incoming.max(1)).saturating_sub(free))
 }
 
 /// The disk's free bytes under `root`, and the reserve no write takes: 2% of the disk, within 1 to 10 GiB.
 pub(super) fn room_on(root: &Path) -> Result<(u64, u64)> {
     let space = platform::durable::space(root).map_err(platform("measure space", root))?;
-    Ok((space.free, (space.total / 50).clamp(1 << 30, 10 << 30)))
+    Ok((space.free, kept_from_models(space.total)))
+}
+
+fn kept_from_models(total: u64) -> u64 {
+    (total / 50).clamp(1 << 30, 10 << 30)
 }
 
 fn touch(path: &Path) -> Result<()> {
@@ -513,6 +561,12 @@ fn touch(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::thread;
+
+    /// What says how much its disk has free, and what sets much of it aside: one at a time.
+    static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn disk() -> std::sync::MutexGuard<'static, ()> {
+        DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     #[test]
     fn room_is_read_only_and_never_unlinks_file_roots() {
@@ -579,6 +633,17 @@ mod tests {
         assert!(!store.root().join("holds").exists());
     }
 
+    /// What a disk keeps free is there for a run's files, and keeps models from taking it: of a small disk models get nothing and files nearly
+    /// all, and of a large one files get 9 GiB more (cl-1522).
+    #[test]
+    fn a_runs_file_goes_where_a_model_is_refused() {
+        const MB: u64 = 1_000_000;
+        for (total, free, takes) in [(96 * MB, 88 * MB, true), (900 * MB, 893 * MB, true), (900 * MB, 6 * MB, false), (500_000 * MB, 5_000 * MB, true), (500_000 * MB, 900 * MB, false)] {
+            assert!(free < kept_from_models(total), "{total} {free}");
+            assert_eq!(free >= super::super::kept_from_files(total), takes, "{total} {free}");
+        }
+    }
+
     #[test]
     fn a_record_of_use_that_cannot_be_read_stops_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -587,9 +652,209 @@ mod tests {
         let record = store.root().join("uses").join(&object.sha256);
         store.used(&object.sha256, [&object]).unwrap();
         fs::write(&record, [0xff]).unwrap();
-        assert_eq!(store.collect_locked(0, Duration::MAX).unwrap().objects, 0, "what it's named after stays");
+        assert_eq!(store.collect(0, Duration::MAX, false, For::Person).unwrap().objects, 0, "what it's named after stays");
         store.used(&object.sha256, [&object]).unwrap();
         assert_eq!(fs::read_to_string(&record).unwrap(), format!("{}\n", object.sha256));
+    }
+
+    /// On a disk its models share none goes for a file or a checkpoint that's opened, however long nobody used it, and for another model only
+    /// what a guess brought, but for one that stays by any of its names (cl-1762). A person's word is enough for all.
+    #[test]
+    fn on_a_shared_disk_no_model_goes_by_itself() {
+        let _disk = disk();
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let long_ago = fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(90 * 86_400));
+        let used = |object: &ObjectRef, of: &[&ObjectRef]| {
+            store.used(&object.sha256, of.iter().copied()).unwrap();
+            platform::durable::set_times(&store.root().join("uses").join(&object.sha256), long_ago).unwrap();
+        };
+        let model = |names: &[&str]| {
+            let weights = store.put_bytes(names[0].as_bytes()).unwrap();
+            let header = crate::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&crate::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            for name in names {
+                store.update_ref(name, |_| {
+                    let mut model = Model::new(name);
+                    model.set_lane("1.0.0", "bf16", tree.clone());
+                    Some(model)
+                }).unwrap();
+            }
+            used(&header, &[&header, &weights, &tree]);
+            (weights, header)
+        };
+        let (chosen, _) = model(&["org/chosen"]);
+        let [(guessed, one), (stays, another)] = [model(&["org/guessed"]), model(&["org/stays", "zzz/its-other-name"])];
+        [one, another].iter().for_each(|header| store.guess(&header.sha256, true).unwrap());
+        let file = store.put_bytes(b"a run's file").unwrap();
+        used(&file, &[&file]);
+        let left = store.put_bytes(b"what nothing refers to").unwrap();
+        store.share_disk(room_on(dir.path()).unwrap().0 + (1 << 30), Duration::MAX, |model| model == "org/stays");
+        let held = || [&chosen, &stays, &guessed, &file, &left].map(|object| store.holds(object));
+
+        let coming = ObjectRef::of(b"another model");
+        assert!(matches!(store.partial_of_model(&coming), Err(super::super::Error::Low { incoming: 13, .. })));
+        let went = |made: Collected| made.evicted.into_iter().map(|model| model.name).collect::<Vec<_>>();
+        drop(store.partial(&coming).unwrap());
+        store.upkeep(&|| Ok(1)).unwrap();
+        assert_eq!(held(), [true, true, true, false, false]);
+        assert_eq!(went(store.make_room_for_model(coming.length).unwrap()), ["org/guessed@1.0.0 bf16"]);
+        assert_eq!(held(), [true, true, false, false, false]);
+        assert_eq!(went(store.collect(u64::MAX, Duration::ZERO, false, For::Person).unwrap()).len(), 2);
+    }
+
+    /// On a disk its models share, none goes for another that wouldn't fit all the same, only what nobody chose, and other writes don't mind
+    /// what models leave free. For one that fits then, the model unused longest goes, never one used lately, one that stays by any of its
+    /// names, one that frees next to nothing, or a run's file (cl-1762).
+    #[test]
+    fn on_a_shared_disk_only_old_models_go_for_another() {
+        let _disk = disk();
+        const DAY: Duration = Duration::from_secs(86_400);
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let used = |digests: &[&ObjectRef], days: u32| {
+            let at = fs::FileTimes::new().set_modified(SystemTime::now() - days * DAY);
+            let records = digests.iter().map(|digest| store.root().join("uses").join(&digest.sha256)).filter(|record| record.exists());
+            records.for_each(|record| platform::durable::set_times(&record, at).unwrap());
+        };
+        let names = |name: &str, tree: &ObjectRef| {
+            store.update_ref(name, |_| {
+                let mut model = Model::new(name);
+                model.set_lane("1.0.0", "bf16", tree.clone());
+                Some(model)
+            }).unwrap();
+        };
+        let model = |name: &str, bytes: &str, days: u32| {
+            let weights = store.put_bytes(&bytes.repeat(1 << 13).into_bytes()).unwrap();
+            let label = store.put_bytes(name.as_bytes()).unwrap();
+            let header = crate::format::Header::new(vec![weights.clone(), label.clone()], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&crate::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            names(name, &tree);
+            store.used(&header.sha256, [&header, &weights, &label, &tree]).unwrap();
+            used(&[&header, &tree], days);
+            (weights, label, header, tree)
+        };
+        let [stays, lately, older, old] = [("org/stays", 90), ("org/lately", 3), ("org/older", 40), ("org/old", 20)].map(|(name, days)| model(name, name, days));
+        names("zzz/its-other-name", &stays.3);
+        used(&[&stays.2, &stays.3], 90);
+        let release_before = model("org/lately-before", "org/lately", 60);
+        let file = store.put_bytes(&vec![7; 1 << 16]).unwrap();
+        store.used(&file.sha256, [&file]).unwrap();
+        used(&[&file], 90);
+        let left = store.put_bytes(b"what nothing refers to").unwrap();
+        store.share_disk(room_on(dir.path()).unwrap().0 + (1 << 30), 14 * DAY, |model| model == "org/stays");
+        let held = || [&stays.0, &lately.0, &release_before.1, &older.0, &old.0, &file, &left].map(|object| store.holds(object));
+
+        let coming = ObjectRef::of(b"another model");
+        assert!(matches!(store.partial_of_model(&coming), Err(super::super::Error::Low { incoming: 13, .. })));
+        assert!(store.make_room_for_model(coming.length).unwrap().evicted.is_empty());
+        assert_eq!(held(), [true, true, true, true, true, true, false]);
+        drop(store.partial(&coming).unwrap());
+
+        let went = |need, room_for| store.collect(need, Duration::ZERO, false, room_for).unwrap().evicted.into_iter().map(|model| model.name).collect::<Vec<_>>();
+        assert_eq!(went(older.0.length, For::Model), ["org/older@1.0.0 bf16"]);
+        assert_eq!(held(), [true, true, true, false, true, true, false]);
+        store.upkeep(&|| Ok(1)).unwrap();
+        assert_eq!(held(), [true, true, true, false, true, false, false], "for a file or a checkpoint that's opened only files go");
+        assert_eq!(went(old.0.length, For::Model), ["org/old@1.0.0 bf16"]);
+        assert!(went(old.0.length, For::Model).is_empty());
+        assert_eq!(held(), [true, true, true, false, false, false, false]);
+        assert_eq!(went(stays.0.length, For::Person), ["zzz/its-other-name@1.0.0 bf16"]);
+    }
+
+    /// A budget moves only what models leave free: one that doesn't fit in it is refused, and for it goes the model unused longest, however
+    /// lately that was, and never one that stays. What is raised lets it come (cl-1762).
+    #[test]
+    fn models_stay_within_their_budget() {
+        let _disk = disk();
+        const SIZE: u64 = 3 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        if room_on(dir.path()).unwrap().0 < 20 << 30 {
+            return; // Too small a disk for it.
+        }
+        store.share_disk(1, Duration::MAX, |model| model == "org/stays");
+        assert!(store.models_leave() <= 1, "without a budget nothing changes");
+        let of = |n: u8| ObjectRef { length: SIZE, ..ObjectRef::of(&[n]) };
+        let model = |name: &str, n: u8, minutes: u64| {
+            // As large as it says, though nothing is written.
+            let (weights, path) = (of(n), store.path(&of(n)).unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let file = File::create(&path).unwrap();
+            super::super::allocate(&file, SIZE).unwrap();
+            file.set_len(SIZE).unwrap();
+            let header = crate::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&crate::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            store.update_ref(name, |_| {
+                let mut model = Model::new(name);
+                model.set_lane("1.0.0", "bf16", tree.clone());
+                Some(model)
+            }).unwrap();
+            store.used(&header.sha256, [&header, &weights, &tree]).unwrap();
+            let at = fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60 * minutes));
+            [&header, &tree].iter().map(|digest| store.root().join("uses").join(&digest.sha256)).filter(|record| record.exists())
+                .for_each(|record| platform::durable::set_times(&record, at).unwrap());
+            weights
+        };
+        let [stays, older, lately] = [("org/stays", 1, 90), ("org/older", 2, 20), ("org/lately", 3, 5)].map(|(name, n, minutes)| model(name, n, minutes));
+        let held = || [&stays, &older, &lately].map(|weights| store.path(weights).unwrap().exists());
+        let coming = of(4);
+
+        store.set_budget(Some(21 << 29));
+        assert!(matches!(store.partial_of_model(&coming), Err(super::super::Error::Low { incoming: SIZE, .. })));
+        let went: Vec<String> = store.make_room_for_model(SIZE).unwrap().evicted.into_iter().map(|model| model.name).collect();
+        assert_eq!((went, held()), (vec!["org/older@1.0.0 bf16".to_owned()], [true, false, true]));
+        let open = store.partial_of_model(&coming).unwrap();
+        // What comes counts, and one that can't fit even so takes nothing with it.
+        let next = of(5);
+        assert!(store.partial_of_model(&next).is_err());
+        assert!(store.make_room_for_model(2 * SIZE).unwrap().evicted.is_empty());
+        assert_eq!(held(), [true, false, true]);
+        store.set_budget(Some(20 << 30));
+        assert!(store.partial_of_model(&next).is_ok());
+        // As much as the disk allows is a budget too.
+        store.set_budget(Some(u64::MAX >> 1));
+        assert!(store.goes_unasked(&BTreeSet::from(["org/lately@1.0.0 bf16".into()]), SystemTime::now()));
+        drop(open);
+    }
+
+    /// Two that would fit alone and not together: one comes, however close they ask. One that was cut has its room still.
+    #[test]
+    fn models_asked_for_at_once_leave_free_together_what_one_does() {
+        let _disk = disk();
+        const SIZE: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let object = |n: u8| ObjectRef { length: SIZE, ..ObjectRef::of(&[n]) };
+        let cut = object(9);
+        let open = store.partial(&cut).unwrap();
+        if store.set_aside(&cut) != (SIZE, 0) {
+            return; // A disk that sets nothing aside.
+        }
+        assert_eq!(store.cut().unwrap(), 0);
+        drop(open);
+        assert_eq!(store.set_aside(&cut), (0, SIZE));
+        assert!(store.cut().unwrap() >= SIZE);
+        store.share_disk(room_on(dir.path()).unwrap().0 - SIZE - SIZE / 2, Duration::MAX, |_| true);
+
+        let together = std::sync::Barrier::new(8);
+        let come = std::thread::scope(|scope| {
+            let (store, together) = (&store, &together);
+            let ask = |n| scope.spawn(move || { together.wait(); store.partial_of_model(&object(n)).ok() });
+            let asked: Vec<_> = (0..8).map(ask).collect();
+            asked.into_iter().filter_map(|asked| asked.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(come.len(), 1);
+        // A whole one gets its name before it's let go: it takes no more room then.
+        let whole = (0..8).map(object).find(|object| store.active.lock().unwrap().partials.contains_key(&object.sha256)).unwrap();
+        fs::rename(dir.path().join("tmp").join(format!("partial-{}", whole.sha256)), dir.path().join("named")).unwrap();
+        assert_eq!(store.owed(), 0);
+        assert!(store.partial_of_model(&cut).is_ok());
+        assert!(matches!(store.partial_of_model(&object(8)), Err(super::super::Error::Low { .. })));
+        drop(come);
     }
 
     #[test]

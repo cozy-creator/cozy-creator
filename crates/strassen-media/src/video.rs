@@ -49,6 +49,54 @@ pub fn extract_stereo_audio_window(
     (out_l, out_r)
 }
 
+/// Extract a zero-padded stereo PCM window of `window_samples` samples anchored at video `frame`
+/// (`fps`, `sample_rate`): `[sample - window_samples .. sample)` when `backward` is `true`, or
+/// `[sample .. sample + window_samples)` when `backward` is `false`.
+pub fn extract_stereo_audio_window_at_frame(
+    left: &[f32],
+    right: &[f32],
+    frame: usize,
+    fps: f64,
+    sample_rate: u32,
+    window_samples: usize,
+    backward: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let sample = ((frame as f64 / fps) * f64::from(sample_rate)).round() as isize;
+    let start = if backward {
+        sample - window_samples as isize
+    } else {
+        sample
+    };
+    extract_stereo_audio_window(left, right, start, window_samples)
+}
+
+/// Borrow the stereo PCM slice corresponding to video frames `[start_frame .. end_frame)` out of
+/// `total_frames` at `fps` and `sample_rate`.
+///
+/// When the requested range covers the full clip (`start_frame == 0 && end_frame == total_frames`),
+/// returns the full `(left, right)` slices unchanged; otherwise slices to rounded sample bounds
+/// clamped to `left.len().min(right.len())`.
+pub fn slice_stereo_audio_for_frame_range<'a>(
+    left: &'a [f32],
+    right: &'a [f32],
+    start_frame: usize,
+    end_frame: usize,
+    total_frames: usize,
+    fps: f64,
+    sample_rate: u32,
+) -> (&'a [f32], &'a [f32]) {
+    if start_frame == 0 && end_frame == total_frames {
+        (left, right)
+    } else {
+        let max_len = left.len().min(right.len());
+        let a_start = (((start_frame as f64) / fps) * f64::from(sample_rate)).round() as usize;
+        let a_end = (((end_frame as f64) / fps) * f64::from(sample_rate)).round() as usize;
+        let lo = a_start.min(max_len);
+        let hi = a_end.min(max_len).max(lo);
+        (&left[lo..hi], &right[lo..hi])
+    }
+}
+
 /// Trim stereo PCM buffers to the duration of `num_frames` at `fps` and `sample_rate`.
 pub fn trim_stereo_audio_to_frames(
     audio: Option<(Vec<f32>, Vec<f32>)>,
@@ -236,7 +284,22 @@ pub fn decode_audio_file_stereo_f32_max_seconds(
     sample_rate: u32,
     max_seconds: Option<f64>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
+    decode_audio_file_stereo_f32_range(path, sample_rate, None, max_seconds)
+}
+
+/// Time-range variant of [`decode_audio_file_stereo_f32`], decoding stereo `f32` PCM starting at
+/// `start_secs` (defaults to `0.0`) for at most `max_seconds` (when `Some(s)` with finite `s > 0.0`)
+/// on both the WAV fast-path and ffmpeg decode (`cr-710`).
+#[cfg(feature = "ffmpeg")]
+pub fn decode_audio_file_stereo_f32_range(
+    path: &Path,
+    sample_rate: u32,
+    start_secs: Option<f64>,
+    max_seconds: Option<f64>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let start_s = start_secs.filter(|s| s.is_finite() && *s > 0.0);
     let cap_secs = max_seconds.filter(|s| s.is_finite() && *s > 0.0);
+    let start_sample = start_s.map_or(0usize, |s| (s * f64::from(sample_rate)).round() as usize);
     let max_samples = cap_secs.map(|s| (s * f64::from(sample_rate)).round() as usize);
     let is_riff_wave = fs::symlink_metadata(path)
         .map(|m| m.file_type().is_file())
@@ -252,11 +315,22 @@ pub fn decode_audio_file_stereo_f32_max_seconds(
         let raw = fs::read(path).map_err(|e| {
             MediaError::Codec(format!("failed to read audio file {}: {e}", path.display()))
         })?;
-        if let Some(wav) = try_decode_wav_stereo_f32_at_rate(&raw, Some(sample_rate), max_samples) {
-            return Ok(wav);
+        let decode_cap = max_samples.map(|m| start_sample.saturating_add(m));
+        if let Some((left, right)) =
+            try_decode_wav_stereo_f32_at_rate(&raw, Some(sample_rate), decode_cap)
+        {
+            if start_sample == 0 {
+                return Ok((left, right));
+            }
+            if start_sample >= left.len() || start_sample >= right.len() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let len = left.len().min(right.len());
+            let end = max_samples.map_or(len, |m| start_sample.saturating_add(m).min(len));
+            return Ok((left[start_sample..end].to_vec(), right[start_sample..end].to_vec()));
         }
     }
-    let aud = Mp4Reader::read_audio_stereo_f32(path, sample_rate, None, cap_secs).map_err(|e| {
+    let aud = Mp4Reader::read_audio_stereo_f32(path, sample_rate, start_s, cap_secs).map_err(|e| {
         MediaError::Codec(format!("audio decode {} failed: {e}", path.display()))
     })?;
     let (mut left, mut right) = (aud.left, aud.right);
@@ -345,6 +419,49 @@ mod tests {
         assert_eq!(select_aac_sample_rate(Some(32_000)), 32_000);
         assert_eq!(select_aac_sample_rate(Some(96_000)), 48_000);
         assert_eq!(select_aac_sample_rate(None), 48_000);
+
+        // `extract_stereo_audio_window_at_frame`: exact rounding, backward/forward, and leading/trailing zero-pad.
+        let sr = 32_000u32;
+        let fps = 24.0_f64;
+        let len = 64_000usize;
+        let left: Vec<f32> = (0..len).map(|i| i as f32).collect();
+        let right: Vec<f32> = (0..len).map(|i| -(i as f32)).collect();
+        // Frame 30 -> sample = round(30 / 24 * 32000) = 40000; backward 1s -> [8000..40000).
+        let (bl, br) =
+            extract_stereo_audio_window_at_frame(&left, &right, 30, fps, sr, sr as usize, true);
+        assert_eq!((bl.len(), br.len()), (32_000, 32_000));
+        assert_eq!((bl[0], bl[31_999]), (8_000.0, 39_999.0));
+        assert_eq!((br[0], br[31_999]), (-8_000.0, -39_999.0));
+        // Frame 10 -> sample = round(10 / 24 * 32000) = 13333; backward 1s -> start = -18667 (zero-padded head).
+        let (pl, pr) =
+            extract_stereo_audio_window_at_frame(&left, &right, 10, fps, sr, sr as usize, true);
+        assert_eq!(pl.len(), 32_000);
+        assert!(pl[..18_667].iter().all(|&v| v == 0.0));
+        assert_eq!((pl[18_667], pl[31_999]), (0.0, 13_332.0));
+        assert_eq!((pr[18_667], pr[31_999]), (0.0, -13_332.0));
+        // Frame 36 -> sample = 48000; forward 1s -> [48000..64000) + 16000 zero tail.
+        let (fl, fr) =
+            extract_stereo_audio_window_at_frame(&left, &right, 36, fps, sr, sr as usize, false);
+        assert_eq!((fl[0], fl[15_999], fl[16_000]), (48_000.0, 63_999.0, 0.0));
+        assert_eq!((fr[0], fr[15_999], fr[16_000]), (-48_000.0, -63_999.0, 0.0));
+
+        // `slice_stereo_audio_for_frame_range`: full-clip passthrough preserves un-truncated PCM;
+        // sub-range slices to exact rounded boundaries and clamps cleanly.
+        let (full_l, full_r) =
+            slice_stereo_audio_for_frame_range(&left, &right, 0, 48, 48, fps, sr);
+        assert_eq!((full_l.len(), full_r.len()), (len, len));
+        let (sub_l, sub_r) =
+            slice_stereo_audio_for_frame_range(&left, &right, 12, 36, 48, fps, sr);
+        // 12/24*32000 = 16000, 36/24*32000 = 48000
+        assert_eq!((sub_l.len(), sub_l[0], *sub_l.last().unwrap()), (32_000, 16_000.0, 47_999.0));
+        assert_eq!((sub_r.len(), sub_r[0], *sub_r.last().unwrap()), (32_000, -16_000.0, -47_999.0));
+        // Inverted or past-end ranges clamp safely without panicking.
+        let (inv_l, inv_r) =
+            slice_stereo_audio_for_frame_range(&left, &right, 30, 10, 48, fps, sr);
+        assert!(inv_l.is_empty() && inv_r.is_empty());
+        let (clamped_l, _) =
+            slice_stereo_audio_for_frame_range(&left, &right, 24, 100, 124, fps, sr);
+        assert_eq!((clamped_l.len(), clamped_l[0]), (len - 32_000, 32_000.0));
     }
 
     #[test]
@@ -456,5 +573,36 @@ mod tests {
                 assert_eq!(left, right);
             }
         }
+
+        // `decode_audio_file_stereo_f32_range` seeks cleanly on both WAV fast-path (32 kHz) and
+        // ffmpeg-decoded containers without restarting at 0:00 (`cr-710`).
+        let wav_32k = dir.path().join("chirp_32k.wav");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+                "aevalsrc=0.5*sin(2*PI*(200*t+250*t*t)):s=32000:d=2.0",
+                "-ac", "2", "-c:a", "pcm_s16le",
+            ])
+            .arg(&wav_32k)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (full_l, _) = decode_audio_file_stereo_f32_range(&wav_32k, 32_000, None, None).unwrap();
+        let (mid_l, mid_r) =
+            decode_audio_file_stereo_f32_range(&wav_32k, 32_000, Some(0.75), Some(0.5)).unwrap();
+        assert_eq!((mid_l.len(), mid_r.len()), (16_000, 16_000));
+        // Offset 0.75 s = sample 24_000 must match the full WAV slice sample-for-sample.
+        for i in 0..16_000 {
+            assert!(
+                (mid_l[i] - full_l[24_000 + i]).abs() < 1e-6,
+                "WAV range offset mismatch at sample {i}: {} vs {}",
+                mid_l[i],
+                full_l[24_000 + i]
+            );
+        }
+        // Seeking past EOF returns empty slices cleanly.
+        let (past_l, past_r) =
+            decode_audio_file_stereo_f32_range(&wav_32k, 32_000, Some(5.0), Some(0.5)).unwrap();
+        assert!(past_l.is_empty() && past_r.is_empty());
     }
 }

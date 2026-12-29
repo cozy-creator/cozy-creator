@@ -11,9 +11,13 @@
 //!   compatible third-party `.wasm` package).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use ::api::{
@@ -22,11 +26,11 @@ use ::api::{
         CanonicalMedia, CanonicalPrompt, EnhancerMode, guide_sha256, resolve_prompt_guide,
     },
     error::{Error, Kind},
-    interface::{Callable, Interface, Type},
+    interface::{Callable, Field, Interface, Type},
     machine::Priority,
     param_inference::{
         InferableParamSpec, collect_explicit_fields, collect_inferable_params,
-        sanitize_param_value,
+        is_param_locked, sanitize_param_value,
     },
 };
 use futures_util::{
@@ -35,7 +39,7 @@ use futures_util::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::{
     api::Api,
@@ -45,6 +49,14 @@ use crate::{
 
 /// Maximum cached enhanced prompts held in memory (FIFO eviction).
 const MAX_CACHE_ENTRIES: usize = 256;
+
+/// A seed for a rewrite somebody asked to have anew: another each time, so that neither the model nor what it answered before gives the same
+/// words. Never 0, which is what a rewrite without one is sampled with.
+fn fresh_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("OS provides randomness");
+    (u64::from_le_bytes(bytes) >> 11).max(1)
+}
 
 /// Successful enhanced prompt result with provenance metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +162,12 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    Skipped { note: String },
+    /// `unagreed`: it would download more to a person's own computer than they agreed to, as its machine says (`vlm::unagreed`).
+    /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended. `refused`:
+    /// its rewriter gave no usable answer, and why.
+    Skipped { note: String, no_room: bool, unagreed: Option<Error>, unsent: Option<Error>, refused: Option<String> },
+    /// The same, for a model that reads its prompt in a form of its own: nothing is sent to it until a person says so (cl-1819).
+    Unwritten(Error),
     Off,
 }
 
@@ -174,7 +191,7 @@ pub(crate) struct PromptFor<'a> {
 /// A rewrite as its package is asked for it: all it takes, so a run that waits for its own keeps it (cl-1578).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Rewriting {
-    target: String,
+    pub(crate) target: String,
     pub(crate) input: Map<String, Value>,
     cache_key: String,
     pub(crate) mode: EnhancerMode,
@@ -183,6 +200,31 @@ pub(crate) struct Rewriting {
     /// validating returned `reply.params`, `xs-291`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) inferable_params: Vec<InferableParamSpec>,
+    /// The model it's for, as a person reads it.
+    #[serde(default)]
+    model: String,
+    /// That one reads nothing but a form of its own.
+    #[serde(default)]
+    in_form: bool,
+}
+
+/// The code of a render that wasn't sent, as its prompt couldn't be rewritten into its model's form.
+pub(crate) const UNWRITTEN: &str = "prompt_unwritten";
+
+impl Rewriting {
+    /// What its model is called.
+    pub(crate) fn reads(&self) -> String {
+        if self.mode == EnhancerMode::Qwen4 { "Qwen4".into() } else { self.label.clone() }
+    }
+
+    /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
+    pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
+
+    /// The same words written another way: they take the place of those written before (`cache_key`).
+    fn anew(mut self) -> Self {
+        self.input.insert("seed".into(), json!(fresh_seed()));
+        self
+    }
 }
 
 /// Where a rewrite's run goes, and who waits for it.
@@ -193,25 +235,37 @@ pub(crate) struct Place {
     /// Nobody named the machine in `on` for it: were that one lost, the rewrite is placed again.
     pub placed: bool,
     pub hub: String,
+    /// `RunRequest::downloads`.
+    pub downloads: ::api::machine::Allowed,
     /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
     pub priority: Priority,
     pub cancel: Option<watch::Receiver<bool>>,
+    /// Dropped once a run for it is in line, this one's or an earlier one's, or can't be yet as its machine is made ready: who waits for that hears it.
+    pub in_line: Option<oneshot::Sender<()>>,
+    /// Its box's turn to have a rewrite made ahead (cl-1766), kept until its run has ended or is being stopped: whoever asks may go while
+    /// that is still being recorded.
+    pub turn: Option<Turn>,
+    /// Told its run, once there is one.
+    pub began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>>,
 }
+
+pub(crate) type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<String, EnhancedResult>,
+    /// Each with the number of the rewrite that made it (`EnhancerService::numbers`).
+    entries: HashMap<String, (u64, EnhancedResult)>,
     order: VecDeque<String>,
 }
 
 impl CacheState {
     fn get(&self, key: &str) -> Option<&EnhancedResult> {
-        self.entries.get(key)
+        self.entries.get(key).map(|(_, kept)| kept)
     }
 
-    fn insert(&mut self, key: String, value: EnhancedResult) {
+    fn insert(&mut self, key: String, number: u64, value: EnhancedResult) {
         if self.entries.contains_key(&key) {
-            self.entries.insert(key, value);
+            self.entries.insert(key, (number, value));
             return;
         }
         if self.entries.len() >= MAX_CACHE_ENTRIES
@@ -220,9 +274,12 @@ impl CacheState {
             self.entries.remove(&oldest);
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+        self.entries.insert(key, (number, value));
     }
 }
+
+/// The key a rewrite of `project` is kept by: another project's of the same words is its own.
+fn owned(project: &str, cache_key: &str) -> String { format!("{project}/{cache_key}") }
 
 /// Resolves the effective prompt enhancer mode for `(package, entrypoint)` (Owner decision
 /// 2026-12-25 / `cl-1629`): `Official` uses the pipeline's declared native rewriter when present
@@ -240,6 +297,41 @@ pub(crate) fn effective_enhancer_mode(
         return EnhancerMode::Qwen4;
     }
     mode.clone()
+}
+
+/// The models that rewrite a prompt for built-in `target` (`package/function`) in `mode`, by their repositories: what its render needs beside
+/// its own. None where nothing rewrites it.
+pub(crate) fn rewriters(mode: &EnhancerMode, target: &str) -> Vec<String> {
+    let named = |checkpoint: &str| checkpoint.split(['@', ':']).next().unwrap_or_default().to_owned();
+    let (package, entrypoint) = target.split('@').next().and_then(|target| target.rsplit_once('/')).unwrap_or((target, ""));
+    let interface = ::api::builtins::find(package).map(|builtin| builtin.interface());
+    let callable = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == entrypoint));
+    if *mode == EnhancerMode::Off || is_non_enhanced_package(package) || callable.is_some_and(|it| it.no_enhance || !it.allows_prompt_enhancement()) {
+        return vec![];
+    }
+    let official = match effective_enhancer_mode(mode, package, interface.as_ref(), entrypoint) {
+        EnhancerMode::Official => ::api::calcifer::tool::resolve_native_rewriter_config(package, interface.as_ref(), entrypoint),
+        _ => None,
+    };
+    let Some((config, callable)) = official.zip(callable) else { return vec![named(crate::vlm::default_qwen4_checkpoint())] };
+    let slots = [config.slots_for(false), config.slots_for(true)].concat();
+    let own = callable.models.iter().filter(|slot| slots.iter().any(|name| slot.param.eq_ignore_ascii_case(name)));
+    own.filter_map(|slot| slot.default.as_deref().map(named)).collect()
+}
+
+/// What rewrites a prompt for `entrypoint` of `package` in `mode`, asked before there is one: its models are the same for every prompt,
+/// but for whether it has `pictures`.
+pub(crate) fn rewriting_ahead(package: &str, entrypoint: &str, interface: &Interface, made: &Map<String, Value>, pictures: bool, mode: EnhancerMode) -> Option<Rewriting> {
+    let callable = interface.callables.iter().find(|callable| callable.name == entrypoint)?;
+    let picture = json!({"slot": 1, "role": "edit", "kind": "image", "label": "<image1>", "asset": "sha256:0"});
+    let media = if pictures { vec![picture] } else { vec![] };
+    let canonical = serde_json::from_value(json!({"prompt": "-", "media": media})).ok()?;
+    let target = format!("{package}/{entrypoint}");
+    let prompt = PromptFor {
+        package, entrypoint, model_target: &target, callable, interface: Some(interface), made, canonical: &canonical,
+        explicit_inputs: &Map::new(), explicit_fields: None, mode,
+    };
+    prompt.rewriting()
 }
 
 /// Built-in LLM and enhancer packages that must never recursively enhance their own prompts.
@@ -272,19 +364,44 @@ type Rewrite = BoxFuture<'static, Result<EnhancedResult, RewriteError>>;
 #[derive(Clone, Default)]
 pub(crate) struct EnhancerService {
     cache: Arc<Mutex<CacheState>>,
-    in_flight: Arc<Mutex<HashMap<String, WeakShared<Rewrite>>>>,
+    /// The newest rewrite under way of each key, with its number.
+    in_flight: Arc<Mutex<HashMap<String, (u64, WeakShared<Rewrite>)>>>,
+    /// Counts the rewrites as they begin: of two with one key, as a Refresh makes them, the later one's words count.
+    numbers: Arc<AtomicU64>,
+    /// The run that makes each rewrite under way, by its key, with its number.
+    runs: Arc<Mutex<HashMap<String, (u64, crate::RunId)>>>,
+    /// The keys of those whose rewriter gave no usable answer: asked again, each needs another seed, or it gives the same one.
+    refused: Arc<Mutex<HashSet<String>>>,
 }
 
-/// A rewrite's place in `in_flight`, until it ends.
-struct InFlight(EnhancerService, String);
+/// A rewrite's place in `in_flight` by its key and number, until it ends or a newer one has it.
+struct InFlight(EnhancerService, String, u64);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.in_flight.lock().expect("enhancer in_flight lock").remove(&self.1);
+        let mut in_flight = self.0.in_flight.lock().expect("enhancer in_flight lock");
+        if in_flight.get(&self.1).is_some_and(|(number, _)| *number == self.2) {
+            in_flight.remove(&self.1);
+        }
+        drop(in_flight);
+        self.0.runs.lock().expect("enhancer runs lock").retain(|key, (number, _)| (&*key, *number) != (&self.1, self.2));
     }
 }
 
 impl EnhancerService {
+    /// The run that rewrites the prompts `project` waits for under each key now (`Rewriting::key`).
+    pub(crate) fn runs(&self) -> HashMap<String, crate::RunId> {
+        self.runs.lock().expect("enhancer runs lock").iter().map(|(key, (_, run))| (key.clone(), run.clone())).collect()
+    }
+
+    /// `project` is let go, by a lock for one: how its prompts were rewritten isn't kept.
+    pub(crate) fn forget(&self, project: &str) {
+        let (its, mut cache) = (owned(project, ""), self.cache.lock().expect("enhancer cache lock"));
+        cache.entries.retain(|key, _| !key.starts_with(&its));
+        cache.order.retain(|key| !key.starts_with(&its));
+        self.refused.lock().expect("refused lock").retain(|key| !key.starts_with(&its));
+    }
+
     /// Memoized + in-flight coalesced execution core (also directly unit-testable without a GPU).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enhance_with<F, Fut>(
@@ -301,13 +418,15 @@ impl EnhancerService {
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         self.enhance_with_params(
+            "",
             cache_key,
             mode,
             fallback_label,
             Vec::new(),
             force,
             hard_fail,
-            run_enhancer,
+            None,
+            |_, _| run_enhancer(),
         )
         .await
     }
@@ -317,22 +436,25 @@ impl EnhancerService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enhance_with_params<F, Fut>(
         &self,
+        project: &str,
         cache_key: String,
         mode: &EnhancerMode,
         fallback_label: String,
         allowed_params: Vec<InferableParamSpec>,
         force: bool,
         hard_fail: bool,
+        mut in_line: Option<oneshot::Sender<()>>,
         run_enhancer: F,
     ) -> Result<EnhanceOutcome, Error>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Option<oneshot::Sender<()>>, u64) -> Fut,
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         if *mode == EnhancerMode::Off {
             return Ok(EnhanceOutcome::Off);
         }
 
+        let cache_key = owned(project, &cache_key);
         let reused = |hit: EnhancedResult| {
             EnhanceOutcome::Enhanced(EnhancedResult {
                 reused: true,
@@ -348,45 +470,57 @@ impl EnhancerService {
         // Join an existing in-flight call for the same cache key (e.g. Render arriving while
         // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
         // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
-        let (rewrite, joined) = {
-            let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
-            match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
-                Some(going) => (going, true),
-                None => {
-                    let rewrite = self.rewrite(
-                        cache_key.clone(),
-                        mode.clone(),
-                        fallback_label,
-                        allowed_params,
-                        run_enhancer(),
-                    );
-                    in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
-                    (rewrite, false)
+        let mut asks = Some((fallback_label, allowed_params, run_enhancer));
+        loop {
+            let (rewrite, joined) = {
+                let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
+                match in_flight.get(&cache_key).filter(|_| !force).and_then(|(_, going)| going.upgrade()) {
+                    Some(going) => {
+                        // That one's run is in line, or as good as.
+                        drop(in_line.take());
+                        (going, true)
+                    }
+                    None => {
+                        let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
+                        let number = self.numbers.fetch_add(1, Ordering::Relaxed);
+                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take(), number));
+                        in_flight.insert(cache_key.clone(), (number, rewrite.downgrade().expect("not polled yet")));
+                        (rewrite, false)
+                    }
                 }
-            }
-        };
-        match rewrite.await {
-            Ok(done) if joined => Ok(reused(done)),
-            Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
-            // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
-            Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-            Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note }),
+            };
+            return match rewrite.await {
+                Ok(done) if joined => Ok(reused(done)),
+                Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
+                // Made ahead, that one was put off until the Render, which this may be (cl-1754).
+                Err(fail) if joined && fail.error.code == vlm::DEFERRED => continue,
+                // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
+                Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
+                Err(fail) => Ok(EnhanceOutcome::Skipped {
+                    note: fail.note,
+                    no_room: ["machine_disk_full", crate::project::UNSENT].contains(&fail.error.code.as_str()),
+                    refused: (fail.error.code == vlm::REFUSED).then(|| fail.error.message.clone()),
+                    unagreed: Some(&fail.error).filter(|error| error.code == vlm::UNAGREED).cloned(),
+                    unsent: Some(fail.error).filter(|error| error.code == crate::project::UNSENT),
+                }),
+            };
         }
     }
 
-    /// The rewrite `run_enhancer` makes, kept in the cache if it can be used.
+    /// The rewrite `run_enhancer` makes, kept in the cache if it can be used. Once a newer one with its key has answered, it answers the same
+    /// instead, however it ended, and keeps nothing.
     fn rewrite(
         &self,
         key: String,
+        number: u64,
         mode: EnhancerMode,
         fallback_label: String,
         allowed_params: Vec<InferableParamSpec>,
         run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
-        let place = InFlight(self.clone(), key);
+        let place = InFlight(self.clone(), key, number);
         let scope = crate::private_io::current();
-        crate::private_io::context(scope, async move {
-            let InFlight(service, key) = &place;
+        let made = async move {
             let started_ms = crate::store::now_ms();
             let reply = run_enhancer.await.map_err(|error| {
                 let note = format!(
@@ -428,7 +562,7 @@ impl EnhancerService {
                     validated_params.insert(k, clean);
                 }
             }
-            let done = EnhancedResult {
+            Ok(EnhancedResult {
                 prompt,
                 rewriter,
                 rewriter_label,
@@ -436,9 +570,19 @@ impl EnhancerService {
                 reused: false,
                 timing_ms,
                 params: validated_params,
-            };
-            service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
-            Ok(done)
+            })
+        };
+        crate::private_io::context(scope, async move {
+            let InFlight(service, key, number) = &place;
+            let made = made.await;
+            let mut cache = service.cache.lock().expect("enhancer cache lock");
+            if let Some((_, newer)) = cache.entries.get(key).filter(|(by, _)| by > number) {
+                return Ok(EnhancedResult { reused: true, timing_ms: 0, ..newer.clone() });
+            }
+            if let Ok(done) = &made {
+                cache.insert(key.clone(), *number, done.clone());
+            }
+            made
         })
         .boxed()
         .shared()
@@ -455,25 +599,92 @@ impl EnhancerService {
     ) -> Result<EnhanceOutcome, Error> {
         match prompt.rewriting() {
             None => Ok(EnhanceOutcome::Off),
+            Some(rewriting) if force => self.rewritten(api, rewriting.anew(), place, force, hard_fail).await,
             Some(rewriting) => self.rewritten(api, rewriting, place, force, hard_fail).await,
         }
     }
 
     /// What `rewriting` comes to ([`Self::enhance`]).
-    pub(crate) async fn rewritten(
-        &self,
+    ///
+    /// Returns a type-erased [`BoxFuture`] to break the async `Send` auto-trait cycle with
+    /// `vlm::submit_internal_run` -> `runs::request_vlm`.
+    pub(crate) fn rewritten<'a>(
+        &'a self,
         api: &Arc<Api>,
         rewriting: Rewriting,
-        place: Place,
+        mut place: Place,
         force: bool,
         hard_fail: bool,
-    ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
+    ) -> BoxFuture<'a, Result<EnhanceOutcome, Error>> {
         let api = api.clone();
-        self.enhance_with_params(cache_key, &mode, label, inferable_params, force, hard_fail, || async move {
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, place, &target, input).await?)
-        })
-        .await
+        async move {
+            let Rewriting { target, mut input, cache_key, mode, label, inferable_params, model, in_form } = rewriting;
+            let own = matches!(mode, EnhancerMode::Custom(_));
+            let project = place.project.clone().unwrap_or_default();
+            let in_line = place.in_line.take();
+            let key = owned(&project, &cache_key);
+            let (runs, by) = (self.runs.clone(), key.clone());
+            if self.refused.lock().expect("refused lock").contains(&key) {
+                input.insert("seed".into(), json!(fresh_seed()));
+            }
+            let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line, number| async move {
+                if own {
+                    without_unknown_seed(&api, &place, &target, &mut input).await;
+                }
+                let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
+                    Some(Box::new(move |run| {
+                        let mut runs = runs.lock().expect("enhancer runs lock");
+                        if runs.get(&by).is_none_or(|(newer, _)| *newer < number) {
+                            runs.insert(by, (number, run.clone()));
+                        }
+                    }));
+                EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, began, ..place }, &target, input).await?)
+            })
+            .await?;
+            let EnhanceOutcome::Skipped { refused: Some(why), no_room, unagreed, unsent, .. } = outcome else {
+                if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
+                    self.refused.lock().expect("refused lock").remove(&key);
+                }
+                return Ok(outcome);
+            };
+            self.refused.lock().expect("refused lock").insert(key);
+            let headline = format!("The prompt couldn't be rewritten for {}", if model.is_empty() { "its model" } else { &model });
+            Ok(match in_form {
+                true => EnhanceOutcome::Unwritten(Error::new(Kind::Validation, UNWRITTEN, format!("{headline}.")).remedy(why)),
+                false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unagreed, unsent, refused: Some(why) },
+            })
+        }
+        .boxed()
+    }
+}
+
+/// A person's own rewriter that doesn't declare `seed` isn't sent it, as it would refuse the whole call: that came after the first such
+/// rewriters (cl-1740). If its package can't be read here, the call itself says why.
+async fn without_unknown_seed(api: &Arc<Api>, place: &Place, target: &str, input: &mut Map<String, Value>) {
+    let on = place.on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
+    let Ok(package) = crate::project::host::Host::new(api).read_published(&place.hub, target, &on).await else { return };
+    let function = target.split('@').next().and_then(|target| target.rsplit('/').next()).unwrap_or_default();
+    let interface = Interface::parse(package.document()).ok();
+    let Some(callable) = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == function)) else { return };
+    if !callable.request.open && !callable.has_field("seed") {
+        input.remove("seed");
+    }
+}
+
+/// Marks `pickup` as present in `fields` when a project render supplies `pickup` out-of-band
+/// (`next.take.pickup`), keeping `PromptFor::rewriting()` aligned with
+/// `binder::Binder::inferred_top_level_value()` for `When("pickup")` inferable fields such as
+/// `carried_frames` (`cl-1844`).
+pub(crate) fn prompt_inputs_with_pickup<'a>(
+    fields: &'a Map<String, Value>,
+    has_pickup: bool,
+) -> Cow<'a, Map<String, Value>> {
+    if has_pickup && fields.get("pickup").is_none_or(Value::is_null) {
+        let mut with_pickup = fields.clone();
+        with_pickup.insert("pickup".to_owned(), Value::Bool(true));
+        Cow::Owned(with_pickup)
+    } else {
+        Cow::Borrowed(fields)
     }
 }
 
@@ -512,22 +723,24 @@ impl PromptFor<'_> {
             .media
             .iter()
             .any(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"));
-        let (checkpoint_override, loras_override, official_label) =
+        // The official one's checkpoint is sent by its name, and by the part of it that's read, chosen or not: its machine would find
+        // the same, and a quote reads it here.
+        let (checkpoint_override, official_checkpoint, loras_override, official_label) =
             if mode == EnhancerMode::Official
                 && let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(self.package, self.interface, self.entrypoint)
             {
-                let ckpt_ov = cfg
-                    .slots_for(has_images)
-                    .iter()
-                    .find_map(|leaf| slot_override_ref(self.made, leaf));
+                let slots = || cfg.slots_for(has_images).iter().filter_map(|leaf| self.callable.models.iter().find(|slot| slot.param.eq_ignore_ascii_case(leaf)));
+                let of = |checkpoint: &str, slot: &::api::interface::Slot| ::api::model_ref::with_components(checkpoint, &slot.components);
+                let ckpt_ov = slots().find_map(|slot| Some(of(&slot_override_ref(self.made, &slot.param)?, slot)));
                 let label = if cfg.label.trim().is_empty() {
                     "Official".to_owned()
                 } else {
                     cfg.label.clone()
                 };
-                (ckpt_ov, Vec::new(), Some(label))
+                let own = slots().find_map(|slot| Some(of(slot.default.as_deref().map(str::trim).filter(|model| !model.is_empty())?, slot)));
+                (ckpt_ov, own, Vec::new(), Some(label))
             } else {
-                (None, Vec::new(), None)
+                (None, None, Vec::new(), None)
             };
 
         let explicit_owned;
@@ -562,10 +775,11 @@ impl PromptFor<'_> {
             pkg_mode,
             &target_model,
             guide_override,
-            checkpoint_override,
+            checkpoint_override.or(official_checkpoint),
             loras_override,
             &inferable_params,
         );
+        let builtin = ::api::builtins::find(self.package);
         Some(Rewriting {
             target: enhancer_target,
             input,
@@ -573,6 +787,8 @@ impl PromptFor<'_> {
             mode,
             label,
             inferable_params,
+            model: builtin.as_ref().map_or_else(|| self.package.to_owned(), |builtin| builtin.title()),
+            in_form: builtin.and_then(|builtin| builtin.spec.prompting.form).is_some_and(|form| form.is_all_it_reads()),
         })
     }
 }
@@ -635,6 +851,18 @@ pub(crate) fn build_enhancer_input(
         .filter(|s| !s.is_empty())
     {
         input.insert("edit_mode".into(), Value::String(edit_mode.to_owned()));
+    }
+    if let Some(duration_s) = canonical
+        .duration_s
+        .filter(|d| d.is_finite() && *d > 0.0)
+    {
+        input.insert("duration_s".into(), json!(duration_s));
+    }
+    if let Some(generate_audio) = canonical.generate_audio {
+        input.insert("generate_audio".into(), Value::Bool(generate_audio));
+    }
+    if let Some(hear_source_audio) = canonical.hear_source_audio {
+        input.insert("hear_source_audio".into(), Value::Bool(hear_source_audio));
     }
     if let Some(ckpt) = checkpoint_override.filter(|s| !s.trim().is_empty()) {
         input.insert("checkpoint".into(), Value::String(ckpt));
@@ -721,205 +949,90 @@ fn is_blank_single_image_outpaint(
         && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
 }
 
+fn is_unset_inferable(
+    callable: &Callable,
+    name: &str,
+    explicit_fields: &BTreeSet<String>,
+) -> bool {
+    callable.field(name).is_some_and(Field::is_inferable)
+        && !is_param_locked(callable, name, explicit_fields)
+}
+
+fn resolve_canonical_duration_s(
+    callable: &Callable,
+    primary: &Map<String, Value>,
+    fallback: Option<&Map<String, Value>>,
+    explicit_fields: &BTreeSet<String>,
+) -> Option<f64> {
+    if is_unset_inferable(callable, "duration_s", explicit_fields)
+        || is_unset_inferable(callable, "duration", explicit_fields)
+    {
+        return None;
+    }
+    let extract = |map: &Map<String, Value>| {
+        ["duration_s", "duration"]
+            .into_iter()
+            .find_map(|k| map.get(k).and_then(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0))
+    };
+    extract(primary)
+        .or_else(|| fallback.and_then(extract))
+        .or_else(|| {
+            callable
+                .request
+                .fields
+                .iter()
+                .find(|f| f.name == "duration_s" || f.name == "duration")
+                .and_then(|f| f.default.as_ref())
+                .and_then(Value::as_f64)
+                .filter(|d| d.is_finite() && *d > 0.0)
+        })
+}
+
+fn resolve_canonical_bool(
+    callable: &Callable,
+    name: &str,
+    primary: &Map<String, Value>,
+    fallback: Option<&Map<String, Value>>,
+    explicit_fields: &BTreeSet<String>,
+) -> Option<bool> {
+    if is_unset_inferable(callable, name, explicit_fields) {
+        return None;
+    }
+    primary
+        .get(name)
+        .and_then(Value::as_bool)
+        .or_else(|| fallback.and_then(|m| m.get(name)).and_then(Value::as_bool))
+        .or_else(|| {
+            callable
+                .request
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.default.as_ref())
+                .and_then(Value::as_bool)
+        })
+}
+
 /// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
 /// `<Woman1>`, `<text_box>`) into a project-agnostic [`CanonicalPrompt`] using `project::binder`
 /// and the target model manifest's declared reference label format.
 pub(crate) fn compile_project_prompt(
     call: &binder::Call<'_>,
 ) -> Result<Option<CanonicalPrompt>, Error> {
-    let Some(primary_field) = binder::primary_prompt_field(call.callable) else {
+    if binder::primary_prompt_field(call.callable).is_none() {
         return Ok(None);
-    };
+    }
     let mut raw_call = *call;
     raw_call.enhanced = None;
     let bound = binder::bind(&raw_call)?;
-
-    let mut request_map = call.fields.clone();
-    for (k, v) in &bound.payload {
-        request_map.insert(k.clone(), v.clone());
-    }
-    let request_ctx = Value::Object(request_map);
-
-    let field_spec = call
-        .callable
-        .request
-        .fields
-        .iter()
-        .find(|f| f.name == primary_field);
-
-    let (prompt_text, mut media) = match bound.payload.get(primary_field) {
-        Some(Value::Object(obj)) => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if text.is_empty() {
-                return Ok(None);
-            }
-            let refs = obj
-                .get("references")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let prompt_spec = field_spec.and_then(|f| match f.ty.plain() {
-                Type::Prompt(spec) => Some(spec),
-                _ => None,
-            });
-            let mut items = Vec::with_capacity(refs.len());
-            for (idx, r) in refs.iter().enumerate() {
-                let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-                let role = r
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("reference")
-                    .to_owned();
-                let kind = r
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image")
-                    .to_owned();
-                let asset = r
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let description = r
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let label = match prompt_spec {
-                    Some(spec) => binder::render_label(
-                        spec,
-                        &call.callable.request,
-                        &request_ctx,
-                        refs,
-                        idx,
-                        key,
-                        false,
-                    ),
-                    None => format!("<{key}>"),
-                };
-                items.push(CanonicalMedia {
-                    slot: idx + 1,
-                    role,
-                    kind,
-                    label,
-                    asset,
-                    description,
-                });
-            }
-            (text, items)
-        }
-        Some(Value::String(text)) => {
-            let trimmed = text.trim().to_owned();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            (trimmed, Vec::new())
-        }
-        _ => return Ok(None),
-    };
-
-    // An edit plate is bound separately from prompt mentions. Give the rewriter
-    // its role and identity without inventing a numbered video reference or
-    // changing any image labels. Only images are attached to the vision model.
+    let explicit_fields = collect_explicit_fields(call.fields);
     // A trimmed plate isn't cut yet, so its clip and range say which it is.
-    let mut edit_mode = None;
-    let plate = bound
-        .payload
-        .get("plate")
-        .and_then(|plate| plate.as_str().or_else(|| plate.get("file")?.as_str()));
-    let plate = plate.and_then(|file| match file.strip_prefix(binder::CUT) {
-        Some(n) => bound
-            .cuts
-            .get(n.parse::<usize>().ok()?)
-            .map(|cut| format!("{} {}", cut.source, cut.range)),
+    let plate = file_at(&bound.payload, "plate").and_then(|file| match file.strip_prefix(binder::CUT) {
+        Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),
         None => file.starts_with("sha256:").then(|| file.to_owned()),
     });
-    if let Some(asset) = plate {
-        edit_mode = request_ctx
-            .get("edit")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        for m in &mut media {
-            m.slot += 1;
-        }
-        media.insert(
-            0,
-            CanonicalMedia {
-                slot: 1,
-                role: "edit".into(),
-                kind: "video".into(),
-                label: String::new(),
-                asset,
-                description: None,
-            },
-        );
-    }
-
-    // Include explicit first_frame / last_frame image slots when present (e.g. I2V/FL2V)
-    // with an empty label so the enhancer sees the conditioning frames without inventing fake tags.
-    for slot_role in ["first_frame", "last_frame"] {
-        if let Some(val) = bound.payload.get(slot_role) {
-            let asset = val
-                .as_str()
-                .or_else(|| val.get("file").and_then(Value::as_str))
-                .unwrap_or_default();
-            if asset.starts_with("sha256:")
-                && !media.iter().any(|m| m.asset == asset && m.role == slot_role)
-            {
-                let slot = media.len() + 1;
-                media.push(CanonicalMedia {
-                    slot,
-                    role: slot_role.to_owned(),
-                    kind: "image".to_owned(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                });
-            }
-        }
-    }
-
-    if is_blank_single_image_outpaint(
-        bound
-            .payload
-            .get("edit_frame")
-            .or_else(|| call.fields.get("edit_frame")),
-        &prompt_text,
-        &media,
-    ) {
-        return Ok(None);
-    }
-
-    let negative_prompt = bound
-        .payload
-        .get("negative_prompt")
-        .or_else(|| call.fields.get("negative_prompt"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let aspect_ratio = bound
-        .payload
-        .get("aspect_ratio")
-        .or_else(|| call.fields.get("aspect_ratio"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    Ok(Some(CanonicalPrompt {
-        prompt: prompt_text,
-        media,
-        edit_mode,
-        negative_prompt,
-        aspect_ratio,
-    }))
+    let edits = plate.map(|plate| ("video", plate));
+    Ok(canonical(call.callable, &bound.payload, call.fields, edits, &explicit_fields))
 }
 
 /// Compiles an already-bound `cozy run` request payload into a [`CanonicalPrompt`] for direct CLI
@@ -927,214 +1040,116 @@ pub(crate) fn compile_project_prompt(
 pub(crate) fn compile_bound_prompt(
     callable: &Callable,
     payload: &Map<String, Value>,
+    explicit_fields: &BTreeSet<String>,
+) -> Option<CanonicalPrompt> {
+    let references = payload.get(binder::primary_prompt_field(callable)?).map(needs::labels::references).unwrap_or_default();
+    let given = |asset: &str, role: Option<&str>| references.iter().any(|one| {
+        one.get("file").and_then(Value::as_str) == Some(asset) && role.is_none_or(|role| one.get("role").and_then(Value::as_str) == Some(role))
+    });
+    let held = |at| file_at(payload, at).filter(|file| file.starts_with("sha256:"));
+    // The picture an upscale or an image-to-image starts from is shown to the rewriter as well, which the words may not say.
+    let edits = held("plate").filter(|plate| !given(plate, Some("edit"))).map(|plate| ("video", plate.to_owned()))
+        .or_else(|| held("image").filter(|image| !given(image, None)).map(|image| ("image", image.to_owned())));
+    let mut prompt = canonical(callable, payload, payload, edits, explicit_fields)?;
+    prompt.edit_mode = if is_unset_inferable(callable, "edit", explicit_fields) {
+        None
+    } else {
+        words_of(payload.get("edit"))
+    };
+    Some(prompt)
+}
+
+/// The file `payload` gives at `at`, alone or with others beside it.
+fn file_at<'a>(payload: &'a Map<String, Value>, at: &str) -> Option<&'a str> {
+    let given = payload.get(at)?;
+    given.as_str().or_else(|| given.get("file")?.as_str())
+}
+
+fn words_of(value: Option<&Value>) -> Option<String> {
+    value?.as_str().map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned)
+}
+
+/// What a rewriter is told of a bound call, the same for a box and for `cozy run` (cl-1804). `fields` is what was asked, for what
+/// `payload` leaves out; `edits`, the kind and file of what it works on, where that isn't in the prompt; `explicit_fields`, the user-locked
+/// fields so unset inferable fields are omitted instead of backfilled with schema defaults (`cl-1844`).
+fn canonical(
+    callable: &Callable,
+    payload: &Map<String, Value>,
+    fields: &Map<String, Value>,
+    edits: Option<(&str, String)>,
+    explicit_fields: &BTreeSet<String>,
 ) -> Option<CanonicalPrompt> {
     let primary_field = binder::primary_prompt_field(callable)?;
-    let field_spec = callable
-        .request
-        .fields
-        .iter()
-        .find(|f| f.name == primary_field);
-    let request_ctx = Value::Object(payload.clone());
-
-    let (prompt_text, mut media) = match payload.get(primary_field) {
-        Some(Value::Object(obj)) => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if text.is_empty() {
-                return None;
-            }
-            let normalized_refs: Vec<Value> = match obj.get("references") {
-                Some(Value::Array(items)) => items.clone(),
-                Some(Value::Object(map)) => map
-                    .iter()
-                    .filter_map(|(k, val)| match val {
-                        Value::Object(ref_obj) => {
-                            let mut cloned = ref_obj.clone();
-                            cloned
-                                .entry("key".to_owned())
-                                .or_insert_with(|| Value::String(k.clone()));
-                            Some(Value::Object(cloned))
-                        }
-                        Value::String(file) if !file.trim().is_empty() => Some(json!({
-                            "key": k,
-                            "file": file.trim(),
-                            "role": "reference",
-                            "type": "image",
-                        })),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let refs = normalized_refs.as_slice();
-            let prompt_spec = field_spec.and_then(|f| match f.ty.plain() {
-                Type::Prompt(spec) => Some(spec),
-                _ => None,
-            });
-            let mut items = Vec::with_capacity(refs.len());
-            for (idx, r) in refs.iter().enumerate() {
-                let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-                let role = r
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("reference")
-                    .to_owned();
-                let kind = r
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image")
-                    .to_owned();
-                let asset = r
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let description = r
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let label = match prompt_spec {
-                    Some(spec) => binder::render_label(
-                        spec,
-                        &callable.request,
-                        &request_ctx,
-                        refs,
-                        idx,
-                        key,
-                        false,
-                    ),
-                    None if !key.is_empty() => format!("<{key}>"),
-                    None => String::new(),
-                };
-                items.push(CanonicalMedia {
-                    slot: idx + 1,
-                    role,
-                    kind,
-                    label,
-                    asset,
-                    description,
-                });
-            }
-            (text, items)
-        }
-        Some(Value::String(text)) => {
-            let trimmed = text.trim().to_owned();
-            if trimmed.is_empty() {
-                return None;
-            }
-            (trimmed, Vec::new())
-        }
-        _ => return None,
-    };
-
-    // Standalone `image` input (e.g. `qwen-image-2/upscale`, `sdxl/image` img2img start image):
-    // prepend as slot 1 with empty label so the vision enhancer sees the base picture without
-    // inventing a synthetic tag that the user's prompt didn't use.
-    if let Some(val) = payload.get("image") {
-        let asset = val
-            .as_str()
-            .or_else(|| val.get("file").and_then(Value::as_str))
-            .unwrap_or_default();
-        if asset.starts_with("sha256:") && !media.iter().any(|m| m.asset == asset) {
-            for m in &mut media {
-                m.slot += 1;
-            }
-            media.insert(
-                0,
-                CanonicalMedia {
-                    slot: 1,
-                    role: "edit".into(),
-                    kind: "image".into(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                },
-            );
-        }
-    }
-
-    // Standalone video `plate` input (e.g. `minimax-h3/edit`), matching `compile_project_prompt`.
-    if let Some(val) = payload.get("plate") {
-        let asset = val
-            .as_str()
-            .or_else(|| val.get("file").and_then(Value::as_str))
-            .unwrap_or_default();
-        if asset.starts_with("sha256:") && !media.iter().any(|m| m.asset == asset && m.role == "edit")
-        {
-            for m in &mut media {
-                m.slot += 1;
-            }
-            media.insert(
-                0,
-                CanonicalMedia {
-                    slot: 1,
-                    role: "edit".into(),
-                    kind: "video".into(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                },
-            );
-        }
-    }
-
-    for slot_role in ["first_frame", "last_frame"] {
-        if let Some(val) = payload.get(slot_role) {
-            let asset = val
-                .as_str()
-                .or_else(|| val.get("file").and_then(Value::as_str))
-                .unwrap_or_default();
-            if asset.starts_with("sha256:")
-                && !media.iter().any(|m| m.asset == asset && m.role == slot_role)
-            {
-                let slot = media.len() + 1;
-                media.push(CanonicalMedia {
-                    slot,
-                    role: slot_role.to_owned(),
-                    kind: "image".to_owned(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                });
-            }
-        }
-    }
-
-    if is_blank_single_image_outpaint(payload.get("edit_frame"), &prompt_text, &media) {
+    let written = payload.get(primary_field)?;
+    let prompt = written.as_str().or_else(|| written.get("text")?.as_str())?.trim();
+    if prompt.is_empty() {
         return None;
     }
-
-    let negative_prompt = payload
-        .get("negative_prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let aspect_ratio = payload
-        .get("aspect_ratio")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let edit_mode = payload
-        .get("edit")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
+    let mut request = fields.clone();
+    request.extend(payload.iter().map(|(at, value)| (at.clone(), value.clone())));
+    let request = Value::Object(request);
+    let spec = callable.request.fields.iter().find(|field| field.name == primary_field).and_then(|field| match field.ty.plain() {
+        Type::Prompt(spec) => Some(spec),
+        _ => None,
+    });
+    let references = needs::labels::references(written);
+    let mut media: Vec<CanonicalMedia> = references.iter().enumerate().map(|(idx, one)| {
+        let said = |at: &str| one.get(at).and_then(Value::as_str);
+        let key = said("key").unwrap_or_default();
+        let label = match spec {
+            Some(spec) => needs::labels::render(spec, &callable.request, &request, &references, idx, key, false),
+            None if key.is_empty() => String::new(),
+            None => format!("<{key}>"),
+        };
+        CanonicalMedia {
+            slot: idx + 1,
+            role: said("role").unwrap_or("reference").to_owned(),
+            kind: said("type").unwrap_or("image").to_owned(),
+            label,
+            asset: said("file").unwrap_or_default().to_owned(),
+            description: words_of(one.get("description")),
+        }
+    }).collect();
+    let unnamed = |role: &str, kind: &str, asset: String| CanonicalMedia {
+        slot: 1, role: role.to_owned(), kind: kind.to_owned(), label: String::new(), asset, description: None,
+    };
+    // What it edits is bound apart from the prompt's mentions. The rewriter hears its role and which it is, without a label its words
+    // could take for one of theirs. Only images are attached to the vision model.
+    let edit_mode = if is_unset_inferable(callable, "edit", explicit_fields) {
+        None
+    } else {
+        edits.as_ref().and_then(|_| request.get("edit")?.as_str().map(str::to_owned))
+    };
+    if let Some((kind, asset)) = edits {
+        media.insert(0, unnamed("edit", kind, asset));
+    }
+    // The frames it starts from or ends at, likewise.
+    for role in ["first_frame", "last_frame"] {
+        if let Some(asset) = file_at(payload, role).filter(|file| file.starts_with("sha256:"))
+            && !media.iter().any(|one| one.asset == asset && one.role == role)
+        {
+            media.push(unnamed(role, "image", asset.to_owned()));
+        }
+    }
+    media.iter_mut().enumerate().for_each(|(at, one)| one.slot = at + 1);
+    // What binding made of a field counts, also when nothing is left of it.
+    let bound = |at: &str| payload.get(at).or_else(|| fields.get(at));
+    if is_blank_single_image_outpaint(bound("edit_frame"), prompt, &media) {
+        return None;
+    }
     Some(CanonicalPrompt {
-        prompt: prompt_text,
-        media,
+        prompt: prompt.to_owned(),
         edit_mode,
-        negative_prompt,
-        aspect_ratio,
+        negative_prompt: words_of(bound("negative_prompt")),
+        aspect_ratio: if is_unset_inferable(callable, "aspect_ratio", explicit_fields) {
+            None
+        } else {
+            words_of(bound("aspect_ratio"))
+        },
+        duration_s: resolve_canonical_duration_s(callable, payload, Some(fields), explicit_fields),
+        generate_audio: resolve_canonical_bool(callable, "generate_audio", payload, Some(fields), explicit_fields),
+        hear_source_audio: resolve_canonical_bool(callable, "hear_source_audio", payload, Some(fields), explicit_fields),
+        media,
     })
 }
 
@@ -1159,9 +1174,11 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
 }
 
 /// Applies validated inferred parameters returned by `_/prompt-enhancer/enhance` onto a direct
-/// `cozy run` payload, strictly honoring `explicit_fields` precedence and `allowed_specs`
-/// allowlisting (`xs-291`). Returns the exact map of applied parameters for provenance recording.
+/// `cozy run` payload, strictly honoring alias-aware `explicit_fields` precedence and
+/// `allowed_specs` allowlisting (`xs-291`). Returns the exact map of applied parameters for
+/// provenance recording.
 pub(crate) fn apply_inferred_params_to_payload(
+    callable: Option<&Callable>,
     payload: &mut Map<String, Value>,
     inferred: &BTreeMap<String, Value>,
     allowed_specs: &[InferableParamSpec],
@@ -1169,9 +1186,15 @@ pub(crate) fn apply_inferred_params_to_payload(
 ) -> BTreeMap<String, Value> {
     let has_edit_frame = explicit_fields.contains("edit_frame")
         || payload.get("edit_frame").is_some_and(|v| !v.is_null());
+    let has_first_frame = explicit_fields.contains("first_frame")
+        || payload.get("first_frame").is_some_and(|v| !v.is_null());
     let mut applied = BTreeMap::new();
     for (key, raw_val) in inferred {
-        if explicit_fields.contains(key) || (key == "aspect_ratio" && has_edit_frame) {
+        let locked = match callable {
+            Some(c) => is_param_locked(c, key, explicit_fields),
+            None => explicit_fields.contains(key),
+        };
+        if locked || (key == "aspect_ratio" && (has_edit_frame || has_first_frame)) {
             continue;
         }
         let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
@@ -1180,7 +1203,13 @@ pub(crate) fn apply_inferred_params_to_payload(
         let Some(clean) = sanitize_param_value(raw_val, spec) else {
             continue;
         };
-        if !payload.get(key).is_some_and(|v| !v.is_null()) {
+        let alias_in_payload = callable.is_some_and(|c| {
+            c.field(key).is_some_and(|f| {
+                f.aliases()
+                    .any(|alias| payload.get(alias).is_some_and(|v| !v.is_null()))
+            })
+        });
+        if !alias_in_payload && !payload.get(key).is_some_and(|v| !v.is_null()) {
             payload.insert(key.clone(), clean.clone());
             applied.insert(key.clone(), clean);
         }
@@ -1225,6 +1254,16 @@ mod tests {
 
     use super::*;
 
+    /// What a waiting render needs right after its room is there, and isn't offered for removal (cl-1762).
+    #[test]
+    fn a_renders_rewriter_is_known_before_its_prompt_is() {
+        let qwen4 = vec!["openuncensored/qwen4-35b-a3b-uncensored".to_owned()];
+        assert_eq!(rewriters(&EnhancerMode::Qwen4, "flux.3-klein/image"), qwen4);
+        assert_eq!(rewriters(&EnhancerMode::Official, "qwen-image-2/image@0.1.0"), ["darrellbest/qwen-image-2.1-pe-i2i-abliterated", "pottokao/qwen-image-2.1-pe-t2i-abliterated"]);
+        assert_eq!(rewriters(&EnhancerMode::Off, "flux.3-klein/image"), Vec::<String>::new());
+        assert_eq!(rewriters(&EnhancerMode::Qwen4, "qwen4/ask"), Vec::<String>::new());
+    }
+
     fn sample_canonical() -> CanonicalPrompt {
         CanonicalPrompt {
             prompt: "Edit <Picture 1> swap person-1 with <Picture 2> and person-2 with <Picture 3>"
@@ -1258,6 +1297,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 
@@ -1431,7 +1473,7 @@ mod tests {
             .await
             .expect("soft fallback must not error");
         match skipped {
-            EnhanceOutcome::Skipped { note } => {
+            EnhanceOutcome::Skipped { note, .. } => {
                 assert!(note.contains("skipped"));
                 assert!(note.contains("using raw prompt"));
             }
@@ -1489,6 +1531,35 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(ok, EnhanceOutcome::Enhanced(_)));
+    }
+
+    /// A Render meets the rewrite made ahead of it while that is still being placed. Put off until the Render, it's that one's to ask for;
+    /// failed for any other reason, both have failed.
+    #[tokio::test]
+    async fn who_joined_a_rewrite_that_was_put_off_asks_for_itself() {
+        for (code, asked) in [(vlm::DEFERRED, true), ("machine_lost", false)] {
+            let svc = EnhancerService::default();
+            let key = sample_canonical().cache_key("minimax-h3-image/generate", &EnhancerMode::Qwen4, "g");
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let held = gate.clone();
+            let mut ahead = Box::pin(svc.enhance_with(key.clone(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async move {
+                held.notified().await;
+                Err(Error::new(Kind::Unavailable, code, "not now"))
+            }));
+            assert!((&mut ahead).now_or_never().is_none());
+            let mut render = Box::pin(svc.enhance_with(key, &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async {
+                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), params: BTreeMap::new() })
+            }));
+            assert!((&mut render).now_or_never().is_none());
+            gate.notify_one();
+            let (ahead, render) = tokio::join!(ahead, render);
+            assert!(matches!(ahead.unwrap(), EnhanceOutcome::Skipped { .. }));
+            match render.unwrap() {
+                EnhanceOutcome::Enhanced(done) if asked => assert!(done.prompt == "Rewritten." && !done.reused),
+                EnhanceOutcome::Skipped { .. } if !asked => {}
+                other => panic!("{code}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1668,6 +1739,54 @@ mod tests {
         );
     }
 
+    /// A Refresh overtakes the rewrite before it, which waits for a busy card (cl-1740): its words count for both and stay, however the older
+    /// one ends. If the older one fails first, whoever asks then still joins the newer.
+    #[tokio::test]
+    async fn a_refresh_counts_over_the_rewrite_it_overtakes() {
+        type Answer = oneshot::Receiver<Result<&'static str, &'static str>>;
+        let ask = |service: &EnhancerService, force: bool, answer: Answer| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                let run = || async move {
+                    let words = answer.await.unwrap().map_err(|why| Error::new(Kind::Unavailable, "failed", why))?;
+                    Ok(EnhancerPackageReply { prompt: words.into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), params: BTreeMap::new() })
+                };
+                match service.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen4".into(), force, false, run).await.unwrap() {
+                    EnhanceOutcome::Enhanced(result) => result.prompt,
+                    other => format!("{other:?}"),
+                }
+            })
+        };
+        let begun = async |service: &EnhancerService, count: u64| while service.numbers.load(Ordering::Relaxed) < count { tokio::task::yield_now().await };
+        for older_ends in [Ok("older"), Err("no")] {
+            let service = EnhancerService::default();
+            let ((older, old), (newer, new)) = (oneshot::channel(), oneshot::channel());
+            let older_ask = ask(&service, false, old);
+            begun(&service, 1).await;
+            let newer_ask = ask(&service, true, new);
+            begun(&service, 2).await;
+            newer.send(Ok("newer")).unwrap();
+            assert_eq!(newer_ask.await.unwrap(), "newer");
+            older.send(older_ends).unwrap();
+            assert_eq!(older_ask.await.unwrap(), "newer", "{older_ends:?}");
+            assert_eq!(ask(&service, false, oneshot::channel().1).await.unwrap(), "newer", "what's kept, {older_ends:?}");
+        }
+
+        let service = EnhancerService::default();
+        let ((older, old), (newer, new)) = (oneshot::channel(), oneshot::channel());
+        let older_ask = ask(&service, false, old);
+        begun(&service, 1).await;
+        let newer_ask = ask(&service, true, new);
+        begun(&service, 2).await;
+        older.send(Err("no")).unwrap();
+        assert!(older_ask.await.unwrap().contains("Skipped"));
+        let joins = ask(&service, false, oneshot::channel().1);
+        tokio::task::yield_now().await;
+        newer.send(Ok("newer")).unwrap();
+        assert_eq!((newer_ask.await.unwrap(), joins.await.unwrap()), ("newer".into(), "newer".into()));
+        assert_eq!(service.numbers.load(Ordering::Relaxed), 2, "a third began");
+    }
+
     #[test]
     fn non_enhanced_packages_exclude_llms_and_prompt_enhancer() {
         assert!(is_non_enhanced_package("_/qwen4"));
@@ -1696,6 +1815,17 @@ mod tests {
         assert!(custom_guide.contains("<Picture 1>"));
     }
 
+    /// A negative prompt that names only a box that's gone is bound to nothing: the rewriter isn't told the name instead.
+    #[test]
+    fn what_binding_leaves_nothing_of_isnt_told_as_typed() {
+        let tool = ::api::builtins::find("qwen-image-2").unwrap().interface().callables.into_iter().find(|it| it.name == "image").unwrap();
+        let fields = |negative: Value| Map::from_iter([("prompt".to_owned(), json!("A fox")), ("negative_prompt".to_owned(), negative)]);
+        let empty = BTreeSet::new();
+        let told = |payload: &Map<String, Value>| canonical(&tool, payload, &fields(json!("<Fog>")), None, &empty).unwrap().negative_prompt;
+        assert_eq!(told(&fields(json!(""))), None);
+        assert_eq!(told(&Map::from_iter([("prompt".to_owned(), json!("A fox"))])).as_deref(), Some("<Fog>"));
+    }
+
     #[test]
     fn compile_bound_prompt_covers_map_refs_plate_and_standalone_image() {
         // 1. Map-form `prompt.references` (both object and bare string entries).
@@ -1716,8 +1846,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let map_canonical =
-            compile_bound_prompt(klein_call, &map_payload).expect("map-form references compiled");
+        let map_canonical = compile_bound_prompt(
+            klein_call,
+            &map_payload,
+            &collect_explicit_fields(&map_payload),
+        )
+        .expect("map-form references compiled");
         assert_eq!(map_canonical.media.len(), 2);
         assert_eq!(map_canonical.media[0].asset, "sha256:1111");
         assert_eq!(map_canonical.media[0].role, "edit");
@@ -1741,8 +1875,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let upscale_canonical =
-            compile_bound_prompt(upscale_call, &upscale_payload).expect("upscale compiled");
+        let upscale_canonical = compile_bound_prompt(
+            upscale_call,
+            &upscale_payload,
+            &collect_explicit_fields(&upscale_payload),
+        )
+        .expect("upscale compiled");
         assert_eq!(upscale_canonical.media.len(), 2);
         assert_eq!(upscale_canonical.media[0].slot, 1);
         assert_eq!(upscale_canonical.media[0].role, "edit");
@@ -1770,8 +1908,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let plate_canonical =
-            compile_bound_prompt(edit_call, &plate_payload).expect("plate compiled");
+        let plate_canonical = compile_bound_prompt(
+            edit_call,
+            &plate_payload,
+            &collect_explicit_fields(&plate_payload),
+        )
+        .expect("plate compiled");
         assert_eq!(plate_canonical.edit_mode.as_deref(), Some("replace"));
         assert_eq!(plate_canonical.media.len(), 2);
         assert_eq!(plate_canonical.media[0].slot, 1);
@@ -1805,7 +1947,10 @@ mod tests {
             "edit_frame": outpaint,
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &blank_payload).is_none());
+        assert!(
+            compile_bound_prompt(qwen2_call, &blank_payload, &collect_explicit_fields(&blank_payload))
+                .is_none()
+        );
 
         // 2. CJK edit prompt + outpaint `edit_frame` -> NOT blank, still enhances.
         let cjk_payload: Map<String, Value> = serde_json::from_value(json!({
@@ -1818,7 +1963,10 @@ mod tests {
             "edit_frame": outpaint,
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &cjk_payload).is_some());
+        assert!(
+            compile_bound_prompt(qwen2_call, &cjk_payload, &collect_explicit_fields(&cjk_payload))
+                .is_some()
+        );
 
         // 3. Prompted pure outpaint (`preserve_interior: true` + extension guidance) -> enhances.
         let guided_payload: Map<String, Value> = serde_json::from_value(json!({
@@ -1831,7 +1979,10 @@ mod tests {
             "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": true},
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &guided_payload).is_some());
+        assert!(
+            compile_bound_prompt(qwen2_call, &guided_payload, &collect_explicit_fields(&guided_payload))
+                .is_some()
+        );
 
         // 4. Multi-ref outpaint -> always enhances (Workflow 2).
         let multi_payload: Map<String, Value> = serde_json::from_value(json!({
@@ -1845,7 +1996,10 @@ mod tests {
             "edit_frame": outpaint,
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &multi_payload).is_some());
+        assert!(
+            compile_bound_prompt(qwen2_call, &multi_payload, &collect_explicit_fields(&multi_payload))
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -1866,6 +2020,9 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         };
 
         // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
@@ -1917,13 +2074,15 @@ mod tests {
         let svc = EnhancerService::default();
         let outcome = svc
             .enhance_with_params(
+                "",
                 rw_unset.cache_key.clone(),
                 &EnhancerMode::Qwen4,
                 "Qwen-4".into(),
                 rw_unset.inferable_params.clone(),
                 false,
                 false,
-                || async {
+                None,
+                |_, _| async {
                     Ok(EnhancerPackageReply {
                         prompt: "A sweeping wide panoramic sunset over ridges.".into(),
                         rewriter: Some("qwen4".into()),
@@ -1946,15 +2105,238 @@ mod tests {
             other => panic!("expected Enhanced, got {other:?}"),
         }
 
-        // 3. `apply_inferred_params_to_payload` sets what's unset and never what's explicit.
+        // 3. `apply_inferred_params_to_payload` sets what's unset and never what's explicit (including aliases).
         let inferred = BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]);
         let allowed = &rw_unset.inferable_params;
         let mut payload = Map::from_iter([("aspect_ratio".into(), json!("1:1"))]);
         let explicit = BTreeSet::from(["aspect_ratio".to_owned()]);
-        assert!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &explicit).is_empty());
+        assert!(
+            apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &inferred, allowed, &explicit)
+                .is_empty()
+        );
         assert_eq!(payload["aspect_ratio"], json!("1:1"));
         payload.clear();
-        assert_eq!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &BTreeSet::new()), inferred);
+        assert_eq!(
+            apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &inferred, allowed, &BTreeSet::new()),
+            inferred
+        );
         assert_eq!(payload["aspect_ratio"], json!("16:9"));
+
+        // Alias lock (`duration=` blocks inferred `duration_s` on `minimax-h3/generate`).
+        let h3_iface = ::api::builtins::find("minimax-h3").expect("minimax-h3").interface();
+        let h3_gen = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let h3_allowed = collect_inferable_params(h3_gen, &Map::new(), &BTreeSet::new());
+        let h3_inferred = BTreeMap::from([
+            ("duration_s".into(), json!(12.0)),
+            ("generate_audio".into(), json!(false)),
+        ]);
+        let mut alias_payload = Map::new();
+        let alias_explicit = BTreeSet::from(["duration".to_owned()]);
+        let alias_applied = apply_inferred_params_to_payload(
+            Some(h3_gen),
+            &mut alias_payload,
+            &h3_inferred,
+            &h3_allowed,
+            &alias_explicit,
+        );
+        assert_eq!(alias_applied, BTreeMap::from([("generate_audio".into(), json!(false))]));
+        assert!(!alias_payload.contains_key("duration_s"));
+        assert_eq!(alias_payload["generate_audio"], json!(false));
+    }
+
+    #[test]
+    fn video_duration_and_audio_flags_plumb_into_canonical_prompt_wire_input_and_cache_key() {
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_iface = h3.interface();
+        let gen_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .unwrap();
+        let edit_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .unwrap();
+
+        // 1. Unset `minimax-h3/generate` omits inferable `duration_s`/`generate_audio`/`hear_source_audio`
+        //    from `CanonicalPrompt` so the user JSON never contradicts `inferable_params` (`cl-1844`).
+        let gen_unset_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." }
+        }))
+        .unwrap();
+        let gen_unset_explicit = collect_explicit_fields(&gen_unset_payload);
+        let gen_unset = compile_bound_prompt(gen_call, &gen_unset_payload, &gen_unset_explicit).unwrap();
+        assert_eq!(gen_unset.duration_s, None);
+        assert_eq!(gen_unset.generate_audio, None);
+        assert_eq!(gen_unset.hear_source_audio, None);
+        let gen_unset_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: &gen_unset_payload,
+            explicit_fields: Some(&gen_unset_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+        assert_eq!(
+            gen_unset_rw.inferable_params.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["duration_s", "hear_source_audio", "generate_audio"]
+        );
+        assert!(!gen_unset_rw.input.contains_key("duration_s"));
+        assert!(!gen_unset_rw.input.contains_key("generate_audio"));
+        assert!(!gen_unset_rw.input.contains_key("hear_source_audio"));
+
+        // 1b. Project `--pickup` renders supply `pickup` out-of-band via `next.take.pickup`;
+        //     `prompt_inputs_with_pickup` offers `carried_frames` (`When("pickup")`) to Qwen-4
+        //     with a distinct cache key, while explicit `carried_frames` stays locked (`cl-1844`).
+        let pickup_inputs = prompt_inputs_with_pickup(&gen_unset_payload, true);
+        let gen_pickup_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: pickup_inputs.as_ref(),
+            explicit_fields: Some(&gen_unset_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("pickup rewriting built");
+        assert_eq!(
+            gen_pickup_rw
+                .inferable_params
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "duration_s",
+                "hear_source_audio",
+                "generate_audio",
+                "carried_frames",
+            ]
+        );
+        assert_ne!(gen_pickup_rw.cache_key, gen_unset_rw.cache_key);
+
+        let mut explicit_with_carried = gen_unset_explicit.clone();
+        explicit_with_carried.insert("carried_frames".to_owned());
+        let gen_pickup_locked_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: pickup_inputs.as_ref(),
+            explicit_fields: Some(&explicit_with_carried),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("pickup locked rewriting built");
+        assert!(
+            !gen_pickup_locked_rw
+                .inferable_params
+                .iter()
+                .any(|s| s.name == "carried_frames"),
+            "explicit carried_frames must stay locked on pickup renders"
+        );
+
+        // 2. Explicit overrides (15s, muted) plumb through `build_enhancer_input`, suppress `inferable_params`,
+        //    and produce a distinct cache key.
+        let gen_15_muted_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." },
+            "duration_s": 15.0,
+            "generate_audio": false,
+            "hear_source_audio": false
+        }))
+        .unwrap();
+        let gen_15_explicit = collect_explicit_fields(&gen_15_muted_payload);
+        let gen_15_muted =
+            compile_bound_prompt(gen_call, &gen_15_muted_payload, &gen_15_explicit).unwrap();
+        assert_eq!(gen_15_muted.duration_s, Some(15.0));
+        assert_eq!(gen_15_muted.generate_audio, Some(false));
+        assert_eq!(gen_15_muted.hear_source_audio, Some(false));
+
+        let wire = build_enhancer_input(
+            &gen_15_muted,
+            "qwen4",
+            "minimax-h3/generate",
+            None,
+            None,
+            Vec::new(),
+            &[],
+        );
+        assert_eq!(wire.get("duration_s"), Some(&json!(15.0)));
+        assert_eq!(wire.get("generate_audio"), Some(&json!(false)));
+        assert_eq!(wire.get("hear_source_audio"), Some(&json!(false)));
+        assert_ne!(
+            gen_unset.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g"),
+            gen_15_muted.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g")
+        );
+
+        // 3. Unset `minimax-h3/edit` omits inferable `edit_mode`/`generate_audio`/`hear_source_audio`, and has no length to say;
+        //    explicit `edit` populates `edit_mode` and removes `edit` from `inferable_params`.
+        let edit_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:cccc",
+            "prompt": { "text": "Replace the jacket with a dark wool coat." }
+        }))
+        .unwrap();
+        let edit_explicit = collect_explicit_fields(&edit_payload);
+        let edit_canonical = compile_bound_prompt(edit_call, &edit_payload, &edit_explicit).unwrap();
+        assert_eq!(edit_canonical.edit_mode, None);
+        assert_eq!(edit_canonical.duration_s, None);
+        assert_eq!(edit_canonical.generate_audio, None);
+        assert_eq!(edit_canonical.hear_source_audio, None);
+
+        let edit_locked_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:cccc",
+            "edit": "character_swap",
+            "prompt": { "text": "Replace the jacket with a dark wool coat." }
+        }))
+        .unwrap();
+        let edit_locked_explicit = collect_explicit_fields(&edit_locked_payload);
+        let edit_locked =
+            compile_bound_prompt(edit_call, &edit_locked_payload, &edit_locked_explicit).unwrap();
+        assert_eq!(edit_locked.edit_mode.as_deref(), Some("character_swap"));
+        assert_eq!(edit_locked.duration_s, None);
+
+        // 4. Explicit `"duration_s": null` never shadows `"duration": 15.0` (alias locks `duration_s`).
+        let null_shadow_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." },
+            "duration_s": null,
+            "duration": 15.0
+        }))
+        .unwrap();
+        let null_shadow_explicit = collect_explicit_fields(&null_shadow_payload);
+        let null_shadow =
+            compile_bound_prompt(gen_call, &null_shadow_payload, &null_shadow_explicit).unwrap();
+        assert_eq!(null_shadow.duration_s, Some(15.0));
+        assert_eq!(null_shadow.generate_audio, None);
+        assert_eq!(null_shadow.hear_source_audio, None);
+
+        // 5. Image models leave all three video/audio fields omitted (`None`).
+        let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
+        let klein_iface = klein.interface();
+        let klein_call = klein_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+        let img_payload: Map<String, Value> =
+            serde_json::from_value(json!({ "prompt": "A red fox in snow." })).unwrap();
+        let img_canonical =
+            compile_bound_prompt(klein_call, &img_payload, &collect_explicit_fields(&img_payload))
+                .unwrap();
+        assert_eq!(img_canonical.duration_s, None);
+        assert_eq!(img_canonical.generate_audio, None);
+        assert_eq!(img_canonical.hear_source_audio, None);
     }
 }

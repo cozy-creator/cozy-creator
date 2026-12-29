@@ -176,6 +176,14 @@ describe("Character sheet resolution, failed take scoping, and cancel targeting"
       assert.equal(shown.viewedFailedVersion(drafting), null)
       assert.equal(shown.isDraftMode(drafting), true)
 
+      // With no sheets to show, the last failure of this Look says why (cl-1827)
+      const unviewed = makeCharacterNode({ characterLook: "default" })
+      assert.equal(shown.failureInView(unviewed, false)?.number, 3)
+      assert.equal(shown.failureInView(unviewed, true), null)
+      assert.equal(shown.failureInView(viewingFailed, true)?.number, 3)
+      assert.equal(shown.failureInView(makeCharacterNode({ characterLook: "winter" }), false), null)
+      assert.equal(shown.failureInView(drafting, false), null)
+
       const watching = makeCharacterNode(
         { characterLook: "winter" },
         {

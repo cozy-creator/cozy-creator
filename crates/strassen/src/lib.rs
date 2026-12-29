@@ -4,7 +4,7 @@
 //! Architecture invariants (Owner decisions 2026-12-06, 2026-12-07 & 2026-12-15):
 //! - **Pure model-agnostic library boundary**: `crates/strassen` exposes a `#![forbid(unsafe_code)]`
 //!   PyTorch-style developer surface at the crate root ([`author`], [`exec`], [`engine`],
-//!   [`adapter`], [`diffusion`], and [`prelude`]).
+//!   [`adapter`], [`diffusion`], [`prelude`], and [`llm`]).
 //!   It has ZERO `executor-api`, ZERO CLI binary, and ZERO hardcoded Cozy model families.
 //! - **Internals (`strassen::internal`)**: Low-level CUDA Driver / cuBLASLt / NCCL / Metal FFI,
 //!   the per-SM C-ABI kernel sidecar loader (`internal::kernels`), checkpoint header parsing and
@@ -38,38 +38,37 @@ pub mod telemetry;
 pub mod toolkit;
 pub mod yield_gate;
 
+/// Narrow LLM / VLM model-authoring prelude (`strassen::llm::prelude`, `cr-661`).
+///
+/// LLM and VLM packages import both `use strassen::prelude::*;` and
+/// `use strassen::llm::prelude::*;`. Shared types (`Media`, `Tokens`) re-export the identical
+/// `DefId` as [`prelude`], so glob-importing both preludes introduces zero ambiguity.
+#[forbid(unsafe_code)]
+pub mod llm {
+    pub mod prelude {
+        pub use crate::author::llm::{
+            Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, Draft, DraftFn,
+            DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
+            GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec,
+            InPlaceCursor, Kv, KvRows, KvView, Lm, LmOut, Media, MediaAttention, MediaFn,
+            MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel, MediaPiece,
+            MediaPositions, MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, Part,
+            PatchGrid, Patches, Penalties, Pos, PromptBuilder, Reasoning, RoundCostFn, Sampling,
+            Session, SlotFacts, SourceRange, StopReason, Stream, TextDelta, ThinkingCutoffFn,
+            Tokens, Toks, Turn, Usage, UserPart,
+        };
+        pub use crate::author::{CallForm, Function, ToolChoice, Tools};
+    }
+
+    pub use prelude::*;
+}
+
 #[doc(hidden)]
 pub use author::facade::__bindings_private;
 pub use author::{
-    AdapterOverlay, Approx, AttentionPolicyRequest, Attn, AuthorError, AuthorResult, AuthorSession,
-    Bias, Branches, Buckets, Cache, CallForm, CallFormFn, CancelToken, Causal, Chat,
-    ChatDialectSpec, ChatRenderFn, CheckpointMount, CheckpointWeightStore, Child, ChildByteGrant,
-    ChildDispatcher, ChildGrantBytes, ChildWaitPermit, Children, CompiledForward, ComputeHost,
-    ContractBuilder, ContractWeight, DeltaNet, DetokenizeOpts, Distributed, DistributedPlan,
-    DistributedRun, Draft, DraftFn, DraftMode, DraftPolicy, EncodedVideoOutput, ExecReceipt,
-    FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode, GenerateOptions, Generated,
-    Generating, Grammar, Grid, Guidance, Guided, HostMedia, HostTableCtx, HostTableGatherFn,
-    HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvCache, KvCacheConfig,
-    KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvRows, KvScaleGranularity, KvStorageDType,
-    KvTier, KvView, LeaderPrep,
-    LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
-    MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
-    MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, MemoryPhase,
-    MemorySnapshot, MemoryWeightResolver, Mod, Moe, MoeKeys, MultiStreamSampler, NdRope,
-    NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind, NormWeight, NtkByParts,
-    Operation, Ops, Part, PatchGrid, Patches, Penalties, PendingChild, PermitReleaseGuard, Pos,
-    Prediction, PredictionKind, Preds, PromptBuilder, Reasoning, Request, RequestSpec, Rng,
-    RopeAxisSpec, RopeLayout, RoundCostFn, Router, RouterScore, Rows, SafetensorsMountOptions, Sampler,
-    SamplerKind, Sampling, SegKind, Seq, SeqLayout, SeqSegSpec, Session, SharedChildWaitPermit,
-    SigmaSpace, SlotFacts, SourceRange, Step, StepInfo, StopReason, Stream, StreamUpdateSchedule,
-    Tap, Taps, TargetInfo, TextDelta, ThinkingCutoffFn, TimeEmbed, TimeEmbedOrder, Tokens, Toks,
-    ToolChoice, Tools, Truncation, Turn, Usage, UserPart, Value, WEIGHT_CONTRACT_SCHEMA_VERSION,
-    WeightContract, WeightKeyFilterFn, WeightKeyMapFn, WeightMeta, WeightResolver, WeightSlot,
-    check_header_fit, check_lora_fit, checked_max_abs_diff_f32, checked_max_abs_diff_tensors,
-    default_quantizable, derive_weight_contract_from_graphs, hf_llm_to_gguf_key, is_lm_head_key,
+    AuthorError, AuthorResult, HostTensor, KvCache, NoiseKey, NoiseSpec, Request, Rng, Value,
+    WeightResolver,
 };
-#[doc(hidden)]
-pub use cozy_plugin_spec;
 
 /// Hidden macro-support re-exports used exclusively by `#[entrypoint]` and `#[derive(ModelInputs)]`
 /// expansions so external packages compile with only `--extern strassen` and `use strassen::prelude::*;`.
@@ -90,29 +89,17 @@ pub mod __private {
     };
 }
 
-pub use exec::{
-    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
-    CompiledPlan, CudaExecBackend, DenseWeightSpec, ExecInput, ExecOutputBinding, ExecTarget,
-    GraphBuilder, HardwareBudget, KvEncodedTensor, KvExecContext, LiveBackendConfig,
-    LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder, ResidencyMode,
-    SliceUndoRegion, StagingSlotState, StateSlot, StateSlotId, TapSink, TieredKvStore,
-    execute_plan_with_bindings,
-};
-pub use toolkit::{
-    VMM_PAGE_GRANULARITY_BYTES, diffusion, noise, round_up_vmm_page,
-};
+pub use exec::{BakedWeightCache, HardwareBudget, OpGraph};
+pub use toolkit::{diffusion, noise};
 
 pub use crate::engine::{Engine, EngineConfig};
 pub use executor_api::{Memory, ShortAt, Shortage};
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::DenoiseGeometry;
-pub use crate::author::facade::Tensor;
 pub use crate::internal::tensor::DType;
 pub use crate::shape::Layout;
-pub use crate::manifest::{SideFileTable, TensorNeedSet, WeightManifest};
-pub use crate::yield_gate::{
-    StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle, YieldWaitOutcome,
-};
+pub use crate::manifest::WeightManifest;
+pub use crate::yield_gate::{StepYieldGate, YieldWaitOutcome};
 
 /// Internal low-level runtime and FFI modules.
 ///
@@ -147,7 +134,7 @@ pub(crate) use crate::internal::{
 
 /// Model declarations, shape metadata and lightweight diagnostics.
 pub mod models {
-    pub use crate::internal::models::{BlockGroupKind, DenoiseGeometry};
+    pub use crate::internal::models::{BlockGroupKind, DenoiseGeometry, least_step_bytes, whole_step_bytes};
     pub use crate::internal::tensor::{
         LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent,
     };

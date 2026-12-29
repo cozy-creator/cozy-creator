@@ -156,6 +156,11 @@ impl CozyEnv {
                 .env("XDG_RUNTIME_DIR", &run_dir)
                 .env("XDG_CACHE_HOME", &cache_dir)
                 .env("XDG_CONFIG_HOME", &config_dir);
+            // A stand-in for a card's driver, where the journey put one.
+            let driver = root.join("driver");
+            if driver.is_dir() {
+                cmd.env("LD_LIBRARY_PATH", driver);
+            }
         }
         cmd
     }
@@ -530,14 +535,27 @@ impl IsolatedHome {
         cozy_bin: &Path,
         config_toml: Option<&str>,
     ) -> Result<Self, JourneyError> {
+        Self::start_prepared(cozy_bin, config_toml, |_| Ok(()))
+    }
+
+    /// `start_with_config`, once `prepare` has put in the home what its Calcifer is to find.
+    pub fn start_prepared(
+        cozy_bin: &Path,
+        config_toml: Option<&str>,
+        prepare: impl FnOnce(&Path) -> Result<(), JourneyError>,
+    ) -> Result<Self, JourneyError> {
         let dir = tempfile::Builder::new()
             .prefix("_journey_home_")
             .tempdir()?;
-        if let Some(cfg) = config_toml {
-            let cozy_dir = dir.path().join(".cozy");
-            std::fs::create_dir_all(&cozy_dir)?;
-            std::fs::write(cozy_dir.join("config.toml"), cfg)?;
-        }
+        // Nobody is there to say how much of this computer models may take.
+        const BUDGET: &str = "[machine]\nmodels_budget = \"500GB\"\n";
+        let config = match config_toml.unwrap_or_default() {
+            config if config.contains("[machine]\n") => config.replacen("[machine]\n", BUDGET, 1),
+            config => format!("{config}{BUDGET}"),
+        };
+        std::fs::create_dir_all(dir.path().join(".cozy"))?;
+        std::fs::write(dir.path().join(".cozy/config.toml"), config)?;
+        prepare(dir.path())?;
         let port = free_loopback_port()?;
         let env = CozyEnv {
             cozy_bin: cozy_bin.to_path_buf(),

@@ -26,6 +26,22 @@
     ]
   },
   {
+    "name": "a spoken line in the base format, without sound",
+    "request": {
+      "generate_audio": false,
+      "prompt": {
+        "text": "integrated_multimodal_description: [Shot 1] A ferry captain (S1) leans out of the wheelhouse and shouts: \"<d>[French] On part dans cinq minutes !</d>\" , then rings a bell. A deckhand (S2) answers <d>[French] Oui !</d>\noverall_soundscape: Wind and gulls.\nnon_diegetic_music: N/A"
+      }
+    },
+    "told": [
+      "integrated_multimodal_description: [Shot 1] A ferry captain (S1) leans out of the wheelhouse and shouts: \"<d>[French] On part dans cinq minutes !</d>\" , then rings a bell. A deckhand (S2) answers <d>[French] Oui !</d>",
+      "",
+      "overall_soundscape: N/A",
+      "",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
     "name": "a reference without a description",
     "request": {
       "prompt": {
@@ -41,7 +57,7 @@
     },
     "told": [
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>.",
+      "<hero> is the subject shown in <Picture 1>.",
       "",
       "summary:",
       "[reference generation]",
@@ -73,7 +89,7 @@
     },
     "told": [
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
       "",
       "",
       "summary:",
@@ -112,9 +128,9 @@
     },
     "told": [
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
       "",
-      "<mara> is the character shown in <Picture 2>. Short, in green.",
+      "<mara> is the subject shown in <Picture 2>. Short, in green.",
       "",
       "",
       "summary:",
@@ -156,9 +172,9 @@
     "told": [
       "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
       "subject_definitions:",
-      "<kyogre> is the character shown in <Picture 1>. Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines.",
+      "<kyogre> is the subject shown in <Picture 1>. Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines.",
       "",
-      "<coast> is the character shown in <Picture 2>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
+      "<coast> is the subject shown in <Picture 2>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
       "",
       "",
       "summary:",
@@ -201,8 +217,8 @@
     "told": [
       "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
       "subject_definitions:",
-      "<kyogre> is the character shown in <Picture 1>.",
-      "<coast> is the character shown in <Picture 2>.",
+      "<kyogre> is the subject shown in <Picture 1>.",
+      "<coast> is the subject shown in <Picture 2>.",
       "",
       "summary:",
       "[reference generation] <kyogre> bursts out of the stormy sea of <coast>.",
@@ -246,9 +262,9 @@
     "told": [
       "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
       "subject_definitions:",
-      "<groudon> is the character shown in <Picture 1>. Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws.",
+      "<groudon> is the subject shown in <Picture 1>. Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws.",
       "",
-      "<coast> is the character shown in <Picture 2>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
+      "<coast> is the subject shown in <Picture 2>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
       "",
       "",
       "summary:",
@@ -299,11 +315,11 @@
     "told": [
       "High-quality Unreal Engine graphics in a bright, hand-painted, cel-shaded anime style.",
       "subject_definitions:",
-      "<kyogre> is the character shown in <Picture 1>. Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines.",
+      "<kyogre> is the subject shown in <Picture 1>. Kyogre, the colossal blue whale-like legendary Pokémon with huge fins, no legs, and glowing red lines.",
       "",
-      "<groudon> is the character shown in <Picture 2>. Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws.",
+      "<groudon> is the subject shown in <Picture 2>. Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws.",
       "",
-      "<coast> is the character shown in <Picture 3>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
+      "<coast> is the subject shown in <Picture 3>. A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.",
       "",
       "",
       "summary:",
@@ -341,7 +357,7 @@
     "told": [
       "subject_definitions:",
       "<Subject 1> is the woman in <hero>.",
-      "<hero> is the character shown in <Picture 1>.",
+      "<hero> is the subject shown in <Picture 1>.",
       "summary: [reference generation] <Subject 1> opens the red door.",
       "retention_analysis:",
       "<hero>: fully_preserved - keep her face and coat.",
@@ -367,7 +383,7 @@
     "told": [
       "subject_definitions:",
       "<Subject 1> is the woman in <hero>.",
-      "<hero> is the character shown in <Picture 1>.",
+      "<hero> is the subject shown in <Picture 1>.",
       "",
       "summary:",
       "[reference generation] <Subject 1> opens the red door.",
@@ -380,6 +396,42 @@
       "",
       "overall_soundscape:",
       "Rain on stone.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a spoken line in six sections, without sound",
+    "request": {
+      "generate_audio": false,
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is the woman in <hero>.\n\nsummary:\n[reference generation] <Subject 1> opens the red door.\n\nretention_analysis:\n<hero>: fully_preserved - keep her face and coat.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) opens the red door and says: <d>[English] Anybody home?</d> She steps inside.\n\noverall_soundscape:\nRain on stone.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Subject 1> is the woman in <hero>.",
+      "<hero> is the subject shown in <Picture 1>.",
+      "",
+      "summary:",
+      "[reference generation] <Subject 1> opens the red door.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep her face and coat.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <Subject 1> (S1) opens the red door and says: <d>[English] Anybody home?</d> She steps inside.",
+      "",
+      "overall_soundscape:",
+      "N/A",
       "",
       "non_diegetic_music:",
       "N/A"
@@ -408,7 +460,7 @@
     },
     "told": [
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
       "",
       "<Audio 1> is the supplied audio reference for <song>. A slow waltz on a piano.",
       "",
@@ -449,7 +501,7 @@
     },
     "told": [
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
       "",
       "<dance> is the video reference in <Video 1>. Slow steps in a circle.",
       "",
@@ -489,7 +541,7 @@
       "body_swap:",
       "",
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
       "",
       "",
       "summary:",
@@ -529,7 +581,7 @@
       "body_swap:",
       "",
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
       "",
       "",
       "summary:",
@@ -571,7 +623,7 @@
       "body_swap:",
       "",
       "subject_definitions:",
-      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "<hero> is the subject shown in <Picture 1>. Tall, in a red coat.",
       "",
       "",
       "summary:",
@@ -648,6 +700,56 @@
       "",
       "integrated_multimodal_description: [Shot 1] A lit street at night. [Shot 2] The same street by day.",
       "",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
+    "name": "somebody of the take comes back into it",
+    "request": {
+      "prompt": {
+        "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. Only the tall windows and the green curtains are in view. Photorealistic film. Eye-level, medium shot, about three metres away. the pianist, <pianist>: a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves. Late afternoon sun falls in low through the windows, dust in the air. A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right. The place is <setting>. The camera pans back to the left, to the grand piano and the pianist. The pianist stands upright beside the piano, one hand on its closed lid, facing the camera, and bows her head slightly. The camera rests on her. The pianist stands beside the piano and looks into the camera.\noverall_soundscape: Soft piano notes that stop, a wooden floor creaking, a clock far away.\nnon_diegetic_music: N/A",
+        "references": [
+          {
+            "key": "pianist",
+            "type": "image",
+            "asset_type": "character",
+            "role": "returns",
+            "description": "a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves",
+            "file": "pianist_img"
+          },
+          {
+            "key": "setting",
+            "type": "image",
+            "asset_type": "background",
+            "role": "returns",
+            "description": "A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right.",
+            "file": "place_img"
+          }
+        ]
+      },
+      "pickup": {
+        "take": {
+          "file": "take_video"
+        },
+        "out_frame": 124
+      },
+      "duration_s": 5
+    },
+    "told": [
+      "subject_definitions:",
+      "<pianist> is the person whose appearance comes from <Picture 1> and whose pose and actions come from [Shot 1]: a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves.",
+      "<setting> is the place in <Picture 2>: A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right.",
+      "",
+      "summary:",
+      "[reference generation] The take goes on, and <pianist> comes back into the picture.",
+      "",
+      "retention_analysis:",
+      "<pianist> (appears in [Shot 1]): fully_preserved - the person's identity, face, hair and clothing are retained, with the pose and actions newly set by [Shot 1].",
+      "<setting> (appears in [Shot 1]): fully_preserved - the place's walls, furniture and larger things are retained.",
+      "",
+      "detailed_description:",
+      "[Shot 1] The same take goes on without a cut. Only the tall windows and the green curtains are in view. Photorealistic film. Eye-level, medium shot, about three metres away. the pianist, <pianist>: a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves. Late afternoon sun falls in low through the windows, dust in the air. A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right. The place is <setting>. The camera pans back to the left, to the grand piano and the pianist. The pianist stands upright beside the piano, one hand on its closed lid, facing the camera, and bows her head slightly. The camera rests on her. The pianist stands beside the piano and looks into the camera.",
+      "overall_soundscape: Soft piano notes that stop, a wooden floor creaking, a clock far away.",
       "non_diegetic_music: N/A"
     ]
   }

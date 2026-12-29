@@ -72,6 +72,15 @@ pub fn swap() -> (u64, u64) {
     sys::swap()
 }
 
+/// [`swap`], where something ends whole programs once it's full and RAM nearly is; else none.
+pub fn swap_that_ends_programs() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/sys/fs/cgroup/system.slice/systemd-oomd.service").exists() {
+        return swap();
+    }
+    (0, 0)
+}
+
 /// Where this process's memory can go beside RAM, by what its cgroups and the host allow now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Swap {
@@ -147,13 +156,13 @@ pub fn process(pid: u32) -> io::Result<ProcessMemory> {
     sys::process(pid)
 }
 
-/// One process's resident anonymous bytes now. Linux only; elsewhere `Unsupported`.
+/// One process's resident bytes now that are in no file. Linux and Windows; elsewhere `Unsupported`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resident {
     pub anon: u64,
 }
 
-/// Reads `pid`'s [`Resident`] now; `Unsupported` off Linux.
+/// Reads `pid`'s [`Resident`] now.
 pub fn resident(pid: u32) -> io::Result<Resident> {
     sys::resident(pid)
 }

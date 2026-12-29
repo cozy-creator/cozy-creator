@@ -35,7 +35,8 @@ use strassen::author::{
 };
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::exec::{BakedWeightCacheStats, HardwareBudget, LiveBackendStats};
-use strassen::prelude::{DType, Image, Images, Part, Request, TensorDesc, TextDelta};
+use strassen::llm::prelude::{Part, TextDelta};
+use strassen::prelude::{DType, Image, Images, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
 
 use crate::ctx::{EmittedSidecar, ExecOutcome, InvocationEnv, PreviewFrame, RunProgressSink};
@@ -49,8 +50,7 @@ use crate::exec_core::{
     stage_entrypoint_media_into_store,
 };
 use crate::native_llm::{
-    MountedNativeLlm, find_sibling_mmproj_gguf, inspect_cozytensors_te_arch, inspect_gguf_te_arch,
-    mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
+    MountedNativeLlm, inspect_cozytensors_te_arch, mount_cozytensors_llm_into_store,
 };
 use crate::text_encoder::{
     TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
@@ -259,6 +259,7 @@ fn build_text_encode_request(
 
     req.add_special_tokens = spec.special.add_special;
     req.parse_special = spec.special.parse_special;
+    req.fail_on_overflow = spec.overflow == strassen::prelude::Overflow::Fail;
     if spec.drop_prefix > 0 {
         req.drop_idx = spec.drop_prefix as usize;
         req.drop_prefix = None;
@@ -723,6 +724,8 @@ pub struct HostAuthorSession {
     next_request_id: u64,
     text_encode_template: Option<TextEncodeRequest>,
     text_backend_id: String,
+    /// Each slot of the plan with what it was mounted from.
+    mounted: BTreeMap<String, Option<String>>,
 }
 
 impl HostAuthorSession {
@@ -745,6 +748,7 @@ impl HostAuthorSession {
             next_request_id: 1,
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            mounted: BTreeMap::new(),
         }
     }
 
@@ -915,21 +919,29 @@ impl HostAuthorSession {
     /// Execute a declarative [`EntrypointMountPlan`] against `weights`, mounting checkpoints,
     /// unified `AutoencoderKLFlux2` VAEs, and native `strassen-llm` text encoders into this
     /// session's single shared [`CheckpointWeightStore`].
+    ///
+    /// On a session that's in use already it mounts only the slots that `weights` have from another checkpoint, or that were
+    /// missing so far, and leaves the others on the GPU.
     pub fn mount_plan(&mut self, weights: &WeightSlots, plan: &EntrypointMountPlan) -> Result<()> {
+        let mut missing = Vec::new();
+        for slot in &plan.slots {
+            let from = slot.source(weights)?;
+            if !self.mounted.get(&slot.slot_name).is_some_and(|held| from.is_none() || *held == from) {
+                missing.push((slot, from));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
         if !plan.default_slot.is_empty() {
             self.core.default_slot = plan.default_slot.clone();
         }
-        for slot in &plan.slots {
-            let resolve_ckpt = || {
-                weights
-                    .checkpoint(&slot.weight_slot)
-                    .or_else(|| weights.checkpoint_by_leaf(&slot.weight_slot))
-                    .or_else(|| {
-                        slot.fallback_weight_slots.iter().find_map(|s| {
-                            weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s))
-                        })
-                    })
-            };
+        for (slot, from) in &missing {
+            // It counts as mounted once all of them are: what an error leaves half done is made anew.
+            self.mounted.remove(&slot.slot_name);
+            if from.is_some() {
+                self.core.store.unmount(&slot.slot_name);
+            }
             match &slot.kind {
                 SlotMountKind::CheckpointComponent {
                     align_dense_float_to,
@@ -1024,7 +1036,7 @@ impl HostAuthorSession {
                     fallback_template,
                 } => {
                     let mut mounted_info: Option<MountedNativeLlm> = None;
-                    if let Some(ckpt) = resolve_ckpt() {
+                    if let Some(ckpt) = slot.bound_checkpoint(weights) {
                         if !ckpt.header().is_v2() {
                             return Err(ModelError::Weights(
                                 tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
@@ -1041,26 +1053,6 @@ impl HostAuthorSession {
                             )?;
                             mounted_info = Some(m);
                         }
-                    }
-                    if mounted_info.is_none()
-                        && let Some(path) = weights.path(&slot.weight_slot).or_else(|| {
-                            slot.fallback_weight_slots
-                                .iter()
-                                .find_map(|s| weights.path(s))
-                        })
-                        && path.is_file()
-                        && path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                        && inspect_gguf_te_arch(path).is_ok_and(|probe| probe.is_registered())
-                    {
-                        let mmproj = find_sibling_mmproj_gguf(path);
-                        let m = self.mount_native_text_encoder_gguf(
-                            &slot.slot_name,
-                            path,
-                            mmproj.as_deref(),
-                        )?;
-                        mounted_info = Some(m);
                     }
                     if mounted_info.is_none() {
                         for (_, ckpt) in weights.checkpoints() {
@@ -1149,6 +1141,7 @@ impl HostAuthorSession {
             self.core.declared_roles.insert(role.clone());
         }
         self.core.rebind_weights();
+        self.mounted.extend(missing.into_iter().map(|(slot, from)| (slot.slot_name.clone(), from)));
         Ok(())
     }
 
@@ -1221,7 +1214,7 @@ impl HostAuthorSession {
     }
 
     /// Remove `role` from the `InvocationEnv::text_encoder()` bridge so `req.encode_text(role, ...)`
-    /// executes natively on-device via the linked `strassen::prelude::Lm` (e.g. `qwen3_vl`).
+    /// executes natively on-device via the linked `strassen::llm::prelude::Lm` (e.g. `qwen3_vl`).
     pub fn without_text_encoder_role(mut self, role: &str) -> Self {
         self.text_encoder_roles.remove(role);
         self
@@ -1254,26 +1247,6 @@ impl HostAuthorSession {
         Ok(mounted)
     }
 
-    /// Mount a standalone `.gguf` (+ optional `mmproj*.gguf`) text encoder directly onto `role`
-    /// inside this session's [`CheckpointWeightStore`].
-    pub fn mount_native_text_encoder_gguf(
-        &mut self,
-        role: impl Into<String>,
-        gguf_path: impl AsRef<Path>,
-        mmproj_path: Option<&Path>,
-    ) -> Result<MountedNativeLlm> {
-        let role = role.into();
-        let mounted = mount_gguf_llm_into_store(
-            &self.core.store,
-            &role,
-            gguf_path.as_ref(),
-            mmproj_path,
-            true,
-        )?;
-        self.register_mounted_native_text_encoder(role, mounted.clone());
-        Ok(mounted)
-    }
-
     fn register_mounted_native_text_encoder(&mut self, role: String, mounted: MountedNativeLlm) {
         self.core.declared_roles.insert(role.clone());
         self.text_encoder_roles.remove(&role);
@@ -1289,9 +1262,9 @@ impl HostAuthorSession {
         self.core.rebind_weights();
     }
 
-    /// Inspect `weights` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
-    /// standalone `.gguf`) on `role` (or by leaf name / embedded `"text_encoder"` component) and
-    /// mount it natively when it uses a qualified `strassen-llm` architecture.
+    /// Inspect `weights` for a bound TensorFS `cozytensors/2` text-encoder checkpoint on `role`
+    /// (or by leaf name / embedded `"text_encoder"` component) and mount it natively when it uses
+    /// a qualified `strassen-llm` architecture.
     pub fn try_mount_native_text_encoder_from_weights(
         &mut self,
         weights: &WeightSlots,
@@ -1307,17 +1280,6 @@ impl HostAuthorSession {
                     self.mount_native_text_encoder_checkpoint(role, Arc::clone(ck), comp)?;
                 return Ok(Some(mounted));
             }
-        }
-        if let Some(path) = weights.path(role)
-            && path.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-            && inspect_gguf_te_arch(path).is_ok_and(|probe| probe.is_registered())
-        {
-            let mmproj = find_sibling_mmproj_gguf(path);
-            let mounted = self.mount_native_text_encoder_gguf(role, path, mmproj.as_deref())?;
-            return Ok(Some(mounted));
         }
         for (_, ck) in weights.checkpoints() {
             if ck.header().component("text_encoder").is_some()
@@ -1660,15 +1622,22 @@ impl HostAuthorSession {
                     // Only declared Image fields convey an artifact. An arbitrary
                     // JSON object with image-shaped metadata remains plain JSON.
                     let mut images = Vec::new();
-                    for field in fields.iter().filter(|f| f["schema"]["asset"] == "image") {
+                    for field in fields {
+                        let (single, listed) = (field["schema"]["asset"] == "image", field["schema"]["list"]["asset"] == "image");
+                        if !single && !listed { continue }
                         let name = field["name"].as_str().ok_or_else(|| {
                             ModelError::Execution("image output is missing its field name".into())
                         })?;
-                        let image = record.get(name)
-                            .and_then(|v| serde_json::from_value::<Image>(v.clone()).ok())
-                            .ok_or_else(|| ModelError::Execution(format!("missing image output {name:?}")))?;
-                        outcome.meta.named_image_outputs.push(name.to_owned());
-                        images.push(image);
+                        let missing = || ModelError::Execution(format!("missing image output {name:?}"));
+                        let value = record.get(name).ok_or_else(missing)?;
+                        let items = match listed {
+                            true => value.as_array().ok_or_else(missing)?.iter().enumerate().map(|(n, item)| (format!("{name}[{n}]"), item)).collect(),
+                            false => vec![(name.to_owned(), value)],
+                        };
+                        for (name, item) in items {
+                            images.push(serde_json::from_value::<Image>(item.clone()).map_err(|_| missing())?);
+                            outcome.meta.named_image_outputs.push(name);
+                        }
                     }
                     images
                 } else {
@@ -1839,6 +1808,7 @@ impl HostAuthorSession {
         let profile = env.profile();
         let attention_backend = env.attention_backend();
         let work_dir = env.work_dir().map(Path::to_path_buf);
+        let loras = Arc::clone(env.loras());
         let vram_reliever = env.vram_reliever();
         let bound_weight_slots: Vec<String> = env
             .weights()
@@ -1974,13 +1944,9 @@ impl HostAuthorSession {
                         guard.0.on_count(done, total, unit);
                     }
                 });
+            host = host.with_host_resource_any(crate::weights::LORAS_RESOURCE_KEY, loras);
             if let Some(dir) = work_dir {
-                host = host
-                    .with_host_resource_any(
-                        crate::weights::WORK_DIR_RESOURCE_KEY,
-                        Arc::new(dir.clone()),
-                    )
-                    .with_work_dir(dir);
+                host = host.with_host_resource_any(crate::weights::WORK_DIR_RESOURCE_KEY, Arc::new(dir));
             }
             {
                 let eng_ephem = Arc::clone(&engine);
@@ -2082,7 +2048,8 @@ impl HostAuthorSession {
 
             let clean_exit = out.is_ok() || matches!(out, Err(AuthorError::Paused { .. }));
             if clean_exit {
-                sess_guard.settle_request_keep_warm();
+                // It ends with another stage than the next one starts with, which would have to give its memory back first.
+                sess_guard.settle_request_keep_warm(false);
             } else {
                 sess_guard.drain_ephemeral_keep_pinned();
             }
@@ -2193,10 +2160,8 @@ mod tests {
     use crate::text_encoder::TextEncoderService;
     use strassen::WeightResolver;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-    use strassen::prelude::{
-        Attn, Cache, Causal, GenerateOptions, Generated, ImageEncode, Kv, Lm, LmOut, Media, Ops,
-        Pos, TextEncode, Tokens, Toks,
-    };
+    use strassen::llm::prelude::{Cache, GenerateOptions, Generated, Kv, Lm, LmOut, Pos, Toks};
+    use strassen::prelude::{Attn, Causal, ImageEncode, Media, Ops, TextEncode, Tokens};
 
     fn test_stub_lm_forward<'g>(
         _o: &Ops<'g>,
@@ -2745,12 +2710,6 @@ mod tests {
             .run_request_with(&mut env, 1, &img, |req, img| {
                 Box::pin(async move {
                     assert!(!req.preview_available());
-                    req.offer_preview(&(), |_ops, ()| {
-                        Err(AuthorError::InvalidOp {
-                            op: "should_not_run".into(),
-                            detail: "offer_preview ran when preview_available == false".into(),
-                        })
-                    })?;
                     let err = req.preview(img).unwrap_err();
                     Ok(matches!(err, AuthorError::Unsupported { .. }))
                 })
@@ -2811,6 +2770,11 @@ mod tests {
         assert!(matches!(
             map_author_error(AuthorError::ChildCancelled { call_index: 3 }),
             ModelError::Execution(ref msg) if msg.contains("child operation 3 cancelled")
+        ));
+        // The runtime tells a function's own no by this beginning (`cl-1827`).
+        assert!(matches!(
+            map_author_error(AuthorError::Refused("Describe the new Look.".into())),
+            ModelError::InvalidInput(ref no) if no == "request_refused: Describe the new Look."
         ));
     }
 
@@ -2929,12 +2893,65 @@ mod tests {
     }
 
     #[test]
-    fn host_author_session_auto_mounts_registered_llm_arch_and_encodes_on_device() {
-        use crate::native_llm::{
-            CozytensorsConfigCtx, GgufConfigCtx, LlmArchSpec, MountedArchFacts, ParsedLlmConfig,
-            compact_arch_tag, register_global_llm_arch,
+    fn a_lora_replaces_only_the_weights_it_changes_and_leaves_the_model_as_it_was() {
+        let fmt = LoraFormat::StandardLora;
+        let lora = |name: &str, layers: &[(&str, f32)]| {
+            let layers = layers.iter().map(|&(layer, by)| {
+                LoraLayerDelta::new(layer, 4, 4, 1, 1.0, vec![1.0, 0.0, 0.0, 0.0], vec![by, 0.0, 0.0, 0.0], None, fmt).unwrap()
+            });
+            Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(name, fmt, 1.0, layers.collect())))
         };
-        use strassen::prelude::{Kv, Lm, LmOut, Ops, Pos, Toks};
+        let none = Arc::new(LoraSet::empty());
+        let (a, b) = (lora("a", &[("first", 5.0)]), lora("b", &[("first", 0.3), ("second", 7.0)]));
+        let words = lora("words", &[("words", 0.7), ("first", 2.0)]);
+        let store = || {
+            let store = CheckpointWeightStore::new();
+            for (layer, by) in [("first", 1.0), ("second", 0.1), ("third", 3.0)] {
+                let eye: Vec<f32> = (0..16).map(|i| if i % 5 == 0 { by } else { 0.0 }).collect();
+                store.insert_f32("model", format!("{layer}.weight"), [4, 4], &eye).unwrap();
+            }
+            store.insert_f32("text_encoder", "words.weight", [4, 4], &[0.5; 16]).unwrap();
+            Arc::new(store)
+        };
+        let mut harness = LocalRunHarness::new();
+        let open = |env: &InvocationEnv<'_>| HostAuthorSession::open_inner(env, store(), false).unwrap();
+        let run = |host: &mut HostAuthorSession, env: &mut InvocationEnv<'_>| -> Vec<u32> {
+            let out = host.run_request(env, 1, |req| {
+                Box::pin(async move {
+                    let x = req.import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?).await?;
+                    // As a prompt is encoded: kept for the next run.
+                    let words = req.reusable().compute(&x, |ops, v| ops.slot("text_encoder")?.linear("words", v, 4)).await?;
+                    let y = req
+                        .compute(&words, |ops, v| {
+                            let first = ops.linear("first", v, 4)?;
+                            let second = ops.linear("second", first, 4)?;
+                            ops.linear("third", second, 4)
+                        })
+                        .await?;
+                    req.readback(&y).await
+                })
+            });
+            out.unwrap().to_f32().unwrap().into_iter().map(f32::to_bits).collect()
+        };
+        let mut shared = open(&harness.env());
+        // What each of them changes, or changed, leaves. The last three change the text encoder, and back.
+        for (loras, gone) in [(&a, 0), (&none, 1), (&b, 2), (&a, 2), (&none, 1), (&words, 2), (&none, 2), (&words, 2)] {
+            let mut env = harness.env().with_loras(Arc::clone(loras));
+            let got = run(&mut shared, &mut env);
+            let left = shared.last_weight_invalidation();
+            assert_eq!(left.evicted_pinned_weights, gone);
+            assert_eq!(got, run(&mut open(&env), &mut env), "as in a session that held nothing before");
+        }
+    }
+
+    #[test]
+    fn host_author_session_auto_mounts_registered_llm_arch_and_encodes_on_device() {
+        use crate::llm_arch::register_global_llm_arch;
+        use crate::native_llm::{
+            CozytensorsConfigCtx, LlmArchSpec, MountedArchFacts, ParsedLlmConfig,
+        };
+        use strassen::llm::prelude::{Kv, Lm, LmOut, Pos, Toks};
+        use strassen::prelude::Ops;
         use tensorfs::format::{
             ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location, Metadata,
             Tensor as CozyTensor,
@@ -2973,9 +2990,6 @@ mod tests {
             fn arch(&self) -> &'static str {
                 "test.tiny_te/1"
             }
-            fn matches_tag(&self, raw_tag: &str) -> bool {
-                compact_arch_tag(raw_tag) == "tinytestte"
-            }
             fn model(&self) -> &'static Lm {
                 &TINY_LM
             }
@@ -2997,12 +3011,6 @@ mod tests {
                         has_mtp_draft: false,
                     },
                 })
-            }
-            fn parse_gguf_config(
-                &self,
-                _ctx: &GgufConfigCtx<'_>,
-            ) -> strassen::Result<ParsedLlmConfig> {
-                Err(strassen::Error::Unsupported("unused".into()))
             }
         }
         static TINY_TE_ARCH: TinyTeArchSpec = TinyTeArchSpec;
@@ -3286,88 +3294,162 @@ mod tests {
         assert!(matches!(stage(&staged(&[]), true), Err(ModelError::Cancelled)));
     }
 
+    fn small_checkpoint(
+        tfs: &tensorfs::store::Store,
+        v2: bool,
+        comp_name: &str,
+        arch: &str,
+        entries: &[(&str, tensorfs::format::Dtype, &[f32])],
+    ) -> Arc<tensorfs::store::Checkpoint> {
+        use tensorfs::format::{
+            Body, ClassRef, Component, ComponentV2, Config, Dtype, GROUP_PINNED_SHARED, GroupKind,
+            GroupMeta, Header, Location, Metadata, Tensor,
+        };
+        let align = tensorfs::format::ALIGN as usize;
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+        for &(key, ref dt, vals) in entries {
+            let rem = chunk.len() % align;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (align - rem), 0);
+            }
+            let offset = chunk.len() as u64;
+            let s_dt = match dt {
+                Dtype::F32 => DType::F32,
+                Dtype::F16 => DType::Fp16,
+                Dtype::BF16 => DType::Bf16,
+                _ => unreachable!(),
+            };
+            let raw = strassen::author::encode_f32_slice(vals, s_dt).unwrap();
+            let len = raw.len() as u64;
+            chunk.extend_from_slice(&raw);
+            tensors.push(Tensor {
+                key: key.into(),
+                dtype: dt.clone(),
+                shape: vec![vals.len() as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: len,
+                }),
+            });
+        }
+        let rem = chunk.len() % align;
+        if rem != 0 {
+            chunk.resize(chunk.len() + (align - rem), 0);
+        }
+        let obj = tfs.put_bytes(&chunk).unwrap();
+        let n = tensors.len();
+        let comp = Component {
+            name: comp_name.into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let hdr = if v2 {
+            Header::new_v2(
+                vec![obj.clone()],
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: arch.into(),
+                    groups: BTreeMap::from([(
+                        GROUP_PINNED_SHARED,
+                        GroupMeta {
+                            kind: GroupKind::PinnedShared,
+                            aligned_bytes: obj.length,
+                        },
+                    )]),
+                    tensor_groups: vec![GROUP_PINNED_SHARED; n],
+                }],
+                Metadata::new(),
+            )
+            .unwrap()
+        } else {
+            Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap()
+        };
+        let href = tfs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        Arc::new(tfs.checkpoint(&href).unwrap())
+    }
+
+    #[test]
+    fn a_loaded_session_gets_the_part_it_lacks_and_keeps_the_rest() {
+        use strassen::author::WeightResolver as _;
+        use tensorfs::format::Dtype;
+        use crate::entrypoint_pkg::{EntrypointMountPlan, EntrypointSlotMount, SlotMountKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let checkpoint = |key: &str, value: f32| small_checkpoint(&tfs, true, "part", "cozy.test/1", &[(key, Dtype::F32, &[value])]);
+        let (model, first, second) = (checkpoint("a", 1.0), checkpoint("a", 2.0), checkpoint("b", 3.0));
+        let with = |upscaler: Option<&Arc<tensorfs::store::Checkpoint>>| {
+            let mut weights = WeightSlots::new();
+            weights.insert_checkpoint("model", Arc::clone(&model), None);
+            if let Some(ck) = upscaler {
+                weights.insert_checkpoint("upscaler", Arc::clone(ck), None);
+            }
+            weights
+        };
+        let slot = |name: &str, required| EntrypointSlotMount {
+            slot_name: name.into(),
+            weight_slot: name.into(),
+            fallback_weight_slots: Vec::new(),
+            required,
+            kind: SlotMountKind::Custom {
+                mount: Arc::new({
+                    let name = name.to_owned();
+                    move |_, store, weights, _, _| {
+                        if let Some(ck) = weights.checkpoint(&name) {
+                            store.mount(strassen::author::CheckpointMount::new(&name, Arc::clone(ck), "part")).map_err(map_author_error)?;
+                        }
+                        Ok(())
+                    }
+                }),
+            },
+        };
+        let plan = EntrypointMountPlan { default_slot: "model".into(), slots: vec![slot("model", true), slot("upscaler", false)], ..Default::default() };
+        let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+        let mut host = HostAuthorSession::open_cpu(strassen::Engine::cpu(strassen::SmArch::Sm89), Arc::clone(&store)).unwrap();
+
+        // A video with a LoRA, its upscale without one and the next video, as one loaded model serves them. The LoRA is a view over the model.
+        let view = Arc::new(tensorfs::store::Checkpoint::clone(&small_checkpoint(&tfs, true, "part", "cozy.test/1", &[("a", Dtype::F32, &[1.0]), ("lora", Dtype::F32, &[5.0])])).over(&model.id().sha256));
+        let mut video = with(None);
+        video.insert_checkpoint("model", view, None);
+        host.mount_plan(&video, &plan).unwrap();
+        let loaded = store.slot_revisions()["model"];
+        assert!(store.resolve("upscaler", "a").is_err());
+        host.mount_plan(&with(Some(&first)), &plan).unwrap();
+        assert!(store.resolve("upscaler", "a").is_ok());
+        let all = store.revision();
+        host.mount_plan(&with(None), &plan).unwrap();
+        host.mount_plan(&with(Some(&first)), &plan).unwrap();
+        assert_eq!(store.revision(), all, "nothing is mounted twice");
+        // Another upscaler leaves nothing of the first one.
+        host.mount_plan(&with(Some(&second)), &plan).unwrap();
+        assert!(store.resolve("upscaler", "a").is_err() && store.resolve("upscaler", "b").is_ok());
+        // One that can't be mounted isn't taken for mounted.
+        let broken = small_checkpoint(&tfs, true, "another", "cozy.test/1", &[("a", Dtype::F32, &[4.0])]);
+        for _ in 0..2 {
+            assert!(host.mount_plan(&with(Some(&broken)), &plan).is_err());
+        }
+        host.mount_plan(&with(Some(&second)), &plan).unwrap();
+        assert!(store.resolve("upscaler", "b").is_ok());
+        assert_eq!(store.slot_revisions()["model"], loaded, "the model stays as it was loaded");
+    }
+
     #[test]
     fn declarative_checkpoint_component_resolves_arch_aligns_per_key_filters_and_refuses_v1() {
         use strassen::author::WeightResolver as _;
         use strassen::exec::graph::WeightEncoding;
-        use tensorfs::format::{
-            Body, ClassRef, Component, ComponentV2, Config, Dtype, GROUP_PINNED_SHARED, GroupKind,
-            GroupMeta, Header, Location, Metadata, Tensor, V2_REQUIRED_ERROR,
-        };
+        use tensorfs::format::{Dtype, V2_REQUIRED_ERROR};
         use crate::entrypoint_pkg::{EntrypointMountPlan, EntrypointSlotMount, SlotMountKind};
 
         let dir = tempfile::tempdir().unwrap();
         let tfs = tensorfs::store::Store::shared(dir.path()).unwrap();
 
-        let make_ckpt = |v2: bool, comp_name: &str, arch: &str, entries: &[(&str, Dtype, &[f32])]| {
-            let align = tensorfs::format::ALIGN as usize;
-            let mut chunk = Vec::new();
-            let mut tensors = Vec::new();
-            for &(key, ref dt, vals) in entries {
-                let rem = chunk.len() % align;
-                if rem != 0 {
-                    chunk.resize(chunk.len() + (align - rem), 0);
-                }
-                let offset = chunk.len() as u64;
-                let s_dt = match dt {
-                    Dtype::F32 => DType::F32,
-                    Dtype::F16 => DType::Fp16,
-                    Dtype::BF16 => DType::Bf16,
-                    _ => unreachable!(),
-                };
-                let raw = strassen::author::encode_f32_slice(vals, s_dt).unwrap();
-                let len = raw.len() as u64;
-                chunk.extend_from_slice(&raw);
-                tensors.push(Tensor {
-                    key: key.into(),
-                    dtype: dt.clone(),
-                    shape: vec![vals.len() as u64],
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset,
-                        length: len,
-                    }),
-                });
-            }
-            let rem = chunk.len() % align;
-            if rem != 0 {
-                chunk.resize(chunk.len() + (align - rem), 0);
-            }
-            let obj = tfs.put_bytes(&chunk).unwrap();
-            let n = tensors.len();
-            let comp = Component {
-                name: comp_name.into(),
-                class: ClassRef::default(),
-                config: Config::new(),
-                tensors,
-                assets: BTreeMap::new(),
-                config_file: None,
-            };
-            let hdr = if v2 {
-                Header::new_v2(
-                    vec![obj.clone()],
-                    None,
-                    vec![ComponentV2 {
-                        component: comp,
-                        arch: arch.into(),
-                        groups: BTreeMap::from([(
-                            GROUP_PINNED_SHARED,
-                            GroupMeta {
-                                kind: GroupKind::PinnedShared,
-                                aligned_bytes: obj.length,
-                            },
-                        )]),
-                        tensor_groups: vec![GROUP_PINNED_SHARED; n],
-                    }],
-                    Metadata::new(),
-                )
-                .unwrap()
-            } else {
-                Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap()
-            };
-            let href = tfs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-            Arc::new(tfs.checkpoint(&href).unwrap())
-        };
+        let make_ckpt = |v2: bool, comp_name: &str, arch: &str, entries: &[(&str, Dtype, &[f32])]| small_checkpoint(&tfs, v2, comp_name, arch, entries);
 
         let primary_ck = make_ckpt(
             true,
@@ -3500,5 +3582,41 @@ mod tests {
         v1_weights.insert_checkpoint("model", v1_ck, None);
         let v1_err = host.mount_plan(&v1_weights, &plan).unwrap_err();
         assert!(v1_err.to_string().contains(V2_REQUIRED_ERROR), "{v1_err}");
+    }
+
+    #[test]
+    fn build_text_encode_request_propagates_overflow_policy() {
+        use strassen::llm::prelude::{Kv, Lm, LmOut, Pos, Toks};
+        use strassen::prelude::{Ops, Overflow, TextEncode};
+        fn dummy_forward<'g>(
+            _ops: &Ops<'g>,
+            _toks: &Toks<'g>,
+            _pos: &Pos<'g>,
+            _kv: &mut Kv<'g>,
+        ) -> strassen::prelude::Result<LmOut<'g>> {
+            Ok(LmOut {
+                logits: None,
+                hidden: None,
+            })
+        }
+        static DUMMY_LM: Lm = Lm {
+            forward: dummy_forward,
+            media: None,
+            draft: None,
+            chat_dialect: None,
+        };
+        let artifacts = ArtifactStore::new();
+        let spec_fail = TextEncode::raw(&DUMMY_LM, "hello")
+            .with_max_tokens(2048)
+            .with_overflow(Overflow::Fail);
+        let req_fail = build_text_encode_request(&spec_fail, None, &artifacts).unwrap();
+        assert_eq!(req_fail.max_tokens, 2048);
+        assert!(req_fail.fail_on_overflow);
+
+        let spec_trunc = TextEncode::raw(&DUMMY_LM, "hello")
+            .with_max_tokens(2048)
+            .with_overflow(Overflow::Truncate);
+        let req_trunc = build_text_encode_request(&spec_trunc, None, &artifacts).unwrap();
+        assert!(!req_trunc.fail_on_overflow);
     }
 }

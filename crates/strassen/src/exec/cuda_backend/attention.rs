@@ -28,6 +28,8 @@ pub(crate) struct CachedAttention {
 thread_local! {
     /// For each run on this thread: the attentions it had, and those it built plans for ahead.
     pub(crate) static ASKED: std::cell::RefCell<Vec<[BTreeSet<CachedAttention>; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether each of them read a text once.
+    pub(crate) static READ_ONCE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether `op` decodes a few tokens into its own prefix: `ggml`'s `fattn-vec` (dense) or

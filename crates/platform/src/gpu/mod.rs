@@ -87,8 +87,7 @@ pub fn below_floor(driver: &str) -> Option<String> {
     };
     (version(driver)? < version(DRIVER_FLOOR)?).then(|| {
         format!(
-            "NVIDIA driver {driver} is below {DRIVER_FLOOR}, the oldest CUDA 13.0 runs on: \
-             update the driver to {DRIVER_FLOOR} or newer"
+            "the NVIDIA driver {driver} is too old, update it to {DRIVER_FLOOR} or newer"
         )
     })
 }

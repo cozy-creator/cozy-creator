@@ -1367,14 +1367,12 @@ fn machine_detail_lines(machine: &Machine, gpu_use: Option<&GpuUse>) -> Vec<Line
             )));
         }
     }
-    if let Some(status) = &machine.status {
-        for op in &status.activity {
-            let (kind, desc) = machine_list::operation_line(op);
-            lines.push(Line::from(Span::styled(
-                format!("{kind}: {desc}"),
-                Style::new().fg(Color::Cyan),
-            )));
-        }
+    for op in machine.operations.iter().chain(machine.status.iter().flat_map(|status| &status.activity)) {
+        let (kind, desc) = machine_list::operation_line(op);
+        lines.push(Line::from(Span::styled(
+            format!("{kind}: {desc}"),
+            Style::new().fg(Color::Cyan),
+        )));
     }
     lines
 }
@@ -1529,6 +1527,8 @@ mod tests {
             rc: None,
             held: None,
             unheld: None,
+            disk_full: None,
+            operations: vec![],
         }
     }
 

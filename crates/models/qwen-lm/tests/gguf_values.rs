@@ -1,5 +1,5 @@
 //! One small Qwen3.5 gives the same logits however it got here: Hugging Face's own files, llama.cpp's conversion of
-//! them (which holds other values) opened or imported, and each of the imports as `cozytensors/2` (cr-526).
+//! them (which holds other values) imported, and each of the imports as `cozytensors/2` (cr-526).
 
 use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,6 @@ use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, Reques
 use strassen::{Engine, HardwareBudget, Result, SmArch, WeightResolver};
 use strassen_model::native_llm::{
     LlmArchRegistry, MountedNativeLlm, mount_cozytensors_llm_into_store_with_registry,
-    mount_gguf_llm_into_store_with_registry,
 };
 use tensorfs::store::{Checkpoint, Store, StoreWriter};
 use tensorfs_tools::import::base::{Base, on_base};
@@ -452,12 +451,7 @@ fn one_model_gives_the_same_logits_from_either_form() {
     let expected = mounted(&original, vocab.len()).unwrap();
     let mut found = vec![];
     for (name, path, _) in &ggufs {
-        let opened = logits(
-            |w| mount_gguf_llm_into_store_with_registry(&registry(), w, "lm", path, None, false),
-            vocab.len(),
-        );
         let ck = imported(path.parent().unwrap());
-        found.push((format!("{name}, opened"), opened));
         found.push((format!("{name}, imported"), mounted(&ck, vocab.len())));
     }
 

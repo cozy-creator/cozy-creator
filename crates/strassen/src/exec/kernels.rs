@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
     Accumulation, DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
-    PrecisionEffects, PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    PrecisionEffects, PrecisionMismatch, PrecisionReq, QUANT_PART_ALIGN, Sparsity, TensorDesc, WeightEncoding,
     WeightFidelity,
 };
 use crate::kernels::SmArch;
@@ -134,7 +134,7 @@ impl SmMask {
     /// `kernels.toml` SM list of `gemm_fp8_tma`.
     pub const FP8_TMA: Self =
         Self(Self::SM90.0 | Self::SM100.0 | Self::SM103.0 | Self::SM120.0 | Self::SM121.0);
-    /// `kernels.toml` SM list of `gemm_nvfp4` (Blackwell).
+    /// `kernels.toml` SM list of `quantize_nvfp4` (Blackwell).
     pub const NVFP4: Self = Self(Self::SM100.0 | Self::SM103.0 | Self::SM120.0 | Self::SM121.0);
 
     #[inline]
@@ -369,6 +369,9 @@ pub enum PlanError {
         kernel_id: String,
         query: String,
     },
+    /// The kernel's library doesn't take these shapes on this card, and the type has no other kernel.
+    #[error("'{kernel_id}' declines the shapes of '{node_name}'")]
+    KernelDeclined { kernel_id: String, node_name: String },
     #[error("checked arithmetic overflow in {context}")]
     ArithmeticOverflow { context: String },
     #[error("invalid alignment {align} (must be non-zero power of two)")]
@@ -483,12 +486,12 @@ const fn quant_gemm(kernel_id: &'static str, sm_mask: SmMask, w: WeightEncoding,
 }
 
 /// The registry kernel the CUDA backend runs first to quantize a quantized GEMM's activation into
-/// the row's workspace (`Prepared { query }` names it): `gemm_int8_mma` and `gemm_fp8_tma` read
-/// the quantized activation, `gemm_nvfp4` quantizes inside.
+/// the row's workspace (`Prepared { query }` names it).
 pub fn input_quantizer(kernel_id: &str) -> Option<&'static str> {
     match kernel_id {
         "gemm_int8_mma" => Some("quantize_int8_hadamard"),
         "gemm_fp8_tma" => Some("quantize_fp8_rowwise"),
+        "cublaslt_matmul_nvfp4" => Some("quantize_nvfp4"),
         _ => None,
     }
 }
@@ -522,6 +525,7 @@ const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
 const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
 const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
 const W_INT8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Int8);
+const W_W4A8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::W4a8);
 const NO_W: EncodingMatch = EncodingMatch::None;
 const ZERO: WorkspaceRule = WorkspaceRule::Zero;
 const INT8_MOD_LINEAR_EFFECTS: PrecisionEffects = PrecisionEffects {
@@ -588,11 +592,13 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cublaslt("cublaslt_matmul_bf16", BF16, WeightEncoding::Bf16),
     cublaslt("cublaslt_matmul_f16", F16, WeightEncoding::F16),
     cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),
-    // Quantized lanes, W8A8 and (on sm_120/121) W4A4; `gemm_nvfp4` keeps BF16 activations on sm_100/103.
+    // Quantized lanes, W8A8 and W4A4.
     quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::Int8, quant_linear(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
+    // Unpacked first, then the same product.
+    quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::W4a8, quant_linear(OperandQuant::Int8, WeightFidelity::W4a8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
     quant_gemm("gemm_fp8_tma", SmMask::FP8_TMA, WeightEncoding::Fp8, quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_fp8_rowwise" }),
     KernelRow { kernel_id: "cublaslt_matmul_fp8", source: KernelSource::CublasLt, op_tag: OpTag::Linear, sm_mask: SmMask::SM89, activation: BF16, encoding: EncodingMatch::Exact(WeightEncoding::Fp8), effects: quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), workspace: CUBLASLT_WORKSPACE, priority: 20, ..BASE },
-    quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
+    KernelRow { source: KernelSource::CublasLt, ..quant_gemm("cublaslt_matmul_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_nvfp4" }) },
     // Native GGML block-quantized linears (`strassen_ggml_mmvq` for M <= 8 decode, `strassen_ggml_mmq` for M > 8 prefill).
     ggml_linear("cuda_backend::ggml_q8_0_linear", WeightEncoding::GgmlQ8_0),
     ggml_linear("cuda_backend::ggml_q4_0_linear", WeightEncoding::GgmlQ4_0),
@@ -619,11 +625,13 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
     attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
     sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
-    conv2d("cudnn_conv2d_bf16", BF16, W_BF16, "cudnn_conv2d_workspace_bytes"),
-    conv2d("cudnn_conv2d_f16", F16, W_F16, "cudnn_conv2d_f16_workspace_bytes"),
+    conv2d("cudnn_conv2d_bf16_ex", BF16, W_BF16, "cudnn_conv2d_workspace_bytes"),
+    conv2d("cudnn_conv2d_f16_ex", F16, W_F16, "cudnn_conv2d_f16_workspace_bytes"),
     sidecar("cudnn_conv3d_bf16_ex", OpTag::Conv3d, BF16, W_BF16, WorkspaceRule::Prepared { query: "cudnn_conv3d_workspace_bytes" }),
     sidecar("cudnn_conv3d_f16_ex", OpTag::Conv3d, F16, W_F16, WorkspaceRule::Prepared { query: "cudnn_conv3d_workspace_bytes" }),
     sidecar("cudnn_conv3d_f32_ex", OpTag::Conv3d, F32, W_F32, WorkspaceRule::Prepared { query: "cudnn_conv3d_workspace_bytes" }),
+    sidecar("cudnn_conv3d_ndhwc_bf16", OpTag::CausalConv3d, BF16, W_BF16, WorkspaceRule::Prepared { query: "cudnn_conv3d_workspace_bytes" }),
+    sidecar("cudnn_conv3d_ndhwc_f16", OpTag::CausalConv3d, F16, W_F16, WorkspaceRule::Prepared { query: "cudnn_conv3d_workspace_bytes" }),
     sidecar("cast", OpTag::Cast, DTypeMask::FLOAT, NO_W, ZERO),
     sidecar("copy_strided", OpTag::Reshape, DTypeMask::ANY, NO_W, ZERO),
     sidecar("copy_strided", OpTag::Slice, DTypeMask::ANY, NO_W, ZERO),
@@ -657,12 +665,15 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_silu_mul", OpTag::SiluMul, EXACT),
     cpu("cpu_ref_conv2d", OpTag::Conv2d, EXACT),
     cpu("cpu_ref_conv3d", OpTag::Conv3d, EXACT),
+    cpu("cpu_ref_causal_conv3d", OpTag::CausalConv3d, EXACT),
     cpu("cpu_ref_elementwise", OpTag::Elementwise, EXACT),
     cpu("cpu_ref_cast", OpTag::Cast, EXACT),
     cpu("cpu_ref_reshape", OpTag::Reshape, EXACT),
-    cpu("cpu_ref_slice", OpTag::Slice, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_slice", OpTag::Slice, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_slice_at", OpTag::SliceAt, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_write_slice", OpTag::WriteSlice, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_to_ram", OpTag::ToRam, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_from_ram", OpTag::FromRam, EXACT) },
     cpu("cpu_ref_concat", OpTag::Concat, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_pad", OpTag::Pad, EXACT) },
     KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..cpu("cpu_ref_upsample_nearest_2x", OpTag::UpsampleNearest2x, EXACT) },
@@ -691,10 +702,13 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { workspace: WorkspaceRule::Prepared { query: "modulate_workspace_bytes" }, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
     KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
     KernelRow { sm_mask: SmMask::INT8_MMA, activation: BF16, effects: INT8_MOD_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "modulate_linear_int8_workspace_bytes" }, ..backend("cuda_backend::modulate_linear_int8", OpTag::ModulateLinear, W_INT8) },
+    KernelRow { sm_mask: SmMask::INT8_MMA, activation: BF16, effects: PrecisionEffects { weight_fidelity: WeightFidelity::W4a8, ..INT8_MOD_LINEAR_EFFECTS }, workspace: WorkspaceRule::Prepared { query: "modulate_linear_int8_workspace_bytes" }, ..backend("cuda_backend::modulate_linear_int8", OpTag::ModulateLinear, W_W4A8) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "gate_residual_workspace_bytes" }, ..backend("cuda_backend::gate_residual", OpTag::GateResidual, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::concat", OpTag::Concat, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::slice_at", OpTag::SliceAt, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::write_slice", OpTag::WriteSlice, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::to_ram", OpTag::ToRam, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::from_ram", OpTag::FromRam, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::pad", OpTag::Pad, NO_W) },
     KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..backend("cuda_backend::upsample_nearest_2x", OpTag::UpsampleNearest2x, NO_W) },
     backend("cuda_backend::silu_mul", OpTag::SiluMul, NO_W),
@@ -939,16 +953,9 @@ pub fn select_kernel_from_table(
         });
     };
 
-    let (workspace_bytes, workspace_query) = match (&node.op, chosen.source, chosen.workspace) {
-        // `SwiGluLinear` runs `silu_mul_bf16` into a scratch buffer before the GEMM even when
-        // the underlying GEMM row (such as `gemm_nvfp4`) takes zero workspace for plain `Linear`.
-        (OpKind::SwiGluLinear { .. }, s, WorkspaceRule::Zero)
-            if s != KernelSource::CpuReference =>
-        {
-            (None, Some("swiglu_linear_workspace_bytes".to_owned()))
-        }
-        (_, _, WorkspaceRule::Zero) => (Some(0), None),
-        (_, _, WorkspaceRule::Prepared { query }) => (None, Some(query.to_owned())),
+    let (workspace_bytes, workspace_query) = match chosen.workspace {
+        WorkspaceRule::Zero => (Some(0), None),
+        WorkspaceRule::Prepared { query } => (None, Some(query.to_owned())),
     };
     let capture_safe = if chosen.kernel_id == "cuda_backend::gather_rows" {
         match (&node.op, input_descs.first(), input_descs.get(1)) {
@@ -1084,7 +1091,11 @@ pub fn resolve_workspaces(
         let node = graph.node(choice.node_id).ok_or_else(|| {
             PlanError::InvalidGraph(format!("kernel choice for unknown node {}", choice.node_id))
         })?;
-        choice.workspace_bytes = Some(query(node, choice)?);
+        let own = query(node, choice)?;
+        choice.workspace_bytes = Some(match node.op.unpacks() {
+            Some((_, _, unpacked)) => own.next_multiple_of(QUANT_PART_ALIGN) + unpacked,
+            None => own,
+        });
     }
     Ok(())
 }
@@ -1303,7 +1314,7 @@ mod tests {
         let mut seen = BTreeSet::new();
         for row in KERNEL_TABLE {
             let id = row.kernel_id;
-            assert!(seen.insert((id, row.op_tag)), "duplicate row {id}");
+            assert!(seen.insert((id, row.op_tag, format!("{:?}", row.encoding))), "duplicate row {id}");
             match row.source {
                 KernelSource::Sidecar => {
                     let e = reg
@@ -1416,7 +1427,8 @@ mod tests {
                 KernelSource::CublasLt => {
                     assert_eq!(row.op_tag, OpTag::Linear);
                     assert!(!row.sm_mask.contains(ExecTarget::CpuRef));
-                    assert_eq!(row.workspace, CUBLASLT_WORKSPACE);
+                    let query = input_quantizer(id).map(|query| WorkspaceRule::Prepared { query });
+                    assert_eq!(row.workspace, query.unwrap_or(CUBLASLT_WORKSPACE), "'{id}' workspace");
                 }
                 KernelSource::CpuReference => {
                     assert_eq!(row.sm_mask, SmMask::CPU_REF, "'{id}' is CPU-only");
@@ -1427,7 +1439,7 @@ mod tests {
                         id.starts_with("cuda_backend::"),
                         "'{id}' must not look like a kernel"
                     );
-                    let expected_sm = if row.encoding == W_INT8 {
+                    let expected_sm = if matches!(row.encoding, W_INT8 | W_W4A8) {
                         SmMask::INT8_MMA
                     } else {
                         SmMask::ALL_CUDA
@@ -1675,62 +1687,5 @@ mod tests {
             chosen(&g, ExecTarget::Sm86),
             Err(PlanError::KernelSelectionRefused { .. })
         ));
-    }
-
-    #[test]
-    fn nvfp4_swiglu_linear_requests_scratch_workspace_while_plain_linear_keeps_zero() {
-        use crate::exec::graph::WeightRef;
-
-        let w = WeightRef::new(
-            "model",
-            "ff.net.2.weight",
-            WeightEncoding::NvFp4.device_bytes(&[64, 256]).unwrap(),
-            WeightEncoding::NvFp4,
-        );
-
-        let mut gb_lin = GraphBuilder::new();
-        let x_lin = gb_lin.input("x", TensorDesc::contiguous(vec![16, 256], DType::Bf16));
-        let y_lin = gb_lin.linear(
-            "nvfp4_lin",
-            x_lin,
-            256,
-            64,
-            w.clone(),
-            None,
-            PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
-        );
-        gb_lin.mark_output(y_lin);
-        let g_lin = gb_lin.finish().expect("nvfp4 linear graph");
-        let lin_choice = chosen(&g_lin, ExecTarget::Sm120).expect("nvfp4 linear on sm120");
-        assert_eq!(lin_choice.kernel_id, "gemm_nvfp4");
-        assert_eq!(lin_choice.workspace_bytes, Some(0));
-        assert_eq!(lin_choice.workspace_query, None);
-
-        let mut gb_swi = GraphBuilder::new();
-        let x_swi = gb_swi.input("x", TensorDesc::contiguous(vec![16, 512], DType::Bf16));
-        let y_swi = gb_swi.push_op(
-            "nvfp4_swiglu",
-            OpKind::SwiGluLinear {
-                in_features: 256,
-                out_features: 64,
-                gate_first: false,
-                weight: w,
-                bias: None,
-            },
-            vec![x_swi],
-            vec![("nvfp4_swiglu.out".to_owned(), TensorDesc::contiguous(vec![16, 64], DType::Bf16))],
-            PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
-            &[],
-            &[],
-        )[0];
-        gb_swi.mark_output(y_swi);
-        let g_swi = gb_swi.finish().expect("nvfp4 swiglu graph");
-        let swi_choice = chosen(&g_swi, ExecTarget::Sm120).expect("nvfp4 swiglu on sm120");
-        assert_eq!(swi_choice.kernel_id, "gemm_nvfp4");
-        assert_eq!(swi_choice.workspace_bytes, None);
-        assert_eq!(
-            swi_choice.workspace_query.as_deref(),
-            Some("swiglu_linear_workspace_bytes")
-        );
     }
 }

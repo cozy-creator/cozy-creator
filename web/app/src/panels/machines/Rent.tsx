@@ -4,16 +4,16 @@ import { Link, useNavigate } from "react-router-dom"
 import { rentalSkusQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useReloadHold } from "../../app/reload"
-import { useTo } from "../../app/Shell"
+import { useTo } from "../../app/project"
 import { ApiError } from "../../api/client"
-import type { RentalSku } from "../../api/calcifer"
+import type { RentalSku, Rented } from "../../api/calcifer"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { Failure, Section } from "../common"
 import { usdAnHour } from "../format"
-import { dismiss, isHubUnavailable, order, place, quote, type RefusalKind } from "./order"
+import { dismiss, isHubUnavailable, order, paused, place, quote, type RefusalKind } from "./order"
 import { counted, GpuCount } from "./quote"
-import { stableName } from "./words"
+import { cards, stableName } from "./words"
 
 function refusalActionLabel(reason: RefusalKind): string {
   switch (reason) {
@@ -72,8 +72,9 @@ function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onP
   )
 }
 
-/** What the order is, and the one click on its stated price. It never rents by itself, and a dearer price rents nothing. */
-function Order() {
+/** What the order is, and the one click on its stated price. It never rents by itself, and a dearer price rents nothing. Rented, its
+ *  machine is shown, or `onRented` hears. */
+export function Order({ onRented }: { onRented?: (rented: Rented) => void }) {
   const { client } = useConnection()
   const queries = useQueryClient()
   const navigate = useNavigate()
@@ -91,14 +92,15 @@ function Order() {
     if (!rented) return
     if (rented.replay) say("You already placed this order. Showing it now.")
     void queries.invalidateQueries({ queryKey: ["machines"] })
+    if (onRented) return onRented(rented)
     navigate(to(`machines/${encodeURIComponent(stableName(rented.machine))}`))
   }
 
   if (now.state === "idle") return null
-  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${held.gpus ?? 1}× ${held.sku.toUpperCase()} at ${usdAnHour(price)}/h`
+  const line = (held: { sku: string; gpus?: number | null }, price: number) => `${cards(held.sku, held.gpus)} at ${usdAnHour(price)}/h`
   return (
     <div className="order" aria-live="polite" ref={here}>
-      {now.state === "quoting" && <p className="muted">Getting the price for {now.order.gpus ?? 1}× {now.order.sku}…</p>}
+      {now.state === "quoting" && <p className="muted">Getting the price for {cards(now.order.sku, now.order.gpus)}…</p>}
       {now.state === "quoted" && (
         <>
           {now.quote.warnings?.map((warning) => (
@@ -206,7 +208,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
           </div>
         </div>
       ) : (
-        <Failure error={error} lead="Couldn't get the machines for rent from the Hub" />
+        <Failure error={error} lead={paused(error) ? undefined : "Couldn't get the machines for rent from the Hub"} />
       )}
       <ul className="rows">
         {skus?.map((sku) => (

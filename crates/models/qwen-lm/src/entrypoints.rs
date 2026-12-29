@@ -26,8 +26,9 @@ pub use strassen_model::DEFAULT_CAPTION_PROMPT;
 // Pure Typed Request Adapters (Zero Raw Request JSON)
 // ============================================================================
 
-macro_rules! video_params {
-    ($i:ident) => {
+macro_rules! qwen_adapters {
+    () => {};
+    (@video $i:ident) => {
         VideoSamplingParams {
             fps: $i.fps,
             min_frames: $i.min_frames.map(|v| v as usize),
@@ -36,125 +37,79 @@ macro_rules! video_params {
             video_end: $i.video_end,
         }
     };
-}
-
-macro_rules! ask_req {
-    ($i:expr) => {{
-        let i = $i;
-        LlmAskRequest {
-            prompt: &i.prompt,
-            images: &i.images,
-            videos: &i.videos,
-            prompts: &i.prompts,
-            messages: &i.messages,
-            system: &i.system,
-            thinking: i.thinking,
-            reasoning_effort: i.reasoning_effort.as_deref(),
-            max_tokens: i.max_tokens,
-            temperature: i.temperature,
-            top_p: i.top_p,
-            top_k: i.top_k,
-            seed: i.seed,
-            presence_penalty: i.presence_penalty,
-            stop: &i.stop,
-            video: video_params!(i),
-            schema: i.schema.as_ref(),
-            tools: i.tools.as_ref(),
-            draft_policy: i.draft_policy.as_deref(),
-            batch_output: true,
+    (@ask $name:ident ($i:ident: $ty:ty) $msgs:expr, $max:expr, $temp:expr, $tp:expr, $tk:expr, $seed:expr, $pp:expr, $sc:expr, $tl:expr) => {
+        fn $name($i: &$ty) -> LlmAskRequest<'_> {
+            LlmAskRequest {
+                prompt: &$i.prompt, images: &$i.images, videos: &$i.videos, prompts: &$i.prompts,
+                messages: $msgs, system: &$i.system, thinking: $i.thinking,
+                reasoning_effort: $i.reasoning_effort.as_deref(), max_tokens: $max,
+                temperature: $temp, top_p: $tp, top_k: $tk, seed: $seed, presence_penalty: $pp,
+                stop: &$i.stop, video: qwen_adapters!(@video $i), schema: $sc, tools: $tl,
+                draft_policy: $i.draft_policy.as_deref(), batch_output: true,
+            }
         }
-    }};
-}
-
-macro_rules! caption_ask_req {
-    ($i:expr) => {{
-        let i = $i;
-        LlmAskRequest {
-            prompt: &i.prompt,
-            images: &i.images,
-            videos: &i.videos,
-            prompts: &i.prompts,
-            messages: &[],
-            system: &i.system,
-            thinking: i.thinking,
-            reasoning_effort: i.reasoning_effort.as_deref(),
-            max_tokens: Some(i.max_tokens),
-            temperature: Some(i.temperature),
-            top_p: Some(i.top_p),
-            top_k: None,
-            seed: Some(i.seed),
-            presence_penalty: Some(i.presence_penalty),
-            stop: &i.stop,
-            video: video_params!(i),
-            schema: None,
-            tools: None,
-            draft_policy: i.draft_policy.as_deref(),
-            batch_output: true,
+    };
+    (@turn $name:ident ($i:ident: $ty:ty) $msgs:expr, $tk:expr, $sc:expr, $tl:expr) => {
+        fn $name($i: &$ty) -> LlmPromptTurnRequest<'_> {
+            LlmPromptTurnRequest {
+                prompt: &$i.prompt, messages: $msgs, system: &$i.system, thinking: $i.thinking,
+                reasoning_effort: $i.reasoning_effort.as_deref(), max_tokens: $i.max_tokens,
+                temperature: $i.temperature, top_p: $i.top_p, top_k: $tk, seed: $i.seed,
+                presence_penalty: $i.presence_penalty, schema: $sc, tools: $tl,
+                draft_policy: $i.draft_policy.as_deref(),
+            }
         }
-    }};
+    };
+    (ask $name:ident ($ty:ty); $($rest:tt)*) => {
+        qwen_adapters!(@ask $name (i: $ty) &i.messages, i.max_tokens, i.temperature, i.top_p, i.top_k, i.seed, i.presence_penalty, i.schema.as_ref(), i.tools.as_ref());
+        qwen_adapters!($($rest)*);
+    };
+    (caption_ask $name:ident ($ty:ty); $($rest:tt)*) => {
+        qwen_adapters!(@ask $name (i: $ty) &[], Some(i.max_tokens), Some(i.temperature), Some(i.top_p), None, Some(i.seed), Some(i.presence_penalty), None, None);
+        qwen_adapters!($($rest)*);
+    };
+    (write $name:ident ($ty:ty); $($rest:tt)*) => {
+        qwen_adapters!(@turn $name (i: $ty) &i.messages, None, i.schema.as_ref(), i.tools.as_ref());
+        qwen_adapters!($($rest)*);
+    };
+    (write_top_k $name:ident ($ty:ty); $($rest:tt)*) => {
+        qwen_adapters!(@turn $name (i: $ty) &i.messages, i.top_k, i.schema.as_ref(), i.tools.as_ref());
+        qwen_adapters!($($rest)*);
+    };
+    (caption_turn_top_k $name:ident ($ty:ty); $($rest:tt)*) => {
+        qwen_adapters!(@turn $name (i: $ty) &[], i.top_k, None, None);
+        qwen_adapters!($($rest)*);
+    };
 }
 
-macro_rules! turn_req {
-    ($i:expr, messages: $messages:expr, top_k: $top_k:expr, schema: $schema:expr, tools: $tools:expr) => {{
-        let i = $i;
-        LlmPromptTurnRequest {
-            prompt: &i.prompt,
-            messages: $messages,
-            system: &i.system,
-            thinking: i.thinking,
-            reasoning_effort: i.reasoning_effort.as_deref(),
-            max_tokens: i.max_tokens,
-            temperature: i.temperature,
-            top_p: i.top_p,
-            top_k: $top_k,
-            seed: i.seed,
-            presence_penalty: i.presence_penalty,
-            schema: $schema,
-            tools: $tools,
-            draft_policy: i.draft_policy.as_deref(),
-        }
-    }};
+qwen_adapters! {
+    ask qwen35_ask_req(qwen3_5::AskInput);
+    caption_ask qwen35_caption_req(qwen3_5::CaptionInput);
+    write qwen35_write_req(qwen3_5::WriteInput);
+    ask qwen3_ask_req(qwen3::AskInput);
+    caption_turn_top_k qwen3_caption_req(qwen3::CaptionInput);
+    write_top_k qwen3_write_req(qwen3::WriteInput);
+    ask qwen4_ask_req(qwen4::AskInput);
+    caption_ask qwen4_caption_req(qwen4::CaptionInput);
+    write qwen4_write_req(qwen4::WriteInput);
 }
 
-fn qwen35_ask_req(i: &qwen3_5::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
-fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
-fn qwen35_write_req(i: &qwen3_5::WriteInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
+async fn run_ask(req: &mut Request<'_>, op: &'static str, ask: &LlmAskRequest<'_>) -> Result<TextBatchOutput> {
+    run_llm_batch_entrypoint(req, || {
+        build_llm_ask_plan(ask, None, false)
+            .map(|(plan, _, _)| plan)
+            .map_err(|e| AuthorError::InvalidOp { op: op.into(), detail: e.to_string() })
+    })
+    .await
 }
 
-fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
-fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &[], top_k: i.top_k, schema: None, tools: None)
-}
-fn qwen3_write_req(i: &qwen3::WriteInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &i.messages, top_k: i.top_k, schema: i.schema.as_ref(), tools: i.tools.as_ref())
-}
-
-fn qwen4_ask_req(i: &qwen4::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
-fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
-fn qwen4_write_req(i: &qwen4::WriteInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
-}
-
-fn fallback_ask(op: &'static str, req: &LlmAskRequest<'_>) -> Result<strassen_model::LlmResolvedPlan> {
-    build_llm_ask_plan(req, None, false)
-        .map(|(plan, _, _)| plan)
-        .map_err(|e| AuthorError::InvalidOp {
-            op: op.into(),
-            detail: e.to_string(),
-        })
-}
-
-fn fallback_write(
-    op: &'static str,
-    req: &LlmPromptTurnRequest<'_>,
-) -> Result<strassen_model::LlmResolvedPlan> {
-    build_llm_prompt_turn_plan(req, None, false)
-        .map(|(plan, _, _)| plan)
-        .map_err(|e| AuthorError::InvalidOp {
-            op: op.into(),
-            detail: e.to_string(),
-        })
+async fn run_turn(req: &mut Request<'_>, op: &'static str, turn: &LlmPromptTurnRequest<'_>) -> Result<TextOutput> {
+    run_llm_text_entrypoint(req, || {
+        build_llm_prompt_turn_plan(turn, None, false)
+            .map(|(plan, _, _)| plan)
+            .map_err(|e| AuthorError::InvalidOp { op: op.into(), detail: e.to_string() })
+    })
+    .await
 }
 
 // ============================================================================
@@ -166,25 +121,17 @@ pub mod qwen3_5_ops {
 
     #[entrypoint(package = "_/qwen3.5")]
     async fn ask(req: &mut Request<'_>, input: qwen3_5::AskInput) -> Result<TextBatchOutput> {
-        run_llm_batch_entrypoint(req, || fallback_ask("qwen3_5::ask", &qwen35_ask_req(&input)))
-            .await
+        run_ask(req, "qwen3_5::ask", &qwen35_ask_req(&input)).await
     }
 
     #[entrypoint(package = "_/qwen3.5")]
-    async fn caption(
-        req: &mut Request<'_>,
-        input: qwen3_5::CaptionInput,
-    ) -> Result<TextBatchOutput> {
-        run_llm_batch_entrypoint(req, || {
-            fallback_ask("qwen3_5::caption", &qwen35_caption_req(&input))
-        })
-        .await
+    async fn caption(req: &mut Request<'_>, input: qwen3_5::CaptionInput) -> Result<TextBatchOutput> {
+        run_ask(req, "qwen3_5::caption", &qwen35_caption_req(&input)).await
     }
 
     #[entrypoint(package = "_/qwen3.5")]
     async fn write(req: &mut Request<'_>, input: qwen3_5::WriteInput) -> Result<TextOutput> {
-        run_llm_text_entrypoint(req, || fallback_write("qwen3_5::write", &qwen35_write_req(&input)))
-            .await
+        run_turn(req, "qwen3_5::write", &qwen35_write_req(&input)).await
     }
 }
 
@@ -193,21 +140,17 @@ pub mod qwen3_ops {
 
     #[entrypoint(package = "_/qwen3")]
     async fn ask(req: &mut Request<'_>, input: qwen3::AskInput) -> Result<TextBatchOutput> {
-        run_llm_batch_entrypoint(req, || fallback_ask("qwen3::ask", &qwen3_ask_req(&input))).await
+        run_ask(req, "qwen3::ask", &qwen3_ask_req(&input)).await
     }
 
     #[entrypoint(package = "_/qwen3")]
     async fn caption(req: &mut Request<'_>, input: qwen3::CaptionInput) -> Result<TextOutput> {
-        run_llm_text_entrypoint(req, || {
-            fallback_write("qwen3::caption", &qwen3_caption_req(&input))
-        })
-        .await
+        run_turn(req, "qwen3::caption", &qwen3_caption_req(&input)).await
     }
 
     #[entrypoint(package = "_/qwen3")]
     async fn write(req: &mut Request<'_>, input: qwen3::WriteInput) -> Result<TextOutput> {
-        run_llm_text_entrypoint(req, || fallback_write("qwen3::write", &qwen3_write_req(&input)))
-            .await
+        run_turn(req, "qwen3::write", &qwen3_write_req(&input)).await
     }
 }
 
@@ -216,24 +159,17 @@ pub mod qwen4_ops {
 
     #[entrypoint(package = "_/qwen4")]
     async fn ask(req: &mut Request<'_>, input: qwen4::AskInput) -> Result<TextBatchOutput> {
-        run_llm_batch_entrypoint(req, || fallback_ask("qwen4::ask", &qwen4_ask_req(&input))).await
+        run_ask(req, "qwen4::ask", &qwen4_ask_req(&input)).await
     }
 
     #[entrypoint(package = "_/qwen4")]
-    async fn caption(
-        req: &mut Request<'_>,
-        input: qwen4::CaptionInput,
-    ) -> Result<TextBatchOutput> {
-        run_llm_batch_entrypoint(req, || {
-            fallback_ask("qwen4::caption", &qwen4_caption_req(&input))
-        })
-        .await
+    async fn caption(req: &mut Request<'_>, input: qwen4::CaptionInput) -> Result<TextBatchOutput> {
+        run_ask(req, "qwen4::caption", &qwen4_caption_req(&input)).await
     }
 
     #[entrypoint(package = "_/qwen4")]
     async fn write(req: &mut Request<'_>, input: qwen4::WriteInput) -> Result<TextOutput> {
-        run_llm_text_entrypoint(req, || fallback_write("qwen4::write", &qwen4_write_req(&input)))
-            .await
+        run_turn(req, "qwen4::write", &qwen4_write_req(&input)).await
     }
 }
 
@@ -298,6 +234,7 @@ mod tests {
 
     use cozy_plugin_spec::{MediaKind, ModelInputs as _, ResolvedStagedMedia, StagedInputs};
     use serde_json::{Value, json};
+    use strassen::llm::prelude::DraftPolicy;
     use strassen_model::{
         DEFAULT_MAX_TOKENS, LlmResolvedPlan, PlanPart, PrepareMeta, opened, user_message,
     };

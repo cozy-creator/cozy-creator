@@ -42,6 +42,14 @@ pub fn of(memo: Option<&Path>, path: &Path) -> Result<Digest, Error> {
     Ok(digest)
 }
 
+/// The hash that a project's file is named by, `files/<sha256>.png`. None: `path` is no project's file.
+pub fn named_for(path: &Path) -> Option<Digest> {
+    let path = fs::canonicalize(path).ok()?;
+    let files = path.parent().filter(|dir| dir.ends_with("files"))?;
+    files.with_file_name("project.db").is_file().then_some(())?;
+    format!("sha256:{}", path.file_stem()?.to_str()?).parse().ok()
+}
+
 fn remember(memo: &Path, entry: &Path, digest: &Digest) -> io::Result<()> {
     fs::create_dir_all(memo)?;
     let before = SystemTime::now() - UNUSED;
@@ -90,4 +98,26 @@ fn hash(path: &Path) -> Result<Digest, Error> {
     let mut hasher = tensorfs::sha256::Sha256::new();
     io::copy(&mut file, &mut hasher).map_err(unreadable)?;
     Ok(Digest::from_bytes(hasher.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_projects_file_is_named_by_its_hash_and_no_other_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = Digest::of(b"a picture");
+        let named = |folder: &str| {
+            let at = dir.path().join(folder).join("files");
+            fs::create_dir_all(&at).unwrap();
+            let file = at.join(format!("{}.png", hex::encode(digest.bytes())));
+            fs::write(&file, b"another picture").unwrap();
+            file
+        };
+        let (project, downloads) = (named("film"), named("downloads"));
+        fs::write(dir.path().join("film/project.db"), b"").unwrap();
+        assert_eq!((named_for(&project), named_for(&downloads)), (Some(digest), None));
+        assert_eq!(named_for(&dir.path().join("film/project.db")), None);
+    }
 }

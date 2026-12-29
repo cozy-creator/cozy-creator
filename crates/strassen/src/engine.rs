@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "cuda")]
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -330,9 +332,12 @@ pub(crate) enum CaptureSegmentError {
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
     cublas_workspace: DeviceBuf,
+    /// F32 1.0 and 0.0 on the card, for what reads its factors there.
+    one_zero: DeviceBuf,
     capturing: AtomicBool,
     graph_slots: Mutex<GraphSlotTable>,
     max_graph_slots: usize,
+    graph_bytes: Mutex<GraphBytes>,
     cublas: CublasLt,
     ops: StrassenKernelOps,
     /// True iff the loaded sidecar's `strassen_argmax_f32` passed live startup NaN/Inf/tie
@@ -365,8 +370,30 @@ impl Drop for CudaEngineInner {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.destroy_block_graphs();
         }
+        for kind in [varena::ExternalVramKind::GraphExec, varena::ExternalVramKind::ModuleCode] {
+            self.varena_device.credit_external_vram(kind, self.varena_owner.id());
+        }
     }
 }
+
+/// What an engine's captured graphs take on the card, and the code of kernels that were launched first while capturing: what
+/// was free before and after. varena is told both.
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct GraphBytes {
+    of_slot: BTreeMap<usize, u64>,
+    code: u64,
+    /// What the graph before took, as the next is likely to take as much.
+    last: Option<u64>,
+    free_at_begin: Option<usize>,
+}
+
+/// Another program may take memory between two readings, and that looks like ours. So a reading counts for no more than this, and
+/// all code together for no more than that: a kernel of MiniMax H3's took 2 MiB, one of its graphs 4.
+#[cfg(feature = "cuda")]
+const CODE_AT_ONCE: u64 = 8 << 20;
+#[cfg(feature = "cuda")]
+const CODE_IN_ALL: u64 = 32 << 20;
 
 #[cfg(feature = "cuda")]
 impl fmt::Debug for CudaEngineInner {
@@ -539,6 +566,9 @@ impl Engine {
                 .max(1024 * 1024),
             compute_stream,
         )?;
+        let one_zero = [1.0f32, 0.0].map(f32::to_le_bytes).concat();
+        let one_zero_on_card = DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, one_zero.len(), compute_stream)?;
+        one_zero_on_card.upload_sync(&one_zero, compute_stream)?;
         let physical_total_vram_bytes = runtime
             .mem_info()
             .map(|(_, total)| total as u64)
@@ -572,9 +602,11 @@ impl Engine {
                 signs,
                 backend: EngineBackend::Cuda(Arc::new(CudaEngineInner {
                     cublas_workspace,
+                    one_zero: one_zero_on_card,
                     capturing: AtomicBool::new(false),
                     graph_slots: Mutex::new(GraphSlotTable::new(config.max_graph_slots)),
                     max_graph_slots: config.max_graph_slots,
+                    graph_bytes: Mutex::default(),
                     cublas,
                     ops,
                     argmax_f32_nan_safe,
@@ -701,10 +733,27 @@ impl Engine {
         R: Fn() -> usize + Send + Sync + 'static,
         F: Fn(usize) -> usize + Send + Sync + 'static,
     {
+        self.register_idle_model(name, reclaimable_fn, reclaim_fn, |_| false)
+    }
+
+    /// The same for a model that keeps some of itself in RAM: `ram_fn` lets go of that as `varena::ReclaimHook::reclaim_ram` says.
+    pub fn register_idle_model<R, F, M>(
+        &self,
+        name: impl Into<String>,
+        reclaimable_fn: R,
+        reclaim_fn: F,
+        ram_fn: M,
+    ) -> WarmCacheReclaimGuard
+    where
+        R: Fn() -> usize + Send + Sync + 'static,
+        F: Fn(usize) -> usize + Send + Sync + 'static,
+        M: Fn(&dyn Fn() -> u64) -> bool + Send + Sync + 'static,
+    {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
             let hook = varena::FnReclaimHook::new(name, varena::HookPriority::WarmCache, reclaim_fn)
                 .with_reclaimable(reclaimable_fn)
+                .with_ram(ram_fn)
                 // Pre-invoke relief protects engines belonging to the incoming
                 // construction. Its idle session is about to be used again.
                 .with_owner_id(c.varena_owner.id());
@@ -713,7 +762,7 @@ impl Engine {
                 _guard: Some(guard),
             };
         }
-        let _ = (name, reclaimable_fn, reclaim_fn);
+        let _ = (name, reclaimable_fn, reclaim_fn, ram_fn);
         WarmCacheReclaimGuard {
             #[cfg(feature = "cuda")]
             _guard: None,
@@ -755,6 +804,17 @@ impl Engine {
             return Some((pool.used_bytes() as u64, pool.budget_bytes() as u64));
         }
         None
+    }
+
+    /// The same for a choice that a run makes by what is free: what idle models of other runs hold doesn't count as used, as they give
+    /// it for whatever the run takes then (cr-745).
+    pub fn mem_info_for_run(&self) -> Option<(u64, u64)> {
+        let (used, total) = self.mem_info()?;
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            return Some((used.saturating_sub(c.varena_device.idle_bytes_beside_run() as u64), total));
+        }
+        Some((used, total))
     }
 
     /// What models and what they keep could have of this GPU at most, whatever holds it now. `None`: not a CUDA one.
@@ -836,6 +896,7 @@ impl Engine {
             if !to_destroy.is_empty() {
                 let _ = cuda.sync_compute_stream();
                 if let Ok(mut rt) = cuda.runtime.lock() { rt.destroy_block_graph_slots(&to_destroy); }
+                cuda.graphs_are_gone(&to_destroy);
                 cuda.graph_slots
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1121,6 +1182,11 @@ impl CudaEngineInner {
         &self.cublas_workspace
     }
 
+    #[inline]
+    pub(crate) fn one_zero(&self) -> [CuDevicePtr; 2] {
+        [self.one_zero.ptr(), self.one_zero.ptr() + 4]
+    }
+
     /// Lock-free async D2D copy on `compute_stream` (safe during CUDA Graph capture!).
     pub(crate) fn dtod_async(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> Result<()> {
         self.driver
@@ -1191,10 +1257,39 @@ impl CudaEngineInner {
         if !evicted.is_empty() {
             self.sync_compute_stream()
                 .map_err(CaptureSegmentError::Fatal)?;
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.destroy_block_graph_slots(&evicted);
+            self.runtime.lock().unwrap_or_else(|e| e.into_inner()).destroy_block_graph_slots(&evicted);
+            self.graphs_are_gone(&evicted);
         }
         Ok(lease)
+    }
+
+    fn free_now(&self) -> Option<usize> {
+        self.varena_device.raw_mem_info().ok().map(|(free, _)| free)
+    }
+
+    /// Tells varena what the graphs in `slots` no longer take.
+    fn graphs_are_gone(&self, slots: &[usize]) {
+        let mut bytes = self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.iter().filter(|slot| bytes.of_slot.remove(slot).is_some()).count() > 0 {
+            let all = bytes.of_slot.values().sum();
+            self.varena_device.debit_external_vram(varena::ExternalVramKind::GraphExec, self.varena_owner.id(), all);
+        }
+    }
+
+    /// Whether another graph, as large as the one before, leaves the driver what it needs for a kernel's first launch
+    /// (`varena::DRIVER_ROOM_BYTES`). For a graph that is worth it, idle things leave the card first.
+    fn has_room_for_a_graph(&self, worth_room: bool) -> bool {
+        // Of the first nothing is known yet.
+        let last = self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).last;
+        let needs = last.map_or(varena::DRIVER_ROOM_BYTES / 4, |bytes| bytes as usize);
+        let fits = || self.varena_device.room_for_graphs() >= needs;
+        fits() || worth_room
+            && self
+                .varena_device
+                .acquire_with_reclaim(needs + varena::DRIVER_ROOM_BYTES, || {
+                    if fits() { Ok(()) } else { Err(varena::Error::OutOfMemory { requested_bytes: needs }) }
+                })
+                .is_ok()
     }
 
     /// Begin capturing a graph segment into `slot` without retaining `self.runtime`'s mutex across
@@ -1202,10 +1297,19 @@ impl CudaEngineInner {
     ///
     /// Synchronizes `compute_stream` before overwriting an existing `CUgraphExec` handle so no
     /// in-flight replay of the old graph is destroyed while still executing on GPU.
+    ///
+    /// Declines if the card has no room for another graph; with `worth_room` idle things leave it first.
     pub(crate) fn begin_capture_segment(
         &self,
         slot: usize,
+        worth_room: bool,
     ) -> std::result::Result<Option<varena::CaptureGuard>, CaptureSegmentError> {
+        if !self.has_room_for_a_graph(worth_room) {
+            return Err(CaptureSegmentError::RecoverableCapture(Error::OutOfMemory(crate::OutOfMemory::gpu(
+                "no room for another captured graph beside what the driver needs",
+            ))));
+        }
+        self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).free_at_begin = self.free_now();
         let has_prior = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.block_graph(slot).is_some()
@@ -1272,7 +1376,22 @@ impl CudaEngineInner {
             }
         };
         let graph = graph_res.map_err(classify)?;
+        let before = self.free_now();
         let exec = graph.instantiate_with_reclaim().map_err(classify)?;
+        if let (Some(before), Some(after)) = (before, self.free_now()) {
+            let mut bytes = self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            let code = bytes.free_at_begin.take().map_or(0, |begin| begin.saturating_sub(before)) as u64;
+            let took = (before.saturating_sub(after) as u64).min(varena::DRIVER_ROOM_BYTES as u64);
+            bytes.code = (bytes.code + code.min(CODE_AT_ONCE)).min(CODE_IN_ALL);
+            bytes.last = Some(took);
+            bytes.of_slot.insert(slot, took);
+            let owner = self.varena_owner.id();
+            self.varena_device.debit_external_vram(varena::ExternalVramKind::GraphExec, owner, bytes.of_slot.values().sum());
+            if code > 0 {
+                tracing::debug!(kib = code >> 10, "kernels' code was loaded while capturing");
+                self.varena_device.debit_external_vram(varena::ExternalVramKind::ModuleCode, owner, bytes.code);
+            }
+        }
         let runtime = || self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         runtime().store_block_graph_exec(slot, exec);
         let _replay_guard = self

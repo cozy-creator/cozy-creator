@@ -6,19 +6,24 @@
 //!   `AutoencoderKLQwenImage` (194-tensor RGB 8× `z = 16`).
 
 pub mod autoencoder_kl_net;
+mod channels_last;
 pub mod qwen_image_net;
+
+pub use strassen::diffusion::vae_bf16_fallback_slot;
+pub(crate) use strassen::diffusion::in_fp16_or_bf16;
 
 pub use autoencoder_kl_net::{
     AutoencoderKlConfig, VaeConfig, VaeVariant, autoencoder_kl_decode_ops,
-    autoencoder_kl_encode_ops, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
-    flux2_latent_nchw_to_tokens, flux2_tokens_to_latent_nchw, flux2_vae_decode_tokens,
-    flux2_vae_encode_tokens, mount_autoencoder_kl_slot,
+    autoencoder_kl_encode_ops, decode_autoencoder_kl_nchw_adaptive, decode_flux2_tokens_adaptive,
+    encode_autoencoder_kl_nchw_adaptive, encode_flux2_rgb_adaptive, flux2_latent_nchw_to_tokens,
+    flux2_tokens_to_latent_nchw, flux2_vae_decode_tokens, flux2_vae_encode_tokens,
+    mount_autoencoder_kl_slot,
 };
 pub use qwen_image_net::{
     DecodedImage, PixelFormat, QWEN_IMAGE_RGB_LATENTS_MEAN, QWEN_IMAGE_RGB_LATENTS_STD,
     QWEN2_VAE_ALPHA_NOISE_BAND, QWEN2_VAE_LATENTS_MEAN, QWEN2_VAE_LATENTS_STD,
     QWEN2_VAE_RMS_NORM_EPS, QWEN2_VAE_SCALE_FACTOR, QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD,
-    QwenImage21VaeConfig, QwenImageVaeConfig, QwenImageVaeVariant, mount_qwen_image_vae_bf16,
+    QwenImage21VaeConfig, QwenImageVaeConfig, QwenImageVaeVariant, mount_qwen_image_vae_fp16,
     postprocess_decoded_nchw_f32, qwen_image_vae_decode,
     qwen_image_vae_decode_packed_on_request, qwen_image_vae_decode_raw, qwen_image_vae_encode,
     qwen_image_vae_encode_moments, qwen_image_vae_encode_packed_on_request,
@@ -55,8 +60,11 @@ mod tests {
             .collect()
     }
 
-    /// `bf16` weights in the shapes `graph`, recorded without a checkpoint, asks for.
-    pub(super) fn sized_weights(graph: &OpGraph) -> MemoryWeightResolver {
+    /// Weights in `enc` matching the exact shapes `graph` asks for.
+    pub(super) fn sized_weights_with(
+        graph: &OpGraph,
+        enc: strassen::exec::WeightEncoding,
+    ) -> MemoryWeightResolver {
         let mut r = MemoryWeightResolver::new();
         for w in derive_manifest_from_graph(graph, |_| false).unwrap().weights {
             let mut shape = w.shape.to_vec();
@@ -64,9 +72,24 @@ mod tests {
             if w.key.ends_with(".gamma") {
                 shape.resize(if w.key.ends_with(".norm.gamma") { 3 } else { 4 }, 1);
             }
-            r.insert_bf16("model", w.key, shape).unwrap();
+            r.insert_shaped("model", w.key, shape, enc).unwrap();
         }
         r
+    }
+
+    /// `bf16` weights in the shapes `graph`, recorded without a checkpoint, asks for.
+    pub(super) fn sized_weights(graph: &OpGraph) -> MemoryWeightResolver {
+        sized_weights_with(graph, strassen::exec::WeightEncoding::Bf16)
+    }
+
+    /// Drive an immediately-ready CPU `strassen::author` future or `Pending` handle to completion in tests.
+    pub(super) fn block_on_ready<F: std::future::IntoFuture>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut.into_future());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("expected CPU strassen future to resolve synchronously"),
+        }
     }
 
     /// Tensors one network reads, recorded without a checkpoint.
@@ -163,10 +186,10 @@ mod tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        // cuDNN's convolution keeps a second copy of input and result.
+        // cuDNN's convolution keeps a second copy of its result.
         let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &budget, |node, _| {
             let bytes = |v| graph.value_desc(v).unwrap().byte_len().unwrap();
-            Ok(if matches!(node.op, OpKind::Conv2d { .. }) { bytes(node.inputs[0]) + bytes(node.outputs[0]) } else { 0 })
+            Ok(if matches!(node.op, OpKind::Conv2d { .. }) { bytes(node.outputs[0]) } else { 0 })
         })
         .unwrap();
         let plan = ladder.primary().unwrap();

@@ -1,10 +1,10 @@
 //! Built-in model specification for `_/qwen-image-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
-    QUANTIZE_SOURCE_SLOTS, QuantizeInput, RATIO_16_EXTRA_JSON, weights_output,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, RATIO_16_EXTRA_JSON,
+    quantize_entrypoint, weights_output,
 };
 
 const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}";
@@ -202,28 +202,12 @@ const IMAGE_SLOTS: &[SlotSpec] = &[
     EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT_WITH_FUN_ACC, TEXT_ENCODER_SLOT,
     turbo_lora_slot(false, Some("request.turbo")), VAE_SLOT,
 ];
-const QUANTIZE_SLOTS: &[SlotSpec] = &[
-    QUANTIZE_SOURCE_SLOTS[0],
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: false,
-        class: Some("QwenImage21Model"),
-        components: &["text_encoder", "transformer"],
-        component_use: &[("denoise", &["transformer"]), ("encode", &["text_encoder"])],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
 const UPSCALE_SLOTS: &[SlotSpec] = &[
     MODEL_SLOT_WITH_FUN_ACC, RESTORE_LORA_SLOT, TEXT_ENCODER_SLOT, turbo_lora_slot(true, None), VAE_SLOT,
 ];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
     weights_output("int8"),
-    weights_output("svdq-nvfp4"),
     weights_output("w4a8"),
 ];
 
@@ -249,15 +233,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_router_priority(90)
         .with_result_json(IMAGE_RESULT_JSON)
         .with_estimate(EstimateSpec { size: &[("megapixels", "double(request.megapixels)"), ("steps", "request.turbo ? 4.0 : 40.0")], ms: "measured(machine, \"generate\").warm_ms * (0.966 * pow(size.megapixels / measured(machine, \"generate\").request.megapixels, 1.19) * size.steps / 40.0 + 0.034)" }),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_export("quantize_calibrated")
-        .with_memoize(false, &[])
-        .with_concurrency(cozy_plugin_spec::ConcurrencyMode::Exclusive)
-        .with_ephemeral_outputs(true)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
         .with_module("qwen_image_2")
@@ -272,7 +248,8 @@ const QWEN2_RECIPE_INCLUDE: &[&str] = &[
     "transformer.transformer_blocks.*.attn.to_[qkv].weight",
     "transformer.transformer_blocks.*.attn.to_out.0.weight",
     "transformer.transformer_blocks.*.img_mlp.*.weight",
-    "text_encoder.blk.*.attn_[qkvo]*.weight",
+    "text_encoder.blk.*.attn_[qkv].weight",
+    "text_encoder.blk.*.attn_output.weight",
     "text_encoder.blk.*.ffn_[gud]*.weight",
 ];
 
@@ -281,7 +258,6 @@ const fn qwen2_recipe(
     lane: &'static str,
     export: &'static str,
     fingerprint: &'static str,
-    calibrate: Option<&'static str>,
     encodings: &'static [(&'static str, &'static str)],
 ) -> RecipeSpec {
     RecipeSpec {
@@ -289,7 +265,7 @@ const fn qwen2_recipe(
         lane,
         export,
         fingerprint,
-        calibrate,
+        calibrate: None,
         model_class: "QwenImage21Model",
         component_use: &[("denoise", &["transformer"]), ("encode", &["text_encoder"])],
         plan: QuantizePlanSpec {
@@ -308,18 +284,13 @@ const fn qwen2_recipe(
 const RECIPES: &[RecipeSpec] = &[
     qwen2_recipe(
         "int8", "int8", "INT8",
-        "sha256:d589f0eec53010fbf2be21dc31482a181c04386d203aeeb5f4fef314e589b0d4",
-        None, &[("text_encoder.*", "ggml.q8_0")],
-    ),
-    qwen2_recipe(
-        "svdq_nvfp4", "svdq-nvfp4", "SVDQ_NVFP4",
-        "", Some("qwen_image_2.quantize:calibrate"),
-        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "svdq.nvfp4")],
+        "sha256:1a0dc761464469a6bf243a565121e37a759e40f5d8563cc50c6f6b7eda2fca7f",
+        &[("text_encoder.*", "ggml.q8_0")],
     ),
     qwen2_recipe(
         "w4a8", "w4a8", "W4A8",
-        "sha256:a7cd0d09bc38560b3c7d8dfc53ccb8fc7f3eeb5657b67145dd646d62aa69f62c",
-        None, &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "w4a8.convrot")],
+        "sha256:a4d45eb5141e28ef79a47065a573b3fa6110b9e0f969d634bfb2e8bd6eaab5c9",
+        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "w4a8.convrot")],
     ),
 ];
 
@@ -341,16 +312,16 @@ pub const SPEC: ModelSpec = ModelSpec {
     entrypoints: ENTRYPOINTS,
     slots: GENERATE_SLOTS,
     parallel_degrees: &[1],
-    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 4.0, default_mp: 4.0 }),
+    canvas: Some(CanvasPolicy { grid: 32, min_side: 64, max_side: 8192, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
-        dialect: "natural",
+        form: Some(PromptForm::Words),
         edit_first: true,
         capabilities: &["t2i", "edit", "ref", "typography"],
         styles: &["realistic", "illustration", "typography", "editorial"],
         supports_negative: false,
         recommended: Some(RecommendedDefaultsSpec {
             cfg: None,
-            steps: Some(28),
+            steps: Some(40),
             megapixels: Some(4.0),
             aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
         }),
@@ -360,9 +331,8 @@ pub const SPEC: ModelSpec = ModelSpec {
             target: "qwen3.5/ask",
             t2i_slots: &["expander_t2i"],
             i2i_slots: &["expander_i2i"],
-            // Empty `system` instructs the LLM runtime to load each enhancer checkpoint's own
-            // embedded `system_prompt.txt` verbatim (cl-1432 / QP-4), passing the user's draft
-            // unmodified without Cozy-injected addenda (Owner decision, 2026-12-23).
+            // Empty `system`: the runtime reads each enhancer checkpoint's own `system_prompt.txt` word for word (cl-1432), and the
+            // user's draft goes as it is.
             system_t2i: NativeSystemPrompt::Static(""),
             system_i2i: NativeSystemPrompt::Static(""),
             user_t2i: NativeUserFormat::PlainDraft,

@@ -5,7 +5,7 @@ use api::{calcifer::{MachineKind, MachineState, On}, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Value, json};
 
-use super::{Placed, Project, Said, Walk, apply, folder::{self, File, Files, Version}, migrate_tests::build_test_api, plain_tests::deep, vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault}};
+use super::{Placed, Project, Said, Walk, apply, folder::{self, File, Files, Version}, migrate_tests::build_test_api, plain_tests::{self, deep}, vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault}};
 use crate::{api::{Api, follow_tests::accept_run}, outputs::saved_marks, placement, store::{Endpoint, MachineRow, RunFilter, RunJournal as _, Trust}};
 
 const MIB: u64 = 1 << 20;
@@ -20,15 +20,15 @@ pub(super) fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project
     let api = build_test_api(root);
     let vault = open_test_vault(&api, root, "room", "a passphrase");
     let project = api.projects.open(&api, &vault.root).unwrap();
-    let key = api.machines.hubs.home().owner_key();
-    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
-    std::fs::write(&key, v1::capability::MlDsa65Keypair::from_seed(&[77; 32]).unwrap().to_pkcs8_pem().unwrap().as_bytes()).unwrap();
     rental(&api, "rental", 1, Some(room));
     (api, project, vault)
 }
 
 /// A ready rental called `name`, the `n`th, with `room` for a run's files. None: it's still starting, and says nothing of what it can take.
-fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
+pub(crate) fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
+    let key = api.machines.hubs.home().owner_key();
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, v1::capability::MlDsa65Keypair::from_seed(&[77; 32]).unwrap().to_pkcs8_pem().unwrap().as_bytes()).unwrap();
     let endpoint = Endpoint { worker_id: api::ids::Digest::from_bytes([n; 32]).to_string(), address: "127.0.0.1:9".into(), addresses: vec![], pin: [n; 32] };
     api.calcifer.maintenance_store().put_machine(&MachineRow {
         name: name.into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: Some(endpoint),
@@ -51,7 +51,7 @@ fn sized(path: &std::path::Path, length: u64) {
 }
 
 /// The project's file `hex`, of `length`, on this computer or not, as a version of `name`: its digest.
-fn made(project: &Project, name: &str, kind: &str, hex: &str, length: u64, here: bool) -> String {
+pub(super) fn made(project: &Project, name: &str, kind: &str, hex: &str, length: u64, here: bool) -> String {
     let ending = if kind == "image" { "png" } else { "mp4" };
     let (sha, path) = (format!("sha256:{hex}"), format!("{}/{hex}.{ending}", folder::FILES));
     if here {
@@ -198,6 +198,54 @@ fn a_waiting_render_goes_to_the_machines_named_now() {
     });
 }
 
+/// A machine that refuses a render as its disk has no room for the models, though its quote had counted less, leaves it waiting, not failed:
+/// for as much room as that machine says it takes. It's sent again once there is (cl-1762).
+#[test]
+fn a_render_its_machine_has_no_disk_room_for_waits_for_it() {
+    deep(async {
+        const GIB: u64 = 1 << 30;
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 1 << 50);
+        let free = |free: u64| {
+            let mut frame = api.machines.frame("rental").unwrap();
+            frame.node.worker_id = "rental's".into();
+            frame.disk = Some(v1::Disk { total_bytes: 500 * GIB, free_bytes: free * GIB, reserve_bytes: 50 * GIB, ..Default::default() });
+            api.machines.stream_test_frame("rental", frame);
+            api.calcifer.machine_changed();
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(300), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        free(75);
+        let nodes = json!({"nodes": {"shot": {TOOL: {"prompt": "A boat leaves."}, "rewriter": "off"}}});
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        let ask = serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap();
+        super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let sent = || project.folder.walk_now().unwrap().pending.values().map(|pending| pending.run).find(|run| *run > 0);
+        until("it's sent", &|| sent().is_some()).await;
+
+        let (first, store) = (sent().unwrap(), api.projects.store(&api, &project.id).await.unwrap());
+        let run = store.run_by_number(first).unwrap().unwrap();
+        store.place(run.id.as_str(), "rental").unwrap();
+        store.mark_sent(run.id.as_str(), "rental").unwrap();
+        store.accept(run.id.as_str(), "rental", &v1::RunState { id: run.id.to_string(), number: run.number, state: "preparing".into(), ..Default::default() }).unwrap();
+        let reason = v1::Reason { code: "machine_disk_full".into(), message: "The models for this take 28GB.".into(), needs_bytes: 26 * GIB, ..Default::default() };
+        let refused = v1::Outcome { status: "failed".into(), reason: Some(reason), ..Default::default() };
+        api.calcifer.publish(&run.id, store.settle(run.id.as_str(), &refused, 1).unwrap());
+
+        let short = || project.walker.lock().unwrap().unable.values().next().map(|held| held.offer.short_bytes);
+        until("it waits for the room", &|| short() == Some(GIB)).await;
+        assert!(sent().is_none() && project.jobs.board().ended.is_none());
+        assert!(project.folder.lock().unwrap().asset("shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
+        free(76);
+        until("it's sent again", &|| sent().is_some_and(|run| run != first)).await;
+        api.down().await.unwrap();
+    });
+}
+
 /// Asked for again on a machine that's still starting, or on any, a waiting render goes there as a new one would (cl-1676): what
 /// held it back on the first machine no longer does.
 #[test]
@@ -233,10 +281,77 @@ fn a_waiting_render_goes_where_nothing_is_known_of_the_machine() {
     });
 }
 
-/// With 64 waiting ahead of it, one that turns out to need more isn't planned again: it's sent, for its machine to refuse, and doesn't get
-/// its turn again and again.
+/// Of more boxes than one plan looks at, rendered at once, each has its quote before it's sent (cl-1791): where none has room they all wait,
+/// and with room they all go.
 #[test]
-fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
+fn every_one_of_many_boxes_is_planned() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 1000 * MIB);
+        let names: Vec<String> = (0..80).map(|n| format!("shot{n}")).collect();
+        let nodes: serde_json::Map<String, Value> = names.iter().map(|name| (name.clone(), json!({TOOL: {"prompt": "A lit street."}, "rewriter": "off"}))).collect();
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        let ask = serde_json::from_value(json!({"names": names, "on": ["rental"]})).unwrap();
+        super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let sent = || project.folder.walk_now().unwrap().pending.values().filter(|pending| pending.run > 0).count();
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(300), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        until("all wait", &|| {
+            assert_eq!(sent(), 0, "sent where nothing has room for it");
+            project.walker.lock().unwrap().unable.len() == names.len()
+        }).await;
+        rental(&api, "rental", 1, Some(4096 * MIB));
+        api.calcifer.machine_changed();
+        until("all are sent", &|| sent() == names.len()).await;
+        assert_eq!(project.walker.lock().unwrap().quotables.len(), names.len());
+        api.down().await.unwrap();
+    });
+}
+
+/// More boxes than one plan looks at wait for two busy machines: a box for a third, free one goes at once, and a question for the busy ones
+/// has its place before them (cl-1791).
+#[test]
+fn many_boxes_for_busy_machines_hold_up_no_others() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        for (n, name) in [(1, "one"), (2, "two"), (3, "free")] {
+            rental(&api, name, n, Some(4096 * MIB));
+            let mut frame = api.machines.frame(name).unwrap();
+            let runs = v1::Queued { run: "video".into(), function: "org/video/generate".into(), widths: vec![1], running: true, width: 1, gpu_at_unix_ms: 1_000, ..Default::default() };
+            frame.queue = Some(if name == "free" { vec![] } else { vec![runs] });
+            api.machines.stream_test_frame(name, frame);
+        }
+        let mut names: Vec<String> = (0..80).map(|n| format!("shot{n}")).collect();
+        let mut nodes: serde_json::Map<String, Value> = names.iter().map(|name| (name.clone(), json!({TOOL: {"prompt": "A lit street."}, "rewriter": "off"}))).collect();
+        nodes.insert("talk".into(), json!({"qwen4/write": {}}));
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        let render = async |ask: Value| super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0)).takes;
+        let sent = || project.folder.walk_now().unwrap().pending.values().filter(|pending| pending.run > 0).map(|pending| pending.asset.clone()).collect::<Vec<_>>();
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        let last = names.pop().unwrap();
+        render(json!({"names": names, "on": ["one", "two"]})).await;
+        until("64 have a place", &|| project.walker.lock().unwrap().placed.len() == 64).await;
+        let asked = render(json!({"names": ["talk"], "on": ["one", "two"], "question": "What's a lit street?"})).await;
+        until("the question has its place", &|| project.walker.lock().unwrap().placed.contains_key(&asked[0]) || sent().contains(&"talk".to_owned())).await;
+        render(json!({"names": [last], "on": ["free"]})).await;
+        until("the box for the free machine goes", &|| sent().contains(&last)).await;
+        assert!(!sent().iter().any(|name| names.contains(name)), "{:?}", sent());
+        api.down().await.unwrap();
+    });
+}
+
+/// With 64 waiting ahead of it, one that turns out to need more waits like them, and doesn't get its turn again and again.
+#[test]
+fn a_render_behind_many_that_wait_has_its_turn_once_more() {
     deep(async {
         let _serial = VAULT_TEST_SERIAL.lock().await;
         let root = tempfile::tempdir().unwrap();
@@ -269,15 +384,15 @@ fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
         until("the last is rewritten", &|| rewrites().len() == 2).await;
         let mut asked = rewrites();
         asked.sort_by_key(|run| run.number);
-        for (run, done) in asked.iter().zip([&(|| waiting(64)) as &(dyn Fn() -> bool + Sync), &|| sent() == ["last"]]) {
+        for (run, done) in asked.iter().zip([64, 65]) {
             let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
             store.place(run.id.as_str(), "rental").unwrap();
             store.mark_sent(run.id.as_str(), "rental").unwrap();
             store.accept(run.id.as_str(), "rental", &running).unwrap();
             api.calcifer.ended_here(&run.id, Ok(json!({"prompt": format!("The rewriter's words, {}.", run.number)})));
-            until("a rewritten one is held or sent", done).await;
+            until("a rewritten one waits", &|| waiting(done)).await;
         }
-        assert_eq!(rewrites().len(), 2, "each is rewritten once, whatever turns it has");
+        assert!(rewrites().len() == 2 && sent().is_empty(), "each is rewritten once, whatever turns it has");
         api.down().await.unwrap();
     });
 }

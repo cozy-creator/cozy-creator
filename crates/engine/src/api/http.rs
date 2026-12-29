@@ -890,6 +890,7 @@ async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
                 None => refused,
             });
         }
+        runs.service.let_go_of(&model);
         let result = runs.service.engine.store.remove_cached_model(&model)
             .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
         if result.removed {
@@ -964,11 +965,7 @@ async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
     let actor = caller.actor;
     let carried = std::mem::take(&mut batch.objects);
     let accepted = m.call(move |runs| {
-        // What the batch carries is written first, as its PUT would write it: its runs read it (cl-1172).
-        for object in carried {
-            runs.objects.carried(&actor_id(actor), &object.digest, &object.data)?;
-        }
-        runs.accept(actor, batch.runs)
+        runs.accept_carrying(actor, carried, batch.runs)
     }).await?;
     drop(admitted);
     let runs: Vec<v1::Admitted> = (accepted.into_iter())
@@ -1111,7 +1108,7 @@ async fn cancel(State(m): State<Machine>, Path(id): Path<String>, headers: Heade
 }
 
 /// `DELETE /v1/runs/{id}/artifacts`: immediately unlinks all output/input blobs, results, staging,
-/// scratch, in-memory triage, and journal rows for terminal run `id` owned by the caller.
+/// scratch, in-memory triage, and journal rows for terminal run `id` owned by the caller, and what's held of it for reuse.
 async fn delete_run_artifacts(
     State(m): State<Machine>,
     Path(id): Path<String>,
@@ -1122,7 +1119,7 @@ async fn delete_run_artifacts(
     m.require_scope_unlocked(&headers, &caller)?;
     run_id(&id)?;
     let actor = caller.actor;
-    m.call(move |runs| runs.purge_artifacts(actor, &id)).await?;
+    m.call(move |runs| runs.purge_artifacts(actor, &id, true)).await?;
     crate::activity::status_changed();
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -2112,6 +2109,16 @@ mod tests {
         keys: crate::api::auth::Keys,
         encrypt_objects: api::config::EncryptObjects,
     ) -> (Router, Arc<Runs>) {
+        let (identity, runs) = test_machine(dir, worker_id, keys, encrypt_objects);
+        (router(Arc::new(identity), Arc::clone(&runs)), runs)
+    }
+
+    fn test_machine(
+        dir: &std::path::Path,
+        worker_id: &str,
+        keys: crate::api::auth::Keys,
+        encrypt_objects: api::config::EncryptObjects,
+    ) -> (MachineIdentity, Arc<Runs>) {
         let root = dir.join("root");
         let engine = root.join("var/lib/cozy/engine");
         let generations = engine.join("generations");
@@ -2157,7 +2164,7 @@ mod tests {
             boot_id: "boot-http-test-1".into(),
             keys,
         };
-        let identity = Arc::new(crate::api::MachineIdentity {
+        let identity = MachineIdentity {
             authority,
             cert_pem: String::new(),
             key_pem: String::new(),
@@ -2186,7 +2193,7 @@ mod tests {
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             vault_store: None,
             remote_pair_listener: None,
-        });
+        };
         let runs = Arc::new(Runs {
             service,
             objects,
@@ -2197,7 +2204,23 @@ mod tests {
             wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
-        (router(identity, Arc::clone(&runs)), runs)
+        (identity, runs)
+    }
+
+    /// th-482: a rental that can't open its GPUs keeps its readiness facts to itself, so that no Hub calls it ready and charges for it.
+    #[test]
+    fn a_broken_rental_is_never_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut machine, _runs) =
+            test_machine(dir.path(), "worker", crate::api::auth::Keys::fixed(vec![]), api::config::EncryptObjects::Off);
+        machine.readiness.seal(br#"{"pod_boot_id":"b"}"#.to_vec()).unwrap();
+        let ready = |machine: &MachineIdentity| !crate::api::machine_status::identity_frame(machine).receipt.is_empty();
+        machine.authority.rental = true;
+        assert!(ready(&machine));
+        machine.broken = Some(v1::Broken { code: "gpus_unusable".into(), message: "its GPUs can't be opened".into() });
+        assert!(!ready(&machine));
+        machine.authority.rental = false;
+        assert!(ready(&machine), "this computer's machine has no Hub to accept it");
     }
 
     fn machine_cap(key: &api::machine::capability::MlDsa65Keypair, worker_id: &str) -> String {
@@ -2627,8 +2650,13 @@ mod tests {
         states(["going", "going"]).await;
         let engine = &runs.service.engine;
         let number = record(&ids[0]).unwrap().id;
+        let preparing = || crate::sealed_vault::within_scope(SCOPE.into(), || engine.is_preparing(&number));
+        // Its record comes before its thread, which would take the place of `ending` below.
+        while !preparing() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         crate::sealed_vault::within_scope(SCOPE.into(), || runs.cancel(signer, &ids[0])).unwrap();
-        while crate::sealed_vault::within_scope(SCOPE.into(), || engine.is_preparing(&number)) {
+        while preparing() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let ending = crate::sealed_vault::within_scope(SCOPE.into(), || engine.stoppable(&number));

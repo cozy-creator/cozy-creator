@@ -399,7 +399,7 @@ async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>, touched: &Mutex<Touc
         return Some(vec![]);
     }
     // What each box's render would send, which its function's needs rules read (cl-1103).
-    let Some(asking) = Asking::of(&project.folder) else {
+    let Some(asking) = Asking::of(api, &project.folder) else {
         unguessed(&folder, "", "its boxes can't be read");
         return Some(vec![]);
     };
@@ -601,7 +601,14 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     // Once a box's function is guessed, what any edit of it reads of the Hub is read behind it.
     if READ_AHEAD.lock().expect("read-ahead lock").insert((hub.to_owned(), package.name.clone(), package.release.clone(), renderer.function.clone())) {
         let (api, hub, package, function, made) = (api.clone(), hub.to_owned(), package.clone(), renderer.function.clone(), made.clone());
-        tokio::spawn(async move { super::fit::read_ahead(&api, &hub, &package, &function, &made).await });
+        tokio::spawn(async move {
+            super::fit::read_ahead(&api, &hub, &package, &function, &made).await;
+            // And of its prompt's rewriter, whose quote reads another model than the box's.
+            let rewriter = Host::new(&api).foreseen(&hub, "prompt-enhancer/enhance", std::path::Path::new(""), &[]).await;
+            if let Ok(rewriter) = rewriter {
+                super::fit::read_ahead(&api, &hub, &rewriter, "enhance", &Map::new()).await;
+            }
+        });
     }
     let seed = project.draft_seed(name);
     // What it was made of, kept with it: a round in which that holds keeps it (`kept`).
@@ -617,7 +624,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     lock(&MADE).insert((dir.to_string_lossy().into_owned(), name.to_owned()), made_of);
     let mut spec = super::predicted(&renderer, made, request, seed, source)?;
     // Its LoRAs at the strengths its render's record gives them (cl-1281: 44394166400's styled differed in `models`, so wasn't adopted).
-    let _ = crate::hub::models::recommended(&api.machines.hubs, hub, &mut spec.models).await;
+    let _ = crate::hub::models::recommended(&api.machines, hub, &mut [&mut spec.models]).await;
     // Its files as its run lists them (cl-1123), for every project, an encrypted one's too: the item is its render's request to the byte.
     // They go to its machine behind the item, its plan reading none of them (44065133454: a first write held the edit's guess 1.4 s),
     // and behind every run's carry, by a run's link and through a run's check, an encrypted project's only to one of this account's own
@@ -628,8 +635,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     let encrypted = crate::private_io::of_path(dir)?.is_some_and(|scope| !scope.storage.ordinary);
     let files = (staged.into_iter())
         .map(|input| crate::AheadFile {
-            project: project.id().to_owned(),
-            root: project.folder_root().to_owned(),
+            project: project.located(),
             folder: dir.to_string_lossy().into_owned(),
             boxes: vec![name.to_owned()],
             encrypted,

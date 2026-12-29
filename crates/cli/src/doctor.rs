@@ -218,6 +218,7 @@ async fn calcifer(ctx: &Context) -> Vec<Check> {
                 (true, format!("it ran cozy {old}, not the installed cozy"))
             } else {
                 checks.push(Check::ok("calcifer", running(&holder)));
+                checks.extend(memory(platform::contain::may_swap(holder.pid)));
                 return checks;
             }
         }
@@ -284,11 +285,15 @@ fn captive(client: &Client, checks: &mut Vec<Check>, ended: Option<&Birth>) -> O
 fn disk(name: &str, status: &api::calcifer::MachineStatus) -> Check {
     let room = output::bytes(status.disk_room_bytes);
     let whose = if name == "local" { "this computer".to_owned() } else { name.to_owned() };
+    let leaves = match status.disk_leaves_bytes {
+        0 => String::new(),
+        leaves => format!(" (Cozy leaves {} GB free)", leaves / 1_000_000_000),
+    };
     match status.disk_needs_bytes {
-        0 => Check::ok("disk", format!("{room} of room for models on {whose}")),
+        0 => Check::ok("disk", format!("{room} of room for models on {whose}{leaves}")),
         needs => Check::bad(
             "disk",
-            format!("{room} of room for models on {whose}, and its usual models need {}: free up disk space, or render on a new rental", output::bytes(needs)),
+            format!("{room} of room for models on {whose}{leaves}, and its usual models need {}: free up disk space, or render on a new rental", output::bytes(needs)),
         ),
     }
 }
@@ -406,6 +411,16 @@ fn end(pid: u32) -> Result<(), String> {
         }
         None => Ok(()),
     }
+}
+
+/// What the system does for cozy's memory. Nothing here is to be repaired.
+fn memory(may_swap: Option<bool>) -> Option<Check> {
+    let alone = "where RAM and swap are used up, only the run that needs them ends";
+    cfg!(target_os = "linux").then(|| Check::ok("memory", match may_swap {
+        Some(false) => format!("{alone}; cozy's processes stay out of swap"),
+        Some(true) => format!("{alone}; while an encrypted project is open, cozy's processes stay out of swap"),
+        None => "cozy can't keep its processes out of swap on this system".into(),
+    }))
 }
 
 fn running(h: &Holder) -> String {

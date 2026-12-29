@@ -29,7 +29,7 @@ const settled = () => new Promise((done) => setImmediate(done))
 /** A page on card `hero`, which has a take, over a Calcifer that keeps drafts as the real one does and `refuses` what it's told to: `turn` answers the next write owed, and what's read again for it. */
 const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } }) => {
   const queue = []
-  const outbox = { add: (action) => queue.push(action) }
+  const outbox = { add: (action) => queue.push(action), giveUp: () => false }
   const answer = () => ({ rev: ++calcifer.rev, takes: [...calcifer.takes].sort((a, b) => b.number - a.number) })
   const client = {
     putDraft: async (_, name, id, body) => {
@@ -46,7 +46,7 @@ const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } })
     },
   }
   const store = new CanvasStore(client, outbox, "p")
-  const asset = () => ({ name: "hero", kind: "image", tool: calcifer.tool ?? "a/paint", etag: "0", versions: 1, prefixes: [{ number: 1 }], takes: [], making: [], fields: { ...calcifer.fields } })
+  const asset = () => ({ name: "hero", kind: "image", tool: calcifer.tool ?? "a/paint", etag: "0", versions: 1, last_number: 1, prefixes: [{ number: 1 }], takes: [], making: [], fields: { ...calcifer.fields } })
   store.commitRecord({ id: ID, localName: "hero", serverName: "hero", asset: asset(), serverAsset: asset(), overlay: { kind: "idle" }, pose: { kind: "synced", card: { x: 0, y: 0 } }, render: { kind: "quiet", takes: [], suppressedTakes: new Set() }, ui: { hereWords: true } })
   store.hearDrafts(ID, answer())
   const turn = async () => {
@@ -64,7 +64,7 @@ const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } })
     asked = false
     const prev = store.getById(ID)
     store.commitRecord({ ...prev, asset: asset(), serverAsset: asset(), overlay: { kind: "idle" } })
-    store.applyReconciledAsset(ID, prev, asset(), false, false, { seqAt: () => 1, queued: new Set(), noRoom: new Map(), noMachine: new Map(), warnings: new Map() })
+    store.applyReconciledAsset(ID, prev, asset(), false, false, { seqAt: () => 1, queued: new Set(), noRoom: new Map(), noMachine: new Map(), asks: new Map(), rewriting: new Set(), fetching: new Map(), warnings: new Map() })
   }
   return { store, calcifer, client, answer, queue, turn, reread, all: async () => { while (await turn()); } }
 }
@@ -239,4 +239,155 @@ it("a draft from the browser keeps its words when the box says something else by
   await all()
   assert.equal(localStorage.kept.size, 0)
   assert.deepEqual(await opened(calcifer), ["d a/paint typed here", "new* a/paint from elsewhere"])
+})
+
+it("preserves draft creation order across discards, renders, and Calcifer reload without forcing drafts to the top (cl-1854)", async () => {
+  const { projectNodeTakes } = await vite.ssrLoadModule("/src/canvas/takeOrder.ts")
+  const now = Date.now()
+  const base = {
+    rev: 1,
+    takes: [
+      { id: "d1", number: 1, at_ms: now - 4000, active: false, tool: "a/paint", fields: { prompt: "draft one" } },
+      { id: "d2", number: 2, at_ms: now - 2000, active: true, tool: "a/paint", fields: { prompt: "draft two" } },
+    ],
+    fields: { prompt: "draft two" },
+  }
+  const { store, calcifer, client, all } = await page(base)
+  const versionInputs = [
+    { number: 1, made_by: "a/paint", fields: { prompt: "from take one" } },
+    { number: 2, made_by: "a/paint", fields: { prompt: "from take two" } },
+  ]
+  client.asset = async () => ({ versions: versionInputs })
+  // Simulate Calcifer's `ORDER BY at_ms DESC, number DESC` and real rendered takes with `created_at_ms`.
+  const prefixes = [
+    { number: 1, id: "take-1", prefix: "aaa", created_at_ms: now - 3000 },
+    { number: 2, id: "take-2", prefix: "bbb", created_at_ms: now - 1000 },
+  ]
+  const applyPrefixes = (targetStore, list) => {
+    const rec = targetStore.getById(ID)
+    const asset = { ...rec.asset, versions: list.length, last_number: list.length, prefixes: list }
+    targetStore.commitRecord({ ...rec, asset, serverAsset: asset })
+  }
+  applyPrefixes(store, [prefixes[0]])
+  // Discard Draft 2 and create Draft 3 — Draft 3 must clone top-most Take 1 and not inflate above Take 2.
+  store.discardDraftTake("hero", "d2")
+  await all()
+  assert.equal(store.draftStateOf("hero").nextNumber, 2)
+  const d3 = await store.newDraftTake("hero")
+  assert.equal(d3.number, 2)
+  assert.equal(d3.fields.prompt, "from take one")
+  // Place Take 2 chronologically after Draft 3 and verify order stays `[v2, d3, v1, d1]`.
+  prefixes[1].created_at_ms = d3.createdAt + 500
+  applyPrefixes(store, prefixes)
+  const railOf = (targetStore) =>
+    projectNodeTakes(targetStore.getById(ID), targetStore.draftTakesOf("hero")).items.map((item) =>
+      item.kind === "draft" ? `draft:${item.draft.id}` : `v${item.number}`,
+    )
+  assert.deepEqual(railOf(store), ["v2", `draft:${d3.id}`, "v1", "draft:d1"])
+  await all()
+
+  // Simulate full page reload from Calcifer (`ORDER BY at_ms DESC, number DESC`): order is identical.
+  const reloaded = await page({
+    rev: calcifer.rev,
+    takes: [...calcifer.takes].sort((a, b) => (b.at_ms - a.at_ms) || (b.number - a.number)),
+    fields: { ...calcifer.fields },
+  })
+  applyPrefixes(reloaded.store, prefixes)
+  assert.deepEqual(railOf(reloaded.store), ["v2", `draft:${d3.id}`, "v1", "draft:d1"])
+})
+
+/** `hero`, on whose newest draft b another take is asked for: its id, and the box read again with that take on its way or not, and with these takes there. */
+const rendered = async (calcifer) => {
+  const it = await page(calcifer)
+  const { store, queue, client } = it
+  store.ports = { ...store.ports, machines: () => ["local"], focusFit() {} }
+  client.render = async () => ({ seq: 1 })
+  client.cancelTakes = async () => ({})
+  store.inPlace = { name: "hero" }
+  store.selectDraftTake("hero", "b"); await it.all()
+  store.render("hero", {})
+  const take = queue.length && store.getById(ID).render.takes[0].id
+  const read = (going, prefixes = []) => {
+    const prev = store.getById(ID)
+    const asset = { ...prev.serverAsset, prefixes: [{ number: 1 }, ...prefixes], takes: going ? [{ id: take, queued: false }] : [], fields: { ...it.calcifer.fields } }
+    store.applyReconciledAsset(ID, prev, asset, true, false, { seqAt: () => 9, queued: new Set(), noRoom: new Map(), noMachine: new Map(), asks: new Map(), rewriting: new Set(), fetching: new Map(), warnings: new Map() })
+  }
+  return { ...it, take, read }
+}
+
+it("a draft sent to render is there again, open, if its take is canceled, and is gone once it's there", async () => {
+  for (const way of ["canceled here", "canceled elsewhere", "landed", "failed"]) {
+    const { store, calcifer, take, read, all } = await rendered(two())
+    await all()
+    calcifer.fields.enhanced = { "a/paint": { prompt: "two, rewritten" } }
+    read(true); await all()
+    assert.deepEqual(words(store), [["a", "one"]], `${way}: on its way, it's no draft`)
+    assert.equal(calcifer.takes.find(({ id }) => id === take)?.fields.prompt, "two", `${way}: its words are kept`)
+    if (way === "canceled here") store.cancelTake("hero", { id: take })
+    else read(false, way === "landed" ? [{ number: 3, id: take }] : way === "failed" ? [{ number: 3, id: take, failure: { kind: "unavailable", code: "x", message: "x" } }] : [])
+    await all()
+    const back = way.startsWith("canceled")
+    assert.deepEqual(words(store), [...(back ? [[take, "two"]] : []), ["a", "one"]], way)
+    assert.deepEqual(calcifer.takes.map(({ id }) => id).sort(), ["a", ...(back ? [take] : [])].sort(), way)
+    assert.equal(store.isEditingDraft("hero"), back, way)
+    if (back) assert.equal(store.activeDraftIdOf("hero"), take, way)
+  }
+})
+
+it("a canceled take's words come back beside what was opened since, and in a page opened since", async () => {
+  const { store, calcifer, take, read, all } = await rendered(two())
+  await all(); read(true)
+  const rewritten = structuredClone({ ...calcifer, fields: { ...calcifer.fields, enhanced: { "a/paint": { prompt: "two, rewritten" } } } })
+  assert.deepEqual(await opened(rewritten), ["a a/paint one", "new* a/paint two"], "opened on the box, it's the one draft of it")
+  store.selectDraftTake("hero", "a"); await all()
+  const later = await page(structuredClone(calcifer))
+  store.cancelTake("hero", { id: take }); await all()
+  assert.deepEqual(words(store), [[take, "two"], ["a", "one"]])
+  assert.equal(store.activeDraftIdOf("hero"), "a")
+  assert.equal(calcifer.fields.prompt, "one")
+  assert.deepEqual(words(later.store), [[take, "two"], ["a", "one"]])
+})
+
+it("a draft whose take was missed for a moment goes once that take is there", async () => {
+  const { store, calcifer, take, read, all } = await rendered(two())
+  await all(); read(true); read(false); await all()
+  assert.deepEqual(words(store), [[take, "two"], ["a", "one"]])
+  read(true); await all()
+  assert.deepEqual(words(store), [["a", "one"]])
+  read(false); read(false, [{ number: 3, id: take }]); await all()
+  assert.deepEqual(words(store), [["a", "one"]])
+  assert.deepEqual(calcifer.takes.map(({ id }) => id), ["a"])
+})
+
+it("a returned draft that was written on is a draft of its own, and stays though its take lands after all", async () => {
+  for (const other of [false, true]) {
+    const { store, calcifer, take, read, all } = await rendered(two())
+    await all(); read(true)
+    store.cancelTake("hero", { id: take }); await all()
+    const made = store.activeDraftOf("hero").createdAt
+    store.setDraft("hero", "prompt", "two, in red")
+    const own = store.activeDraftOf("hero")
+    assert.ok(own.id !== take && own.createdAt === made, "its editor stays the same one")
+    store.setDraft("hero", "prompt", "two, in red ink"); await all()
+    assert.equal(store.activeDraftIdOf("hero"), own.id)
+    if (other) { store.selectDraftTake("hero", "a"); await all() }
+    read(false, [{ number: 3, id: take }]); await all()
+    assert.deepEqual(words(store), [[own.id, "two, in red ink"], ["a", "one"]], `${other}`)
+    assert.deepEqual(calcifer.takes.map(({ id }) => id).sort(), ["a", own.id].sort(), `${other}`)
+  }
+})
+
+it("a returned draft stands where it was made, between an earlier and a later one, under a number of its own", async () => {
+  const { store, calcifer, take, read, all } = await rendered(two())
+  await all(); read(true)
+  const later = await store.newDraftTake("hero"); await all()
+  store.cancelTake("hero", { id: take }); await all()
+  const drafts = (from) => from.draftStateOf("hero").drafts.map(({ id, number }) => [id, number])
+  assert.deepEqual(drafts(store), [[later.id, 4], [take, 3], ["a", 2]])
+  assert.equal(store.activeDraftIdOf("hero"), later.id)
+  const { projectNodeTakes } = await vite.ssrLoadModule("/src/canvas/takeOrder.ts")
+  const rail = projectNodeTakes(store.getById(ID), store.draftTakesOf("hero")).items
+  assert.deepEqual(rail.filter(({ kind }) => kind === "draft").map(({ draft }) => draft.id), [later.id, take, "a"])
+  const { store: again } = await page(structuredClone(calcifer))
+  assert.deepEqual(drafts(again), [[later.id, 4], [take, 3], ["a", 2]])
 })

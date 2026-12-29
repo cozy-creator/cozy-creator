@@ -3,7 +3,7 @@
 //! land on their way in. Its boxes name a file only by a hex prefix of its hash (`Lock::matching`), so nothing in it names this computer.
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
@@ -26,8 +26,10 @@ use tracing::{info, warn};
 use tensorfs::err::{Code, Refusal};
 
 use super::{
+    copies::Copies,
     db::{self, CardRow, Extra, Stored},
     graph::name_key,
+    owed::{List, OnItsWay},
     written::Written,
 };
 
@@ -41,6 +43,9 @@ pub(super) const UNREAD: &str = "unread";
 const MACHINES: &str = "machines";
 /// Those of `MACHINES` that ended last, while no run has said so.
 const MACHINES_ENDED: &str = "machines_ended";
+/// `meta`'s key of the copies of what was deleted for good (`copies`): none, from a Cozy that left them, `gone`, or when the last file was deleted whose copies are owed.
+const COPIES: &str = "copies";
+const COPIES_GONE: &str = "gone";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
 const APPEARANCE: &str = "appearance";
 
@@ -263,6 +268,78 @@ pub(crate) type Files = BTreeMap<String, String>;
 /// A file's metadata, by its output name as in `Files`: what its function declared, or a person set (`orbit`).
 pub(crate) type Metadata = BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
+/// A shot's film has a number beyond this, so that its box's own takes count 1, 2, 3.
+pub(crate) const FILMS: u32 = 1_000_000;
+
+/// A take's or a film's number as a person sees it.
+pub(crate) fn shown(number: u32) -> u32 {
+    number.checked_sub(FILMS).filter(|film| *film > 0).unwrap_or(number)
+}
+
+/// A take that is the film of one shot of its box's timeline (cl-1845). The plan never names it: a shot plays the newest film made for what it says
+/// now, so no save, no new plan and no Undo takes one away.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OfShot {
+    /// The shot's id in the plan.
+    pub shot: String,
+    /// What it was made for, and what a person chose it for since, by `MadeFor::key`. Only ever added to.
+    #[serde(default)]
+    pub made_for: BTreeMap<String, MadeFor>,
+    /// The highest of a shot plays, then the highest id. Given as it's asked for or chosen.
+    #[serde(default)]
+    pub seq: u32,
+    /// The frames of the shot it was made for: a longer shot needs another film.
+    pub frames: u32,
+    /// How many of its frames are the shot's, from `offset` on.
+    pub holds: u32,
+    #[serde(default)]
+    pub offset: u32,
+    /// The frames its latents hold.
+    #[serde(default)]
+    pub carry: u32,
+    /// The take of its box that it was asked for with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked: String,
+}
+
+/// What a shot says, but for how long it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct MadeFor {
+    pub inputs: String,
+    /// What goes in at a time of its own: keyframes and sound. A film was made with those before its end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub along: Vec<Along>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Along {
+    pub frame: u32,
+    pub inputs: String,
+    /// Where it ends by itself, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u32>,
+}
+
+impl MadeFor {
+    pub(crate) fn key(&self) -> String {
+        super::format::digest(&serde_json::json!([self.inputs, self.along]))
+    }
+
+    /// Whether a film of `made` frames made for this is one for a shot of `frames` that says `now`.
+    fn suits(&self, made: u32, now: &MadeFor, frames: u32) -> bool {
+        let of = |along: &[Along]| -> Vec<(u32, String, Option<u32>)> {
+            along.iter().filter(|one| one.frame < frames).map(|one| (one.frame, one.inputs.clone(), one.until.filter(|until| *until < frames))).collect()
+        };
+        frames <= made && self.inputs == now.inputs && of(&self.along) == of(&now.along)
+    }
+}
+
+impl OfShot {
+    pub(crate) fn suits(&self, now: &MadeFor, frames: u32) -> bool {
+        self.made_for.values().any(|made| made.suits(self.frames, now, frames))
+    }
+}
+
 /// One result of a tool: its number, its files and the key it was made under.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Version {
@@ -276,6 +353,9 @@ pub(crate) struct Version {
     /// claim makes allocation independent of which subset a replica merged first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_number: Option<u32>,
+    /// When this version was asked or created, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     /// Its key, 16 hex digits: what made it, blind to names. Empty for one whose inputs can't be known.
     #[serde(default)]
     pub inputs: String,
@@ -292,6 +372,12 @@ pub(crate) struct Version {
     /// Segment boundaries reported by the run, independent of subsequent run history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seams: Option<Vec<u32>>,
+    /// Its segments and their words, if it was made in several goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<api::calcifer::goes::Shot>,
+    /// It's the film of a shot of its box's timeline, no take of the box itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of_shot: Option<OfShot>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -353,9 +439,10 @@ impl Version {
         self.turn.is_some() && (!self.is_failed() || self.files.contains_key(super::format::TEXT))
     }
 
-    /// Whether someone stopped it partway: its words end where they had got to.
+    /// Whether it ended partway: an answer someone stopped, whose words end where they had got to, or a shot that's shorter than it was
+    /// asked for.
     pub(crate) fn stopped(&self) -> bool {
-        self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
+        self.shot.as_ref().is_some_and(api::calcifer::goes::Shot::short) || self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
     }
 
     /// Whether it answers what was said before it, too.
@@ -450,6 +537,9 @@ pub(crate) struct Pending {
     /// Someone stopped it. Landing all the same, as it had ended by then, it does nothing its answer calls for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// The id of its box. What it makes is that box's, whatever that's called by then, and also if it was deleted. None: an older Cozy sent it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub box_id: String,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -471,6 +561,9 @@ pub(crate) struct Asset {
     /// Versions set aside: off the list, on record until `reclaim`, each number still given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<Version>,
+    /// The films of its timeline's shots, also of shots its plan no longer has. Kept with its versions, and on none of their lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub films: Vec<Version>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tried: Option<Tried>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -484,6 +577,37 @@ pub(crate) struct Asset {
     /// Media held for Undo by a composite box, independent of the source boxes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub held_media: BTreeSet<String>,
+    /// Its versions that this Cozy can't read, as a newer one wrote them (cl-1692): on no list, and with their box as the others are.
+    #[serde(skip)]
+    pub unread: Vec<Unread>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Unread {
+    pub id: String,
+    pub number: u32,
+    pub discarded: bool,
+    /// As it's stored.
+    pub record: String,
+    /// Every hash in it. Some may name no file of the project's, but one that does is in use.
+    pub hashes: Vec<String>,
+}
+
+/// Its row and its record in the document are written differently.
+impl PartialEq for Unread {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.id, self.number, self.discarded, &self.hashes) == (&other.id, other.number, other.discarded, &other.hashes)
+    }
+}
+
+impl Unread {
+    pub(super) fn of(id: String, number: u32, discarded: bool, record: String) -> Self {
+        const HASH: &str = "sha256:";
+        let mut hashes: Vec<String> = record.match_indices(HASH).filter_map(|(at, _)| record.get(at..at + HASH.len() + 64)).filter(|hash| valid_sha256(hash)).map(str::to_owned).collect();
+        hashes.sort();
+        hashes.dedup();
+        Self { id, number, discarded, record, hashes }
+    }
 }
 
 /// What stopped the last try at it, on `inputs`: kept until a version lands or it's tried again, so a reader who wasn't watching hears it too.
@@ -514,7 +638,8 @@ impl Asset {
         self.versions.iter().filter(|version| !version.is_failed())
     }
 
-    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from.
+    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from,
+    /// and a shot that ended early one only a person chooses.
     pub(crate) fn latest_succeeded(&self) -> Option<&Version> {
         self.succeeded_versions().rev().find(|version| !version.stopped())
     }
@@ -526,19 +651,44 @@ impl Asset {
 
     /// The highest number it gave, whether that take landed or not, or holds from another computer.
     pub(crate) fn last_number(&self) -> u32 {
-        self.on_record().map(|version| version.number).fold(self.numbered, u32::max)
+        self.numbers().filter(|number| *number <= FILMS).fold(self.numbered, u32::max)
     }
 
-    /// The answer a function gives the same `inputs` and `seed` every time, made already. `own` is the seed `inputs` themselves name, which a
-    /// version made with no other says nothing of. A chat's later turn has more than its inputs, and one someone stopped isn't the whole answer.
-    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
-        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
-        self.succeeded_versions().rev().filter(same).find(|version| !version.goes_on() && !version.stopped())
+    /// The highest number a film of a shot has.
+    pub(crate) fn last_film(&self) -> u32 {
+        self.numbers().fold(FILMS, u32::max)
     }
 
-    /// Its versions and those discarded.
+    fn numbers(&self) -> impl Iterator<Item = u32> {
+        self.on_record().map(|version| version.number).chain(self.unread.iter().map(|unread| unread.number))
+    }
+
+    /// The films of `shot`, the one that plays first of those that suit it.
+    pub(crate) fn films_of(&self, shot: &str) -> Vec<&Version> {
+        let key = name_key(shot);
+        let mut films: Vec<_> = self.films.iter().filter_map(|film| Some((film.of_shot.as_ref().filter(|of| name_key(&of.shot) == key)?, film))).collect();
+        films.sort_by(|(a, film), (b, other)| (b.seq, &other.id).cmp(&(a.seq, &film.id)));
+        films.into_iter().map(|(_, film)| film).collect()
+    }
+
+    /// Whether it has versions, of those this Cozy can't read too.
+    pub(crate) fn has_versions(&self) -> bool {
+        self.on_record().next().is_some() || !self.unread.is_empty()
+    }
+
+    /// Whether there's anything of it to bring back, or to purge.
+    pub(crate) fn holds(&self) -> bool {
+        self.files().next().is_some() || !self.unread.is_empty()
+    }
+
+    /// Its versions, those discarded and its shots' films.
     pub(crate) fn on_record(&self) -> impl Iterator<Item = &Version> {
-        self.versions.iter().chain(&self.discarded)
+        self.versions.iter().chain(&self.discarded).chain(&self.films)
+    }
+
+    /// Its versions and those discarded: what the box itself had made.
+    pub(crate) fn own_takes(&self) -> impl Iterator<Item = &Version> {
+        self.versions.iter().chain(self.discarded.iter().filter(|take| take.of_shot.is_none()))
     }
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
@@ -553,6 +703,7 @@ impl Asset {
 
     /// The words version `number` was made from: its own, else those of the latest before it that holds any.
     pub(crate) fn text_of(&self, number: u32) -> Option<&str> {
+        if number > FILMS { return None }
         self.on_record().filter(|version| version.number <= number && version.text.is_some()).max_by_key(|version| version.number)?.text.as_deref()
     }
 
@@ -583,6 +734,11 @@ impl Asset {
         if version.id.is_empty() {
             version.id = self.version(version.number).filter(|held| !held.id.is_empty()).map_or_else(super::new_key, |held| held.id.clone());
         }
+        if version.of_shot.is_some() {
+            self.films.retain(|held| held.number != version.number);
+            self.films.push(version);
+            return self.films.sort_by_key(|film| film.number);
+        }
         let mut texts = self.texts();
         texts.extend(version.text.take().map(|text| (version.number, text)));
         self.versions.retain(|held| held.number != version.number);
@@ -594,7 +750,9 @@ impl Asset {
     /// What's discarded gone for good but `read`, which a text names: what comes after it keeps its words.
     pub(crate) fn clear_discarded(&mut self, read: Option<&BTreeSet<u32>>) {
         let texts = self.texts();
-        self.discarded.retain(|version| read.is_some_and(|read| read.contains(&version.number)));
+        let named = |number: &u32| read.is_some_and(|read| read.contains(number));
+        self.discarded.retain(|version| named(&version.number));
+        self.unread.retain(|version| !version.discarded || named(&version.number));
         self.keep_texts(texts);
     }
 
@@ -603,11 +761,16 @@ impl Asset {
         let texts = self.texts();
         self.versions.retain(|version| read.contains(&version.number));
         self.discarded.retain(|version| read.contains(&version.number));
+        self.unread.retain(|version| read.contains(&version.number));
+        self.films.clear();
         self.keep_texts(texts);
     }
 
     /// Version `number` off the list and on record.
     pub(crate) fn discard(&mut self, number: u32) {
+        if let Some(at) = self.films.iter().position(|film| film.number == number) {
+            return self.discarded.push(self.films.remove(at));
+        }
         self.numbered = self.numbered.max(number);
         if let Some(at) = self.versions.iter().position(|version| version.number == number) {
             let version = self.versions.remove(at);
@@ -620,6 +783,7 @@ impl Asset {
     pub(crate) fn undiscard(&mut self, number: u32) {
         if let Some(at) = self.discarded.iter().position(|version| version.number == number) {
             let version = self.discarded.remove(at);
+            if version.of_shot.is_some() { return self.films.push(version) }
             self.versions.push(version);
             self.versions.sort_by_key(|version| version.number);
         }
@@ -638,7 +802,7 @@ pub(crate) struct Lock {
     pub assets: BTreeMap<String, Asset>,
     /// By idempotency key. Never in the lock's own rows, which a project copy carries: `Folder::lock` reads it from `WALK`.
     #[serde(skip)]
-    pub pending: BTreeMap<String, Pending>,
+    pub pending: OnItsWay,
     /// What `cozy run`s left here: they belong to no asset, and no memo holds them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<RunFile>,
@@ -683,7 +847,7 @@ impl RunFile {
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: BTreeMap::new(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
+        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
     }
 }
 
@@ -691,8 +855,8 @@ impl Default for Lock {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Owed {
     /// Each render not done, in the order asked.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asks: Vec<Ask>,
+    #[serde(default, skip_serializing_if = "List::is_none")]
+    pub asks: List<Ask>,
     /// The `Idempotency-Key`s this walk was asked under, and each ask's digest: a retry across a restart adds nothing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub asked: BTreeMap<String, String>,
@@ -723,13 +887,16 @@ pub(crate) struct WalkFile {
     /// work. A moved folder is the same project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<Bound>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pending: BTreeMap<String, Pending>,
+    #[serde(default, skip_serializing_if = "OnItsWay::is_none")]
+    pub pending: OnItsWay,
     #[serde(default)]
     pub walk: Owed,
     /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
     #[serde(skip)]
     pub unread: Vec<Value>,
+    /// The walk saved is another's, and nothing of it stays, what this Cozy doesn't know neither.
+    #[serde(skip)]
+    pub anew: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -778,6 +945,11 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Why a render isn't made where its project's walk doesn't go on (`Folder::unbind_elsewhere`).
+fn asked_elsewhere() -> Error {
+    Error::new(Kind::Unavailable, "render_elsewhere", "This render was asked for in another copy of this project or by another Cozy, so it isn't made here.").remedy("Press Render to make it here.")
+}
+
 /// A project's run is recorded in `tx`, for this Calcifer to go on with.
 pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     let Some(calcifer) = CALCIFER.get() else { return Ok(()) };
@@ -790,24 +962,29 @@ impl WalkFile {
     pub(super) fn read(text: String) -> Self {
         serde_json::from_str(&text).unwrap_or_else(|error| {
             warn!("a project's saved walk couldn't all be read, so what couldn't is kept aside: {}", super::unparsed(&error));
-            Self::pieces(&text).unwrap_or_else(|| Self { unread: vec![text.into()], ..Self::default() })
+            Self::pieces(&text).map_or_else(|| Self { unread: vec![text.into()], ..Self::default() }, |(_, walk)| walk)
         })
     }
 
-    fn pieces(text: &str) -> Option<Self> {
+    /// The walk `text` holds, and `text` without the pieces of it that can't be read, which are in `unread`.
+    pub(super) fn pieces(text: &str) -> Option<(Value, Self)> {
         let mut saved: Value = serde_json::from_str(text).ok()?;
+        if let Ok(whole) = serde_json::from_str(text) {
+            return Some((saved, whole));
+        }
         let mut unread = vec![];
-        apart::<BTreeMap<String, Pending>, Pending>(&mut saved, "/pending", &mut unread);
+        apart::<OnItsWay, Pending>(&mut saved, "/pending", &mut unread);
         // One on its way is followed into its box by what of it can be read.
         let going: Vec<_> = unread.iter().filter_map(|piece| Some((piece["at"].as_str()?.strip_prefix("/pending/")?.to_owned(), mended(&piece["was"])?))).collect();
-        apart::<Vec<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
+        apart::<List<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
         apart::<BTreeMap<String, String>, String>(&mut saved, "/walk/asked", &mut unread);
         apart::<Vec<(String, String)>, (String, String)>(&mut saved, "/walk/renames", &mut unread);
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
         apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
         apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
+        apart::<BTreeMap<String, super::chat_fit::Sum>, super::chat_fit::Sum>(&mut saved, "/walk/sums", &mut unread);
         apart::<Vec<super::chat_line::Message>, super::chat_line::Message>(&mut saved, "/walk/messages", &mut unread);
-        let mut walk: Self = serde_json::from_value(saved).ok()?;
+        let mut walk = Self::deserialize(&saved).ok()?;
         walk.pending.extend(going);
         // A render whose take is on its way stays, with nothing more to send: what asks for that take joins it there.
         for was in unread.iter().filter(|piece| piece["at"] == "/walk/asks").map(|piece| &piece["was"]) {
@@ -816,12 +993,13 @@ impl WalkFile {
             }
         }
         walk.unread = unread;
-        Some(walk)
+        Some((saved, walk))
     }
 
     /// Of `here` while there's any of it.
     fn bind(&mut self, here: Option<Bound>) {
         self.bound = here.filter(|_| !self.is_empty() || !self.unread.is_empty());
+        self.anew = false;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -833,15 +1011,6 @@ impl WalkFile {
         let Some(pending) = self.pending.get_mut(key) else { return };
         pending.run = number;
         self.walk.runs.insert(number, None);
-    }
-
-    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
-    pub(crate) fn owe_again(&mut self, key: &str) {
-        let Some(pending) = self.pending.remove(key) else { return };
-        if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
-            ask.sent.remove(&name_key(&pending.asset));
-            ask.takes.push(Take { asset: pending.asset, ..*take });
-        }
     }
 }
 
@@ -900,10 +1069,18 @@ impl Pending {
         if self.job.is_empty() { key } else { &self.job }
     }
 
-    /// The part of its film it makes anew: what it was asked, else as its version holds it.
+    /// The timeline shot it makes anew: what it was asked, else as its version holds it.
     pub(crate) fn interval(&self) -> Option<&str> {
-        let made = || self.version.fields.as_ref()?.get("video_span")?.as_str();
-        self.take.as_ref().map_or_else(made, |take| take.video_span.as_deref())
+        if self.version.of_shot.is_some() { return None }
+        let made = || {
+            self.version
+                .fields
+                .as_ref()?
+                .get("video_shot")
+                .or_else(|| self.version.fields.as_ref()?.get("video_span"))?
+                .as_str()
+        };
+        self.take.as_deref().map_or_else(made, Take::target_video_shot)
     }
 
     /// Approved when it lands (`--approve`).
@@ -925,11 +1102,18 @@ pub(crate) struct Ask {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sent: BTreeSet<String>,
     /// New versions of named assets, one each.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub takes: Vec<Take>,
+    #[serde(default, skip_serializing_if = "List::is_none")]
+    pub takes: List<Take>,
     /// On `new:<sku>`, the one rental it agreed to (cl-1066): its walk orders it as it sends, and its work goes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<crate::rentals::RenderOrder>,
+    /// `Runs::downloads`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub downloads: bool,
+    /// How much a person let each of its jobs download to their own computer (`downloads`), by key; what they let a job only ask for on its
+    /// way, by `beside` it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, api::machine::Allowed>,
 }
 
 impl Ask {
@@ -950,14 +1134,6 @@ fn is_zero_f(n: &f64) -> bool {
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
         self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty() && self.messages.is_empty()
-    }
-
-    /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
-    pub(crate) fn settled(&mut self, ask: &str, asset: &str, key: &str) {
-        for mine in self.asks.iter_mut().filter(|mine| mine.id == ask) {
-            mine.sent.insert(name_key(asset));
-            mine.takes.retain(|take| take.key != key);
-        }
     }
 }
 
@@ -991,6 +1167,9 @@ pub(crate) struct Take {
     /// Its number, given as it's asked and nobody else's from then on (cl-1573). 0: this computer makes it, and numbers it as it lands.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub number: u32,
+    /// When this take was asked, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     /// What its box was when asked, as a digest: its key without its rewrite, its rewriter, and what it read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asked_as: String,
@@ -1011,7 +1190,10 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    /// One shot of its box's timeline alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_shot: Option<String>,
+    /// Legacy v1 alias for `video_shot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
@@ -1023,9 +1205,17 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+    /// How often a machine refused its run as its disk had no room for the models (cl-1762), or none took it (cl-1799).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roomless: u32,
 }
 
 impl Take {
+    /// Target timeline shot ID (`video_shot`, falling back to legacy `video_span`).
+    pub(crate) fn target_video_shot(&self) -> Option<&str> {
+        self.video_shot.as_deref().or(self.video_span.as_deref())
+    }
+
     /// Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
     pub(super) fn priority(&self) -> api::machine::Priority {
         match self.chat.as_ref().is_some_and(|asked| asked.waited) {
@@ -1036,6 +1226,11 @@ impl Take {
 }
 
 impl Lock {
+    /// The width and height of the file `sha256`, 0 where nothing measured it yet.
+    pub(super) fn measured(&self, sha256: &str) -> Option<(u64, u64)> {
+        self.files.get(sha256).map(|file| (file.width, file.height))
+    }
+
     /// The files whose hash starts with `prefix`.
     pub(crate) fn matching(&self, prefix: &str) -> Vec<&File> {
         let from = format!("sha256:{prefix}");
@@ -1050,8 +1245,15 @@ impl Lock {
     /// The number `version` of `name` lands with: the one it was asked with, else the next, as when another computer's version took that
     /// one meanwhile.
     pub(crate) fn number_for(&mut self, name: &str, kind: &str, version: &Version) -> u32 {
-        let taken = self.asset(name).is_some_and(|held| held.on_record().any(|other| other.number == version.number && other.id != version.id));
-        if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
+        let taken = self.asset(name).is_some_and(|held| {
+            let mut others = held.on_record().map(|other| (other.number, &other.id)).chain(held.unread.iter().map(|other| (other.number, &other.id)));
+            others.any(|(number, id)| number == version.number && *id != version.id)
+        });
+        match version.number == 0 || taken && !version.id.is_empty() {
+            true if version.of_shot.is_some() => self.asset(name).map_or(FILMS, Asset::last_film) + 1,
+            true => self.number(name, kind),
+            false => version.number,
+        }
     }
 
     /// Take `key` isn't needed, as its box has what it would make: the next one asked gets its number, unless one was asked since.
@@ -1112,7 +1314,7 @@ impl Lock {
     pub(crate) fn has_stale_claim(&self, name: &str) -> bool {
         let key = name_key(name);
         self.walk.renames.iter().any(|(was, _)| name_key(was) == key)
-            || self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none())
+            || self.assets.get(&key).is_some_and(|held| !held.has_versions())
     }
 
     /// A new box takes `name`: drop any stale rename alias from `name` and any non-versioned remnant
@@ -1120,7 +1322,7 @@ impl Lock {
     pub(crate) fn claim(&mut self, name: &str) {
         let key = name_key(name);
         self.walk.renames.retain(|(was, _)| name_key(was) != key);
-        if self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none()) {
+        if self.assets.get(&key).is_some_and(|held| !held.has_versions()) {
             self.assets.remove(&key);
         }
     }
@@ -1162,7 +1364,7 @@ impl Lock {
             return (held.number, true);
         }
         let number = self.number(name, kind);
-        self.asset_mut(name, kind).list(Version { number, files, imported, text: Some(String::new()), ..Default::default() });
+        self.asset_mut(name, kind).list(Version { number, created_at_ms: Some(super::now_ms()), files, imported, text: Some(String::new()), ..Default::default() });
         (number, false)
     }
 
@@ -1180,7 +1382,7 @@ impl Lock {
 
     /// Each file's `row` as this lock is written: what project.db keeps once it commits (`db::commit`).
     pub(crate) fn mark_rows(&mut self) {
-        let recorded = self.recorded();
+        let recorded = self.listed();
         for (sha256, file) in &mut self.files {
             file.row = Self::keeps_row(sha256, file, &recorded);
         }
@@ -1202,21 +1404,52 @@ impl Lock {
     /// The row under `key` set aside, deleted now: what it holds stays, for Undo, until its window ends (`purge`), and that name starts with none.
     /// Whether it held a file, set aside so: its project's purge is due once the window ends.
     pub(crate) fn bury(&mut self, key: &str) -> bool {
-        let Some(mut held) = self.assets.remove(key).filter(|held| held.files().next().is_some()) else { return false };
+        // One that holds nothing still knows the numbers it gave, for a box that comes back.
+        let Some(mut held) = self.assets.remove(key).filter(|held| held.holds() || held.numbered > 0) else { return false };
+        let holds = held.holds();
         if held.name.is_empty() {
             held.name = key.to_owned();
         }
         held.deleted_ms = Some(super::now_ms());
-        let free = (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key");
+        let free = self.free_row(key);
         self.assets.insert(free, held);
-        true
+        holds
+    }
+
+    /// `version`, which landed only after box `id`, `name` until then, was deleted, on that box's row set aside, so that it comes back and goes
+    /// with it.
+    pub(crate) fn list_deleted(&mut self, name: &str, id: &str, kind: &str, version: Version) {
+        let key = name_key(name);
+        // Deleted by something else than its route (a sync), its row may still stand under its name, and is set aside now.
+        let stands = self.assets.get(&key).is_some_and(|held| held.id == id);
+        let at = if stands { Some(key.clone()) } else { self.buried(name, id, |held| held.id == id).cloned() };
+        let at = at.unwrap_or_else(|| (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key"));
+        let held = self.assets.entry(at).or_insert_with(|| Asset { id: id.to_owned(), name: name.to_owned(), kind: kind.to_owned(), deleted_ms: Some(super::now_ms()), ..Default::default() });
+        // Listed already, as Cozy stopped before the walk had noted it: the same take, by the number it got.
+        let listed = held.on_record().find(|other| other.id == version.id).map(|other| other.number);
+        let taken = held.on_record().any(|other| other.number == version.number);
+        let film = version.of_shot.is_some();
+        let next = || if film { held.last_film() + 1 } else { held.last_number() + 1 };
+        let number = listed.unwrap_or_else(|| if version.number == 0 || taken { next() } else { version.number });
+        if !film { held.numbered = held.numbered.max(number); }
+        held.list(Version { number, ..version });
+        if stands {
+            self.bury(&key);
+        }
     }
 
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
+        let unread = self.assets.values().flat_map(|row| &row.unread).flat_map(|unread| &unread.hashes);
+        self.listed().into_iter().chain(unread.cloned()).collect()
+    }
+
+    /// Those of them that are files of the project's for sure: what a version that can't be read here names may be none.
+    fn listed(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
         let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
-        self.named(|_| true).into_iter().chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
+        let versions = self.assets.values().flat_map(|held| held.versions.iter().chain(&held.films)).chain(self.pending.values().map(|pending| &pending.version)).flat_map(Version::kept).map(String::as_str);
+        versions.chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
     /// The latest row `tombstone` set aside of `name` that Undo can still bring back, back under its name, if nothing holds that. Whether one came back.
@@ -1225,19 +1458,24 @@ impl Lock {
     }
 
     /// Box `id`'s row a delete set aside, whatever it was called (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
-    /// nothing holds that name. Whether one came back.
+    /// nothing holds that name. Whether one came back. Of one whose window has ended only the numbers it gave do, so that none is given again.
     pub(crate) fn restore(&mut self, name: &str, id: &str) -> bool {
         let key = name_key(name);
         if self.assets.contains_key(&key) {
             return false;
         }
         let now = super::now_ms();
-        let at = self.buried(name, id, |held| !held.lapsed(now) && held.files().next().is_some()).cloned();
-        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
+        let at = self.buried(name, id, |held| !held.lapsed(now) && held.holds()).cloned();
+        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else {
+            let was = self.buried(name, id, |held| !id.is_empty() && held.id == id).map(|at| &self.assets[at]);
+            let numbered = was.map(|was| Asset { id: id.to_owned(), name: name.to_owned(), kind: was.kind.clone(), numbered: was.last_number(), ..Asset::default() });
+            if let Some(held) = numbered.filter(|held| held.numbered > 0) { self.assets.insert(key, held); }
+            return false;
+        };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
         held.name = name.to_owned();
-        if held.on_record().next().is_some() {
+        if held.has_versions() || held.numbered > 0 {
             self.assets.insert(key, held);
         }
         true
@@ -1254,7 +1492,35 @@ impl Lock {
             row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
-        self.bury(&key);
+        // Deleted before, and back without its files since: what a render of it still brings has its three hours from now, not from then.
+        if !self.bury(&key)
+            && let Some(row) = self.buried(name, id, |held| !id.is_empty() && held.id == id).cloned().and_then(|at| self.assets.get_mut(&at))
+        {
+            row.deleted_ms = Some(super::now_ms());
+        }
+    }
+
+    /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
+    pub(crate) fn end(&mut self, name: &str, id: &str, ended: i64) {
+        if let Some(row) = self.buried(name, id, |held| held.id == id).cloned().and_then(|at| self.assets.get_mut(&at)) {
+            row.deleted_ms = Some(ended);
+        }
+    }
+
+    /// Take `number` of `name`, set aside, is past bringing back: on a row of its own that no box finds, for the purge.
+    pub(crate) fn end_take(&mut self, name: &str, number: u32, ended: i64) {
+        let held = self.asset_mut(name, "");
+        let Some(at) = held.discarded.iter().position(|take| take.number == number) else { return };
+        let take = held.discarded.remove(at);
+        let row = self.free_row("");
+        let mut gone = Asset { deleted_ms: Some(ended), ..Asset::default() };
+        gone.list(take);
+        self.assets.insert(row, gone);
+    }
+
+    /// A free key for a row set aside of what went by `key`.
+    fn free_row(&self, key: &str) -> String {
+        (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key")
     }
 
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.
@@ -1270,7 +1536,8 @@ impl Lock {
             rows.filter(|((was, _), _, held)| its(was, held) && wanted(held)).max_by_key(|((_, count), ..)| count.parse::<u32>().unwrap_or(0)).map(|(_, at, _)| at)
         };
         let its = if id.is_empty() { None } else { latest(&|_, held| held.id == id) };
-        its.or_else(|| latest(&|was, _| was == key))
+        // A deleted name is free again, so another box's row can have it: it counts only where one of the two has no id.
+        its.or_else(|| latest(&|was, held| was == key && (id.is_empty() || held.id.is_empty())))
     }
 
     /// The row a delete of box `id` set aside under `name`, the latest; none for a box with no id (nothing says it's the same box).
@@ -1285,21 +1552,30 @@ impl Lock {
             .map(|(_, held)| held)
     }
 
-    /// Whether `name` is a box deleted from the project that Undo can still bring back.
-    pub(crate) fn was_deleted(&self, name: &str, now: i64) -> bool {
-        self.deleted_box(name, "").is_some_and(|held| !held.lapsed(now) && held.files().next().is_some())
+    /// The answer a function gives the same `inputs` and `seed` every time, made already for box `name`. `own` is the seed `inputs` themselves
+    /// name, which a version made with no other says nothing of. A chat's later turn has more than its inputs, one someone stopped isn't the
+    /// whole answer, and one whose files are neither here nor on a machine is made anew when it's asked for (cl-1862).
+    pub(crate) fn made_of(&self, name: &str, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
+        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
+        let there = |sha256: &String| self.files.get(sha256).is_some_and(|file| file.here || file.stays());
+        self.asset(name)?.succeeded_versions().rev().filter(same).find(|version| {
+            !version.goes_on() && !version.stopped() && version.files.iter().all(|(role, sha256)| role.as_str() == super::format::CLEANED || there(sha256))
+        })
     }
 
-    /// `sha256` is on `machine`, and not here: for good, or with `name`, on its way here as the file that makes.
-    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: Option<&str>) {
-        let path = file_of(sha256, Path::new(name.unwrap_or_default()));
+    /// Whether `name` is a box deleted from the project that Undo can still bring back.
+    pub(crate) fn was_deleted(&self, name: &str, now: i64) -> bool {
+        self.deleted_box(name, "").is_some_and(|held| !held.lapsed(now) && held.holds())
+    }
+
+    /// `sha256` is on `machine`, and not here: for good, or `coming`. `name` is the file it lands as: what reads it goes by that name, and has
+    /// it fetched by it.
+    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: &str, coming: bool) {
+        let path = file_of(sha256, Path::new(name));
         let ext = path.rsplit_once('.').map(|(_, ext)| format!(".{ext}")).unwrap_or_default();
         let held = self.files.entry(sha256.to_owned()).or_default();
-        if name.is_none() || !held.stays() {
-            (held.machine, held.length) = (machine.to_owned(), length);
-            if name.is_some() {
-                held.ext = ext;
-            }
+        if !coming || !held.stays() {
+            (held.machine, held.length, held.ext) = (machine.to_owned(), length, ext);
         }
         // Whole as `fill` makes a row: a reader bound before the next fill finds its hash and where it lands (cl-815).
         held.sha256 = sha256.to_owned();
@@ -1310,9 +1586,10 @@ impl Lock {
 
     /// Every sha256 a version or pending run of a kept asset names; `keep` says which assets are kept, by key.
     pub(crate) fn named(&self, keep: impl Fn(&str) -> bool) -> BTreeSet<&str> {
-        let versions = (self.assets.iter().filter(|(key, _)| keep(key))).flat_map(|(_, asset)| &asset.versions);
+        let kept = || self.assets.iter().filter(|(key, _)| keep(key)).map(|(_, asset)| asset);
         let pending = self.pending.values().map(|pending| &pending.version);
-        versions.chain(pending).flat_map(Version::kept).map(String::as_str).collect()
+        let unread = kept().flat_map(|asset| &asset.unread).filter(|unread| !unread.discarded).flat_map(|unread| &unread.hashes);
+        kept().flat_map(|asset| asset.versions.iter().chain(&asset.films)).chain(pending).flat_map(Version::kept).chain(unread).map(String::as_str).collect()
     }
 }
 
@@ -1334,6 +1611,8 @@ struct Shared {
     journal: Mutex<JournalReaders>,
     /// The pages in `project.db`'s WAL as `writing`'s last commit left it, and whether a checkpoint is going.
     logged: Arc<std::sync::atomic::AtomicI32>,
+    /// The pages past which it's too long (`Shared::checkpoint`).
+    long: std::sync::atomic::AtomicI32,
     checkpointing: std::sync::atomic::AtomicBool,
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
@@ -1354,8 +1633,33 @@ struct Shared {
     /// Immutable CAS file sizes under `files/`, cached by relative path (`files/<hex>.<ext>`) so
     /// `orphans()` doesn't stat every orphaned file over FUSE on every revision.
     file_sizes: Mutex<HashMap<String, u64>>,
+    /// The files in `files/` that a power loss could still take, by relative path: stored, and not flushed since (`Folder::sure`). Not those
+    /// of an earlier Calcifer, or from before the project was last closed: of them nobody knows it any more.
+    unsure: Mutex<HashSet<String>>,
     /// The packages installed here, once the project is opened with them.
     packages: OnceLock<Arc<PackagesStore>>,
+}
+
+impl Shared {
+    /// Moves what the WAL holds into the database beside the writes, until it has caught up with them: the next commit then begins the WAL
+    /// again, unless somebody still reads what it held before. While that never happens it only grows, so past `long` the writes wait for
+    /// the rest (cl-1657). If a reader stands in the way of that, it's tried again once the WAL is twice as long.
+    fn checkpoint(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut before = 0;
+        loop {
+            let moved = db::checkpoint(conn)?;
+            let pages = self.logged.load(Relaxed);
+            if pages >= self.long.load(Relaxed) {
+                let _writing = self.writing.lock();
+                let long = if db::begin_wal_anew(conn) { crate::store::LONG_WAL_PAGES } else { pages.saturating_mul(2) };
+                self.long.store(long, Relaxed);
+                return Ok(());
+            }
+            if moved >= pages || moved <= before { return Ok(()); }
+            before = moved;
+        }
+    }
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1469,7 +1773,10 @@ impl Drop for FlushGuard<'_> {
     }
 }
 
-pub(super) const DISK_FAILED: &str = "disk_failed";
+pub(crate) const DISK_FAILED: &str = "disk_failed";
+
+/// `meta`'s key of `Folder::last_unsaved_lock`.
+const UNSAVED_LOCK: &str = "unsaved-lock";
 
 /// What a person reads of a project whose log the disk refused (`platform::durable`).
 fn disk_failed(why: &std::io::Error) -> Error {
@@ -1656,6 +1963,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         reading: Used::new(None, &ended),
         journal: Mutex::default(),
         logged: Arc::default(),
+        long: crate::store::LONG_WAL_PAGES.into(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
         refused: std::sync::atomic::AtomicBool::default(),
@@ -1664,6 +1972,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         book: Mutex::default(),
         films: Mutex::default(),
         file_sizes: Mutex::default(),
+        unsure: Mutex::default(),
         packages: OnceLock::new(),
     });
     shared.insert(key, Arc::downgrade(&held));
@@ -1928,10 +2237,11 @@ impl Folder {
         (!theirs).then_some(kept.board)
     }
 
-    /// Keeps the board a render ended on, for a read after this project has closed and opened again.
+    /// Keeps the board a render ended on, for a read after this project has closed and opened again. It waits for no disk: what it made
+    /// is saved already.
     pub(crate) fn keep_board(&self, board: &api::calcifer::project::Board) -> Result<(), Error> {
         let kept = KeptBoard { bound: self.bound(), board: board.clone() };
-        self.write_past(|conn| {
+        self.wrote_past(false, |conn| {
             let failed = |e: rusqlite::Error| Error::new(Kind::Unavailable, "project_db", e.to_string());
             let tx = conn.unchecked_transaction().map_err(failed)?;
             for job in &board.jobs {
@@ -2019,6 +2329,32 @@ impl Folder {
             Ok(())
         })
     }
+
+    /// `copies`: whether what was deleted for good still has some.
+    pub(super) fn copies(&self) -> Result<Copies, Error> {
+        let kept = self.reading_db(|conn| db::try_meta(conn, COPIES))?.map_err(|why| Error::new(Kind::Unavailable, "project_db", why.to_string()))?;
+        Ok(match kept.as_deref() {
+            None => Copies::NeverLooked,
+            Some(COPIES_GONE) => Copies::Gone,
+            Some(since) => Copies::Owed { since_ms: since.parse().unwrap_or(i64::MAX) },
+        })
+    }
+
+    /// In the act that takes a file out of `files/`: its copies are to follow, by the next Cozy if this one stops.
+    pub(super) fn owe_copies(&self) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((COPIES.to_owned(), Some(super::now_ms().to_string())));
+            Ok(())
+        })
+    }
+
+    pub(super) fn copies_gone(&self) -> Result<(), Error> {
+        self.write_past(|conn| db::set_meta(conn, &self.db(), COPIES, Some(COPIES_GONE)))
+    }
+
+    /// As a Cozy left it that knew nothing of the copies.
+    #[cfg(test)]
+    pub(super) fn copies_unknown(&self) { self.write_past(|conn| db::set_meta(conn, &self.db(), COPIES, None)).unwrap(); }
 
     /// Its last machines, `named`, have ended: it has none chosen, which its next run says ([`Self::machines_ended`]).
     pub(crate) fn end_machines(&self, named: &[String]) -> Result<(), Error> {
@@ -2232,13 +2568,13 @@ impl Folder {
         }
         let mut extra = act.extra.into_inner();
         let joined = act.joined.into_inner();
-        let entry = super::history::composed(self, act.made.into_inner(), &mut extra);
+        let entry = super::history::composed(self, act.made.into_inner(), &after.written, &mut extra);
         if let Some(key) = super::keyed::claimed() {
             extra.key = Some(key);
         }
         extra.answer = said;
         extra.packages = self.shared.packages.get().cloned();
-        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
+        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.director_turns.is_empty() && extra.director_turns_gone.is_empty() && extra.director_turn_ids_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
@@ -2341,6 +2677,27 @@ impl Folder {
         })
     }
 
+    /// Director chat turns this act upserts, and any `box_id` threads cleared (`cl-1846`).
+    pub(super) fn write_director_turns(
+        &self,
+        turns: Vec<db::DirectorTurnRow>,
+        gone_boxes: Vec<String>,
+    ) -> Result<(), Error> {
+        self.act(|| {
+            let act = acting(self.id()).expect("in its act");
+            let mut extra = act.extra.borrow_mut();
+            extra.director_turns.extend(turns);
+            extra.director_turns_gone.extend(gone_boxes);
+            Ok(())
+        })
+    }
+
+    /// Read all persisted Director Chat turns for `box_id`, ordered oldest-first.
+    pub(super) fn director_turns(&self, box_id: &str) -> Result<Vec<db::DirectorTurnRow>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
+    }
+
     /// The connection that writes, opened at the first write, once the project's first open has made `project.db`.
     /// The writer's turn: its project's gate read first, waited for in order (none for the transition's own writes), then the writer.
     fn writer_turn(&self) -> Result<WriterTurn<'_>, Error> {
@@ -2414,7 +2771,16 @@ impl Folder {
     /// `error` of a write: SQLite only says that it failed, not that the disk refused what came before it.
     fn said_of_disk(&self, error: Error) -> Error {
         self.tell_refusal();
-        self.refusal().filter(|_| error.code == "project_db").unwrap_or(error)
+        self.refusal().filter(|_| matches!(error.code.as_str(), "project_db" | DISK_FAILED)).unwrap_or(error)
+    }
+
+    /// `error` of the project's journal, as its person reads it.
+    pub(super) fn said_of_journal(&self, error: crate::Error) -> Error {
+        match error {
+            crate::Error::Store(crate::store::StoreError::Sqlite(error)) => self.said_of_disk(db::sql(&self.db(), error)),
+            crate::Error::Store(crate::store::StoreError::Flush(why)) => disk_failed(&why),
+            error => crate::api::Refusal::from(error).0,
+        }
     }
 
     #[cfg(test)]
@@ -2437,6 +2803,11 @@ impl Folder {
     /// `write` in the writing turn, of what `held` doesn't keep: no part of the project moves, so what it holds stays current but for
     /// another connection's commit.
     fn write_past<R>(&self, write: impl FnOnce(&rusqlite::Connection) -> Result<R, Error>) -> Result<R, Error> {
+        self.wrote_past(true, write)
+    }
+
+    /// `write_past`, waiting for the disk only if `synced`.
+    fn wrote_past<R>(&self, synced: bool, write: impl FnOnce(&rusqlite::Connection) -> Result<R, Error>) -> Result<R, Error> {
         crate::store::blocking(|| {
             let mut turn = self.writer_turn()?;
             let conn = self.writer(&mut turn)?;
@@ -2449,7 +2820,9 @@ impl Folder {
             drop(held);
             let value = done.map_err(|error| self.said_of_disk(error))?;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))?;
+            if synced {
+                self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))?;
+            }
             Ok(value)
         })
     }
@@ -2465,6 +2838,11 @@ impl Folder {
     /// Every history row, oldest first.
     pub(super) fn ops(&self) -> Result<Vec<db::OpRow>, Error> {
         self.loaded()?.ops()
+    }
+
+    /// Whether [`Self::ops`] leaves one out that only a newer Cozy can read.
+    pub(super) fn ops_unread(&self) -> Result<bool, Error> {
+        Ok(self.loaded()?.ops_unread())
     }
 
     /// Its document as what's held stands, decoded now if nothing has since it was read: its rows serve every read, so only a write, a
@@ -2590,6 +2968,15 @@ impl Folder {
         Ok(())
     }
 
+    /// The last lock whose end of the project's work it took down only later (`end_locked`).
+    pub(super) fn last_unsaved_lock(&self) -> Result<Option<String>, Error> {
+        self.reading_db(|conn| db::try_meta(conn, UNSAVED_LOCK))?.map_err(|error| db::sql(&self.db(), error))
+    }
+
+    pub(super) fn keep_unsaved_lock(&self, lock: &str) -> Result<(), Error> {
+        self.write_past(|conn| db::set_meta(conn, &self.db(), UNSAVED_LOCK, Some(lock)))
+    }
+
     /// The answer the request under `key` gave, kept on its row.
     pub(super) fn keep_answer(&self, key: &str, digest: &str, status: u16, content_type: &str, body: &[u8]) -> Result<(), Error> {
         self.write_past(|conn| db::keep_answer(conn, key, digest, status, content_type, body).map_err(|e| Error::new(Kind::Unavailable, "project_db", e.to_string())))
@@ -2695,13 +3082,19 @@ impl Folder {
     }
 
     /// After a commit: once the WAL holds CHECKPOINT_PAGES, a checkpoint moves them into the database beside the writes, and the next
-    /// commit begins the WAL again. One that commits outran leaves them there, for the one a later commit starts.
+    /// commit begins the WAL again.
     fn checkpoint_beside(&self) {
         let full = self.shared.logged.load(std::sync::atomic::Ordering::Relaxed) >= crate::store::CHECKPOINT_PAGES;
         if full && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (shared, path) = (self.shared.clone(), self.db());
             std::thread::spawn(move || {
-                db::checkpoint(&path);
+                let copied = |conn| match shared.checkpoint(&conn) {
+                    // It met a save just then, and the next one copies it (cl-1708).
+                    Err(error) if error.sqlite_error().is_some_and(|error| error.extended_code == rusqlite::ffi::SQLITE_BUSY_RECOVERY) => Ok(()),
+                    done => done.map_err(|error| format!("{:?}", error.sqlite_error_code())),
+                };
+                let done = db::open(&path).map_err(|error| error.code.to_string()).and_then(copied);
+                if let Err(why) = done { tracing::warn!("a project: its log couldn't be copied into its database: {why}"); }
                 shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
                 shared.ended.ring();
             });
@@ -2912,10 +3305,15 @@ impl Folder {
         })
     }
 
-    /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run:
-    /// this one waits for no disk. It is seen at once and outlives this process.
+    /// `act`, waiting for no disk: seen at once, it outlives this process, and the next write that waits takes it along. For what the
+    /// walk does again if the power goes first.
+    pub(super) fn soon<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        self.acted(change, false)
+    }
+
+    /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run.
     pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
-        self.acted(|| self.update_walk(change), false)
+        self.soon(|| self.update_walk(change))
     }
 
     /// Who may go on with this project's walk: this project, under this Calcifer. None where no Calcifer runs, which judges nothing.
@@ -2955,10 +3353,18 @@ impl Folder {
         }
         warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
+            // What it owed isn't made here: its boxes say so.
+            let boxes = self.reading_boxes(Written::names)?;
+            self.update_lock(|lock| {
+                let mut owed: Vec<String> = lock.walk.asks.iter().flat_map(|ask| ask.takes.iter()).map(|take| take.key.clone()).collect();
+                owed.extend(lock.pending.iter().map(|(key, sent)| sent.job_of(key).to_owned()));
+                for key in owed { lock.fails(&key, "", Failed::of(asked_elsewhere()), |name| boxes.contains(&name_key(name))); }
+            })?;
             self.writing_walk(|walk| {
                 let messages = super::chat_line::elsewhere(std::mem::take(&mut walk.walk.messages));
                 *walk = WalkFile { walk: Owed { messages, ..Owed::default() }, ..WalkFile::default() };
                 walk.bind(Some(here));
+                walk.anew = true;
                 Ok(())
             })?;
             self.drop_snapshots();
@@ -3020,7 +3426,7 @@ impl Folder {
     /// run while `files/` holds what nothing names. `reclaim --yes` deletes none of them.
     pub(crate) fn history_lost(&self, lock: &Lock, named: &BTreeSet<String>) -> Option<String> {
         let unnamed = lock.files.values().filter(|file| !named.contains(&file.sha256) && self.file_exists(&file.path)).count();
-        if unnamed == 0 || !lock.runs.is_empty() || lock.assets.values().any(|held| held.on_record().next().is_some()) {
+        if unnamed == 0 || !lock.runs.is_empty() || lock.assets.values().any(Asset::has_versions) {
             return None;
         }
         Some(format!("The project lists no versions, so the {unnamed} unlisted files in {FILES}/ may be all that's left of its takes."))
@@ -3035,7 +3441,7 @@ impl Folder {
             file.path = format!("{FILES}/{}{}", hex_of(sha256), file.ext);
             file.here = false;
         }
-        for sha256 in lock.recorded() {
+        for sha256 in lock.listed() {
             if !valid_sha256(&sha256) {
                 continue;
             }
@@ -3078,11 +3484,36 @@ impl Folder {
     /// `source`, a file a run saved, kept: copied whole before it is named, once per content, and in the lock's table.
     pub(crate) fn keep(&self, source: &Path) -> Result<String, Error> {
         drop(self.held()?);
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.collecting();
         let sha256 = hash(source)?;
         let path = file_of(&sha256, source);
         self.store(&path, |part| std::fs::copy(source, part).map(drop))?;
+        drop(held);
+        self.sure(&path)?;
         Ok(sha256)
+    }
+
+    /// Returns once the file at `path` in `files/` outlives a power loss. For who stored it or found it there, before a row names it. On a
+    /// busy disk this takes long: hold nothing that others wait for.
+    pub(super) fn sure(&self, path: &str) -> Result<(), Error> {
+        if !self.unsure().contains(path) {
+            return Ok(());
+        }
+        let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
+        crate::store::blocking(|| durable::for_good(&at)).map_err(|e| io_at(&at, e))?;
+        self.unsure().remove(path);
+        Ok(())
+    }
+
+    /// Whoever landed the file at `at` flushed it.
+    pub(super) fn flushed(&self, at: &Path) {
+        if let Some(path) = at.strip_prefix(&self.dir).ok().and_then(Path::to_str) {
+            self.unsure().remove(path);
+        }
+    }
+
+    pub(super) fn unsure(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.shared.unsure.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Words a tool answered, kept as `keep` keeps a file it saved: a box of words' version (xs-204).
@@ -3094,12 +3525,12 @@ impl Folder {
     }
 
     /// A file a run is given, of `sha256`, kept in `files/` unless it's here, and in the lock's table, under what its bytes say it is
-    /// else its own extension: a hard link with `link`, else a copy.
-    pub(crate) fn keep_given(&self, source: &Path, sha256: &str, link: bool) -> Result<(), Error> {
+    /// else its own extension: a hard link with `link`, else a copy. Answers its path, to be made `sure`.
+    pub(crate) fn keep_given(&self, source: &Path, sha256: &str, link: bool) -> Result<String, Error> {
         drop(self.held()?);
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
-        if self.lock()?.files.get(sha256).is_some_and(|file| self.file_exists(&file.path)) {
-            return Ok(());
+        let _held = self.collecting();
+        if let Some(there) = self.lock()?.files.remove(sha256).filter(|file| self.file_exists(&file.path)) {
+            return Ok(there.path);
         }
         let mut head = Vec::new();
         std::fs::File::open(source).and_then(|file| file.take(8192).read_to_end(&mut head)).map_err(|e| io_at(source, e))?;
@@ -3108,27 +3539,29 @@ impl Folder {
             true => Ok(()),
             false => std::fs::copy(source, part).map(drop),
         })?;
-        Ok(())
+        Ok(path)
     }
 
     /// `source`, a file Calcifer made beside the project, moved into `files/` under its hash, and in the lock's table.
     pub(crate) fn take(&self, source: &Path) -> Result<String, Error> {
         drop(self.held()?);
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.collecting();
         let sha256 = hash(source)?;
         let path = file_of(&sha256, source);
         if !self.store(&path, |part| std::fs::rename(source, part))? {
             let _ = std::fs::remove_file(source);
         }
+        drop(held);
+        self.sure(&path)?;
         Ok(sha256)
     }
 
     /// What a run landed at `dest`, of `digest`, kept in `files/` by hash: a hard link where the filesystem allows. In this order: what's
     /// `measured` of it in project.db, its file in `files/`, then its row as here and its run's listing, in place of what an earlier revision
-    /// of that output was, which goes if nothing else names it. So a file here is a file measured.
+    /// of that output was, which it answers: that goes (`drop_unused`) once its run's record names the new one. So a file here is a file measured.
     /// Unsupported folders are refused before their files are changed; a current project's write
-    /// contention can still leave a measured file awaiting its listing.
-    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(PathBuf, Option<Error>), Error> {
+    /// contention can still leave a measured file awaiting its listing. No path: nobody claims it, and it isn't kept.
+    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Vec<String>, Option<Error>), Error> {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
@@ -3137,7 +3570,7 @@ impl Folder {
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
-            return Ok((dest.to_owned(), None));
+            return Ok((None, vec![], None));
         }
         let (path, old, unlisted) = {
             let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
@@ -3182,10 +3615,12 @@ impl Folder {
                 }
             };
             // A walk's run lands on its version: nothing of the project moves until then. Record
-            // measured facts, file presence, and walk/run listing in one SQLite commit.
+            // measured facts, file presence, and walk/run listing in one SQLite commit. That one isn't waited for: the file counts as
+            // saved once `Store::exported` is on disk, in the same database, and this with it. The file itself is flushed before that
+            // (`Calcifer::land`).
             let listed = match held {
                 Some(why) => Err(why),
-                None => self.act(|| {
+                None => self.acted(|| {
                     if let Some(measured) = measured {
                         let fact = Measured::of(measured);
                         let already = self.reading_measured(|held| held.get(digest) == Some(&fact))?;
@@ -3213,19 +3648,58 @@ impl Folder {
                             }
                         }),
                     }
-                }),
+                }, false),
             };
             (at, old.into_inner(), listed.err())
         };
-        if unlisted.is_none() {
-            self.drop_unused(&old)?;
+        Ok((Some(path), if unlisted.is_none() { old } else { vec![] }, unlisted))
+    }
+
+    /// See `project::only_film`.
+    pub(super) fn only_film(&self, run: &api::ids::RunId, film: Option<&str>, earlier: Vec<String>) -> Result<(), Error> {
+        let other = |row: &RunFile| row.run_id.as_ref() == Some(run) && row.output == "video" && Some(row.sha256.as_str()) != film;
+        let mut gone: Vec<String> = earlier.into_iter().filter(|sha256| Some(sha256.as_str()) != film).collect();
+        gone.extend(self.reading_walk(|walk| walk.walk.landing.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        gone.extend(self.reading_lock(|lock| lock.runs.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        if gone.is_empty() {
+            return Ok(());
         }
-        Ok((path, unlisted))
+        let right = |rows: &mut Vec<RunFile>, film: Option<&str>| match film {
+            Some(film) => rows.iter_mut().filter(|row| other(row)).for_each(|row| row.sha256 = film.to_owned()),
+            None => rows.retain(|row| !other(row)),
+        };
+        self.act(|| {
+            self.update_walk(|walk| right(&mut walk.walk.landing, film))?;
+            self.update_lock(|lock| {
+                // What its take has already isn't listed beside it.
+                let taken = lock.assets.values().flat_map(Asset::on_record).any(|version| lock.runs.iter().any(|row| other(row) && row.of(version)));
+                right(&mut lock.runs, film.filter(|_| !taken));
+            })
+        })?;
+        self.drop_unused(&gone)
+    }
+
+    /// See `project::drop_run`.
+    pub(super) fn drop_run(&self, run: &api::ids::RunId) -> Result<(), Error> {
+        let its = |row: &RunFile| row.run_id.as_ref() == Some(run);
+        let mut gone = self.reading_walk(|walk| walk.walk.landing.iter().filter(|row| its(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?;
+        gone.extend(self.reading_lock(|lock| lock.runs.iter().filter(|row| its(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.act(|| {
+            self.update_walk(|walk| walk.walk.landing.retain(|row| !its(row)))?;
+            self.update_lock(|lock| lock.runs.retain(|row| !its(row)))
+        })?;
+        self.drop_unused(&gone)?;
+        let here = self.lock()?.files;
+        super::purge::forget_derived(&self.dir, &gone.into_iter().filter(|sha256| !here.contains_key(sha256)).collect());
+        Ok(())
     }
 
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
-    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64) -> Result<(), Error> {
-        self.update_lock(|lock| lock.away(sha256, machine, length, None))
+    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), Error> {
+        self.update_lock(|lock| lock.away(sha256, machine, length, name, false))
     }
 
     /// The file `sha256` as the project has it, here or kept by a machine: nothing need come for it.
@@ -3267,10 +3741,11 @@ impl Folder {
 
     /// The `http(s)` URL `source`, streamed directly into a `.part` file under `files/` with incremental SHA-256,
     /// its type read from its bytes, and recorded in the lock.
-    /// Err: why not. A client's own file comes held (`PUT /v1/files`), never by its path.
-    pub(crate) async fn import(&self, source: &str) -> Result<Kept, String> {
+    /// Err: why not, or None if `stopped` ended first: that ends only the download, so once all of it is here it's kept as any other.
+    /// A client's own file comes held (`PUT /v1/files`), never by its path.
+    pub(crate) async fn import(&self, source: &str, told: Told<'_>, stopped: impl Future<Output = ()>) -> Result<Kept, Option<String>> {
         if !is_url(source) {
-            return Err("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into());
+            return Err(Some("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into()));
         }
         let files_dir = self.dir.join(FILES);
         let temp = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::NamedTempFile> {
@@ -3280,7 +3755,11 @@ impl Folder {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-        let fetched = fetch_url_to_file(source, temp).await?;
+        let fetched = tokio::select! {
+            fetched = fetch_url_to_file(source, temp, told) => fetched?,
+            // What came goes with its file under way (`NamedTempFile`).
+            () = stopped => return Err(None),
+        };
         let folder = Self {
             dir: self.dir.clone(),
             tools: self.tools.clone(),
@@ -3296,6 +3775,7 @@ impl Folder {
         })
         .await
         .map_err(|e| e.to_string())?
+        .map_err(Some)
     }
 
     /// An import's bytes at `path`, written by `write` unless the project has them under any name, named in the lock.
@@ -3306,18 +3786,22 @@ impl Folder {
         field: &'static str,
         write: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<Kept, String> {
-        let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.collecting();
         if let Some(kept) = self.own(&sha256).filter(|kept| self.file_exists(&kept.file.path)) {
+            drop(held);
+            self.sure(&kept.file.path).map_err(|e| e.into_message())?;
             return Ok(kept);
         }
         let already = !self.store(&path, write).map_err(|e| e.into_message())?;
+        drop(held);
+        self.sure(&path).map_err(|e| e.into_message())?;
         Ok(Kept { file: File { path, sha256, ..Default::default() }, field, already })
     }
 
     /// Moves an already-synced `source` directly into `files/` at `path` via same-mount atomic
     /// rename, avoiding `hard_link` fallback copies on filesystems without hard links (e.g.
     /// `securefs-lite-v4`). Falls back to `self.store` if cross-device rename fails; `source`
-    /// stays intact on error.
+    /// stays intact on error. A power loss could still take it until whoever lands it has flushed it (`flushed`).
     fn store_moved(&self, path: &str, source: &Path) -> Result<bool, Error> {
         let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
         if valid_cas_file(&at) {
@@ -3336,9 +3820,9 @@ impl Folder {
             }
         }
         let before_files = super::stamp(&dir);
+        self.unsure().insert(path.to_owned());
         if durable::rename_over(source, &at).is_ok() {
             sealed(&at);
-            durable::soon(&at);
             self.note_file_stored(path, &before_files);
             return Ok(true);
         }
@@ -3348,7 +3832,8 @@ impl Folder {
         })
     }
 
-    /// `path` (a file's) made by `write` at a part beside it, synced before rename, and then named, unless a valid file is there.
+    /// `path` (a file's) made by `write` at a part beside it, synced before rename, and then named, unless a valid file is there. A power
+    /// loss could still take it until it's `sure`.
     /// Overwrites corrupt 0-byte files for non-empty digests and removes `.part` on error. Whether it wrote it.
     fn store(&self, path: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<bool, Error> {
         let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
@@ -3373,6 +3858,7 @@ impl Folder {
                 }
             }
             let before_files = super::stamp(&dir);
+            self.unsure().insert(path.to_owned());
             durable::rename_over(&part, &at)?;
             Ok(before_files)
         });
@@ -3384,7 +3870,6 @@ impl Folder {
             }
         };
         sealed(&at);
-        durable::soon(&at);
         self.note_file_stored(path, &before_files);
         Ok(true)
     }
@@ -3700,13 +4185,15 @@ impl Folder {
         len
     }
 
-    /// Deletes those of `sha256s` nothing in the lock names any more: a tool's old version, free to make again.
+    /// Deletes those of `sha256s` nothing in the lock names any more, nor any run on its way that landed them: a tool's old version, free to make
+    /// again.
     /// Live-set check and DB update happen atomically inside `self.act()`, and disk unlinks run strictly after commit.
     pub(crate) fn drop_unused(&self, sha256s: &[String]) -> Result<(), Error> {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
             let mut named = lock.recorded();
+            named.extend(lock.walk.landing.iter().map(|row| row.sha256.clone()));
             if sha256s.iter().any(|digest| !named.contains(digest)) {
                 super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
             }
@@ -3768,16 +4255,18 @@ struct Fetched {
 
 /// Streams `url` directly into `temp`, public addresses only at every hop, up to `URL_MOST`,
 /// computing incremental SHA-256.
-async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Result<Fetched, String> {
+async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile, told: Told<'_>) -> Result<Fetched, String> {
     use std::io::{Seek as _, SeekFrom, Write as _};
     let mut written: u64 = 0;
     let mut hasher = Sha256::new();
     let mut rehash = false;
+    let within = |length: u64| {
+        if length <= URL_MOST as u64 { return Ok(()); }
+        let detail = format!("it's larger than {}, the most Cozy downloads from a link, so download it yourself and import the file", crate::bytes(URL_MOST as f64));
+        Err(Refusal { code: Code::SOURCE_NOT_ALLOWED, detail })
+    };
     let mut sink = |at: u64, frame: &[u8]| {
-        if at.saturating_add(frame.len() as u64) > URL_MOST as u64 {
-            let detail = format!("it's larger than {}, the most Cozy downloads from a link, so download it yourself and import the file", crate::bytes(URL_MOST as f64));
-            return Err(Refusal { code: Code::SOURCE_NOT_ALLOWED, detail });
-        }
+        within(at.saturating_add(frame.len() as u64))?;
         let mut write_io = || -> std::io::Result<()> {
             let file = temp.as_file_mut();
             if at != written {
@@ -3802,11 +4291,12 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Resu
             hasher.update(frame);
         }
         written = at + frame.len() as u64;
+        told(written, None);
         Ok(())
     };
     // Cl-1375: no whole-transfer 300 s `URL_LONGEST` cutoff; `tensorfs::fetch::get_link` already
     // bounds per-read silence (category a) and `URL_MOST` bounds size.
-    match tensorfs::fetch::get_link(url, &mut sink).await {
+    match tensorfs::fetch::get_link(url, &mut |whole| within(whole).map(|()| told(0, Some(whole))), &mut sink).await {
         // A refusal's first sentence says it; the rest is for whoever reads the policy.
         Err(refused) => {
             let why = refused.detail.split(". ").next().unwrap_or_default();
@@ -3818,6 +4308,9 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Resu
         }
     }
 }
+
+/// Told how much of a link's file is here, and how long it is once that's known.
+pub(crate) type Told<'a> = &'a (dyn Fn(u64, Option<u64>) + Sync);
 
 /// SHA-256 hex digest of an empty (0-byte) file.
 const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -4018,23 +4511,36 @@ pub(super) fn sealed(path: &Path) {
 /// Hashes a regular file without following symlinks.
 pub(super) fn hash_regular(path: &Path) -> Result<String, Error> {
     let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
 }
+
+/// [`hash_regular`], given up as `stop` says so: None.
+pub(super) fn hash_unless(path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
+    let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
+    hash_reader(&mut file, path, stop)
+}
+
+/// Each file `hash` read, for tests that count them.
+#[cfg(test)]
+pub(crate) static HASHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
 
 pub(crate) fn hash(path: &Path) -> Result<String, Error> {
+    #[cfg(test)]
+    HASHED.lock().unwrap().push(path.to_owned());
     let mut file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
 }
 
-fn hash_reader(file: &mut std::fs::File, path: &Path) -> Result<String, Error> {
+fn hash_reader(file: &mut std::fs::File, path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
-    loop {
+    while !stop() {
         match file.read(&mut buffer).map_err(|e| io_at(path, e))? {
-            0 => return Ok(format!("sha256:{}", hex::encode(hasher.finalize()))),
+            0 => return Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize())))),
             n => hasher.update(&buffer[..n]),
         }
     }
+    Ok(None)
 }
 
 fn io(error: platform::Error) -> Error {
@@ -4149,20 +4655,19 @@ mod audit_tests {
     }
 
     #[test]
-    fn db_read_rejects_traversal_sha256_and_ext_in_lock_files() {
+    fn db_read_takes_no_traversal_sha256_or_ext_from_lock_files() {
         let dir = tempfile::tempdir().unwrap();
         let _folder = init_project(dir.path());
         let db_path = dir.path().join(db::DB);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
 
-        // Inject a crafted traversal sha256 into lock_files.
+        // A crafted traversal sha256 in lock_files names no file here.
         conn.execute(
             "INSERT INTO lock_files (sha256, record) VALUES (?1, ?2)",
             rusqlite::params!["sha256:../../.ssh/id_rsa", r#"{"ext":".txt"}"#],
         )
         .unwrap();
-        let err = db::read(&conn, &db_path).unwrap_err();
-        assert_eq!(err.code, "project_db_invalid");
+        assert!(db::read(&conn, &db_path).unwrap().1.lock.files.is_empty());
 
         // Replace with a valid sha256 but crafted traversal ext.
         conn.execute("DELETE FROM lock_files", []).unwrap();
@@ -4172,8 +4677,7 @@ mod audit_tests {
             rusqlite::params![valid_sha, r#"{"ext":"/../../secret"}"#],
         )
         .unwrap();
-        let err = db::read(&conn, &db_path).unwrap_err();
-        assert_eq!(err.code, "project_db_invalid");
+        assert_eq!(db::read(&conn, &db_path).unwrap().1.lock.files[&valid_sha].ext, "");
     }
 
     #[cfg(unix)]
@@ -4277,17 +4781,72 @@ mod audit_tests {
         folder.update_lock(|lock| {
             lock.asset_mut("shot", "text").versions.push(Version { number: 1, run: Some(7), files: Files::from([("text".into(), sha.clone())]), ..Default::default() });
         }).unwrap();
-        folder.stays(&sha, "m1", 20).unwrap();
+        folder.stays(&sha, "m1", 20, "text.txt").unwrap();
         let copied = |to: &str| {
             let to = dir.path().join(to);
             rusqlite::Connection::open(root.join("project.db")).unwrap().execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
             to
         };
         let before = copied("before.db");
-        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().1.is_none());
+        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().2.is_none());
         let after = copied("after.db");
         let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
         assert!(newer(&after, &before) && !newer(&before, &after));
+    }
+
+    /// A file that isn't on the disk for good is named by nobody before it is: whoever gives the same bytes or finds it by its hash flushes it,
+    /// and is refused if the disk refuses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_is_not_sure_is_flushed_by_whoever_finds_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let landed = dir.path().join("landed.txt");
+        std::fs::write(&landed, "what a run made").unwrap();
+        let sha256 = hash(&landed).unwrap();
+        let made = RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha256.clone(), ..Default::default() };
+        let at = folder.adopt(&landed, &sha256, made, None, false).unwrap().0.unwrap();
+        let path = at.strip_prefix(&folder.dir).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(folder.unsure().iter().collect::<Vec<_>>(), [&path], "its landing hasn't flushed it yet");
+        let refuses = |mode| std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+        refuses(0o000);
+        // Nothing is refused to root.
+        if std::fs::File::open(&at).is_err() {
+            assert!(super::super::keep_file(&folder, &sha256).await.is_err());
+            assert!(folder.unsure().contains(&path), "the next one tries again");
+        }
+        refuses(0o444);
+        assert!(super::super::keep_file(&folder, &sha256).await.is_ok());
+        assert!(folder.unsure().is_empty());
+        folder.unsure().insert(path);
+        folder.flushed(&at);
+        assert!(folder.unsure().is_empty());
+    }
+
+    /// Two runs made the same bytes. One lands its next revision, and what it replaces stays, as the other is still on its way with it.
+    #[test]
+    fn a_file_that_a_run_on_its_way_landed_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        folder.update_walk(|walk| walk.walk.runs.extend([(7, None), (8, None)])).unwrap();
+        let lands = |run: u64, said: &str| {
+            let landed = dir.path().join("landed.txt");
+            std::fs::write(&landed, said).unwrap();
+            let sha256 = hash(&landed).unwrap();
+            let made = RunFile { run, function: "f".into(), output: "text".into(), sha256: sha256.clone(), ..Default::default() };
+            let (path, replaced, unlisted) = folder.adopt(&landed, &sha256, made, None, true).unwrap();
+            assert!(unlisted.is_none());
+            folder.drop_unused(&replaced).unwrap();
+            path.unwrap()
+        };
+        let both = lands(7, "the same bytes");
+        assert_eq!(lands(8, "the same bytes"), both);
+        let next = lands(7, "the next revision");
+        assert!(both.exists() && next.exists());
+        // Only the last to let go of it takes it along.
+        lands(8, "another revision");
+        assert!(!both.exists() && next.exists());
     }
 
     #[test]
@@ -4474,5 +5033,35 @@ mod audit_tests {
             folder.durable().sync_count() > syncs_after_durable,
             "durable Folder::act must complete fdatasync before returning"
         );
+    }
+
+    /// Saves that follow each other closely outrun each checkpoint beside them, and somebody always reads: the WAL still begins again
+    /// (cl-1657).
+    #[test]
+    fn a_wal_stays_short_while_saves_follow_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let save = |n: usize| {
+            let document = format!(r#"{{"of":"{}"}}"#, format!("{n:08}").repeat(50_000)); // every page of it changes
+            let write = "INSERT INTO project_view(singleton,document) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET document=excluded.document";
+            folder.journal_write(|tx| Ok(tx.execute(write, [&document])?)).unwrap();
+            std::fs::metadata(dir.path().join("project.db-wal")).unwrap().len()
+        };
+        let saved = std::sync::atomic::AtomicBool::new(false);
+        let longest = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| while !saved.load(std::sync::atomic::Ordering::Relaxed) {
+                    let reader = db::connect(&folder.db(), true).unwrap();
+                    let tx = reader.unchecked_transaction().unwrap();
+                    tx.query_row("SELECT length(document) FROM project_view", [], |_| Ok(())).ok();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                });
+            }
+            let savers = [0, 1, 2, 3].map(|own| scope.spawn(move || (0..375).map(|n| save(4 * n + own)).max().unwrap()));
+            let longest = savers.map(|saver| saver.join());
+            saved.store(true, std::sync::atomic::Ordering::Relaxed);
+            longest.map(Result::unwrap).into_iter().max().unwrap()
+        });
+        assert!(longest < 150_000_000, "600 MB written, and the WAL had {} MB", longest / 1_000_000);
     }
 }

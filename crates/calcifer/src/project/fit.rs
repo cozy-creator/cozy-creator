@@ -111,12 +111,13 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     };
     let hub = api.machines.hubs.default_origin();
     // What each box's render would send, which its function's needs rules read (cl-1103).
-    let asking = (!boxes.is_empty()).then(|| super::Asking::of(&project.folder)).flatten();
+    let asking = (!boxes.is_empty()).then(|| super::Asking::of(api, &project.folder)).flatten();
     let estimating = estimates(api, &project.id, &dir, &hub, boxes, asking.as_ref());
     // A machine that hasn't said what it has can't be judged: nothing is said of it.
     let Some(gpus) = gpus(api) else { return Ok(Fit { estimates: estimating.await, ..Fit::default() }) };
     let largest = gpus.iter().map(|gpu| gpu.1).max();
     let display = gpus.iter().any(|gpu| gpu.2);
+    let unusable = api.machines.frame("local").filter(|_| gpus.is_empty()).map(|frame| frame.node.gpu_problems.clone()).unwrap_or_default();
     let judging = targets.into_iter().map(|(target, assets)| {
         let (api, hub, dir) = (api.clone(), hub.clone(), dir.clone());
         async move {
@@ -133,7 +134,11 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     let (needs, estimates) = futures_util::future::join(futures_util::future::join_all(judging), estimating).await;
     let mut fit = Fit { estimates, ..Fit::default() };
     for (need, names) in needs.into_iter().flatten() {
-        let Some(line) = said(&need, largest, display) else { continue };
+        let line = match unusable.is_empty() {
+            true => said(&need, largest, display),
+            false => Some(format!("This computer can't use its GPU: {}.", unusable.join("; "))),
+        };
+        let Some(line) = line else { continue };
         fit.tools.push(ToolFit { tool: need.tool, label: need.label, names, line, bytes: need.bytes });
     }
     Ok(fit)
@@ -185,14 +190,18 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
         (Some(start), Some(finish)) if chosen.basis != Basis::None => Some((finish - start).max(0) as u64),
         _ => None,
     };
-    let faster = faster(api, hub, &job, &chosen.machine, &gpu, run_ms).await;
+    // A run on no GPU isn't timed, so a function that needs none has no time to wait for (cl-1822).
+    if run_ms.is_none() && !job.gpu {
+        return None;
+    }
+    let faster = faster(api, hub, &job, &chosen, &gpu, run_ms).await;
     Some(BoxEstimate { name, machine: chosen.machine.to_string(), card: card(&gpu), run_ms, basis: chosen.basis, faster })
 }
 
-/// What a rented card takes (`compared`) when `machine`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
+/// What a rented card takes (`compared`) when the machine of `on`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
 /// or has no GPU for a job that loads a model on one: its time there, and both times and its cost a render in a line. None: a project's
 /// own code, or no measured card qualifies.
-async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
+async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement::Offer, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
     // (`local/pkg/fn`), by nothing.
     if job.target.starts_with("local/") {
@@ -202,16 +211,19 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, g
     if !cpu && run_ms.is_none() {
         return None;
     }
+    // As fast as this, no card for rent is said, so none is asked for.
+    if run_ms.is_some_and(|ms| ms as f64 <= LONGER_S * 1e3) && !cpu {
+        return None;
+    }
     let offers = offers(api, hub).await;
     let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
     let (offer, away) = compared(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &offers, here)?;
     let there = format!("a rented {}, {} and {} a render", offer.card, about(away / 1e3), per_render(offer.usd_micros_per_hour, away));
-    let line = match (cpu, machine.is_local()) {
-        (true, true) => format!("This computer has no GPU, so this would run on its CPU, slowly. On {there}."),
-        (true, false) => format!("{machine} has no GPU, so this would run on its CPU, slowly. On {there}."),
+    let line = match (cpu, on.machine.is_local()) {
+        (true, _) => format!("{}. On {there}.", placement::no_gpu_why(on)),
         (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
-        (false, false) => format!("On {machine}'s {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
+        (false, false) => format!("On {}'s {} this takes {}; on {there}.", on.machine, card(gpu), about(here? / 1e3)),
     };
     Some(Faster { run_ms: away as u64, line })
 }
@@ -248,7 +260,7 @@ fn said(need: &Need, largest: Option<u64>, display: bool) -> Option<String> {
     let slow = need.took_s.zip(need.away.as_ref()).is_some_and(|(here, (_, away))| here > SLOWER * away && here - away > LONGER_S);
     let label = &need.label;
     let mut line = match largest {
-        None => format!("This computer has no GPU, so {label} would run on its CPU, slowly."),
+        None => format!("This computer has no GPU, and {label} needs one."),
         Some(largest) if need.bytes > 0 && need.bytes * 4 > largest * 3 => {
             format!("This computer's GPU has {}, and {label} needs about {}, so it would run slowly here.", gb(largest), gb(need.bytes * 4 / 3))
         }
@@ -301,6 +313,13 @@ fn gb(bytes: u64) -> String {
     format!("{} GB", (bytes as f64 / (1u64 << 30) as f64).round().max(1.0))
 }
 
+/// `ms` on `machine` and what that costs, if it costs: `about 22 min on rensuke, about $0.57`.
+pub(crate) fn takes(api: &Api, machine: &On, ms: i64) -> String {
+    let price = match machine { On::Machine(name) => api.machines.hourly(name), _ => None };
+    let price = price.filter(|hourly| *hourly > 0).map(|hourly| format!(", {}", per_render(hourly, ms as f64))).unwrap_or_default();
+    format!("{} on {machine}{price}", about(ms as f64 / 1e3))
+}
+
 fn about(seconds: f64) -> String {
     match seconds {
         s if s < 90.0 => format!("about {} s", s.round().max(1.0)),
@@ -336,7 +355,11 @@ async fn need_of(api: &Arc<Api>, hub: &str, dir: &FsPath, target: &str, tool: &s
     let took_s = (api.calcifer.here_ms(base, made).map(|ms| ms / 1e3))
         .or_else(|| Host::new(api).last_took(&measured, "local"))
         .or_else(|| typical_here(api, &full, made));
-    let away = away(api, &full, made, &offers(api, hub).await, took_s);
+    let offers = match took_s.is_some_and(|took| took > LONGER_S) {
+        true => offers(api, hub).await,
+        false => offers_now(hub),
+    };
+    let away = away(api, &full, made, &offers, took_s);
     Some(Need { tool: tool.to_owned(), label, bytes, took_s, away })
 }
 
@@ -450,8 +473,13 @@ async fn offers(api: &Api, hub: &str) -> Vec<Offer> {
     if let Some((_, held)) = OFFERS.lock().expect("offers lock").get(hub).filter(|(at, _)| at.elapsed() < KEPT) {
         return held.clone();
     }
-    let Ok(Ok(listed)) = tokio::time::timeout(HUB_LATE, api.machines.rental_skus(hub)).await else { return offers_now(hub) };
-    let offers: Vec<Offer> = (listed.rental_skus.iter())
+    let listed = match tokio::time::timeout(HUB_LATE, api.machines.rental_skus(hub)).await {
+        Ok(Ok(listed)) => listed.rental_skus,
+        // Rentals are paused: no card is for rent.
+        Ok(Err(refused)) if refused.code == "rental.paused" => vec![],
+        _ => return offers_now(hub),
+    };
+    let offers: Vec<Offer> = (listed.iter())
         .filter_map(|sku| {
             let one = sku.widths.iter().find(|width| width.accelerator_count == 1)?;
             Some(Offer { card: card(&sku.accelerator_model), usd_micros_per_hour: one.price_usd_micros_per_hour })
@@ -494,9 +522,40 @@ fn repository(written: &str) -> String {
     }
 }
 
-/// The checkpoint, bytes and header of a checkpoint in `lane`, else its least: a Hub model's release or checkpoint, by its card, kept a
-/// while. None: the Hub doesn't say.
+/// `written` as this computer holds it and its run takes it: the newest of its release's series, in `lane` if that's named.
+async fn here(api: &Api, written: &str, lane: Option<&str>) -> Option<Lane> {
+    let (model, release, checkpoint) = match ModelRef::parse(written).ok()? {
+        ModelRef::Hub { model, release } => (model, release, None),
+        ModelRef::Checkpoint { model, checkpoint } => (model, None, Some(checkpoint.to_string())),
+        _ => return None,
+    };
+    let held = api.machines.models_here().await.into_iter().find(|held| held.model == model.to_string())?.checkpoints;
+    let held: Vec<_> = held.into_iter().filter(|held| held.held_bytes > 0 && lane.is_none_or(|lane| held.lane == lane)).collect();
+    let releases = || held.iter().map(|held| held.release.as_str()).filter(|release| !release.is_empty());
+    let release = match &release {
+        Some(release) => api::release::newest_fix(release, releases()).unwrap_or(release),
+        None => api::release::newest(releases()).unwrap_or_default(),
+    };
+    let taken = held.iter().filter(|held| checkpoint.as_ref().map_or(held.release == release, |checkpoint| held.tree == *checkpoint));
+    let held = taken.min_by_key(|held| (held.complete != Some(true), held.bytes))?;
+    let header = ::api::hub::types::ObjectRef { sha256: held.manifest.trim_start_matches("sha256:").to_owned(), ..Default::default() };
+    Some(Lane { name: lane.unwrap_or_default().to_owned(), checkpoint: held.tree.clone(), bytes: held.bytes, header: Some(header) })
+}
+
+/// The checkpoint, bytes and header of a checkpoint in `lane`, else its least. On a person's only machine it's the one that's here, and
+/// its Hub isn't asked (cr-798). Else it's as the Hub's card says, kept a while. None: neither says.
 async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> Option<Lane> {
+    if api.machines.only_here() && let Some(held) = here(api, written, lane).await {
+        return Some(held);
+    }
+    if let Some(held) = listed(api, hub, written, lane).await {
+        return Some(held);
+    }
+    here(api, written, lane).await
+}
+
+/// The same as the Hub's card says it.
+async fn listed(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> Option<Lane> {
     let key = format!("{hub}\n{written}\n{}", lane.unwrap_or_default());
     if let Some((_, held)) = SIZED.lock().expect("sized lock").get(&key).filter(|(at, _)| at.elapsed() < KEPT) {
         return held.clone();
@@ -508,7 +567,7 @@ async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> 
     };
     let reader = api.machines.hubs.reader(hub).ok()?;
     let card = tokio::time::timeout(HUB_LATE, reader.get_model(&model_id.org, &model_id.name)).await.ok()?.ok()?;
-    api.model_tags.record_card(hub, &card);
+    api.machines.hubs.model_tags.record_card(hub, &card);
     let found = match (&checkpoint, &release) {
         (Some(checkpoint), _) => (card.releases.iter().flat_map(|release| release.lanes.iter()))
             .find(|(_, held)| &held.checkpoint == checkpoint)
@@ -538,35 +597,83 @@ async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> 
     found
 }
 
+/// What a machine is to the Hub that gives it a model's lane (`headers::lane_for`), by its status: its first GPU's compute capability;
+/// none: its CPU.
+fn hardware_of(frame: &api::machine::StatusFrame) -> tensorfs::fetch::Hardware {
+    let family = frame.gpus.first().map(|gpu| gpu.family.clone()).filter(|family| !family.is_empty());
+    let capability = |family: String| match family.strip_prefix("sm").filter(|digits| digits.len() > 1) {
+        Some(digits) => format!("{}.{}", &digits[..digits.len() - 1], &digits[digits.len() - 1..]),
+        None => family,
+    };
+    tensorfs::fetch::Hardware { gpus: family.map(capability).into_iter().collect(), ..Default::default() }
+}
+
+/// Whether `components` of model `written` (none: all of it) are on the machine whose status is `frame`, in any of its releases and lanes.
+fn whole(frame: &api::machine::StatusFrame, written: &str, components: &[String]) -> bool {
+    let named = repository(written);
+    let mut held = frame.models.iter().filter(|model| model.model.eq_ignore_ascii_case(&named)).flat_map(|model| &model.checkpoints);
+    held.any(|held| {
+        let all = held.complete == Some(true) || held.bytes > 0 && held.held_bytes >= held.bytes;
+        all || !components.is_empty() && api::machine::parts(&held.components, components).is_some_and(|(_, missing, _)| missing == 0)
+    })
+}
+
+/// The lane of `written` that a machine like `hardware` gets for a slot that reads `components`, kept a while. None: the Hub doesn't say, or
+/// it names a checkpoint, which is one lane.
+async fn given(api: &Api, hub: &str, written: &str, components: &[String], hardware: &tensorfs::fetch::Hardware) -> Option<String> {
+    static GIVEN: LazyLock<Mutex<HashMap<String, (Instant, String)>>> = LazyLock::new(Mutex::default);
+    let ModelRef::Hub { model, release } = ModelRef::parse(written).ok()? else { return None };
+    let key = format!("{hub}\n{written}\n{}\n{}", components.join(" "), hardware.gpus.join(" "));
+    if let Some((_, lane)) = GIVEN.lock().expect("given lock").get(&key).filter(|(at, _)| at.elapsed() < KEPT) {
+        return Some(lane.clone());
+    }
+    let hardware = tensorfs::fetch::Hardware { components: components.to_vec(), ..hardware.clone() };
+    let release = release.map(|release| release.to_string());
+    let lane = tokio::time::timeout(HUB_LATE, crate::hub::headers::lane_for(api, hub, &model, release.as_deref(), &hardware)).await.ok()??;
+    GIVEN.lock().expect("given lock").insert(key, (Instant::now(), lane.clone()));
+    Some(lane)
+}
+
+/// The Hub's word on model `written` of `bytes`, for a test that asks no Hub.
+#[cfg(test)]
+pub(super) fn weighs(hub: &str, written: &str, bytes: u64) {
+    let lane = Lane { name: String::new(), checkpoint: format!("sha256:{written}"), bytes, header: None };
+    SIZED.lock().unwrap().insert(format!("{hub}\n{written}\n"), (Instant::now(), Some(lane)));
+}
+
 /// What `function` of `package` waits for before it starts, as its machine fetches it (cl-1071, cl-1103): what it wants of its models by
 /// its needs rules for `request` (`super::wants`, the walk its machine makes; none: no rule answers), each slot by its Hub card's lane
 /// checkpoint with `made`'s choices and, whole, each LoRA `made` puts on it (`loras_of`, cl-1281), resolved as its machine resolves
-/// them (`needs::resolved`: of the functions it may call that no rule answers, what they all read), and the bytes of the chunks its
-/// components read, each object once across checkpoints (a
+/// them (`needs::resolved`: of the functions it may call that no rule answers, what they all read), a built-in package's functions that
+/// it calls included (`super::called`), and the bytes of the chunks its components read, each object once across checkpoints (a
 /// fine-tune composed of a base's parts shares them). A header that can't be read counts its checkpoint whole. A machine's estimate
 /// counts the fetch of what it lacks of these (cl-816, cl-1047): exactly the call's needs less what it has. Its extras are no part of
-/// it, as no call waits for them; what the Hub doesn't say in time is left out.
-pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, request: Option<&Value>) -> Vec<api::machine::ModelRef> {
+/// it, as no call waits for them; what the Hub doesn't say in time is left out. A slot that names no lane counts its model's least. With
+/// `here`, only what that machine lacks: the Hub is asked for nothing that's there whole, and gives the lane that machine gets, which can be
+/// twice as large (cl-1762).
+pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, request: Option<&Value>, here: Option<&api::machine::StatusFrame>) -> Vec<api::machine::ModelRef> {
+    let called = Arc::new(super::called(package, function));
     let wanted = match request {
         Some(req) => {
             let package_owned = package.clone();
             let function_owned = function.to_owned();
-            let req_owned = req.clone();
-            tokio::task::spawn_blocking(move || super::wants(&package_owned, &function_owned, Some(&req_owned)))
+            let (req_owned, called) = (req.clone(), called.clone());
+            tokio::task::spawn_blocking(move || super::wants(&package_owned, &called, &function_owned, Some(&req_owned)))
                 .await
                 .unwrap_or_default()
         }
-        None => super::wants(package, function, None),
+        None => super::wants(package, &called, function, None),
     };
-    held(api, hub, package, function, made, wanted).await
+    held(api, hub, package, &called, function, made, request, wanted, here).await
 }
 
 /// Reads ahead what a quote of any request of `function` reads of the Hub (its slots' cards and headers, whatever its rules say), so
 /// an edit's quote reads none (cl-1123: 44068453992's I2I edit read them on its way, 0.7 s).
 pub(super) async fn read_ahead(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>) {
-    let mut wanted = super::wants(package, function, None);
+    let called = super::called(package, function);
+    let mut wanted = super::wants(package, &called, function, None);
     wanted.needed.extend(wanted.either.drain(..).flatten().chain(wanted.extras.drain(..).flat_map(|(_, slots)| slots)));
-    held(api, hub, package, function, made, wanted).await;
+    held(api, hub, package, &called, function, made, None, wanted, None).await;
 }
 
 /// The LoRAs a box's `models` and `lora` (`made`) put on each slot of `function`, by the slot's path: bound as its render binds them
@@ -592,23 +699,31 @@ fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) ->
         .collect()
 }
 
-async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, wanted: ::needs::Wants) -> Vec<api::machine::ModelRef> {
+#[allow(clippy::too_many_arguments)]
+async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String, Arc<Value>)], function: &str, made: &Map<String, Value>, request: Option<&Value>, wanted: ::needs::Wants, here: Option<&api::machine::StatusFrame>) -> Vec<api::machine::ModelRef> {
     let Ok(interface) = Interface::parse(package.document()) else { return vec![] };
+    let theirs: Vec<(&String, Interface)> = called.iter().filter_map(|(name, document)| Some((name, Interface::parse(document).ok()?))).collect();
     let on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
         .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
         .collect();
-    // Every slot of the package, by its path: a function's own, and those of the functions it calls.
-    let slots: HashMap<&str, &Slot> = (interface.callables.iter())
+    // Every slot of the package, by its path: a function's own, and those of the functions it calls, another package's behind its name.
+    let mut slots: HashMap<String, &Slot> = (interface.callables.iter())
         .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))
-        .map(|slot| (slot.path.as_str(), slot))
+        .map(|slot| (slot.path.clone(), slot))
         .collect();
+    for (name, theirs) in &theirs {
+        slots.extend(theirs.callables.iter().flat_map(|callable| &callable.models).map(|slot| (format!("{name}/{}", slot.path), slot)));
+    }
+    // What a function that has no model of its own is told to have another package's function read (`prompt-enhancer`'s `checkpoint`).
+    let told = request.and_then(|request| request["checkpoint"].as_str()).map(str::trim).filter(|told| !told.is_empty() && interface.callables.iter().any(|callable| callable.name == function && callable.models.is_empty())).map(str::to_owned);
     // Each slot it may wait for, by its card's checkpoint, with the slot's choice and components: the cards read together, as are the
     // headers below (cl-1123: read one after another, a package's first guess in a fresh project took up to 2.75 s, 44199938129).
     let mut asked: Vec<(&str, &Slot, &String, Option<String>, bool)> = vec![];
     for path in wanted.needed.iter().chain(wanted.either.iter().flatten()) {
         let Some(slot) = slots.get(path.as_str()).filter(|_| !asked.iter().any(|(held, ..)| *held == path.as_str())) else { continue };
         let param = Weights::param(slot);
-        let Some(written) = on_box.get(param).or(slot.default.as_ref()) else { continue };
+        let told = told.as_ref().filter(|_| path.contains('/'));
+        let Some(written) = on_box.get(param).or(told).or(slot.default.as_ref()) else { continue };
         let picked = slot.default.as_deref().map(repository) != Some(repository(written));
         asked.push((path.as_str(), *slot, written, slot.lane.clone(), picked));
     }
@@ -617,13 +732,32 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
     let mut stacked: Vec<&String> = asked.iter().flat_map(|(path, ..)| loras.get(*path).into_iter().flatten()).collect();
     stacked.sort_unstable();
     stacked.dedup();
+    if let Some(here) = here {
+        asked.retain(|(_, slot, written, ..)| {
+            let (model, components) = api::model_ref::components(written);
+            !whole(here, model, &if components.is_empty() { slot.fetched_components() } else { components })
+        });
+        stacked.retain(|written| !whole(here, written, &[]));
+    }
+    let hardware = here.map(hardware_of);
+    let hardware = hardware.as_ref();
     let (cards, lora_cards) = crate::stages::stage("cards", futures_util::future::join(
-        futures_util::future::join_all(asked.iter().map(|(_, _, written, lane, _)| checkpoint(api, hub, written, lane.as_deref()))),
+        futures_util::future::join_all(asked.iter().map(|(_, slot, written, lane, _)| async move {
+            let (written, chosen) = api::model_ref::components(written);
+            let theirs = match hardware.filter(|_| lane.is_none()) {
+                Some(hardware) => given(api, hub, written, if chosen.is_empty() { &slot.components } else { &chosen }, hardware).await,
+                None => None,
+            };
+            checkpoint(api, hub, written, theirs.as_deref().or(lane.as_deref())).await
+        })),
         futures_util::future::join_all(stacked.iter().map(|written| checkpoint(api, hub, written, None))),
     ))
     .await;
     let held: HashMap<&str, (Lane, String, Vec<String>, bool)> = (asked.into_iter().zip(cards))
-        .filter_map(|((path, slot, written, _, picked), card)| Some((path, (card?, written.clone(), slot.fetched_components(), picked))))
+        .filter_map(|((path, slot, written, _, picked), card)| {
+            let (model, components) = api::model_ref::components(written);
+            Some((path, (card?, model.to_owned(), if components.is_empty() { slot.fetched_components() } else { components }, picked)))
+        })
         .collect();
     let stacked: HashMap<&String, Lane> = stacked.into_iter().zip(lora_cards).filter_map(|(written, card)| Some((written, card?))).collect();
     let resolved = ::needs::resolved(&wanted, |path| {
@@ -657,4 +791,77 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
         models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked });
     }
     models
+}
+
+#[cfg(test)]
+mod tests {
+    use api::estimate::Benchmark;
+    use serde_json::json;
+
+    use super::*;
+
+    /// The Hub is asked for a card's lane by its compute capability, which a machine's status names as its family.
+    #[test]
+    fn a_machine_is_asked_for_by_its_gpus_compute_capability() {
+        let of = |family: &str| {
+            let gpus = vec![api::machine::Gpu { family: family.into(), ..Default::default() }];
+            hardware_of(&api::machine::StatusFrame { gpus, ..Default::default() }).gpus
+        };
+        assert_eq!((of("sm89"), of("sm120"), of("apple9"), of("")), (vec!["8.9".to_owned()], vec!["12.0".into()], vec!["apple9".into()], vec![]));
+    }
+
+    /// Two boxes that nothing has timed: the one that runs a model says so, the one of a package that needs no GPU says nothing (cl-1822).
+    #[test]
+    fn only_a_box_that_needs_a_gpu_says_its_time_is_unknown() {
+        crate::project::plain_tests::deep(async {
+            let root = tempfile::tempdir().unwrap();
+            let api = crate::project::migrate_tests::build_test_api(root.path());
+            let film = root.path().join("film");
+            std::fs::create_dir_all(&film).unwrap();
+            crate::project::made_new(&api, &film, "Film", false).unwrap();
+            let film = api.projects.open(&api, &film).unwrap().id.clone();
+            let hub = api.machines.hubs.default_origin();
+            weighs(&hub, "ideogram-ai/ideogram-4-6-dev@0.1.0", 1);
+            weighs(&hub, "qwen/qwen3-vl-8b-instruct@0.1.1", 1);
+            crate::project::files_room_tests::rental(&api, "card", 1, Some(1 << 40));
+            let words = json!([{"name": "words", "type": "str", "wire": "required"}]);
+            let tell = json!({"name": "tell", "accelerator": false, "tool": {"label": "Tell"}, "request": {"fields": words}, "result": {"fields": [{"name": "words", "type": "str"}]}, "models": []});
+            api.packages.install(crate::packages_store::InstallInput {
+                package: "journeys/ends".into(),
+                version: "0.1.0".into(),
+                summary: "Answers its request".into(),
+                wasm_bytes: wat::parse_str(include_str!("../../../cozy-journeys/src/journeys/echo.wat")).unwrap(),
+                expected_sha256: None,
+                interface_doc: json!({"format": "cozy.package/1", "package": "journeys/ends", "release": "0.1.0", "functions": [tell]}),
+                wit_version: None,
+                signature: None,
+                origin: None,
+            }).unwrap();
+            let nodes = json!({"nodes": {
+                "line": {"kind": "text", "journeys/ends/tell": {"words": "A lighthouse at dusk"}},
+                "picture": {"kind": "image", "ideogram-4-6/image": {"prompt": "A lighthouse at dusk"}},
+            }});
+            let applied = crate::project::apply::apply(State(api.clone()), Path(film.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
+            assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()] }).await.map_err(|refused| refused.0.into_message()).unwrap();
+            let said: Vec<_> = fit.estimates.iter().map(|one| (one.name.as_str(), one.machine.as_str(), one.run_ms)).collect();
+            assert_eq!(said, [("picture", "card", None)]);
+            api.down().await.unwrap();
+        });
+    }
+
+    /// MiniMax-H3 has a formula beside its seconds and steps, so a benchmark that names only seconds says what a rented card takes:
+    /// whoever waits 745 s for a shot hears of one that needs 230 (cl-1808).
+    #[test]
+    fn a_shot_is_compared_by_benchmarks_that_lack_its_steps() {
+        let h3 = api::builtins::find("minimax-h3").unwrap().interface_value();
+        let size = needs::Cost::of(api::interface::entrypoint(&h3, "generate").unwrap(), &json!({"duration_s": 15.0, "turbo": true}), &needs::Pictures::new()).size;
+        assert_eq!(size.get("steps"), Some(8.0));
+        let mut references = References::default();
+        let request = JobSize { values: [("seconds".to_owned(), 15.0)].into(), ..Default::default() };
+        references.add("minimax-h3", &[Benchmark { function: "generate".into(), gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, warm_ms: 230_000, request, ..Default::default() }]);
+        let offers = [Offer { card: "RTX 5090".into(), usd_micros_per_hour: 1_500_000 }];
+        let (offer, ms) = compared(&references, "minimax-h3/generate", &size, Default::default(), &offers, Some(745_000.0)).unwrap();
+        assert_eq!((offer.card.as_str(), ms), ("RTX 5090", 230_000.0));
+    }
 }

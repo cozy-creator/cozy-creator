@@ -5,20 +5,21 @@
 
 #![forbid(unsafe_code)]
 
-pub mod pcrg;
+mod reference_tokens;
 mod schedules;
 mod solvers;
 pub mod spatial_prune;
+mod thin_clip;
+mod white_margins;
 
-pub use pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, PcrgRgbVideoGuide, prune_static_video_tokens,
-    prune_static_video_tokens_2d, prune_static_video_tokens_2d_with_rgb_guide,
-};
+pub use reference_tokens::KeptTokens;
 pub use spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
     SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
     validate_compressed_ref_coords,
 };
+pub use thin_clip::{ClipGrid, thin_clip, thin_clip_range};
+pub use white_margins::cut_white_margins;
 pub use schedules::{
     DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,
     SigmaScheduleSpec, alphas_cumprod_to_sigmas, beta_ppf_f64, build_sdxl_discrete_schedule,
@@ -33,6 +34,9 @@ pub use solvers::{
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::exec::WeightEncoding;
+use crate::prelude::{AuthorError, AuthorResult, Request};
 use crate::{Error, Result};
 
 /// Exact IEEE-754 round-to-nearest-even `f32 -> bf16` bit representation.
@@ -56,6 +60,154 @@ pub fn bf16_bits_to_f32(bits: u16) -> f32 {
 #[inline]
 pub fn quantize_bf16(v: f32) -> f32 {
     bf16_bits_to_f32(f32_to_bf16_bits(v))
+}
+
+/// Encode an `f32` slice as little-endian BF16 bytes (`vals.len() * 2` B).
+pub fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+    }
+    out
+}
+
+/// Decode little-endian BF16 bytes into `Vec<f32>` (ignores any trailing odd byte).
+pub fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+        .collect()
+}
+
+/// Convert raw little-endian bytes of `F16`, `BF16`, or `F32` tensor data into little-endian BF16 bytes.
+pub fn convert_bytes_to_bf16(dtype_name: &str, raw: &[u8]) -> Result<Vec<u8>> {
+    match dtype_name {
+        "BF16" | "bf16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Config(format!(
+                    "BF16 tensor byte length {} is not even",
+                    raw.len()
+                )));
+            }
+            Ok(raw.to_vec())
+        }
+        "F16" | "f16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Config(format!(
+                    "F16 tensor byte length {} is not even",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for &[lo, hi] in raw.as_chunks::<2>().0 {
+                let f = f16_bits_to_f32(u16::from_le_bytes([lo, hi]));
+                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
+            }
+            Ok(out)
+        }
+        "F32" | "f32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Config(format!(
+                    "F32 tensor byte length {} is not a multiple of 4",
+                    raw.len()
+                )));
+            }
+            let values = raw.as_chunks::<4>().0.iter();
+            let bf16 = values.map(|&b| f32_to_bf16_bits(f32::from_le_bytes(b)).to_le_bytes());
+            Ok(bf16.collect::<Vec<_>>().into_flattened())
+        }
+        other => Err(Error::Config(format!(
+            "unsupported tensor dtype {other:?} for BF16 conversion"
+        ))),
+    }
+}
+
+/// The slot that holds an FP16 VAE's weights in BF16, for [`in_fp16_or_bf16`].
+#[inline]
+pub fn vae_bf16_fallback_slot(slot: &str) -> String {
+    format!("{slot}_bf16")
+}
+
+/// What `run` makes on `slot`, a VAE. An FP16 one whose values outgrow the type, or that has a convolution cuDNN doesn't take in it,
+/// runs again on its BF16 slot. `run` says beside its result whether it's finite.
+pub async fn in_fp16_or_bf16<'r, T>(
+    req: &mut Request<'r>,
+    slot: &str,
+    probe_key: &str,
+    what: &str,
+    run: impl AsyncFn(&mut Request<'r>, &str) -> AuthorResult<(T, bool)>,
+) -> AuthorResult<T> {
+    let not_finite = |types: &str| AuthorError::InvalidOp { op: what.to_owned(), detail: format!("it produced values that aren't finite{types}") };
+    let failed = match run(req, slot).await {
+        Ok((made, true)) => return Ok(made),
+        Ok((_, false)) => not_finite(""),
+        Err(err) if err.is_declined() => err,
+        Err(err) => return Err(err),
+    };
+    let fallback = vae_bf16_fallback_slot(slot);
+    if req.weight_encoding(Some(slot), probe_key) != Some(WeightEncoding::F16)
+        || req.weight_encoding(Some(&fallback), probe_key) != Some(WeightEncoding::Bf16)
+    {
+        return Err(failed);
+    }
+    tracing::warn!(slot, fallback = %fallback, "{what} in FP16: {failed}; it runs again in BF16");
+    match run(req, &fallback).await? {
+        (made, true) => Ok(made),
+        (_, false) => Err(not_finite(", in FP16 and again in BF16")),
+    }
+}
+
+/// Convert raw little-endian bytes of `F32`, `BF16`, or `F16` tensor data into `Vec<f32>`.
+pub fn convert_bytes_to_f32(dtype_name: &str, raw: &[u8]) -> Result<Vec<f32>> {
+    match dtype_name {
+        "F32" | "f32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Config(format!(
+                    "F32 tensor byte length {} is not a multiple of 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect())
+        }
+        "BF16" | "bf16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Config(format!(
+                    "BF16 tensor byte length {} is not even",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+                .collect())
+        }
+        "F16" | "f16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Config(format!(
+                    "F16 tensor byte length {} is not even",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
+                .collect())
+        }
+        other => Err(Error::Config(format!(
+            "unsupported tensor dtype {other:?} for F32 conversion"
+        ))),
+    }
 }
 
 /// Mathematical shift law mapping normalized linear time `t ∈ [0, 1]` to shifted sigma.
@@ -1548,5 +1700,35 @@ mod tests {
         assert!(truncate_schedule_for_denoise(&sched, -0.2).is_err());
         assert!(truncate_schedule_for_denoise(&sched, 1.1).is_err());
         assert!(truncate_schedule_for_denoise(&[1.0], 0.5).is_err());
+    }
+
+    #[test]
+    fn f16_and_bf16_byte_converters_round_trip() {
+        assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_bits_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_bits_to_f32(0x0000), 0.0);
+        assert_eq!(f16_bits_to_f32(0x3800), 0.5);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
+        assert_eq!(f32_to_f16_bits(-1.0), 0xbc00);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::INFINITY)).is_infinite());
+
+        let vals = [0.0_f32, 1.0, -2.5, 0.125];
+        let f32_raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bf16 = convert_bytes_to_bf16("F32", &f32_raw).unwrap();
+        assert_eq!(bf16, f32_to_bf16_bytes(&vals));
+        let back = convert_bytes_to_f32("BF16", &bf16).unwrap();
+        assert_eq!(back, bf16_bytes_to_f32(&bf16));
+        assert_eq!(back, vals);
+
+        let f16_raw: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        assert_eq!(convert_bytes_to_f32("f16", &f16_raw).unwrap(), vals);
+        assert_eq!(convert_bytes_to_bf16("f16", &f16_raw).unwrap(), bf16);
+        assert!(convert_bytes_to_bf16("i8", &[]).is_err());
+        assert!(convert_bytes_to_f32("f32", &[0, 1, 2]).is_err());
     }
 }
