@@ -468,6 +468,8 @@ impl DeviceResidencyState {
 pub struct GpuDeviceResidency {
     gpu_id: i32,
     state: Mutex<DeviceResidencyState>,
+    #[cfg(test)]
+    reclaim_invocations: std::sync::atomic::AtomicU64,
 }
 
 impl GpuDeviceResidency {
@@ -483,7 +485,15 @@ impl GpuDeviceResidency {
                 next_reservation_id: 1,
                 reservations: BTreeMap::new(),
             }),
+            #[cfg(test)]
+            reclaim_invocations: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn reclaim_invocations(&self) -> u64 {
+        self.reclaim_invocations
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[inline]
@@ -550,6 +560,45 @@ impl GpuDeviceResidency {
         if let Some(mgr) = varena::GpuMemoryManager::get(self.gpu_id) {
             mgr.set_vram_cap(st.software_cap_bytes.and_then(|c| usize::try_from(c).ok()));
         }
+    }
+
+    /// Update this GPU's software VRAM cap and cooperatively reclaim any over-cap `varena`
+    /// allocation, returning `(actual_vram_bytes, reclaimed_bytes)`.
+    pub fn apply_software_vram_cap_and_reclaim(&self, cap_bytes: Option<u64>) -> (u64, u64) {
+        #[cfg(test)]
+        self.reclaim_invocations
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let normalized = cap_bytes.filter(|&c| c > 0);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.software_cap_bytes = normalized;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(mgr) = varena::GpuMemoryManager::get(self.gpu_id) {
+            let cap_usize = normalized.and_then(|c| usize::try_from(c).ok());
+            let nvml_used = || -> u64 {
+                varena::nvml_process_used_bytes(self.gpu_id, std::process::id()).unwrap_or(0)
+            };
+            match mgr.apply_vram_cap_and_reclaim(cap_usize) {
+                Ok(report) => {
+                    return (
+                        (report.actual_vram_bytes as u64).max(nvml_used()),
+                        report.reclaimed_bytes as u64,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        gpu_id = self.gpu_id,
+                        cap_mib = normalized.map(|c| c >> 20),
+                        error = %err,
+                        "varena apply_vram_cap_and_reclaim failed"
+                    );
+                    return ((mgr.total_accounted_bytes() as u64).max(nvml_used()), 0);
+                }
+            }
+        }
+        let snap = self.snapshot();
+        (snap.model_weight_vram_bytes, 0)
     }
 
     pub fn snapshot(&self) -> GpuResidencySnapshot {

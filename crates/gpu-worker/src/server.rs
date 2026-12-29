@@ -1006,6 +1006,10 @@ pub struct ExecutorSession {
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     start_gpu_memory_limit: Option<u64>,
+    /// External GPU arbiter lease cap currently active on this session (`None` when running
+    /// without an external arbiter lease). Tracked separately from `start_display_limit` so
+    /// fluctuating desktop display limits never trigger idle reclaim or CUDA graph invalidation.
+    external_vram_cap_bytes: Option<u64>,
     start_display_limit: Vec<u64>,
     shared_gpu: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
@@ -1029,6 +1033,8 @@ pub struct ExecutorSession {
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
+    /// Shared live VRAM cap controller (`Command::SetVramCap` -> step-boundary shrink/expand).
+    vram_cap_controller: Arc<strassen::LiveVramCapController>,
     /// Single authoritative per-GPU memory coordinator tracking model weight pools and
     /// registered ephemeral/cache pools (`VmmScratchPool`, cuDNN/graph mempools).
     vram_authority: Arc<GpuMemoryAuthority>,
@@ -1118,6 +1124,10 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .forget_project(project)
         }));
+        let vram_cap_controller = strassen::LiveVramCapController::new_arc();
+        let yield_registry = Arc::new(ActiveYieldRegistry::with_vram_cap(Arc::clone(
+            &vram_cap_controller,
+        )));
         Self {
             config,
             started: false,
@@ -1127,6 +1137,7 @@ impl ExecutorSession {
             vram_budget_bytes,
             vram_cap_bytes,
             start_gpu_memory_limit: None,
+            external_vram_cap_bytes: None,
             start_display_limit: Vec::new(),
             shared_gpu: false,
             constructions: BTreeMap::new(),
@@ -1147,7 +1158,8 @@ impl ExecutorSession {
             paused_state: None,
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
-            yield_registry: Arc::new(ActiveYieldRegistry::default()),
+            yield_registry,
+            vram_cap_controller,
             vram_authority,
             worker_state,
             #[cfg(feature = "cuda")]
@@ -1180,6 +1192,16 @@ impl ExecutorSession {
         self.wait_for_active_concurrent_llm();
         Arc::get_mut(&mut self.plugin_host)
             .expect("plugin_host_mut called while concurrent LLM invoke holds Arc")
+    }
+
+    /// True when at least one `ConcurrencyMode::Multiplexed` LLM invoke thread is active.
+    fn has_active_concurrent_llm(&self) -> bool {
+        *self
+            .active_llm_tasks
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            > 0
     }
 
     /// Block until all concurrently spawned multiplexed invoke threads have finished and released
@@ -1665,6 +1687,11 @@ impl ExecutorSession {
         Arc::clone(&self.yield_registry)
     }
 
+    /// Shared live VRAM cap controller for out-of-band `Command::SetVramCap`.
+    pub(crate) fn vram_cap_controller(&self) -> Arc<strassen::LiveVramCapController> {
+        Arc::clone(&self.vram_cap_controller)
+    }
+
     /// Returns `true` once any CUDA device bound to this session (or the whole process for an
     /// unattributed/standalone fault) has been poisoned by a sticky fatal driver fault
     /// (`cl-1415` / RB-1). Healthy sibling GPU lanes in the same daemon return `false` so they
@@ -1792,6 +1819,12 @@ impl ExecutorSession {
                 }
                 Ok(None)
             }
+            Command::SetVramCap(cmd) => {
+                let cap = (cmd.gpu_memory_limit > 0).then_some(cmd.gpu_memory_limit);
+                self.vram_cap_controller.request_cap(cap, cmd.cap_seq);
+                self.on_drain_vram_cap(cmd, writer)?;
+                Ok(None)
+            }
             Command::Release(release) => {
                 self.on_release(&release.constructions);
                 self.emit_residency_report(writer, true)?;
@@ -1839,6 +1872,182 @@ impl ExecutorSession {
         if cmd.worker_incarnation != 0 && cmd.worker_incarnation != inc { return refusal("detach_shared_weight_slab", "stale_worker_incarnation", &format!("expected {inc}, got {}", cmd.worker_incarnation)); }
         let _ = self.worker_state.shared_slabs().detach_slab(&cmd.slab_id);
         Frame { reply: "detach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
+    }
+
+    /// Effective non-display software cap combining any CLI cap, `Start.gpu_memory_limit`, and
+    /// `external_vram_cap_bytes` (strictly independent of fluctuating desktop `display_limit`).
+    fn effective_external_cap_bytes(&self) -> Option<u64> {
+        [
+            self.config.explicit_vram_cap_bytes.filter(|&c| c > 0),
+            self.start_gpu_memory_limit.filter(|&c| c > 0),
+            self.external_vram_cap_bytes.filter(|&c| c > 0),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Apply `cap_bytes` to all loaded idle warm runners (retiring captured CUDA graphs and
+    /// demoting over-cap weights) and to every device's `GpuResidencyContext` / `varena`
+    /// allocator, returning the post-reclaim actual VRAM bytes.
+    fn apply_vram_cap_and_reclaim_idle(&mut self, cap_bytes: Option<u64>) -> u64 {
+        #[cfg(test)]
+        self.test_hooks.applied_idle_vram_caps.push(cap_bytes);
+
+        let mut max_runner_actual = 0u64;
+        for loaded in self.constructions.values() {
+            let (runner_actual, _) = loaded.warm_runner.apply_live_vram_cap(cap_bytes);
+            max_runner_actual = max_runner_actual.max(runner_actual);
+        }
+
+        let effective_devs = parse_all_cuda_devices(&self.devices);
+        let target_devs: Vec<i32> = if effective_devs.is_empty() {
+            vec![first_device_ordinal(&self.devices).unwrap_or(0)]
+        } else {
+            effective_devs
+        };
+        let single_dev = target_devs.len() == 1;
+        let mut dev_actual_max = 0u64;
+        for &dev in &target_devs {
+            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
+            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
+            let (dev_actual, _) = ctx.apply_software_vram_cap_and_reclaim(cap_bytes);
+            dev_actual_max = dev_actual_max.max(dev_actual);
+        }
+        #[cfg(feature = "cuda")]
+        let has_live_device_accounting = target_devs
+            .iter()
+            .any(|&dev| varena::GpuMemoryManager::get(dev).is_some());
+        #[cfg(not(feature = "cuda"))]
+        let has_live_device_accounting = false;
+        // Report strictly post-reclaim device usage when `varena`/NVML is active rather than
+        // taking `max(pre_reclaim_runner_actual, post_reclaim_dev_actual)`.
+        if has_live_device_accounting {
+            dev_actual_max
+        } else {
+            dev_actual_max.max(max_runner_actual)
+        }
+    }
+
+    /// Synchronize only idle warm runners whose last applied live cap differs from `cap_bytes`
+    /// (for example, after an active sibling model consumed `ExpandVram` mid-run).
+    fn sync_stale_idle_warm_runners(&mut self, cap_bytes: Option<u64>) {
+        let mut any_synced = false;
+        for (name, loaded) in &self.constructions {
+            if loaded.warm_runner.needs_vram_cap_sync(cap_bytes) {
+                let _ = loaded.warm_runner.apply_live_vram_cap(cap_bytes);
+                #[cfg(test)]
+                self.test_hooks
+                    .synced_stale_warm_runners
+                    .push((name.clone(), cap_bytes));
+                let _ = name;
+                any_synced = true;
+            }
+        }
+        if any_synced {
+            let effective_devs = parse_all_cuda_devices(&self.devices);
+            let target_devs: Vec<i32> = if effective_devs.is_empty() {
+                vec![first_device_ordinal(&self.devices).unwrap_or(0)]
+            } else {
+                effective_devs
+            };
+            let single_dev = target_devs.len() == 1;
+            for &dev in &target_devs {
+                let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
+                let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+                record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
+                ctx.set_software_vram_cap(cap_bytes);
+            }
+        }
+    }
+
+    /// True if any device managed by this session currently holds resident/accounted VRAM
+    /// strictly exceeding `cap_bytes`.
+    fn resident_vram_exceeds_cap(&self, cap_bytes: u64) -> bool {
+        let effective_devs = parse_all_cuda_devices(&self.devices);
+        let target_devs: Vec<i32> = if effective_devs.is_empty() {
+            vec![first_device_ordinal(&self.devices).unwrap_or(0)]
+        } else {
+            effective_devs
+        };
+        for &dev in &target_devs {
+            #[cfg(feature = "cuda")]
+            if let Some(mgr) = varena::GpuMemoryManager::get(dev)
+                && (mgr.total_accounted_bytes() as u64) > cap_bytes
+            {
+                return true;
+            }
+            if let Some(ctx) = self.vram_authority.device(dev)
+                && ctx.snapshot().model_weight_vram_bytes > cap_bytes
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Update the session's cached VRAM cap policy from `cmd`, and if the pending cap was not
+    /// already claimed and applied at an active `Invoke` step boundary (and no multiplexed LLM
+    /// task is actively running on its worker thread), apply it now while idle (invalidating idle
+    /// warm runners' CUDA graphs, reclaiming over-cap weights and `varena` slabs, and emitting
+    /// `Event::VramCapApplied` + `Event::ResidencyReport`). When an active model already claimed
+    /// and acknowledged the update mid-run, still widen/synchronize any other idle warm runners
+    /// whose last applied cap is stale so they do not stay stuck at a prior shrunken budget.
+    fn on_drain_vram_cap<W: Write + Send>(
+        &mut self,
+        cmd: executor_api::SetVramCap,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let cap = (cmd.gpu_memory_limit > 0).then_some(cmd.gpu_memory_limit);
+        let latest_seq = self
+            .vram_cap_controller
+            .highest_requested_seq()
+            .max(self.vram_cap_controller.last_applied_seq());
+        if cmd.cap_seq == 0 || cmd.cap_seq >= latest_seq {
+            self.external_vram_cap_bytes = cap;
+            self.start_gpu_memory_limit = cap;
+            self.refresh_live_vram_policy();
+        }
+
+        // Never claim `take_pending()` or block/mutate `varena` from the command loop while a
+        // `ConcurrencyMode::Multiplexed` LLM worker is actively executing token steps; the worker
+        // thread applies the pending cap cleanly between token steps (and on final task exit).
+        if self.has_active_concurrent_llm() {
+            return Ok(());
+        }
+
+        let Some(pending) = self.vram_cap_controller.take_pending() else {
+            let target_cap = self.effective_external_cap_bytes();
+            self.sync_stale_idle_warm_runners(target_cap);
+            return Ok(());
+        };
+
+        let actual_vram_bytes = self.apply_vram_cap_and_reclaim_idle(pending.cap_bytes);
+
+        let notified_via_sink = self.vram_cap_controller.mark_applied(
+            pending.cap_bytes,
+            actual_vram_bytes,
+            pending.cap_seq,
+        );
+        if !notified_via_sink {
+            let frame = Frame {
+                event: Some(Event::VramCapApplied),
+                ok: true,
+                vram_cap_bytes: pending.cap_bytes.unwrap_or(0),
+                actual_vram_bytes,
+                cap_seq: pending.cap_seq,
+                hello: executor_api::Hello {
+                    gpu_uuid: self.worker_state.gpu_uuid().0,
+                    worker_incarnation: self.worker_state.worker_incarnation(),
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            };
+            write_frame(&mut *writer, &frame)?;
+            self.emit_residency_report(writer, true)?;
+        }
+        Ok(())
     }
 
     fn emit_residency_report<W: Write + Send>(
@@ -2404,7 +2613,30 @@ impl ExecutorSession {
                 "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process",
             );
         }
-        self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
+        let prev_external_cap = self.external_vram_cap_bytes;
+        let live_override = self.vram_cap_controller.live_cap_override();
+        let start_ext_cap = start.external_vram_cap_bytes.filter(|&n| n > 0);
+        let clamped_ext_cap = match (start_ext_cap, live_override) {
+            (Some(ext), Some(Some(live_cap))) => Some(ext.min(live_cap)),
+            (Some(ext), _) => Some(ext),
+            (None, Some(Some(live_cap))) => Some(live_cap),
+            (None, _) => None,
+        };
+        let requested_limit = match (start.gpu_memory_limit.filter(|&n| n > 0), start_ext_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        // Never let an in-flight `Command::Start` built prior to an out-of-band `SetVramCap`
+        // clobber a tighter live arbiter cap back upward.
+        self.external_vram_cap_bytes = clamped_ext_cap;
+        self.start_gpu_memory_limit = match live_override {
+            Some(Some(live_cap)) => Some(match requested_limit {
+                Some(s) => s.min(live_cap),
+                None => live_cap,
+            }),
+            Some(None) | None => requested_limit,
+        };
         self.start_display_limit = start.display_limit;
         self.stage_memo_settings = start.memo;
         self.worker_state.stage_memo_cache().configure(start.memo);
@@ -2418,6 +2650,30 @@ impl ExecutorSession {
         }
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
+        // Reclaim idle warm runners / `varena` on `Start` only when the external arbiter lease's
+        // own cap changed (or resident VRAM exceeds the external cap) — never when only desktop
+        // `display_limit` changed. Also widen any idle warm runner left stale after a sibling
+        // active model consumed `ExpandVram` mid-run.
+        if !self.has_active_concurrent_llm()
+            && (self.external_vram_cap_bytes.is_some() || prev_external_cap.is_some())
+        {
+            let target_cap = self.effective_external_cap_bytes();
+            let ext_changed = self.external_vram_cap_bytes != prev_external_cap;
+            let ext_tightened = match (prev_external_cap, self.external_vram_cap_bytes) {
+                (Some(old), Some(new)) => new < old,
+                (None, Some(_)) => !self.constructions.is_empty(),
+                _ => false,
+            };
+            let exceeds_resident = target_cap.is_some_and(|cap| self.resident_vram_exceeds_cap(cap));
+            if ext_tightened
+                || exceeds_resident
+                || (ext_changed && (!self.constructions.is_empty() || prev_external_cap.is_some()))
+            {
+                let _ = self.apply_vram_cap_and_reclaim_idle(target_cap);
+            } else if self.external_vram_cap_bytes.is_some() {
+                self.sync_stale_idle_warm_runners(target_cap);
+            }
+        }
         let kernels_absent =
             if cfg!(any(feature = "cuda", feature = "metal")) || self.active_wasm_sha256.is_some() {
                 String::new()
@@ -6360,6 +6616,7 @@ impl ExecutorSession {
             cancelled_ids: Arc::clone(&self.cancelled_ids),
             active_fetcher: Arc::clone(&self.active_fetcher),
             worker_state: Arc::clone(&self.worker_state),
+            vram_cap_controller: Arc::clone(&self.vram_cap_controller),
             authority_scope,
             policies,
             quant_policy,
@@ -6417,6 +6674,10 @@ impl ExecutorSession {
                 let worker_state = Arc::clone(&self.worker_state);
                 let cancelled_ids = Arc::clone(&self.cancelled_ids);
                 let serving = self.active_fetcher.serving(&req_id, None);
+                let vram_cap_controller = Arc::clone(&self.vram_cap_controller);
+                let vram_authority = Arc::clone(&self.vram_authority);
+                let warm_runner_for_drain = Arc::clone(&exec.warm_runner);
+                let drain_devs = exec.target_devs.clone();
                 let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
                     let held = (gang_vram_guard, active_model_leases, invoke_lease_guard, serving);
                     let _stage_step_clock_guard = StageStepClockGuard(thread_req_id.clone());
@@ -6441,6 +6702,41 @@ impl ExecutorSession {
                     // Whoever waits for the last answer to end finds its memory free to take, and nothing is asked for in an answered call's name.
                     drop(held);
                     active_guard.finish(|last| {
+                        // If a live `SetVramCap` arrived while multiplexed tasks were winding down
+                        // and was not yet claimed by `WorkerLlmHost`, drain it now on the last task
+                        // before decrementing `active_llm_tasks` to 0 so it is never orphaned.
+                        if last && let Some(pending) = vram_cap_controller.take_pending() {
+                            let (runner_actual, _) =
+                                warm_runner_for_drain.apply_live_vram_cap(pending.cap_bytes);
+                            let mut dev_actual_max = 0u64;
+                            let target_devs = if drain_devs.is_empty() {
+                                vec![report_dev]
+                            } else {
+                                drain_devs.clone()
+                            };
+                            for &dev in &target_devs {
+                                let ctx = vram_authority.get_or_create_device(dev, 0);
+                                let (dev_actual, _) =
+                                    ctx.apply_software_vram_cap_and_reclaim(pending.cap_bytes);
+                                dev_actual_max = dev_actual_max.max(dev_actual);
+                            }
+                            #[cfg(feature = "cuda")]
+                            let has_live_accounting = target_devs
+                                .iter()
+                                .any(|&dev| varena::GpuMemoryManager::get(dev).is_some());
+                            #[cfg(not(feature = "cuda"))]
+                            let has_live_accounting = false;
+                            let actual = if has_live_accounting {
+                                dev_actual_max
+                            } else {
+                                dev_actual_max.max(runner_actual)
+                            };
+                            vram_cap_controller.mark_applied(
+                                pending.cap_bytes,
+                                actual,
+                                pending.cap_seq,
+                            );
+                        }
                         // A poisoned worker's reply says so itself.
                         if frame.poisoned.is_empty() {
                             ActiveYieldRegistry::emit_residency_to_sink(
@@ -6705,6 +7001,7 @@ struct PreparedPluginExecution {
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     worker_state: Arc<WorkerState>,
+    vram_cap_controller: Arc<strassen::LiveVramCapController>,
     authority_scope: Option<String>,
     policies: RunPolicies,
     quant_policy: strassen::adapter::QuantPolicy,
@@ -6749,6 +7046,7 @@ fn run_prepared_plugin_invoke(
         cancelled_ids,
         active_fetcher,
         worker_state,
+        vram_cap_controller,
         authority_scope,
         policies,
         quant_policy,
@@ -6785,6 +7083,7 @@ fn run_prepared_plugin_invoke(
         vram_cap_bytes,
         sidecar_path: &sidecar_path,
         quant_policy,
+        vram_cap_controller: Some(vram_cap_controller),
     };
     let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
     struct NcclInvokeGuard {
@@ -10444,6 +10743,7 @@ impl ActiveYieldRegistryState {
 #[derive(Default)]
 pub(crate) struct ActiveYieldRegistry {
     state: Mutex<ActiveYieldRegistryState>,
+    vram_cap_controller: Option<Arc<strassen::LiveVramCapController>>,
 }
 
 thread_local! {
@@ -10470,6 +10770,13 @@ pub(crate) fn active_yield_gate(
 }
 
 impl ActiveYieldRegistry {
+    pub(crate) fn with_vram_cap(vram_cap_controller: Arc<strassen::LiveVramCapController>) -> Self {
+        Self {
+            state: Mutex::new(ActiveYieldRegistryState::default()),
+            vram_cap_controller: Some(vram_cap_controller),
+        }
+    }
+
     /// Record an incoming `Command::Invoke` read on the IPC thread before `on_invoke` registers
     /// its gate, clearing any stale clean-yield latch from an earlier attempt of `request_id`.
     pub(crate) fn note_queued_invoke(
@@ -10507,7 +10814,12 @@ impl ActiveYieldRegistry {
         request_id: &str,
         attempt_id: Option<executor_api::AttemptId>,
     ) -> Arc<strassen::yield_gate::StepYieldGate> {
-        let gate = strassen::yield_gate::StepYieldGate::new_arc();
+        let gate = match &self.vram_cap_controller {
+            Some(ctrl) => {
+                strassen::yield_gate::StepYieldGate::new_arc_with_vram_cap(Arc::clone(ctrl))
+            }
+            None => strassen::yield_gate::StepYieldGate::new_arc(),
+        };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.queued_attempts.remove(request_id);
         // Clear any stale latch for this `request_id`; only apply if it matches this attempt.
@@ -10778,9 +11090,93 @@ impl Drop for RunningCall {
     }
 }
 
+/// Until it drops, any live step-boundary `Command::SetVramCap` applied by an active session
+/// updates `GpuMemoryAuthority` and emits `Event::VramCapApplied` + `Event::ResidencyReport`
+/// immediately on the IPC stream.
+struct TellsVramCapApplied(Arc<strassen::LiveVramCapController>);
+
+impl TellsVramCapApplied {
+    fn through(
+        controller: Arc<strassen::LiveVramCapController>,
+        sink: Arc<dyn FrameSink>,
+        worker_state: Arc<WorkerState>,
+        vram_authority: Arc<GpuMemoryAuthority>,
+        device: i32,
+        places: Places,
+    ) -> Self {
+        controller.set_on_applied(Some(Arc::new(move |cap_bytes, actual_vram_bytes, cap_seq| {
+            let ctx = vram_authority.get_or_create_device(device, 0);
+            ctx.set_software_vram_cap(cap_bytes);
+            let frame = Frame {
+                event: Some(Event::VramCapApplied),
+                ok: true,
+                vram_cap_bytes: cap_bytes.unwrap_or(0),
+                actual_vram_bytes,
+                cap_seq,
+                hello: executor_api::Hello {
+                    gpu_uuid: worker_state.gpu_uuid().0,
+                    worker_incarnation: worker_state.worker_incarnation(),
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            };
+            if let Ok(val) = serde_json::to_value(&frame) {
+                let _ = sink.send_frame(&val);
+            }
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            ActiveYieldRegistry::emit_residency_to_sink(&worker_state, device, &places, &sink, idle);
+        })));
+        Self(controller)
+    }
+
+    fn through_reply_fn(
+        controller: Arc<strassen::LiveVramCapController>,
+        emit_frame: Arc<dyn Fn(Frame) + Send + Sync>,
+        worker_state: Arc<WorkerState>,
+        vram_authority: Arc<GpuMemoryAuthority>,
+        device: i32,
+        places: Places,
+    ) -> Self {
+        controller.set_on_applied(Some(Arc::new(move |cap_bytes, actual_vram_bytes, cap_seq| {
+            let ctx = vram_authority.get_or_create_device(device, 0);
+            ctx.set_software_vram_cap(cap_bytes);
+            let frame = Frame {
+                event: Some(Event::VramCapApplied),
+                ok: true,
+                vram_cap_bytes: cap_bytes.unwrap_or(0),
+                actual_vram_bytes,
+                cap_seq,
+                hello: executor_api::Hello {
+                    gpu_uuid: worker_state.gpu_uuid().0,
+                    worker_incarnation: worker_state.worker_incarnation(),
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            };
+            emit_frame(frame);
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            let res_frame = build_residency_report_frame(
+                &worker_state,
+                device,
+                places.resident(&worker_state.vram_authority(), &[device]),
+                idle,
+            );
+            emit_frame(res_frame);
+        })));
+        Self(controller)
+    }
+}
+
+impl Drop for TellsVramCapApplied {
+    fn drop(&mut self) {
+        self.0.set_on_applied(None);
+    }
+}
+
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
 /// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`,
-/// and `Command::AbortNcclComm` out-of-band so active invokes never block control frames (`cr-497`).
+/// `Command::SetVramCap`, and `Command::AbortNcclComm` out-of-band so active invokes never
+/// block control frames.
 fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
@@ -10791,6 +11187,8 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
+        /// Drain a `SetVramCap` already registered on `vram_cap_controller` out-of-band.
+        DrainVramCap(executor_api::SetVramCap),
         /// The state for the `Invoke` right behind it to go on from.
         PausedState(SharedSlabRo),
         Reply(Frame),
@@ -10803,12 +11201,36 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
     let cancel_reg = session.cancel_registry();
     let yield_reg = session.yield_registry();
+    let reader_vram_cap = session.vram_cap_controller();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
     let (llm_yield_sink, state_sink, ram_sink) = (yield_sink.clone(), yield_sink.clone(), yield_sink.clone());
     let (places, device) = (session.places.clone(), first_device_ordinal(&session.devices).unwrap_or(0));
     let _tells = yield_sink.clone().map(TellsSlower::through);
     let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
+    let _vram_cap_applied = match yield_sink.clone() {
+        Some(sink) => TellsVramCapApplied::through(
+            session.vram_cap_controller(),
+            sink,
+            session.worker_state(),
+            session.vram_authority(),
+            device,
+            places.clone(),
+        ),
+        None => {
+            let reply_tx = tx.clone();
+            TellsVramCapApplied::through_reply_fn(
+                session.vram_cap_controller(),
+                Arc::new(move |frame| {
+                    let _ = reply_tx.send(ReaderMsg::Reply(frame));
+                }),
+                session.worker_state(),
+                session.vram_authority(),
+                device,
+                places.clone(),
+            )
+        }
+    };
     let reader_handle = std::thread::Builder::new()
         .name("gpu-worker-ipc-reader".into())
         .spawn(move || {
@@ -10884,6 +11306,13 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 if give_back_ram(ram) && let Some(sink) = &ram_sink {
                                     let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
                                     ActiveYieldRegistry::emit_residency_to_sink(&reader_worker_state, device, &places, sink, idle);
+                                }
+                            }
+                            Ok(Command::SetVramCap(cmd)) => {
+                                let cap = (cmd.gpu_memory_limit > 0).then_some(cmd.gpu_memory_limit);
+                                reader_vram_cap.request_cap(cap, cmd.cap_seq);
+                                if tx.send(ReaderMsg::DrainVramCap(cmd)).is_err() {
+                                    break;
                                 }
                             }
                             Ok(Command::ForgetProject(forget)) => {
@@ -11000,6 +11429,12 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     while let Ok(msg) = rx.recv() {
         match msg {
             ReaderMsg::PausedState(state) => session.resume_state = Some(state),
+            ReaderMsg::DrainVramCap(cmd) => {
+                if let Err(err) = session.on_drain_vram_cap(cmd, writer) {
+                    result = Err(Error::Io(err));
+                    break;
+                }
+            }
             ReaderMsg::Command(Command::Invoke(invoke))
                 if llm_yield_sink.is_some()
                     && session.invoke_concurrency_mode(&invoke) == ConcurrencyMode::Multiplexed =>
@@ -11066,6 +11501,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
         }
     }
     session.wait_for_active_concurrent_llm();
+    drop(_vram_cap_applied);
     demux.close();
     drop(rx);
     if result.is_ok() && !session.is_cuda_poisoned() {
@@ -12237,6 +12673,7 @@ mod tests {
             constructions: vec![],
             memo: None,
             gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+            external_vram_cap_bytes: None,
             shared: false,
             display_limit: vec![],
                 wasm_module: None,
@@ -12464,6 +12901,7 @@ mod tests {
                 constructions: vec![],
                 memo: None,
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: vec![],
                 wasm_module: None,
@@ -12610,6 +13048,7 @@ mod tests {
                     constructions: vec![],
                     memo: None,
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    external_vram_cap_bytes: None,
                     shared: false,
                     display_limit: vec![],
                     wasm_module: None,
@@ -12673,6 +13112,7 @@ mod tests {
                     constructions: vec![],
                     memo: None,
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    external_vram_cap_bytes: None,
                     shared: false,
                     display_limit: vec![],
                     wasm_module: None,
@@ -13491,6 +13931,7 @@ mod tests {
                     constructions: vec![],
                     memo: None,
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    external_vram_cap_bytes: None,
                     shared: false,
                     display_limit: vec![],
                     wasm_module: None,
@@ -13556,6 +13997,7 @@ mod tests {
                 constructions: vec![],
                 memo: None,
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: vec![],
                 wasm_module: None,
@@ -13638,6 +14080,7 @@ mod tests {
                 constructions: vec![],
                 memo: None,
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: vec![],
                 wasm_module: None,
@@ -13796,6 +14239,7 @@ mod tests {
                 constructions: Vec::new(),
                 memo: None,
                 gpu_memory_limit: None,
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: Vec::new(),
                 wasm_module: None,
@@ -13819,6 +14263,7 @@ mod tests {
                 constructions: Vec::new(),
                 memo: None,
                 gpu_memory_limit: Some(16 * gib),
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: Vec::new(),
                 wasm_module: None,
@@ -13844,6 +14289,7 @@ mod tests {
                 constructions: Vec::new(),
                 memo: None,
                 gpu_memory_limit: None,
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: vec![20 * gib],
                 wasm_module: None,
@@ -13870,6 +14316,7 @@ mod tests {
                 constructions: Vec::new(),
                 memo: None,
                 gpu_memory_limit: None,
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: Vec::new(),
                 wasm_module: None,
@@ -13889,6 +14336,7 @@ mod tests {
                 constructions: Vec::new(),
                 memo: None,
                 gpu_memory_limit: Some(8 * gib),
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: Vec::new(),
                 wasm_module: None,
@@ -13913,6 +14361,7 @@ mod tests {
                 constructions: Vec::new(),
                 memo: None,
                 gpu_memory_limit: Some(16 * gib),
+                external_vram_cap_bytes: None,
                 shared: false,
                 display_limit: Vec::new(),
                 wasm_module: None,
@@ -14863,6 +15312,7 @@ mod tests {
             constructions: vec![],
             memo: None,
             gpu_memory_limit: None,
+            external_vram_cap_bytes: None,
             shared: true,
             display_limit: Vec::new(),
             wasm_module: None,
@@ -14879,6 +15329,7 @@ mod tests {
             constructions: vec![],
             memo: None,
             gpu_memory_limit: None,
+            external_vram_cap_bytes: None,
             shared: false,
             display_limit: Vec::new(),
             wasm_module: None,
@@ -17441,6 +17892,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     pub(super) struct ExecutorTestHooks {
         pub(super) device_total_mem: Option<Option<u64>>,
         pub(super) parallel_capabilities: Option<Vec<executor_api::ParallelCapability>>,
+        pub(super) applied_idle_vram_caps: Vec<Option<u64>>,
+        pub(super) synced_stale_warm_runners: Vec<(String, Option<u64>)>,
     }
 
     impl Default for ExecutorTestHooks {
@@ -17448,6 +17901,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             Self {
                 device_total_mem: Some(None),
                 parallel_capabilities: None,
+                applied_idle_vram_caps: Vec::new(),
+                synced_stale_warm_runners: Vec::new(),
             }
         }
     }
@@ -19607,6 +20062,675 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "v2 primary with legacy v1 LoRA slot must stay allowed, got: {} ({})",
             lora_reply.code,
             lora_reply.detail
+        );
+    }
+
+    #[test]
+    fn set_vram_cap_updates_residency_emits_applied_and_deduplicates_step_boundary_drain() {
+        const GIB: u64 = 1 << 30;
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 96 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(96 * GIB));
+
+        let start_reply = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "flux_3_klein:app".into(),
+                gpu_memory_limit: Some(94 * GIB),
+                external_vram_cap_bytes: Some(94 * GIB),
+                ..Default::default()
+            }))
+            .expect("Start reply");
+        assert!(start_reply.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(94 * GIB));
+
+        // 1. Live shrink while idle: emits Event::VramCapApplied + Event::ResidencyReport and
+        //    lowers both ExecutorSession::vram_cap_bytes and GpuDeviceResidency software cap.
+        let mut wire_buf = Vec::new();
+        let ret = session
+            .handle_command_with_writer(
+                Command::SetVramCap(executor_api::SetVramCap {
+                    gpu_memory_limit: 47 * GIB,
+                    cap_seq: 1,
+                }),
+                &mut wire_buf,
+            )
+            .expect("SetVramCap shrink");
+        assert!(ret.is_none());
+        assert_eq!(session.vram_cap_bytes(), Some(47 * GIB));
+        let dev0 = session.vram_authority().device(0).expect("device 0 context");
+        assert_eq!(dev0.snapshot().software_cap_bytes, Some(47 * GIB));
+
+        let mut cursor = std::io::Cursor::new(&wire_buf);
+        let mut frames = Vec::new();
+        while let Some(raw) = read_frame(&mut cursor).unwrap() {
+            frames.push(serde_json::from_slice::<Frame>(&raw).unwrap());
+        }
+        assert!(
+            frames.iter().any(|f| {
+                f.event == Some(Event::VramCapApplied)
+                    && f.ok
+                    && f.vram_cap_bytes == 47 * GIB
+                    && f.cap_seq == 1
+                    && f.actual_vram_bytes <= 47 * GIB
+            }),
+            "expected Event::VramCapApplied for cap_seq=1, got {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.event == Some(Event::ResidencyReport)),
+            "expected Event::ResidencyReport after SetVramCap"
+        );
+
+        // 2. Step-boundary application via ActiveYieldRegistry's shared LiveVramCapController:
+        //    when applied during an active invoke, the later post-invoke `on_drain_vram_cap`
+        //    updates session policy without emitting a duplicate Event::VramCapApplied.
+        let ctrl = session.vram_cap_controller();
+        let gate = session.yield_registry().register("req-live-shrink", None);
+        assert!(gate.vram_cap_controller().is_some());
+        let applied_events: Arc<Mutex<Vec<(Option<u64>, u64, u64)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        {
+            let log = Arc::clone(&applied_events);
+            ctrl.set_on_applied(Some(Arc::new(move |cap, actual, seq| {
+                log.lock().unwrap().push((cap, actual, seq));
+            })));
+        }
+
+        // Simulate IPC reader receiving SetVramCap(94 GiB, seq=2) mid-invoke.
+        ctrl.request_cap(Some(94 * GIB), 2);
+        let pending = gate
+            .vram_cap_controller()
+            .unwrap()
+            .take_pending()
+            .expect("pending cap visible on active invoke gate");
+        assert_eq!(pending.cap_bytes, Some(94 * GIB));
+        assert_eq!(pending.cap_seq, 2);
+        assert!(ctrl.mark_applied(pending.cap_bytes, 12 * GIB, pending.cap_seq));
+
+        // Post-invoke drain updates session state with zero duplicate wire frames.
+        let mut drain_buf = Vec::new();
+        session
+            .on_drain_vram_cap(
+                executor_api::SetVramCap {
+                    gpu_memory_limit: 94 * GIB,
+                    cap_seq: 2,
+                },
+                &mut drain_buf,
+            )
+            .unwrap();
+        assert_eq!(session.vram_cap_bytes(), Some(94 * GIB));
+        assert!(
+            drain_buf.is_empty(),
+            "post-invoke drain must not emit duplicate VramCapApplied when already applied at step boundary"
+        );
+        assert_eq!(
+            *applied_events.lock().unwrap(),
+            vec![(Some(94 * GIB), 12 * GIB, 2)]
+        );
+        ctrl.set_on_applied(None);
+        session.yield_registry().unregister("req-live-shrink");
+
+        // 3. Multiplexed LLM concurrency + in-flight Start cap clamp + stale-seq guard:
+        //    - While a multiplexed LLM task is active (`active_llm_tasks > 0`), `on_drain_vram_cap`
+        //      must not block or claim `take_pending()`; it leaves the cap for the LLM worker thread
+        //      to apply between token steps and emit `VramCapApplied` via `on_applied`.
+        //    - A stale out-of-order `DrainVramCap` (`cap_seq < latest_seq`) must not roll back
+        //      `start_gpu_memory_limit`.
+        //    - An in-flight `Command::Start` built with a wider pre-shrink limit (`94 GiB`) must
+        //      not clobber the tighter live `SetVramCap` (`32 GiB`) back upward.
+        {
+            let applied_mux: Arc<Mutex<Vec<(Option<u64>, u64, u64)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            {
+                let log = Arc::clone(&applied_mux);
+                ctrl.set_on_applied(Some(Arc::new(move |cap, actual, seq| {
+                    log.lock().unwrap().push((cap, actual, seq));
+                })));
+            }
+            let _mux_guard = ActiveLlmTaskGuard::enter(Arc::clone(&session.active_llm_tasks));
+            ctrl.request_cap(Some(32 * GIB), 3);
+            let mut mux_buf = Vec::new();
+            session
+                .on_drain_vram_cap(
+                    executor_api::SetVramCap {
+                        gpu_memory_limit: 32 * GIB,
+                        cap_seq: 3,
+                    },
+                    &mut mux_buf,
+                )
+                .unwrap();
+            assert!(
+                ctrl.has_pending(),
+                "on_drain_vram_cap must leave pending cap for active multiplexed LLM worker thread"
+            );
+            assert!(mux_buf.is_empty());
+            assert_eq!(session.vram_cap_bytes(), Some(32 * GIB));
+
+            // Stale older seq=1 must not roll back `start_gpu_memory_limit`.
+            session
+                .on_drain_vram_cap(
+                    executor_api::SetVramCap {
+                        gpu_memory_limit: 94 * GIB,
+                        cap_seq: 1,
+                    },
+                    &mut mux_buf,
+                )
+                .unwrap();
+            assert_eq!(session.vram_cap_bytes(), Some(32 * GIB));
+
+            // Simulated LLM worker thread claims and applies between token steps -> emits callback.
+            let pending = ctrl.take_pending().expect("LLM worker claims pending cap");
+            assert_eq!((pending.cap_bytes, pending.cap_seq), (Some(32 * GIB), 3));
+            assert!(ctrl.mark_applied(pending.cap_bytes, 24 * GIB, pending.cap_seq));
+            assert_eq!(
+                *applied_mux.lock().unwrap(),
+                vec![(Some(32 * GIB), 24 * GIB, 3)]
+            );
+            drop(_mux_guard);
+            ctrl.set_on_applied(None);
+
+            // In-flight `Command::Start` with wider pre-shrink limit (`94 GiB`) clamps to `32 GiB`.
+            let start_clamped = session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(94 * GIB),
+                    external_vram_cap_bytes: Some(94 * GIB),
+                    ..Default::default()
+                }))
+                .expect("Start reply");
+            assert!(start_clamped.ok);
+            assert_eq!(
+                session.vram_cap_bytes(),
+                Some(32 * GIB),
+                "in-flight Command::Start must not clobber tighter live SetVramCap"
+            );
+
+            // When a subsequent Lease #2 Grant(94 GiB) pushes `SetVramCap(94 GiB, seq=4)`
+            // to this warm worker, `Start(94 GiB)` cleanly restores `94 GiB` without staying stuck
+            // at the prior lease's `32 GiB` override.
+            let mut widen_buf = Vec::new();
+            session
+                .handle_command_with_writer(
+                    Command::SetVramCap(executor_api::SetVramCap {
+                        gpu_memory_limit: 94 * GIB,
+                        cap_seq: 4,
+                    }),
+                    &mut widen_buf,
+                )
+                .expect("SetVramCap widen on Lease #2");
+            let start_restored = session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(94 * GIB),
+                    external_vram_cap_bytes: Some(94 * GIB),
+                    ..Default::default()
+                }))
+                .expect("Start reply on Lease #2");
+            assert!(start_restored.ok);
+            assert_eq!(
+                session.vram_cap_bytes(),
+                Some(94 * GIB),
+                "Lease #2 SetVramCap(94 GiB) + Start(94 GiB) must restore full 94 GiB cap"
+            );
+            let dev0 = session.vram_authority().device(0).expect("device 0 context");
+            assert_eq!(dev0.snapshot().software_cap_bytes, Some(94 * GIB));
+        }
+    }
+
+    #[test]
+    fn on_start_tighter_external_vram_cap_reclaims_warm_worker_residency() {
+        const GIB: u64 = 1 << 30;
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 96 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(96 * GIB));
+
+        // 1. Cold initial Start(64 GiB): no prior cap or resident weights -> zero redundant reclaim.
+        let r1 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(64 * GIB),
+                external_vram_cap_bytes: Some(64 * GIB),
+                ..Default::default()
+            }))
+            .expect("initial Start(64 GiB)");
+        assert!(r1.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(64 * GIB));
+        assert!(
+            session.test_hooks.applied_idle_vram_caps.is_empty(),
+            "cold initial Start must not run redundant reclaim"
+        );
+
+        // Seed 24 GiB of warm resident model weights on device 0 (simulating a warm rank).
+        let dev0 = session.vram_authority().get_or_create_device(0, 96 * GIB);
+        dev0.set_software_vram_cap(Some(64 * GIB));
+        dev0.upsert_model(crate::gpu_residency::ModelVramRecord {
+            name: "minimax-h3".into(),
+            residency: crate::gpu_residency::ModelResidencyTier::Gpu,
+            weight_vram_bytes: 24 * GIB,
+            verified_peak_vram_bytes: 24 * GIB,
+            host_ram_bytes: 0,
+            last_used_seq: 1,
+            active_leases: 0,
+        });
+
+        // 2. Resumed Start(16 GiB) tightens external cap below 64 GiB (and below 24 GiB resident):
+        //    synchronously runs `apply_vram_cap_and_reclaim_idle(Some(16 GiB))` and lowers device 0's
+        //    software cap to 16 GiB before replying.
+        let r2 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(16 * GIB),
+                external_vram_cap_bytes: Some(16 * GIB),
+                ..Default::default()
+            }))
+            .expect("resumed Start(16 GiB)");
+        assert!(r2.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(16 * GIB));
+        assert_eq!(dev0.snapshot().software_cap_bytes, Some(16 * GIB));
+        assert_eq!(session.test_hooks.applied_idle_vram_caps, vec![Some(16 * GIB)]);
+
+        // 3. Once resident drops <= 16 GiB, steady-state repeated Start(16 GiB) does zero extra work.
+        dev0.upsert_model(crate::gpu_residency::ModelVramRecord {
+            name: "minimax-h3".into(),
+            residency: crate::gpu_residency::ModelResidencyTier::Gpu,
+            weight_vram_bytes: 12 * GIB,
+            verified_peak_vram_bytes: 24 * GIB,
+            host_ram_bytes: 0,
+            last_used_seq: 2,
+            active_leases: 0,
+        });
+        let r3 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(16 * GIB),
+                external_vram_cap_bytes: Some(16 * GIB),
+                ..Default::default()
+            }))
+            .expect("steady-state Start(16 GiB)");
+        assert!(r3.ok);
+        assert_eq!(session.test_hooks.applied_idle_vram_caps, vec![Some(16 * GIB)]);
+
+        // 4. Subsequent Start(64 GiB) widens the warm worker cleanly back to 64 GiB.
+        let r4 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "minimax_h3:app".into(),
+                gpu_memory_limit: Some(64 * GIB),
+                external_vram_cap_bytes: Some(64 * GIB),
+                ..Default::default()
+            }))
+            .expect("widened Start(64 GiB)");
+        assert!(r4.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(64 * GIB));
+        assert_eq!(dev0.snapshot().software_cap_bytes, Some(64 * GIB));
+        assert_eq!(
+            session.test_hooks.applied_idle_vram_caps,
+            vec![Some(16 * GIB), Some(64 * GIB)]
+        );
+    }
+
+    #[test]
+    fn on_start_display_limit_change_only_never_reclaims_or_drops_graphs() {
+        const GIB: u64 = 1 << 30;
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 24 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(24 * GIB));
+
+        // Seed a warm resident model on a desktop display GPU.
+        let dev0 = session.vram_authority().get_or_create_device(0, 24 * GIB);
+        dev0.upsert_model(crate::gpu_residency::ModelVramRecord {
+            name: "flux-klein".into(),
+            residency: crate::gpu_residency::ModelResidencyTier::Gpu,
+            weight_vram_bytes: 14 * GIB,
+            verified_peak_vram_bytes: 14 * GIB,
+            host_ram_bytes: 0,
+            last_used_seq: 1,
+            active_leases: 0,
+        });
+
+        // Two Start messages that differ ONLY in `display_limit` (simulating a desktop window
+        // resize/open on a monitor GPU) must never run idle reclaim or drop captured graphs.
+        let r1 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "flux_3_klein:app".into(),
+                display_limit: vec![20 * GIB],
+                ..Default::default()
+            }))
+            .expect("Start #1");
+        assert!(r1.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(20 * GIB));
+
+        let r2 = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "flux_3_klein:app".into(),
+                display_limit: vec![12 * GIB],
+                ..Default::default()
+            }))
+            .expect("Start #2 with tighter display_limit");
+        assert!(r2.ok);
+        assert_eq!(session.vram_cap_bytes(), Some(12 * GIB));
+        assert!(
+            session.test_hooks.applied_idle_vram_caps.is_empty(),
+            "display_limit changes alone must never trigger apply_vram_cap_and_reclaim_idle: {:?}",
+            session.test_hooks.applied_idle_vram_caps
+        );
+        assert_eq!(dev0.reclaim_invocations(), 0);
+
+        // Even when an external arbiter cap IS present, changing ONLY `display_limit` while the
+        // external cap stays unchanged (and resident <= external cap) must not trigger reclaim.
+        let mut ext_session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 96 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(96 * GIB));
+        let ext_dev0 = ext_session.vram_authority().get_or_create_device(0, 96 * GIB);
+        ext_dev0.upsert_model(crate::gpu_residency::ModelVramRecord {
+            name: "flux-klein".into(),
+            residency: crate::gpu_residency::ModelResidencyTier::Gpu,
+            weight_vram_bytes: 16 * GIB,
+            verified_peak_vram_bytes: 16 * GIB,
+            host_ram_bytes: 0,
+            last_used_seq: 1,
+            active_leases: 0,
+        });
+        assert!(
+            ext_session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(64 * GIB),
+                    external_vram_cap_bytes: Some(64 * GIB),
+                    display_limit: vec![20 * GIB],
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            ext_session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(64 * GIB),
+                    external_vram_cap_bytes: Some(64 * GIB),
+                    display_limit: vec![12 * GIB],
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        assert!(
+            ext_session.test_hooks.applied_idle_vram_caps.is_empty(),
+            "display_limit change with unchanged external_vram_cap_bytes must not reclaim: {:?}",
+            ext_session.test_hooks.applied_idle_vram_caps
+        );
+        assert_eq!(ext_dev0.reclaim_invocations(), 0);
+    }
+
+    #[test]
+    fn apply_invoke_display_limit_tighter_cap_never_reclaims_or_stalls_concurrent_llm() {
+        const GIB: u64 = 1 << 30;
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 24 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(24 * GIB));
+
+        assert!(
+            session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "qwen_lm:app".into(),
+                    display_limit: vec![20 * GIB],
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        let dev0 = session.vram_authority().get_or_create_device(0, 24 * GIB);
+        dev0.set_software_vram_cap(Some(20 * GIB));
+
+        // Simulate a concurrently running multiplexed LLM invoke on device 0 when a second
+        // concurrent Invoke arrives carrying a tighter desktop `display_limit` (14 GiB).
+        let _mux_guard = ActiveLlmTaskGuard::enter(Arc::clone(&session.active_llm_tasks));
+        session.apply_invoke_display_limit(&[14 * GIB], &[0]);
+
+        assert_eq!(session.vram_cap_bytes(), Some(14 * GIB));
+        assert_eq!(dev0.snapshot().software_cap_bytes, Some(14 * GIB));
+        assert_eq!(
+            dev0.reclaim_invocations(),
+            0,
+            "apply_invoke_display_limit must never run varena reclaim/fence-wait from display_limit"
+        );
+        assert!(session.test_hooks.applied_idle_vram_caps.is_empty());
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn mid_run_expand_vram_widens_other_warm_idle_models_after_active_model_finishes() {
+        use crate::warm_cache::WarmRunnerKey;
+        use strassen::author::{AuthorSession, OperationId, RequestSpec};
+        use strassen::{Engine, HardwareBudget, SmArch};
+
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let (hdr_klein, hdr_h3) = (
+            dir.path().join("klein.cozytensors"),
+            dir.path().join("h3.cozytensors"),
+        );
+        fs::write(&hdr_klein, build_synthetic_klein_base_header_cbor()).unwrap();
+        fs::write(&hdr_h3, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 96 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(96 * GIB));
+
+        assert!(
+            session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(94 * GIB),
+                    external_vram_cap_bytes: Some(94 * GIB),
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+        for (name, path) in [("klein", &hdr_klein), ("h3", &hdr_h3)] {
+            let Command::Load(mut load) = sample_load_command(path) else {
+                unreachable!()
+            };
+            load.construction = name.into();
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+        }
+
+        // Warm both constructions in `ExecutorSession` AND back each with a real `AuthorSession`
+        // sharing the session's `LiveVramCapController`.
+        let key_klein =
+            WarmRunnerKey::new("flux3-klein", 0, "sha-klein", "", strassen::adapter::QuantPolicy::auto());
+        let key_h3 =
+            WarmRunnerKey::new("minimax-h3", 0, "sha-h3", "", strassen::adapter::QuantPolicy::auto());
+        session.constructions["klein"].warm_runner.insert(key_klein, ());
+        session.constructions["h3"].warm_runner.insert(key_h3, ());
+
+        let ctrl = session.vram_cap_controller();
+        let klein_engine = Engine::cpu_with_vram_budget(SmArch::Sm120, 96 * GIB);
+        let h3_engine = Engine::cpu_with_vram_budget(SmArch::Sm120, 96 * GIB);
+        let mk_spec = |id, op| {
+            RequestSpec::new(
+                id,
+                OperationId::new("test", op),
+                HardwareBudget {
+                    usable_vram_bytes: 94 * GIB,
+                    vram_cap_bytes: Some(94 * GIB),
+                    pcie_h2d_gbps: 25.0,
+                    steps: 4,
+                    block_compute_ms_hint: 1.0,
+                },
+            )
+        };
+        let mut klein_author = AuthorSession::new(Arc::clone(&klein_engine), mk_spec(1, "klein"))
+            .with_vram_cap_controller(Arc::clone(&ctrl));
+        let mut h3_author = AuthorSession::new(Arc::clone(&h3_engine), mk_spec(2, "h3"))
+            .with_vram_cap_controller(Arc::clone(&ctrl));
+
+        // 1. Idle shrink to 24 GiB lowers BOTH Klein and H3 to 24 GiB.
+        let mut wire_buf = Vec::new();
+        session
+            .handle_command_with_writer(
+                Command::SetVramCap(executor_api::SetVramCap {
+                    gpu_memory_limit: 24 * GIB,
+                    cap_seq: 1,
+                }),
+                &mut wire_buf,
+            )
+            .unwrap();
+        let _ = klein_author.apply_live_vram_cap(Some(24 * GIB));
+        let _ = h3_author.apply_live_vram_cap(Some(24 * GIB));
+        assert_eq!(session.constructions["klein"].warm_runner.applied_vram_cap(), Some(Some(24 * GIB)));
+        assert_eq!(session.constructions["h3"].warm_runner.applied_vram_cap(), Some(Some(24 * GIB)));
+        assert_eq!(klein_engine.vram_budget_bytes(), 24 * GIB);
+        assert_eq!(klein_author.backend().oom_limit_bytes(), Some(24 * GIB));
+
+        // 2. H3 runs, ExpandVram(94 GiB, seq=2) arrives mid-run, and H3 consumes `take_pending()`.
+        ctrl.request_cap(Some(94 * GIB), 2);
+        assert!(h3_author.apply_pending_live_vram_cap());
+        assert!(!ctrl.has_pending());
+        session.constructions["h3"].warm_runner.set_applied_vram_cap(Some(94 * GIB));
+        assert_eq!(h3_engine.vram_budget_bytes(), 94 * GIB);
+        assert_eq!(h3_author.backend().oom_limit_bytes(), Some(94 * GIB));
+
+        // 3. H3 finishes and `on_drain_vram_cap` sees nothing pending: Klein MUST still be widened
+        //    from 24 GiB to 94 GiB without emitting a duplicate VramCapApplied wire frame.
+        let mut drain_buf = Vec::new();
+        session
+            .on_drain_vram_cap(
+                executor_api::SetVramCap {
+                    gpu_memory_limit: 94 * GIB,
+                    cap_seq: 2,
+                },
+                &mut drain_buf,
+            )
+            .unwrap();
+        assert!(drain_buf.is_empty());
+        assert_eq!(
+            session.constructions["klein"].warm_runner.applied_vram_cap(),
+            Some(Some(94 * GIB)),
+            "on_drain_vram_cap must widen warm idle Klein after H3 consumed ExpandVram mid-run"
+        );
+        assert_eq!(
+            session.test_hooks.synced_stale_warm_runners,
+            vec![("klein".into(), Some(94 * GIB))],
+            "only stale idle runner Klein should be synced (H3 already at 94 GiB)"
+        );
+
+        // 4. When Klein runs next, its `AuthorSession` also synchronizes Engine budget and
+        //    `oom_limit_bytes` to 94 GiB (never stuck at 24 GiB).
+        assert!(klein_author.apply_pending_live_vram_cap());
+        assert_eq!(klein_engine.vram_budget_bytes(), 94 * GIB);
+        assert_eq!(klein_author.backend().oom_limit_bytes(), Some(94 * GIB));
+
+        // 5. Multiplexed-LLM deferred-drain case: if `on_drain_vram_cap` ran while a concurrent
+        //    LLM was active and returned early before syncing Klein, Klein's next `Start(94 GiB)`
+        //    still detects Klein's stale applied cap (24 GiB != 94 GiB) and widens Klein!
+        session.constructions["klein"].warm_runner.set_applied_vram_cap(Some(24 * GIB));
+        session.test_hooks.synced_stale_warm_runners.clear();
+        let start_klein = session
+            .handle_command(Command::Start(executor_api::Start {
+                devices: "cuda:0".into(),
+                application: "flux_3_klein:app".into(),
+                gpu_memory_limit: Some(94 * GIB),
+                external_vram_cap_bytes: Some(94 * GIB),
+                ..Default::default()
+            }))
+            .expect("Start(Klein)");
+        assert!(start_klein.ok);
+        assert_eq!(
+            session.constructions["klein"].warm_runner.applied_vram_cap(),
+            Some(Some(94 * GIB))
+        );
+        assert_eq!(
+            session.test_hooks.synced_stale_warm_runners,
+            vec![("klein".into(), Some(94 * GIB))]
+        );
+    }
+
+    #[test]
+    fn canceled_invoke_during_live_shrink_still_commits_vram_cap_on_drain() {
+        const GIB: u64 = 1 << 30;
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 96 * GIB,
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(96 * GIB));
+        assert!(
+            session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(94 * GIB),
+                    external_vram_cap_bytes: Some(94 * GIB),
+                    ..Default::default()
+                }))
+                .unwrap()
+                .ok
+        );
+
+        let ctrl = session.vram_cap_controller();
+        let gate = session.yield_registry().register("req-cancel-shrink", None);
+
+        // Shrink arrives out-of-band during invoke, then invoke is canceled before hitting a step
+        // boundary (so `take_pending` was never called during the invoke).
+        ctrl.request_cap(Some(32 * GIB), 5);
+        session.yield_registry().cancel("req-cancel-shrink");
+        assert!(gate.is_cancelled());
+        session.yield_registry().unregister("req-cancel-shrink");
+        assert!(ctrl.has_pending());
+
+        // Post-cancel `on_drain_vram_cap` claims the pending cap cleanly and emits `VramCapApplied`.
+        let mut wire_buf = Vec::new();
+        session
+            .on_drain_vram_cap(
+                executor_api::SetVramCap {
+                    gpu_memory_limit: 32 * GIB,
+                    cap_seq: 5,
+                },
+                &mut wire_buf,
+            )
+            .unwrap();
+        assert!(!ctrl.has_pending());
+        assert_eq!(session.vram_cap_bytes(), Some(32 * GIB));
+        let mut cursor = std::io::Cursor::new(&wire_buf);
+        let mut frames = Vec::new();
+        while let Some(raw) = read_frame(&mut cursor).unwrap() {
+            frames.push(serde_json::from_slice::<Frame>(&raw).unwrap());
+        }
+        assert!(
+            frames.iter().any(|f| {
+                f.event == Some(Event::VramCapApplied)
+                    && f.ok
+                    && f.vram_cap_bytes == 32 * GIB
+                    && f.cap_seq == 5
+            }),
+            "post-cancel drain must emit VramCapApplied without hanging, got {frames:?}"
         );
     }
 }

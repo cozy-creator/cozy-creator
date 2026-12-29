@@ -362,6 +362,10 @@ pub struct LoadCtx<'a> {
     pub vram_cap_bytes: Option<u64>,
     pub sidecar_path: &'a Path,
     pub quant_policy: QuantPolicy,
+    /// Shared session-level live VRAM cap controller, passed directly so
+    /// `ConcurrencyMode::Multiplexed` LLM workers (which skip `ActiveYieldGuard`) receive live
+    /// `ShrinkVram`/`ExpandVram` updates between token steps.
+    pub vram_cap_controller: Option<Arc<strassen::LiveVramCapController>>,
 }
 
 /// RAII temporary working directory under `invoke.scratch` / `invoke.spool` that removes itself

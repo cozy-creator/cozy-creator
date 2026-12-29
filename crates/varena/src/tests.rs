@@ -4750,3 +4750,63 @@ fn prefix_request_fills_nonmonotonic_budget_and_varena_redecides() {
         .count();
     assert!(prefix >= 30, "varena's own prefix: {prefix}");
 }
+
+#[test]
+fn apply_vram_cap_and_reclaim_shrinks_active_loop_prefix_and_expands_cleanly() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+    let (_, blocks) = mock_loop_blocks(&mgr, 20); // 20 x 2 MiB = 40 MiB total
+
+    // Start solo with generous 64 MiB cap: activate LoopPlan and fill all 20 blocks (40 MiB resident).
+    mgr.set_vram_cap(Some(64 * MIB));
+    let plan = LoopPlan::new_on_manager(Arc::clone(&mgr), vec![("denoise".into(), blocks.clone())])
+        .unwrap();
+    plan.activate("denoise").unwrap();
+    run_loop_steps(&blocks, 1);
+    assert_eq!(mgr.tracked_resident_bytes(), 40 * MIB);
+
+    // Live shrink to 20 MiB at a step boundary: re-partitions LoopPlan prefix and reclaims tail
+    // blocks so live allocation drops <= 20 MiB without poisoning or deactivating the plan.
+    let epoch_before = mgr.room_epoch();
+    let shrink = mgr.apply_vram_cap_and_reclaim(Some(20 * MIB)).unwrap();
+    assert!(shrink.cap_changed && shrink.shrunk && shrink.repinned_active_loop);
+    assert_eq!(shrink.vram_cap_bytes, Some(20 * MIB));
+    assert!(shrink.reclaimed_bytes >= 20 * MIB, "got {:?}", shrink);
+    assert!(
+        shrink.actual_vram_bytes <= 20 * MIB && mgr.tracked_resident_bytes() <= 20 * MIB,
+        "resident must drop <= 20 MiB after live shrink: {:?}",
+        shrink
+    );
+    assert!(mgr.room_epoch() > epoch_before);
+    assert!(plan.is_active(), "active LoopPlan must remain armed across live shrink");
+    let shrunk_prefix = blocks
+        .iter()
+        .filter(|r| r.pin_class() == crate::regime::PinClass::LoopPrefix)
+        .count();
+    let shrunk_tail = blocks
+        .iter()
+        .filter(|r| r.pin_class() == crate::regime::PinClass::StreamTail)
+        .count();
+    assert!(shrunk_prefix < 20 && shrunk_tail > 0, "prefix={shrunk_prefix}, tail={shrunk_tail}");
+
+    // The very next step executes cleanly inside the tighter 20 MiB streaming cap without OOM.
+    run_loop_steps(&blocks, 1);
+    assert!(
+        mgr.tracked_resident_bytes() <= 20 * MIB,
+        "step under shrunken 20 MiB cap must stay within cap: {}",
+        mgr.tracked_resident_bytes()
+    );
+
+    // Live expand back to 64 MiB: re-partitions LoopPlan back to full resident (all 20 LoopPrefix)
+    // so the next step stops streaming and re-pins every block.
+    let expand = mgr.apply_vram_cap_and_reclaim(Some(64 * MIB)).unwrap();
+    assert!(expand.cap_changed && !expand.shrunk && expand.repinned_active_loop);
+    assert_eq!(expand.vram_cap_bytes, Some(64 * MIB));
+    let expanded_prefix = blocks
+        .iter()
+        .filter(|r| r.pin_class() == crate::regime::PinClass::LoopPrefix)
+        .count();
+    assert_eq!(expanded_prefix, 20, "expand back to 64 MiB must restore full-resident prefix");
+    run_loop_steps(&blocks, 1);
+    assert_eq!(mgr.tracked_resident_bytes(), 40 * MIB);
+}

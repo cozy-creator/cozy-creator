@@ -2215,6 +2215,15 @@ impl LoopPlan {
         self.manager.is_loop_plan_active(self.id)
     }
 
+    pub(crate) fn phase_group_and_regions(
+        &self,
+        phase_idx: usize,
+    ) -> Option<(u64, Vec<Arc<WeightRegion>>)> {
+        self.phases
+            .get(phase_idx)
+            .map(|p| (p.group_id, p.regions.clone()))
+    }
+
     /// Cyclic Belady distance from `cursor` within `phase_idx` to the next use of `region_id`:
     /// - Returns `Some(distance)` (`0 < distance <= phase_len`) if `region_id` is in the active phase.
     /// - Returns `None` if `region_id` is outside the active phase (evict outside-plan regions first!).

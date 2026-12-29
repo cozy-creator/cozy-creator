@@ -99,7 +99,9 @@ pub use crate::internal::models::DenoiseGeometry;
 pub use crate::internal::tensor::DType;
 pub use crate::shape::Layout;
 pub use crate::manifest::WeightManifest;
-pub use crate::yield_gate::{StepYieldGate, YieldWaitOutcome};
+pub use crate::yield_gate::{
+    LiveVramCapController, PendingVramCap, StepYieldGate, VramCapAppliedCallback, YieldWaitOutcome,
+};
 
 /// Internal low-level runtime and FFI modules.
 ///

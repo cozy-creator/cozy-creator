@@ -5306,6 +5306,7 @@ impl Pool {
             run_key: Some(run_key),
             parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
             ancestor_run_keys: ancestor_run_keys(engine, record),
+            uses_standalone_worker: own_worker,
         };
         self.scheduler.submit_job(
             spec,
@@ -5612,6 +5613,7 @@ impl Pool {
                         run_key: Some(RunKey::new(scope, id)),
                         parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
                         ancestor_run_keys: ancestor_run_keys(engine, &record),
+                        uses_standalone_worker: false,
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.scheduler.submit_job(retry_spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
@@ -5745,6 +5747,7 @@ impl Pool {
                 entry_bytes: crate::memo::ENTRY_BYTES,
             }),
             gpu_memory_limit: node_gpu_limit,
+            external_vram_cap_bytes: None,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
@@ -6305,6 +6308,10 @@ impl Pool {
         let mut standalone_external_vram_cap =
             grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
         if let Some(ref g) = grant {
+            // Inform `NodeScheduler` that this GPU grant is executing inside a standalone worker
+            // process so live `ShrinkVram` never falsely confirms `VramShrunk` from an idle
+            // permanent worker while this standalone process holds VRAM.
+            g.mark_standalone_worker_active();
             // Surgically reclaim idle resident VRAM on the granted GPU before launching the
             // standalone worker, leaving warm models resident when both fit unless a prior attempt
             // reported insufficient VRAM.
@@ -6712,6 +6719,7 @@ impl Pool {
             constructions: constructions(plan),
             memo: worker.executor.memo_settings(),
             gpu_memory_limit: effective_gpu_limit,
+            external_vram_cap_bytes: external_vram_cap.filter(|&c| c > 0),
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),

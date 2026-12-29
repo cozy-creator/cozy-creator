@@ -543,6 +543,9 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        if let Some(ctrl) = gate.vram_cap_controller() {
+            self.session.set_vram_cap_controller(Some(ctrl));
+        }
         self.yield_gate = Some(gate);
         self
     }
@@ -1010,6 +1013,21 @@ impl RequestHost for SessionRequestHost<'_> {
             });
         }
         self.session.forget_llm_prefix_scope(project)
+    }
+
+    fn set_vram_cap_controller(
+        &mut self,
+        controller: Option<Arc<crate::yield_gate::LiveVramCapController>>,
+    ) {
+        self.session.set_vram_cap_controller(controller);
+    }
+
+    fn apply_pending_live_vram_cap(&mut self) -> bool {
+        self.session.apply_pending_live_vram_cap()
+    }
+
+    fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+        self.session.apply_live_vram_cap(cap_bytes)
     }
 
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
@@ -2426,6 +2444,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        self.session.apply_pending_live_vram_cap();
         let copied = self.session.backend().stats().weights_copied();
         let weights_mib = copied.saturating_sub(std::mem::replace(&mut self.weights_copied, copied)) >> 20;
         if weights_mib > 0 {
