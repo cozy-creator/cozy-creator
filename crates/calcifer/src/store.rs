@@ -1561,16 +1561,16 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` if that changed
-    /// (cl-1578). `job`: what it goes on keeping.
-    fn prepared(&self, id: &str, payload: Option<v1::Json>, job: Option<Vec<u8>>, level: &str, text: &str) -> Result<Vec<Event>> {
+    /// What run `id` waited for as its job is done, and `said` says so in its log, each line with its level: it can be sent now, with
+    /// `payload` if that changed (cl-1578). `job`: what it goes on keeping.
+    fn prepared(&self, id: &str, payload: Option<v1::Json>, job: Option<Vec<u8>>, said: &[(&str, String)]) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(mut row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
             row.spec.payload = payload.or(row.spec.payload);
             let spec = seal_run(tx, id, &run_context(id, "spec"), &serde_json::to_vec(&row.spec).expect("serializes"))?;
             let job = job.map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
             tx.execute("UPDATE runs SET spec = ?2, job = ?3 WHERE id = ?1", params![id, spec, job])?;
-            Ok(vec![note_in(tx, id, level, text)?])
+            said.iter().map(|(level, text)| note_in(tx, id, level, text)).collect()
         })
     }
 

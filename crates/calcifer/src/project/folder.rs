@@ -2118,7 +2118,8 @@ impl Folder {
             };
             let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
                 .map_err(|e| self.refusal().unwrap_or_else(|| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}."))))?;
-            if occupied != 0 { return Err(busy()); }
+            // Calcifer's own readers have closed.
+            if occupied != 0 { return Err(busy().cause(super::vault::READ_ELSEWHERE)); }
         }
         let writing = writer.take();
         self.shared.durable.reset_dir_sync();
