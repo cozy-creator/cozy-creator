@@ -4922,7 +4922,11 @@ export type Warning = { code: string, message: string, };
 /**
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
-export type When = { field: string, values?: Array<JsonValue>, };
+export type When = { field: string, values?: Array<JsonValue>,
+/**
+ * Only the prompt's rewriter goes by it: a value that somebody set counts all the same.
+ */
+for_rewriter?: boolean, };
 
 /**
  * What a render of a video's timeline makes, and pays for.
