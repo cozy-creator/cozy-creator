@@ -142,21 +142,24 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
         assert_eq!((why, ended.len()), (format!("Rewritten can't render until you choose its Edit {kinds}"), 1));
 
         // The whole project written to a file and applied again changes only what was changed in it, beside a head swap nobody touched.
-        let asked = Query(serde_json::from_value(json!({})).unwrap());
-        let read = serde_json::to_value(nodes::read(State(api.clone()), Path(project.id.clone()), asked).await.unwrap().0).unwrap();
-        let mut file = read["nodes"].clone();
-        for node in file.as_object_mut().unwrap().values_mut() { node.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "approved" | "takes")) }
+        let mut file = json!({});
+        for name in ["Made", "Rewritten", "Chosen", "Plain", "Own", "Movie"] {
+            file[name] = node(&api, &project, name).await;
+            file[name].as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "approved" | "takes"));
+        }
+        let mut typo = json!({"Plain": file["Plain"]});
+        typo["Plain"]["minimax-h3/edit"]["edit"] = json!("head_swop");
         file["Plain"]["minimax-h3/edit"]["prompt"] = json!("As a woodcut.");
         let applies = async |nodes: Value| {
             let body = axum::body::Bytes::from(json!({"nodes": nodes}).to_string());
             super::apply::apply(State(api.clone()), Path(project.id.clone()), Ok(body)).await.map_err(|refused| refused.0).unwrap().0
         };
+        // Another word is a mistake, and refused.
+        let typo = applies(typo).await;
+        assert!(typo.errors.iter().any(|error| error.message.contains("character_swap")), "{typo:?}");
         let applied = applies(file).await;
         assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
         assert!(serde_json::to_string(&applied).unwrap().contains("head_swap is no longer available"), "{applied:?}");
-        // Another word is a mistake, and refused.
-        let typo = applies(json!({"Plain": {"kind": "video", "minimax-h3/edit": {"edit": "head_swop"}}})).await;
-        assert!(typo.errors.iter().any(|error| error.message.contains("character_swap")), "{typo:?}");
         let now = |node: Value| (node["minimax-h3/edit"]["edit"].clone(), node["minimax-h3/edit"]["prompt"].clone());
         assert_eq!(now(node(&api, &project, "Rewritten").await), (json!("head_swap"), json!("<Performer>'s face is his.")));
         assert_eq!(now(node(&api, &project, "Plain").await), (json!("style_transfer"), json!("As a woodcut.")));
