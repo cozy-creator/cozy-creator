@@ -721,6 +721,9 @@ async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetReq
         {
             return Ok(json!({ "status": "off" }));
         }
+        if let Some(refused) = asset.refusal() {
+            return Ok(json!({ "status": "skipped", "note": refused.into_message() }));
+        }
         let Some((package, title, entrypoint, iface)) =
             resolve_tool_interface(&api, tool_id)
         else {

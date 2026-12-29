@@ -5,6 +5,9 @@
 //! change sent, `eb541c7882` (`sent.json`). What Qwen4 is asked is as #6447 made it, taken from this test's run on that RC alone, `b356790636`: a length
 //! or sound that nobody set isn't said as if they had, and is named among `inferable_params`. Then each is rendered once more after its timeline was read and saved back, as a change on the page does:
 //! what is another then is meant so, and written down with its reason (`on_purpose.json`).
+//!
+//! The boxes of other models (`others` in `boxes.json`) are put into that project before it's opened, and what they sent is from the RC before a box held a
+//! model, `fd017ba3b2`.
 use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::{Duration, Instant}};
 
 use api::{calcifer::goes::{Goes, segment_seed}, machine as v1};
@@ -118,8 +121,8 @@ enum How {
     AsItWas,
     /// Its timeline is read and saved back.
     SavedBack,
-    /// It holds the model instead of one of its functions (cl-1912).
-    Model,
+    /// Its clip is said in the words, `<Edit:Film>`, and not in the field that only an edit has (cl-1912).
+    InWords,
 }
 
 /// Everything a machine is asked when the box of `case` is rendered with `ask`: whole requests, Qwen4's first.
@@ -127,6 +130,10 @@ async fn sent(case: String, mut ask: Value, how: How) -> Value {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("project");
     zip::ZipArchive::new(std::io::Cursor::new(SAVED)).unwrap().extract(&dir).unwrap();
+    if let Some(held) = serde_json::from_str::<Value>(BOXES).unwrap()["others"].get(&case) {
+        let (tool, fields) = held.as_object().unwrap().iter().next().unwrap();
+        super::folder::Folder::at(&dir).edit(|written| written.added(&case, tool, fields.as_object().unwrap())).unwrap();
+    }
     let mut held = vec![];
     files_under(&dir, &mut held);
     let own: Vec<String> = held.iter().map(|file| sha256(&std::fs::read(file).unwrap())).collect();
@@ -139,20 +146,11 @@ async fn sent(case: String, mut ask: Value, how: How) -> Value {
     let name = asked.remove("box").and_then(|name| name.as_str().map(str::to_owned)).unwrap_or(case);
     let read = nodes::read(State(api.clone()), Path(project.id.clone()), Query(serde_json::from_value(json!({"names": name})).unwrap())).await.unwrap().0;
     let node = serde_json::to_value(read).unwrap()["nodes"][&name].clone();
-    if how == How::Model
-        && let Some(tool) = node.as_object().into_iter().flat_map(Map::keys).find(|key| key.starts_with("minimax-h3/"))
-    {
-        let mut fields = node[tool].clone();
-        // A clip in its field is marked in the words instead, but for a timeline's box, whose shots have words of their own.
-        if node["video_timeline"].is_null()
-            && let Some(plate) = fields.as_object_mut().unwrap().remove("plate").and_then(|plate| plate.as_str().map(str::to_owned)) {
-            fields["prompt"] = json!(format!("{} {}", plate.replacen('<', "<Edit:", 1), fields["prompt"].as_str().unwrap_or_default()));
-        }
-        let body = Bytes::from(json!({"tool": "minimax-h3", "fields": fields}).to_string());
-        if let Err(refused) = assets::patch(State(api.clone()), Path((project.id.clone(), name.clone())), Ok(body)).await {
-            api.down().await.unwrap();
-            return json!([{"it isn't one of the model": sentence(&refused.0.message)}]);
-        }
+    if how == How::InWords {
+        let fields = node.as_object().unwrap().values().find(|fields| fields["plate"].is_string()).expect("its clip is in the field");
+        let words = format!("{} {}", fields["plate"].as_str().unwrap().replacen('<', "<Edit:", 1), fields["prompt"].as_str().unwrap_or_default());
+        let body = Bytes::from(json!({"fields": {"plate": null, "prompt": words}}).to_string());
+        assets::patch(State(api.clone()), Path((project.id.clone(), name.clone())), Ok(body)).await.unwrap_or_else(|why| panic!("{name}: {}", why.0.message));
     }
     if how == How::SavedBack {
         let body = Bytes::from(json!({"fields": {"video_timeline": node["video_timeline"]}}).to_string());
@@ -285,13 +283,18 @@ fn old_boxes_go_as_they_did() {
         let mut renders = vec![];
         for (case, ask) in boxes["asked"].as_object().unwrap() {
             let has_timeline = !boxes["nodes"][ask["box"].as_str().unwrap_or(case)]["video_timeline"].is_null();
-            let hows = [How::AsItWas, How::SavedBack, How::Model].into_iter().filter(|how| *how != How::SavedBack || has_timeline);
+            let has_clip = boxes["nodes"][ask["box"].as_str().unwrap_or(case)]["minimax-h3/edit"]["plate"].is_string();
+            let hows = [How::AsItWas, How::SavedBack, How::InWords].into_iter().filter(|how| match how {
+                How::AsItWas => true,
+                How::SavedBack => has_timeline,
+                How::InWords => has_clip && !has_timeline,
+            });
             renders.extend(hows.map(|how| (case.clone(), ask.clone(), how)));
         }
         for some in renders.chunks(AT_ONCE) {
             let going: Vec<_> = some.iter().cloned().map(|(case, ask, how)| tokio::spawn(sent(case, ask, how))).collect();
             for ((case, ask, how), going) in some.iter().zip(going) {
-                let (render, now) = (format!("{case}{}", match how { How::AsItWas => "", How::SavedBack => ", saved back", How::Model => ", of the model" }), going.await.unwrap());
+                let (render, now) = (format!("{case}{}", match how { How::AsItWas => "", How::SavedBack => ", saved back", How::InWords => ", in words" }), going.await.unwrap());
                 let mut fields = BTreeMap::new();
                 differs("", &by_function(&before[ask["as"].as_str().unwrap_or(case)]), &by_function(&now), &mut fields);
                 all.insert(render.clone(), now);
