@@ -1812,7 +1812,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         // Its length, time and price are the whole shot's (`placement::Job::goes`).
         let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
         let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
-        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
+        notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(&submit.on, ms)) }));
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
     if submit.on.is_local() && gpu && ask.warm.is_none() {

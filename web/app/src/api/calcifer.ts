@@ -976,17 +976,13 @@ export type DirectorCleared = { box_id: string, cleared: number, };
 export type DirectorLoopCandidateFilm = { shot_id: string, film_id: string, attempt: number, video_sha256?: string | null, video_path?: string | null, thumb_url?: string | null, video_url?: string | null, diagnosis?: string | null, plays: boolean, };
 
 /**
- * A machine that a loop could go on on, and what it costs.
+ * A machine that a loop could go on on.
  */
 export type DirectorLoopMachine = { name: string,
 /**
- * None: it costs nothing.
+ * `DirectorLoopView::left_ms` there.
  */
-usd_micros_per_hour?: number | null,
-/**
- * None: nothing here says how long a render takes there.
- */
-estimated_per_render_usd_micros?: number | null, };
+left_ms?: number | null, };
 
 export type DirectorLoopResume = {
 /**
@@ -994,19 +990,19 @@ export type DirectorLoopResume = {
  */
 proposal_id?: string | null,
 /**
- * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
+ * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`).
  */
-on?: Array<On>, usd_micros_per_hour?: number | null,
+on?: Array<On>, hub?: string, };
+
+export type DirectorLoopShot = { id: string, label?: string | null,
 /**
- * The most it may cost in all from now on; none: as approved. A loop that cost nothing until now needs one on a rental.
+ * How long its render takes where the loop goes. None: not known.
  */
-max_usd_micros?: number | null, hub?: string, };
+render_ms?: number | null, };
 
-export type DirectorLoopShot = { id: string, label?: string | null, };
+export type DirectorLoopStart = { proposal_id?: string | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
 
-export type DirectorLoopStart = { proposal_id?: string | null, max_usd_micros?: number | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
-
-export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "budget_reached" | "needs_choice";
+export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "limit_reached" | "needs_choice";
 
 export type DirectorLoopToggle = { enabled: boolean, };
 
@@ -1014,9 +1010,17 @@ export type DirectorLoopToggled = { box_id: string, loop_enabled: boolean, loop_
 
 export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number },
 /**
- * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+ * How often it may look for somebody whom a shot takes over from another.
  */
-estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null,
+max_searches: number,
+/**
+ * How long what's left takes, if each shot succeeds at its next render. None: not known.
+ */
+left_ms?: number | null,
+/**
+ * Qwen4's answers are in `left_ms`; else it's the renders alone, as nobody knows how long those take.
+ */
+answers_counted: boolean, target_machine?: string | null, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null,
 /**
  * It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
  */
@@ -4141,10 +4145,9 @@ args: Array<string>,
 line: string, };
 
 /**
- * A run that has not moved: since when, on which machine, and what that machine costs an hour
- * (none: not a rental, or its Hub has not said).
+ * A run that has not moved: since when, and on which machine.
  */
-export type Stalled = { since_ms: number, machine: string, usd_micros_per_hour?: number | null, };
+export type Stalled = { since_ms: number, machine: string, };
 
 /**
  * How an asset stands, for a client that shows it rather than says it (`status` says it).

@@ -2847,6 +2847,9 @@ pub struct DirectorLoopShot {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// How long its render takes where the loop goes. None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2860,7 +2863,9 @@ pub enum DirectorLoopStatus {
     Paused,
     Stopped,
     Completed,
-    BudgetReached,
+    /// All its renders are used.
+    #[serde(alias = "budget_reached")]
+    LimitReached,
     NeedsChoice,
 }
 
@@ -2897,17 +2902,17 @@ pub struct DirectorLoopView {
     pub max_retries_per_shot: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attempts_by_shot: BTreeMap<String, u32>,
-    /// What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+    /// How often it may look for somebody whom a shot takes over from another.
+    #[serde(default)]
+    pub max_searches: u32,
+    /// How long what's left takes, if each shot succeeds at its next render. None: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_per_render_usd_micros: Option<u64>,
-    pub is_local_machine: bool,
+    pub left_ms: Option<u64>,
+    /// Qwen4's answers are in `left_ms`; else it's the renders alone, as nobody knows how long those take.
+    #[serde(default)]
+    pub answers_counted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_machine: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_max_usd_micros: Option<u64>,
-    pub max_usd_micros: u64,
-    pub spent_usd_micros: u64,
-    pub in_flight_reserved_usd_micros: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rationale: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2923,17 +2928,14 @@ pub struct DirectorLoopView {
     pub other_machine: Option<DirectorLoopMachine>,
 }
 
-/// A machine that a loop could go on on, and what it costs.
+/// A machine that a loop could go on on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DirectorLoopMachine {
     pub name: String,
-    /// None: it costs nothing.
+    /// `DirectorLoopView::left_ms` there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd_micros_per_hour: Option<u64>,
-    /// None: nothing here says how long a render takes there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_per_render_usd_micros: Option<u64>,
+    pub left_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2957,8 +2959,6 @@ pub struct DirectorLoopStart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_usd_micros: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_renders: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries_per_shot: Option<u32>,
@@ -2974,14 +2974,9 @@ pub struct DirectorLoopResume {
     /// The loop that was paused; another one isn't gone on with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<String>,
-    /// Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
+    /// Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<On>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd_micros_per_hour: Option<u64>,
-    /// The most it may cost in all from now on; none: as approved. A loop that cost nothing until now needs one on a rental.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_usd_micros: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hub: String,
 }

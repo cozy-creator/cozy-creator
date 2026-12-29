@@ -46,23 +46,6 @@
   font-weight: 500;
 }
 
-.dl-cap-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.dl-cap-input {
-  width: 82px;
-  padding: 3px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--line2, rgba(128, 128, 128, 0.4));
-  background: var(--field, #fffcf5);
-  color: var(--ink, inherit);
-  font: inherit;
-  font-variant-numeric: tabular-nums;
-}
-
 .dl-actions {
   display: flex;
   align-items: center;
