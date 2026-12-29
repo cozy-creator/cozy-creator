@@ -66,6 +66,49 @@ __global__ void swiglu_kernel(
     out[row * out_row_stride + col] = f32_to_bf16(silu_g * u);
 }
 
+// Clamped SwiGLU7 in exact FP32 (MAGI-2):
+//   g_c = min(g, 7.0), u_c = clamp(u, -7.0, 7.0),
+//   y = g_c * sigmoid(1.702 * g_c) * (u_c + 1.0).
+__global__ void __launch_bounds__(256) swiglu7_bf16_kernel(
+    const __nv_bfloat16* __restrict__ gate_up,
+    const __nv_bfloat16* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    int64_t rows,
+    int inner_dim,
+    int64_t in_row_stride,
+    int64_t out_row_stride,
+    int gate_first) {
+    const int64_t total = rows * static_cast<int64_t>(inner_dim);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t row = idx / inner_dim;
+        const int col = static_cast<int>(idx % inner_dim);
+
+        float g = 0.0f;
+        float u = 0.0f;
+        if (up != nullptr) {
+            const int64_t base = row * in_row_stride + col;
+            g = bf16_to_f32(gate_up[base]);
+            u = bf16_to_f32(up[base]);
+        } else {
+            const int64_t row_base = row * in_row_stride;
+            if (gate_first != 0) {
+                g = bf16_to_f32(gate_up[row_base + col]);
+                u = bf16_to_f32(gate_up[row_base + inner_dim + col]);
+            } else {
+                u = bf16_to_f32(gate_up[row_base + col]);
+                g = bf16_to_f32(gate_up[row_base + inner_dim + col]);
+            }
+        }
+        const float g_c = fminf(g, 7.0f);
+        const float u_c = fminf(fmaxf(u, -7.0f), 7.0f);
+        const float y = (g_c * exact_sigmoid_f32(1.702f * g_c)) * (u_c + 1.0f);
+        out[row * out_row_stride + col] = f32_to_bf16(y);
+    }
+}
+
 __global__ void gelu_tanh_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ out,
@@ -314,6 +357,43 @@ STRASSEN_EXPORT int swiglu_bf16(
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
     swiglu_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(gate_up),
+        static_cast<const __nv_bfloat16*>(up),
+        static_cast<__nv_bfloat16*>(out),
+        rows,
+        inner_dim,
+        eff_in,
+        eff_out,
+        gate_first);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int swiglu7_bf16(
+    const void* gate_up,
+    const void* up,
+    void* out,
+    int64_t rows,
+    int inner_dim,
+    int64_t in_row_stride,
+    int64_t out_row_stride,
+    int gate_first,
+    cudaStream_t stream) {
+    if (rows < 0 || inner_dim < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0 || inner_dim == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (gate_up == nullptr || out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t eff_in =
+        in_row_stride > 0 ? in_row_stride : (up != nullptr ? inner_dim : 2LL * inner_dim);
+    const int64_t eff_out = out_row_stride > 0 ? out_row_stride : inner_dim;
+    const int64_t total = rows * static_cast<int64_t>(inner_dim);
+    constexpr int kThreads = 256;
+    const unsigned int blocks = grid_1d(total, kThreads);
+    swiglu7_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(gate_up),
         static_cast<const __nv_bfloat16*>(up),
         static_cast<__nv_bfloat16*>(out),
