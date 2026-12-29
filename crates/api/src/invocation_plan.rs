@@ -783,7 +783,7 @@ fn join_labels_naturally(labels: &[String]) -> String {
 
 fn omitted_fallback_phrase(name: &str, description: Option<&str>) -> String {
     let clean_name = name
-        .split('.')
+        .split(['.', ':'])
         .next()
         .unwrap_or(name)
         .replace(['_', '-'], " ");
@@ -1091,6 +1091,14 @@ mod tests {
         expand_semantic_tags(&mut none_body, &bundle, &[], &HashMap::new());
         assert!(!none_body.as_text().unwrap().contains("<ashlyn>"));
         assert!(none_body.as_text().unwrap().contains("Ashlyn"));
+    }
+
+    /// A frame or a stretch of a video that's left out is told by its video's name, never with half of its time.
+    #[test]
+    fn a_frame_left_out_is_told_by_its_videos_name() {
+        for name in ["Video1:7.2s", "Video1:last", "Video1:0-24"] {
+            assert_eq!(omitted_fallback_phrase(name, None), "Video1");
+        }
     }
 
     #[test]
