@@ -1518,8 +1518,7 @@ mod tests {
         assert!(meta_dir.join(SIGNATURE_FILE).is_file());
 
         let tools = store.tools();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].id, "acme/demo-filter/apply");
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/demo-filter/apply", "acme/demo-filter"]);
         assert_eq!(tools[0].makes, "image");
         assert!(store.tool_of("acme/demo-filter/apply").is_some());
 
@@ -1608,8 +1607,7 @@ mod tests {
         assert!(!store.root().join(&sha).join(PACKAGES_SUBDIR).join("acme").join("alpha").exists());
         assert!(store.tool_of("acme/alpha/alpha_fn").is_none());
         assert!(store.tool_of("acme/beta/beta_fn").is_some());
-        assert_eq!(store.tools().len(), 1);
-        assert_eq!(store.tools()[0].id, "acme/beta/beta_fn");
+        assert_eq!(store.tools().iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/beta/beta_fn", "acme/beta"]);
 
         let r2 = store.uninstall("acme", "beta").unwrap();
         assert!(r2.removed_blob);
