@@ -909,6 +909,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
             &asking.stand,
             None,
             true,
+            &Default::default(),
         )
         .unwrap();
         assert_eq!(
@@ -992,6 +993,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                 &asking.stand,
                 None,
                 true,
+                &Default::default(),
             )
             .unwrap();
             let audio_ref = inp2

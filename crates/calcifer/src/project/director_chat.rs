@@ -1033,6 +1033,7 @@ async fn execute_director_loop(
     // Shots created and prompts authored during THIS user message (for `functions::timeline_takes`).
     let mut own_created_shots: BTreeSet<String> = BTreeSet::new();
     let mut own_authored_prompts: BTreeMap<String, String> = BTreeMap::new();
+    let mut own_notes = timeline_edit::Notes::new();
     let mut asked_cache: HashMap<String, Asked> = HashMap::new();
 
     for round in 0..MAX_TOOL_ROUNDS_PER_MESSAGE {
@@ -1375,6 +1376,7 @@ async fn execute_director_loop(
                                                 &parsed_args.ops,
                                                 &own_created_shots,
                                                 &own_authored_prompts,
+                                                &own_notes,
                                                 &rendered,
                                             );
                                             if takes.is_none() && history_state.used_external_read {
@@ -1496,6 +1498,7 @@ async fn execute_director_loop(
                                                             &parsed_args.ops,
                                                             &own_created_shots,
                                                             &own_authored_prompts,
+                                                            &own_notes,
                                                             &rendered_now,
                                                         );
                                                         if live_takes.is_none()
@@ -1671,6 +1674,12 @@ async fn execute_director_loop(
                                                         Some(_) => {}
                                                     }
                                                 }
+                                                let noted = timeline_edit::notes(prior_tl.as_ref().and_then(|tl| tl.continuity.as_ref()));
+                                                own_notes.extend(
+                                                    timeline_edit::notes(applied.timeline.continuity.as_ref())
+                                                        .into_iter()
+                                                        .filter(|(on, says)| noted.get(on) != Some(says)),
+                                                );
                                                 consecutive_timeline_failures = 0;
                                                 last_failed_timeline_canonical = None;
                                                 step_committed_timeline = true;

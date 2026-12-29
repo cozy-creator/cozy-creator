@@ -190,12 +190,15 @@ fn default_track_name() -> String {
 }
 
 /// Reference Tray entry: accepts BOTH bare string shorthand (`"<Paul>"`, `"<shot-1:2.5s>"`) and
-/// structured object `{ target, role?, voice_owner? }`.
+/// structured object `{ target, role?, voice_owner?, name?, looks? }`.
 #[derive(Debug, Clone)]
 pub(super) struct RefSpec {
     pub target: String,
     pub role: Option<String>,
     pub voice_owner: Option<String>,
+    /// With `looks`: not the frame `target` names, but who or what is described so, called `name` in this shot.
+    pub name: Option<String>,
+    pub looks: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -206,6 +209,10 @@ struct RefSpecObject {
     role: Option<String>,
     #[serde(default)]
     voice_owner: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    looks: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for RefSpec {
@@ -217,13 +224,15 @@ impl<'de> Deserialize<'de> for RefSpec {
         impl<'de> serde::de::Visitor<'de> for RefVisitor {
             type Value = RefSpec;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a reference string like `<Paul>` or an object `{ target, role?, voice_owner? }`")
+                f.write_str("a reference string like `<Paul>` or an object `{ target, role?, voice_owner?, name?, looks? }`")
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(RefSpec {
                     target: v.to_owned(),
                     role: None,
                     voice_owner: None,
+                    name: None,
+                    looks: None,
                 })
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
@@ -232,6 +241,8 @@ impl<'de> Deserialize<'de> for RefSpec {
                     target: obj.target,
                     role: obj.role,
                     voice_owner: obj.voice_owner,
+                    name: obj.name,
+                    looks: obj.looks,
                 })
             }
         }
@@ -1200,9 +1211,10 @@ pub(super) fn same_media_source(
 fn shot_ref_display(r: &ShotRef) -> String {
     match r {
         ShotRef::Mention { mention, .. } => mention.clone(),
-        ShotRef::ShotFrame { shot_id, selector, .. } => {
-            format!("<{shot_id}:{}>", selector.selector_text())
-        }
+        ShotRef::ShotFrame { shot_id, selector, .. } => match r.whom() {
+            Some((name, _)) => name.to_owned(),
+            None => format!("<{shot_id}:{}>", selector.selector_text()),
+        },
         ShotRef::Digest { sha256, label, .. } => {
             label.clone().unwrap_or_else(|| sha256.chars().take(18).collect())
         }
@@ -1230,6 +1242,10 @@ fn shot_ref_matches_spec(old: &ShotRef, spec: &RefSpec) -> bool {
             }
         }
         ShotRef::ShotFrame { shot_id, selector, .. } => {
+            // Somebody taken over from that shot stays them, whatever second is given now.
+            if old.whom().is_some() || spec.looks.is_some() {
+                return old.whom().zip(spec.name.as_deref()).is_some_and(|((name, _), now)| name_key(name) == name_key(now));
+            }
             let new_inner = strip_angles(raw);
             parse_inline_frame_mention(new_inner).is_some_and(|p| {
                 name_key(p.name) == name_key(shot_id) && p.selector == Some(*selector)
@@ -1270,7 +1286,7 @@ fn shot_refs_differ(old_refs: &[ShotRef], new_specs: &[RefSpec]) -> bool {
                 Some(_) => *media != RefMediaKind::Image,
                 None => false,
             },
-            ShotRef::ShotFrame { .. } => false,
+            ShotRef::ShotFrame { .. } => old.whom().map(|(_, looks)| looks) != spec.looks.as_deref().map(str::trim),
         }
     })
 }
@@ -1511,6 +1527,35 @@ fn laid_in_order(shots: &[WorkingShot], prior: &[Clip]) -> Vec<Clip> {
         clips.push(Clip { id, shot_id: shot.id.clone(), track: VideoTrack::V1, at: from, start: 0, end: shot.frames, audio_mode: None, audio_gain_db: None });
     }
     clips
+}
+
+/// What the notes on a plan's continuity say, each by what it's on, and that in words: "the light", "Mara". Two may be of one name.
+pub(super) fn notes(ledger: Option<&ContinuityLedger>) -> Notes {
+    let Some(ledger) = ledger else { return BTreeMap::new() };
+    let room = &ledger.setting;
+    let of_room = [("place", &room.location), ("room", &room.room_geometry), ("light", &room.lighting), ("colors", &room.palette), ("sound around it", &room.audio_ambience)];
+    let props = room.props.iter().map(|prop| (("prop", prop.id.clone()), (prop.name.clone(), [prop.position.as_str(), &prop.state].join("; "))));
+    let people = ledger.entities.iter().map(|one| {
+        let side = one.blocking.screen_side.map(|side| format!("{side:?}")).unwrap_or_default();
+        (("entity", one.id.clone()), (one.name.clone(), [one.appearance.as_str(), &one.blocking.position, &side, &one.blocking.facing].join("; ")))
+    });
+    of_room.iter().map(|(on, says)| (("room", (*on).to_owned()), (format!("the {on}"), (*says).clone()))).chain(props).chain(people)
+        .filter(|(_, (_, says))| says.contains(char::is_alphanumeric)).collect()
+}
+
+/// What the notes that a chat wrote for one message say (`notes`).
+pub(super) type Notes = BTreeMap<(&'static str, String), (String, String)>;
+
+/// What of the notes on `current` `ops` write over or take away, but for what's in `own` as it stands: what each is on, in words.
+pub(super) fn notes_taken(current: &Timeline, ops: &[TimelineOp], own: &Notes) -> Vec<String> {
+    let mut ledger = current.continuity.clone();
+    for op in ops {
+        if let TimelineOp::UpdateContinuityLedger { patch } | TimelineOp::ReplacePlan { continuity_ledger: Some(patch), .. } = op {
+            ledger = Some(apply_continuity_patch(ledger, patch, &mut vec![]));
+        }
+    }
+    let after = notes(ledger.as_ref());
+    notes(current.continuity.as_ref()).into_iter().filter(|(on, says)| after.get(on) != Some(says) && own.get(on) != Some(says)).map(|(_, (name, _))| name).collect()
 }
 
 /// Core atomic applier + comprehensive multi-error validator.
@@ -3164,6 +3209,8 @@ pub(super) fn apply_and_validate(
         let mut ref_videos = usize::from(is_edit);
         let mut ref_audios = 0usize;
         let mut named_ref_chips: Vec<String> = Vec::new();
+        // Whom its references name, those that are refused below too: their names in the prompt aren't a second fault.
+        let named: Vec<String> = ws.authored_refs.iter().flatten().filter_map(|spec| spec.name.as_deref().map(name_key)).collect();
 
         if let Some(authored) = ws.authored_refs.take() {
             let mut resolved_refs = Vec::new();
@@ -3214,6 +3261,34 @@ pub(super) fn apply_and_validate(
                 let normalized = normalize_mention_target(raw);
                 let inner = strip_angles(&normalized);
                 let parsed_inline = parse_inline_frame_mention(inner);
+                let whom = match (&rspec.name, &rspec.looks) {
+                    (None, None) => None,
+                    (Some(name), Some(looks)) if parsed_inline.as_ref().is_some_and(|p| shot_durations.contains_key(&name_key(p.name))) => {
+                        if let Some(held) = ctx.get(name) {
+                            errors.push(TimelineValidationError::simple(
+                                "ref_name_is_a_box",
+                                rpath,
+                                Some(json!(name)),
+                                Some(format!("Reference their box, `<{0}>`, or give who is in the film another name", held.name)),
+                                format!("There's a box named <{}>.", held.name),
+                                None,
+                            ));
+                            continue;
+                        }
+                        Some((name.trim().to_owned(), looks.trim().to_owned()))
+                    }
+                    _ => {
+                        errors.push(TimelineValidationError::simple(
+                            "ref_subject_incomplete",
+                            rpath,
+                            Some(json!({ "target": raw, "name": rspec.name, "looks": rspec.looks })),
+                            Some("`name` and `looks` together, with a moment of another shot as `target`: `<shot-1:0s>`"),
+                            "Taking somebody over from another shot needs their `name`, how they look and that shot. A box is referenced by its name alone.",
+                            Some(json!({ "target": "<shot-1:0s>", "name": "Mara", "looks": "a woman of about 30, short black hair, red wool coat" })),
+                        ));
+                        continue;
+                    }
+                };
                 let parsed_graph = graph::mention(inner);
 
                 // Check if target refers to a shot inside this timeline.
@@ -3249,12 +3324,29 @@ pub(super) fn apply_and_validate(
                                 continue;
                             }
                             ref_images += 1;
-                            named_ref_chips.push(format!("<{target_id}:{}>", sel.selector_text()));
+                            if whom.is_none() {
+                                named_ref_chips.push(format!("<{target_id}:{}>", sel.selector_text()));
+                            }
+                            // Who's taken over is somewhere in this shot, called by their name.
+                            if let Some((name, _)) = whom.as_ref().filter(|(name, _)| !ws.shot.prompt.to_lowercase().contains(&name.to_lowercase())) {
+                                errors.push(TimelineValidationError::simple(
+                                    "shot_prompt_grammar_violation",
+                                    rpath,
+                                    Some(json!(name)),
+                                    Some(format!("What `<{name}>` does in this shot, in its prompt")),
+                                    format!("Shot `{}` takes {name} over from another shot but never says what they do. Write `<{name}>` in its prompt.", ws.shot.id),
+                                    None,
+                                ));
+                                continue;
+                            }
+                            let place = whom.is_some() && matches!(rspec.role.as_deref().map(str::trim), Some("background" | "world_state"));
+                            let (label, subject) = whom.unzip();
                             resolved_refs.push(ShotRef::ShotFrame {
                                 shot_id: target_id.clone(),
                                 selector: sel,
-                                label: None,
-                                subject: None,
+                                label,
+                                subject,
+                                place,
                             });
                         }
                         None => {
@@ -3448,7 +3540,7 @@ pub(super) fn apply_and_validate(
                             RefMediaKind::Audio => ref_audios += 1,
                         }
                     }
-                    ShotRef::ShotFrame { shot_id, selector, .. } => {
+                    ShotRef::ShotFrame { shot_id, selector, subject, .. } => {
                         let normalized = format!("<{shot_id}:{}>", selector.selector_text());
                         let Some((target_id, target_frames, target_dur)) =
                             shot_durations.get(&name_key(shot_id))
@@ -3486,7 +3578,9 @@ pub(super) fn apply_and_validate(
                             continue;
                         }
                         ref_images += 1;
-                        named_ref_chips.push(format!("<{target_id}:{}>", selector.selector_text()));
+                        if subject.is_none() {
+                            named_ref_chips.push(format!("<{target_id}:{}>", selector.selector_text()));
+                        }
                     }
                     ShotRef::Mention { mention, .. } => {
                         let normalized = normalize_mention_target(mention);
@@ -3772,6 +3866,7 @@ pub(super) fn apply_and_validate(
                 &ws.shot,
                 is_ref_or_edit_mode,
                 &named_ref_chips,
+                &named,
                 &shot_durations,
                 ctx,
                 &mut errors,
@@ -3981,6 +4076,7 @@ fn validate_shot_prompt_grammar(
     shot: &Shot,
     is_ref_or_edit_mode: bool,
     named_ref_chips: &[String],
+    named: &[String],
     shot_durations: &BTreeMap<String, (String, u32, f64)>,
     ctx: &ProjectContext,
     errors: &mut Vec<TimelineValidationError>,
@@ -4147,9 +4243,10 @@ fn validate_shot_prompt_grammar(
         }
     }
 
+    let whom: Vec<(&str, &str)> = shot.refs.iter().filter_map(strassen_media::timeline::ShotRef::whom).collect();
     // Check unknown `<Tag>` mentions inside `prompt` (ignoring H3's own tags).
     for inner in extract_bracketed_mentions(prompt) {
-        if is_h3_reserved_tag(inner) {
+        if is_h3_reserved_tag(inner) || named.contains(&name_key(inner)) || whom.iter().any(|(name, _)| name_key(name) == name_key(inner)) {
             continue;
         }
         if let Some(p) = parse_inline_frame_mention(inner)

@@ -176,9 +176,13 @@ pub enum ShotRef {
         selector: FrameSelector,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        /// Optional subject isolation hook for Phase 4 unified continuity (`None` = full frame).
+        /// Not the frame, but somebody by themselves, as this describes them, named `label`: they're looked for in that shot's film from
+        /// `selector` to its end, so that they look the same here (`cl-1848`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subject: Option<String>,
+        /// `subject` is a place: a part of it with nobody in it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        place: bool,
     },
     /// Content-addressed frozen project file (`sha256:<64 hex>`).
     Digest {
@@ -189,6 +193,16 @@ pub enum ShotRef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+}
+
+impl ShotRef {
+    /// The name and the looks of whom this takes over from another shot.
+    pub fn whom(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::ShotFrame { label, subject: Some(looks), .. } => Some((label.as_deref()?.trim(), looks.trim())),
+            _ => None,
+        }
+    }
 }
 
 /// Pinned keyframe inside a shot at an exact timestamp (`cr-757`).
@@ -2043,9 +2057,23 @@ impl Timeline {
             }
 
             // Reference Tray validation
+            let mut whom = BTreeSet::new();
             for (ri, r) in shot.refs.iter().enumerate() {
                 match r {
-                    ShotRef::ShotFrame { shot_id, selector, .. } => {
+                    ShotRef::ShotFrame { shot_id, selector, label, subject, place } => {
+                        let name = label.as_deref().map(str::trim).unwrap_or_default();
+                        let looks = subject.as_deref().map(str::trim);
+                        let wrong = match looks {
+                            None if *place => Some("`place` needs a `subject`: what the place looks like."),
+                            None => None,
+                            Some(looks) if looks.is_empty() || looks.chars().count() > MAX_LOOKS => Some("`subject` says in 1 to 400 characters what they look like."),
+                            Some(_) if !is_plain_name(name) => Some("Who's taken over from another shot needs a `label`, their name: letters, digits, spaces, `_` and `-`, 48 at most."),
+                            Some(_) if !whom.insert(name_key(name)) => Some("Two of the same name are taken over into one shot."),
+                            Some(_) => None,
+                        };
+                        if let Some(why) = wrong {
+                            issues.push(TimelineIssue::new(format!("shots[{si}].refs[{ri}]"), "invalid_shot_subject", why.to_owned(), None));
+                        }
                         let Some((_, target_shot)) = shot_by_key.get(&name_key(shot_id)).copied() else {
                             issues.push(TimelineIssue::new(
                                 format!("shots[{si}].refs[{ri}].shot_id"),
@@ -2301,6 +2329,15 @@ impl Timeline {
         }
         Ok(())
     }
+}
+
+/// The most characters that say how somebody looks.
+pub const MAX_LOOKS: usize = 400;
+
+/// Whether `name` can stand in a shot's words as `<name>` and be nothing else there.
+pub fn is_plain_name(name: &str) -> bool {
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-');
+    name.starts_with(char::is_alphabetic) && name.chars().count() <= 48 && name.chars().all(allowed)
 }
 
 fn is_valid_continuity_slug(id: &str) -> bool {

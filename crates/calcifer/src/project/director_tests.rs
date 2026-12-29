@@ -1255,7 +1255,8 @@ fn timeline_edit_preserves_untouched_shot_ref_digest_media_and_metadata() {
                 shot_id: "shot-2".into(),
                 selector: FrameSelector::Last,
                 label: Some("Room Master".into()),
-                subject: Some("paul".into()),
+                subject: Some("a boxer of about 40, grey stubble, black hoodie".into()),
+                place: false,
             },
         ];
 
@@ -3102,7 +3103,7 @@ fn what_takes_the_place_of_a_persons_is_asked_about() {
     })).unwrap();
     let takes = |op: Value| {
         let call = timeline_edit::parse_args(&json!({ "summary": "Set", "ops": [op] }).to_string()).unwrap_or_else(|errors| panic!("{errors:?}"));
-        functions::timeline_takes("Film", Some(&plan), &call.ops, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).map(|takes| takes.does)
+        functions::timeline_takes("Film", Some(&plan), &call.ops, &BTreeSet::new(), &BTreeMap::new(), &Default::default(), &BTreeSet::new()).map(|takes| takes.does)
     };
     let song = |source: &str, at: f64| json!({ "op": "upsert_audio_track", "audio_track": { "id": "song", "source": source, "at_s": at, "in_s": 0.0, "out_s": 8.0 } });
     let film = |source: &str| json!({ "op": "upsert_edit_source", "edit_source": { "id": "film", "source": source, "at_s": 0.0, "in_s": 0.0, "out_s": 5.0 } });
@@ -3293,6 +3294,70 @@ fn one_message_is_one_undo() {
         assert_eq!(shots(), 0, "one Undo took back a part of the message");
         step(false).await;
         assert_eq!(shots(), 3);
+        api.down().await.unwrap();
+    });
+}
+
+/// What the plan notes of a room's light and of people is the person's as much as the shots' words: a chat writes over it when they ask for that,
+/// and one Undo brings back what it said. What it adds, or noted for the same message, it needn't ask for.
+#[test]
+fn notes_on_the_light_and_the_people_change_only_when_asked_for() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+        let light = || plan_of(&project).unwrap().continuity.unwrap().setting.lighting;
+        let looks = || plan_of(&project).unwrap().continuity.unwrap().entities.iter().map(|one| one.appearance.clone()).collect::<Vec<_>>();
+        let noted = |light: &str, looks: &str| json!([{ "op": "update_continuity_ledger", "patch": { "lighting": light, "entities": [{ "id": "mara", "name": "Mara", "appearance": looks }] } }]);
+        let first = json!([{ "op": "replace_plan", "shots": [{ "id": "a", "duration_s": 6.0, "prompt": valid_base_prompt("A quay.") }], "continuity_ledger": { "lighting": "Dusk" } }]);
+        let says = |id: &str, ops: Value| edits(id, "Noted", ops);
+        let done = || DirectorModelReply { answer_text: "Done.".to_owned(), ..Default::default() };
+
+        let model = ScriptedDirector::with_raw_replies([says("c1", first), says("c2", noted("Dusk, lamps lit", "red coat")), done()], []);
+        director_chat::run_director_turn(&api, &project, "Film", "Mara on a quay at dusk", &[], &model).await.unwrap();
+        assert_eq!((light().as_str(), looks()), ("Dusk, lamps lit", vec!["red coat".to_owned()]));
+
+        let model = ScriptedDirector::with_raw_replies([says("c3", noted("Bright noon", "blue coat")), done()], [Ok(json!({ "text": "{\"why\": \"They only ask how long it is.\", \"asked\": []}" }))]);
+        let reply = director_chat::run_director_turn(&api, &project, "Film", "How long is it now?", &[], &model).await.unwrap();
+        let checked = model.raw_requests()[0]["messages"][0]["text"].as_str().unwrap().to_owned();
+        assert!(checked.contains("write over the notes on Mara and the light in"), "{checked}");
+        assert!(!reply.timeline_committed && light() == "Dusk, lamps lit" && looks() == ["red coat"], "notes changed that nobody asked to change");
+
+        let model = ScriptedDirector::with_raw_replies([says("c4", noted("Bright noon", "red coat")), done()], [Ok(json!({ "text": "{\"why\": \"They ask for noon.\", \"asked\": [1]}" }))]);
+        director_chat::run_director_turn(&api, &project, "Film", "Make it noon", &[], &model).await.unwrap();
+        assert_eq!(light(), "Bright noon");
+        assert!(!history::undo(State(api.clone()), Path(project.id.clone()), HeaderMap::new(), Ok(Bytes::new())).await.unwrap().0.already);
+        assert_eq!((light().as_str(), looks()), ("Dusk, lamps lit", vec!["red coat".to_owned()]));
+        api.down().await.unwrap();
+    });
+}
+
+/// A chat takes somebody over from another shot by a name and how they look, and is told both again. A name without looks, one the shot never
+/// mentions, or a box's name isn't taken.
+#[test]
+fn a_chat_takes_somebody_over_from_another_shot() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+        let plan = |acts: &str, whom: Value| {
+            let shots = json!([{ "id": "a", "duration_s": 6.0, "prompt": valid_base_prompt("A woman on a quay.") }, { "id": "b", "duration_s": 6.0, "prompt": valid_ref_prompt(&["<Mara>"], acts), "refs": [whom] }]);
+            timeline_edit::parse_args(&json!({ "summary": "Two shots", "ops": [{ "op": "replace_plan", "shots": shots }] }).to_string()).unwrap()
+        };
+        let applied = |args: &timeline_edit::EditVideoTimelineArgs| {
+            let written = project.folder.written().unwrap();
+            let boxes = timeline_edit::ProjectContext::from_snapshot(&project.folder, &written, &project.folder.lock().unwrap());
+            timeline_edit::apply_and_validate(args, None, &boxes)
+        };
+        let whom = |name: &str| json!({ "target": "<a:0s>", "role": "character", "name": name, "looks": "red wool coat" });
+        let taken = applied(&plan("<Mara> comes back.", whom("Mara"))).unwrap_or_else(|errors| panic!("{errors:?}")).timeline;
+        assert_eq!(taken.shot("b").unwrap().refs[0].whom(), Some(("Mara", "red wool coat")));
+
+        let why = |args| applied(&args).unwrap_err().iter().map(|error| error.code).collect::<Vec<_>>();
+        assert!(why(plan("<Mara> comes back.", json!({ "target": "<a:0s>", "name": "Mara" }))).contains(&"ref_subject_incomplete"));
+        // One fault is told as one: "unknown tag" beside it would say that such a name can't stand in the words.
+        let no_moment = json!({ "target": "<a>", "name": "Mara", "looks": "red wool coat" });
+        assert_eq!(why(plan("<Mara> comes back.", no_moment)), ["ref_selector_syntax_invalid"]);
+        assert!(why(plan("<Mara> comes back.", whom("Slogan"))).contains(&"ref_name_is_a_box"));
+        assert!(why(plan("<Mara> comes back.", whom("Tom"))).contains(&"shot_prompt_grammar_violation"));
         api.down().await.unwrap();
     });
 }
@@ -4007,6 +4072,7 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
             &drop_song_on_empty.ops,
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &Default::default(),
             &BTreeSet::new(),
         )
         .expect("removing audio track on 0-shot timeline must still trigger timeline_takes");
@@ -4040,6 +4106,7 @@ fn replace_plan_preserves_unmentioned_media_and_guards_explicit_removals() {
             &clear_src_ref_kf.ops,
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &Default::default(),
             &BTreeSet::new(),
         )
         .expect("explicit removal of source, ref, and keyframe must trigger timeline_takes");
@@ -4517,6 +4584,7 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
             &parsed_flatten.ops,
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &Default::default(),
             &BTreeSet::new(),
         )
         .expect("explicitly replacing slices & V2 cutaway must trigger timeline_takes");
@@ -4626,6 +4694,7 @@ fn replace_plan_preserves_clips_when_omitted_and_guards_explicit_clip_changes() 
                 &keep_all_clips.ops,
                 &BTreeSet::new(),
                 &BTreeMap::new(),
+                &Default::default(),
                 &BTreeSet::new(),
             )
             .is_none(),

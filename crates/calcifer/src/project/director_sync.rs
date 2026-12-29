@@ -121,6 +121,15 @@ fn project_asset_inventory(folder: &Folder, focused_box_id: &str) -> Result<Stri
     Ok(format!("[Project Assets: {}{suffix}]", items.join(", ")))
 }
 
+/// Whom a shot takes over from another as `edit_video_timeline` is asked for it, so that the chat can keep it; any other reference as it's kept.
+fn as_asked(one: &strassen_media::timeline::ShotRef) -> Value {
+    let strassen_media::timeline::ShotRef::ShotFrame { shot_id, selector, place, .. } = one else { return json!(one) };
+    match one.whom() {
+        Some((name, looks)) => json!({"target": format!("<{shot_id}:{}>", selector.selector_text()), "name": name, "looks": looks, "role": if *place { "background" } else { "character" }}),
+        None => json!(one),
+    }
+}
+
 /// Format current `video_timeline` into a compact LLM-friendly JSON object with readable seconds
 /// metadata alongside the canonical v2 schema.
 fn timeline_context_json(
@@ -143,7 +152,7 @@ fn timeline_context_json(
                     "frames": s.frames,
                     "prompt": s.prompt,
                     "continue_from": s.continue_from,
-                    "refs": s.refs,
+                    "refs": s.refs.iter().map(as_asked).collect::<Vec<_>>(),
                     "keyframes": s.keyframes,
                     "edit_mode": s.edit_mode,
                     "hear_source_audio": s.hear_source_audio,

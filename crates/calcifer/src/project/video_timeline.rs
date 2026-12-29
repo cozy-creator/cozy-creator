@@ -604,9 +604,9 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
         let reads: Vec<Value> = mentions.iter().map(|inner| named(inner, &now)).collect();
         let refs: Vec<Value> = shot.refs.iter().map(|one| match one {
             ShotRef::Mention { mention, role, voice_owner, .. } => json!([unwrap_single_mention(mention).map_or_else(|| json!(mention), |inner| named(inner, &now)), role, voice_owner]),
-            ShotRef::ShotFrame { shot_id, selector, subject, .. } => {
+            ShotRef::ShotFrame { shot_id, selector, place, .. } => {
                 let shown = timeline.shot(shot_id).and_then(|up| Some(film_of(up, selector.resolve_editorial_frame(up.frames, timeline.fps).ok()?, &now)));
-                json!([shown, subject])
+                json!([shown, one.whom().map(|whom| json!([whom, place]))])
             }
             ShotRef::Digest { sha256, media, .. } => json!([sha256, media]),
         }).collect();
@@ -1049,6 +1049,7 @@ pub(super) fn prepare_shot_inputs(
     stand: &[format::Standing],
     explicit_seed: Option<u64>,
     allow_pickup_latents: bool,
+    cutouts: &super::cutouts::Cutouts,
 ) -> Result<PreparedShotInputs, Error> {
     let is_edit = assembly.edit_plates.contains_key(&shot.id);
     if is_edit && !shot.keyframes.is_empty() {
@@ -1111,6 +1112,21 @@ pub(super) fn prepare_shot_inputs(
         Ok(png_sha)
     };
 
+    // Who's taken over from another shot, by the name the words have for them. Without a picture of them only the name stays.
+    let mut whom: BTreeMap<String, (&str, Option<String>)> = BTreeMap::new();
+    for (at, one) in shot.refs.iter().enumerate() {
+        let (ShotRef::ShotFrame { place, .. }, Some((name, looks))) = (one, one.whom()) else { continue };
+        let key = cutouts.get(&at).map(|(file, path)| {
+            let taken = doc.find(name).is_some() || timeline.shot(name).is_some();
+            let key = if taken { alloc_inline_name("tlwho") } else { name.to_owned() };
+            extra_clips.push((file.clone(), path.clone()));
+            let kind = if *place { "background" } else { "character" };
+            extra_prompt_refs.push(json!({"key": key, "type": "image", "file": file, "asset_type": kind, "role": "returns", "description": looks}));
+            key
+        });
+        whom.insert(name_key(name), (name, key));
+    }
+
     // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
     let expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
     let mut rewritten_prompt = String::with_capacity(expanded_prompt.len());
@@ -1123,6 +1139,21 @@ pub(super) fn prepare_shot_inputs(
             .filter(|&end| end > 0 && after.as_bytes()[end] == b'>')
             .map(|end| &after[..end]);
         if let Some(inner) = inner
+            && let Some((name, key)) = whom.get(&name_key(inner))
+        {
+            rewritten_prompt.push_str(&rest[..open]);
+            match key {
+                Some(key) => {
+                    let file = extra_prompt_refs.iter().find(|one| one["key"] == **key).and_then(|one| one["file"].as_str()).unwrap_or_default();
+                    if !inline.iter().any(|one: &super::binder::Inline| one.name == *key) {
+                        inline.push(super::binder::Inline { name: key.clone(), kind: "image".into(), file: file.to_owned() });
+                    }
+                    rewritten_prompt.push_str(&format!("<{key}>"));
+                }
+                None => rewritten_prompt.push_str(name),
+            }
+            rest = &after[inner.len() + 1..];
+        } else if let Some(inner) = inner
             && let Some(parsed) = parse_inline_frame_mention(inner)
             && let Some(sel) = parsed.selector
             && let Some(up) = timeline.shot(parsed.name)
@@ -1156,6 +1187,7 @@ pub(super) fn prepare_shot_inputs(
     // 2. Process Reference Tray (`shot.refs`) items.
     for r in &shot.refs {
         match r {
+            ShotRef::ShotFrame { subject: Some(_), .. } => {}
             ShotRef::ShotFrame { shot_id: target_id, selector, .. } => {
                 let cache_key = (
                     timeline
