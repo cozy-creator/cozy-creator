@@ -19,8 +19,7 @@ def until(what, said, limit=30):
         except Exception as e: got = str(e)[:200]
         p.wait_for_timeout(300)
     return check(said, got is True or (got and not isinstance(got, str)), got)
-p.wait_for_timeout(4000); p.set_input_files("input.picker", [str(at)]); p.wait_for_timeout(6000)
-if "harbour" not in nodes(): say("not yet:", p.locator(".note").all_inner_texts(), s.errors, s.bad, list(nodes())); s.shot("gone-0-no-clip"); p.set_input_files("input.picker", []); p.set_input_files("input.picker", [str(at)])
+p.set_input_files("input.picker", [str(at)]); p.wait_for_timeout(3000); p.keyboard.press("Enter")
 until(lambda: "harbour" in nodes(), "the clip is in the project", 90); p.wait_for_timeout(2500)
 file = (node("harbour").get("takes") or [{}])[0].get("file", ""); sha = "sha256:" + Path(file).stem; say("clip:", file)
 plan = {"version": 2, "fps": {"num": 24, "den": 1}, "frames": 120, "edit_sources": [{"id": "e1", "sha256": sha, "at": 0, "in": 0, "out": 120}], "shots": [{"id": "s1", "label": "Quay", "frames": 120, "prompt": "His face is a mask.", "edit_mode": "head_swap"}], "clips": [{"id": "c1", "shot_id": "s1", "track": "V1", "at": 0, "in": 0, "out": 120}]}
@@ -31,7 +30,10 @@ h.kill(); h.binary = NEW; h.start(); p.goto(s.p.cozy("open", "--json").json()["u
 say("opened by", s.p.cozy("--version").out.strip()); check("it opens, with both boxes", {"plain", "movie", "harbour"} <= set(nodes()), list(nodes()))
 gone = lambda: p.locator(".gone-choice")
 def opened(name): p.goto(f"{s.base}/nodes/{name}"); p.locator(".focus-viewport").first.wait_for(timeout=60000); p.wait_for_timeout(3000)
-opened("plain"); until(lambda: gone().count() == 1, "the box says that it's gone"); say("says:", gone().inner_text().replace("\n", " | ")); s.shot("gone-1-box")
+opened("plain"); s.shot("gone-1-as-opened"); say("errors:", s.errors, s.bad, p.url)
+say("box:", node("plain").get(EDIT)); say("page:", p.inner_text("body").replace("\n", " | ")[:1500]); say("fields:", p.locator(".edit-face").evaluate_all("(all) => all.map((e) => e.outerHTML.slice(0, 900))"))
+tool = p.evaluate("async () => { const r = await fetch('/v1/tools'); const t = await r.json(); const all = Array.isArray(t) ? t : (t.tools ?? []); const e = all.find((x) => (x.id ?? '').endsWith('minimax-h3/edit')); return e ? e.fields.filter((f) => f.field === 'edit') : [r.status, JSON.stringify(t).slice(0, 200)] }"); say("tool:", json.dumps(tool)[:900])
+until(lambda: gone().count() == 1, "the box says that it's gone"); say("says:", gone().inner_text().replace("\n", " | ")); s.shot("gone-1-box")
 check("and offers what there is", gone().locator("option").all_inner_texts()[1:] == ["Character swap", "Motion transfer", "Style transfer", "VFX edit"], gone().locator("option").all_inner_texts())
 o = s.p.cozy("render", "plain", "--json", timeout=60); say("cozy render plain:", o.code, (o.out + o.err)[-900:]); p.wait_for_timeout(1500); s.shot("gone-2-refused")
 gone().locator("select").select_option(label="Style transfer"); until(lambda: node("plain")[EDIT].get("edit") == "style_transfer", "one chosen is saved"); check("and the question goes", gone().count() == 0); s.shot("gone-3-chosen")
