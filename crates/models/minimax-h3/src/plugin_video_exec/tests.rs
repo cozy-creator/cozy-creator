@@ -719,6 +719,49 @@ fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_wei
         );
     }
 
+    // An edit's own LoRA runs at the strength asked for, else at 1, and is left out at 0. The next edit keeps it only at the same one.
+    let edited = checkpoint("transformer_ref", COZY_ARCH_MINIMAX_H3_DIT, make_cfg(MinimaxH3Modulation::Full), &[
+        weights, tables[0], tables[1], ("transformer_blocks.0.attn.to_q.weight", &[8, 4]),
+    ]);
+    let own = checkpoint("transformer", COZY_ARCH_LORA, serde_json::json!({}), &[
+        ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+        ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+    ]);
+    let edit = |mode: PlateMode, strength: Option<f64>, fingerprint: Option<Vec<String>>| {
+        let mut slots = WeightSlots::new();
+        slots.insert_checkpoint("primary", Arc::clone(&edited), None);
+        slots.insert_checkpoint(format!("invoke_source.{}", mode.as_str()), Arc::clone(&own), None);
+        let asked: BTreeMap<String, f64> = strength.map(|strength| (mode.as_str().to_owned(), strength)).into_iter().collect();
+        slots.insert_resource(strassen_model::INVOKE_STRENGTHS_RESOURCE_KEY, Arc::new(asked));
+        let input = serde_json::json!({"prompt": {"text": "A tram."}, "turbo": false});
+        let MinimaxH3PreparedRequest::Standard(mut request) = prepare_generate_request(&GenerateInput::from_wire_value(input).unwrap(), (None, None)).unwrap() else { unreachable!() };
+        request.plate = Some(mode);
+        let hints = EntrypointPrepareHints::typed("edit").with_prepared_state(MinimaxH3PreparedRequest::Standard(request));
+        let mut gone = false;
+        let mut let_go = || gone = true;
+        let resolved = resolve_h3_request_adapters(&hints, &slots, &mut strassen_model::HeldAdapters::new(fingerprint, &mut let_go)).unwrap();
+        (resolved, gone)
+    };
+    for mode in [PlateMode::VfxEdit, PlateMode::CharacterSwap] {
+        let mut kept: Vec<(f64, Vec<String>)> = Vec::new();
+        for (asked, applied) in [(None, 1.0), (Some(0.7), 0.7), (Some(0.0), 0.0)] {
+            let resolved = edit(mode, asked, None).0.unwrap();
+            let scales: Vec<f32> = resolved.loras.deltas_for("transformer_blocks.0.attn.to_q").iter().map(|delta| delta.effective_scale).collect();
+            assert_eq!(scales, if applied == 0.0 { vec![] } else { vec![applied as f32] }, "{mode:?} {asked:?}");
+            let bundle = Arc::clone(&resolved.resources[H3_ADAPTER_BUNDLE_RESOURCE_KEY]).downcast::<H3RequestAdapterBundle>().unwrap();
+            let receipt = bundle.plate_adapter_receipt.clone().unwrap();
+            assert_eq!((receipt["strength"].as_f64().unwrap() as f32, receipt["targets"].as_u64()), (applied as f32, Some(u64::from(applied != 0.0))));
+            assert_eq!(bundle.applied_names.len(), usize::from(applied != 0.0));
+            for (other, fingerprint) in &kept {
+                let (next, gone) = edit(mode, asked, Some(fingerprint.clone()));
+                assert!(next.is_some() && gone, "{asked:?} took the weights merged at {other}");
+            }
+            assert!(edit(mode, asked, Some(resolved.fingerprint.clone())).0.is_none(), "{asked:?} once more");
+            kept.push((applied, resolved.fingerprint));
+        }
+        assert!(edit(mode, Some(1.0), Some(kept[0].1.clone())).0.is_none(), "1 is what it runs at anyway");
+    }
+
     // An upscale's LoRA serves every size, and every start if it has a table of its own steps: the next upscale keeps it as it is.
     // One that doesn't goes before another is read (cr-704).
     for own_steps in [true, false] {
@@ -849,6 +892,7 @@ fn bound_h3_plate_push_strips_plate_prefixes_for_tensors_and_module_alphas() {
         mode: PlateMode::VfxEdit,
         checkpoint: &plate_ck,
         primary: &primary_ck,
+        strength: 1.0,
     };
     let mut stack = H3AdapterStack::new();
     bound.push(&mut stack).expect("plate prefixes must strip cleanly and match transformer_ref");
@@ -943,6 +987,7 @@ fn bound_h3_plate_push_loads_comfyui_kohya_fused_qkv_swiglu_and_handles_curves_l
         mode: PlateMode::CharacterSwap,
         checkpoint: &plate_ck,
         primary: &primary_ck,
+        strength: 1.0,
     };
     let mut stack = H3AdapterStack::new();
     bound
@@ -972,6 +1017,7 @@ fn bound_h3_plate_push_loads_comfyui_kohya_fused_qkv_swiglu_and_handles_curves_l
         mode: PlateMode::VfxEdit,
         checkpoint: &lokr_plate_ck,
         primary: &primary_ck,
+        strength: 1.0,
     }
     .push(&mut lokr_stack)
     .unwrap_err();

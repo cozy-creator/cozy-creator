@@ -224,6 +224,9 @@ pub(crate) struct PlanSource {
     /// The components its function reads of it, as a quote counts them (`api::interface::Slot::fetched_components`); none: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// How strongly a LoRA is applied, where the request says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f64>,
 }
 
 /// A prepared call: its entrypoint, its construction (the package's generation, App, constructed
@@ -347,6 +350,9 @@ impl Plan {
         };
         Ok(self)
     }
+    fn strengths(&self) -> BTreeMap<String, f64> {
+        self.sources.iter().filter_map(|source| Some((source.parameter.clone(), source.strength?))).collect()
+    }
     /// The request's weight precision (`PrepareRequest::bits`): the lane width of the first slot
     /// built up front, not always the one `--lane` names. The Runtime reads it nowhere.
     pub(crate) fn bits(&self) -> u32 {
@@ -411,6 +417,12 @@ impl Plan {
     pub(crate) fn read(&self) -> Vec<(String, Vec<String>)> {
         merged(&self.slots).into_iter().map(|s| (s.manifest, s.components)).collect()
     }
+}
+
+/// A LoRA's strength as asked for: the card computes with an `f32`.
+fn lora_strength(given: &str) -> io::Result<f64> {
+    let strength: Option<f64> = given.parse().ok().filter(|&s: &f64| (s as f32).is_finite() && (s == 0.0 || s as f32 != 0.0));
+    strength.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("A LoRA can't be applied at strength {given}. Choose another one.")))
 }
 
 /// The precision lane the header of checkpoint `manifest` holds (`int8`, `bf16`, …); empty when
@@ -4467,6 +4479,7 @@ impl Pool {
                         .into_iter()
                         .filter(|c| grant.components.contains(c))
                         .collect(),
+                    strength: chosen.and_then(|c| c.strength.as_deref()).filter(|given| !given.is_empty()).map(lora_strength).transpose()?,
                 });
                 continue;
             }
@@ -5511,6 +5524,7 @@ impl Pool {
                 .iter()
                 .map(|s| (s.parameter.clone(), s.manifest.clone()))
                 .collect(),
+            strengths: plan.strengths(),
             unbound: plan.unbound.clone(),
             weights,
             display_limit: self.display_limit(&lane_str),
@@ -6645,6 +6659,7 @@ impl Pool {
                 .iter()
                 .map(|s| (s.parameter.clone(), s.manifest.clone()))
                 .collect(),
+            strengths: plan.strengths(),
             unbound: plan.unbound.clone(),
             weights,
             display_limit: self.display_limit(&lane_str),
@@ -6864,6 +6879,7 @@ impl Pool {
                     inputs: BTreeMap::new(),
                     trees: BTreeMap::new(),
                     sources: BTreeMap::new(),
+                    strengths: BTreeMap::new(),
                     unbound: BTreeMap::new(),
                     weights: BTreeMap::new(),
                     display_limit: Vec::new(),

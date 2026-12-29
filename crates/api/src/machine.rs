@@ -992,6 +992,9 @@ pub struct ModelChoice {
     /// `prunaai/p-h3-image@0.2.1:prompt_upsampler` overriding a generic `model` slot).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// Where the slot's model is itself a LoRA: how strongly it's applied, as [`Adapter::strength`]. None for any other model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<String>,
 }
 
 /// An adapter (a LoRA) on one component of a slot's model, at `strength`: a Hub model or a provider source.

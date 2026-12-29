@@ -5024,6 +5024,7 @@ mod tests {
                 lane: "bf16".into(),
                 precision: "bf16".into(),
                 components: vec!["transformer".into()],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,

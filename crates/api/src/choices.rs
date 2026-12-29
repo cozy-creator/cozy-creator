@@ -19,6 +19,8 @@ pub struct Choice {
     pub slot: String,
     pub reference: Option<String>,
     pub adapters: Vec<Adapter>,
+    /// In a LoRA slot, whose model is the LoRA: its strength, as [`Adapter::strength`].
+    pub strength: Option<String>,
 }
 
 /// A LoRA. The machine applies each of its parts to the component of its slot's model, of those
@@ -163,9 +165,11 @@ impl<'a> Choices<'a> {
         {
             let (param, default) = (own.param.clone(), own.default.clone().unwrap_or_default());
             self.choose(&param, reference.to_owned())?;
-            let strength = if weight.is_empty() { String::new() } else { format!(" at its default strength (custom strength {weight} is not supported for this LoRA slot yet)") };
-            self.replaced.push(format!("--lora {written}: {reference} is the model of LoRA slot {param}, in place of {default}{strength}"));
-            return Ok(());
+            self.replaced.push(format!("--lora {written}: {reference} is the model of LoRA slot {param}, in place of {default}"));
+            return self.at(vec![param], |choice| {
+                choice.strength = Some(weight.clone());
+                Ok(())
+            });
         }
         let adapter = Adapter { reference: reference.to_owned(), strength: weight };
         self.at(slots, |choice| {
@@ -177,8 +181,11 @@ impl<'a> Choices<'a> {
     /// `model.<slot>=<reference>`.
     pub fn choose(&mut self, slot: &str, reference: String) -> Result<(), Error> {
         let slots = self.slots(slot)?;
+        // One without a default holds any checkpoint: `quantize`'s source.
+        let is_lora = matches!(slots.as_slice(), [one] if self.own(one).is_some_and(|slot| lora_slot(slot) && slot.default.is_some()));
         let mut replaced = vec![];
         self.at(slots, |choice| {
+            choice.strength = is_lora.then(String::new);
             if let Some(was) = choice.reference.replace(reference.clone()).filter(|was| *was != reference) {
                 replaced.push(format!("model slot {slot}: {reference} replaces {was}"));
             }
@@ -314,6 +321,7 @@ pub fn wire(models: &[Choice]) -> Result<Vec<ModelChoice>, Error> {
                 }
                 None => ModelChoice { parameter: choice.slot.clone(), ..Default::default() },
             };
+            out.strength.clone_from(&choice.strength);
             for adapter in &choice.adapters {
                 out.adapters.push(ModelRef::parse(&adapter.reference)?.adapter(&adapter.strength));
             }
@@ -438,7 +446,7 @@ mod tests {
         let choices = vec![Choice {
             slot: "model".into(),
             reference: Some("prunaai/p-h3-image@0.2.1:prompt_upsampler".into()),
-            adapters: vec![],
+            ..Default::default()
         }];
         let wired = wire(&choices).expect("wire component-qualified model ref");
         assert_eq!(wired.len(), 1);
@@ -446,5 +454,35 @@ mod tests {
         assert_eq!(wired[0].model, "prunaai/p-h3-image");
         assert_eq!(wired[0].release, "0.2.1");
         assert_eq!(wired[0].components, vec!["prompt_upsampler".to_owned()]);
+    }
+
+    /// The LoRA that a slot's model is, as H3's edits have one: what's asked last counts, with its strength.
+    #[test]
+    fn a_lora_slots_model_has_the_strength_it_was_given() {
+        let slot = |param: &str, default: Option<&str>| -> Slot {
+            serde_json::from_value(serde_json::json!({"path": format!("edit.models.{param}"), "param": param, "class": "Model", "weights": true, "default": default})).unwrap()
+        };
+        let own = [slot("vfx_edit", Some("author/vfx@1.0")), slot("source", None)];
+        let wired = |asks: &[(&str, &str)]| {
+            let mut choices = Choices::new("", "edit", &own, vec![]);
+            for (flag, value) in asks {
+                match *flag {
+                    "lora" => choices.lora(Some("vfx_edit"), "author/other@2.0", value, "vfx_edit=author/other@2.0").unwrap(),
+                    slot => choices.choose(slot, (*value).to_owned()).unwrap(),
+                }
+            }
+            let [one] = <[ModelChoice; 1]>::try_from(wire(&choices.into_choices()).unwrap()).unwrap();
+            assert!(one.adapters.is_empty());
+            (one.model, one.strength)
+        };
+        for (given, strength) in [("0.7", "0.7"), ("0", "0"), ("", "")] {
+            assert_eq!(wired(&[("lora", given)]), ("author/other".into(), Some(strength.into())));
+        }
+        assert_eq!(wired(&[("vfx_edit", "author/third@1.0")]), ("author/third".into(), Some(String::new())), "its card's");
+        assert_eq!(wired(&[("lora", "0.7"), ("vfx_edit", "author/third@1.0")]), ("author/third".into(), Some(String::new())));
+        assert_eq!(wired(&[("source", "author/any@1.0")]), ("author/any".into(), None), "any checkpoint");
+        let mut choices = Choices::new("", "edit", &own, vec![]);
+        choices.lora(Some("vfx_edit"), "author/other@2.0", "0.7", "vfx_edit=author/other@2.0,0.7").unwrap();
+        assert!(!choices.replaced.concat().contains("strength"), "{:?}", choices.replaced);
     }
 }

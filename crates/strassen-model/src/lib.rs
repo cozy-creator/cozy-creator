@@ -135,7 +135,7 @@ pub const SPOOL_DIR_RESOURCE_KEY: &str = "__cozy_spool_dir__";
 pub const STAGED_INPUTS_RESOURCE_KEY: &str = "__cozy_staged_inputs__";
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
-    BoundWeightSlot, HostLatentMemo, INVOKE_UNBOUND_RESOURCE_KEY, LORAS_RESOURCE_KEY,
+    BoundWeightSlot, HostLatentMemo, INVOKE_STRENGTHS_RESOURCE_KEY, INVOKE_UNBOUND_RESOURCE_KEY, LORAS_RESOURCE_KEY,
     LazyResource, OUTLIER_QK_LAYERS_RESOURCE_KEY, QUANT_POLICY_RESOURCE_KEY, VARIANT_NAME_RESOURCE_KEY,
     VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
     align_checkpoint_tensors_on_store, component_config_of_arch, detect_outlier_qk_norm_layers,
