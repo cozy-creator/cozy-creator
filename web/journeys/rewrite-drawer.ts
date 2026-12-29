@@ -1,5 +1,5 @@
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_MODEL } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_MODEL, VIDEO_TOOL } from "./harness"
 import { buildVideoShotYaml } from "./video-verify"
 
 const OUTDATED = "Something the last rewrite was written from has changed. A render asks for a new one."
@@ -347,7 +347,8 @@ test("a new H3 box opens on its words, and on a timeline only if somebody asks f
   const shots = new StepScreenshots("h3-new", info)
   const scratch = createScratchProject("h3_new")
   try {
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `film:\n  kind: video\n  ${VIDEO_MODEL}: {}\n`)
+    // A file may name the function: its box has a timeline all the same.
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `film:\n  kind: video\n  ${VIDEO_TOOL}: {}\n`)
     const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
     const words = film.locator('[contenteditable][data-field="prompt"]')
     await page.goto(`${scratch.url}/nodes/film`)
