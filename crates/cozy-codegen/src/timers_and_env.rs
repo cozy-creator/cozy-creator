@@ -602,6 +602,12 @@ fn skip_rust_item(tokens: &[Token], start: usize) -> usize {
         }
     }
 
+    // A field, parameter, variant or match arm ends at its comma. Whatever it is, it ends before the bracket that closes what it's in.
+    let until_comma = !stmt_until_semi
+        && probe + 1 < n
+        && tokens[probe].kind == TokenKind::Ident
+        && matches!(tokens[probe + 1].text.as_str(), ":" | "," | "::" | "(" | "{" | "|" | "=>");
+
     let mut i = start;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -609,13 +615,16 @@ fn skip_rust_item(tokens: &[Token], start: usize) -> usize {
         let tok = &tokens[i];
         if tok.kind == TokenKind::Punct {
             match tok.text.as_str() {
+                "," if until_comma && paren_depth == 0 && bracket_depth == 0 => return i + 1,
+                ")" | "]" | "}" if paren_depth == 0 && bracket_depth == 0 => return i,
                 "(" => paren_depth += 1,
                 ")" => paren_depth = paren_depth.saturating_sub(1),
                 "[" => bracket_depth += 1,
                 "]" => bracket_depth = bracket_depth.saturating_sub(1),
                 "{" if paren_depth == 0 && bracket_depth == 0 => {
                     let end_brace = find_matching(tokens, i, "{", "}");
-                    if stmt_until_semi {
+                    let goes_on = tokens.get(end_brace + 1).is_some_and(|t| matches!(t.text.as_str(), "," | "=>"));
+                    if stmt_until_semi || goes_on {
                         i = end_brace + 1;
                         continue;
                     }
@@ -2313,6 +2322,30 @@ mod tests {
         assert_eq!(sites.len(), 1, "{sites:?}");
         assert_eq!(sites[0].item, "live");
         assert_eq!(sites[0].value, "LIVE");
+    }
+
+    #[test]
+    fn test_what_only_tests_have_hides_nothing_after_it() {
+        let own = "std::env::var(\"OWN\")";
+        for (place, source) in [
+            ("field", "struct S { #[cfg(test)] hook: Option<fn()>, name: String }\nimpl S { fn live() { VAR } }"),
+            ("last field", "struct S { name: String, #[cfg(test)] hook: Map<u8, fn()> }\nimpl S { fn live() { VAR } }"),
+            ("value", "impl S { fn new() -> S { S { #[cfg(test)] hook: None } }\nfn live() { VAR } }"),
+            ("value by its name", "impl S { fn new(hook: H) -> S { S { #[cfg(test)] hook, } }\nfn live() { VAR } }"),
+            ("last value by its name", "impl S { fn new(hook: H) -> S { S { #[cfg(test)] hook } }\nfn live() { VAR } }"),
+            ("closure", "impl S { fn new() -> S { S { #[cfg(test)] hook: Some(Box::new(|| { OWN; })) } }\nfn live() { VAR } }"),
+            ("value in braces", "impl S { fn new() -> S { S { #[cfg(test)] hook: H { a: 1 }, b: 2 } }\nfn live() { VAR } }"),
+            ("parameter", "impl S { fn live(&self, #[cfg(test)] hook: H) { VAR } }"),
+            ("variant", "enum E { #[cfg(test)] Hook(H), Last { a: u8 } }\nimpl S { fn live() { VAR } }"),
+            ("last variant", "enum E { #[cfg(test)] Hook { a: u8 } }\nimpl S { fn live() { VAR } }"),
+            ("arm", "impl S { fn live(e: E) { match e { #[cfg(test)] E::Hook(h) => OWN, E::Last { a } => { VAR } } } }"),
+            ("arm in braces", "impl S { fn live(e: E) { match e { #[cfg(test)] E::Hook { h } => { OWN } E::Last => { VAR } } } }"),
+            ("last expression", "impl S { fn new() { #[cfg(test)] OWN }\nfn live() { VAR } }"),
+        ] {
+            let source = source.replace("OWN", own).replace("VAR", "let _ = std::env::var(\"LIVE\");");
+            let found: Vec<_> = scan_rust_file("crates/demo/src/lib.rs", &source).into_iter().map(|s| (s.item, s.value)).collect();
+            assert_eq!(found, [("S::live".into(), "LIVE".into())], "{place}");
+        }
     }
 
     #[test]
