@@ -55,9 +55,6 @@ pub const KEEP_FITS_DELTA_E: f32 = 3.0;
 /// Beside what changed in particular the rest is at most this far off, in ΔE (the median, without the even change). In some 120 local edits it was up to
 /// 4.6, after a low sun, a light from one side or a vignette 5.7 to 13: there the original would show in patches (cr-667).
 const FADES_DELTA_E: f32 = 5.3;
-/// So far, in ΔE, from what the even change makes of the original's, a colour has nothing of it any more. From [`KEEP_CHANGED_DELTA_E`] up to here the
-/// original's light fades out: over less, the glow around a lamp would get a ring.
-const NEW_DELTA_E: f32 = 30.0;
 /// So far off, in ΔE, a colour is still the ground's. From here up to [`KEEP_CHANGED_DELTA_E`] the ground's light fades out.
 const SAME_DELTA_E: f32 = 3.0;
 /// A colour this far, in ΔE, from what the even change makes of the original's is one of its own: something was painted.
@@ -468,7 +465,8 @@ fn compute_keep_plan(
 
     // Beyond an outpaint's mask everything is new, and that's no difference of the original's rim.
     let within: Vec<f32> = moved.iter().zip(&small_source).enumerate().map(|(i, (new, own))| if is_valid(i % shw) { *new } else { *own }).collect();
-    let restructured = structure_differs(&small_source, &within, sh, sw);
+    let structure = structures(&small_source, &within, sh, sw);
+    let restructured: Vec<bool> = structure.iter().map(|alike| alike.is_some_and(|alike| alike < 0.35)).collect();
     let compared = |i: usize| is_valid(i) && nearest(i) == i && !restructured[i];
     let off = |line: [[f32; 2]; 3], most: f32| -> Vec<f32> {
         let at = |v: &[f32], i: usize| [0, 1, 2].map(|c| v[nearest(i) + c * shw]);
@@ -578,7 +576,9 @@ fn compute_keep_plan(
     // 8. What the model painted over what is still the original's goes into the original's light.
     let shade = cfg.shade_match.then(|| {
         let still = |i: usize| !core[i] && is_valid(i) && de_corr[i] < cfg.still_delta_e;
-        Shade::of(&lab_source, &lab_moved, even, &de_corr, still, is_valid, total_reach * 0.5, sh, sw)
+        // Between the legs of somebody new there's still the original's floor: it has the original's structure, so it's no new thing that only looks like it.
+        let between = |i: usize| core[i] && is_valid(i) && de_corr[i] < cfg.still_delta_e && structure[nearest(i)].is_some_and(|alike| alike > 0.8);
+        Shade::of(&lab_source, &lab_moved, even, &de_corr, still, between, is_valid, total_reach, sh, sw)
     }).transpose()?;
 
     // 9. Optional 2-band frequency blend inputs (compact 512 px low-pass residual + tight
@@ -620,7 +620,7 @@ fn compute_keep_plan(
                 }
                 let own = small(&small_source, i);
                 let painted = match &shade {
-                    Some(shade) => shade.without(small(&moved, i), own, [0, 1, 2, 3, 4, 5, 6, 7].map(|c| shade.near[c * shw + i])),
+                    Some(shade) => shade.without(small(&moved, i), own, std::array::from_fn(|c| shade.near[c * shw + i]), || std::array::from_fn(|c| shade.beside[c * shw + i])),
                     None => small(&moved, i),
                 };
                 [0, 1, 2].map(|c| painted[c] - own[c])
@@ -1320,7 +1320,7 @@ fn blend_pixel_rgb01(
     ];
     if let Some(shade) = shade {
         let near = sample_bilinear_chw(&shade.near, shade.h, shade.w, y, x, height, width);
-        wv = shade.without(wv, [source[i], source[hw + i], source[2 * hw + i]], near);
+        wv = shade.without(wv, [source[i], source[hw + i], source[2 * hw + i]], near, || sample_bilinear_chw(&shade.beside, shade.h, shade.w, y, x, height, width));
     }
     if m_high >= 1.0 {
         return wv;
@@ -2002,18 +2002,24 @@ pub(crate) fn match_edges(a: &[f32], b: &[f32], h: usize, w: usize) -> f64 {
 /// What the model's drift did to the light, to be taken out of its own pixels: what changed evenly, and near what's kept also the rest of the
 /// difference there. One shift for all wouldn't do: a wall that got lighter would shine around a jacket that didn't. Only what is still the original's
 /// is changed, and the ground that goes on from it where a thing was taken away: a new white background stays white.
+///
+/// How far, the small picture says. A pixel is only asked by itself where a new thing begins: farther in, the original's own picture, a print or a stripe,
+/// would show in what was painted over it.
 struct Shade {
     even: [[f32; 2]; 3],
-    /// `[8, h, w]`: the rest (Lab), how much of a place is still the original's, the colour of the ground around it (Lab), in the
-    /// model's light, and how much ground there is.
+    /// `[9, h, w]`: the rest (Lab), how much of a place goes into the original's light, the colour of the ground around it (Lab), in the
+    /// model's light, how much ground there is, and how much of the place goes there if its pixel says so.
     near: Vec<f32>,
+    /// `[3, h, w]`: the model's colour (Lab) around a place, of what goes there.
+    beside: Vec<f32>,
     h: usize,
     w: usize,
 }
 
 impl Shade {
+    /// `still` is what's kept and hardly moved, `between` what's the original's all the same. `reach` is how far the seam goes.
     #[allow(clippy::too_many_arguments)]
-    fn of(source: &[f32], moved: &[f32], even: [[f32; 2]; 3], off: &[f32], still: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, sigma: f32, h: usize, w: usize) -> Result<Self> {
+    fn of(source: &[f32], moved: &[f32], even: [[f32; 2]; 3], off: &[f32], still: impl Fn(usize) -> bool, between: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, reach: f32, h: usize, w: usize) -> Result<Self> {
         /// So little of what's kept around it, and the even change alone counts.
         const LITTLE: f32 = 0.02;
         let hw = h * w;
@@ -2027,32 +2033,52 @@ impl Shade {
             planes[3 * hw + i] = 1.0;
         }
         let was = |i: usize| with_even(even, lab(source, i), KEEP_EVEN_DELTA_E);
-        let ground = goes_on(|i| lab(moved, i), was, still, within, h, w);
+        let ground = goes_on(|i| lab(moved, i), was, &still, &within, h, w);
         for (i, &(much, from)) in ground.iter().enumerate() {
             for c in 0..3 {
                 planes[(4 + c) * hw + i] = was(from)[c] * much;
             }
             planes[7 * hw + i] = much;
         }
-        let mut near = gaussian_blur_chw(&planes, 8, h, w, sigma.max(0.5))?;
+        let mut near = gaussian_blur_chw(&planes, 8, h, w, (reach * 0.5).max(0.5))?;
+        let beside = goes_over(|i| lab(moved, i), |i| off[i] <= KEEP_CHANGED_DELTA_E, |i| still(i) || between(i), within, [0.25 * reach, 3.0 * reach], h, w);
         for i in 0..hw {
             for c in 0..3 {
                 near[c * hw + i] /= near[3 * hw + i] + LITTLE;
                 near[(4 + c) * hw + i] /= near[7 * hw + i].max(1e-6);
             }
-            near[3 * hw + i] = ground[i].0.max(fades(off[i], KEEP_CHANGED_DELTA_E, NEW_DELTA_E));
         }
-        Ok(Self { even, near, h, w })
+        let part: Vec<f32> = ground.iter().zip(&beside).map(|(ground, beside)| ground.0.max(*beside)).collect();
+        // Where a new thing begins, the small picture gives way to the pixels, softly: `near[3]` ends before it, `near[8]` a little within.
+        let nearby = |pick: fn(f32, f32) -> f32| {
+            let over = |of: &[f32], line: &dyn Fn(usize) -> (usize, usize, usize, usize)| -> Vec<f32> {
+                (0..hw).map(|i| { let (at, n, first, by) = line(i); let [from, to] = around(at, n, RIM); (from..to).map(|k| of[first + k * by]).reduce(pick).unwrap_or(0.0) }).collect()
+            };
+            gaussian_blur_chw(&over(&over(&part, &|i| (i % w, w, i / w * w, 1)), &|i| (i / w, h, i % w, w)), 1, h, w, 0.5 * RIM as f32)
+        };
+        near[3 * hw..4 * hw].copy_from_slice(&nearby(f32::min)?);
+        near.extend(nearby(f32::max)?);
+        let colours: Vec<f32> = (0..4 * hw).map(|i| part[i % hw] * if i < hw { 1.0 } else { moved[i - hw] }).collect();
+        let colours = gaussian_blur_chw(&colours, 4, h, w, RIM as f32)?;
+        let beside = (hw..4 * hw).map(|i| colours[i] / colours[i % hw].max(1e-6)).collect();
+        Ok(Self { even, near, beside, h, w })
     }
 
-    /// `rgb` lies over `source` and has `near` around it. If the place is still the original's, the pixel itself is, or it has the colour of the ground
-    /// beside it, as the sky between hairs, it goes into the original's light.
-    fn without(&self, rgb: [f32; 3], source: [f32; 3], near: [f32; 8]) -> [f32; 3] {
-        let (lab, own) = (rgb_pixel_to_lab(rgb), rgb_pixel_to_lab(source));
+    /// `rgb` lies over `source` and has `near` and `beside` around it. It goes into the original's light as far as its place does; where a new thing begins,
+    /// if it is still the original's or has the colour of what goes there; and if it has the colour of the ground beside it, as the sky between hairs.
+    fn without(&self, rgb: [f32; 3], source: [f32; 3], near: [f32; 9], beside: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
+        let ground_here = (near[7] * 5.0).min(1.0);
+        if near[3].max(near[8]).max(ground_here) <= 0.0 { return rgb; }
+        let like = |lab: [f32; 3], other: [f32; 3]| fades(apart(lab, other), SAME_DELTA_E, KEEP_CHANGED_DELTA_E);
+        let lab = rgb_pixel_to_lab(rgb);
         let even = without_even(self.even, lab);
         let back: [f32; 3] = std::array::from_fn(|c| even[c] + near[c]);
-        let like_the_ground = fades(apart(lab, [near[4], near[5], near[6]]), SAME_DELTA_E, KEEP_CHANGED_DELTA_E) * (near[7] * 5.0).min(1.0);
-        let part = near[3].max(fades(apart(back, own), KEEP_CHANGED_DELTA_E, NEW_DELTA_E)).max(like_the_ground);
+        let mut part = near[3];
+        if ground_here > part { part = part.max(ground_here * like(lab, [near[4], near[5], near[6]])); }
+        if near[8] > part {
+            let still_its = fades(apart(back, rgb_pixel_to_lab(source)), KEEP_CHANGED_DELTA_E, OWN_COLOUR_DELTA_E);
+            part = part.max(near[8] * still_its.max(like(lab, beside())));
+        }
         if part <= 0.0 { rgb } else { lab_pixel_to_rgb(std::array::from_fn(|c| lab[c] + (back[c] - lab[c]) * part)) }
     }
 }
@@ -2103,6 +2129,30 @@ fn goes_on(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], stil
         }
     }
     ground
+}
+
+/// So far, in pixels of the small picture, from where a new thing begins the full picture's pixels are asked one by one.
+const RIM: usize = 3;
+
+/// How near a place is to what's `still` the original's: 1 up to `fade[0]` away and nothing from `fade[1]` on. A way costs its pixels, and three for each ΔE
+/// that the model's colour changes on it, unless both places are `alike` in the original. So what's taken back ends at a new thing, and in the light around
+/// a lamp it fades more slowly than the light does: no ring.
+fn goes_over(is: impl Fn(usize) -> [f32; 3], alike: impl Fn(usize) -> bool, still: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, fade: [f32; 2], h: usize, w: usize) -> Vec<f32> {
+    let mut far: Vec<f32> = (0..h * w).map(|i| if still(i) { 0.0 } else { f32::INFINITY }).collect();
+    let step = |i: usize, k: usize| if !within(k) { f32::INFINITY } else if alike(i) && alike(k) { 1.0 } else { 1.0 + 3.0 * apart(is(i), is(k)) };
+    for _ in 0..2 {
+        for i in 0..h * w {
+            for (inside, k) in [(i % w > 0, i.wrapping_sub(1)), (i >= w, i.wrapping_sub(w))] {
+                if inside && far[k] < fade[1] { far[i] = far[i].min(far[k] + step(k, i)); }
+            }
+        }
+        for i in (0..h * w).rev() {
+            for (inside, k) in [(i % w + 1 < w, i + 1), (i + w < h * w, i + w)] {
+                if inside && far[k] < fade[1] { far[i] = far[i].min(far[k] + step(k, i)); }
+            }
+        }
+    }
+    far.iter().map(|&far| fades(far, fade[0], fade[1])).collect()
 }
 
 /// `is`, and with it every gap that no disc of `radius` fits into. Nothing if one fits nowhere.
@@ -2182,13 +2232,12 @@ fn handed_back(own: &[f32], made: &[f32], h: usize, w: usize, line: [[f32; 2]; 3
     Ok((0.6..1.4).contains(&(middle(&after) / middle(&before))))
 }
 
-/// Where light and dark lie differently in two pictures (`[3, h, w]` sRGB), whatever light or colour each is in. Where neither has any structure, a
-/// wall or a sky, nothing differs.
-fn structure_differs(a: &[f32], b: &[f32], h: usize, w: usize) -> Vec<bool> {
+/// How alike light and dark lie in two pictures (`[3, h, w]` sRGB) around each pixel, from -1 to 1, whatever light or colour each is in. Nothing where neither
+/// has any structure, as on a wall or in a sky.
+fn structures(a: &[f32], b: &[f32], h: usize, w: usize) -> Vec<Option<f64>> {
     /// The least that brightness has to vary to be a structure.
     const STRUCTURE: f64 = 9.0;
-    const ALIKE: f64 = 0.35;
-    alike(&brightness(a), &brightness(b), h, w, 6).into_iter().map(|(varies, alike)| varies > STRUCTURE && alike < ALIKE).collect()
+    alike(&brightness(a), &brightness(b), h, w, 6).into_iter().map(|(varies, alike)| (varies > STRUCTURE).then_some(alike)).collect()
 }
 
 /// `enlarged` (`[3, h, w]` sRGB) is an original enlarged from the size `own`. Scaled down to that again it stays the original; what's finer comes from
@@ -2796,15 +2845,48 @@ mod tests {
         assert!(apart(&out, &result, w, |x, y| x < 70 || y < 20) < 6.0, "the white background isn't white any more");
     }
 
-    /// A lamp is lit before a sky that the model darkened. The brighter its glow, the brighter the pixel: no ring where the sky ends to be the
+    /// A lamp is lit before a sky that the model darkened. Its glow gets darker with each step away from it: no ring where the sky begins to be the
     /// original's.
     #[test]
     fn a_glow_fades_into_the_original_without_a_ring() {
-        let shade = Shade { even: [[1.0, -KEEP_EVEN_DELTA_E], [1.0, 0.0], [1.0, 0.0]], near: Vec::new(), h: 0, w: 0 };
-        let sky = lab_pixel_to_rgb([55.0, 0.0, 4.0]);
-        let light = |glow: f32| rgb_pixel_to_lab(shade.without(lab_pixel_to_rgb([55.0 - KEEP_EVEN_DELTA_E + glow, 0.0, 4.0]), sky, [0.0, 0.0, 0.0, fades(glow, KEEP_CHANGED_DELTA_E, NEW_DELTA_E), 0.0, 0.0, 0.0, 0.0]))[0];
-        assert!((light(0.0) - 55.0).abs() < 0.1 && (light(40.0) - 88.0).abs() < 0.1, "{} without a glow, {} in the middle of it", light(0.0), light(40.0));
-        for glow in 0..40 { assert!(light(glow as f32 + 1.0) > light(glow as f32), "a glow of {} is darker than one of {glow}", glow + 1); }
+        let (h, w) = (200usize, 200usize);
+        for wide in [40.0_f32, 60.0, 90.0] {
+            let glow = |i: usize| 40.0 * (1.0 - ((i % w) as f32 - 100.0).hypot((i / w) as f32 - 100.0) / wide).max(0.0).powi(2);
+            let plane = |light: &dyn Fn(usize) -> f32| -> Vec<f32> { (0..3 * h * w).map(|i| match i / (h * w) { 0 => light(i), 1 => 0.0, _ => 4.0 }).collect() };
+            let (sky, moved) = (plane(&|_| 55.0), plane(&|i| 55.0 - KEEP_EVEN_DELTA_E + glow(i)));
+            let off: Vec<f32> = (0..h * w).map(glow).collect();
+            let even = [[1.0, -KEEP_EVEN_DELTA_E], [1.0, 0.0], [1.0, 0.0]];
+            let shade = Shade::of(&sky, &moved, even, &off, |i| glow(i) < KEEP_STILL_DELTA_E, |_| false, |_| true, 0.03 * 512.0, h, w).unwrap();
+            let light = |x: usize| {
+                let i = 100 * w + x;
+                let lab = |v: &[f32]| lab_pixel_to_rgb([v[i], v[h * w + i], v[2 * h * w + i]]);
+                rgb_pixel_to_lab(shade.without(lab(&moved), lab(&sky), std::array::from_fn(|c| shade.near[c * h * w + i]), || std::array::from_fn(|c| shade.beside[c * h * w + i])))[0]
+            };
+            assert!((light(199) - 55.0).abs() < 0.1 && light(100) > 87.0, "{} without a glow, {} in the middle of it", light(199), light(100));
+            for x in 100..199 { assert!(light(x) > 54.0 && light(x + 1) < light(x) + 0.1, "{wide} wide: {} from the lamp it's {}, one farther {}", x - 100, light(x), light(x + 1)); }
+        }
+    }
+
+    /// Something even and dark is painted over a grey panel with a print, stripes and a sign, and the model darkens everything a little. Nothing of the
+    /// panel shows in it, up to its rim.
+    #[test]
+    fn the_original_doesnt_show_in_what_was_painted_over_it() {
+        let (w, h) = (1024usize, 768usize);
+        let mut original = seen(w, h, 100.0, 100.0, 2.0);
+        for (y, x) in (200..600).flat_map(|y| (300..700).map(move |x| (y, x))) {
+            let colour = match () { _ if (x / 9 + y / 13) % 5 == 0 => [170, 170, 165], _ if y % 24 < 5 => [80, 74, 66], _ if x + y > 1050 => [58, 40, 44], _ => [66, 62, 56] };
+            original[(y * w + x) * 3..][..3].copy_from_slice(&colour);
+        }
+        let source = SourceImage::rgb8(w, h, original.clone()).unwrap();
+        for colour in [[64u8, 14, 20], [24, 48, 30], [24, 28, 60], [84, 56, 40]] {
+            let mut result = tinted(&original, [1.05; 3], [-14.0; 3]);
+            for (y, x) in (180..620).flat_map(|y| (280..720).map(move |x| (y, x))) { result[(y * w + x) * 3..][..3].copy_from_slice(&colour); }
+            let (out, kept) = snapback_localized_edit_rgb8(&source, &result, w, h).unwrap();
+            assert!(kept.skipped.is_none(), "{kept:?}");
+            let off = |[from, to]: [usize; 2]| (180 + from..620 - from).flat_map(|y| (280 + from..720 - from).map(move |x| (y, x))).filter(|&(y, x)| to == 0 || !(180 + to..620 - to).contains(&y) || !(280 + to..720 - to).contains(&x)).flat_map(|(y, x)| (0..3).map(move |c| (y * w + x) * 3 + c).zip(colour)).map(|(at, asked)| out[at].abs_diff(asked)).max().unwrap();
+            let (within, rim) = (off([16, 0]), off([0, 16]));
+            assert!(within <= 1 && rim <= 2, "{colour:?} is off by {within} of 255 within, by {rim} at its rim");
+        }
     }
 
     /// A marker is the only yellow thing, and it became blue. That's no even change "yellow becomes blue", however well it would fit.
