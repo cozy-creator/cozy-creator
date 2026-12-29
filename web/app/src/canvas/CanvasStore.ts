@@ -4435,7 +4435,7 @@ export class CanvasStore {
     }
     const reads = mainText(this.toolFieldsOf(name))
     if (rec.asset.kind !== "video" || (reads?.takes && !reads.takes.includes("video"))) return null
-    const clips = said.filter((mention) => mentionRoleOf(mention).kind === "reference" && this.wordKindOf(mention, name) === "video")
+    const clips = said.filter((mention) => mentionRoleOf(mention).kind === "reference" && !framePointOf(mention) && this.wordKindOf(mention, name) === "video")
     const names = new Set(clips.map(baseOf))
     const change = names.size === 1 ? flows.find((flow) => flow.bare && flow.kinds.includes("video"))?.keyword : undefined
     return clips.length ? { clips: [...names], change } : null
