@@ -937,6 +937,8 @@ pub(crate) mod tests {
         pub(crate) asked: std::sync::Mutex<Vec<v1::RunRequest>>,
         /// How one run ended there, by the id it was sent under.
         pub(crate) ends: std::sync::Mutex<std::collections::BTreeMap<String, v1::Outcome>>,
+        /// The runs it was sent once more after they had ended so.
+        pub(crate) again: std::sync::Mutex<Vec<String>>,
         /// How each other run ended there. None: they go on.
         pub(crate) ended: std::sync::Mutex<Option<v1::Outcome>>,
         /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
@@ -1040,6 +1042,8 @@ pub(crate) mod tests {
             batch: &'a v1::RunBatch,
         ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
             self.told.sent.lock().unwrap().extend(batch.runs.iter().map(|run| run.id.clone()));
+            let ends = self.told.ends.lock().unwrap();
+            self.told.again.lock().unwrap().extend(batch.runs.iter().map(|run| run.id.clone()).filter(|id| ends.contains_key(id)));
             self.told.asked.lock().unwrap().extend(batch.runs.iter().cloned());
             let states = batch
                 .runs
