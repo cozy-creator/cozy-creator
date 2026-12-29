@@ -185,6 +185,110 @@ __global__ __launch_bounds__(128, 2) void moe_topk_softmax_kernel(
 }
 
 // ============================================================================
+// 1b. GPU-Native FP32 Sigmoid + Bias Top-K MoE Router (MAGI-2 / DiT MoE, 0 spills)
+//     scores = sigmoid(logits), select top_k by (scores + expert_bias) with
+//     lowest-index tie-break, weights = (scores[idx] / (sum + 1e-20)) * route_scale.
+// ============================================================================
+
+__device__ __forceinline__ float moe_exact_sigmoid_f32(float v) {
+    if (!isfinite(v)) {
+        return 0.0f;
+    }
+    if (v >= 0.0f) {
+        return __fdiv_rn(1.0f, 1.0f + expf(-v));
+    }
+    const float ex = expf(v);
+    return __fdiv_rn(ex, 1.0f + ex);
+}
+
+__global__ __launch_bounds__(128, 2) void moe_topk_sigmoid_biased_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ expert_bias_opt,
+    int32_t* __restrict__ topk_indices,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ expert_counts_opt,
+    int num_tokens,
+    int num_experts,
+    int top_k,
+    float route_scale) {
+    __shared__ int smem_chosen_idx[4][kMaxTopK];
+    __shared__ float smem_chosen_score[4][kMaxTopK];
+
+    const int warp_in_block = static_cast<int>(threadIdx.x >> 5u);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int tok = static_cast<int>(blockIdx.x) * 4 + warp_in_block;
+    if (tok >= num_tokens) {
+        return;
+    }
+
+    const float* row = logits + static_cast<int64_t>(tok) * num_experts;
+
+    float top_sum = 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) {
+        float best_sel = -INFINITY;
+        float best_score = 0.0f;
+        int best_idx = num_experts;
+
+        for (int e = lane; e < num_experts; e += 32) {
+            bool already = false;
+            for (int prev = 0; prev < slot; ++prev) {
+                if (smem_chosen_idx[warp_in_block][prev] == e) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already) {
+                continue;
+            }
+            const float score = moe_exact_sigmoid_f32(row[e]);
+            const float raw_bias = (expert_bias_opt != nullptr) ? expert_bias_opt[e] : 0.0f;
+            const float bias = isfinite(raw_bias) ? raw_bias : 0.0f;
+            const float sel = score + bias;
+            if (best_idx == num_experts || sel > best_sel || (sel == best_sel && e < best_idx)) {
+                best_sel = sel;
+                best_score = score;
+                best_idx = e;
+            }
+        }
+
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_sel = __shfl_xor_sync(0xFFFFFFFFu, best_sel, offset);
+            const float other_score = __shfl_xor_sync(0xFFFFFFFFu, best_score, offset);
+            const int other_idx = __shfl_xor_sync(0xFFFFFFFFu, best_idx, offset);
+            if (other_idx != num_experts &&
+                (best_idx == num_experts || other_sel > best_sel ||
+                 (other_sel == best_sel && other_idx < best_idx))) {
+                best_sel = other_sel;
+                best_score = other_score;
+                best_idx = other_idx;
+            }
+        }
+
+        if (lane == 0) {
+            smem_chosen_idx[warp_in_block][slot] = best_idx;
+            smem_chosen_score[warp_in_block][slot] = best_score;
+        }
+        __syncwarp(0xFFFFFFFFu);
+        top_sum += best_score;
+    }
+
+    if (lane == 0) {
+        const float denom = top_sum + 1e-20f;
+        const int64_t out_base = static_cast<int64_t>(tok) * top_k;
+        for (int slot = 0; slot < top_k; ++slot) {
+            const int e = smem_chosen_idx[warp_in_block][slot];
+            topk_indices[out_base + slot] = static_cast<int32_t>(e);
+            topk_weights[out_base + slot] =
+                __fdiv_rn(smem_chosen_score[warp_in_block][slot], denom) * route_scale;
+            if (expert_counts_opt != nullptr && e >= 0 && e < num_experts) {
+                atomicAdd(&expert_counts_opt[e], 1);
+            }
+        }
+    }
+}
+
+// ============================================================================
 // 2. Exclusive Prefix Sum (`expert_offsets[E+1]`) + Deterministic Stable Permute
 // ============================================================================
 
@@ -1115,6 +1219,48 @@ STRASSEN_EXPORT int moe_topk_softmax(
     const unsigned int blocks = static_cast<unsigned int>((num_tokens + 3) / 4);
     strassen_moe::moe_topk_softmax_kernel<<<blocks, 128, 0, stream>>>(
         logits, topk_indices, topk_weights, expert_counts, num_tokens, num_experts, top_k);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int moe_topk_sigmoid_biased(
+    const float* logits,
+    const float* expert_bias_opt,
+    int32_t* topk_indices,
+    float* topk_weights,
+    int32_t* expert_counts_opt,
+    int num_tokens,
+    int num_experts,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream) {
+    if (num_tokens < 0 || num_experts <= 0 || top_k <= 0 || top_k > num_experts ||
+        top_k > strassen_moe::kMaxTopK) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (expert_counts_opt != nullptr) {
+        const cudaError_t zerr = cudaMemsetAsync(
+            expert_counts_opt, 0, static_cast<size_t>(num_experts) * sizeof(int32_t), stream);
+        if (zerr != cudaSuccess) {
+            return static_cast<int>(zerr);
+        }
+    }
+    if (num_tokens == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (logits == nullptr || topk_indices == nullptr || topk_weights == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const unsigned int blocks = static_cast<unsigned int>((num_tokens + 3) / 4);
+    strassen_moe::moe_topk_sigmoid_biased_kernel<<<blocks, 128, 0, stream>>>(
+        logits,
+        expert_bias_opt,
+        topk_indices,
+        topk_weights,
+        expert_counts_opt,
+        num_tokens,
+        num_experts,
+        top_k,
+        route_scale);
     return static_cast<int>(cudaGetLastError());
 }
 

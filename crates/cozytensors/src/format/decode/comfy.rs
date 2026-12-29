@@ -83,8 +83,8 @@ pub(crate) static INT4_CONVROT: Scheme = Scheme {
     view: View::Matrix,
     params: &[ROTATION, ROTATION_SIZE],
     parts: &[
-        Part::req("weight", I8, |c| packed(c, 4, false)),
-        Part::req("scale", F32, |c| Grid::Row.shape(c)),
+        Part::req("weight", I8, |c| packed(c, 4, false)).rows(Follows::Logical),
+        Part::req("scale", F32, |c| Grid::Row.shape(c)).rows(Follows::Grid(|_| Grid::Row)),
     ],
     decode: |c| {
         let codes = PlanCodes::new(
@@ -199,4 +199,63 @@ fn grouped<'a>(c: &Ctx<'a>, bits: usize) -> Result<Plan<'a>> {
             correction: c.has("correction").then(|| c.elements("correction")),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::format::decode::{PartBytes, PartMetadata, check, decode, rows};
+    use crate::format::{Dtype, Encoding};
+
+    #[test]
+    fn int4_convrot_supports_row_slicing_and_convrot_decode() {
+        let shape = [2u64, 8u64];
+        let encoding = Encoding::int4_convrot(4);
+        // Each row has 4 packed bytes (8 signed 4-bit nibbles, low nibble first):
+        // [1, 0, 0, 0, 0, 0, 0, 1] => bytes [0x01, 0x00, 0x00, 0x10].
+        let weight = [0x01u8, 0x00, 0x00, 0x10].repeat(2);
+        let scale = [2.0_f32, 4.0].map(f32::to_le_bytes);
+        let parts = BTreeMap::from([
+            (
+                "weight",
+                PartBytes {
+                    dtype: &Dtype::I8,
+                    shape: &[2, 4],
+                    bytes: &weight,
+                },
+            ),
+            (
+                "scale",
+                PartBytes {
+                    dtype: &Dtype::F32,
+                    shape: &[2],
+                    bytes: scale.as_flattened(),
+                },
+            ),
+        ]);
+        let metadata: Vec<PartMetadata<'_>> = parts
+            .iter()
+            .map(|(&role, p)| PartMetadata {
+                role,
+                dtype: p.dtype,
+                shape: p.shape,
+                len: p.bytes.len(),
+            })
+            .collect();
+
+        check(&Dtype::F32, &shape, &encoding, &parts).unwrap();
+        let row_plan = rows::rows(&Dtype::F32, &shape, &encoding, &metadata)
+            .unwrap()
+            .expect("int4.convrot must expose per-row slicing metadata");
+        assert_eq!((row_plan.count, row_plan.tile), (2, 1));
+
+        let decoded = decode(&Dtype::F32, &shape, &encoding, &parts).unwrap();
+        let expected = [
+            1.0_f32, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0,
+            2.0, 2.0, 2.0, -2.0, -2.0, 2.0, 2.0, 2.0,
+        ]
+        .map(f32::to_le_bytes);
+        assert_eq!(decoded, expected.as_flattened());
+    }
 }

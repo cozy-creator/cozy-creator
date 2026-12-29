@@ -691,6 +691,161 @@ cudaError_t quantize_as(const void* x, void* q, float* scales, int M, int K,
     return cudaGetLastError();
 }
 
+__device__ __forceinline__ float exact_sigmoid_f32(float v) {
+    if (v >= 0.0f) {
+        return __fdiv_rn(1.0f, 1.0f + expf(-v));
+    }
+    const float ex = expf(v);
+    return __fdiv_rn(ex, 1.0f + ex);
+}
+
+// Clamped SwiGLU7 in exact FP32 (MAGI-2):
+//   g_c = min(g, 7.0), u_c = clamp(u, -7.0, 7.0),
+//   y = g_c * sigmoid(1.702 * g_c) * (u_c + 1.0).
+__device__ __forceinline__ float swiglu7_elem(float g, float u) {
+    const float g_c = fminf(g, 7.0f);
+    const float u_c = fminf(fmaxf(u, -7.0f), 7.0f);
+    return (g_c * exact_sigmoid_f32(1.702f * g_c)) * (u_c + 1.0f);
+}
+
+template <typename T>
+__device__ __forceinline__ void apply_swiglu7(
+    const T* up_row, int tile, int K, float (&v)[kLaneValues]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        const int at = run_start(tile, j);
+        if (at < K) raw = __ldg(reinterpret_cast<const uint4*>(up_row + at));
+        float2 f = unpack2<T>(raw.x);
+        v[8 * j + 0] = swiglu7_elem(v[8 * j + 0], f.x);
+        v[8 * j + 1] = swiglu7_elem(v[8 * j + 1], f.y);
+        f = unpack2<T>(raw.y);
+        v[8 * j + 2] = swiglu7_elem(v[8 * j + 2], f.x);
+        v[8 * j + 3] = swiglu7_elem(v[8 * j + 3], f.y);
+        f = unpack2<T>(raw.z);
+        v[8 * j + 4] = swiglu7_elem(v[8 * j + 4], f.x);
+        v[8 * j + 5] = swiglu7_elem(v[8 * j + 5], f.y);
+        f = unpack2<T>(raw.w);
+        v[8 * j + 6] = swiglu7_elem(v[8 * j + 6], f.x);
+        v[8 * j + 7] = swiglu7_elem(v[8 * j + 7], f.y);
+    }
+}
+
+// Single-pass fused SwiGLU7 + ConvRot-256 (`kron_regular_h4`) + INT8 rowwise quantizer (`K <= 16384`).
+template <typename T>
+__global__ void __launch_bounds__(512, 1) swiglu7_convrot256_quantize_int8_kernel(
+    const T* __restrict__ gate_up,
+    const T* __restrict__ up_opt,
+    int8_t* __restrict__ q_out,
+    float* __restrict__ scales_out,
+    int M,
+    int K,
+    int gate_first) {
+    __shared__ float partial[32];
+    const int tiles = blockDim.x >> 5, tile = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const bool live = row < M;
+    const int64_t r = live ? row : 0;
+    const T* gate_row = (up_opt != nullptr)
+        ? (gate_up + r * K)
+        : (gate_first != 0 ? (gate_up + r * (2 * int64_t(K)))
+                           : (gate_up + r * (2 * int64_t(K)) + K));
+    const T* up_row = (up_opt != nullptr)
+        ? (up_opt + r * K)
+        : (gate_first != 0 ? (gate_up + r * (2 * int64_t(K)) + K)
+                           : (gate_up + r * (2 * int64_t(K))));
+
+    float v[kLaneValues];
+    float amax = 0.f;
+    load_tile(gate_row, tile, live ? K : 0, v);
+    apply_swiglu7(up_row, tile, live ? K : 0, v);
+    rotate_values(v, amax);
+
+    amax = warp_max(amax);
+    if (lane == 0) partial[threadIdx.y * tiles + tile] = amax;
+    __syncthreads();
+    amax = warp_max(lane < tiles ? partial[threadIdx.y * tiles + lane] : 0.f);
+    const float scale = row_scale(amax);
+    if (!live) return;
+    if (threadIdx.x == 0) scales_out[row] = scale;
+    store_tile(q_out + int64_t(row) * K, tile, K, v, 1.f / scale);
+}
+
+// Multi-tile 2-pass fused SwiGLU7 + ConvRot-256 + INT8 quantizer for wide rows (`K > 16384`).
+template <typename T>
+__global__ void __launch_bounds__(kMultiTileThreads, 1) swiglu7_convrot256_quantize_int8_multitile_kernel(
+    const T* __restrict__ gate_up,
+    const T* __restrict__ up_opt,
+    int8_t* __restrict__ q_out,
+    float* __restrict__ scales_out,
+    int M,
+    int K,
+    int gate_first) {
+    (void)M;
+    __shared__ float partial[32];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x;
+    const int tiles = (K + kTile - 1) / kTile;
+    const T* gate_row = (up_opt != nullptr)
+        ? (gate_up + int64_t(row) * K)
+        : (gate_first != 0 ? (gate_up + int64_t(row) * (2 * int64_t(K)))
+                           : (gate_up + int64_t(row) * (2 * int64_t(K)) + K));
+    const T* up_row = (up_opt != nullptr)
+        ? (up_opt + int64_t(row) * K)
+        : (gate_first != 0 ? (gate_up + int64_t(row) * (2 * int64_t(K)) + K)
+                           : (gate_up + int64_t(row) * (2 * int64_t(K))));
+
+    float amax = 0.f;
+    for (int t = warp; t < tiles; t += kMultiTileWarps) {
+        float v[kLaneValues];
+        load_tile(gate_row, t, K, v);
+        apply_swiglu7(up_row, t, K, v);
+        rotate_values(v, amax);
+    }
+    amax = warp_max(amax);
+    if (lane == 0) partial[warp] = amax;
+    __syncthreads();
+    amax = warp_max(lane < kMultiTileWarps ? partial[lane] : 0.f);
+    const float scale = row_scale(amax);
+    if (threadIdx.x == 0) scales_out[row] = scale;
+
+    const float inv_scale = 1.f / scale;
+    for (int t = warp; t < tiles; t += kMultiTileWarps) {
+        float v[kLaneValues];
+        float unused = 0.f;
+        load_tile(gate_row, t, K, v);
+        apply_swiglu7(up_row, t, K, v);
+        rotate_values(v, unused);
+        store_tile(q_out + int64_t(row) * K, t, K, v, inv_scale);
+    }
+}
+
+template <typename T>
+cudaError_t swiglu7_rotate_quantize_as(
+    const void* gate_up,
+    const void* up_opt,
+    int8_t* q_out,
+    float* scales_out,
+    int M,
+    int K,
+    int gate_first,
+    cudaStream_t s) {
+    const int tiles = (K + kTile - 1) / kTile;
+    const T* gu_ptr = static_cast<const T*>(gate_up);
+    const T* up_ptr = static_cast<const T*>(up_opt);
+    if (tiles <= 16) {
+        const int rows = std::max(1, std::min(M, 8 / tiles));
+        const dim3 grid((M + rows - 1) / rows), block(32 * tiles, rows);
+        swiglu7_convrot256_quantize_int8_kernel<T><<<grid, block, 0, s>>>(
+            gu_ptr, up_ptr, q_out, scales_out, M, K, gate_first);
+    } else {
+        const dim3 grid(M), block(kMultiTileThreads, 1);
+        swiglu7_convrot256_quantize_int8_multitile_kernel<T><<<grid, block, 0, s>>>(
+            gu_ptr, up_ptr, q_out, scales_out, M, K, gate_first);
+    }
+    return cudaGetLastError();
+}
+
 template <typename T, typename Out>
 cudaError_t gemv_as(const T* x, const int8_t* w, const float* ws, const Out* bias, Out* out, int M,
              int N, int K, int sms, cudaStream_t s) {
@@ -783,6 +938,31 @@ STRASSEN_EXPORT int gemv_int8_hadamard(
     cudaStream_t stream) {
     return static_cast<int>(cozy_int8::gemv(
         x, x_half, w, w_scale, bias, out, out_half, m, n, k, sms, stream));
+}
+
+STRASSEN_EXPORT int swiglu7_convrot256_quantize_int8(
+    const void* gate_up,
+    const void* up_opt,
+    bool x_half,
+    int8_t* q_out,
+    float* scales_out,
+    int m,
+    int k,
+    int gate_first,
+    cudaStream_t stream) {
+    if (m < 0 || k <= 0 || (k % 256) != 0 || k > cozy_int8::kMaxK) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (m == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (gate_up == nullptr || q_out == nullptr || scales_out == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    return static_cast<int>(
+        (x_half ? cozy_int8::swiglu7_rotate_quantize_as<__half>
+                : cozy_int8::swiglu7_rotate_quantize_as<__nv_bfloat16>)(
+            gate_up, up_opt, q_out, scales_out, m, k, gate_first, stream));
 }
 
 }  // extern "C"
