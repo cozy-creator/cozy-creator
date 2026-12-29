@@ -9570,7 +9570,10 @@ impl Walk {
             self.say(Told::Said { message: format!("{name}: the shot is made. The video is put together once all of its shots are."), name: Some(name.clone()) });
             // Written down before it leaves the walk: whoever follows it finds it in one or the other. So below.
             keep_job(self.folder(), self.project.jobs.ended(Job { id: key.clone(), asset: name.clone(), state: JobState::Done, noun: "shot".into(), why: Some("the shot is made".into()), ..Job::default() }));
-            return self.folder().update_walk(|walk| walk.leaves(&key, Left::Made));
+            return self.folder().update_lock(|lock| {
+                lock.unneeded(&key);
+                lock.leaves(&key, Left::Made);
+            });
         };
         let mut shot_media = BTreeMap::new();
         for shot_id in &assembly.required_shots {
@@ -9609,7 +9612,10 @@ impl Walk {
         if let Some(take) = latest_lock.asset(&name).and_then(folder::Asset::latest_succeeded).filter(|take| take.inputs == inputs_key) {
             self.say(Told::Said { message: format!("{name}: nothing has changed since its last take, so there's nothing to make."), name: Some(name.clone()) });
             self.stands(&key, &name, "take", take.number, "nothing to do".into());
-            return self.folder().update_walk(|walk| walk.leaves(&key, Left::Stands));
+            return self.folder().update_lock(|lock| {
+                lock.unneeded(&key);
+                lock.leaves(&key, Left::Stands);
+            });
         }
 
         let composite_sha = {
@@ -9653,6 +9659,8 @@ impl Walk {
             warnings: all_warnings,
             text: doc.text(i, false),
             fields: Some(version_fields),
+            // What was made for it now: a film from before cost nothing this time.
+            execution_ms: latest_lock.asset(&name).into_iter().flat_map(|held| &held.films).filter(|film| film.of_shot.as_ref().is_some_and(|of| of.asked == key)).map(|film| film.execution_ms).sum(),
             ..Default::default()
         };
         version.files.insert("video".to_owned(), composite_sha.clone());
