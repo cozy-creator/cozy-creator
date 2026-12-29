@@ -297,6 +297,7 @@ impl Service {
         self.publisher.lock().unwrap().clone()
     }
     pub(crate) fn configure_publisher(&self, publisher: Arc<crate::published::Publisher>) {
+        if let Some(pool) = self.pool() { pool.set_machine(publisher.machine().clone()); }
         *self.publisher.lock().unwrap() = Some(publisher);
         // The first sweep, now its packages are configured, so the disk is measured early.
         crate::reclaim::ask();
@@ -353,6 +354,7 @@ impl Service {
         if let Some(writer) = self.store_writer.lock().unwrap().clone() {
             pool.set_store_writer(writer);
         }
+        if let Some(publisher) = self.publisher() { pool.set_machine(publisher.machine().clone()); }
         *current = Some(pool.clone());
         drop(current);
         pool.wake_on_freed(&self.engine);

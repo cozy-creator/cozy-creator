@@ -54,7 +54,7 @@ impl Store {
             // Do not use put(expect): it skips reading a source when its object is cached.
             // When the object is already present in CAS, stream-verify its SHA-256 in RAM
             // rather than allocating and writing a duplicate multi-GiB temp file on disk.
-            if self.reuse(&object)? {
+            if !self.is_link(&object.sha256) && self.reuse(&object)? {
                 let mut hash = crate::sha256::Sha256::new();
                 let mut left = object.length;
                 while left > 0 {

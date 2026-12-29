@@ -385,7 +385,7 @@ impl InProcessHost {
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
-            let origin = crate::origin::Machine::with(store.clone(), layout.cache.as_deref(), true)?;
+            let origin = crate::origin::Machine::of_layout(store.clone(), &layout, true)?;
             // Before the sweep: earlier executor scopes are found where this machine's go.
             if mode == ::api::config::MachineMode::Shared {
                 group_apart(&engine);

@@ -658,6 +658,38 @@ fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
     Ok(raw)
 }
 
+/// `text` with two slips put right that need no second answer: a clip or frame that has no tag cited as if it had one (`<first_frame>`), and
+/// a speaker's mark within the words they say (`<d>[English] (S1) Hello.</d>`).
+fn without_slips(text: &str, bundle: &PromptBundle) -> String {
+    let mut text = text.to_owned();
+    for asset in bundle.available_assets.iter().filter(|asset| !asset.is_selectable_reference() && bundle.find_asset(&asset.id).is_none()) {
+        let name = match asset.role {
+            AssetRole::Edit if asset.kind.eq_ignore_ascii_case("video") => "the guide plate".to_owned(),
+            AssetRole::Edit => "the source image".to_owned(),
+            AssetRole::FirstFrame => "the first frame".to_owned(),
+            AssetRole::LastFrame => "the last frame".to_owned(),
+            _ => format!("the {}", asset.id.replace('_', " ")),
+        };
+        text = text.replace(&format!("<{}>", asset.id), &name);
+    }
+    let mut parts = text.split("<d>");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (said, after) = part.split_once("</d>").map_or((part, None), |(said, after)| (said, Some(after)));
+        let mut said = said.to_owned();
+        for n in 1..=9 {
+            said = said.replace(&format!("(S{n}) "), "");
+        }
+        out.push_str("<d>");
+        out.push_str(&said);
+        if let Some(after) = after {
+            out.push_str("</d>");
+            out.push_str(after);
+        }
+    }
+    out
+}
+
 /// Whether each chosen Character has a line and a number of its own, as Cozy needs it to say to H3 who is who: it would send the prompt as
 /// typed otherwise (`ground_six_section_rewrite`). Read as it is there, with the pictures' labels for their names.
 fn tells_people_apart(prompt: &PromptBody, bundle: &PromptBundle, chosen: &[&AvailableAsset]) -> bool {
@@ -787,6 +819,8 @@ fn read_qwen4_plan(
     if let Some(limit_err) = resolved.exceeded_limits {
         return Err(ValidationError::RefLimitExceeded(limit_err).into());
     }
+    let mut prompt_body = prompt_body;
+    prompt_body.map_strings(&mut |text| without_slips(text, bundle));
     // 5. Validate `prompt` body against `form` and protective invariants.
     let has_selected_refs = !resolved.selected.is_empty();
     let mut validated_body =
@@ -2223,14 +2257,14 @@ mod tests {
         assert!(stray_retry_sys.contains("image 3"), "retry must cite image 3: {stray_retry_sys}");
         assert!(stray_err.expect_err("stray image 3 must refuse").to_string().contains("image 3"));
 
-        // A tag the person wrote themselves stays. That of a slot, which has no place in the prompt, doesn't, though they wrote it.
+        // A tag the person wrote themselves stays. That of a slot, which has no place in the prompt, becomes its name, though they wrote it.
         let mut own_req = mara_req.clone();
         own_req["prompt"] = json!("<mara.face> in <s0> style, as in <plate>");
         own_req["available_assets"].as_array_mut().unwrap().push(json!({"id": "plate", "kind": "image", "role": "reference", "asset": "sha256:cccc", "slot_only": true}));
-        for (words, asked) in [("<mara.face> on a bridge in <s0> style.", 1), ("<mara.face> on a bridge as in <plate>.", 2)] {
+        for (words, told) in [("<mara.face> on a bridge in <s0> style.", "in <s0> style."), ("<mara.face> on a bridge as in <plate>.", "as in the plate.")] {
             let reply = json!({"references": ["mara.face"], "params": {}, "prompt": words});
-            let (_, calls) = run_enhance_with_mock(own_req.clone(), StagedInputs::new(), spool.clone(), json!({ "texts": [reply.to_string()], "finish_reason": "stop" }));
-            assert_eq!(calls.len(), asked, "{words}");
+            let (made, calls) = run_enhance_with_mock(own_req.clone(), StagedInputs::new(), spool.clone(), json!({ "texts": [reply.to_string()], "finish_reason": "stop" }));
+            assert!(calls.len() == 1 && made.unwrap()["prompt"].as_str().unwrap().ends_with(told), "{words}");
         }
 
         // 4. Valid H3 prompt with `<Subject 1>` and `<d>...</d>` passes cleanly!
@@ -2986,6 +3020,20 @@ N/A";
             tells_people_apart(&PromptBody::Text(text), &bundle, &faces.iter().collect::<Vec<_>>())
         };
         assert!(told("<Subject 1>: her face.\n<Subject 2>: his face.") && !told("<Subject 1> and <Subject 2>: both faces."));
+    }
+
+    /// A first frame or a speaker's mark in the wrong place needs no second answer, whatever name the frame's slot has.
+    #[test]
+    fn a_frame_cited_like_a_picture_and_a_mark_within_a_line_are_put_right() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let request = json!({
+            "prompt": "She says: \"Hello.\"", "target_model": "minimax-h3/generate", "prompt_form": "h3_sections",
+            "available_assets": [{"id": "slot.first_frame", "kind": "image", "role": "first_frame", "asset": "sha256:1111", "locked_include": true, "slot_only": true}],
+        });
+        let prompt = json!({"integrated_multimodal_description": "[Shot 1] The woman in <slot.first_frame> (S1) says: <d>[English] (S1) Hello.</d>", "overall_soundscape": "Wind.", "non_diegetic_music": "N/A"});
+        let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [planned(&[], prompt)], "finish_reason": "stop"}));
+        assert_eq!(made.unwrap()["prompt"], "integrated_multimodal_description: [Shot 1] The woman in the first frame (S1) says: <d>[English] Hello.</d>\n\noverall_soundscape: Wind.\n\nnon_diegetic_music: N/A");
+        assert_eq!(calls.len(), 1);
     }
 
     /// The settings are asked for by themselves; the plan is then asked for with them given (cl-1844).

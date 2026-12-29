@@ -530,7 +530,7 @@ impl ModelRequest for Ideogram46QuantizeRequest {
     const TARGET: &'static str = "ideogram-4-6/quantize";
 }
 
-/// Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.
+/// Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ltx25GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,6 +543,9 @@ pub struct Ltx25GenerateRequest {
     pub resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    /// Read through an adapter that was trained for it, and that says how much smaller the clip has to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<MediaInput>,
 }
 
 impl ModelRequest for Ltx25GenerateRequest {

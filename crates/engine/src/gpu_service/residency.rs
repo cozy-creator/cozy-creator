@@ -51,6 +51,11 @@ impl Pool {
             .max()
     }
 
+    /// The highest level at which `plan`'s models are loaded, with or without its on-demand ones.
+    pub(super) fn level_of(&self, plan: &Plan) -> Option<Level> {
+        plan.names().iter().filter_map(|name| self.level(name)).max()
+    }
+
     /// Whether any live GPU worker holds `plan`'s construction warm (`Level::Gpu` or `Level::Host`).
     pub(crate) fn loaded(&self, plan: &Plan) -> bool {
         self.level(&plan.construction)

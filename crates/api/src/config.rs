@@ -118,6 +118,9 @@ pub struct MachineConfig {
     /// The TensorFS store it fills; absent: a pod's `var/lib/tensorfs` under its root, this
     /// computer's shared TensorFS cache (`~/.cache/tensorfs`).
     pub store: Option<PathBuf>,
+    /// A TensorFS store of models that others keep, on a shared disk or a network drive, say. The machine only reads it, before the Hub:
+    /// what it has isn't downloaded, and its large files are linked, not copied.
+    pub base_store: Option<PathBuf>,
     /// Tests only: a shorter idle window than the fixed 15 minutes after which a rental releases
     /// itself and this computer's machine exits (its executors at a third of it).
     pub idle_seconds: Option<u32>,
@@ -444,7 +447,7 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
     if !scaled.is_finite() || scaled >= 18_446_744_073_709_551_616.0_f64 {
         return Err(format!("{text:?} overflows the maximum size"));
     }
-    Ok(scaled as u64)
+    Ok(scaled.round() as u64)
 }
 
 fn split(text: &str) -> Vec<String> {
@@ -680,6 +683,7 @@ pub fn load_from_mode(
         };
         abs(&mut config.machine.root)?;
         abs(&mut config.machine.store)?;
+        abs(&mut config.machine.base_store)?;
         abs(&mut config.machine.cache)?;
         abs(&mut config.machine.securefs)?;
     }
@@ -843,6 +847,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "machine.port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
     KeySpec { key: "machine.webrtc_port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
     KeySpec { key: "machine.store", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "machine.base_store", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
     KeySpec { key: "machine.root", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
     KeySpec { key: "machine.cache", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
     KeySpec { key: "machine.listen_host", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
@@ -902,6 +907,7 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "machine.port" => config.machine.port.map_or_else(String::new, |p| p.to_string()),
         "machine.webrtc_port" => config.machine.webrtc_port.map_or_else(String::new, |p| p.to_string()),
         "machine.store" => config.machine.store.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+        "machine.base_store" => config.machine.base_store.as_ref().map_or_else(String::new, |p| p.display().to_string()),
         "machine.root" => config.machine.root.as_ref().map_or_else(String::new, |p| p.display().to_string()),
         "machine.cache" => config.machine.cache.as_ref().map_or_else(String::new, |p| p.display().to_string()),
         "machine.listen_host" => config.machine.listen_host.clone().unwrap_or_default(),
@@ -1267,6 +1273,7 @@ mod tests {
             ("COZY_LOCAL_ORIGINS".into(), "http://10.0.0.5:8080".into()),
             ("COZY_MACHINE_ROOT".into(), "/tmp/evil-root".into()),
             ("COZY_TENSORFS_ROOT".into(), "/tmp/evil-store".into()),
+            ("TENSORFS_BASE_STORE".into(), "/tmp/evil-models".into()),
             ("COZY_WORKER_ID".into(), "w-evil".into()),
             ("TENSORHUB_ORIGIN".into(), "http://10.0.0.5:8080".into()),
             ("HF_TOKEN".into(), "hf_shell_secret".into()),
@@ -1278,11 +1285,12 @@ mod tests {
         assert!(loaded.config.local_origins.is_empty());
         assert_eq!(loaded.config.machine.root, None);
         assert_eq!(loaded.config.machine.store, None);
+        assert_eq!(loaded.config.machine.base_store, None);
         assert_eq!(loaded.config.machine.worker_id, None);
         assert_eq!(loaded.config.machine.hub_origin, None);
         assert_eq!(loaded.config.huggingface_token, None);
         assert_eq!(loaded.config.civitai_token, None);
-        for var in ["COZY_HUB_URL", "COZY_LOCAL_ORIGINS", "COZY_WORKER_ID", "TENSORHUB_ORIGIN"] {
+        for var in ["COZY_HUB_URL", "COZY_LOCAL_ORIGINS", "COZY_WORKER_ID", "TENSORHUB_ORIGIN", "TENSORFS_BASE_STORE"] {
             assert!(
                 loaded.warnings.iter().any(|w| w.contains(&format!("ignoring {var}"))),
                 "expected warning for {var}, got {:?}",
@@ -1296,6 +1304,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let map = BTreeMap::from([
             ("COZY_WORKER_ID".into(), "w-123".into()),
+            ("TENSORFS_BASE_STORE".into(), "/models".into()),
             ("COZY_WORKER_INTERNAL_PORT".into(), "8443".into()),
             ("TENSORHUB_ORIGIN".into(), "https://hub.example".into()),
             ("CUDA_VISIBLE_DEVICES".into(), "".into()),
@@ -1304,6 +1313,7 @@ mod tests {
         ]);
         let loaded = load_from_mode(&map, dir.path().to_path_buf(), LoadMode::Rental, Some(dir.path())).unwrap();
         assert_eq!(loaded.config.machine.worker_id.as_deref(), Some("w-123"));
+        assert_eq!(loaded.config.machine.base_store.as_deref(), Some(Path::new("/models")));
         assert_eq!(loaded.config.machine.port, Some(8443));
         assert_eq!(loaded.config.machine.hub_origin.as_deref(), Some("https://hub.example"));
         assert_eq!(loaded.config.machine.visible_devices.as_deref(), Some(""));

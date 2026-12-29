@@ -11,7 +11,7 @@ use std::{
     future::Future,
     io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, SystemTime},
 };
 
@@ -209,6 +209,17 @@ impl<F: FnOnce(&Result<Landed>)> Drop for FetchCompletion<F> {
     }
 }
 
+/// What a folder of shared models has of some objects (`Machine::lent`).
+#[derive(Default)]
+pub(crate) struct Lent {
+    /// As good as here.
+    pub lent: Vec<ObjectRef>,
+    /// Still to come from their origin.
+    pub coming: Vec<ObjectRef>,
+    /// The folder can't be looked at now.
+    pub unknown: bool,
+}
+
 /// The machine's downloader: one `Fetcher` per trust (in practice one).
 pub(crate) struct Machine {
     store: Arc<Store>,
@@ -216,6 +227,10 @@ pub(crate) struct Machine {
     volume: Option<VolumeOrigin>,
     fetchers: Mutex<Vec<(Key, Arc<Fetcher>)>>,
     near: Mutex<Near>,
+    /// The shared folder of models wasn't there when it was last looked at: Status has it looked at again (`look_again`).
+    away: AtomicBool,
+    /// It isn't there or doesn't answer, as last seen and said in the log.
+    gone: AtomicBool,
     ended: Stop,
     /// A person's own computer, which may have no network: what can't be reached isn't waited for.
     own: bool,
@@ -250,14 +265,171 @@ async fn drive_header(volume: &VolumeOrigin, id: &str) -> Option<Option<Arc<(Obj
 impl Machine {
     /// Fetches into `store`, reading the datacenter volume mounted at `volume` first.
     pub(crate) fn new(store: Arc<Store>, volume: Option<&Path>) -> io::Result<Arc<Machine>> {
-        Machine::with(store, volume, false)
+        Self::with(store, volume, false)
     }
 
     /// `new`, on a person's own computer when it's `own`.
     pub(crate) fn with(store: Arc<Store>, volume: Option<&Path>, own: bool) -> io::Result<Arc<Machine>> {
+        Self::over(store, volume.and_then(|path| VolumeOrigin::mounted(path, VOLUME_TTL)), own)
+    }
+
+    /// As `layout` says: reading first the folder of models others keep (`machine.base_store`), else the datacenter volume.
+    pub(crate) fn of_layout(store: Arc<Store>, layout: &crate::machine::grant::Layout, own: bool) -> io::Result<Arc<Machine>> {
+        let Some(base) = &layout.base_store else { return Self::with(store, layout.cache.as_deref(), own) };
+        let machine = Self::over(store, Some(VolumeOrigin::shared(base)), own)?;
+        machine.away.store(true, Ordering::Release);
+        machine.look_again();
+        Ok(machine)
+    }
+
+    fn over(store: Arc<Store>, volume: Option<VolumeOrigin>, own: bool) -> io::Result<Arc<Machine>> {
         let runtime = tensorfs::fetch::runtime().map_err(io::Error::other)?;
-        let volume = volume.and_then(|path| VolumeOrigin::mounted(path, VOLUME_TTL));
-        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default(), ended: Stop::default(), own }))
+        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default(), away: AtomicBool::default(), gone: AtomicBool::default(), ended: Stop::default(), own }))
+    }
+
+    /// The folder of models that others keep, when it reads one.
+    pub(crate) fn shared(&self) -> Option<&VolumeOrigin> {
+        self.volume.as_ref().filter(|volume| volume.is_shared())
+    }
+
+    /// Looks, behind its caller, whether the shared folder is there again once it wasn't, and takes its names then (`name_shared`).
+    pub(crate) fn look_again(self: &Arc<Self>) {
+        let Some(volume) = self.shared().filter(|_| self.away.swap(false, Ordering::AcqRel)).cloned() else { return };
+        let (machine, ended) = (self.clone(), self.ended.clone());
+        self.runtime.spawn(async move {
+            let look = async {
+                if let Some(why) = volume.gone().await {
+                    machine.away.store(true, Ordering::Release);
+                    if !machine.gone.swap(true, Ordering::AcqRel) {
+                        tracing::warn!("{why}");
+                        machine.forget();
+                    }
+                    return;
+                }
+                machine.gone.store(false, Ordering::Release);
+                machine.name_shared(&volume).await;
+                machine.forget();
+            };
+            tokio::select! {
+                () = look => {}
+                () = ended.cancelled() => {}
+            }
+        });
+    }
+
+    /// What was seen of the volume counts no more: the shared folder went, or came. Status asks again.
+    fn forget(&self) {
+        let mut near = self.near.lock().unwrap();
+        *near = Near { looking: near.looking, asked: std::mem::take(&mut near.asked), ..Near::default() };
+        drop(near);
+        crate::held_models::changed();
+        crate::activity::status_changed();
+    }
+
+    /// Names each model of the shared folder in the store, as a pull does, with its commit and header, which are copied once their bytes
+    /// are seen to be right. Then it's a model like any other here, all of whose weights are still to be linked. What's
+    /// named here already stays as it is, and a `local/` name is its folder's owner's.
+    async fn name_shared(&self, volume: &VolumeOrigin) {
+        for model in volume.models().await.unwrap_or_default().iter().filter(|model| !crate::storage::is_local(&model.name)) {
+            for (pulled, hub) in crate::held_models::Pulled::each(model) {
+                if pulled.taken(&self.store) {
+                    continue;
+                }
+                let whole = async {
+                    let commit = volume.document(&pulled.tree.sha256).await??;
+                    let named = Tree::from_json(&commit).ok()?.header().ok()?.1.sha256.clone();
+                    let header = volume.document(&named).await??;
+                    Header::from_cbor(&header).ok()?;
+                    Some((commit, header))
+                };
+                let Some((commit, header)) = whole.await else {
+                    tracing::warn!("{} {} {}: its record in the folder of shared models can't be read, so it's left out", pulled.model, pulled.release, pulled.lane);
+                    continue;
+                };
+                let store = self.store.clone();
+                let named = tokio::task::spawn_blocking(move || {
+                    for bytes in [&header, &commit] {
+                        store.put_bytes(bytes).map_err(crate::storage::io_error)?;
+                    }
+                    pulled.record(&store, &hub, false)?;
+                    // Named already, it had lost these files, and with them the record that keeps them.
+                    let all = store.closure(&pulled.tree).map_err(crate::storage::io_error)?;
+                    store.used(&pulled.tree.sha256, &all).map_err(crate::storage::io_error)
+                });
+                if let Err(error) = named.await.map_err(io::Error::other).flatten() {
+                    tracing::warn!("a shared model wasn't named here: {error}");
+                }
+            }
+        }
+    }
+
+    /// Of `objects`, none of them a file of the store's own, what the shared folder has, as `near` has seen it: nothing waits here.
+    pub(crate) fn lent(self: &Arc<Self>, objects: Vec<ObjectRef>) -> Lent {
+        let Some(volume) = self.shared().filter(|volume| volume.lends() && !objects.is_empty()) else { return Lent { coming: objects, ..Default::default() } };
+        if self.gone.load(Ordering::Acquire) || !volume.answering() {
+            // Nobody knows what of it the folder has, and nothing of it is downloaded meanwhile (`to_come`).
+            return Lent { lent: objects, coming: vec![], unknown: true };
+        }
+        self.near(&objects);
+        let near = self.near.lock().unwrap();
+        let (lent, coming) = objects.into_iter().partition(|object| near.objects.get(&object.sha256) == Some(&Some(true)));
+        Lent { lent, coming, unknown: false }
+    }
+
+    /// Whether the shared folder can be looked at now for those of `objects` that are links into it. Refused after the one look that's
+    /// given up on, not at every link.
+    pub(crate) fn answers(&self, objects: &[ObjectRef]) -> Result<()> {
+        let Some(volume) = self.shared().filter(|_| objects.iter().any(|object| self.store.is_link(&object.sha256))).cloned() else { return Ok(()) };
+        let answered = self.block(&Stop::default(), async move {
+            match volume.gone().await {
+                Some(why) => refuse(Code::IO_FAILED, why),
+                None => Ok(()),
+            }
+        });
+        if answered.is_err() {
+            self.away.store(true, Ordering::Release);
+        }
+        answered
+    }
+
+    /// Of `objects`, those the store lacks whose bytes come (`to_come`), a link looked at where its file is.
+    pub(crate) fn lacks(&self, objects: &[ObjectRef]) -> Result<Vec<ObjectRef>> {
+        self.answers(objects)?;
+        self.to_come(objects.iter().filter(|object| !self.store.holds(object)).cloned().collect())
+    }
+
+    /// Whether what of `components` of `header` is linked from the shared folder still fits its files there.
+    pub(crate) fn still(&self, header: &str, components: &[String]) -> bool {
+        self.linked(header, components, |objects| self.answers(objects).is_ok() && objects.iter().all(|object| self.store.holds(object)))
+    }
+
+    /// Whether what of `components` of `header` is linked from the shared folder can be looked at there now.
+    pub(crate) fn reaches(&self, header: &str, components: &[String]) -> bool {
+        self.linked(header, components, |objects| self.answers(objects).is_ok())
+    }
+
+    /// What `asks` says of the objects of `components` of `header`; without a shared folder, true.
+    fn linked(&self, header: &str, components: &[String], asks: impl Fn(&[ObjectRef]) -> bool) -> bool {
+        self.shared().is_none() || crate::storage::checkpoint(&self.store, header)
+            .is_ok_and(|checkpoint| asks(&crate::storage::chunks_for_checkpoint(&self.store, &checkpoint, components).objects))
+    }
+
+    /// Of `absent`, objects the store lacks, those whose bytes come, taking room on the disk: all but what the shared folder has and is
+    /// linked. It's looked at now, for a run that's prepared; refused while it isn't there, as what it has isn't downloaded instead.
+    pub(crate) fn to_come(&self, absent: Vec<ObjectRef>) -> Result<Vec<ObjectRef>> {
+        let Some(volume) = self.shared().filter(|_| !absent.is_empty()).cloned() else { return Ok(absent) };
+        let coming = self.block(&Stop::default(), async move {
+            let held = match volume.gone().await {
+                None => volume.holds(&absent).await,
+                Some(why) => return refuse(Code::IO_FAILED, why),
+            };
+            let Some(held) = held else { return refuse(Code::IO_FAILED, volume.gone().await.unwrap_or_default()) };
+            Ok(absent.into_iter().zip(held).filter(|(object, held)| !(*held && volume.links(object))).map(|(object, _)| object).collect())
+        });
+        if coming.is_err() {
+            self.away.store(true, Ordering::Release);
+        }
+        coming
     }
 
     /// The machine stops: every wait on a Hub or a download ends now, and any begun later at once.
@@ -384,6 +556,9 @@ impl Machine {
                 let mut headers = vec![];
                 for id in ids.iter().filter(|_| held.is_some()) {
                     headers.push(drive_header(&volume, id).await);
+                }
+                if volume.gone().await.is_some() {
+                    machine.away.store(true, Ordering::Release);
                 }
                 let mut near = machine.near.lock().unwrap();
                 let gone = held.is_none() || headers.len() < ids.len() || headers.iter().any(Option::is_none);
