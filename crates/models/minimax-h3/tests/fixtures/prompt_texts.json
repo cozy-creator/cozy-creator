@@ -770,7 +770,7 @@
     "told": [
       "subject_definitions:",
       "<r1> is the source video.",
-      "<r1> is the video reference in <Video 1>.",
+      "<r1> is shown in <Video 1>.",
       "",
       "summary:",
       "[reference generation] The street of <r1> at night, in the same order and at the same pace.",
@@ -856,7 +856,7 @@
     "told": [
       "subject_definitions:",
       "<r1> is the source video.",
-      "<r1> is the video reference in <Video 1>. A wet street with two trams.",
+      "<r1> is shown in <Video 1>. A wet street with two trams.",
       "",
       "",
       "summary:",
@@ -898,9 +898,9 @@
       "<hero> is the man in the red coat.",
       "<walk> gives the way he walks.",
       "<street> is the place.",
-      "<street> is the video reference in <Video 1>.",
+      "<street> is shown in <Video 1>.",
       "<hero> is the subject shown in <Picture 1>.",
-      "<walk> is the video reference in <Video 2>.",
+      "<walk> is shown in <Video 2>.",
       "",
       "summary:",
       "[reference generation] <hero> walks like <walk> down <street>.",
@@ -939,7 +939,7 @@
       "<Subject 1> is the man in <hero>.",
       "<song> is the voice-timbre reference for <Subject 1> (S1).",
       "<hero> is the subject shown in <Picture 1>.",
-      "<Audio 1> is the supplied audio reference for <song>.",
+      "<song> is heard in <Audio 1>.",
       "",
       "summary:",
       "[reference generation] <Subject 1> (S1) sings.",
@@ -972,7 +972,7 @@
     "told": [
       "subject_definitions:",
       "<r1> is the source video. A wet street with two trams.",
-      "<r1> is the video reference in <Video 1>.",
+      "<r1> is shown in <Video 1>.",
       "",
       "summary:",
       "[reference generation] The street of <r1> at night, in the same order and at the same pace.",
@@ -1049,7 +1049,7 @@
       "",
       "subject_definitions:",
       "<walk> is how he walks.",
-      "<walk> is the video reference in <Video 1>.",
+      "<walk> is shown in <Video 1>.",
       "<Plate opening> is the world state shown in <Picture 1>: how the set is arranged and where everything in it stands.",
       "",
       "summary:",
@@ -1063,6 +1063,119 @@
       "",
       "overall_soundscape:",
       "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "two videos described alike, one of them defined by the text",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<r1> is the first half. A wet street with two trams.\n\nsummary:\n[reference generation] First <r1>, then <r2>.\n\ndetailed_description:\n[Shot 1] First <r1>, then <r2>.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "r1",
+            "type": "video",
+            "file": "r1_file",
+            "description": "A wet street with two trams."
+          },
+          {
+            "key": "r2",
+            "type": "video",
+            "file": "r2_file",
+            "description": "A wet street with two trams."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<r1> is the first half. A wet street with two trams.",
+      "<r1> is shown in <Video 1>.",
+      "<r2> is the video reference in <Video 2>. A wet street with two trams.",
+      "",
+      "",
+      "summary:",
+      "[reference generation] First <r1>, then <r2>.",
+      "",
+      "detailed_description:",
+      "[Shot 1] First <r1>, then <r2>.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a voice of somebody's that the text defines by its name alone",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is the man in <hero>.\n<hero_voice> is the voice of <Subject 1> (S1).\n\nsummary:\n[reference generation] <Subject 1> (S1) sings.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) sings.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          },
+          {
+            "key": "hero_voice",
+            "type": "audio",
+            "file": "voice_file",
+            "voice_owner": "hero"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Subject 1> is the man in <hero>.",
+      "<hero_voice> is the voice of <Subject 1> (S1).",
+      "<hero> is the subject shown in <Picture 1>.",
+      "<hero_voice> is heard in <Audio 1>.",
+      "",
+      "summary:",
+      "[reference generation] <Subject 1> (S1) sings.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <Subject 1> (S1) sings.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a video whose name looks like another one's label",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<walk> is how he walks.\n<Video 1> is the place.\n\nsummary:\n[reference generation] He walks like <walk> in <Video 1>.\n\ndetailed_description:\n[Shot 1] He walks like <walk> in <Video 1>.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "walk",
+            "type": "video",
+            "file": "walk_file"
+          },
+          {
+            "key": "Video 1",
+            "type": "video",
+            "file": "Video_1_file"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<walk> is how he walks.",
+      "<Video 2> is the place.",
+      "<walk> is shown in <Video 1>.",
+      "",
+      "summary:",
+      "[reference generation] He walks like <walk> in <Video 2>.",
+      "",
+      "detailed_description:",
+      "[Shot 1] He walks like <walk> in <Video 2>.",
       "",
       "non_diegetic_music:",
       "N/A"

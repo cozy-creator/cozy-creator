@@ -577,7 +577,7 @@ pub fn segment_call(
         .filter_map(|r| r.voice_owner.as_ref().map(|o| (r.name.clone(), index.speaker_tag(&work, o))))
         .collect();
 
-    let own = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
+    let (own, named_only) = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
     work = index.renumber(&work, &child);
 
     let (mut definitions, mut retention, mut tasks) = (Vec::new(), Vec::new(), BTreeSet::new());
@@ -590,7 +590,6 @@ pub fn segment_call(
     }
 
     let slot_of = |name: &str, k: &'static str| format_media_tag(k, child[&(name.to_owned(), k)]);
-    let defined = parse_sections(&work).get("subject_definitions").map_or_else(String::new, |s| work[s.body_start..s.body_end].to_owned());
 
     for r in used.iter().filter(|r| r.kind != K::AnchorVideo) {
         let slot = slot_of(&r.name, r.kind.slot_kind());
@@ -622,7 +621,11 @@ pub fn segment_call(
             }
             continue;
         }
-        let mut def = if let Some(ref owner) = r.voice_owner {
+        // The text says what it is. What H3 still has to be told is which one it is.
+        let of_text = named_only.get(&r.name);
+        let mut def = if of_text.is_some() {
+            format!("<{}> is {} in {slot}.", r.name, if r.kind == K::Audio { "heard" } else { "shown" })
+        } else if let Some(ref owner) = r.voice_owner {
             let spk = voiced.get(&r.name).map(String::as_str).unwrap_or("");
             let canonical_owner = index
                 .lookup(owner)
@@ -660,9 +663,7 @@ pub fn segment_call(
                 _ => format!("<{}> is the {} shown in {slot}.", r.name, r.kind.role_name()),
             }
         };
-        // What its own definition says of a clip or a sound already isn't said again.
-        let said = r.kind.ref_kind() != RefKind::Image && defined.contains(r.description.trim());
-        if !r.description.trim().is_empty() && !said {
+        if !r.description.trim().is_empty() && !of_text.is_some_and(|line| line.contains(r.description.trim())) {
             def.push_str(&format!(" {}\n", r.description.trim()));
         }
         definitions.push(def);
@@ -885,7 +886,9 @@ fn apply_author_subject_def_edits(
     sections: &BTreeMap<&'static str, SectionSpan>,
     index: &RefIndex,
     used_names: &BTreeSet<String>,
-) -> BTreeSet<(String, &'static str)> {
+) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>) {
+    // Clips and sounds that a line defines by their name alone, with that line: H3 knows them by their label (cr-812).
+    let mut named_only: BTreeMap<String, String> = BTreeMap::new();
     let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
@@ -924,11 +927,11 @@ fn apply_author_subject_def_edits(
             let mut slot_bound_on_line: BTreeSet<usize> = BTreeSet::new();
             let mut slot_bound_images: BTreeSet<usize> = BTreeSet::new();
             for &(_, _, inner) in &mentions {
-                if let Some(label) = parse_media_label(&name_key(inner))
-                    && let Some(&idx) = index.by_slot.get(&label)
+                if parse_media_label(&name_key(inner)).is_some()
+                    && let Some(idx) = index.lookup(inner)
                     && used_names.contains(&index.pool[idx].name)
                 {
-                    own.entry((index.pool[idx].name.clone(), label.0)).or_insert(line_end);
+                    own.entry(index.part(inner, idx)).or_insert(line_end);
                     slot_bound_on_line.insert(idx);
                     if index.pool[idx].kind.ref_kind() == RefKind::Image {
                         slot_bound_images.insert(idx);
@@ -974,9 +977,7 @@ fn apply_author_subject_def_edits(
                     }
                 }
             }
-            // H3 knows a clip or a sound by its label alone, so a definition that only names it leaves the line with the label to be added (cr-812).
             if let Some((first, _)) = leading_mention(trimmed)
-                && parse_media_label(&name_key(first)).is_some()
                 && let Some(ref_idx) = index.lookup(first)
             {
                 let r = &index.pool[ref_idx];
@@ -984,7 +985,7 @@ fn apply_author_subject_def_edits(
                     && used_names.contains(&r.name)
                     && r.kind.ref_kind() != RefKind::Image
                 {
-                    own.entry(index.part(first, ref_idx)).or_insert(line_end);
+                    named_only.entry(r.name.clone()).or_insert_with(|| trimmed.to_owned());
                 }
             }
         }
@@ -1001,7 +1002,7 @@ fn apply_author_subject_def_edits(
     for (s, e, rep) in edits {
         work.replace_range(s..e, &rep);
     }
-    own.into_keys().collect()
+    (own.into_keys().collect(), named_only)
 }
 
 fn format_media_tag(slot_kind: &str, num: usize) -> String {
