@@ -25,27 +25,42 @@ function CandidateTakePreview({
   film: DirectorLoopCandidateFilm
 }) {
   const media = useMemo(() => candidateFilmMedia(projectId, film), [projectId, film])
+  const thumbPath = useMemo(
+    () => (media.videoSha256 ? client.thumb(projectId, media.videoSha256) : media.thumbUrl),
+    [client, media.thumbUrl, media.videoSha256, projectId],
+  )
   const videoRef = useRef<HTMLVideoElement>(null)
   const [posterUrl, setPosterUrl] = useState<string | undefined>(undefined)
 
   useEffect(() => {
     let active = true
-    if (!media.thumbUrl) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    if (!thumbPath) {
       setPosterUrl(undefined)
       return
     }
-    void client.transport
-      .src(media.thumbUrl)
-      .then((src) => {
-        if (active) setPosterUrl(src)
-      })
-      .catch(() => {
+    const probe = async (attemptsLeft: number) => {
+      try {
+        const res = await client.transport.fetch(thumbPath, { method: "HEAD" })
+        if (!active) return
+        if (res.status === 202 && attemptsLeft > 0) {
+          timer = setTimeout(() => void probe(attemptsLeft - 1), 250)
+          return
+        }
+        if (res.ok && res.status === 200) {
+          const src = await client.transport.src(thumbPath)
+          if (active) setPosterUrl(src)
+        }
+      } catch {
         if (active) setPosterUrl(undefined)
-      })
+      }
+    }
+    void probe(12)
     return () => {
       active = false
+      if (timer) clearTimeout(timer)
     }
-  }, [client, media.thumbUrl])
+  }, [client, thumbPath])
 
   useEffect(() => {
     const el = videoRef.current
@@ -79,7 +94,7 @@ function CandidateTakePreview({
           controls
           muted
           playsInline
-          preload="metadata"
+          preload="auto"
           poster={posterUrl}
         />
       </div>
