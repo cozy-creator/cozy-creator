@@ -357,9 +357,38 @@ test("a new H3 box opens on its words, and on a timeline only if somebody asks f
     await film.getByRole("button", { name: "Put on a timeline" }).click()
     await expect(film.locator(".timeline-quick-prompt")).toBeVisible()
     await shots.snap(page, "timeline")
-    // An empty one isn't kept.
+    await film.getByRole("button", { name: "Back to the prompt" }).click()
+    await expect(words).toBeVisible()
+
+    // An empty one isn't kept, but somebody who has written to Qwen4 finds the chat again.
     await page.goto(`${scratch.url}/nodes/film`)
     await expect(words).toBeVisible()
+    await expect(film.locator(".video-workspace")).toHaveCount(0)
+    await film.getByRole("button", { name: "Put on a timeline" }).click()
+    await film.locator("#tab-chat").click()
+    const plan = "Three shots of a harbor at dawn."
+    await film.locator(".director-composer [contenteditable]").click()
+    await page.keyboard.type(plan)
+    await page.keyboard.press("Enter")
+    const log = film.getByRole("log", { name: "Director conversation" })
+    await expect(log).toContainText(plan)
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(film.locator("#tab-chat")).toHaveAttribute("aria-selected", "true")
+    await expect(log).toContainText(plan)
+    await shots.snap(page, "chat-again")
+
+    // Back at its prompt it stays there, also once the words are cleared to be written anew.
+    await film.getByRole("button", { name: "Back to the prompt" }).click()
+    await words.click()
+    await page.keyboard.type("Fog over a quay.")
+    await expect(words).toHaveText("Fog over a quay.")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toContain("Fog over a quay.")
+    await page.goto(`${scratch.url}/nodes/film`)
+    await words.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.keyboard.press("Delete")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).not.toContain("Fog over a quay.")
+    await expect(words).toBeFocused()
     await expect(film.locator(".video-workspace")).toHaveCount(0)
     health.assertClean("at the end")
   } finally {

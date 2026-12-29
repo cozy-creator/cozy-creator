@@ -90,6 +90,7 @@ struct Question<'a>(&'a Project, &'a str);
 impl Drop for Question<'_> {
     fn drop(&mut self) {
         self.0.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(self.1);
+        crate::events::project_settled(&self.0.folder.dir);
     }
 }
 

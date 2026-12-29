@@ -1393,6 +1393,18 @@ pub struct Asset {
     /// Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhancing: Option<EnhancingNow>,
+    /// Its chat with Qwen4 about its timeline, once somebody has written there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub director: Option<DirectorNow>,
+}
+
+/// The chat about a video's timeline, as far as its box shows it: somebody has written there, or it waits for a person's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DirectorNow {
+    Begun,
+    Asks,
 }
 
 /// Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).

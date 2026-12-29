@@ -666,6 +666,8 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let says = json!({"message": "Make it rain.", "on": ["local"]});
+        use api::calcifer::project::DirectorNow::{Asks, Begun};
+        let shows = async || super::model::of(&api, &project).await.unwrap().state(&project, true).assets.into_iter().find(|row| row.name == "Movie").unwrap().director;
 
         let going = tokio::spawn(post("director", says.clone()));
         let first = comes(&project, "its question to Qwen4", asked(1)).await;
@@ -673,6 +675,7 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
         refuses(&first);
         let shown = comes(&project, "what it asks", asks()).await;
         assert_eq!((shown["bytes"].as_u64(), &shown["models"], shown["budget"]["offered_bytes"].as_u64()), (Some(37 * GB), &json!(["Qwen4"]), Some(100 * GB)), "{shown}");
+        assert_eq!(shows().await, Some(Asks));
         let (status, refused) = post("downloads", json!({"bytes": 6 * GB, "models": ["Qwen4"], "budget_bytes": 100 * GB})).await;
         assert_eq!((status, refused["error"]["code"].as_str(), api.machines.models_budget()), (409, Some("downloads_changed"), None), "{refused}");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -680,7 +683,7 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
         assert_eq!(post("downloads", json!({"bytes": shown["bytes"], "models": shown["models"], "budget_bytes": 100 * GB})).await.0, 204);
         let second = comes(&project, "its question again", asked(2)).await;
         assert_eq!(second.spec.downloads.bytes, 37 * GB);
-        assert!(thread().await["asks"].is_null(), "it still asks");
+        assert!(thread().await["asks"].is_null() && shows().await == Some(Begun), "it still asks");
         api.calcifer.ended_here(&second.id, Ok(json!({"text": "It rains now."})));
         let (status, answer) = comes(&project, "its answer", going).await.unwrap();
         assert_eq!((status, answer["turn"]["answer_text"].as_str()), (200, Some("It rains now.")), "{answer}");
@@ -698,7 +701,7 @@ fn a_videos_chat_asks_before_qwen4_comes_here() {
         assert!(thread().await["asks"].is_object(), "it took that for a yes");
         assert_eq!(post("director/stop", json!({})).await.0, 200);
         comes(&project, "its end", going).await.unwrap();
-        assert!(thread().await["asks"].is_null() && project.director_asks.lock().unwrap().is_empty(), "it asks on");
+        assert!(thread().await["asks"].is_null() && project.director_asks.lock().unwrap().is_empty() && shows().await == Some(Begun), "it asks on");
         api.down().await.unwrap();
     });
 }
