@@ -706,7 +706,8 @@ pub struct GenerateInput {
     pub quality: H3Quality,
     #[cozy(range(1..=100), hidden, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(choices(22, 39, 56), default = 22, hidden, inferable, extra_json = "{\"when\":{\"field\":\"pickup\"}}")]
+    // Without a pickup too it says how many frames its latents keep for what goes on from it (`successor_carry_frames`).
+    #[cozy(choices(22, 39, 56), default = 22, hidden, inferable, extra_json = "{\"when\":{\"field\":\"pickup\",\"for_rewriter\":true}}")]
     pub carried_frames: i64,
     pub seed: Option<u64>,
     #[cozy(hidden, type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":1,\"first\":22,\"offset\":0}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
