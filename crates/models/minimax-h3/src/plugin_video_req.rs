@@ -1252,10 +1252,16 @@ pub fn prepare_edit_request(
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
     let mode = plate_mode_from_edit(input.edit);
+    // cr-802's trial, never to be merged: the edit as its LoRA's maker asks for it, without the clip's own first frame, and with one
+    // bare sentence after the trigger or with the words as they are.
+    let bare = input.prompt.text.split_once("TRIAL-MAKER ").map(|(_, words)| words.trim().to_owned());
+    let no_picture = input.prompt.text.split_once("TRIAL-NOPICTURE ").map(|(_, words)| words.trim().to_owned());
+    let words = bare.clone().or_else(|| no_picture.clone()).unwrap_or_else(|| input.prompt.text.clone());
+    let trial = bare.is_some() || no_picture.is_some();
     let mut parsed_refs = parse_typed_prompt_references(&input.prompt.references);
     // A plate supplies motion privately. Without a separate picture, make its
     // opening visible to both encoders as a scene, never a fixed keyframe (#5492).
-    if !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
+    if !trial && !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
         parsed_refs.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: RefKind::Image,
@@ -1273,8 +1279,8 @@ pub fn prepare_edit_request(
         });
     }
     let bound_count = parsed_refs.len();
-    let req = build_standard_h3_request(StandardH3Plan {
-        prompt: input.prompt.text.clone(),
+    let mut req = build_standard_h3_request(StandardH3Plan {
+        prompt: words,
         parsed_refs,
         bound_count,
         plate: Some(mode),
@@ -1289,6 +1295,9 @@ pub fn prepare_edit_request(
         seed: input.seed.unwrap_or(42),
         ..Default::default()
     })?;
+    if let Some(words) = bare {
+        req.effective_prompt = format!("{} {words}", mode.prompt_trigger());
+    }
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
 
