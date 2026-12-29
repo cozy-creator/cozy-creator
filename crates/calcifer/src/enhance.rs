@@ -3853,6 +3853,7 @@ mod tests {
                         replacement_calls_inner.fetch_add(1, Ordering::SeqCst);
                         assert!(stage.mark_computing());
                         Ok(EnhancerPackageReply {
+                            references: None,
                             prompt: expected,
                             rewriter: Some("qwen4".into()),
                             rewriter_label: Some("Qwen-4".into()),
@@ -3913,6 +3914,7 @@ mod tests {
                         computing_bg.notify_one();
                         gate_bg.notified().await;
                         Ok(EnhancerPackageReply {
+                            references: None,
                             prompt: "Already computing on GPU.".into(),
                             rewriter: Some("qwen4".into()),
                             rewriter_label: Some("Qwen-4".into()),
@@ -4021,6 +4023,7 @@ mod tests {
                         // Even if Batch wakes right after withdraw, `mark_computing` returns false!
                         assert!(!stage.mark_computing(), "withdrawn stage must reject mark_computing");
                         Ok(EnhancerPackageReply {
+                            references: None,
                             prompt: "STALE BATCH ANSWER THAT MUST NOT COUNT".into(),
                             rewriter: Some("qwen4".into()),
                             rewriter_label: Some("Qwen-4".into()),
@@ -4055,6 +4058,7 @@ mod tests {
                         r_started.notify_one();
                         r_gate.notified().await;
                         Ok(EnhancerPackageReply {
+                            references: None,
                             prompt: "Authoritative Render answer.".into(),
                             rewriter: Some("qwen4".into()),
                             rewriter_label: Some("Qwen-4".into()),
