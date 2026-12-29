@@ -1,4 +1,5 @@
 // Thin React camera & Focus lifecycle controller over `focusCameraFsm` (#4650 §3.1).
+import { hasTimeline, isNewVideo } from "../timeline/opens"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import type { NavigateFunction } from "react-router-dom"
 import { saveViewport } from "../../app/view"
@@ -154,7 +155,10 @@ export function useFocusCameraController({
       store.patchUi(held.name, {
         here: undefined,
         hereWords: undefined,
-        timelineOpen: undefined,
+        focusTab: undefined,
+        newTimeline: undefined,
+        tabBadge: undefined,
+        focusedShotId: undefined,
         characterLook: undefined,
         characterDraft: undefined,
         characterPreview: undefined,
@@ -182,7 +186,10 @@ export function useFocusCameraController({
             store.patchUi(cmd.name, {
               here: undefined,
               hereWords: undefined,
-              timelineOpen: undefined,
+              focusTab: undefined,
+              newTimeline: undefined,
+              tabBadge: undefined,
+              focusedShotId: undefined,
               characterLook: undefined,
               characterDraft: undefined,
               characterPreview: undefined,
@@ -213,18 +220,25 @@ export function useFocusCameraController({
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
           const chat = Boolean(store.chatOf(cmd.name))
-          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character
+          const newTimeline = isNewVideo(view)
+          const isTimeline = newTimeline || hasTimeline(view)
+          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)
           } else {
             store.prefetchVersionInputs(cmd.name)
           }
-          store.patchUi(cmd.name, { here: true, hereWords: words || undefined })
-          if (!words && !hasRendered && !chat && activeTakes.length > 0) {
+          store.patchUi(cmd.name, {
+            here: true,
+            hereWords: words || undefined,
+            newTimeline: newTimeline || undefined,
+            focusTab: isTimeline ? "video" : undefined,
+          })
+          if (!words && !hasRendered && !chat && !isTimeline && activeTakes.length > 0) {
             store.watchTake(cmd.name, activeTakes[activeTakes.length - 1].id, false, true)
           }
-          if (store.writeOnOpen === cmd.name) {
+          if (store.writeOnOpen === cmd.name && !isTimeline) {
             const openedView = store.get(cmd.name) ?? view
             const number = shownOf(openedView)?.number
             if (number !== undefined) store.editFrom(cmd.name, number)
@@ -251,6 +265,10 @@ export function useFocusCameraController({
 
         case "set_focus_entering":
           store.focusEntering.set(cmd.entering)
+          if (!cmd.entering) {
+            const focused = store.focusedName.get()
+            if (focused) flow.fade.hide(store.idOf(focused) ?? flow.byName(focused)?.id ?? null, 0)
+          }
           return
 
         case "release_focused":

@@ -411,12 +411,14 @@ export class Client {
     throw failure
   }
 
-  private write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
+  write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     const text = JSON.stringify(body)
     const asked = keyOf(method, path, text, key, options?.action)
     if (asked) headers["Idempotency-Key"] = asked
-    return this.json(path, { method, headers, body: text }, options)
+    return this.send(path, { method, headers, body: text }, options).then((res) =>
+      res.status === 204 ? (undefined as T) : (res.json() as Promise<T>),
+    )
   }
 
   status(): Promise<CalciferStatus> {
@@ -696,14 +698,14 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -795,6 +797,16 @@ export class Client {
   /** One take or version off its box. Its number is kept, and its file until `reclaim`. */
   discardVersion(id: string, name: string, number: number, write: Write = {}): Promise<VersionMoved> {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}`, {}, undefined, write)
+  }
+
+  /** Plays `film` for its timeline shot from now on until the shot changes or gets a newer film (cl-1845). */
+  chooseShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
+  }
+
+  /** Discards one timeline shot film (undoable via project history, cl-1845). */
+  discardShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
   }
 
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */
