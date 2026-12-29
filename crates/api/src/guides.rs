@@ -394,7 +394,7 @@ pub fn find(lineage: &str) -> Option<&'static LineageGuide> {
     all().iter().find(|guide| guide.lineage == canonical)
 }
 
-const IN_PLAIN_TEXT: &str = "**The finished prompt is plain text and no JSON:** each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. `references` and `params` aren't part of it.\n\n";
+const IN_PLAIN_TEXT: &str = "**The finished prompt is plain text and no JSON:** each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. In `subject_definitions` and `retention_analysis` each person or thing has a line of its own. `references` and `params` aren't part of it.\n\n";
 
 /// `guide` for whoever writes `package`'s prompt itself, a person or a rewriter from outside. Qwen4 answers with an object of H3's sections,
 /// from which Cozy writes the text; these write the text.

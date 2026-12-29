@@ -19,7 +19,8 @@ import { RunDone, RunFace, useArriving } from "./RunFace"
 import { WhyItFailed } from "./FailedTakePanel"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
-import { hasTimeline, isNewVideo, isVideoTimelineNode, makesShots, onTimeline, timelineFromWords } from "./timeline/opens"
+import { hasTimeline, isNewVideo, isVideoTimelineNode, makesShots, onTimeline } from "./timeline/opens"
+import { OntoTimeline } from "./timeline/OntoTimeline"
 import { parseVideoPlan } from "./timeline/videoPlan"
 import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
@@ -260,17 +261,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
           )}
         </div>
         {!timeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
-          <button
-            type="button"
-            className="tb"
-            title="Makes the first shot of a timeline out of this prompt, its length and its pictures"
-            onClick={() => {
-              void store.save(name)
-              void store.setFields(name, timelineFromWords(view))
-            }}
-          >
-            Timeline
-          </button>
+          <OntoTimeline name={name} view={view} />
         )}
         {video && (
           <>

@@ -423,6 +423,17 @@ fn model_ref_of(entry: &Value) -> Option<String> {
     }
 }
 
+/// The slots of `callable` that a box's `models` choose for. A slot's own default, which a box may hold too, is no choice.
+pub(crate) fn slots_chosen<'a>(made: &'a Map<String, Value>, callable: &'a api::interface::Callable) -> impl Iterator<Item = &'a str> {
+    let models = made.get("models").and_then(Value::as_object).into_iter().flatten();
+    models.filter_map(|(slot, held)| {
+        let default = callable.models.iter().find(|own| own.param == api::model_ref::slot_leaf(slot)).and_then(|own| own.default.as_deref());
+        let other = held.get("ref").and_then(Value::as_str).is_some_and(|held| default.is_none_or(|default| held != default && default.split_once('@').map(|(model, _)| model) != Some(held)));
+        let lora = held.get("lora").and_then(Value::as_array).is_some_and(|lora| !lora.is_empty());
+        (other || lora).then_some(slot.as_str())
+    })
+}
+
 /// Extracts the explicit primary checkpoint/model reference from a box's `models` field,
 /// ignoring auxiliary slots (`vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`, etc.).
 pub(crate) fn primary_model_ref(models_field: Option<&Value>) -> Option<String> {
@@ -1280,6 +1291,14 @@ impl Doc {
         let mut inputs = self.assets[i].inputs.clone();
         super::migrate::request_vocab::omit_inherited_aliases(&self.assets[i], &mut inputs);
         inputs.values_mut().for_each(end_trimmed);
+        inputs
+    }
+
+    /// [`Self::inputs_of`] for `callable`, with the settings that asset `i`'s models name by themselves (`choices::named`).
+    pub(crate) fn inputs_for(&self, i: usize, callable: &api::interface::Callable) -> Map<String, Value> {
+        let mut inputs = self.inputs_of(i);
+        let named = api::choices::named(callable, slots_chosen(&self.assets[i].made, callable), &inputs);
+        inputs.extend(named);
         inputs
     }
 

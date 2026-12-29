@@ -126,10 +126,6 @@ pub(crate) struct GpuConfig {
     /// `gpu_memory_limit`, and `memory::Gpu::free`).
     #[serde(default)]
     pub gpu_memory_limit: Option<u64>,
-    /// How a call shares a GPU that drives a display (a shared machine's `machine.display_pace`):
-    /// sent in Start when one of its lane's GPUs drives one now.
-    #[serde(default)]
-    pub display_pace: Option<executor_api::DisplayPace>,
     /// Explicitly configured locations; the executor seal is imposed on top of them.
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
@@ -2548,25 +2544,6 @@ impl Pool {
             io::Error::new(io::ErrorKind::Unsupported, why)
         })
     }
-    /// The machine's display pace for a call on these GPUs when one of them drives a display now
-    /// (NVML's display-active: a desktop is initialized on it), else none.
-    fn display_pace(&self, gpus: &[Device]) -> Option<executor_api::DisplayPace> {
-        let pace = self.config.display_pace?;
-        let shown = gpus.iter().find(|gpu| {
-            let id = gpu.memory.as_ref().map_or(gpu.entry.as_str(), |memory| memory.uuid.as_str());
-            if platform::gpu::is_monitored(id) {
-                platform::gpu::cached_display_active(id).unwrap_or(false)
-            } else {
-                platform::gpu::Device::open(id).and_then(|device| device.display_active()).unwrap_or(false)
-            }
-        })?;
-        tracing::info!(
-            "GPU {} drives a display: its calls pause {} ms after each {} ms",
-            shown.entry, pace.pause_ms, pace.work_ms
-        );
-        Some(pace)
-    }
-
     /// Processes with rows in the ledgers exited: each ledger reaps their rows, and what they held is the driver's again.
     pub(crate) fn ledgers_exited(&self) {
         #[cfg(target_os = "linux")]
@@ -5444,7 +5421,6 @@ impl Pool {
             gpu_memory_limit: effective_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
-            display_pace: self.display_pace_refs(&gpus),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -6392,7 +6368,6 @@ impl Pool {
             gpu_memory_limit: effective_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
-            display_pace: self.display_pace(gpus),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -7083,30 +7058,6 @@ impl Pool {
                     }
                 });
             });
-    }
-
-    fn display_pace_refs(&self, gpus: &[&Device]) -> Option<executor_api::DisplayPace> {
-        let pace = self.config.display_pace?;
-        let shown = gpus.iter().find(|gpu| {
-            let id = gpu
-                .memory
-                .as_ref()
-                .map_or(gpu.entry.as_str(), |memory| memory.uuid.as_str());
-            if platform::gpu::is_monitored(id) {
-                platform::gpu::cached_display_active(id).unwrap_or(false)
-            } else {
-                platform::gpu::Device::open(id)
-                    .and_then(|device| device.display_active())
-                    .unwrap_or(false)
-            }
-        })?;
-        tracing::info!(
-            "GPU {} drives a display: its calls pause {} ms after each {} ms",
-            shown.entry,
-            pace.pause_ms,
-            pace.work_ms
-        );
-        Some(pace)
     }
 
     #[cfg(test)]
@@ -11432,9 +11383,8 @@ mod option_b_pool_tests {
             pool.waits_for_vram(engine, id, &own(), 8 * GIB, &[0], 0, &Frame { ok: true, quiescent: true, outcome: Some(outcome(short.code())), short: Some(short), ..Default::default() }).unwrap()
         };
         // The scheduler takes its time over what a worker says.
-        pool.scheduler().inject_next_wal_failure_when(|event| {
+        pool.scheduler().before_each_event(|event| {
             if matches!(event, crate::scheduler::types::Event::ResidencyReport { .. }) { std::thread::sleep(std::time::Duration::from_millis(100)) }
-            false
         });
         // Its worker reports what is free, and 5 GiB that it can give back.
         let after = |id: &str, free: u64| {

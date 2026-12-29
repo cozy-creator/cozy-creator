@@ -3275,7 +3275,11 @@ impl Calcifer {
                 return Ok(true);
             }
         };
-        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, spec_inputs, runs::Prompt { unwritten: None, asked, goes }.job(), level, &said))?;
+        // The rewrite chose what they're for, or it stays at its default.
+        let sent = payload.as_ref().or(run.spec.payload.as_ref()).and_then(|sent| serde_json::from_str(sent.get()).ok()).unwrap_or_default();
+        let unused = unwritten.chosen.iter().filter_map(|choice| choice.unused(&sent)).map(|unused| ("warning", unused));
+        let said: Vec<(&str, String)> = std::iter::once((level, said)).chain(unused).collect();
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, spec_inputs, runs::Prompt { unwritten: None, asked, goes }.job(), &said))?;
         self.publish(id, noted);
         Ok(true)
     }
@@ -4238,7 +4242,7 @@ impl Calcifer {
         self.follow(run, machine, stream, link, wake, canceled, state_now).await
     }
 
-    /// Sends `run`, and every other run of its batch its machine hasn't accepted (`Store::batched`), under the machine's send lock
+    /// Sends `run`, and every other run of its batch that's ready and not sent yet (`Store::batched`), under the machine's send lock
     /// the caller holds: in one admission (`POST /v1/runs/batch`), so it packs them together as its estimate quoted them (cl-816). A
     /// run alone is a batch of one; an update goes alone, by `POST /v1/runs`. Another run whose inputs or spec fail is left to its own
     /// driver. Its own state; none when another driver sent it meanwhile, or a cancel won.
