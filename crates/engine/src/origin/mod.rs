@@ -217,6 +217,8 @@ pub(crate) struct Machine {
     fetchers: Mutex<Vec<(Key, Arc<Fetcher>)>>,
     near: Mutex<Near>,
     ended: Stop,
+    /// A person's own computer, which may have no network: what can't be reached isn't waited for.
+    own: bool,
 }
 
 /// What the datacenter volume holds of what was asked (cl-1282): objects by sha256 (`Machine::near`) and headers by id
@@ -248,9 +250,14 @@ async fn drive_header(volume: &VolumeOrigin, id: &str) -> Option<Option<Arc<(Obj
 impl Machine {
     /// Fetches into `store`, reading the datacenter volume mounted at `volume` first.
     pub(crate) fn new(store: Arc<Store>, volume: Option<&Path>) -> io::Result<Arc<Machine>> {
+        Machine::with(store, volume, false)
+    }
+
+    /// `new`, on a person's own computer when it's `own`.
+    pub(crate) fn with(store: Arc<Store>, volume: Option<&Path>, own: bool) -> io::Result<Arc<Machine>> {
         let runtime = tensorfs::fetch::runtime().map_err(io::Error::other)?;
         let volume = volume.and_then(|path| VolumeOrigin::mounted(path, VOLUME_TTL));
-        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default(), ended: Stop::default() }))
+        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default(), ended: Stop::default(), own }))
     }
 
     /// The machine stops: every wait on a Hub or a download ends now, and any begun later at once.
@@ -260,6 +267,10 @@ impl Machine {
 
     pub(crate) fn ended(&self) -> &Stop {
         &self.ended
+    }
+
+    pub(crate) fn own(&self) -> bool {
+        self.own
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {

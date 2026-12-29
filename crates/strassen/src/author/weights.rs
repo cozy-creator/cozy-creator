@@ -23,13 +23,13 @@ use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_into, encode_f32_slice};
 use crate::exec::adapter_cache::{
-    BakedWeightCache, BakedWeightKey, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
-    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, compute_adapter_stack_digest,
+    BakedWeightCache, BakedWeightKey, DenseWeightSpec, NVFP4_BLOCK, WeightAdapters, bake_fp8_rowwise_weight_bytes,
+    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
     next_source_instance_id,
 };
-use crate::exec::cuda_backend::{WeightByteSource, WeightSpan};
+use crate::exec::cuda_backend::{Nvfp4ScaleFile, WeightByteSource, WeightSpan};
 use crate::exec::executor::ExecError;
-use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef};
+use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef, nvfp4_scales_in_order};
 use crate::kernels::QuantLane;
 use crate::models::BlockGroupKind;
 use crate::raw_weights::{canonical_component_tensor_key, strip_base_layer_alias_key};
@@ -407,6 +407,9 @@ pub fn apply_adapter_overlay_bytes(
         return bake_nvfp4_weight_bytes(loras, module_key, base_bytes, out_f, in_f)
             .map_err(AuthorError::Exec);
     }
+    if encoding == WeightEncoding::W4a8 {
+        return bake_weight_bytes(loras, module_key, base_bytes, DenseWeightSpec::new(encoding, out_f, in_f)).map_err(AuthorError::Exec);
+    }
     if !is_dense_encoding(encoding) {
         return Err(AuthorError::InvalidOp {
             op: format!("adapter_overlay({module_key})"),
@@ -457,9 +460,9 @@ fn is_lora_bakeable_encoding(
         return false;
     }
     match encoding {
-        WeightEncoding::Int8 => {
+        WeightEncoding::Int8 | WeightEncoding::W4a8 => {
             k.is_multiple_of(INT8_ROTATION as usize)
-                && WeightEncoding::Int8
+                && encoding
                     .quant_layout(&[n, k])
                     .is_some_and(|layout| layout.bytes == bytes)
         }
@@ -539,7 +542,39 @@ struct PackedPartPlan {
     src_dtype: CozyDtype,
     offset: usize,
     dst_bytes: usize,
-    widen_to_f32: bool,
+    /// `None`: on the card as in the file.
+    change: Option<PartChange>,
+}
+
+/// What the card has otherwise than the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartChange {
+    /// Scales in FP32, whatever the file has them in.
+    WidenToF32,
+    /// NVFP4's scales in cuBLASLt's order, for a weight of `[n, k]`.
+    ScaleOrder { n: usize, k: usize },
+    /// None, but W4A8's levels have to ascend: a LoRA is merged between neighbours.
+    Ascending,
+}
+
+impl PackedPartPlan {
+    /// The part as the card has it, from its bytes in the file.
+    fn changed(&self, change: PartChange, raw: &[u8], ctx: &str) -> Result<Vec<u8>, ExecError> {
+        let mut out = vec![0u8; self.dst_bytes];
+        match change {
+            PartChange::WidenToF32 => widen_scale_to_f32(raw, &self.src_dtype, &mut out, ctx)?,
+            PartChange::ScaleOrder { n, k } => nvfp4_scales_in_order(raw, n, k, &mut out)
+                .map_err(|e| ExecError::Backend { context: format!("{ctx}({})", self.role), detail: e })?,
+            PartChange::Ascending => {
+                out.copy_from_slice(raw);
+                let levels: Vec<f32> = raw.chunks_exact(4).map(|level| f32::from_le_bytes([level[0], level[1], level[2], level[3]])).collect();
+                if !levels.is_sorted_by(|low, high| low < high) {
+                    return Err(ExecError::Unsupported { context: format!("{ctx}({})", self.role), detail: format!("the levels have to ascend, got {levels:?}") });
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone)]
@@ -580,6 +615,8 @@ struct StoreState {
     slots: BTreeSet<String>,
     slot_revisions: BTreeMap<String, u64>,
     slot_adapter_digests: BTreeMap<String, [u8; 32]>,
+    /// What the adapters do to each weight that they change.
+    weight_adapter_digests: BTreeMap<(String, String), [u8; 32]>,
     entries: BTreeMap<(String, String), WeightEntry>,
     overrides: BTreeMap<(String, String), WeightEntry>,
     adapters: Vec<(String, AdapterOverlay)>,
@@ -665,6 +702,7 @@ impl StoreState {
 
     fn recompute_slot_adapter_digests(&mut self) {
         self.slot_adapter_digests.clear();
+        self.weight_adapter_digests.clear();
         if self.adapters.is_empty() {
             return;
         }
@@ -746,11 +784,13 @@ impl StoreState {
             }
         }
 
-        let mut slot_states: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        let mut changed: BTreeMap<(String, String), [u8; 32]> = BTreeMap::new();
         for (slot, key) in keys {
             let Some(mk) = key.strip_suffix(".weight") else {
                 continue;
             };
+            let mut state = SLOT_ADAPTER_DIGEST_SEEDS;
+            let mut any = false;
             for (ov_idx, (ov_name, ov)) in self.adapters.iter().enumerate() {
                 if ov.is_empty() || !ov.applies_to_slot(slot) {
                     continue;
@@ -759,14 +799,12 @@ impl StoreState {
                 if deltas.is_empty() {
                     continue;
                 }
-                let state = slot_states
-                    .entry(slot.to_owned())
-                    .or_insert(SLOT_ADAPTER_DIGEST_SEEDS);
-                mix_u64_4(state, ov_idx as u64);
-                mix_str_4(state, ov_name);
-                mix_str_4(state, ov.slot.as_deref().unwrap_or("*"));
-                mix_str_4(state, key);
-                mix_u64_4(state, deltas.len() as u64);
+                any = true;
+                mix_u64_4(&mut state, ov_idx as u64);
+                mix_str_4(&mut state, ov_name);
+                mix_str_4(&mut state, ov.slot.as_deref().unwrap_or("*"));
+                mix_str_4(&mut state, key);
+                mix_u64_4(&mut state, deltas.len() as u64);
                 for d in &deltas {
                     let cache_key = (
                         ov_idx,
@@ -775,16 +813,25 @@ impl StoreState {
                     );
                     let payload = delta_hashes[&cache_key];
                     for chunk in payload.as_chunks::<8>().0 {
-                        mix_u64_4(state, u64::from_le_bytes(*chunk));
+                        mix_u64_4(&mut state, u64::from_le_bytes(*chunk));
                     }
                 }
             }
+            if any {
+                changed.insert((slot.to_owned(), key.to_owned()), finalize_digest_256(state));
+            }
         }
 
-        for (slot, state) in slot_states {
-            self.slot_adapter_digests
-                .insert(slot, finalize_digest_256(state));
+        let mut slot_states: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        for ((slot, key), digest) in &changed {
+            let state = slot_states.entry(slot.clone()).or_insert(SLOT_ADAPTER_DIGEST_SEEDS);
+            mix_str_4(state, key);
+            for chunk in digest.as_chunks::<8>().0 {
+                mix_u64_4(state, u64::from_le_bytes(*chunk));
+            }
         }
+        self.slot_adapter_digests = slot_states.into_iter().map(|(slot, state)| (slot, finalize_digest_256(state))).collect();
+        self.weight_adapter_digests = changed;
     }
 }
 
@@ -794,6 +841,7 @@ impl Default for StoreState {
             slots: BTreeSet::new(),
             slot_revisions: BTreeMap::new(),
             slot_adapter_digests: BTreeMap::new(),
+            weight_adapter_digests: BTreeMap::new(),
             entries: BTreeMap::new(),
             overrides: BTreeMap::new(),
             adapters: Vec::new(),
@@ -854,7 +902,7 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
                 ),
             }));
         }
-        if matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4)
+        if matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8)
             && deltas.iter().any(|d| d.dora_magnitude.is_some())
         {
             return Err(AuthorError::Exec(ExecError::Unsupported {
@@ -970,8 +1018,8 @@ fn load_raw_source(source: &EntrySource, ctx: &str) -> Result<Vec<u8>, ExecError
             for p in parts {
                 let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
                 let dst = &mut packed[p.offset..p.offset + p.dst_bytes];
-                if p.widen_to_f32 {
-                    widen_scale_to_f32(&raw, &p.src_dtype, dst, ctx)?;
+                if let Some(change) = p.change {
+                    dst.copy_from_slice(&p.changed(change, &raw, ctx)?);
                 } else if raw.len() != p.dst_bytes {
                     return Err(ExecError::ByteLengthMismatch {
                         context: format!("{ctx}({})", p.role),
@@ -1162,6 +1210,11 @@ impl CheckpointWeightStore {
             .unwrap_or_else(|e| e.into_inner())
             .slot_adapter_digests
             .clone()
+    }
+
+    /// A digest for each weight that the adapters change, of what they do to it.
+    pub fn weight_adapter_digests(&self) -> BTreeMap<(String, String), [u8; 32]> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).weight_adapter_digests.clone()
     }
 
     pub fn with_strict_slots(mut self, strict: bool) -> Self {
@@ -2062,12 +2115,22 @@ impl CheckpointWeightStore {
                 out.push(WeightSpan::ZeroPad(p.offset - cursor));
                 cursor = p.offset;
             }
-            if p.widen_to_f32 {
-                let raw_scale =
-                    read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
-                let mut widened = vec![0u8; p.dst_bytes];
-                widen_scale_to_f32(&raw_scale, &p.src_dtype, &mut widened, ctx)?;
-                out.push(WeightSpan::Inline(widened));
+            // Streamed weights come by here in every step, so what is large is put in order by the ring's readers.
+            if let Some(PartChange::ScaleOrder { n, k }) = p.change {
+                let pieces = self.open_checkpoint_spans(checkpoint, &p.location).and_then(|spans| {
+                    let piece = |span| match span {
+                        WeightSpan::FileSlice { file, offset, length } => Some((file, offset, length)),
+                        _ => None,
+                    };
+                    spans.into_iter().map(piece).collect::<Option<Vec<_>>>()
+                });
+                let Some(scales) = pieces.and_then(|pieces| Nvfp4ScaleFile::new(n, k, pieces)) else {
+                    return Ok(None);
+                };
+                out.push(WeightSpan::Nvfp4Scales(Arc::new(scales)));
+            } else if let Some(change) = p.change {
+                let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
+                out.push(WeightSpan::Inline(p.changed(change, &raw, ctx)?));
             } else {
                 let Some(spans) = self.open_checkpoint_spans(checkpoint, &p.location) else {
                     return Ok(None);
@@ -2233,7 +2296,7 @@ impl<'a> RowTable<'a> {
             }
             EntrySource::RawLocation { checkpoint, location } => (checkpoint, location),
             EntrySource::PackedEncoded { checkpoint, parts, .. }
-                if parts.len() == 1 && parts[0].offset == 0 && !parts[0].widen_to_f32 =>
+                if parts.len() == 1 && parts[0].offset == 0 && parts[0].change.is_none() =>
             {
                 (checkpoint, &parts[0].location)
             }
@@ -2849,7 +2912,7 @@ fn build_checkpoint_entry(
                 return Ok(Some((main, Vec::new())));
             }
             let (w_enc, allowed): (_, &[&str]) = match layout {
-                ExecLayout::Int8ConvRot => {
+                ExecLayout::Int8ConvRot | ExecLayout::W4a8ConvRot => {
                     if encoding
                         .params
                         .get("rotation_size")
@@ -2857,10 +2920,13 @@ fn build_checkpoint_entry(
                         != Some(INT8_ROTATION)
                     {
                         return Err(refuse(format!(
-                            "int8.convrot requires rotation_size={INT8_ROTATION}"
+                            "{} requires rotation_size={INT8_ROTATION}", encoding.scheme
                         )));
                     }
-                    (WeightEncoding::Int8, &["weight", "scale"])
+                    match layout {
+                        ExecLayout::W4a8ConvRot => (WeightEncoding::W4a8, &["weight", "group_scale", "scale", "codebook"]),
+                        _ => (WeightEncoding::Int8, &["weight", "scale"]),
+                    }
                 }
                 ExecLayout::Fp8Rowwise => {
                     if t.part("weight")
@@ -2940,16 +3006,19 @@ fn plan_packed_parts(
         let p = t
             .part(part.role)
             .ok_or_else(|| refuse(format!("missing encoded part '{}'", part.role)))?;
-        let widen_to_f32 = matches!(
-            (w_enc, part.role),
-            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale")
-                | (WeightEncoding::NvFp4, "scale_2")
-        );
+        let change = match (w_enc, part.role) {
+            (WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::W4a8, "scale") | (WeightEncoding::NvFp4, "scale_2") => {
+                Some(PartChange::WidenToF32)
+            }
+            (WeightEncoding::NvFp4, "scale") => Some(PartChange::ScaleOrder { n, k }),
+            (WeightEncoding::W4a8, "codebook") => Some(PartChange::Ascending),
+            _ => None,
+        };
         out.push(PackedPartPlan {
             role: part.role,
             location: p.at(),
             src_dtype: p.dtype.clone(),
-            widen_to_f32,
+            change,
             offset: usize::try_from(part.offset)
                 .map_err(|_| refuse("offset exceeds usize".into()))?,
             dst_bytes: usize::try_from(part.bytes)
@@ -3309,6 +3378,7 @@ pub fn derive_manifest_from_graphs(
             WeightEncoding::Int8 => (DType::Bf16, QuantLane::Int8ConvRot),
             WeightEncoding::Fp8 => (DType::Bf16, QuantLane::Fp8Rowwise),
             WeightEncoding::NvFp4 => (DType::Bf16, QuantLane::Nvfp4),
+            WeightEncoding::W4a8 => (DType::Bf16, QuantLane::W4A8ConvRot),
             _ => (DType::Bf16, QuantLane::Bf16),
         };
         let logical_bytes = shape_v
@@ -3839,8 +3909,8 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_mount_accepts_canonical_packed_encodings_and_refuses_w4a8_svdq_plain_quant() {
-        // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4; refuse w4a8.convrot, svdq.nvfp4,
+    fn checkpoint_mount_accepts_canonical_packed_encodings_and_refuses_svdq_plain_quant() {
+        // #5367 parity: accept int8.convrot, fp8.rowwise, nvfp4, w4a8.convrot; refuse svdq.nvfp4,
         // and unencoded plain F8_E4M3 / I8 tensors.
         use tensorfs::format::{
             ALIGN, Body as TBody, Component, ComponentV2, Encoding, GROUP_PINNED_SHARED,
@@ -3946,21 +4016,31 @@ mod tests {
             WeightEncoding::NvFp4
         );
 
-        // 2. Refused: w4a8.convrot, svdq.nvfp4, plain Body::Data F8_E4M3, plain Body::Data I8.
-        let w4a8_ck = mk_ck(vec![TTensor {
-            key: "bad.weight".into(),
+        let w4a8_ck = |with_levels: bool| mk_ck(vec![TTensor {
+            key: "d.weight".into(),
             dtype: CozyDtype::BF16,
             shape: vec![4, 256],
             body: TBody::Encoded {
                 encoding: Encoding::w4a8_convrot(256),
-                parts: vec![
+                parts: [
                     mk_part("weight", CozyDtype::I8, &[4, 128], 0),
                     mk_part("group_scale", CozyDtype::F8_E4M3, &[4, 16], ALIGN),
                     mk_part("scale", CozyDtype::F32, &[4], 2 * ALIGN),
-                ],
+                    mk_part("codebook", CozyDtype::F32, &[16], 3 * ALIGN),
+                ][..if with_levels { 4 } else { 3 }]
+                    .to_vec(),
             },
         }]);
-        assert!(CheckpointWeightStore::from_checkpoint("model", w4a8_ck, "model").is_err());
+        let mounted = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(true), "model").unwrap();
+        let meta = mounted.resolve("model", "d.weight").unwrap();
+        assert_eq!((meta.encoding, meta.bytes), (WeightEncoding::W4a8, 512 + 256 + 256 + 256));
+        // This file is all zeros, so its levels don't ascend.
+        let unread = mounted.load_weight_bytes_for_ref(&WeightRef::new("model", "d.weight", meta.bytes, meta.encoding)).unwrap_err().to_string();
+        assert!(unread.contains("ascend"), "{unread}");
+        let refused = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(false), "model").err().unwrap().to_string();
+        assert!(refused.contains("codebook"), "{refused}");
+
+        // 2. Refused: svdq.nvfp4, plain Body::Data F8_E4M3, plain Body::Data I8.
 
         let svdq_ck = mk_ck(vec![TTensor {
             key: "bad.weight".into(),

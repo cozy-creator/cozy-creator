@@ -566,7 +566,7 @@ impl WorkerLlmHost {
                 0
             },
             // A mixture's experts are locked for as long as their slots are on the card, so it goes with them (cr-745).
-            move || {
+            move |_| {
                 let keeps = ram_gate.is_idle() && ram_residency.host_ram_tier_in_use();
                 if keeps {
                     let _ = ram_gate.try_reclaim_idle(&ram_tx, usize::MAX);

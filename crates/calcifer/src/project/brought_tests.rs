@@ -252,7 +252,7 @@ fn a_lock_during_a_fetch_fails_no_box() {
                     }
                 };
                 let mut first = None;
-                walk.failed_of("made", "image", None, None, ended.unwrap_err(), &mut first);
+                walk.failed_of(None, "made", "image", None, None, ended.unwrap_err(), &mut first);
                 first.map(|error| error.message.clone())
             }));
             until(|| away.part().is_some()).await;

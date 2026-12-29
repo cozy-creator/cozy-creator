@@ -1210,6 +1210,7 @@ mod tests {
                     inputs: BTreeMap::new(),
                     trees: BTreeMap::new(),
                     sources,
+                    strengths: BTreeMap::new(),
                     unbound: BTreeMap::new(),
                     weights,
                     destination: String::new(),
@@ -1898,6 +1899,9 @@ mod tests {
                     "blk.0.ffn_gate_exps.weight",
                     "blk.0.ffn_up_exps.weight",
                     "blk.0.ffn_down_exps.weight",
+                    "mtp.ffn_gate_exps.weight",
+                    "mtp.ffn_up_exps.weight",
+                    "mtp.ffn_down_exps.weight",
                 ] {
                     model
                         .put(key, Dtype::BF16, &[4, 8, 256], &mut Cursor::new(moe_bytes.clone()))
@@ -1946,7 +1950,9 @@ mod tests {
             w.commit().await.unwrap()
         });
 
-        for pkg in ["qwen4", "qwen3.5"] {
+        for pkg in ["qwen4", "qwen3.5", "qwen3"] {
+            // Qwen3's recipes quantize the draft head too.
+            let head = |scheme: &'static str| (pkg == "qwen3").then_some(scheme);
             let iface = api::builtins::find(pkg).unwrap().interface_value();
             for (lane, exp_moe) in [("q8_0", "ggml.q8_0"), ("q4_k", "ggml.q4_k")] {
                 let req = QuantizeRequest {
@@ -1998,11 +2004,11 @@ mod tests {
                 assert_eq!(scheme_of("blk.0.ssm_out.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.3.attn_q.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.3.attn_output.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
+                assert_eq!(scheme_of("mtp.attn_q.weight").as_deref(), head("ggml.q8_0"), "{pkg} {lane}");
+                for ffn in ["ffn_up", "ffn_up_shexp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+                    assert_eq!(scheme_of(&format!("mtp.{ffn}.weight")).as_deref(), head(exp_moe), "{pkg} {lane} {ffn}");
+                }
                 for protected in [
-                    // How many drafts are taken with a coarser draft head hasn't been measured.
-                    "mtp.attn_q.weight",
-                    "mtp.ffn_up.weight",
-                    "mtp.ffn_up_shexp.weight",
                     "token_embd.weight",
                     "output.weight",
                     "lm_head.weight",

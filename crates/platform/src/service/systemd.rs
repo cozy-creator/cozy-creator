@@ -35,6 +35,22 @@ pub(super) fn install(dir: &Path, spec: &ServiceSpec) -> Result<()> {
     run(MANAGER, systemctl().arg("daemon-reload"))
 }
 
+/// The manager goes by the new text at once, for the running unit too.
+pub(super) fn renew(dir: &Path, spec: &ServiceSpec) -> Result<bool> {
+    let path = dir.join(unit(&spec.name));
+    let Some(text) = fs::read_to_string(&path).ok().and_then(|kept| renewed(&kept, spec)) else { return Ok(false) };
+    durable::replace(&path, text.as_bytes(), 0o644)?;
+    run(MANAGER, systemctl().arg("daemon-reload")).map(|()| true)
+}
+
+/// `kept` as this version writes it, None if it is that. What it starts stays: where the installed cozy is, its writer knew.
+fn renewed(kept: &str, spec: &ServiceSpec) -> Option<String> {
+    let starts = |text: &str| text.lines().find(|line| line.starts_with("ExecStart=")).map(str::to_owned);
+    let now = render(spec);
+    let text = now.replace(&starts(&now)?, &starts(kept)?);
+    (text != kept).then_some(text)
+}
+
 /// Whether the unit kept here is `spec`'s, as `install` wrote it (and linked it).
 pub(super) fn current(dir: &Path, spec: &ServiceSpec) -> bool {
     let kept =
@@ -48,6 +64,14 @@ pub(super) fn current(dir: &Path, spec: &ServiceSpec) -> bool {
 
 pub(super) fn start(_: &Path, spec: &ServiceSpec) -> Result<Option<Detached>> {
     run(MANAGER, systemctl().args(["start", &unit(&spec.name)])).map(|()| None)
+}
+
+/// A unit that failed too often to be started again: until then `Restart=on-failure` starts it anew.
+pub(super) fn ended(spec: &ServiceSpec) -> Option<String> {
+    let out = systemctl().args(["show", &unit(&spec.name), "--property=ActiveState,Result,ExecMainStatus"]).output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let says = |key: &str| said.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='));
+    (says("ActiveState") == Some("failed")).then(|| format!("{}, exit status {}", says("Result").unwrap_or_default(), says("ExecMainStatus").unwrap_or_default()))
 }
 
 /// systemd refuses a unit started more than `StartLimitBurst` times in `StartLimitIntervalSec` (5 in
@@ -95,13 +119,15 @@ fn render(spec: &ServiceSpec) -> String {
     // Calcifer must checkpoint and close its encrypted views before its owned
     // filesystem guardians receive a signal; let Calcifer's own stop decide instead of
     // systemd's default 90 s SIGKILL (cl-1377).
-    let kill_mode = if spec.name == "calcifer" {
-        "KillMode=mixed\nTimeoutStopSec=infinity\n"
+    // It arranges the cgroups below it, so that what outgrows the computer ends one of its machine's
+    // executors and nothing else (`contain::apart`).
+    let own = if spec.name == "calcifer" {
+        "KillMode=mixed\nTimeoutStopSec=infinity\nDelegate=yes\nOOMPolicy=continue\n"
     } else {
         ""
     };
     format!(
-        "[Unit]\nDescription=cozy {}\n\n[Service]\nExecStart={exec}\nRestart=on-failure\n{kill_mode}{log}\n\
+        "[Unit]\nDescription=cozy {}\n\n[Service]\nExecStart={exec}\nRestart=on-failure\n{own}{log}\n\
          [Install]\nWantedBy=default.target\n",
         spec.name
     )
@@ -120,4 +146,19 @@ fn quote(word: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_definition_of_a_version_before_is_renewed_but_for_what_it_starts() {
+        let spec = |program: &str| ServiceSpec { name: "calcifer".into(), program: program.into(), args: vec!["calcifer".into()], log: None, environment: None };
+        let now = render(&spec("/a/cozy"));
+        let before = now.replace("Delegate=yes\nOOMPolicy=continue\n", "");
+        assert_ne!(before, now);
+        assert_eq!(renewed(&before, &spec("/another/cozy")).as_deref(), Some(now.as_str()));
+        assert_eq!(renewed(&now, &spec("/another/cozy")), None);
+    }
 }

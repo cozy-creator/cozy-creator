@@ -239,6 +239,7 @@ pub(crate) struct Engine {
     /// The machine's persistent model-weights store (also holds run objects in local mode).
     pub(crate) store: Arc<crate::storage::Store>,
     roots: Mutex<crate::storage::Roots>,
+    pub(crate) brought: Mutex<crate::reclaim::Brought>,
     private_roots: Mutex<HashMap<String, Arc<Mutex<crate::storage::Roots>>>>,
     /// Projects whose folders are gone, whose records go as the last of their runs ends (cl-1031).
     gone: Mutex<HashSet<String>>,
@@ -354,7 +355,11 @@ impl Stoppable {
 }
 impl Drop for Stoppable {
     fn drop(&mut self) {
-        self.engine.preparations.lock().unwrap().remove(&self.key);
+        // A run that was parked may be prepared anew by now, under a stop of its own.
+        let mut preparations = self.engine.preparations.lock().unwrap();
+        if preparations.get(&self.key).is_some_and(|preparation| preparation.stop.is(&self.stop)) {
+            preparations.remove(&self.key);
+        }
     }
 }
 
@@ -546,6 +551,7 @@ impl Engine {
             triage_memory: Mutex::new(HashMap::new()),
             store,
             roots: Mutex::default(),
+            brought: Mutex::default(),
             private_roots: Mutex::default(),
             gone: Mutex::default(),
             away: Mutex::default(),
@@ -1561,6 +1567,10 @@ impl Engine {
     /// again what is left of its runs (`private_io::admit`).
     fn over(&self, key: &RunKey) {
         self.owned.lock().remove(key);
+        self.let_go_of(key);
+    }
+    /// The rest of `over`, once nobody here owns run `key`.
+    fn let_go_of(&self, key: &RunKey) {
         self.notify_activity();
         let Some(project) = self.of_project(&key.id) else { return };
         let gone = self.gone.lock().unwrap().contains(&project);
@@ -1613,10 +1623,13 @@ impl Engine {
         match crate::private_io::current() {
             Some(scope) => {
                 let store = crate::private_io::store(&scope)?;
-                self.roots_of(&scope).lock().unwrap().reset(&store, objects)
+                self.roots_of(&scope).lock().unwrap().reset(&store, objects)?;
             }
-            None => self.roots.lock().unwrap().reset(self.run_store(), objects),
+            None => self.roots.lock().unwrap().reset(self.run_store(), objects)?,
         }
+        // The models of a run that ended may go for others now.
+        crate::reclaim::ask_reclaimable();
+        Ok(())
     }
 
     /// Writes a run object (input/output/tree manifest) into the appropriate run store, sealing
@@ -1969,6 +1982,13 @@ impl Engine {
         let Some(scope) = crate::private_io::current() else { return self.with_journal(|j| j.needed_objects(since_ms)) };
         let live = self.with_journal(|j| j.live_runs(&scope.project_id, since_ms))?;
         crate::project_objects::on(&scope, |project| crate::project_objects::needed(project, since_ms, &live))
+    }
+    /// `project_objects::forget`, of the project in use. Whether anything is kept for a run that's unfinished or being sent.
+    /// Caller MUST hold `self.hold_objects()`, so no run comes to use one between the looks.
+    pub(crate) fn forget_objects(&self, scope: &api::machine::LocalPrivateStorage, since_ms: i64, gone: &[String]) -> io::Result<bool> {
+        let live = self.with_journal(|j| j.unfinished_project_runs(&scope.project_id))?;
+        let used = crate::project_objects::on(scope, |project| crate::project_objects::forget(project, since_ms, gone, &live))?;
+        Ok(used || !live.is_empty())
     }
     /// See `Journal::object_releasable`.
     pub(crate) fn object_releasable(&self, sha256: &str, before_ms: i64) -> io::Result<bool> {
@@ -2336,7 +2356,7 @@ impl Engine {
     pub(crate) fn needs(&self, id: &str, account: crate::journal::Account) -> io::Result<()> {
         let key = self.run_key(id);
         if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
-            if !live.record.state.terminal() && live.record.needs.is_none() {
+            if !live.record.state.terminal() && (live.record.needs.is_none() || account.unagreed) {
                 live.record.needs = Some(account);
             }
             Ok(())
@@ -2651,11 +2671,26 @@ impl Engine {
         !self.owns_key(&self.run_key(id)) && self.going(id).is_ok_and(preparing)
     }
 
-    /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
-    /// with the access that stayed off this machine's disk.
+    /// A preparing run waits, `needs_access`, for its sender to send it again with its access: a restart interrupted it and the access
+    /// stayed off this machine's disk, or it lacks a model and came with none. Whoever sees that may send it again at once, so it's let go
+    /// of in the same step: what prepares it then is another's, its stop included. One canceled before stays canceled.
     pub(crate) fn park(&self, id: &str) -> io::Result<()> {
-        self.with_journal(|j| j.park(id))?;
-        self.end_observation(id);
+        let key = self.run_key(id);
+        let flush = crate::private_journal::unit(true, || {
+            let mut preparations = self.preparations.lock().unwrap();
+            let (mut owned, mut progress) = (self.owned.lock(), self.progress.lock());
+            let (_, flush) = self.with_journal_deferred(|j| j.park(id))?;
+            preparations.remove(&key);
+            owned.remove(&key);
+            progress.remove(&key);
+            Ok(flush)
+        })?;
+        // Whoever sent it may have it by now, so there's no way back.
+        if let Err(error) = flush.wait() {
+            tracing::warn!("that a run waits for its access isn't on the disk yet: {}", crate::private_io::kind(&error));
+        }
+        crate::held_models::changed();
+        self.let_go_of(&key);
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 import type { ChatUi } from "../chat"
 import type { Pasted } from "../pasted"
 import { same } from "../words"
-import type { Agreed, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -31,7 +31,10 @@ export interface GlimpseFrame {
 /** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
   readonly characterLook?: string
+  readonly videoShot?: string
   readonly videoSpan?: string
+  /** The shots the person was told it makes. */
+  readonly videoMakes?: string[]
   readonly pickup?: Pickup
   readonly take?: string
   readonly on?: string
@@ -67,6 +70,7 @@ export interface OptimisticTake {
   readonly id: string
   readonly ackSeq: MutationSeq | null
   readonly characterLook?: string
+  readonly createdAt?: number
 }
 
 /** In-flight/draft write payload carried inside `writing` (and preserved across concurrent `creating`/`renaming`). */
@@ -191,6 +195,8 @@ export interface NodeUiState {
   readonly queued?: boolean
   readonly noRoom?: NoRoom
   readonly noMachine?: NoMachine
+  /** It waits for the person's word before it downloads anything to this computer. */
+  readonly asks?: Asks
   readonly rewriting?: boolean
   /** What it downloads before it begins, and from where. */
   readonly fetching?: string
@@ -201,8 +207,21 @@ export interface NodeUiState {
   readonly characterPreview?: string
   readonly characterSheet?: "body" | "face"
   readonly seek?: { readonly at: number; readonly ask: number }
-  /** The expanded timeline is a local view of this node, never an authored edit. */
-  readonly timelineOpen?: boolean
+  /** Active Focus tab for generative video nodes (`cl-1847`: defaults to `"video"`). */
+  readonly focusTab?: "video" | "chat"
+  /** It was a new, empty H3 box as Focus opened it: its timeline shows, empty. */
+  readonly newTimeline?: boolean
+  /** Subtle live status pills rendered on the inactive Video/Chat Focus tab. */
+  readonly tabBadge?: {
+    readonly video?: "working" | "updated"
+    readonly chat?: "working" | "updated" | "asks"
+  }
+  /** Preserved composer handoff between the empty-timeline quick-prompt bar and the `Chat` tab. */
+  readonly directorDraft?: string
+  /** Tracked pasted ranges for `directorDraft`. */
+  readonly directorDraftPasted?: Pasted
+  /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
+  readonly focusedShotId?: string
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number
@@ -213,8 +232,6 @@ export interface NodeUiState {
   readonly saying?: string
   /** What a chat asks again after a yes, by its call: it would come to something else by now, and nothing was done. */
   readonly asksAgain?: string
-  readonly continuing?: Pickup
-  readonly continuingFps?: number
   readonly waiting?: Also
   readonly slowOpen?: boolean
   readonly newOpen?: boolean
@@ -230,8 +247,6 @@ export interface NodeUiState {
   readonly attachedHostId?: NodeId
   readonly attachedTo?: string
   readonly collapsed?: boolean
-  /** The number a draft had, by the take it was sent as, until Calcifer says that one's own. */
-  readonly takeSlots?: Readonly<Record<string, number>>
 }
 
 /** Single canonical per-node state record stored in `CanvasStore`'s `Map<NodeId, NodeRecord>`. */

@@ -12,6 +12,30 @@ pub(crate) fn mint_key(prefix: &str) -> String {
     format!("{prefix}-{}", hex::encode(bytes))
 }
 
+/// Whether text begins with a byte order mark, as all does that Windows PowerShell 5.1 writes with `>` or `Out-File`. What another program
+/// printed has gone through the console's code page there: an accent, a dash or an emoji is another character by then (cl-1849).
+pub(crate) fn marked(bytes: &[u8]) -> bool {
+    [&[0xff, 0xfe][..], &[0xfe, 0xff], &[0xef, 0xbb, 0xbf]].iter().any(|mark| bytes.starts_with(mark))
+}
+
+/// A file's text: UTF-8, or UTF-16 with its mark, as Windows PowerShell 5.1 writes it.
+pub(crate) fn read_text(from: &mut impl io::Read) -> io::Result<String> {
+    let mut bytes = vec![];
+    from.read_to_end(&mut bytes)?;
+    let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "the file is neither UTF-8 nor UTF-16 text");
+    let wide = |of: fn([u8; 2]) -> u16, bytes: &[u8]| {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|pair| of(*pair)).collect();
+        rest.is_empty().then(|| String::from_utf16(&units).ok()).flatten().ok_or_else(unreadable)
+    };
+    match bytes.as_slice() {
+        [0xff, 0xfe, text @ ..] => wide(u16::from_le_bytes, text),
+        [0xfe, 0xff, text @ ..] => wide(u16::from_be_bytes, text),
+        [0xef, 0xbb, 0xbf, text @ ..] => String::from_utf8(text.to_vec()).map_err(|_| unreadable()),
+        _ => String::from_utf8(bytes).map_err(|_| unreadable()),
+    }
+}
+
 /// Current Unix timestamp in milliseconds as `i64`.
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -182,6 +206,21 @@ fn signal_error(e: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_reads_the_same_however_windows_wrote_it() {
+        let said = "note:\r\n  text: A café by the sea — 🌊\r\n";
+        let wide = |mark: [u8; 2], of: fn(u16) -> [u8; 2]| mark.into_iter().chain(said.encode_utf16().flat_map(of)).collect::<Vec<u8>>();
+        let marked = [&[0xef, 0xbb, 0xbf], said.as_bytes()].concat();
+        for bytes in [said.as_bytes().to_vec(), marked, wide([0xff, 0xfe], u16::to_le_bytes), wide([0xfe, 0xff], u16::to_be_bytes)] {
+            assert_eq!(read_text(&mut bytes.as_slice()).unwrap(), said);
+            assert_eq!(super::marked(&bytes), bytes != said.as_bytes());
+        }
+        assert_eq!(read_text(&mut &b""[..]).unwrap(), "");
+        for broken in [&b"caf\xe9"[..], b"\xff\xfea", b"\xff\xfe\x00\xd8"] {
+            assert_eq!(read_text(&mut &broken[..]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
 
     #[test]
     fn parse_since_supports_all_units_and_compounds() {

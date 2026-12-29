@@ -5,13 +5,15 @@
 //! eliminating intermediate CRF 8 H.264 encode/decode round-trips and redundant source decodes.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
 use strassen::prelude::AuthorResult;
 use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig, mp4_writer_bytes};
 use strassen_media::tiling::Rgb8FrameChunk;
 use strassen_media::video_composite::{
-    StreamingCompositeConfig, StreamingVideoCompositor, VideoCompositeConfig, VideoCompositeReport,
+    DitActiveSpacetimeMask, StreamingCompositeConfig, StreamingVideoCompositor,
+    VideoCompositeConfig, VideoCompositeReport,
 };
 
 use super::{H3_FPS, invalid_op};
@@ -105,15 +107,29 @@ pub(super) struct H3CompositeSink<'a> {
     gen_dims: (u32, u32),
     writer_cfg: Mp4StreamWriterConfig,
     audio: Option<(&'a [f32], &'a [f32])>,
+    dit_mask: Option<Arc<DitActiveSpacetimeMask>>,
+    partial_decode: bool,
     state: H3CompositeSinkState,
 }
 
 impl<'a> H3CompositeSink<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn start(
         source: &Path,
         mode: VideoCompositeMode,
         writer_cfg: &Mp4StreamWriterConfig,
         audio: Option<(&'a [f32], &'a [f32])>,
+    ) -> AuthorResult<Self> {
+        Self::start_with_dit_mask(source, mode, writer_cfg, audio, None, false)
+    }
+
+    pub(super) fn start_with_dit_mask(
+        source: &Path,
+        mode: VideoCompositeMode,
+        writer_cfg: &Mp4StreamWriterConfig,
+        audio: Option<(&'a [f32], &'a [f32])>,
+        dit_mask: Option<Arc<DitActiveSpacetimeMask>>,
+        partial_decode: bool,
     ) -> AuthorResult<Self> {
         let bypass_out_path = writer_cfg.output_path.clone();
         let composited_out_path = bypass_out_path.with_file_name("minimax-h3-composited.mp4");
@@ -126,6 +142,8 @@ impl<'a> H3CompositeSink<'a> {
             gen_dims,
             writer_cfg,
             audio,
+            dit_mask.clone(),
+            partial_decode,
         )?;
         Ok(Self {
             source: source.to_path_buf(),
@@ -135,10 +153,13 @@ impl<'a> H3CompositeSink<'a> {
             gen_dims,
             writer_cfg: writer_cfg.clone(),
             audio,
+            dit_mask,
+            partial_decode,
             state,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_state(
         source: &Path,
         composited_out_path: &Path,
@@ -147,6 +168,8 @@ impl<'a> H3CompositeSink<'a> {
         gen_dims: (u32, u32),
         writer_cfg: &Mp4StreamWriterConfig,
         audio: Option<(&[f32], &[f32])>,
+        dit_mask: Option<Arc<DitActiveSpacetimeMask>>,
+        partial_decode: bool,
     ) -> AuthorResult<H3CompositeSinkState> {
         let how = match mode {
             VideoCompositeMode::Auto => VideoCompositeConfig::auto(),
@@ -162,7 +185,12 @@ impl<'a> H3CompositeSink<'a> {
             auto_source_alignment: true,
             writer_template: writer_cfg.clone(),
         };
-        match StreamingVideoCompositor::start(streaming_cfg, audio) {
+        match StreamingVideoCompositor::start_with_dit_mask(
+            streaming_cfg,
+            audio,
+            dit_mask,
+            partial_decode,
+        ) {
             Ok(compositor) => Ok(H3CompositeSinkState::Streaming(compositor)),
             Err(err) => {
                 // If the source video failed to probe/open (e.g. corrupt input), fall back cleanly
@@ -179,6 +207,15 @@ impl<'a> H3CompositeSink<'a> {
         }
     }
 
+    /// Returns `true` when overlapped compositing is actively running (not pre-bypassed and not
+    /// degraded to direct fallback), so partial (chunk-skipped / ROI-cropped) VAE decode is safe.
+    pub(super) fn will_composite_overlapped(&self) -> bool {
+        matches!(
+            &self.state,
+            H3CompositeSinkState::Streaming(compositor) if compositor.will_composite_overlapped()
+        )
+    }
+
     /// Tear down the current streaming compositor / ffmpeg child and restart fresh on a tiled VAE
     /// OOM retry so partial frames from the aborted attempt are never duplicated.
     pub(super) fn reset_for_retry(&mut self) -> AuthorResult<()> {
@@ -191,6 +228,8 @@ impl<'a> H3CompositeSink<'a> {
             self.gen_dims,
             &self.writer_cfg,
             self.audio,
+            self.dit_mask.clone(),
+            self.partial_decode,
         )?;
         Ok(())
     }
@@ -245,9 +284,21 @@ impl<'a> H3CompositeSink<'a> {
                 ))
             }
             H3CompositeSinkState::Streaming(compositor) => {
+                let expect_bypass_file = !compositor.is_partial_decode_overlapped();
                 let out = compositor
-                    .finish_verified(expected_frames)
-                    .map_err(|e| invalid_op("StreamingVideoCompositor::finish_verified", e))?;
+                    .finish()
+                    .map_err(|e| invalid_op("StreamingVideoCompositor::finish", e))?;
+                if (!out.report.bypassed || expect_bypass_file)
+                    && (expected_frames == 0 || out.frames_written != expected_frames)
+                {
+                    return Err(invalid_op(
+                        "StreamingVideoCompositor::finish_verified",
+                        format!(
+                            "incomplete streaming video composite: wrote {}/{expected_frames} frames",
+                            out.frames_written
+                        ),
+                    ));
+                }
                 if let Some(err) = out.source_error {
                     return Ok(format_source_fallback_result(
                         out.output_path,

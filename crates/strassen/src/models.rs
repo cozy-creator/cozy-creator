@@ -20,7 +20,7 @@ pub struct DenoiseGeometry {
     /// Extra concatenated reference image tokens (multi-image edit).
     pub reference_tokens: u32,
     /// The fewest and the most tokens one step can have, where the model says so. Then nothing is worked out from the
-    /// sizes above.
+    /// sizes above, and of the fewest it only reads `reference_tokens`.
     #[serde(default)]
     pub sequence_tokens: Option<(u32, u32)>,
     /// Whether some of its steps come late enough for Sol, if its attention has that.
@@ -38,12 +38,23 @@ pub struct DenoiseGeometry {
 }
 
 /// What a step of a model that states its tokens needs at least on one GPU beside its weights, the run's own tensors
-/// included. It's MiniMax H3's step in 8 groups of heads, by the planner and the sessions' logs: from 130,000 tokens on Sol's
-/// tables for pairs of blocks count, which grow with the square of the tokens. Its `tables` of modulation cost their size twice,
-/// as smaller things no longer fit beside them. H3's `a_step_fits_wherever_admission_lets_it_in` compares it with the planner.
-pub const fn least_step_bytes(tokens: u64, width: u64, tables: u64) -> u64 {
-    let (for_six, beside) = if tokens <= 130_000 { (41, 262 << 20) } else { (44, 0) };
-    (tokens.saturating_mul(width).saturating_mul(for_six) / 6).saturating_add(beside + 2 * tables)
+/// included: `made` tokens of its own, and `read` ones of a clip or a picture. It's MiniMax H3's step in 8 groups of heads with
+/// values that wait in RAM ([`crate::exec::waiting`]), by the planner and the sessions' logs. Its `tables` of modulation cost
+/// their size twice, as smaller things no longer fit beside them. H3's `a_step_fits_wherever_admission_lets_it_in` compares it
+/// with the planner.
+pub const fn least_step_bytes(made: u64, read: u64, width: u64, tables: u64) -> u64 {
+    let rows = made.saturating_mul(39).saturating_add(read.saturating_mul(22));
+    (rows.saturating_mul(width) / 6).saturating_add((230 << 20) + 2 * tables)
+}
+
+/// The same with the attention whole, which it stays in a format that [`crate::exec::heads`] doesn't take apart, by the planner:
+/// 54 bytes for each token and third of the width, the clip's rows, and two bytes and a bit for each pair of Sol's blocks of 64
+/// and each head. H3's `a_step_whose_attention_stays_whole_fits_where_admission_lets_it_in` compares it.
+pub const fn whole_step_bytes(made: u64, read: u64, width: u64, tables: u64) -> u64 {
+    let rows = made.saturating_add(read);
+    let thirds = rows.saturating_mul(54).saturating_add(read.saturating_mul(6));
+    let pairs = rows.saturating_mul(rows) / 4096 * 119;
+    (thirds.saturating_mul(width) / 3).saturating_add(pairs).saturating_add((520 << 20) + 2 * tables)
 }
 
 impl DenoiseGeometry {

@@ -88,15 +88,15 @@ impl WarmSessionKeySpec {
                     .then_some(primary)
             })
             .or_else(|| weights.checkpoint("vae"));
-        let mut spec = Self::new().with_primary_sha(primary.id().sha256.clone());
+        let mut spec = Self::new().with_primary_sha(primary.base_sha256());
         if let Some(v) = vae {
-            spec = spec.with_vae_tag(v.id().sha256.clone());
+            spec = spec.with_vae_tag(v.base_sha256());
         }
         if let Some(te) = weights
             .checkpoint("text_encoder")
             .or_else(|| weights.checkpoint_by_leaf("text_encoder"))
         {
-            spec = spec.with_flag("text_encoder", te.id().sha256.clone());
+            spec = spec.with_flag("text_encoder", te.base_sha256());
         }
         Some(spec)
     }
@@ -334,12 +334,12 @@ impl EntrypointSlotMount {
     pub(crate) fn source(&self, weights: &WeightSlots) -> Result<Option<String>> {
         Ok(match &self.kind {
             SlotMountKind::CheckpointComponent { .. } => resolve_checkpoint_component_slot(weights, self)?
-                .map(|(ck, component)| format!("{}:{component}", ck.id().sha256)),
+                .map(|(ck, component)| format!("{}:{component}", ck.base_sha256())),
             SlotMountKind::NativeTextEncoder { .. } => self
                 .bound_checkpoint(weights)
                 .or_else(|| weights.checkpoints().map(|(_, ck)| ck).find(|ck| ck.header().component("text_encoder").is_some()))
-                .map(|ck| ck.id().sha256.clone()),
-            SlotMountKind::Custom { .. } | SlotMountKind::NativeLlm => self.bound_checkpoint(weights).map(|ck| ck.id().sha256.clone()),
+                .map(|ck| ck.base_sha256().to_owned()),
+            SlotMountKind::Custom { .. } | SlotMountKind::NativeLlm => self.bound_checkpoint(weights).map(|ck| ck.base_sha256().to_owned()),
         })
     }
 }
@@ -453,7 +453,7 @@ impl EntrypointMountPlan {
         let mut first_sha: Option<String> = None;
         for slot in &self.slots {
             if let Ok(Some((ck, comp_name))) = resolve_checkpoint_component_slot(weights, slot) {
-                let sha = ck.id().sha256.clone();
+                let sha = ck.base_sha256().to_owned();
                 if first_sha.is_none() {
                     first_sha = Some(sha.clone());
                 }

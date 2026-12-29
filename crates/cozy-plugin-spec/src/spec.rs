@@ -151,6 +151,10 @@ pub struct EntrypointCapabilities {
     pub step_yieldable: bool,
     /// Native accelerator backends enabled for this model/entrypoint.
     pub backends: &'static [AcceleratorBackend],
+    /// Minimum activation + workspace VRAM overhead (MiB) above GPU-resident weights (`0`: use
+    /// Engine's default floor). Set by small-weight / high-resolution models whose activation
+    /// working set exceeds the generic 512 MiB floor (e.g. `_/birefnet` at `1024×1024`).
+    pub min_activation_vram_mib: u32,
 }
 
 impl Default for EntrypointCapabilities {
@@ -167,6 +171,7 @@ impl EntrypointCapabilities {
         supports_host_ram_demotion: true,
         step_yieldable: false,
         backends: BACKENDS_CUDA,
+        min_activation_vram_mib: 0,
     };
 
     /// Default capabilities for non-VMM utility/vision models (`birefnet`,
@@ -209,6 +214,11 @@ impl EntrypointCapabilities {
         self
     }
 
+    pub const fn with_min_activation_vram_mib(mut self, mib: u32) -> Self {
+        self.min_activation_vram_mib = mib;
+        self
+    }
+
     #[inline]
     pub const fn is_multiplexed(self) -> bool {
         matches!(self.concurrency, ConcurrencyMode::Multiplexed)
@@ -240,6 +250,12 @@ impl EntrypointCapabilities {
             .map(|b| Value::String(b.as_str().to_owned()))
             .collect();
         obj.insert("backends".into(), Value::Array(backends));
+        if self.min_activation_vram_mib > 0 {
+            obj.insert(
+                "min_activation_vram_mib".into(),
+                Value::from(self.min_activation_vram_mib),
+            );
+        }
         Value::Object(obj)
     }
 
@@ -276,6 +292,13 @@ impl EntrypointCapabilities {
             }
             base.backends = canonical_backends_slice(cuda, metal, cpu);
         }
+        if let Some(mib) = obj
+            .get("min_activation_vram_mib")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            base.min_activation_vram_mib = mib;
+        }
         Some(base)
     }
 }
@@ -288,6 +311,7 @@ pub struct EntrypointCapabilityOverrides {
     pub supports_host_ram_demotion: Option<bool>,
     pub step_yieldable: Option<bool>,
     pub backends: Option<&'static [AcceleratorBackend]>,
+    pub min_activation_vram_mib: Option<u32>,
 }
 
 impl EntrypointCapabilityOverrides {
@@ -297,6 +321,7 @@ impl EntrypointCapabilityOverrides {
         supports_host_ram_demotion: None,
         step_yieldable: None,
         backends: None,
+        min_activation_vram_mib: None,
     };
 
     pub const fn apply_to(self, mut base: EntrypointCapabilities) -> EntrypointCapabilities {
@@ -314,6 +339,9 @@ impl EntrypointCapabilityOverrides {
         }
         if let Some(v) = self.backends {
             base.backends = v;
+        }
+        if let Some(v) = self.min_activation_vram_mib {
+            base.min_activation_vram_mib = v;
         }
         base
     }
@@ -1332,6 +1360,12 @@ impl EntrypointSpec {
     /// Override native accelerator backends supported by this entrypoint.
     pub const fn with_backends(mut self, backends: &'static [AcceleratorBackend]) -> Self {
         self.capabilities.backends = Some(backends);
+        self
+    }
+
+    /// Override minimum activation + workspace VRAM overhead (MiB) above GPU weights.
+    pub const fn with_min_activation_vram_mib(mut self, mib: u32) -> Self {
+        self.capabilities.min_activation_vram_mib = Some(mib);
         self
     }
 }

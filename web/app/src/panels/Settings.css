@@ -24,3 +24,61 @@
   min-width: 7em;
   color: var(--mute);
 }
+/* A project's leftover files (cl-1841). */
+.leftovers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+}
+.leftover.large {
+  grid-column: 1 / -1;
+}
+.leftover-look {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: none;
+}
+.leftover.large .leftover-look {
+  aspect-ratio: auto;
+}
+.leftover-look img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.leftover.large .leftover-look img {
+  height: auto;
+  object-fit: contain;
+}
+.leftover-play {
+  position: relative;
+  aspect-ratio: 16 / 9;
+}
+.leftover-play.audio {
+  aspect-ratio: 6;
+}
+.leftover-play :is(video, audio) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.leftover {
+  min-width: 0;
+}
+.leftover-said {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}

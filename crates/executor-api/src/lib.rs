@@ -629,6 +629,9 @@ pub struct Invoke {
     /// opens from the store itself.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, String>,
+    /// How strongly those of them that are LoRAs are applied, where the request says it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strengths: BTreeMap<String, f64>,
     /// Each on-demand model parameter that bound no checkpoint, and what reading it fails with:
     /// a code, and one line naming the slot, its model and why (xs-186).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -772,6 +775,9 @@ pub struct ResidentModel {
     /// nobody can say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vram_bytes: Option<u64>,
+    /// The loaded session it runs in, alike for all that share one, such as a model with and without a LoRA: what it holds is there once.
+    /// It holds within one report. 0: not told.
+    pub session: u64,
 }
 
 /// Evict all in-memory transient caches associated with an encrypted/private project
@@ -791,6 +797,8 @@ pub struct View {
     pub header: String,
     /// The objects it cites that no store holds (its graph), base64.
     pub own: Vec<String>,
+    /// The checkpoint it was composed from (`sha256:<hex>`), as Engine knows it.
+    pub base: String,
 }
 
 /// One model's construction: where its weights are and how to fill them. A weightless binding

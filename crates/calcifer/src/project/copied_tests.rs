@@ -18,7 +18,16 @@ pub(super) fn computer(at: &FsPath) -> Arc<Api> {
 }
 
 pub(super) async fn off(api: &Arc<Api>) {
-    assert!(api.machines.local_stopped_if(api.machines.local.host_generation()).await);
+    // Its machine may start or stop by itself between the question which one it is and the stop's turn: then it's asked again.
+    loop {
+        let start = api.machines.local.start.lock().unwrap().clone();
+        if let Some(start) = start {
+            let _ = start.await;
+        }
+        if api.machines.local_stopped_if(api.machines.local.host_generation()).await {
+            break;
+        }
+    }
     api.machines.close();
     api.calcifer.close();
 }
@@ -33,7 +42,7 @@ pub(super) fn project(at: &FsPath, id: &str) -> PathBuf {
     at
 }
 
-fn copy(from: &FsPath, to: &FsPath) -> PathBuf {
+pub(super) fn copy(from: &FsPath, to: &FsPath) -> PathBuf {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
     // Held open, or closing the database elsewhere empties its log under `cp`.
     let open = db::open(&from.join(db::DB)).unwrap();
@@ -445,7 +454,7 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     let placed = crate::placement::verify_project_machine(&api.calcifer.store, &open.id, &root, "local").unwrap();
     let sending = run(&going);
     std::fs::rename(&root, &away).unwrap();
-    let sent = api.calcifer.deliver(&sending, "local", &link, &placed, vec![]).await;
+    let sent = api.calcifer.deliver(&sending, "local", &link, &placed, vec![], None).await;
     std::fs::rename(&away, &root).unwrap();
     assert!(matches!(&sent, Err(crate::Stop::Waiting(_))), "{:?}", sent.err());
 
@@ -776,7 +785,7 @@ async fn a_file_that_nobody_claims_is_not_fetched_again() {
             assert_eq!(kept(&at).len(), usize::from(when == "listed"));
             if deleted {
                 folder.update_lock(|lock| drop(lock.bury("shot"))).unwrap();
-                purge::purge(&folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+                purge::purge(&folder, now_ms() + purge::window_ms() + 1).unwrap();
             } else {
                 folder.update_walk(|walk| {
                     walk.walk.runs.remove(&number);
@@ -1592,6 +1601,9 @@ async fn saved_once(encrypted: bool) {
     until(|| store().outputs_to_export(id.as_str()).unwrap().is_empty() && !api.calcifer.exporting(&id)).await;
     drop(api.projects.store(&api, &open.id).await.unwrap());
     assert_eq!((kept(&now), landed.load(std::sync::atomic::Ordering::Relaxed)), (vec![said.to_owned()], 1));
+    // Its record names the file in the project's folder; of an encrypted project, none (cl-1849).
+    let named = store().record(&store().run(id.as_str()).unwrap().unwrap()).unwrap().output[0].file.clone();
+    assert_eq!(named.map(|file| std::fs::read_to_string(now.join(file)).unwrap()), (!encrypted).then(|| said.to_owned()));
     crate::lock(&crate::outputs::LISTED).retain(|(run, _)| *run != id);
     drop(open);
     if let Some(vault) = &vault {

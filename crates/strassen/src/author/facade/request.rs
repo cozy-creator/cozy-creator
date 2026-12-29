@@ -784,6 +784,16 @@ impl<'r> Request<'r> {
         host.most_beside(&Ops::record_multi_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?)
     }
 
+    /// Whether one run of `f` has room on the card beside the tensors there are, if need be with its weights coming block by block
+    /// and its attention in groups of heads. For a model that can compute the same in two ways, one of which needs less memory.
+    pub fn fits<F>(&mut self, inputs: &[(&str, TensorDesc)], f: F) -> AuthorResult<bool>
+    where
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Vec<Value<'g>>>,
+    {
+        let host = self.host.borrow();
+        host.fits(&Ops::record_multi_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?)
+    }
+
     /// Create a request-scoped KV cache (on the card and in pinned host RAM) backed by Strassen's
     /// `DeviceTensorStore` and `varena::PinnedHostBudget` (`cr-577`).
     ///

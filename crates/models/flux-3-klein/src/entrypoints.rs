@@ -750,12 +750,28 @@ async fn run_klein_entrypoint<'r>(
                 (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached),
                 latent_blend.clone(),
             );
+            // As one batch where that fits, if need be in groups of heads. One pass after the other needs about half the memory (cr-733).
+            let together = *neg_seq == pos_seq && {
+                let bf16 = |shape: [usize; 2]| TensorDesc::contiguous(shape, DType::Bf16);
+                let mut inputs = vec![("latent", bf16([img_tokens, cfg.in_channels])), ("t_sin", bf16([1, cfg.timestep_channels]))];
+                let (pos, neg) = (&pos_branch.0, &neg_branch.0);
+                inputs.extend([("txt", &pos.0), ("mod_txt", &pos.1), ("cos", &pos.2), ("sin", &pos.3), ("neg", &neg.0), ("mod_neg", &neg.1)].map(|(name, tensor)| (name, tensor.desc().clone())));
+                if let Some((refs, mod_refs)) = &pos.4 {
+                    inputs.extend([("refs", refs.desc().clone()), ("mod_refs", mod_refs.desc().clone())]);
+                }
+                req.fits(&inputs, |ops, v| {
+                    let refs = (v.len() > 8).then(|| (v[8], v[9]));
+                    let branches = Branches { cond: (v[2], v[3], v[4], v[5], refs), uncond: (v[6], v[7], v[4], v[5], refs) };
+                    let preds = flux3_klein_cached_step_pair(ops, &cfg, v[0], v[1], branches, true, &attention)?;
+                    Ok([Some(preds.cond), preds.uncond].into_iter().flatten().collect())
+                })?
+            };
             let guided =
                 Guided::new(pos_branch, neg_branch, Guidance::Cfg { scale: layout.guidance_scale });
             req.sample_resumable(init_f32, start_step, &sampler, &guided, |ops, x_f32, st, br| {
                 let preds = flux3_klein_cached_step_pair(
                     ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?,
-                    Branches { cond: br.cond.0, uncond: br.uncond.0 }, &attention,
+                    Branches { cond: br.cond.0, uncond: br.uncond.0 }, together, &attention,
                 )?;
                 apply_flow_outpaint_preds(ops, preds, x_f32, st, br.cond.1)
             })

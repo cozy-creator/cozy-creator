@@ -29,6 +29,11 @@ use serde::{Deserialize, Serialize};
 use crate::place::{Lies, Pixels, Sums, place_of};
 use crate::{MediaError, Result};
 
+/// [`Kept::skipped`] where the model did nearly nothing of what was asked.
+pub const NEXT_TO_NOTHING: &str = "the model changed next to nothing";
+/// The whole moved by less, which hardly anybody sees side by side. The unchanged pictures of cr-771 had moved by 1 to 2.
+const NOTHING_DELTA_E: f32 = 2.3;
+
 /// Maximum relative aspect-ratio difference before framing counts as changed (`keep.py::RATIO_TOLERANCE`).
 pub const KEEP_RATIO_TOLERANCE: f64 = 0.04;
 /// An original that's enlarged more than this many times is softer than what a model paints beside it ([`with_finer_detail`]).
@@ -484,7 +489,8 @@ fn compute_keep_plan(
     let core_pad = total_reach * 0.25;
     if outpaint_mask.is_none() {
         if whole > cfg.even_delta_e || (particular.iter().filter(|p| **p).count() as f64 / valid_count as f64) < cfg.in_particular {
-            return left_alone("nothing changed but the whole picture evenly");
+            let idle = whole < NOTHING_DELTA_E && handed_back(&source, output, height, width, even)?;
+            return left_alone(if idle { NEXT_TO_NOTHING } else { "nothing changed but the whole picture evenly" });
         }
         // An edit ends where it ends, a new light fades over the picture. Looked at from beyond the blur on.
         let Some(particular) = without_gaps(&particular, 2.0 * total_reach, sh, sw) else { return left_alone("the edit changed most of the picture") };
@@ -2142,6 +2148,40 @@ fn brightness(rgb: &[f32]) -> Vec<f64> {
     (0..n).into_par_iter().map(|i| f64::from(rgb_pixel_to_lab([rgb[i], rgb[n + i], rgb[2 * n + i]])[0])).collect()
 }
 
+/// Whether a model gave the picture `own` back as `made` (`[3, h, w]` sRGB, at full size) but for the even change `line`: no place has another colour, be
+/// it as small as an earring or broad and faint, and quiet places have as much fine detail as before. Sharper, softer, more grain or less would show there.
+fn handed_back(own: &[f32], made: &[f32], h: usize, w: usize, line: [[f32; 2]; 3]) -> Result<bool> {
+    const PATCH: usize = 16;
+    if h.min(w) < PATCH {
+        return Ok(false);
+    }
+    // How far the mean colour of squares so wide may be off. The unchanged pictures of cr-771 reach 14, 6 and 4: such noise averages out.
+    for (side, most) in [(4, OWN_COLOUR_DELTA_E), (h.max(w) / 32, 7.0), (h.max(w) / 16, 5.0)] {
+        let side = side.clamp(1, h.min(w));
+        let mean = |v: &[f32], y: usize, x: usize| {
+            let sum = |c: usize| (0..side * side).map(|i| v[(c * h + y * side + i / side) * w + x * side + i % side]).sum::<f32>();
+            rgb_pixel_to_lab([sum(0), sum(1), sum(2)].map(|sum| sum / (side * side) as f32))
+        };
+        let same = |y: usize, x: usize| apart(mean(made, y, x), with_even(line, mean(own, y, x), KEEP_EVEN_DELTA_E)) <= most;
+        if !(0..h / side).into_par_iter().all(|y| (0..w / side).all(|x| same(y, x))) {
+            return Ok(false);
+        }
+    }
+    let detail = |v: &[f32]| -> Result<Vec<f32>> {
+        let light: Vec<f32> = (0..h * w).map(|i| 0.299 * v[i] + 0.587 * v[h * w + i] + 0.114 * v[2 * h * w + i]).collect();
+        let blurred = gaussian_blur_chw(&light, 1, h, w, 1.5)?;
+        let of = |y: usize, x: usize| (0..PATCH * PATCH).map(|i| (y * PATCH + i / PATCH) * w + x * PATCH + i % PATCH).map(|i| (light[i] - blurred[i]).powi(2)).sum::<f32>();
+        Ok((0..h / PATCH).flat_map(|y| (0..w / PATCH).map(move |x| (y, x))).map(|(y, x)| of(y, x).sqrt() / PATCH as f32).collect())
+    };
+    let (before, after) = (detail(own)?, detail(made)?);
+    let mut quiet: Vec<usize> = (0..before.len()).collect();
+    quiet.sort_unstable_by(|a, b| before[*a].total_cmp(&before[*b]));
+    quiet.truncate((before.len() * 3 / 10).max(1));
+    // Half a step of 8 bits is no detail.
+    let middle = |v: &[f32]| { let mut v: Vec<f32> = quiet.iter().map(|&at| v[at]).collect(); let at = v.len() / 2; v.select_nth_unstable_by(at, f32::total_cmp).1.max(0.5 / 255.0) };
+    Ok((0.6..1.4).contains(&(middle(&after) / middle(&before))))
+}
+
 /// Where light and dark lie differently in two pictures (`[3, h, w]` sRGB), whatever light or colour each is in. Where neither has any structure, a
 /// wall or a sky, nothing differs.
 fn structure_differs(a: &[f32], b: &[f32], h: usize, w: usize) -> Vec<bool> {
@@ -2693,6 +2733,30 @@ mod tests {
         let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
         assert!(kept.skipped.is_none(), "{kept:?}");
         assert_eq!(out[..3], original.pixels[..3]);
+    }
+
+    /// A picture handed back as it was is told from a slight wish, an earring, and one that's sharper, softer or has more grain (cr-771).
+    #[test]
+    fn a_picture_handed_back_as_it_was_says_so() {
+        let (w, h) = (512usize, 384usize);
+        // Fine paper over the scene, so that there's detail to lose, and other paper for a repainted one.
+        let paper = |v: u8, i: usize, seed: usize, by: f32| (f32::from(v).clamp(20.0, 235.0) + by * (((i / 3 * 7919 + seed) % 101) as f32 / 50.0 - 1.0)).round() as u8;
+        let plain = seen(w, h, 100.0, 100.0, 1.0);
+        let on_paper = |seed: usize, by: f32| plain.iter().enumerate().map(|(i, v)| paper(*v, i, seed, by)).collect::<Vec<u8>>();
+        let scene = on_paper(0, 6.0);
+        let original = SourceImage::rgb8(w, h, scene.clone()).unwrap();
+        let brighter = |by: u8| scene.iter().map(|v| v + by).collect::<Vec<u8>>();
+        let mut earring = scene.clone();
+        for i in (0..w * h).filter(|i| (250..255).contains(&(i % w)) && (200..205).contains(&(i / w))) { earring[i * 3..i * 3 + 3].copy_from_slice(&[250, 20, 20]); }
+        // A fifth of the picture's width, off by 12: no single spot counts by itself.
+        let mut bluer = scene.clone();
+        for i in (0..w * h).filter(|i| (200..302).contains(&(i % w)) && (150..252).contains(&(i / w))) { bluer[i * 3 + 2] = bluer[i * 3 + 2].saturating_add(24); }
+        let cases = [("a bluer patch", bluer, false), ("the same", scene.clone(), true), ("repainted", on_paper(37, 6.0), true), ("a trace brighter", brighter(2), true), ("slightly brighter", brighter(10), false), ("an earring", earring, false), ("softer", on_paper(0, 1.0), false), ("more grain", on_paper(37, 12.0), false)];
+        for (what, result, idle) in cases {
+            let (out, kept) = snapback_localized_edit_rgb8(&original, &result, w, h).unwrap();
+            assert_eq!(kept.skipped.as_deref() == Some(NEXT_TO_NOTHING), idle, "{what}: {kept:?}");
+            assert!(out == result || kept.skipped.is_none());
+        }
     }
 
     /// Black and white, and a low sun in a corner: wishes for the whole picture, though something in particular looks changed after them. No part of the

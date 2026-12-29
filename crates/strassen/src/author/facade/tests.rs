@@ -25,6 +25,22 @@ mod step_sync_tests {
         AuthorSession::new(engine, spec)
     }
 
+    /// H3's retake of 2 s (44,869 tokens) on a card with 32 GB: whole while there's room, in 8 parts with 5.5 GiB free (cr-800).
+    #[test]
+    fn a_step_goes_in_parts_by_what_is_free() {
+        let mut session = test_session();
+        let mut spec = session.request_spec().clone();
+        spec.hw_budget.usable_vram_bytes = 30_613 << 20;
+        session.set_request_spec(spec);
+        for (there, parts) in [(31_400 << 20, 1), (4_749 << 20, 8)] {
+            session.backend_mut().config_mut().oom_limit_bytes = Some(there);
+            let budget = there.min(session.backend().engine().vram_budget_bytes());
+            let mut host = SessionRequestHost::new(&mut session);
+            let said = host.memory_phase(MemoryPhase::PreDenoise { rows: 44_869, ffn_dim: 14_336 });
+            assert_eq!((said.ffn_row_stripes, said.vram_budget_bytes), (parts, budget));
+        }
+    }
+
     #[test]
     fn what_a_run_leaves_goes_by_its_weights_and_by_the_tensors_there() {
         let store = crate::author::CheckpointWeightStore::new();
@@ -45,6 +61,32 @@ mod step_sync_tests {
             assert_eq!(one - beside(req, &["first"]), 4 << 20);
             drop(there);
         });
+    }
+
+    /// Two blocks of 4 MiB of weights: they come one by one where both have no room, and the values and one block have to have it.
+    #[test]
+    fn a_run_fits_if_its_smallest_plan_does() {
+        let store = crate::author::CheckpointWeightStore::new();
+        for block in 0..2 {
+            store.insert_f32("model", &format!("blocks.{block}.up.weight"), [1024, 1024], &[1.0; 1 << 20]).unwrap();
+        }
+        let mut session = test_session();
+        session.rebind_weights(Arc::new(store));
+        let mut host = SessionRequestHost::new(&mut session);
+        let mut fits = |rows: usize, card: u64| {
+            let mut spec = host.session().request_spec().clone();
+            spec.hw_budget.usable_vram_bytes = card;
+            host.session_mut().set_request_spec(spec);
+            with_request(&mut host, |req| {
+                req.fits(&[("x", TensorDesc::contiguous([rows, 1024], DType::F32))], |ops, v| {
+                    Ok(vec![(0..2).try_fold(v[0], |x, block| ops.block(block, "blocks", |blk| blk.linear("up", x, 1024)))?])
+                })
+                .unwrap()
+            })
+        };
+        assert!(fits(1024, 1 << 30));
+        // 64 MiB for each value.
+        assert!(!fits(16 << 10, 64 << 20) && fits(16 << 10, 1 << 30));
     }
 
     #[test]

@@ -85,6 +85,8 @@ pub const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
 pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
 pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
 pub const COZY_ARCH_QWEN3_5_LM: &str = "cozy.qwen3_5.lm/1";
+/// Qwen3.5 and 3.6 with a mixture of experts in every layer.
+pub const COZY_ARCH_QWEN3_5_MOE_LM: &str = "cozy.qwen3_5_moe.lm/1";
 pub const COZY_ARCH_QWEN4_LM: &str = "cozy.qwen4.lm/1";
 pub const COZY_ARCH_GEMMA4_LM: &str = "cozy.gemma4.lm/1";
 pub const COZY_ARCH_LORA: &str = "cozy.lora/1";

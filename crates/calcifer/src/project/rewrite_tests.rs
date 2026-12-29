@@ -742,9 +742,9 @@ fn a_shot_of_a_picture_described_anew_is_another() {
 async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
     let decided = async {
         loop {
-            let mut walk = project.folder.walk_now().unwrap();
+            let walk = project.folder.walk_now().unwrap();
             let owed = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|owed| owed.key == take);
-            let pending = walk.pending.remove(take);
+            let pending = walk.pending.get(take).cloned();
             if !owed && pending.as_ref().is_none_or(|pending| pending.run > 0) {
                 return pending;
             }
@@ -759,7 +759,7 @@ async fn sent(project: &Project, take: &str) -> folder::Pending {
 }
 
 /// The rewrite `run` ends on its machine with `end`.
-fn rewrite_ends(api: &Arc<Api>, store: &super::ProjectStore, run: &RunRow, end: Result<Value, Error>) {
+pub(super) fn rewrite_ends(api: &Arc<Api>, store: &super::ProjectStore, run: &RunRow, end: Result<Value, Error>) {
     store.place(run.id.as_str(), "rental").unwrap();
     store.mark_sent(run.id.as_str(), "rental").unwrap();
     let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
@@ -988,6 +988,162 @@ fn a_box_renders_with_its_own_seed_after_another() {
             assert!(numbers.len() == 3 && numbers.iter().all(|number| *number > 2), "{numbers:?}");
             api.down().await.unwrap();
         }
+    });
+}
+
+/// A take with a set seed isn't made twice, but asked for once its file is gone it's made again (cl-1862). One a machine keeps isn't gone.
+#[test]
+fn a_take_whose_file_is_gone_is_made_again_when_asked() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        lands(&api, &project, &first).await;
+        let kept = |machine: &str| {
+            project.folder.update_lock(|lock| {
+                let sha256 = lock.asset("shot").unwrap().version(1).unwrap().main().unwrap().clone();
+                lock.files.get_mut(&sha256).unwrap().machine = machine.into();
+            }).unwrap();
+        };
+        kept("studio");
+        for take in asked(&api, &project, json!({})).await.unwrap().takes {
+            assert!(decided(&project, &take).await.is_none(), "a machine has it");
+        }
+        kept("");
+        let again = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        assert_eq!(sent(&project, &again).await.version.number, 2);
+        api.down().await.unwrap();
+    });
+}
+
+/// What a box is told whose picture's file is gone helps: a take it names by number, or an approved one, isn't replaced by a newer one.
+#[test]
+fn what_brings_a_gone_file_back_goes_by_the_take_thats_read() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        lands(&api, &project, &first).await;
+        let kept = |machine: &str| {
+            project.folder.update_lock(|lock| {
+                let sha256 = lock.asset("shot").unwrap().version(1).unwrap().main().unwrap().clone();
+                lock.files.get_mut(&sha256).unwrap().machine = machine.into();
+            }).unwrap();
+        };
+        let helps = async |name: &str, words: &str| {
+            let body = json!({"nodes": {name: {TOOL: {"prompt": words}, "rewriter": "off"}}}).to_string();
+            let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body))).await.unwrap().0;
+            assert!(applied.errors.is_empty(), "{applied:?}");
+            asked(&api, &project, json!({"names": [name]})).await.unwrap();
+            let failed = || project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone());
+            until("refused", || failed().is_some()).await;
+            let error = failed().unwrap().error;
+            assert_eq!(error.code, "file_missing", "{error:?}");
+            error.remedy.clone().unwrap()
+        };
+        kept("");
+        let newest = helps("newest", "<shot> comes alive.").await;
+        assert!(newest.starts_with("Render shot again, take shot out of newest"), "{newest}");
+        let numbered = helps("numbered", "<shot.1> comes alive.").await;
+        assert!(numbered.starts_with("Render shot again and use the new one in numbered, take shot.1 out"), "{numbered}");
+        kept("studio");
+        let pin = Bytes::from(json!({"name": "shot", "version": "1"}).to_string());
+        super::approve(State(api.clone()), Path(project.id.clone()), Ok(pin)).await.map_err(|refused| refused.0).unwrap();
+        kept("");
+        let approved = helps("approved", "<shot> comes alive.").await;
+        assert!(approved.starts_with("Render shot again and approve the new one"), "{approved}");
+        api.down().await.unwrap();
+    });
+}
+
+/// Which machines a render may go to can't be read at its turn: it ends, and its box says that and what helps. It neither waits without a word
+/// nor goes somewhere else (cl-1833).
+#[test]
+fn a_render_whose_machines_cant_be_read_says_so() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        let body = json!({"nodes": {"after": {TOOL: {"prompt": "<shot> comes alive."}, "rewriter": "off"}}}).to_string();
+        assert!(apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body))).await.unwrap().0.errors.is_empty());
+        asked(&api, &project, json!({"names": ["after"], "on": []})).await.unwrap();
+        let set = |value: &str| {
+            let db = rusqlite::Connection::open(project.folder.dir.join(db::DB)).unwrap();
+            assert_eq!(db.execute("UPDATE meta SET value = ?1 WHERE key = 'machines'", [value]).unwrap(), 1);
+        };
+        set("rental");
+        lands(&api, &project, &first).await;
+        let failed = || project.folder.lock().unwrap().asset("after").and_then(|held| held.failed.clone());
+        until("said", || failed().is_some()).await;
+        let error = failed().unwrap().error;
+        assert_eq!(error.code, "project_machines", "{error:?}");
+        assert!(error.remedy.is_some(), "{error:?}");
+        assert!(project.folder.walk_now().unwrap().walk.asks.iter().all(|ask| ask.takes.is_empty()));
+        api.down().await.unwrap();
+    });
+}
+
+/// An older take that's lost is told as itself, not as one of its box that still waits. One whose version is listed isn't lost (cl-1833).
+#[test]
+fn each_take_of_a_box_is_told_as_itself() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        // Two wait for a rewrite nobody makes.
+        let waiting = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
+        let states = || project.jobs.board().jobs.into_iter().map(|job| (job.id, job.state)).collect::<BTreeMap<_, _>>();
+        until("waiting", || waiting.iter().all(|take| states().contains_key(take))).await;
+        let sent_without_a_run = |listed: bool| {
+            let key = super::new_key();
+            let version = folder::Version { id: key.clone(), number: if listed { 7 } else { 8 }, ..Default::default() };
+            let pending = json!({"job": key, "ask": "gone", "asset": "shot", "version": version, "target": folder::Target::default(), "run": 42});
+            project.folder.update_lock(|lock| {
+                if listed { lock.asset_mut("shot", "video").list(version.clone()); }
+                lock.pending.insert(key.clone(), serde_json::from_value(pending.clone()).unwrap());
+            }).unwrap();
+            project.asked.notify_one();
+            key
+        };
+        let gone = |key: &str| !project.folder.walk_now().unwrap().pending.contains_key(key);
+        let failed = || project.folder.lock().unwrap().asset("shot").unwrap().failed.clone().map(|failed| failed.error.code.clone());
+        let made = sent_without_a_run(true);
+        until("made", || gone(&made)).await;
+        assert_eq!((failed(), states().get(&made)), (None, None), "its version says what became of it");
+        let lost = sent_without_a_run(false);
+        until("lost", || gone(&lost)).await;
+        until("said", || states().get(&lost) == Some(&JobState::Failed)).await;
+        assert_eq!(failed().as_deref(), Some("render_lost"));
+        let states = states();
+        assert!(waiting.iter().all(|take| states.get(take) == Some(&JobState::Waiting)), "{states:?}");
+        api.down().await.unwrap();
+    });
+}
+
+/// A take that another computer's version took the number of meanwhile lands with the next one, and its row on the board is still its own.
+#[test]
+fn a_take_that_lands_with_another_number_ends_as_itself() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let take = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        let number = sent(&project, &take).await.version.number;
+        project.folder.update_lock(|lock| {
+            lock.asset_mut("shot", "video").list(folder::Version { id: super::new_key(), number, ..Default::default() });
+        }).unwrap();
+        lands(&api, &project, &take).await;
+        let ended = || project.jobs.board().jobs.into_iter().filter(|job| job.state == JobState::Done).collect::<Vec<_>>();
+        until("told", || !ended().is_empty()).await;
+        assert_eq!(ended().into_iter().map(|job| (job.id, job.number)).collect::<Vec<_>>(), [(take, Some(number + 1))]);
+        api.down().await.unwrap();
     });
 }
 

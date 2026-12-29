@@ -161,7 +161,7 @@ pub enum MemoryPhase {
 /// Host memory snapshot returned by [`Request::memory_phase`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemorySnapshot {
-    /// Configured effective VRAM budget in bytes (`0` when unbounded/CPU).
+    /// What Cozy may have of the card just now: its budget, or less while other programs hold more than that leaves (`0` when unbounded/CPU).
     pub vram_budget_bytes: u64,
     /// Live free GPU VRAM bytes bounded by active cap after applying the requested phase (`0` on CPU).
     pub free_vram_bytes: u64,
@@ -183,6 +183,8 @@ pub(crate) trait RequestHost {
     fn weight_resolver(&self) -> &dyn WeightResolver;
     /// What the card has beside the tensors there are and a run of `graph` with all it needs, if everything else leaves.
     fn most_beside(&self, graph: &OpGraph) -> AuthorResult<u64>;
+    /// Whether a run of `graph` has room beside the tensors there are, whole or in pieces.
+    fn fits(&self, graph: &OpGraph) -> AuthorResult<bool>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,

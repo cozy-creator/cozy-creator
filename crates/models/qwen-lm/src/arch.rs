@@ -16,8 +16,8 @@ use strassen_model::native_llm::{
     register_global_llm_archs, resolve_mtp_draft,
 };
 use tensorfs::format::{
-    COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_LM, COZY_ARCH_QWEN3_VL_LM, COZY_ARCH_QWEN4_LM,
-    Component as CozyComponent,
+    COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_5_MOE_LM, COZY_ARCH_QWEN3_LM, COZY_ARCH_QWEN3_VL_LM,
+    COZY_ARCH_QWEN4_LM, Component as CozyComponent,
 };
 use tensorfs::store::Checkpoint;
 
@@ -34,19 +34,23 @@ use crate::qwen4::{self, Qwen4Config};
 pub struct Qwen3ArchSpec;
 /// Canonical Qwen3-VL multimodal architecture specification (`"qwen3_vl"`).
 pub struct Qwen3VlArchSpec;
-/// Canonical Qwen3.5 hybrid GDN + full-attention + MTP architecture specification (`"qwen3_5"`).
-pub struct Qwen35ArchSpec;
+/// Canonical Qwen3.5 hybrid GDN + full-attention + MTP architecture specification: plain
+/// (`"qwen3_5"`), or with a mixture of experts in every layer (`"qwen3_5_moe"`).
+pub struct Qwen35ArchSpec {
+    moe: bool,
+}
 /// Canonical Qwen4 MoE + Hyper-Connections + QSA + PLE architecture specification (`"qwen4"`).
 pub struct Qwen4ArchSpec;
 
 pub static QWEN3_ARCH: Qwen3ArchSpec = Qwen3ArchSpec;
 pub static QWEN3_VL_ARCH: Qwen3VlArchSpec = Qwen3VlArchSpec;
-pub static QWEN3_5_ARCH: Qwen35ArchSpec = Qwen35ArchSpec;
+pub static QWEN3_5_ARCH: Qwen35ArchSpec = Qwen35ArchSpec { moe: false };
+pub static QWEN3_5_MOE_ARCH: Qwen35ArchSpec = Qwen35ArchSpec { moe: true };
 pub static QWEN4_ARCH: Qwen4ArchSpec = Qwen4ArchSpec;
 
 /// All built-in Qwen [`LlmArchSpec`] descriptors.
 pub const ARCHITECTURES: &[&'static dyn LlmArchSpec] =
-    &[&QWEN3_ARCH, &QWEN3_VL_ARCH, &QWEN3_5_ARCH, &QWEN4_ARCH];
+    &[&QWEN3_ARCH, &QWEN3_VL_ARCH, &QWEN3_5_ARCH, &QWEN3_5_MOE_ARCH, &QWEN4_ARCH];
 
 /// Return all Qwen [`LlmArchSpec`] descriptors.
 #[inline]
@@ -430,11 +434,11 @@ impl LlmArchSpec for Qwen3VlArchSpec {
 
 impl LlmArchSpec for Qwen35ArchSpec {
     fn id(&self) -> &'static str {
-        "qwen3_5"
+        if self.moe { "qwen3_5_moe" } else { "qwen3_5" }
     }
 
     fn arch(&self) -> &'static str {
-        COZY_ARCH_QWEN3_5_LM
+        if self.moe { COZY_ARCH_QWEN3_5_MOE_LM } else { COZY_ARCH_QWEN3_5_LM }
     }
 
     fn refuses_lora(&self, config_json: &Json, stem: &str) -> Option<&'static str> {
@@ -450,7 +454,7 @@ impl LlmArchSpec for Qwen35ArchSpec {
     }
 
     fn supports_native_text_encoder(&self) -> bool {
-        true
+        !self.moe
     }
 
     fn default_video_sample_fps(&self) -> Option<f64> {
@@ -478,8 +482,12 @@ impl LlmArchSpec for Qwen35ArchSpec {
 
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
         let hf_bytes = cozytensors_hf_cfg_bytes(ctx.raw_config)?;
-        let mut cfg = Qwen35Config::from_hf_config_json(&hf_bytes)
-            .map_err(|e| Error::Config(e.to_string()))?;
+        let parsed = if self.moe {
+            Qwen35Config::from_hf_moe_config_json(&hf_bytes)
+        } else {
+            Qwen35Config::from_hf_config_json(&hf_bytes)
+        };
+        let mut cfg = parsed.map_err(|e| Error::Config(e.to_string()))?;
         let declared = cfg.trunk_layers;
         let retained = retained_layers(ctx, declared);
         check_norms(ctx, retained, cfg.zero_centered_rmsnorm)?;
@@ -607,7 +615,7 @@ mod tests {
         MountedNativeLlm, has_mtp_draft_weights, mount_cozytensors_llm_into_store_with_registry,
     };
     use tensorfs::format::{
-        Body, COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN4_LM, ClassRef, Component, ComponentV2, Config,
+        Body, COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_5_MOE_LM, COZY_ARCH_QWEN4_LM, ClassRef, Component, ComponentV2, Config,
         Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, Tensor,
     };
     use tensorfs::store::Store;
@@ -676,10 +684,10 @@ mod tests {
             (COZY_ARCH_QWEN3_LM, Some("qwen3")),
             (COZY_ARCH_QWEN3_VL_LM, Some("qwen3_vl")),
             (COZY_ARCH_QWEN3_5_LM, Some("qwen3_5")),
+            (COZY_ARCH_QWEN3_5_MOE_LM, Some("qwen3_5_moe")),
             (COZY_ARCH_QWEN4_LM, Some("qwen4")),
             ("cozy.qwen3_moe.lm/1", None),
             ("cozy.qwen3_vl_moe.lm/1", None),
-            ("cozy.qwen3_5_moe.lm/1", None),
             ("cozy.qwen2_5_vl.lm/1", None),
             ("cozy.gemma4.lm/1", None),
             ("cozy.mistral3.lm/1", None),

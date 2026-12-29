@@ -1,27 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native CUDA C++20 Quantized-Lane LoRA & LoKr Baking kernels (`strassen_lora_bake.cu`):
-//   - `fp8.rowwise`:   E4M3FN weights + FP32 per-row scales, refit or keep grid,
-//                      nearest / 32-column deterministic error-feedback / stochastic rounding
-//   - `int8.convrot`:  INT8 weights in rotated regular Hadamard-256 (`H4^⊗4 / 16`) basis +
-//                      FP32 per-row scales, in-CTA FWHT-256 on unrotated LoRA/LoKr deltas,
-//                      refit or keep grid, nearest / 32-column error-feedback / stochastic rounding
-//   - `nvfp4`:         Group-16 E2M1 `low_first` nibbles + row-major E4M3FN block scales +
-//                      global FP32 `scale_2` (`multiply` convention), keep (`E2M1_OUTGROWN = 7/6`)
-//                      or refit grid, nearest / 16-element error-feedback / stochastic rounding
-//   - `lokr_expand`:   Chunked `scale * kron(w1, w2)` expander into BF16 or FP32 for multi-LoKr
-//                      composition when callers combine multiple Kronecker adapters.
+// Merges LoRAs into a weight on the card, in its own encoding:
+//   - `fp8.rowwise`:   E4M3 weights + an FP32 scale per row, which is taken anew
+//   - `int8.convrot`:  INT8 weights in the regular Hadamard-256 basis (`H4^4 / 16`) + an FP32 scale per row, which is taken anew.
+//                      The change is rotated here.
+//   - `nvfp4`:         E2M1 nibbles (low first) + an E4M3 scale per 16 values in cuBLASLt's order + one FP32 `scale_2`. The scales stay,
+//                      except that of a block that has outgrown its own by 7/6.
+//   - `w4a8.convrot`:  4-bit codes for 16 levels in INT8's rotated basis + an E4M3 scale per 16 values + an FP32 scale per row. The scales
+//                      stay, except that of a group that has outgrown its levels by 1.1. A row that has outgrown INT8 by as much gets
+//                      new ones throughout.
+//   - `lokr_expand`:   `scale * kron(w1, w2)`, some rows at a time.
 //
-// Verbatim algorithmic parity with `cozy-runtime/src/cozy_runtime/internal/lora_bake.py`,
-// `cozy-runtime/src/cozy_runtime/internal/encoding/formats.py` (regular H4⊗H4⊗H4⊗H4),
-// `cozy-runtime/kernels/csrc/gemm/rotate.cu`, and `crates/tensorfs/src/format/decode/nvfp4.rs`.
+// A change is much smaller than a step of these encodings, and the weight lies on the steps already: rounded to the nearest one it would be
+// lost. So a value is rounded up as often as it is near the next step, by numbers that come from `seed` and its place alone
+// (`MergeRounding` in `adapter_cache.rs`, which does the same on the CPU).
 //
-// Invariants:
-// - Compiled with `-std=c++20 -O3` and strictly WITHOUT `--use_fast_math` (exact IEEE-754).
-// - Zero `cudaMalloc`/`cudaFree`, zero host heap allocations, zero `getenv` runtime gates.
-// - 100% CUDA Graph capture/replay safe and deterministic across repeated launches.
-// - Supports both copy-on-write out-of-place (`dst != src`, leaving shared immutable `varena`
-//   base weights untouched) and in-place (`dst == src`) execution in a single launch.
-// - Zero local-memory / register spills across `sm_86`, `sm_89`, `sm_90`, `sm_100a`, `sm_120a`.
+// Exact IEEE-754, never with `--use_fast_math`. `dst` may be `src`.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -32,33 +25,15 @@
 
 #include "export.h"
 #include "kernel_table.hpp"
-
-extern "C" {
-
-enum StrassenBakeRounding : int32_t {
-    STRASSEN_BAKE_ROUND_NEAREST    = StrassenLoraBakeDelta::ROUND_NEAREST,
-    STRASSEN_BAKE_ROUND_FEEDBACK   = StrassenLoraBakeDelta::ROUND_FEEDBACK,
-    STRASSEN_BAKE_ROUND_STOCHASTIC = StrassenLoraBakeDelta::ROUND_STOCHASTIC,
-};
-
-enum StrassenBakeGrid : int32_t {
-    STRASSEN_BAKE_GRID_REFIT = StrassenLoraBakeDelta::GRID_REFIT,
-    STRASSEN_BAKE_GRID_KEEP  = StrassenLoraBakeDelta::GRID_KEEP,
-};
-
-// `struct StrassenLoraBakeDelta` is defined in `strassen_kernels_abi.h` (included via `kernel_table.hpp`).
-
-}  // extern "C"
+#include "nvfp4_scales.cuh"
 
 namespace strassen_lora_bake {
 namespace {
 
 constexpr int kBlockThreads = 256;
 constexpr int kMaxSmemRank = 512;
-constexpr int kFeedbackRun = 32;
 constexpr float kRowScaleFloor = 1e-12f;
 constexpr float kE4m3Max = 448.0f;
-constexpr float kNvfp4Levels = kE4m3Max * 6.0f;  // 2688.0f
 constexpr unsigned kFullMask = 0xFFFFFFFFu;
 
 // ----------------------------------------------------------------------------
@@ -104,8 +79,7 @@ __device__ __forceinline__ float noise_to_unit_f32(uint32_t noise) {
 }
 
 // ----------------------------------------------------------------------------
-// Exact E4M3FN Codec (verbatim `lora_bake.py::_decode_e4m3`, `_nearest`,
-// `_stochastic_e4m3`, `_e4m3_at_least`)
+// E4M3FN
 // ----------------------------------------------------------------------------
 
 __device__ __forceinline__ float decode_e4m3(uint8_t code) {
@@ -114,7 +88,7 @@ __device__ __forceinline__ float decode_e4m3(uint8_t code) {
     const uint32_t mant = abs_code & 0x7u;
     float mag;
     if (abs_code == 0x7Fu) {
-        // Reserved NaN code saturates to signed maximum (verbatim `lora_bake.py`).
+        // The NaN code counts as the largest value.
         mag = kE4m3Max;
     } else if (field == 0u) {
         mag = static_cast<float>(mant) * 0.001953125f;  // mant * 2^-9
@@ -130,31 +104,6 @@ __device__ __forceinline__ bool is_nan_f32(float v) {
 
 __device__ __forceinline__ bool signbit_f32(float v) {
     return (__float_as_uint(v) >> 31u) != 0u;
-}
-
-__device__ __forceinline__ uint8_t encode_e4m3_nearest(float val) {
-    if (is_nan_f32(val)) {
-        return 0u;
-    }
-    const uint32_t sign = (val < 0.0f) ? 0x80u : 0x00u;
-    const float mag = fabsf(val);
-    if (mag >= kE4m3Max) {
-        return static_cast<uint8_t>(sign | 0x7Eu);
-    }
-    if (mag < 0.015625f) {
-        // Subnormal grid [0, 2^-6) with step 2^-9; code 8 == 2^-6 (even).
-        const uint32_t c = static_cast<uint32_t>(rintf(mag * 512.0f));
-        return static_cast<uint8_t>(sign | c);
-    }
-    // Normal IEEE-754 RNE rounding to 3 mantissa bits (20 truncated bits).
-    const uint32_t bits = __float_as_uint(mag);
-    const uint32_t lsb = (bits >> 20u) & 1u;
-    const uint32_t rounded = (bits + (0x7FFFFu + lsb)) >> 20u;
-    uint32_t code = rounded - 960u;
-    if (code > 126u) {
-        code = 126u;
-    }
-    return static_cast<uint8_t>(sign | code);
 }
 
 __device__ __forceinline__ uint8_t encode_e4m3_stochastic(float payload, uint32_t noise) {
@@ -193,8 +142,7 @@ __device__ __forceinline__ uint8_t e4m3_at_least(float need) {
 }
 
 // ----------------------------------------------------------------------------
-// Exact E2M1 Codec (verbatim `lora_bake.py::_e2m1_value`, `_e2m1`, `_stochastic_e2m1`)
-// Register-only, zero local array indexing.
+// E2M1, in registers only
 // ----------------------------------------------------------------------------
 
 __device__ __forceinline__ float decode_e2m1(uint32_t code) {
@@ -212,23 +160,6 @@ __device__ __forceinline__ float decode_e2m1(uint32_t code) {
         mag = 6.0f;
     }
     return (code & 8u) ? -mag : mag;
-}
-
-__device__ __forceinline__ uint32_t encode_e2m1_nearest(float val, bool preserve_neg_zero) {
-    if (is_nan_f32(val)) {
-        return 0u;
-    }
-    const float mag = fabsf(val);
-    uint32_t c = 0u;
-    if (mag > 0.25f) c = 1u;   // tie at 0.25 -> 0 (even)
-    if (mag >= 0.75f) c = 2u;  // tie at 0.75 -> 2 (even)
-    if (mag > 1.25f) c = 3u;   // tie at 1.25 -> 2 (even)
-    if (mag >= 1.75f) c = 4u;  // tie at 1.75 -> 4 (even)
-    if (mag > 2.50f) c = 5u;   // tie at 2.50 -> 4 (even)
-    if (mag >= 3.50f) c = 6u;  // tie at 3.50 -> 6 (even)
-    if (mag > 5.00f) c = 7u;   // tie at 5.00 -> 6 (even)
-    const bool neg = (c == 0u && fabsf(val) <= 1e-5f) ? preserve_neg_zero : signbit_f32(val);
-    return c | (neg ? 8u : 0u);
 }
 
 __device__ __forceinline__ uint32_t encode_e2m1_stochastic(
@@ -256,7 +187,7 @@ __device__ __forceinline__ uint32_t encode_e2m1_stochastic(
 }
 
 // ----------------------------------------------------------------------------
-// Shared Reduction & Delta Evaluation Helpers
+// The change
 // ----------------------------------------------------------------------------
 
 __device__ __forceinline__ float block_reduce_max(float v, float* warp_slots) {
@@ -279,7 +210,7 @@ __device__ __forceinline__ float block_reduce_max(float v, float* warp_slots) {
 }
 
 __device__ __forceinline__ void h4_regular(float& a, float& b, float& c, float& d) {
-    // Verbatim regular H4 (`formats.py::hadamard` & `rotate.cu`):
+    // Regular H4:
     //   y0 =  a + b + c - d = s - 2d
     //   y1 =  a + b - c + d = s - 2c
     //   y2 =  a - b + c + d = s - 2b
@@ -305,7 +236,7 @@ __device__ __forceinline__ void load_up_row_smem(
     const int32_t cached = (delta.rank < kMaxSmemRank) ? delta.rank : kMaxSmemRank;
     const float* up_row = delta.up + static_cast<int64_t>(row) * delta.rank;
     for (int32_t r = static_cast<int32_t>(threadIdx.x); r < cached; r += kBlockThreads) {
-        s_up[r] = __ldg(up_row + r) * delta.alpha;
+        s_up[r] = __ldg(up_row + r);
     }
 }
 
@@ -314,11 +245,9 @@ __device__ __forceinline__ float eval_delta_elem(
     const float* s_up,
     int32_t row,
     int32_t col,
-    int32_t cols,
-    int32_t lokr_p,
-    int32_t lokr_q) {
+    int32_t cols) {
     float d = 0.0f;
-    if (delta.rank > 0 && delta.up != nullptr && delta.down != nullptr) {
+    if (delta.rank > 0) {
         const int32_t cached = (delta.rank < kMaxSmemRank) ? delta.rank : kMaxSmemRank;
         for (int32_t r = 0; r < cached; ++r) {
             d = fmaf(s_up[r], __ldg(delta.down + static_cast<int64_t>(r) * cols + col), d);
@@ -327,39 +256,20 @@ __device__ __forceinline__ float eval_delta_elem(
             const float* up_row = delta.up + static_cast<int64_t>(row) * delta.rank;
             for (int32_t r = cached; r < delta.rank; ++r) {
                 d = fmaf(
-                    __ldg(up_row + r) * delta.alpha,
+                    __ldg(up_row + r),
                     __ldg(delta.down + static_cast<int64_t>(r) * cols + col),
                     d);
             }
         }
     }
-    if (delta.lokr_w1 != nullptr && delta.lokr_w2 != nullptr) {
-        const int32_t u = col / delta.lokr_w2_cols;
-        const int32_t v = col % delta.lokr_w2_cols;
-        const float w1v = __ldg(delta.lokr_w1 + static_cast<int64_t>(lokr_p) * delta.lokr_w1_cols + u);
-        const float w2v = __ldg(delta.lokr_w2 + static_cast<int64_t>(lokr_q) * delta.lokr_w2_cols + v);
-        d = fmaf(delta.lokr_scale, w1v * w2v, d);
-    }
-    if (delta.dense_delta != nullptr) {
-        const int64_t idx = static_cast<int64_t>(row) * cols + col;
-        const float dv = (delta.dense_delta_is_bf16 != 0)
-            ? __bfloat162float(static_cast<const __nv_bfloat16*>(delta.dense_delta)[idx])
-            : static_cast<const float*>(delta.dense_delta)[idx];
-        d = fmaf(delta.dense_scale, dv, d);
+    if (delta.dense != nullptr) {
+        d += delta.dense[static_cast<int64_t>(row) * cols + col];
     }
     return d;
 }
 
-__device__ __forceinline__ void atomic_max_nonneg_f32(float* addr, float val) {
-    if (val > 0.0f) {
-        atomicMax(reinterpret_cast<uint32_t*>(addr), __float_as_uint(val));
-    }
-}
-
 // ============================================================================
-// 1. FP8 Rowwise Bake Kernel (`fp8.rowwise`)
-//    1 CTA (256 threads) = 1 output row.
-//    Supports refit or keep scale, and nearest / 32-col error-feedback / stochastic.
+// 1. FP8, a scale per row. 1 CTA (256 threads) = 1 row.
 // ============================================================================
 
 __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_fp8_rowwise_kernel(
@@ -371,8 +281,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_fp8_rowwise_kernel
     int32_t cols,
     StrassenLoraBakeDelta delta) {
     __shared__ float s_up[kMaxSmemRank];
-    __shared__ float s_chunk[1024];
-    __shared__ uint8_t s_out[1024];
     __shared__ float s_warp_max[kBlockThreads >> 5];
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
@@ -380,127 +288,34 @@ __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_fp8_rowwise_kernel
         return;
     }
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-
     const float old_scale = __ldg(src_scale + row);
-    const float gain = (delta.row_gain != nullptr) ? __ldg(delta.row_gain + row) : 1.0f;
 
     load_up_row_smem(delta, row, s_up);
     __syncthreads();
 
-    int32_t lokr_p = 0;
-    int32_t lokr_q = 0;
-    if (delta.lokr_w1 != nullptr && delta.lokr_w2 != nullptr) {
-        const int32_t mapped = (delta.lokr_row_idx != nullptr) ? __ldg(delta.lokr_row_idx + row) : row;
-        lokr_p = mapped / delta.lokr_w2_rows;
-        lokr_q = mapped % delta.lokr_w2_rows;
-    }
-
     const uint8_t* src_row = src_weight + static_cast<int64_t>(row) * cols;
     uint8_t* dst_row = dst_weight + static_cast<int64_t>(row) * cols;
 
-    float new_scale = old_scale;
-    const bool keep_exact_base = (delta.grid_mode == STRASSEN_BAKE_GRID_KEEP) && (gain > 0.0f);
-
-    if (delta.grid_mode == STRASSEN_BAKE_GRID_REFIT) {
-        float thread_amax = 0.0f;
-        for (int32_t col = tid; col < cols; col += kBlockThreads) {
-            const float base = decode_e4m3(__ldg(src_row + col)) * old_scale * gain;
-            const float d = eval_delta_elem(delta, s_up, row, col, cols, lokr_p, lokr_q);
-            thread_amax = fmaxf(thread_amax, fabsf(base + d));
-        }
-        const float row_amax = block_reduce_max(thread_amax, s_warp_max);
-        new_scale = fmaxf(row_amax / kE4m3Max, kRowScaleFloor);
-        if (tid == 0) {
-            dst_scale[row] = new_scale;
-        }
-    } else {
-        // KEEP mode: when DoRA row_gain > 0, fold gain exactly into scale (verbatim `lora_bake.py`).
-        if (keep_exact_base) {
-            new_scale = old_scale * gain;
-        }
-        if (tid == 0) {
-            dst_scale[row] = new_scale;
-        }
+    float thread_amax = 0.0f;
+    for (int32_t col = tid; col < cols; col += kBlockThreads) {
+        const float base = decode_e4m3(__ldg(src_row + col)) * old_scale;
+        thread_amax = fmaxf(thread_amax, fabsf(base + eval_delta_elem(delta, s_up, row, col, cols)));
+    }
+    const float new_scale = fmaxf(block_reduce_max(thread_amax, s_warp_max) / kE4m3Max, kRowScaleFloor);
+    if (tid == 0) {
+        dst_scale[row] = new_scale;
     }
 
-    if (delta.rounding_mode == STRASSEN_BAKE_ROUND_FEEDBACK) {
-        // 32-column deterministic error-feedback runs staged in 1024-element chunks (32 runs / chunk).
-        for (int32_t chunk_base = 0; chunk_base < cols; chunk_base += 1024) {
-            for (int32_t i = 0; i < 4; ++i) {
-                const int32_t local = i * kBlockThreads + tid;
-                const int32_t col = chunk_base + local;
-                if (col < cols) {
-                    const float d = eval_delta_elem(delta, s_up, row, col, cols, lokr_p, lokr_q);
-                    float payload;
-                    if (keep_exact_base) {
-                        payload = decode_e4m3(__ldg(src_row + col)) +
-                                  ((new_scale != 0.0f) ? (d / new_scale) : 0.0f);
-                    } else {
-                        const float target = decode_e4m3(__ldg(src_row + col)) * old_scale * gain + d;
-                        payload = (new_scale != 0.0f) ? (target / new_scale) : 0.0f;
-                    }
-                    s_chunk[local] = payload;
-                }
-            }
-            __syncthreads();
-
-            // 1 full warp (32 lanes) runs the 32 independent 32-column feedback loops in parallel.
-            if (tid < 32) {
-                const int32_t run_local = tid * kFeedbackRun;
-                const int32_t run_col = chunk_base + run_local;
-                if (run_col < cols) {
-                    const int32_t run_len = (cols - run_col < kFeedbackRun) ? (cols - run_col) : kFeedbackRun;
-                    float carry = 0.0f;
-                    for (int32_t k = 0; k < run_len; ++k) {
-                        const float want = s_chunk[run_local + k] + carry;
-                        const uint8_t code = encode_e4m3_nearest(want);
-                        s_out[run_local + k] = code;
-                        carry = want - decode_e4m3(code);
-                    }
-                }
-            }
-            __syncthreads();
-
-            for (int32_t i = 0; i < 4; ++i) {
-                const int32_t local = i * kBlockThreads + tid;
-                const int32_t col = chunk_base + local;
-                if (col < cols) {
-                    dst_row[col] = s_out[local];
-                }
-            }
-            __syncthreads();
-        }
-    } else {
-        for (int32_t col = tid; col < cols; col += kBlockThreads) {
-            const float d = eval_delta_elem(delta, s_up, row, col, cols, lokr_p, lokr_q);
-            float payload;
-            if (keep_exact_base) {
-                payload = decode_e4m3(__ldg(src_row + col)) +
-                          ((new_scale != 0.0f) ? (d / new_scale) : 0.0f);
-            } else {
-                const float target = decode_e4m3(__ldg(src_row + col)) * old_scale * gain + d;
-                payload = (new_scale != 0.0f) ? (target / new_scale) : 0.0f;
-            }
-            uint8_t code;
-            if (delta.rounding_mode == STRASSEN_BAKE_ROUND_STOCHASTIC) {
-                const uint64_t elem_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) +
-                                          static_cast<uint64_t>(col);
-                code = encode_e4m3_stochastic(payload, philox_u32(delta.seed, elem_idx));
-            } else {
-                code = encode_e4m3_nearest(payload);
-            }
-            dst_row[col] = code;
-        }
+    for (int32_t col = tid; col < cols; col += kBlockThreads) {
+        const float target =
+            decode_e4m3(__ldg(src_row + col)) * old_scale + eval_delta_elem(delta, s_up, row, col, cols);
+        const uint64_t at = static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col);
+        dst_row[col] = encode_e4m3_stochastic(target / new_scale, philox_u32(delta.seed, at));
     }
 }
 
 // ============================================================================
-// 2. INT8 ConvRot-256 Bake Kernel (`int8.convrot`)
-//    1 CTA (256 threads) = 1 output row.
-//    Applies exact orthonormal regular Hadamard-256 (`H4^⊗4 / 16`) in-CTA to
-//    every 256-column group of the unrotated LoRA/LoKr delta, adds to rotated
-//    base INT8 row, optionally refits scale = max(amax / 127, 1e-12), and
-//    re-quantizes to INT8 with nearest / 32-col error-feedback / stochastic.
+// 2. INT8 in the rotated basis. 1 CTA (256 threads) = 1 row, 1024 columns at a time.
 // ============================================================================
 
 __device__ __forceinline__ void fwht256_regular_4groups_smem(
@@ -561,6 +376,26 @@ __device__ __forceinline__ void fwht256_regular_4groups_smem(
     __syncthreads();
 }
 
+// Columns `[chunk_base, chunk_base + 1024)` of the row's change, rotated.
+__device__ __forceinline__ void rotated_delta_smem(
+    const StrassenLoraBakeDelta& delta,
+    const float* s_up,
+    float* s_buf,
+    int32_t row,
+    int32_t chunk_base,
+    int32_t cols) {
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    for (int32_t i = 0; i < 4; ++i) {
+        const int32_t local = i * kBlockThreads + tid;
+        const int32_t col = chunk_base + local;
+        if (col < cols) {
+            s_buf[local] = eval_delta_elem(delta, s_up, row, col, cols);
+        }
+    }
+    __syncthreads();
+    fwht256_regular_4groups_smem(s_buf, chunk_base, cols);
+}
+
 __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_int8_hadamard_kernel(
     const int8_t* __restrict__ src_weight,
     const float* __restrict__ src_scale,
@@ -571,7 +406,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_int8_hadamard_kern
     StrassenLoraBakeDelta delta) {
     __shared__ float s_up[kMaxSmemRank];
     __shared__ float s_buf[1024];
-    __shared__ int8_t s_out[1024];
     __shared__ float s_warp_max[kBlockThreads >> 5];
 
     const int32_t row = static_cast<int32_t>(blockIdx.x);
@@ -579,240 +413,62 @@ __global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_int8_hadamard_kern
         return;
     }
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-
     const float old_scale = __ldg(src_scale + row);
     const float gain = (delta.row_gain != nullptr) ? __ldg(delta.row_gain + row) : 1.0f;
 
     load_up_row_smem(delta, row, s_up);
     __syncthreads();
 
-    int32_t lokr_p = 0;
-    int32_t lokr_q = 0;
-    if (delta.lokr_w1 != nullptr && delta.lokr_w2 != nullptr) {
-        const int32_t mapped = (delta.lokr_row_idx != nullptr) ? __ldg(delta.lokr_row_idx + row) : row;
-        lokr_p = mapped / delta.lokr_w2_rows;
-        lokr_q = mapped % delta.lokr_w2_rows;
-    }
-
     const int8_t* src_row = src_weight + static_cast<int64_t>(row) * cols;
     int8_t* dst_row = dst_weight + static_cast<int64_t>(row) * cols;
 
-    float new_scale = old_scale;
-    const bool keep_exact_base = (delta.grid_mode == STRASSEN_BAKE_GRID_KEEP) && (gain > 0.0f);
-
-    if (delta.grid_mode == STRASSEN_BAKE_GRID_REFIT) {
-        float thread_amax = 0.0f;
-        for (int32_t chunk_base = 0; chunk_base < cols; chunk_base += 1024) {
-            for (int32_t i = 0; i < 4; ++i) {
-                const int32_t local = i * kBlockThreads + tid;
-                const int32_t col = chunk_base + local;
-                if (col < cols) {
-                    s_buf[local] = eval_delta_elem(delta, s_up, row, col, cols, lokr_p, lokr_q);
-                }
-            }
-            __syncthreads();
-            fwht256_regular_4groups_smem(s_buf, chunk_base, cols);
-
-            for (int32_t i = 0; i < 4; ++i) {
-                const int32_t local = i * kBlockThreads + tid;
-                const int32_t col = chunk_base + local;
-                if (col < cols) {
-                    const float base_rot = static_cast<float>(__ldg(src_row + col)) * old_scale * gain;
-                    thread_amax = fmaxf(thread_amax, fabsf(base_rot + s_buf[local]));
-                }
-            }
-            __syncthreads();
-        }
-        const float row_amax = block_reduce_max(thread_amax, s_warp_max);
-        new_scale = fmaxf(row_amax / 127.0f, kRowScaleFloor);
-        if (tid == 0) {
-            dst_scale[row] = new_scale;
-        }
-    } else {
-        if (keep_exact_base) {
-            new_scale = old_scale * gain;
-        }
-        if (tid == 0) {
-            dst_scale[row] = new_scale;
-        }
-    }
-
-    // Quantize pass (only pass in KEEP mode; pass 2 in REFIT mode).
+    float thread_amax = 0.0f;
     for (int32_t chunk_base = 0; chunk_base < cols; chunk_base += 1024) {
+        rotated_delta_smem(delta, s_up, s_buf, row, chunk_base, cols);
         for (int32_t i = 0; i < 4; ++i) {
             const int32_t local = i * kBlockThreads + tid;
             const int32_t col = chunk_base + local;
             if (col < cols) {
-                s_buf[local] = eval_delta_elem(delta, s_up, row, col, cols, lokr_p, lokr_q);
+                const float base = static_cast<float>(__ldg(src_row + col)) * old_scale * gain;
+                thread_amax = fmaxf(thread_amax, fabsf(base + s_buf[local]));
             }
         }
         __syncthreads();
-        fwht256_regular_4groups_smem(s_buf, chunk_base, cols);
-
-        if (delta.rounding_mode == STRASSEN_BAKE_ROUND_FEEDBACK) {
-            for (int32_t i = 0; i < 4; ++i) {
-                const int32_t local = i * kBlockThreads + tid;
-                const int32_t col = chunk_base + local;
-                if (col < cols) {
-                    const float d_rot = s_buf[local];
-                    float payload;
-                    if (keep_exact_base) {
-                        payload = static_cast<float>(__ldg(src_row + col)) +
-                                  ((new_scale != 0.0f) ? (d_rot / new_scale) : 0.0f);
-                    } else {
-                        const float target =
-                            static_cast<float>(__ldg(src_row + col)) * old_scale * gain + d_rot;
-                        payload = (new_scale != 0.0f) ? (target / new_scale) : 0.0f;
-                    }
-                    s_buf[local] = payload;
-                }
-            }
-            __syncthreads();
-
-            if (tid < 32) {
-                const int32_t run_local = tid * kFeedbackRun;
-                const int32_t run_col = chunk_base + run_local;
-                if (run_col < cols) {
-                    const int32_t run_len = (cols - run_col < kFeedbackRun) ? (cols - run_col) : kFeedbackRun;
-                    float carry = 0.0f;
-                    for (int32_t k = 0; k < run_len; ++k) {
-                        const float want = s_buf[run_local + k] + carry;
-                        const float qf = fminf(fmaxf(rintf(want), -127.0f), 127.0f);
-                        s_out[run_local + k] = static_cast<int8_t>(static_cast<int32_t>(qf));
-                        carry = want - qf;
-                    }
-                }
-            }
-            __syncthreads();
-
-            for (int32_t i = 0; i < 4; ++i) {
-                const int32_t local = i * kBlockThreads + tid;
-                const int32_t col = chunk_base + local;
-                if (col < cols) {
-                    dst_row[col] = s_out[local];
-                }
-            }
-            __syncthreads();
-        } else {
-            for (int32_t i = 0; i < 4; ++i) {
-                const int32_t local = i * kBlockThreads + tid;
-                const int32_t col = chunk_base + local;
-                if (col < cols) {
-                    const float d_rot = s_buf[local];
-                    float payload;
-                    if (keep_exact_base) {
-                        payload = static_cast<float>(__ldg(src_row + col)) +
-                                  ((new_scale != 0.0f) ? (d_rot / new_scale) : 0.0f);
-                    } else {
-                        const float target =
-                            static_cast<float>(__ldg(src_row + col)) * old_scale * gain + d_rot;
-                        payload = (new_scale != 0.0f) ? (target / new_scale) : 0.0f;
-                    }
-                    float qf;
-                    if (delta.rounding_mode == STRASSEN_BAKE_ROUND_STOCHASTIC) {
-                        const uint64_t elem_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) +
-                                                  static_cast<uint64_t>(col);
-                        const float draw = noise_to_unit_f32(philox_u32(delta.seed, elem_idx));
-                        qf = fminf(fmaxf(floorf(payload + draw), -127.0f), 127.0f);
-                    } else {
-                        qf = fminf(fmaxf(rintf(payload), -127.0f), 127.0f);
-                    }
-                    dst_row[col] = static_cast<int8_t>(static_cast<int32_t>(qf));
-                }
-            }
-            __syncthreads();
-        }
     }
-}
-
-// ============================================================================
-// 3. NVFP4 Bake Kernel (`nvfp4`)
-//    1 CTA (256 threads) = 1 output row; each thread owns 16-element blocks.
-//    Every access to `t[16]` uses a compile-time constant index -> 0 spills!
-// ============================================================================
-
-__global__ void zero_f32_kernel(float* dst) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        *dst = 0.0f;
-    }
-}
-
-__global__ void finalize_nvfp4_scale2_kernel(
-    const float* __restrict__ src_scale_2,
-    const float* __restrict__ global_amax_in,
-    float* __restrict__ dst_scale_2) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        if (global_amax_in != nullptr) {
-            const float amax = *global_amax_in;
-            *dst_scale_2 = (amax > 0.0f) ? (amax / kNvfp4Levels) : 1.0f;
-        } else {
-            *dst_scale_2 = *src_scale_2;
-        }
-    }
-}
-
-__global__ void __launch_bounds__(kBlockThreads, 2) nvfp4_global_amax_kernel(
-    const uint8_t* __restrict__ src_weight,
-    const uint8_t* __restrict__ src_scale,
-    const float* __restrict__ src_scale_2,
-    float* __restrict__ global_amax_out,
-    int32_t rows,
-    int32_t cols,
-    StrassenLoraBakeDelta delta) {
-    __shared__ float s_up[kMaxSmemRank];
-    __shared__ float s_warp_max[kBlockThreads >> 5];
-
-    const int32_t row = static_cast<int32_t>(blockIdx.x);
-    if (row >= rows) {
-        return;
-    }
-    const int32_t tid = static_cast<int32_t>(threadIdx.x);
-
-    load_up_row_smem(delta, row, s_up);
-    __syncthreads();
-
-    int32_t lokr_p = 0;
-    int32_t lokr_q = 0;
-    if (delta.lokr_w1 != nullptr && delta.lokr_w2 != nullptr) {
-        const int32_t mapped = (delta.lokr_row_idx != nullptr) ? __ldg(delta.lokr_row_idx + row) : row;
-        lokr_p = mapped / delta.lokr_w2_rows;
-        lokr_q = mapped % delta.lokr_w2_rows;
-    }
-
-    const int32_t num_blocks = cols >> 4;
-    const float src_second = __ldg(src_scale_2);
-    const float gain = (delta.row_gain != nullptr) ? __ldg(delta.row_gain + row) : 1.0f;
-    const uint8_t* src_w_row = src_weight + static_cast<int64_t>(row) * (cols >> 1);
-    const uint8_t* src_s_row = src_scale + static_cast<int64_t>(row) * num_blocks;
-
-    float thread_amax = 0.0f;
-    for (int32_t blk = tid; blk < num_blocks; blk += kBlockThreads) {
-        const float eff_scale = decode_e4m3(__ldg(src_s_row + blk) & 0x7Fu) * src_second * gain;
-        const int32_t col_base = blk << 4;
-#pragma unroll
-        for (int32_t i = 0; i < 8; ++i) {
-            const uint8_t packed = __ldg(src_w_row + (blk << 3) + i);
-            const float v0 = decode_e2m1(packed & 0x0Fu) * eff_scale +
-                             eval_delta_elem(delta, s_up, row, col_base + 2 * i, cols, lokr_p, lokr_q);
-            const float v1 = decode_e2m1(packed >> 4u) * eff_scale +
-                             eval_delta_elem(delta, s_up, row, col_base + 2 * i + 1, cols, lokr_p, lokr_q);
-            thread_amax = fmaxf(thread_amax, fmaxf(fabsf(v0), fabsf(v1)));
-        }
-    }
-
-    const float row_amax = block_reduce_max(thread_amax, s_warp_max);
+    const float new_scale = fmaxf(block_reduce_max(thread_amax, s_warp_max) / 127.0f, kRowScaleFloor);
     if (tid == 0) {
-        atomic_max_nonneg_f32(global_amax_out, row_amax);
+        dst_scale[row] = new_scale;
+    }
+
+    for (int32_t chunk_base = 0; chunk_base < cols; chunk_base += 1024) {
+        rotated_delta_smem(delta, s_up, s_buf, row, chunk_base, cols);
+        for (int32_t i = 0; i < 4; ++i) {
+            const int32_t local = i * kBlockThreads + tid;
+            const int32_t col = chunk_base + local;
+            if (col < cols) {
+                const float target = static_cast<float>(__ldg(src_row + col)) * old_scale * gain + s_buf[local];
+                const uint64_t at =
+                    static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col);
+                const float draw = noise_to_unit_f32(philox_u32(delta.seed, at));
+                const float q = fminf(fmaxf(floorf(target / new_scale + draw), -127.0f), 127.0f);
+                dst_row[col] = static_cast<int8_t>(static_cast<int32_t>(q));
+            }
+        }
+        __syncthreads();
     }
 }
+
+// ============================================================================
+// 3. NVFP4. 1 CTA (256 threads) = 1 row, each thread takes blocks of 16 values.
+//    `t[16]` is only read and written at places the compiler knows, so it stays in registers.
+// ============================================================================
 
 __global__ void __launch_bounds__(kBlockThreads) lora_bake_nvfp4_kernel(
     const uint8_t* __restrict__ src_weight,
     const uint8_t* __restrict__ src_scale,
-    const float* __restrict__ src_scale_2,
+    const float* __restrict__ scale_2,
     uint8_t* __restrict__ dst_weight,
     uint8_t* __restrict__ dst_scale,
-    const float* __restrict__ global_amax_in,  // null unless REFIT with global scale_2 refit
     int32_t rows,
     int32_t cols,
     StrassenLoraBakeDelta delta) {
@@ -822,45 +478,23 @@ __global__ void __launch_bounds__(kBlockThreads) lora_bake_nvfp4_kernel(
     if (row >= rows) {
         return;
     }
-    const int32_t tid = static_cast<int32_t>(threadIdx.x);
-
     load_up_row_smem(delta, row, s_up);
     __syncthreads();
 
-    int32_t lokr_p = 0;
-    int32_t lokr_q = 0;
-    if (delta.lokr_w1 != nullptr && delta.lokr_w2 != nullptr) {
-        const int32_t mapped = (delta.lokr_row_idx != nullptr) ? __ldg(delta.lokr_row_idx + row) : row;
-        lokr_p = mapped / delta.lokr_w2_rows;
-        lokr_q = mapped % delta.lokr_w2_rows;
-    }
-
     const int32_t num_blocks = cols >> 4;
-    const float src_second = __ldg(src_scale_2);
-    float dst_second = src_second;
-    if (delta.grid_mode == STRASSEN_BAKE_GRID_REFIT && global_amax_in != nullptr) {
-        const float amax = __ldg(global_amax_in);
-        dst_second = (amax > 0.0f) ? (amax / kNvfp4Levels) : 1.0f;
-    }
-
-    const float gain = (delta.row_gain != nullptr) ? __ldg(delta.row_gain + row) : 1.0f;
+    const float second = __ldg(scale_2);
     const uint8_t* src_w_row = src_weight + static_cast<int64_t>(row) * (cols >> 1);
-    const uint8_t* src_s_row = src_scale + static_cast<int64_t>(row) * num_blocks;
     uint8_t* dst_w_row = dst_weight + static_cast<int64_t>(row) * (cols >> 1);
-    uint8_t* dst_s_row = dst_scale + static_cast<int64_t>(row) * num_blocks;
 
     const int32_t cached_rank = (delta.rank < kMaxSmemRank) ? delta.rank : kMaxSmemRank;
-    const float* up_row = (delta.rank > kMaxSmemRank && delta.up != nullptr)
-        ? (delta.up + static_cast<int64_t>(row) * delta.rank)
-        : nullptr;
+    const float* up_row = delta.up + static_cast<int64_t>(row) * delta.rank;
 
-    for (int32_t blk = tid; blk < num_blocks; blk += kBlockThreads) {
-        const uint8_t old_sc_code = __ldg(src_s_row + blk) & 0x7Fu;
-        const float old_sc_val = decode_e4m3(old_sc_code);
-        const float old_eff_scale = old_sc_val * src_second * gain;
+    for (int32_t blk = static_cast<int32_t>(threadIdx.x); blk < num_blocks; blk += kBlockThreads) {
+        const int64_t scale_at = nvfp4_scale_at(row, blk, num_blocks);
+        const uint8_t old_code = __ldg(src_scale + scale_at) & 0x7Fu;
+        const float old_step = decode_e4m3(old_code) * second;
         const int32_t col_base = blk << 4;
 
-        // Decode 16 E2M1 nibbles into compile-time-indexed scalar registers (0 spills).
         float t[16];
         uint32_t old_neg_mask = 0u;
 #pragma unroll
@@ -870,146 +504,210 @@ __global__ void __launch_bounds__(kBlockThreads) lora_bake_nvfp4_kernel(
             const uint32_t hi = packed >> 4u;
             if (lo >= 8u) old_neg_mask |= (1u << (2 * i));
             if (hi >= 8u) old_neg_mask |= (1u << (2 * i + 1));
-            t[2 * i] = decode_e2m1(lo) * old_eff_scale;
-            t[2 * i + 1] = decode_e2m1(hi) * old_eff_scale;
+            t[2 * i] = decode_e2m1(lo) * old_step;
+            t[2 * i + 1] = decode_e2m1(hi) * old_step;
         }
 
-        // Add low-rank LoRA delta (reusing `s_up[r]` across all 16 elements).
-        if (delta.rank > 0 && delta.up != nullptr && delta.down != nullptr) {
-            for (int32_t r = 0; r < cached_rank; ++r) {
-                const float u = s_up[r];
-                const float* d_ptr = delta.down + static_cast<int64_t>(r) * cols + col_base;
-#pragma unroll
-                for (int32_t j = 0; j < 16; ++j) {
-                    t[j] = fmaf(u, __ldg(d_ptr + j), t[j]);
-                }
-            }
-            if (up_row != nullptr) {
-                for (int32_t r = cached_rank; r < delta.rank; ++r) {
-                    const float u = __ldg(up_row + r) * delta.alpha;
-                    const float* d_ptr = delta.down + static_cast<int64_t>(r) * cols + col_base;
-#pragma unroll
-                    for (int32_t j = 0; j < 16; ++j) {
-                        t[j] = fmaf(u, __ldg(d_ptr + j), t[j]);
-                    }
-                }
-            }
-        }
-
-        // Add optional LoKr delta.
-        if (delta.lokr_w1 != nullptr && delta.lokr_w2 != nullptr) {
+        for (int32_t r = 0; r < delta.rank; ++r) {
+            const float u = (r < cached_rank) ? s_up[r] : __ldg(up_row + r);
+            const float* d_ptr = delta.down + static_cast<int64_t>(r) * cols + col_base;
 #pragma unroll
             for (int32_t j = 0; j < 16; ++j) {
-                const int32_t col = col_base + j;
-                const int32_t u = col / delta.lokr_w2_cols;
-                const int32_t v = col % delta.lokr_w2_cols;
-                const float w1v = __ldg(delta.lokr_w1 + static_cast<int64_t>(lokr_p) * delta.lokr_w1_cols + u);
-                const float w2v = __ldg(delta.lokr_w2 + static_cast<int64_t>(lokr_q) * delta.lokr_w2_cols + v);
-                t[j] = fmaf(delta.lokr_scale, w1v * w2v, t[j]);
+                t[j] = fmaf(u, __ldg(d_ptr + j), t[j]);
+            }
+        }
+        if (delta.dense != nullptr) {
+            const float* dp = delta.dense + static_cast<int64_t>(row) * cols + col_base;
+#pragma unroll
+            for (int32_t j = 0; j < 16; ++j) {
+                t[j] += dp[j];
             }
         }
 
-        // Add optional dense delta chunk.
-        if (delta.dense_delta != nullptr) {
-            const int64_t row_off = static_cast<int64_t>(row) * cols + col_base;
-            if (delta.dense_delta_is_bf16 != 0) {
-                const __nv_bfloat16* dp = static_cast<const __nv_bfloat16*>(delta.dense_delta) + row_off;
-#pragma unroll
-                for (int32_t j = 0; j < 16; ++j) {
-                    t[j] = fmaf(delta.dense_scale, __bfloat162float(dp[j]), t[j]);
-                }
-            } else {
-                const float* dp = static_cast<const float*>(delta.dense_delta) + row_off;
-#pragma unroll
-                for (int32_t j = 0; j < 16; ++j) {
-                    t[j] = fmaf(delta.dense_scale, dp[j], t[j]);
-                }
-            }
-        }
-
-        // Per-16 block absmax and E4M3 block scale update.
         float block_amax = 0.0f;
 #pragma unroll
         for (int32_t j = 0; j < 16; ++j) {
             block_amax = fmaxf(block_amax, fabsf(t[j]));
         }
+        const float need = (second > 0.0f) ? (block_amax / (6.0f * second)) : 0.0f;
+        const bool grown = (need * 6.0f) > (decode_e4m3(old_code) * 7.0f);
+        const uint8_t code = grown ? e4m3_at_least(need) : old_code;
+        const float step = decode_e4m3(code) * second;
 
-        const float need = (dst_second > 0.0f) ? (block_amax / (6.0f * dst_second)) : 0.0f;
-        const uint8_t fits = e4m3_at_least(need);
-        uint8_t new_sc_code = fits;
-        if (delta.grid_mode == STRASSEN_BAKE_GRID_KEEP) {
-            // Verbatim `lora_bake.py` lines 509 & 987 (`E2M1_OUTGROWN = 7/6`).
-            const bool grown = (need * 6.0f) > (old_sc_val * 7.0f);
-            new_sc_code = grown ? fits : old_sc_code;
+        const uint64_t first = static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col_base);
+#pragma unroll
+        for (int32_t i = 0; i < 8; ++i) {
+            const float p0 = (step > 0.0f) ? (t[2 * i] / step) : 0.0f;
+            const float d0 = noise_to_unit_f32(philox_u32(delta.seed, first + static_cast<uint64_t>(2 * i)));
+            const uint32_t c0 = encode_e2m1_stochastic(p0, d0, (old_neg_mask & (1u << (2 * i))) != 0u);
+
+            const float p1 = (step > 0.0f) ? (t[2 * i + 1] / step) : 0.0f;
+            const float d1 = noise_to_unit_f32(philox_u32(delta.seed, first + static_cast<uint64_t>(2 * i + 1)));
+            const uint32_t c1 = encode_e2m1_stochastic(p1, d1, (old_neg_mask & (1u << (2 * i + 1))) != 0u);
+
+            dst_w_row[(blk << 3) + i] = static_cast<uint8_t>((c0 & 0x0Fu) | ((c1 & 0x0Fu) << 4u));
         }
-        const bool has_delta =
-            (delta.rank > 0 && delta.up != nullptr && delta.down != nullptr) ||
-            (delta.lokr_w1 != nullptr && delta.lokr_w2 != nullptr) ||
-            (delta.dense_delta != nullptr);
-        if (!has_delta && new_sc_code == old_sc_code && dst_second == src_second && gain == 1.0f &&
-            delta.rounding_mode != STRASSEN_BAKE_ROUND_STOCHASTIC) {
-            dst_s_row[blk] = new_sc_code;
-#pragma unroll
-            for (int32_t i = 0; i < 8; ++i) {
-                dst_w_row[(blk << 3) + i] = __ldg(src_w_row + (blk << 3) + i);
-            }
-            continue;
-        }
-        const float unit = decode_e4m3(new_sc_code) * dst_second;
-
-        // Quantize 16 elements and pack in canonical `low_first` order (even=low, odd=high).
-        if (delta.rounding_mode == STRASSEN_BAKE_ROUND_FEEDBACK) {
-            float carry = 0.0f;
-#pragma unroll
-            for (int32_t i = 0; i < 8; ++i) {
-                const float p0 = (unit > 0.0f) ? (t[2 * i] / unit) : 0.0f;
-                const float w0 = p0 + carry;
-                const uint32_t c0 = encode_e2m1_nearest(w0, (old_neg_mask & (1u << (2 * i))) != 0u);
-                carry = w0 - decode_e2m1(c0);
-
-                const float p1 = (unit > 0.0f) ? (t[2 * i + 1] / unit) : 0.0f;
-                const float w1 = p1 + carry;
-                const uint32_t c1 = encode_e2m1_nearest(w1, (old_neg_mask & (1u << (2 * i + 1))) != 0u);
-                carry = w1 - decode_e2m1(c1);
-
-                dst_w_row[(blk << 3) + i] = static_cast<uint8_t>((c0 & 0x0Fu) | ((c1 & 0x0Fu) << 4u));
-            }
-        } else if (delta.rounding_mode == STRASSEN_BAKE_ROUND_STOCHASTIC) {
-            const uint64_t base_idx =
-                static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col_base);
-#pragma unroll
-            for (int32_t i = 0; i < 8; ++i) {
-                const float p0 = (unit > 0.0f) ? (t[2 * i] / unit) : 0.0f;
-                const float d0 = noise_to_unit_f32(philox_u32(delta.seed, base_idx + static_cast<uint64_t>(2 * i)));
-                const uint32_t c0 = encode_e2m1_stochastic(p0, d0, (old_neg_mask & (1u << (2 * i))) != 0u);
-
-                const float p1 = (unit > 0.0f) ? (t[2 * i + 1] / unit) : 0.0f;
-                const float d1 = noise_to_unit_f32(philox_u32(delta.seed, base_idx + static_cast<uint64_t>(2 * i + 1)));
-                const uint32_t c1 = encode_e2m1_stochastic(p1, d1, (old_neg_mask & (1u << (2 * i + 1))) != 0u);
-
-                dst_w_row[(blk << 3) + i] = static_cast<uint8_t>((c0 & 0x0Fu) | ((c1 & 0x0Fu) << 4u));
-            }
-        } else {
-#pragma unroll
-            for (int32_t i = 0; i < 8; ++i) {
-                const float p0 = (unit > 0.0f) ? (t[2 * i] / unit) : 0.0f;
-                const uint32_t c0 = encode_e2m1_nearest(p0, (old_neg_mask & (1u << (2 * i))) != 0u);
-
-                const float p1 = (unit > 0.0f) ? (t[2 * i + 1] / unit) : 0.0f;
-                const uint32_t c1 = encode_e2m1_nearest(p1, (old_neg_mask & (1u << (2 * i + 1))) != 0u);
-
-                dst_w_row[(blk << 3) + i] = static_cast<uint8_t>((c0 & 0x0Fu) | ((c1 & 0x0Fu) << 4u));
-            }
-        }
-
-        dst_s_row[blk] = new_sc_code;
+        dst_scale[scale_at] = code;
     }
 }
 
 // ============================================================================
-// 4. Chunked LoKr Expander (`scale * kron(w1, w2)` -> BF16 or FP32 chunk)
-//    Allows composing multiple LoKr terms into a bounded row-chunk buffer
-//    without ever materializing a full `[rows, cols]` weight matrix in VRAM.
+// 4. W4A8. 1 CTA (256 threads) = 1 row, 1024 columns at a time: 64 groups of 16 values, 512 bytes of codes.
+//    `W4a8` and `bake_w4a8_cpu` in `adapter_cache.rs` do the same on the CPU.
+// ============================================================================
+
+constexpr float kW4a8Within = 1.1f;
+
+// The INT8 value of code `q` in a group with scale `group`, as `w4a8_unpack` makes it.
+__device__ __forceinline__ float w4a8_level(const float* book, int32_t q, float group) {
+    return fminf(fmaxf(rintf(book[q] * group), -127.0f), 127.0f);
+}
+
+// The row's columns `[chunk_base, chunk_base + 1024)` with their change, rotated.
+__device__ __forceinline__ void w4a8_merged_smem(
+    const StrassenLoraBakeDelta& delta,
+    const float* s_up,
+    const float* s_book,
+    float* s_buf,
+    const uint8_t* codes,
+    const uint8_t* groups,
+    float scale,
+    int32_t row,
+    int32_t chunk_base,
+    int32_t cols) {
+    rotated_delta_smem(delta, s_up, s_buf, row, chunk_base, cols);
+    for (int32_t i = 0; i < 4; ++i) {
+        const int32_t local = i * kBlockThreads + static_cast<int32_t>(threadIdx.x);
+        const int32_t col = chunk_base + local;
+        if (col < cols) {
+            const int32_t q = (codes[col >> 1] >> ((col & 1) * 4)) & 15;
+            s_buf[local] += w4a8_level(s_book, q, decode_e4m3(groups[col >> 4])) * scale;
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(kBlockThreads, 2) lora_bake_w4a8_kernel(
+    const uint8_t* src_weight,
+    const uint8_t* src_groups,
+    const float* src_scale,
+    const float* __restrict__ codebook,
+    uint8_t* dst_weight,
+    uint8_t* dst_groups,
+    float* dst_scale,
+    int32_t rows,
+    int32_t cols,
+    StrassenLoraBakeDelta delta) {
+    __shared__ float s_up[kMaxSmemRank];
+    __shared__ float s_buf[1024];
+    __shared__ float s_book[16];
+    __shared__ float s_group[64];
+    __shared__ float s_warp_max[kBlockThreads >> 5];
+
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= rows) {
+        return;
+    }
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const float old_scale = src_scale[row];
+    if (tid < 16) {
+        s_book[tid] = __ldg(codebook + tid);
+    }
+    load_up_row_smem(delta, row, s_up);
+    __syncthreads();
+
+    float top = 0.0f;
+    for (int32_t q = 0; q < 16; ++q) {
+        top = fmaxf(top, fabsf(s_book[q]));
+    }
+    const int64_t first = static_cast<int64_t>(row) * cols;
+    const uint8_t* codes = src_weight + (first >> 1);
+    const uint8_t* groups = src_groups + (first >> 4);
+
+    float thread_amax = 0.0f;
+    for (int32_t chunk_base = 0; chunk_base < cols; chunk_base += 1024) {
+        w4a8_merged_smem(delta, s_up, s_book, s_buf, codes, groups, old_scale, row, chunk_base, cols);
+        for (int32_t i = 0; i < 4; ++i) {
+            const int32_t local = i * kBlockThreads + tid;
+            if (chunk_base + local < cols) {
+                thread_amax = fmaxf(thread_amax, fabsf(s_buf[local]));
+            }
+        }
+        __syncthreads();
+    }
+    const float row_amax = block_reduce_max(thread_amax, s_warp_max);
+    const bool outgrown = row_amax > old_scale * 127.0f * kW4a8Within;
+    const float scale = outgrown ? row_amax / 127.0f : old_scale;
+    if (tid == 0) {
+        dst_scale[row] = scale;
+    }
+
+    for (int32_t chunk_base = 0; chunk_base < cols; chunk_base += 1024) {
+        w4a8_merged_smem(delta, s_up, s_book, s_buf, codes, groups, old_scale, row, chunk_base, cols);
+        // Every code and scale of these columns has been read. One thread for each group.
+        if (tid < 64 && chunk_base + tid * 16 < cols) {
+            float amax = 0.0f;
+            for (int32_t i = 0; i < 16; ++i) {
+                amax = fmaxf(amax, fabsf(s_buf[tid * 16 + i]));
+            }
+            const float need = (scale > 0.0f) ? amax / scale : 0.0f;
+            const int64_t at = ((first + chunk_base) >> 4) + tid;
+            uint8_t code = src_groups[at];
+            const float group = decode_e4m3(code);
+            float reach = 0.0f;
+            for (int32_t q = 0; q < 16; ++q) {
+                reach = fmaxf(reach, fabsf(w4a8_level(s_book, q, group)));
+            }
+            if (outgrown || need > reach * kW4a8Within) {
+                code = e4m3_at_least(fminf(need, 127.0f) / top);
+            }
+            s_group[tid] = decode_e4m3(code);
+            dst_groups[at] = code;
+        }
+        __syncthreads();
+        // Two values are one byte.
+        for (int32_t pair = tid; pair < 512; pair += kBlockThreads) {
+            const int32_t col = chunk_base + 2 * pair;
+            if (col >= cols) {
+                break;
+            }
+            uint32_t packed = 0u;
+            for (int32_t i = 0; i < 2; ++i) {
+                const float value = (scale > 0.0f) ? s_buf[2 * pair + i] / scale : 0.0f;
+                const float group = s_group[pair >> 3];
+                // The levels ascend: the last one that isn't above the value, and the one after it.
+                int32_t above = 0;
+                float low = 0.0f, high = 0.0f;
+                for (int32_t q = 0; q < 16; ++q) {
+                    const float level = w4a8_level(s_book, q, group);
+                    if (level <= value) {
+                        low = level;
+                        above = q + 1;
+                    } else {
+                        high = level;
+                        break;
+                    }
+                }
+                uint32_t code;
+                if (above == 0) {
+                    code = 0u;
+                } else if (above == 16) {
+                    code = 15u;
+                } else {
+                    const uint64_t at = static_cast<uint64_t>(first) + static_cast<uint64_t>(col + i);
+                    const float draw = noise_to_unit_f32(philox_u32(delta.seed, at));
+                    code = static_cast<uint32_t>(above - 1) + ((draw < (value - low) / (high - low)) ? 1u : 0u);
+                }
+                packed |= code << (4 * i);
+            }
+            dst_weight[(first + col) >> 1] = static_cast<uint8_t>(packed);
+        }
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// 5. `scale * kron(w1, w2)` for some rows, into BF16 or FP32.
 // ============================================================================
 
 template <bool OutBf16, bool Accumulate>
@@ -1059,41 +757,10 @@ __global__ void __launch_bounds__(kBlockThreads) lokr_expand_chunk_kernel(
     }
 }
 
-inline int validate_delta(const StrassenLoraBakeDelta* delta, int32_t rows, int32_t cols) {
-    if (delta == nullptr || rows < 0 || cols < 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (delta->rank < 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (delta->rank > 0 && (delta->up == nullptr || delta->down == nullptr)) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if ((delta->lokr_w1 != nullptr) != (delta->lokr_w2 != nullptr)) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (delta->lokr_w1 != nullptr) {
-        if (delta->lokr_w1_rows <= 0 || delta->lokr_w1_cols <= 0 ||
-            delta->lokr_w2_rows <= 0 || delta->lokr_w2_cols <= 0) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        if (static_cast<int64_t>(delta->lokr_w1_cols) * delta->lokr_w2_cols != cols) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-        if (delta->lokr_row_idx == nullptr &&
-            static_cast<int64_t>(delta->lokr_w1_rows) * delta->lokr_w2_rows < rows) {
-            return static_cast<int>(cudaErrorInvalidValue);
-        }
-    }
-    if (delta->rounding_mode < STRASSEN_BAKE_ROUND_NEAREST ||
-        delta->rounding_mode > STRASSEN_BAKE_ROUND_STOCHASTIC) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (delta->grid_mode < STRASSEN_BAKE_GRID_REFIT ||
-        delta->grid_mode > STRASSEN_BAKE_GRID_KEEP) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    return static_cast<int>(cudaSuccess);
+inline bool valid(const StrassenLoraBakeDelta* delta, int32_t rows, int32_t cols, bool gains = false) {
+    return delta != nullptr && rows >= 0 && cols >= 0 && delta->rank >= 0 &&
+        (delta->rank == 0 || (delta->up != nullptr && delta->down != nullptr)) &&
+        (gains || delta->row_gain == nullptr);
 }
 
 }  // namespace
@@ -1110,9 +777,8 @@ STRASSEN_EXPORT int lora_bake_fp8_rowwise(
     int32_t cols,
     const StrassenLoraBakeDelta* delta,
     cudaStream_t stream) {
-    const int rc = strassen_lora_bake::validate_delta(delta, rows, cols);
-    if (rc != static_cast<int>(cudaSuccess)) {
-        return rc;
+    if (!strassen_lora_bake::valid(delta, rows, cols)) {
+        return static_cast<int>(cudaErrorInvalidValue);
     }
     if (rows == 0 || cols == 0) {
         return static_cast<int>(cudaSuccess);
@@ -1138,9 +804,8 @@ STRASSEN_EXPORT int lora_bake_int8_hadamard(
     int32_t cols,
     const StrassenLoraBakeDelta* delta,
     cudaStream_t stream) {
-    const int rc = strassen_lora_bake::validate_delta(delta, rows, cols);
-    if (rc != static_cast<int>(cudaSuccess)) {
-        return rc;
+    if (!strassen_lora_bake::valid(delta, rows, cols, true)) {
+        return static_cast<int>(cudaErrorInvalidValue);
     }
     if (rows == 0 || cols == 0) {
         return static_cast<int>(cudaSuccess);
@@ -1163,18 +828,15 @@ STRASSEN_EXPORT int lora_bake_int8_hadamard(
 STRASSEN_EXPORT int lora_bake_nvfp4(
     const uint8_t* src_weight,
     const uint8_t* src_scale,
-    const float* src_scale_2,
+    const float* scale_2,
     uint8_t* dst_weight,
     uint8_t* dst_scale,
-    float* dst_scale_2,
-    float* global_amax_scratch,
     int32_t rows,
     int32_t cols,
     const StrassenLoraBakeDelta* delta,
     cudaStream_t stream) {
-    const int rc = strassen_lora_bake::validate_delta(delta, rows, cols);
-    if (rc != static_cast<int>(cudaSuccess)) {
-        return rc;
+    if (!strassen_lora_bake::valid(delta, rows, cols)) {
+        return static_cast<int>(cudaErrorInvalidValue);
     }
     if (rows == 0 || cols == 0) {
         return static_cast<int>(cudaSuccess);
@@ -1182,48 +844,47 @@ STRASSEN_EXPORT int lora_bake_nvfp4(
     if ((cols & 15) != 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (src_weight == nullptr || src_scale == nullptr || src_scale_2 == nullptr ||
-        dst_weight == nullptr || dst_scale == nullptr || dst_scale_2 == nullptr) {
+    if (src_weight == nullptr || src_scale == nullptr || scale_2 == nullptr ||
+        dst_weight == nullptr || dst_scale == nullptr) {
         return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const float* amax_ptr = nullptr;
-    if (delta->grid_mode == STRASSEN_BAKE_GRID_REFIT && global_amax_scratch != nullptr) {
-        strassen_lora_bake::zero_f32_kernel<<<1, 1, 0, stream>>>(global_amax_scratch);
-        strassen_lora_bake::nvfp4_global_amax_kernel<<<
-            static_cast<unsigned int>(rows),
-            strassen_lora_bake::kBlockThreads,
-            0,
-            stream>>>(src_weight, src_scale, src_scale_2, global_amax_scratch, rows, cols, *delta);
-        const cudaError_t err1 = cudaGetLastError();
-        if (err1 != cudaSuccess) {
-            return static_cast<int>(err1);
-        }
-        amax_ptr = global_amax_scratch;
     }
     strassen_lora_bake::lora_bake_nvfp4_kernel<<<
         static_cast<unsigned int>(rows),
         strassen_lora_bake::kBlockThreads,
         0,
+        stream>>>(src_weight, src_scale, scale_2, dst_weight, dst_scale, rows, cols, *delta);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int lora_bake_w4a8(
+    const uint8_t* src_weight,
+    const uint8_t* src_groups,
+    const float* src_scale,
+    const float* codebook,
+    uint8_t* dst_weight,
+    uint8_t* dst_groups,
+    float* dst_scale,
+    int32_t rows,
+    int32_t cols,
+    const StrassenLoraBakeDelta* delta,
+    cudaStream_t stream) {
+    if (!strassen_lora_bake::valid(delta, rows, cols) || (cols & 255) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (src_weight == nullptr || src_groups == nullptr || src_scale == nullptr || codebook == nullptr ||
+        dst_weight == nullptr || dst_groups == nullptr || dst_scale == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    strassen_lora_bake::lora_bake_w4a8_kernel<<<
+        static_cast<unsigned int>(rows),
+        strassen_lora_bake::kBlockThreads,
+        0,
         stream>>>(
-        src_weight,
-        src_scale,
-        src_scale_2,
-        dst_weight,
-        dst_scale,
-        amax_ptr,
-        rows,
-        cols,
-        *delta);
-    const cudaError_t err2 = cudaGetLastError();
-    if (err2 != cudaSuccess) {
-        return static_cast<int>(err2);
-    }
-    if (dst_scale_2 != src_scale_2 || amax_ptr != nullptr) {
-        strassen_lora_bake::finalize_nvfp4_scale2_kernel<<<1, 1, 0, stream>>>(
-            src_scale_2, amax_ptr, dst_scale_2);
-        return static_cast<int>(cudaGetLastError());
-    }
-    return static_cast<int>(cudaSuccess);
+        src_weight, src_groups, src_scale, codebook, dst_weight, dst_groups, dst_scale, rows, cols, *delta);
+    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int lokr_expand_chunk(

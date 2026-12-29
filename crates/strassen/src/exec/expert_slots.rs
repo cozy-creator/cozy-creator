@@ -627,10 +627,10 @@ impl ExpertFit {
     fn fewest_bytes(&self, ram: u64) -> u64 {
         let now = self.slots.map_or(0, |s| s.layers);
         let in_ram = |layers| self.layers.iter().take(layers).map(ExpertLayer::bytes_in_ram).sum::<u64>();
-        // What RAM has no room for is read from the file.
         let all = self.layers.len();
-        let most = if self.can_read_file { all } else { self.ram_for.unwrap_or(all).max(now) };
-        let layers = (now..=most).rev().find(|&layers| layers == now || self.can_read_file || in_ram(layers) <= ram).unwrap_or(now);
+        // From the file all of them, but only once that's where they are.
+        let most = if self.in_file { all } else { self.ram_for.unwrap_or(all).max(now) };
+        let layers = (now..=most).rev().find(|&layers| layers == now || self.in_file || in_ram(layers) <= ram).unwrap_or(now);
         self.bytes(Some(SlotLayers { layers, slots: self.fewest() }))
     }
 }
@@ -964,6 +964,41 @@ pub(crate) mod tests {
         assert_eq!(from_file(15 * GIB, 0), (Some((37, 128)), true, true));
         assert_eq!(from_file(6 * GIB, 0), (Some((40, 16)), true, true), "a card without room for a tenth");
         assert_eq!(from_file(5 * GIB, 0), (None, false, false), "nor for what two tokens pick");
+        let mut fit = ExpertFit { can_read_file: true, ..qwen4() };
+        fit.choose(card_of(15 * GIB), GIB / 4, ram_for(0));
+        assert!(fit.can_leave(0) > 5 * GIB, "from the file each layer can have the fewest slots");
+    }
+
+    /// While experts are locked in RAM nothing goes by the file, or what can leave the card for a draft head would grow with it, and an answer
+    /// would be drafted that wasn't before.
+    #[test]
+    fn with_locked_experts_all_is_as_if_there_were_no_file() {
+        let mut compared = 0;
+        for (card, ram, reads) in (10..=48).flat_map(|half| (0..=40).flat_map(move |ram| [Reads::Words, Reads::Prompt, Reads::Piece { first: true }].map(|reads| (half * GIB / 2, ram, reads)))) {
+            let chosen = |can_read_file| {
+                let mut fit = ExpertFit { can_read_file, reads, ..qwen4() };
+                let mut seen = Vec::new();
+                for state in [GIB / 4, 2 * GIB, GIB / 4] {
+                    let changed = fit.choose(card_of(card), state, ram_for(ram));
+                    let bytes = ram as u64 * fit.layers[0].bytes_in_ram();
+                    seen.push((changed, fit.slots, fit.resident, fit.can_leave(bytes), fit.can_leave(u64::MAX)));
+                    fit.steps += MOST_STREAMED;
+                }
+                (seen, fit.in_file)
+            };
+            let (without, _) = chosen(false);
+            if ram > 0 && without.iter().all(|(_, _, resident, ..)| *resident) {
+                assert_eq!(chosen(true), (without, false), "{card} bytes of the card, RAM for {ram} layers, {reads:?}");
+                compared += 1;
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+
+        // 37 layers locked with 26 slots, and RAM for no more: the other three can't leave.
+        let slots = Some(SlotLayers { layers: 37, slots: 26 });
+        let fit = ExpertFit { can_read_file: true, resident: true, slots, ..qwen4() };
+        assert_eq!(fit.can_leave(37 * fit.layers[0].bytes_in_ram()), 0);
+        assert!(fit.can_leave(40 * fit.layers[0].bytes_in_ram()) > GIB);
     }
 
     /// Locking them would hold up an answer, so a choice made anew asks for no RAM: neither when a chat has grown, nor when it's short again.

@@ -51,6 +51,10 @@ pub(super) fn current(_: &Path, _: &ServiceSpec) -> bool {
     false
 }
 
+pub(super) fn ended(_: &ServiceSpec) -> Option<String> {
+    None
+}
+
 pub(super) fn start(dir: &Path, spec: &ServiceSpec) -> Result<Option<Detached>> {
     if running(dir, &spec.name)?.is_some() {
         return Ok(None);
@@ -79,6 +83,11 @@ pub(super) fn announce(dir: &Path, name: &str) -> Result<()> {
         unsafe { FreeConsole() };
     }
     record(dir, name, &Birth::own()?)
+}
+
+/// What this OS's definition says hasn't changed since the first version.
+pub(super) fn renew(_: &Path, _: &ServiceSpec) -> Result<bool> {
+    Ok(false)
 }
 
 /// A detached process leaves its starter's console and job: nothing more is needed.

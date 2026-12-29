@@ -11,6 +11,7 @@
 //!   compatible third-party `.wasm` package).
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
@@ -25,11 +26,11 @@ use ::api::{
         CanonicalMedia, CanonicalPrompt, EnhancerMode, guide_sha256, resolve_prompt_guide,
     },
     error::{Error, Kind},
-    interface::{Callable, Interface, Type},
+    interface::{Callable, Field, Interface, Type},
     machine::Priority,
     param_inference::{
         InferableParamSpec, collect_explicit_fields, collect_inferable_params,
-        sanitize_param_value,
+        is_param_locked, sanitize_param_value,
     },
 };
 use futures_util::{
@@ -161,9 +162,10 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
+    /// `unagreed`: it would download more to a person's own computer than they agreed to, as its machine says (`vlm::unagreed`).
     /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended. `refused`:
     /// its rewriter gave no usable answer, and why.
-    Skipped { note: String, no_room: bool, unsent: Option<Error>, refused: Option<String> },
+    Skipped { note: String, no_room: bool, unagreed: Option<Error>, unsent: Option<Error>, refused: Option<String> },
     /// The same, for a model that reads its prompt in a form of its own: nothing is sent to it until a person says so (cl-1819).
     Unwritten(Error),
     Off,
@@ -210,6 +212,14 @@ pub(crate) struct Rewriting {
 pub(crate) const UNWRITTEN: &str = "prompt_unwritten";
 
 impl Rewriting {
+    /// What its model is called.
+    pub(crate) fn reads(&self) -> String {
+        if self.mode == EnhancerMode::Qwen4 { "Qwen4".into() } else { self.label.clone() }
+    }
+
+    /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
+    pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
+
     /// The same words written another way: they take the place of those written before (`cache_key`).
     fn anew(mut self) -> Self {
         self.input.insert("seed".into(), json!(fresh_seed()));
@@ -225,6 +235,8 @@ pub(crate) struct Place {
     /// Nobody named the machine in `on` for it: were that one lost, the rewrite is placed again.
     pub placed: bool,
     pub hub: String,
+    /// `RunRequest::downloads`.
+    pub downloads: ::api::machine::Allowed,
     /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
     pub priority: Priority,
     pub cancel: Option<watch::Receiver<bool>>,
@@ -233,6 +245,8 @@ pub(crate) struct Place {
     /// Its box's turn to have a rewrite made ahead (cl-1766), kept until its run has ended or is being stopped: whoever asks may go while
     /// that is still being recorded.
     pub turn: Option<Turn>,
+    /// Told its run, once there is one.
+    pub began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>>,
 }
 
 pub(crate) type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
@@ -305,6 +319,21 @@ pub(crate) fn rewriters(mode: &EnhancerMode, target: &str) -> Vec<String> {
     own.filter_map(|slot| slot.default.as_deref().map(named)).collect()
 }
 
+/// What rewrites a prompt for `entrypoint` of `package` in `mode`, asked before there is one: its models are the same for every prompt,
+/// but for whether it has `pictures`.
+pub(crate) fn rewriting_ahead(package: &str, entrypoint: &str, interface: &Interface, made: &Map<String, Value>, pictures: bool, mode: EnhancerMode) -> Option<Rewriting> {
+    let callable = interface.callables.iter().find(|callable| callable.name == entrypoint)?;
+    let picture = json!({"slot": 1, "role": "edit", "kind": "image", "label": "<image1>", "asset": "sha256:0"});
+    let media = if pictures { vec![picture] } else { vec![] };
+    let canonical = serde_json::from_value(json!({"prompt": "-", "media": media})).ok()?;
+    let target = format!("{package}/{entrypoint}");
+    let prompt = PromptFor {
+        package, entrypoint, model_target: &target, callable, interface: Some(interface), made, canonical: &canonical,
+        explicit_inputs: &Map::new(), explicit_fields: None, mode,
+    };
+    prompt.rewriting()
+}
+
 /// Built-in LLM and enhancer packages that must never recursively enhance their own prompts.
 pub(crate) fn is_non_enhanced_package(package: &str) -> bool {
     let short = package.trim().strip_prefix("_/").unwrap_or(package.trim());
@@ -339,6 +368,8 @@ pub(crate) struct EnhancerService {
     in_flight: Arc<Mutex<HashMap<String, (u64, WeakShared<Rewrite>)>>>,
     /// Counts the rewrites as they begin: of two with one key, as a Refresh makes them, the later one's words count.
     numbers: Arc<AtomicU64>,
+    /// The run that makes each rewrite under way, by its key, with its number.
+    runs: Arc<Mutex<HashMap<String, (u64, crate::RunId)>>>,
     /// The keys of those whose rewriter gave no usable answer: asked again, each needs another seed, or it gives the same one.
     refused: Arc<Mutex<HashSet<String>>>,
 }
@@ -352,10 +383,17 @@ impl Drop for InFlight {
         if in_flight.get(&self.1).is_some_and(|(number, _)| *number == self.2) {
             in_flight.remove(&self.1);
         }
+        drop(in_flight);
+        self.0.runs.lock().expect("enhancer runs lock").retain(|key, (number, _)| (&*key, *number) != (&self.1, self.2));
     }
 }
 
 impl EnhancerService {
+    /// The run that rewrites the prompts `project` waits for under each key now (`Rewriting::key`).
+    pub(crate) fn runs(&self) -> HashMap<String, crate::RunId> {
+        self.runs.lock().expect("enhancer runs lock").iter().map(|(key, (_, run))| (key.clone(), run.clone())).collect()
+    }
+
     /// `project` is let go, by a lock for one: how its prompts were rewritten isn't kept.
     pub(crate) fn forget(&self, project: &str) {
         let (its, mut cache) = (owned(project, ""), self.cache.lock().expect("enhancer cache lock"));
@@ -388,7 +426,7 @@ impl EnhancerService {
             force,
             hard_fail,
             None,
-            |_| run_enhancer(),
+            |_, _| run_enhancer(),
         )
         .await
     }
@@ -409,7 +447,7 @@ impl EnhancerService {
         run_enhancer: F,
     ) -> Result<EnhanceOutcome, Error>
     where
-        F: FnOnce(Option<oneshot::Sender<()>>) -> Fut,
+        F: FnOnce(Option<oneshot::Sender<()>>, u64) -> Fut,
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         if *mode == EnhancerMode::Off {
@@ -445,7 +483,7 @@ impl EnhancerService {
                     None => {
                         let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
                         let number = self.numbers.fetch_add(1, Ordering::Relaxed);
-                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take()));
+                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take(), number));
                         in_flight.insert(cache_key.clone(), (number, rewrite.downgrade().expect("not polled yet")));
                         (rewrite, false)
                     }
@@ -462,6 +500,7 @@ impl EnhancerService {
                     note: fail.note,
                     no_room: ["machine_disk_full", crate::project::UNSENT].contains(&fail.error.code.as_str()),
                     refused: (fail.error.code == vlm::REFUSED).then(|| fail.error.message.clone()),
+                    unagreed: Some(&fail.error).filter(|error| error.code == vlm::UNAGREED).cloned(),
                     unsent: Some(fail.error).filter(|error| error.code == crate::project::UNSENT),
                 }),
             };
@@ -566,41 +605,56 @@ impl EnhancerService {
     }
 
     /// What `rewriting` comes to ([`Self::enhance`]).
-    pub(crate) async fn rewritten(
-        &self,
+    ///
+    /// Returns a type-erased [`BoxFuture`] to break the async `Send` auto-trait cycle with
+    /// `vlm::submit_internal_run` -> `runs::request_vlm`.
+    pub(crate) fn rewritten<'a>(
+        &'a self,
         api: &Arc<Api>,
         rewriting: Rewriting,
         mut place: Place,
         force: bool,
         hard_fail: bool,
-    ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, mut input, cache_key, mode, label, inferable_params, model, in_form } = rewriting;
-        let own = matches!(mode, EnhancerMode::Custom(_));
-        let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
-        let in_line = place.in_line.take();
-        let key = owned(&project, &cache_key);
-        if self.refused.lock().expect("refused lock").contains(&key) {
-            input.insert("seed".into(), json!(fresh_seed()));
+    ) -> BoxFuture<'a, Result<EnhanceOutcome, Error>> {
+        let api = api.clone();
+        async move {
+            let Rewriting { target, mut input, cache_key, mode, label, inferable_params, model, in_form } = rewriting;
+            let own = matches!(mode, EnhancerMode::Custom(_));
+            let project = place.project.clone().unwrap_or_default();
+            let in_line = place.in_line.take();
+            let key = owned(&project, &cache_key);
+            let (runs, by) = (self.runs.clone(), key.clone());
+            if self.refused.lock().expect("refused lock").contains(&key) {
+                input.insert("seed".into(), json!(fresh_seed()));
+            }
+            let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line, number| async move {
+                if own {
+                    without_unknown_seed(&api, &place, &target, &mut input).await;
+                }
+                let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
+                    Some(Box::new(move |run| {
+                        let mut runs = runs.lock().expect("enhancer runs lock");
+                        if runs.get(&by).is_none_or(|(newer, _)| *newer < number) {
+                            runs.insert(by, (number, run.clone()));
+                        }
+                    }));
+                EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, began, ..place }, &target, input).await?)
+            })
+            .await?;
+            let EnhanceOutcome::Skipped { refused: Some(why), no_room, unagreed, unsent, .. } = outcome else {
+                if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
+                    self.refused.lock().expect("refused lock").remove(&key);
+                }
+                return Ok(outcome);
+            };
+            self.refused.lock().expect("refused lock").insert(key);
+            let headline = format!("The prompt couldn't be rewritten for {}", if model.is_empty() { "its model" } else { &model });
+            Ok(match in_form {
+                true => EnhanceOutcome::Unwritten(Error::new(Kind::Validation, UNWRITTEN, format!("{headline}.")).remedy(why)),
+                false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unagreed, unsent, refused: Some(why) },
+            })
         }
-        let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
-            if own {
-                without_unknown_seed(&api, &place, &target, &mut input).await;
-            }
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
-        })
-        .await?;
-        let EnhanceOutcome::Skipped { refused: Some(why), no_room, unsent, .. } = outcome else {
-            if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
-                self.refused.lock().expect("refused lock").remove(&key);
-            }
-            return Ok(outcome);
-        };
-        self.refused.lock().expect("refused lock").insert(key);
-        let headline = format!("The prompt couldn't be rewritten for {}", if model.is_empty() { "its model" } else { &model });
-        Ok(match in_form {
-            true => EnhanceOutcome::Unwritten(Error::new(Kind::Validation, UNWRITTEN, format!("{headline}.")).remedy(why)),
-            false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unsent, refused: Some(why) },
-        })
+        .boxed()
     }
 }
 
@@ -614,6 +668,23 @@ async fn without_unknown_seed(api: &Arc<Api>, place: &Place, target: &str, input
     let Some(callable) = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == function)) else { return };
     if !callable.request.open && !callable.has_field("seed") {
         input.remove("seed");
+    }
+}
+
+/// Marks `pickup` as present in `fields` when a project render supplies `pickup` out-of-band
+/// (`next.take.pickup`), keeping `PromptFor::rewriting()` aligned with
+/// `binder::Binder::inferred_top_level_value()` for `When("pickup")` inferable fields such as
+/// `carried_frames` (`cl-1844`).
+pub(crate) fn prompt_inputs_with_pickup<'a>(
+    fields: &'a Map<String, Value>,
+    has_pickup: bool,
+) -> Cow<'a, Map<String, Value>> {
+    if has_pickup && fields.get("pickup").is_none_or(Value::is_null) {
+        let mut with_pickup = fields.clone();
+        with_pickup.insert("pickup".to_owned(), Value::Bool(true));
+        Cow::Owned(with_pickup)
+    } else {
+        Cow::Borrowed(fields)
     }
 }
 
@@ -878,11 +949,26 @@ fn is_blank_single_image_outpaint(
         && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
 }
 
+fn is_unset_inferable(
+    callable: &Callable,
+    name: &str,
+    explicit_fields: &BTreeSet<String>,
+) -> bool {
+    callable.field(name).is_some_and(Field::is_inferable)
+        && !is_param_locked(callable, name, explicit_fields)
+}
+
 fn resolve_canonical_duration_s(
     callable: &Callable,
     primary: &Map<String, Value>,
     fallback: Option<&Map<String, Value>>,
+    explicit_fields: &BTreeSet<String>,
 ) -> Option<f64> {
+    if is_unset_inferable(callable, "duration_s", explicit_fields)
+        || is_unset_inferable(callable, "duration", explicit_fields)
+    {
+        return None;
+    }
     let extract = |map: &Map<String, Value>| {
         ["duration_s", "duration"]
             .into_iter()
@@ -907,7 +993,11 @@ fn resolve_canonical_bool(
     name: &str,
     primary: &Map<String, Value>,
     fallback: Option<&Map<String, Value>>,
+    explicit_fields: &BTreeSet<String>,
 ) -> Option<bool> {
+    if is_unset_inferable(callable, name, explicit_fields) {
+        return None;
+    }
     primary
         .get(name)
         .and_then(Value::as_bool)
@@ -935,13 +1025,14 @@ pub(crate) fn compile_project_prompt(
     let mut raw_call = *call;
     raw_call.enhanced = None;
     let bound = binder::bind(&raw_call)?;
+    let explicit_fields = collect_explicit_fields(call.fields);
     // A trimmed plate isn't cut yet, so its clip and range say which it is.
     let plate = file_at(&bound.payload, "plate").and_then(|file| match file.strip_prefix(binder::CUT) {
         Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),
         None => file.starts_with("sha256:").then(|| file.to_owned()),
     });
     let edits = plate.map(|plate| ("video", plate));
-    Ok(canonical(call.callable, &bound.payload, call.fields, edits))
+    Ok(canonical(call.callable, &bound.payload, call.fields, edits, &explicit_fields))
 }
 
 /// Compiles an already-bound `cozy run` request payload into a [`CanonicalPrompt`] for direct CLI
@@ -949,6 +1040,7 @@ pub(crate) fn compile_project_prompt(
 pub(crate) fn compile_bound_prompt(
     callable: &Callable,
     payload: &Map<String, Value>,
+    explicit_fields: &BTreeSet<String>,
 ) -> Option<CanonicalPrompt> {
     let references = payload.get(binder::primary_prompt_field(callable)?).map(needs::labels::references).unwrap_or_default();
     let given = |asset: &str, role: Option<&str>| references.iter().any(|one| {
@@ -958,8 +1050,12 @@ pub(crate) fn compile_bound_prompt(
     // The picture an upscale or an image-to-image starts from is shown to the rewriter as well, which the words may not say.
     let edits = held("plate").filter(|plate| !given(plate, Some("edit"))).map(|plate| ("video", plate.to_owned()))
         .or_else(|| held("image").filter(|image| !given(image, None)).map(|image| ("image", image.to_owned())));
-    let mut prompt = canonical(callable, payload, payload, edits)?;
-    prompt.edit_mode = words_of(payload.get("edit"));
+    let mut prompt = canonical(callable, payload, payload, edits, explicit_fields)?;
+    prompt.edit_mode = if is_unset_inferable(callable, "edit", explicit_fields) {
+        None
+    } else {
+        words_of(payload.get("edit"))
+    };
     Some(prompt)
 }
 
@@ -974,12 +1070,14 @@ fn words_of(value: Option<&Value>) -> Option<String> {
 }
 
 /// What a rewriter is told of a bound call, the same for a box and for `cozy run` (cl-1804). `fields` is what was asked, for what
-/// `payload` leaves out; `edits`, the kind and file of what it works on, where that isn't in the prompt.
+/// `payload` leaves out; `edits`, the kind and file of what it works on, where that isn't in the prompt; `explicit_fields`, the user-locked
+/// fields so unset inferable fields are omitted instead of backfilled with schema defaults (`cl-1844`).
 fn canonical(
     callable: &Callable,
     payload: &Map<String, Value>,
     fields: &Map<String, Value>,
     edits: Option<(&str, String)>,
+    explicit_fields: &BTreeSet<String>,
 ) -> Option<CanonicalPrompt> {
     let primary_field = binder::primary_prompt_field(callable)?;
     let written = payload.get(primary_field)?;
@@ -1017,7 +1115,11 @@ fn canonical(
     };
     // What it edits is bound apart from the prompt's mentions. The rewriter hears its role and which it is, without a label its words
     // could take for one of theirs. Only images are attached to the vision model.
-    let edit_mode = edits.as_ref().and_then(|_| request.get("edit")?.as_str().map(str::to_owned));
+    let edit_mode = if is_unset_inferable(callable, "edit", explicit_fields) {
+        None
+    } else {
+        edits.as_ref().and_then(|_| request.get("edit")?.as_str().map(str::to_owned))
+    };
     if let Some((kind, asset)) = edits {
         media.insert(0, unnamed("edit", kind, asset));
     }
@@ -1039,10 +1141,14 @@ fn canonical(
         prompt: prompt.to_owned(),
         edit_mode,
         negative_prompt: words_of(bound("negative_prompt")),
-        aspect_ratio: words_of(bound("aspect_ratio")),
-        duration_s: resolve_canonical_duration_s(callable, payload, Some(fields)),
-        generate_audio: resolve_canonical_bool(callable, "generate_audio", payload, Some(fields)),
-        hear_source_audio: resolve_canonical_bool(callable, "hear_source_audio", payload, Some(fields)),
+        aspect_ratio: if is_unset_inferable(callable, "aspect_ratio", explicit_fields) {
+            None
+        } else {
+            words_of(bound("aspect_ratio"))
+        },
+        duration_s: resolve_canonical_duration_s(callable, payload, Some(fields), explicit_fields),
+        generate_audio: resolve_canonical_bool(callable, "generate_audio", payload, Some(fields), explicit_fields),
+        hear_source_audio: resolve_canonical_bool(callable, "hear_source_audio", payload, Some(fields), explicit_fields),
         media,
     })
 }
@@ -1068,9 +1174,11 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
 }
 
 /// Applies validated inferred parameters returned by `_/prompt-enhancer/enhance` onto a direct
-/// `cozy run` payload, strictly honoring `explicit_fields` precedence and `allowed_specs`
-/// allowlisting (`xs-291`). Returns the exact map of applied parameters for provenance recording.
+/// `cozy run` payload, strictly honoring alias-aware `explicit_fields` precedence and
+/// `allowed_specs` allowlisting (`xs-291`). Returns the exact map of applied parameters for
+/// provenance recording.
 pub(crate) fn apply_inferred_params_to_payload(
+    callable: Option<&Callable>,
     payload: &mut Map<String, Value>,
     inferred: &BTreeMap<String, Value>,
     allowed_specs: &[InferableParamSpec],
@@ -1078,9 +1186,15 @@ pub(crate) fn apply_inferred_params_to_payload(
 ) -> BTreeMap<String, Value> {
     let has_edit_frame = explicit_fields.contains("edit_frame")
         || payload.get("edit_frame").is_some_and(|v| !v.is_null());
+    let has_first_frame = explicit_fields.contains("first_frame")
+        || payload.get("first_frame").is_some_and(|v| !v.is_null());
     let mut applied = BTreeMap::new();
     for (key, raw_val) in inferred {
-        if explicit_fields.contains(key) || (key == "aspect_ratio" && has_edit_frame) {
+        let locked = match callable {
+            Some(c) => is_param_locked(c, key, explicit_fields),
+            None => explicit_fields.contains(key),
+        };
+        if locked || (key == "aspect_ratio" && (has_edit_frame || has_first_frame)) {
             continue;
         }
         let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
@@ -1089,7 +1203,13 @@ pub(crate) fn apply_inferred_params_to_payload(
         let Some(clean) = sanitize_param_value(raw_val, spec) else {
             continue;
         };
-        if !payload.get(key).is_some_and(|v| !v.is_null()) {
+        let alias_in_payload = callable.is_some_and(|c| {
+            c.field(key).is_some_and(|f| {
+                f.aliases()
+                    .any(|alias| payload.get(alias).is_some_and(|v| !v.is_null()))
+            })
+        });
+        if !alias_in_payload && !payload.get(key).is_some_and(|v| !v.is_null()) {
             payload.insert(key.clone(), clean.clone());
             applied.insert(key.clone(), clean);
         }
@@ -1700,7 +1820,8 @@ mod tests {
     fn what_binding_leaves_nothing_of_isnt_told_as_typed() {
         let tool = ::api::builtins::find("qwen-image-2").unwrap().interface().callables.into_iter().find(|it| it.name == "image").unwrap();
         let fields = |negative: Value| Map::from_iter([("prompt".to_owned(), json!("A fox")), ("negative_prompt".to_owned(), negative)]);
-        let told = |payload: &Map<String, Value>| canonical(&tool, payload, &fields(json!("<Fog>")), None).unwrap().negative_prompt;
+        let empty = BTreeSet::new();
+        let told = |payload: &Map<String, Value>| canonical(&tool, payload, &fields(json!("<Fog>")), None, &empty).unwrap().negative_prompt;
         assert_eq!(told(&fields(json!(""))), None);
         assert_eq!(told(&Map::from_iter([("prompt".to_owned(), json!("A fox"))])).as_deref(), Some("<Fog>"));
     }
@@ -1725,8 +1846,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let map_canonical =
-            compile_bound_prompt(klein_call, &map_payload).expect("map-form references compiled");
+        let map_canonical = compile_bound_prompt(
+            klein_call,
+            &map_payload,
+            &collect_explicit_fields(&map_payload),
+        )
+        .expect("map-form references compiled");
         assert_eq!(map_canonical.media.len(), 2);
         assert_eq!(map_canonical.media[0].asset, "sha256:1111");
         assert_eq!(map_canonical.media[0].role, "edit");
@@ -1750,8 +1875,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let upscale_canonical =
-            compile_bound_prompt(upscale_call, &upscale_payload).expect("upscale compiled");
+        let upscale_canonical = compile_bound_prompt(
+            upscale_call,
+            &upscale_payload,
+            &collect_explicit_fields(&upscale_payload),
+        )
+        .expect("upscale compiled");
         assert_eq!(upscale_canonical.media.len(), 2);
         assert_eq!(upscale_canonical.media[0].slot, 1);
         assert_eq!(upscale_canonical.media[0].role, "edit");
@@ -1779,8 +1908,12 @@ mod tests {
             }
         }))
         .unwrap();
-        let plate_canonical =
-            compile_bound_prompt(edit_call, &plate_payload).expect("plate compiled");
+        let plate_canonical = compile_bound_prompt(
+            edit_call,
+            &plate_payload,
+            &collect_explicit_fields(&plate_payload),
+        )
+        .expect("plate compiled");
         assert_eq!(plate_canonical.edit_mode.as_deref(), Some("replace"));
         assert_eq!(plate_canonical.media.len(), 2);
         assert_eq!(plate_canonical.media[0].slot, 1);
@@ -1814,7 +1947,10 @@ mod tests {
             "edit_frame": outpaint,
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &blank_payload).is_none());
+        assert!(
+            compile_bound_prompt(qwen2_call, &blank_payload, &collect_explicit_fields(&blank_payload))
+                .is_none()
+        );
 
         // 2. CJK edit prompt + outpaint `edit_frame` -> NOT blank, still enhances.
         let cjk_payload: Map<String, Value> = serde_json::from_value(json!({
@@ -1827,7 +1963,10 @@ mod tests {
             "edit_frame": outpaint,
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &cjk_payload).is_some());
+        assert!(
+            compile_bound_prompt(qwen2_call, &cjk_payload, &collect_explicit_fields(&cjk_payload))
+                .is_some()
+        );
 
         // 3. Prompted pure outpaint (`preserve_interior: true` + extension guidance) -> enhances.
         let guided_payload: Map<String, Value> = serde_json::from_value(json!({
@@ -1840,7 +1979,10 @@ mod tests {
             "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": true},
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &guided_payload).is_some());
+        assert!(
+            compile_bound_prompt(qwen2_call, &guided_payload, &collect_explicit_fields(&guided_payload))
+                .is_some()
+        );
 
         // 4. Multi-ref outpaint -> always enhances (Workflow 2).
         let multi_payload: Map<String, Value> = serde_json::from_value(json!({
@@ -1854,7 +1996,10 @@ mod tests {
             "edit_frame": outpaint,
         }))
         .unwrap();
-        assert!(compile_bound_prompt(qwen2_call, &multi_payload).is_some());
+        assert!(
+            compile_bound_prompt(qwen2_call, &multi_payload, &collect_explicit_fields(&multi_payload))
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -1937,7 +2082,7 @@ mod tests {
                 false,
                 false,
                 None,
-                |_| async {
+                |_, _| async {
                     Ok(EnhancerPackageReply {
                         prompt: "A sweeping wide panoramic sunset over ridges.".into(),
                         rewriter: Some("qwen4".into()),
@@ -1960,16 +2105,43 @@ mod tests {
             other => panic!("expected Enhanced, got {other:?}"),
         }
 
-        // 3. `apply_inferred_params_to_payload` sets what's unset and never what's explicit.
+        // 3. `apply_inferred_params_to_payload` sets what's unset and never what's explicit (including aliases).
         let inferred = BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]);
         let allowed = &rw_unset.inferable_params;
         let mut payload = Map::from_iter([("aspect_ratio".into(), json!("1:1"))]);
         let explicit = BTreeSet::from(["aspect_ratio".to_owned()]);
-        assert!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &explicit).is_empty());
+        assert!(
+            apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &inferred, allowed, &explicit)
+                .is_empty()
+        );
         assert_eq!(payload["aspect_ratio"], json!("1:1"));
         payload.clear();
-        assert_eq!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &BTreeSet::new()), inferred);
+        assert_eq!(
+            apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &inferred, allowed, &BTreeSet::new()),
+            inferred
+        );
         assert_eq!(payload["aspect_ratio"], json!("16:9"));
+
+        // Alias lock (`duration=` blocks inferred `duration_s` on `minimax-h3/generate`).
+        let h3_iface = ::api::builtins::find("minimax-h3").expect("minimax-h3").interface();
+        let h3_gen = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let h3_allowed = collect_inferable_params(h3_gen, &Map::new(), &BTreeSet::new());
+        let h3_inferred = BTreeMap::from([
+            ("duration_s".into(), json!(12.0)),
+            ("generate_audio".into(), json!(false)),
+        ]);
+        let mut alias_payload = Map::new();
+        let alias_explicit = BTreeSet::from(["duration".to_owned()]);
+        let alias_applied = apply_inferred_params_to_payload(
+            Some(h3_gen),
+            &mut alias_payload,
+            &h3_inferred,
+            &h3_allowed,
+            &alias_explicit,
+        );
+        assert_eq!(alias_applied, BTreeMap::from([("generate_audio".into(), json!(false))]));
+        assert!(!alias_payload.contains_key("duration_s"));
+        assert_eq!(alias_payload["generate_audio"], json!(false));
     }
 
     #[test]
@@ -1987,17 +2159,98 @@ mod tests {
             .find(|c| c.name == "edit")
             .unwrap();
 
-        // 1. Default `minimax-h3/generate` resolves schema defaults (5.0s, generate_audio=true, hear_source_audio=false).
-        let gen_default_payload: Map<String, Value> = serde_json::from_value(json!({
+        // 1. Unset `minimax-h3/generate` omits inferable `duration_s`/`generate_audio`/`hear_source_audio`
+        //    from `CanonicalPrompt` so the user JSON never contradicts `inferable_params` (`cl-1844`).
+        let gen_unset_payload: Map<String, Value> = serde_json::from_value(json!({
             "prompt": { "text": "A sailboat crossing calm turquoise water." }
         }))
         .unwrap();
-        let gen_default = compile_bound_prompt(gen_call, &gen_default_payload).unwrap();
-        assert_eq!(gen_default.duration_s, Some(5.0));
-        assert_eq!(gen_default.generate_audio, Some(true));
-        assert_eq!(gen_default.hear_source_audio, Some(false));
+        let gen_unset_explicit = collect_explicit_fields(&gen_unset_payload);
+        let gen_unset = compile_bound_prompt(gen_call, &gen_unset_payload, &gen_unset_explicit).unwrap();
+        assert_eq!(gen_unset.duration_s, None);
+        assert_eq!(gen_unset.generate_audio, None);
+        assert_eq!(gen_unset.hear_source_audio, None);
+        let gen_unset_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: &gen_unset_payload,
+            explicit_fields: Some(&gen_unset_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+        assert_eq!(
+            gen_unset_rw.inferable_params.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["duration_s", "hear_source_audio", "generate_audio"]
+        );
+        assert!(!gen_unset_rw.input.contains_key("duration_s"));
+        assert!(!gen_unset_rw.input.contains_key("generate_audio"));
+        assert!(!gen_unset_rw.input.contains_key("hear_source_audio"));
 
-        // 2. Explicit overrides (15s, muted) plumb through `build_enhancer_input` and produce a distinct cache key.
+        // 1b. Project `--pickup` renders supply `pickup` out-of-band via `next.take.pickup`;
+        //     `prompt_inputs_with_pickup` offers `carried_frames` (`When("pickup")`) to Qwen-4
+        //     with a distinct cache key, while explicit `carried_frames` stays locked (`cl-1844`).
+        let pickup_inputs = prompt_inputs_with_pickup(&gen_unset_payload, true);
+        let gen_pickup_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: pickup_inputs.as_ref(),
+            explicit_fields: Some(&gen_unset_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("pickup rewriting built");
+        assert_eq!(
+            gen_pickup_rw
+                .inferable_params
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "duration_s",
+                "hear_source_audio",
+                "generate_audio",
+                "carried_frames",
+            ]
+        );
+        assert_ne!(gen_pickup_rw.cache_key, gen_unset_rw.cache_key);
+
+        let mut explicit_with_carried = gen_unset_explicit.clone();
+        explicit_with_carried.insert("carried_frames".to_owned());
+        let gen_pickup_locked_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: pickup_inputs.as_ref(),
+            explicit_fields: Some(&explicit_with_carried),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("pickup locked rewriting built");
+        assert!(
+            !gen_pickup_locked_rw
+                .inferable_params
+                .iter()
+                .any(|s| s.name == "carried_frames"),
+            "explicit carried_frames must stay locked on pickup renders"
+        );
+
+        // 2. Explicit overrides (15s, muted) plumb through `build_enhancer_input`, suppress `inferable_params`,
+        //    and produce a distinct cache key.
         let gen_15_muted_payload: Map<String, Value> = serde_json::from_value(json!({
             "prompt": { "text": "A sailboat crossing calm turquoise water." },
             "duration_s": 15.0,
@@ -2005,7 +2258,9 @@ mod tests {
             "hear_source_audio": false
         }))
         .unwrap();
-        let gen_15_muted = compile_bound_prompt(gen_call, &gen_15_muted_payload).unwrap();
+        let gen_15_explicit = collect_explicit_fields(&gen_15_muted_payload);
+        let gen_15_muted =
+            compile_bound_prompt(gen_call, &gen_15_muted_payload, &gen_15_explicit).unwrap();
         assert_eq!(gen_15_muted.duration_s, Some(15.0));
         assert_eq!(gen_15_muted.generate_audio, Some(false));
         assert_eq!(gen_15_muted.hear_source_audio, Some(false));
@@ -2023,30 +2278,49 @@ mod tests {
         assert_eq!(wire.get("generate_audio"), Some(&json!(false)));
         assert_eq!(wire.get("hear_source_audio"), Some(&json!(false)));
         assert_ne!(
-            gen_default.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g"),
+            gen_unset.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g"),
             gen_15_muted.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g")
         );
 
-        // 3. `minimax-h3/edit` defaults to hear_source_audio=true, generate_audio=false, duration_s=None unless specified.
+        // 3. Unset `minimax-h3/edit` omits inferable `edit_mode`/`generate_audio`/`hear_source_audio`, and has no length to say;
+        //    explicit `edit` populates `edit_mode` and removes `edit` from `inferable_params`.
         let edit_payload: Map<String, Value> = serde_json::from_value(json!({
             "plate": "sha256:cccc",
             "prompt": { "text": "Replace the jacket with a dark wool coat." }
         }))
         .unwrap();
-        let edit_canonical = compile_bound_prompt(edit_call, &edit_payload).unwrap();
+        let edit_explicit = collect_explicit_fields(&edit_payload);
+        let edit_canonical = compile_bound_prompt(edit_call, &edit_payload, &edit_explicit).unwrap();
+        assert_eq!(edit_canonical.edit_mode, None);
         assert_eq!(edit_canonical.duration_s, None);
-        assert_eq!(edit_canonical.generate_audio, Some(false));
-        assert_eq!(edit_canonical.hear_source_audio, Some(true));
+        assert_eq!(edit_canonical.generate_audio, None);
+        assert_eq!(edit_canonical.hear_source_audio, None);
 
-        // 4. Explicit `"duration_s": null` never shadows `"duration": 15.0`.
+        let edit_locked_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:cccc",
+            "edit": "character_swap",
+            "prompt": { "text": "Replace the jacket with a dark wool coat." }
+        }))
+        .unwrap();
+        let edit_locked_explicit = collect_explicit_fields(&edit_locked_payload);
+        let edit_locked =
+            compile_bound_prompt(edit_call, &edit_locked_payload, &edit_locked_explicit).unwrap();
+        assert_eq!(edit_locked.edit_mode.as_deref(), Some("character_swap"));
+        assert_eq!(edit_locked.duration_s, None);
+
+        // 4. Explicit `"duration_s": null` never shadows `"duration": 15.0` (alias locks `duration_s`).
         let null_shadow_payload: Map<String, Value> = serde_json::from_value(json!({
             "prompt": { "text": "A sailboat crossing calm turquoise water." },
             "duration_s": null,
             "duration": 15.0
         }))
         .unwrap();
-        let null_shadow = compile_bound_prompt(gen_call, &null_shadow_payload).unwrap();
+        let null_shadow_explicit = collect_explicit_fields(&null_shadow_payload);
+        let null_shadow =
+            compile_bound_prompt(gen_call, &null_shadow_payload, &null_shadow_explicit).unwrap();
         assert_eq!(null_shadow.duration_s, Some(15.0));
+        assert_eq!(null_shadow.generate_audio, None);
+        assert_eq!(null_shadow.hear_source_audio, None);
 
         // 5. Image models leave all three video/audio fields omitted (`None`).
         let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
@@ -2058,7 +2332,9 @@ mod tests {
             .unwrap();
         let img_payload: Map<String, Value> =
             serde_json::from_value(json!({ "prompt": "A red fox in snow." })).unwrap();
-        let img_canonical = compile_bound_prompt(klein_call, &img_payload).unwrap();
+        let img_canonical =
+            compile_bound_prompt(klein_call, &img_payload, &collect_explicit_fields(&img_payload))
+                .unwrap();
         assert_eq!(img_canonical.duration_s, None);
         assert_eq!(img_canonical.generate_audio, None);
         assert_eq!(img_canonical.hear_source_audio, None);

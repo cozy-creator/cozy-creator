@@ -451,7 +451,7 @@ pub fn load_upscale_2k_overlay_from_checkpoint(
 
 /// Stream-load an `orb360` LoRA TensorFS checkpoint (e.g. `matlowai/orb360@0.1.1`) directly
 /// without materializing an intermediate safetensors buffer.
-pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint) -> Result<H3LoadedAdapter> {
+pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint, strength: f32) -> Result<H3LoadedAdapter> {
     let comp_name = select_h3_adapter_component(checkpoint)
         .or_else(|| {
             checkpoint
@@ -468,7 +468,7 @@ pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint) -> Result<H3Loa
         H3AdapterKind::Orb360,
         checkpoint,
         comp_name,
-        1.0,
+        strength,
         None,
     )
     .map_err(|e| match e {

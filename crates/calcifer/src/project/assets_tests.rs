@@ -433,7 +433,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     let walk = super::super::Walk::new(&api, &series);
     walk.select_asked(&snapshot.id, &original.name, 2, &hash).unwrap();
     assert_eq!(frozen_version(), Some(1));
-    series.folder.update_walk(|walk| walk.walk.asks.retain(|ask| ask.id != snapshot.id)).unwrap();
+    series.folder.update_walk(|walk| { let left: Vec<_> = walk.walk.asks.iter().filter(|ask| ask.id != snapshot.id).cloned().collect(); walk.walk.asks = left.into(); }).unwrap();
 
     let empty = make(&api, &series.id, json!({"name":"unfinished","tool":"fixture/image","kind":"image","fields":{"prompt":"its first image"}})).await;
     let waiting = make(&api, &series.id, json!({"name":"waiting","tool":"fixture/video","kind":"video","fields":{"prompt":format!("<{}>", empty)}})).await;

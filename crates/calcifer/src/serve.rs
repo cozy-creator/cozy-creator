@@ -18,7 +18,7 @@ use platform::{
     lock::{Held, LockFile},
     paths::Home,
     process,
-    service::Services,
+    service::{ServiceSpec, Services},
 };
 use ::api::{
     calcifer::{Holder, REFUSED},
@@ -374,7 +374,23 @@ pub(crate) async fn serve(loaded: &Loaded, once: bool) -> Result<Stopped, Error>
                 e.to_string(),
             ))
         })?;
-    crate::project::vault::set_systemd_scope(services.available());
+    let managed = services.available();
+    crate::project::vault::set_systemd_scope(managed);
+    // An update runs in the place of the version before, under the definition that one wrote. Only the installed cozy writes it.
+    if managed && let Ok(installed) = crate::cozy::installed(home) {
+        let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
+        if matches!((exe, installed.canonicalize()), (Ok(exe), Ok(it)) if exe == it) {
+            match services.renew(&ServiceSpec::calcifer(installed, home, ::api::env::daemon_launch_environment(false))) {
+                Ok(true) => info!("Calcifer's service definition is this version's now"),
+                Ok(false) => {}
+                Err(e) => warn!("Calcifer's service definition stays the version before's: {e}"),
+            }
+        }
+    }
+    // The unit is delegated by now, and nothing of a project is in memory yet.
+    if !once {
+        engine::in_process::apart(home, &loaded.config);
+    }
     for warning in &loaded.warnings {
         warn!("{warning}");
     }

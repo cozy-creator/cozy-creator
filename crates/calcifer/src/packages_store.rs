@@ -802,6 +802,13 @@ impl PackagesStore {
         manifests.get(&canonical).map(|(title, _)| title.clone())
     }
 
+    /// The version of `package` installed here from a person's own file. None: it isn't, or it came from a Hub.
+    pub(crate) fn own_version(&self, package: &str) -> Option<String> {
+        let index = self.named().ok()?;
+        let record = index.packages.get(&validate_package_name(package).ok()?)?;
+        matches!(record.origin.as_deref(), Some("local" | "inline")).then(|| record.version.clone())
+    }
+
     /// Resolve a locally installed `.wasm` package (`~/.cozy/packages/<sha256>/`) with its verified
     /// `module.wasm` path, `interface.json`, and optional `signature.json` for execution.
     pub(crate) fn resolve_installed(&self, package: &str) -> Option<InstalledWasm> {

@@ -57,7 +57,7 @@ pub(crate) struct Table {
     /// Documents the output carries, by path.
     pub files: BTreeMap<String, serde_json::Value>,
     /// The source's `config.json` stays its component's config: the table only re-lays the
-    /// tensors of the layout that config builds (Transformers' fused experts, one per expert).
+    /// tensors of the layout that config builds.
     pub keep_config: bool,
     /// Fixed tensors the layout needs and no source holds, by name (a row's `table`).
     pub constants: BTreeMap<String, Constant>,

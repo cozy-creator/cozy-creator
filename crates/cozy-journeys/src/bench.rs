@@ -23,6 +23,8 @@ use crate::{
 pub const BENCH_LEDGER_SCHEMA: &str = "cozy.bench-ledger/1";
 /// Schema identifier for verdicts emitted by `cozy-journeys bench-judge`.
 pub const BENCH_JUDGE_SCHEMA: &str = "cozy.bench-judge/1";
+/// The verdict on rows that nothing was compared with, as the ledger holds none for their card.
+pub const FIRST_ENTRY: &str = "FIRST_ENTRY";
 /// Default fail-loud warm latency regression ceiling (10%, matching `release-gate/perf_judge.py`).
 pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 10.0;
 /// Default rolling baseline window (10 clean runs per SKU, matching `ROLLING_WINDOW`).
@@ -960,12 +962,11 @@ fn parse_baseline_cells_json(val: &Value, default_sku: &str) -> Option<Vec<Ledge
 ///   is enabled.
 /// - Every candidate row MUST carry a valid non-empty cell key, `passed == true`, zero OOM errors,
 ///   and a valid positive finite latency measurement.
-/// - `BOOTSTRAP` is permitted ONLY when `allow_empty_ledger == true` AND the ledger contains ZERO
-///   prior clean baseline rows for `sku` (a genuinely new SKU) AND all candidate rows are valid.
+/// - [`FIRST_ENTRY`] is permitted ONLY when `allow_empty_ledger == true` AND the ledger contains ZERO
+///   prior clean journey rows for `sku` AND all candidate rows are valid. Nothing was compared, so it isn't `passed`.
 /// - Whenever the ledger already has clean baseline rows for `sku`, complete coverage is enforced
 ///   in BOTH directions: any expected baseline cell missing from the candidate AND any candidate
-///   cell without a matching baseline entry (e.g., renamed cell or legacy `<package>/<function>`
-///   vs journey-ID key mismatch) fails closed rather than silently skipping or bootstrapping.
+///   cell without a matching baseline entry (e.g., renamed cell) fails closed rather than silently skipping or bootstrapping.
 pub fn judge_warm_regression(
     baseline_rows: &[LedgerRow],
     candidate_rows: &[LedgerRow],
@@ -995,7 +996,8 @@ pub fn judge_warm_regression(
         if !sku_matches(&row.sku) || !row.is_clean_baseline() {
             continue;
         }
-        if let Some(cell) = normalize_cell_key(&row.cell) {
+        // `<package>/<function>` rows are the Python release gate's, which is gone: no journey has such a key.
+        if let Some(cell) = normalize_cell_key(&row.cell).filter(|cell| !cell.contains('/')) {
             base_by_cell.entry(cell).or_default().push(row);
         }
     }
@@ -1058,7 +1060,7 @@ pub fn judge_warm_regression(
         }
     }
 
-    // Genuinely empty baseline for this SKU: allow BOOTSTRAP ONLY when explicitly requested AND
+    // Genuinely empty baseline for this SKU: allow a first entry ONLY when explicitly requested AND
     // all candidate rows are valid positive passing measurements.
     if base_by_cell.is_empty() {
         if !failures.is_empty() {
@@ -1083,8 +1085,8 @@ pub fn judge_warm_regression(
         if allow_empty_ledger {
             return BenchJudgeReport {
                 schema: BENCH_JUDGE_SCHEMA.to_owned(),
-                verdict: "BOOTSTRAP".to_owned(),
-                passed: true,
+                verdict: FIRST_ENTRY.to_owned(),
+                passed: false,
                 sku: sku.to_owned(),
                 max_regression_pct: limit_pct,
                 rolling_window: window,
@@ -1094,7 +1096,7 @@ pub fn judge_warm_regression(
                 failures: vec![],
                 cells: outcomes,
                 summary: format!(
-                    "bench-judge BOOTSTRAP: no prior clean ledger baseline rows for sku={sku}; {} candidate row(s) passed",
+                    "bench-judge: first entry, not compared: the ledger has no journey's row for sku={sku}; {} candidate row(s) taken",
                     candidate_rows.len()
                 ),
             };
@@ -1120,7 +1122,7 @@ pub fn judge_warm_regression(
 
     // Complete expected coverage enforcement for SKUs with existing baseline history:
     // NEVER silently skip missing expected baseline cells or renamed/unmatched candidate cells,
-    // and NEVER fall back to BOOTSTRAP when the SKU already has baseline rows in the ledger!
+    // and NEVER fall back to a first entry when the SKU already has baseline rows in the ledger!
     let missing_baseline_cells: Vec<&String> = base_by_cell
         .keys()
         .filter(|cell| !cand_by_cell.contains_key(*cell))
@@ -1445,7 +1447,7 @@ pub fn run_bench_judge(args: &BenchJudgeArgs) -> ExitCode {
     for failure in &report.failures {
         eprintln!("  FAIL: {failure}");
     }
-    if report.passed {
+    if report.passed || report.verdict == FIRST_ENTRY {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -1794,8 +1796,8 @@ mod tests {
         assert_eq!(closed.verdict, "FAIL");
 
         let boot = judge_warm_regression(&[], &cand, "rtx-pro-6000-blackwell", 10.0, 10, 0.0, true);
-        assert!(boot.passed);
-        assert_eq!(boot.verdict, "BOOTSTRAP");
+        assert!(!boot.passed);
+        assert_eq!(boot.verdict, FIRST_ENTRY);
     }
 
     #[test]
@@ -1860,8 +1862,8 @@ mod tests {
         assert_eq!(boot_code, ExitCode::SUCCESS);
         let boot_report: BenchJudgeReport =
             serde_json::from_slice(&std::fs::read(&boot_out).unwrap()).unwrap();
-        assert!(boot_report.passed);
-        assert_eq!(boot_report.verdict, "BOOTSTRAP");
+        assert!(!boot_report.passed);
+        assert_eq!(boot_report.verdict, FIRST_ENTRY);
     }
 
     #[test]
@@ -1966,21 +1968,17 @@ mod tests {
         );
         assert_eq!(disjoint_boot.verdict, "FAIL");
 
-        // 4. Legacy `<package>/<function>` ledger for `rtx-5090` vs journey IDs `J3`/`J6a` -> FAIL
-        //    even when `allow_empty_ledger == true` (incompatible workload key namespaces).
+        // 4. A ledger with only the Python gate's `<package>/<function>` rows for `rtx-5090` holds no journey's: nothing to compare
+        //    with, so it fails unless a first entry is allowed, which says that it compared nothing. Beside journeys' rows they count for nothing.
         let mut legacy_row = make_row("qwen-image-2/image", 1200.0);
         legacy_row.sku = "rtx-5090".into();
-        let legacy_mismatch = judge_warm_regression(
-            &[legacy_row],
-            &[h_j3.clone()],
-            "rtx-5090",
-            10.0,
-            10,
-            0.0,
-            true,
-        );
-        assert!(!legacy_mismatch.passed);
-        assert_eq!(legacy_mismatch.verdict, "FAIL");
+        let judged = |rows: &[LedgerRow], candidate: &[LedgerRow], first| judge_warm_regression(rows, candidate, "rtx-5090", 10.0, 10, 0.0, first);
+        let old = std::slice::from_ref(&legacy_row);
+        assert_eq!(judged(old, &[h_j3.clone()], false).verdict, "FAIL");
+        let first = judged(old, &[h_j3.clone()], true);
+        assert!(first.verdict == FIRST_ENTRY && !first.passed && first.summary.contains("not compared"), "{first:?}");
+        let both = judged(&[legacy_row.clone(), h_j3.clone()], &[h_j3.clone()], false);
+        assert_eq!((both.verdict.as_str(), both.evaluated_cells), ("PASS", 1), "{both:?}");
 
         // 5. Empty candidate (`[]`) MUST ALWAYS FAIL — even with `--bootstrap-new-sku` /
         //    `--allow-empty-ledger` on both non-empty and empty ledgers!
@@ -2013,13 +2011,13 @@ mod tests {
         assert_eq!(bad_boot.verdict, "FAIL");
 
         // 7. Genuinely new SKU (no prior baseline rows for `b300-new`, even if ledger holds
-        //    rows for `rtx-5090`) with valid positive candidate rows -> BOOTSTRAP!
+        //    rows for `rtx-5090`) with valid positive candidate rows -> a first entry!
         let mut valid_new_sku = make_row("J3", 95.0);
         valid_new_sku.sku = "b300-new".into();
         let valid_boot =
             judge_warm_regression(&history, &[valid_new_sku], "b300-new", 10.0, 10, 0.0, true);
-        assert!(valid_boot.passed, "got: {:?}", valid_boot.failures);
-        assert_eq!(valid_boot.verdict, "BOOTSTRAP");
+        assert!(!valid_boot.passed && valid_boot.failures.is_empty(), "got: {:?}", valid_boot.failures);
+        assert_eq!(valid_boot.verdict, FIRST_ENTRY);
 
         // 8. CLI round-trip with empty candidate JSON `[]` and `--allow-empty-ledger` -> EXIT FAILURE + FAIL verdict file!
         let tmp = tempfile::tempdir().unwrap();

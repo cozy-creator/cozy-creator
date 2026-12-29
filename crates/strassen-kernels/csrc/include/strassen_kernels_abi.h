@@ -130,29 +130,11 @@ STRASSEN_TYPEDEF_NS(cozy_int8, Prologue, CozyInt8Prologue)
 
 STRASSEN_STRUCT(name = "StrassenLoraBakeDelta", default = true)
 typedef struct StrassenLoraBakeDelta {
-    STRASSEN_CONST(int32_t, ROUND_NEAREST, 0)
-    STRASSEN_CONST(int32_t, ROUND_FEEDBACK, 1)
-    STRASSEN_CONST(int32_t, ROUND_STOCHASTIC, 2)
-    STRASSEN_CONST(int32_t, GRID_REFIT, 0)
-    STRASSEN_CONST(int32_t, GRID_KEEP, 1)
     const float* up STRASSEN_DEFAULT(nullptr);
     const float* down STRASSEN_DEFAULT(nullptr);
-    int32_t rank STRASSEN_DEFAULT(0);
-    float alpha STRASSEN_DEFAULT(1.0f);
-    const float* lokr_w1 STRASSEN_DEFAULT(nullptr);
-    const float* lokr_w2 STRASSEN_DEFAULT(nullptr);
-    const int32_t* lokr_row_idx STRASSEN_DEFAULT(nullptr);
-    int32_t lokr_w1_rows STRASSEN_DEFAULT(0);
-    int32_t lokr_w1_cols STRASSEN_DEFAULT(0);
-    int32_t lokr_w2_rows STRASSEN_DEFAULT(0);
-    int32_t lokr_w2_cols STRASSEN_DEFAULT(0);
-    float lokr_scale STRASSEN_DEFAULT(1.0f);
-    const void* dense_delta STRASSEN_DEFAULT(nullptr);
-    int32_t dense_delta_is_bf16 STRASSEN_DEFAULT(0);
-    float dense_scale STRASSEN_DEFAULT(1.0f);
+    const float* dense STRASSEN_DEFAULT(nullptr);
     const float* row_gain STRASSEN_DEFAULT(nullptr);
-    int32_t rounding_mode STRASSEN_DEFAULT(ROUND_FEEDBACK);
-    int32_t grid_mode STRASSEN_DEFAULT(GRID_REFIT);
+    int32_t rank STRASSEN_DEFAULT(0);
     uint32_t seed STRASSEN_DEFAULT(0);
 } StrassenLoraBakeDelta;
 
@@ -469,7 +451,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (229 slots)
+ * C-ABI kernel prototypes (225 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -746,26 +728,11 @@ STRASSEN_EXPORT CuResult gemm_int8_mma(const int8_t* q, const int8_t* w, const f
 STRASSEN_KERNEL(fn_type = "FnStrassenInt8TmaGemm", unit = "adapted/gemm_int8_tma.cu", group = "quant", precision = "cutlass", sm = "sm90,sm100", os = "linux", domain = "int8", optional = true, guard = "GEMM_INT8_TMA", required_symbol = true)
 STRASSEN_EXPORT CuResult gemm_int8_tma(const int8_t* q, const int8_t* w, const float* scales, const float* w_scale, const void* bias, void* out, int64_t ldo, bool out_half, int m, int n, int k, int sms, int config, void* workspace, size_t workspace_bytes, cudaStream_t stream);
 
-STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Gemm", unit = "custom/gemm_nvfp4.cu", group = "quant", precision = "ieee", sm = "sm100,sm103,sm120,sm121", os = "all", domain = "nvfp4_e2m1", required_symbol = true)
-STRASSEN_EXPORT CuResult gemm_nvfp4(const void* x, bool x_half, const uint8_t* w, const uint8_t* w_scale, const float* w_scale_2, const void* bias, void* out, bool out_half, int m, int n, int k, cudaStream_t stream);
+STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Gemv", unit = "custom/gemv_nvfp4.cu", group = "quant", precision = "ieee", sm = "sm100,sm103,sm120,sm121", os = "all", domain = "nvfp4_e2m1", required_symbol = true)
+STRASSEN_EXPORT CuResult gemv_nvfp4(const void* x, const uint8_t* w, const uint8_t* w_scale, const float* w_scale_2, const void* bias, void* out, int m, int n, int k, cudaStream_t stream);
 
-STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Sm100Available", unit = "custom/gemm_nvfp4_tcgen05.cu", group = "quant", precision = "cutlass", sm = "sm100,sm103", os = "all", domain = "nvfp4_e2m1")
-STRASSEN_EXPORT int gemm_nvfp4_tcgen05_available(void);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Sm100Gemm", unit = "custom/gemm_nvfp4_tcgen05.cu", group = "quant", precision = "cutlass", sm = "sm100,sm103", os = "all", domain = "nvfp4_e2m1")
-STRASSEN_EXPORT CuResult gemm_nvfp4_tcgen05(const void* x, bool x_half, const uint8_t* w, const uint8_t* w_scale, const float* w_scale_2, const void* bias, void* out, bool out_half, bool w_scale_preswizzled, int m, int n, int k, void* workspace, size_t workspace_bytes, cudaStream_t stream);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Sm100SwizzledScaleBytes", unit = "custom/gemm_nvfp4_tcgen05.cu", group = "quant", precision = "cutlass", sm = "sm100,sm103", os = "all", domain = "nvfp4_e2m1")
-STRASSEN_EXPORT CuResult gemm_nvfp4_tcgen05_swizzled_scale_bytes(int rows, int k, size_t* out_bytes);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Sm100SwizzleScales", unit = "custom/gemm_nvfp4_tcgen05.cu", group = "quant", precision = "cutlass", sm = "sm100,sm103", os = "all", domain = "nvfp4_e2m1")
-STRASSEN_EXPORT CuResult gemm_nvfp4_tcgen05_swizzle_scales(const uint8_t* src_linear, uint8_t* dst_swizzled, int rows, int k, cudaStream_t stream);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Sm100WorkspaceBytes", unit = "custom/gemm_nvfp4_tcgen05.cu", group = "quant", precision = "cutlass", sm = "sm100,sm103", os = "all", domain = "nvfp4_e2m1")
-STRASSEN_EXPORT CuResult gemm_nvfp4_tcgen05_workspace_bytes(int m, int n, int k, size_t* out_bytes);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenW4A8Gemm", unit = "custom/gemm_w4a8_mma.cu", group = "quant", precision = "ieee", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "w4a8_group16", optional = true, guard = "GEMM_W4A8_MMA", required_symbol = true)
-STRASSEN_EXPORT CuResult gemm_w4a8_mma(const int8_t* q, const uint8_t* w, const uint8_t* s, const float* codebook, const float* scales, const float* w_scale, const void* bias, void* out, bool out_half, int m, int n, int k, int config, cudaStream_t stream);
+STRASSEN_KERNEL(fn_type = "FnStrassenNvfp4Quantize", unit = "shims/comfy_kitchen.cu", group = "quant", precision = "ieee", sm = "sm100,sm103,sm120,sm121", os = "all", domain = "nvfp4_e2m1", required_symbol = true)
+STRASSEN_EXPORT CuResult quantize_nvfp4(const void* x, const float* one, void* q, uint8_t* scales, int m, int k, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnCozyInt8Gemv", unit = "custom/quantize_activations.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "int8", required_symbol = true)
 STRASSEN_EXPORT CuResult gemv_int8_hadamard(const void* x, bool x_half, const int8_t* w, const float* w_scale, const void* bias, void* out, bool out_half, int m, int n, int k, int sms, cudaStream_t stream);
@@ -855,7 +822,10 @@ STRASSEN_KERNEL(fn_type = "FnStrassenLoraBakeInt8Convrot", unit = "custom/lora_b
 STRASSEN_EXPORT CuResult lora_bake_int8_hadamard(const int8_t* src_weight, const float* src_scale, int8_t* dst_weight, float* dst_scale, int32_t rows, int32_t cols, const StrassenLoraBakeDelta* delta, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenLoraBakeNvfp4", unit = "custom/lora_bake.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "nvfp4_e2m1")
-STRASSEN_EXPORT CuResult lora_bake_nvfp4(const uint8_t* src_weight, const uint8_t* src_scale, const float* src_scale_2, uint8_t* dst_weight, uint8_t* dst_scale, float* dst_scale_2, float* global_amax_scratch, int32_t rows, int32_t cols, const StrassenLoraBakeDelta* delta, cudaStream_t stream);
+STRASSEN_EXPORT CuResult lora_bake_nvfp4(const uint8_t* src_weight, const uint8_t* src_scale, const float* scale_2, uint8_t* dst_weight, uint8_t* dst_scale, int32_t rows, int32_t cols, const StrassenLoraBakeDelta* delta, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenLoraBakeW4a8", unit = "custom/lora_bake.cu", group = "quant", precision = "ieee", sm = "all", os = "all", domain = "w4a8_group16")
+STRASSEN_EXPORT CuResult lora_bake_w4a8(const uint8_t* src_weight, const uint8_t* src_groups, const float* src_scale, const float* codebook, uint8_t* dst_weight, uint8_t* dst_groups, float* dst_scale, int32_t rows, int32_t cols, const StrassenLoraBakeDelta* delta, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenAffineModulateBf16", unit = "custom/adaln.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f16")
 STRASSEN_EXPORT CuResult modulate_f16(const void* x, const void* shift, const void* scale, void* out, int64_t rows, int dim, int64_t rows_per_frame, cudaStream_t stream);
@@ -1136,7 +1106,7 @@ STRASSEN_EXPORT CuResult unary_activation_f32(const void* src, void* dst, int op
 STRASSEN_KERNEL(fn_type = "FnStrassenUpsampleNearest2xBf16", unit = "custom/resample.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult upsample_nearest_2x_bf16(const void* src, void* dst, int batch, int channels, int h_in, int w_in, cudaStream_t stream);
 
-STRASSEN_KERNEL(fn_type = "FnStrassenW4A8Unpack", unit = "custom/gemm_w4a8_mma.cu", group = "quant", precision = "ieee", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "w4a8_group16", optional = true, guard = "GEMM_W4A8_MMA")
+STRASSEN_KERNEL(fn_type = "FnStrassenW4A8Unpack", unit = "custom/w4a8_unpack.cu", group = "quant", precision = "ieee", sm = "sm80,sm86,sm89,sm90,sm100,sm120,sm121", os = "all", domain = "w4a8_group16", optional = true, guard = "W4A8_UNPACK", required_symbol = true)
 STRASSEN_EXPORT CuResult w4a8_unpack(const uint8_t* w, const uint8_t* s, const float* codebook, int8_t* out, int n, int k, int sms, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenWindowAttentionNa3d", unit = "shims/comfy_kitchen.cu", group = "attn_sol", precision = "comfy_kitchen", sm = "all", os = "all", head_dims = "16,32,48,64,128", optional = true, guard = "COMFY_KITCHEN_NA3D", required_symbol = true)
@@ -1342,17 +1312,13 @@ STRASSEN_BUNDLE_FIELD(cutlass_fp8_gemm_evt_workspace_bytes, gemm_fp8_gated_resid
 STRASSEN_BUNDLE_FIELD(cutlass_fp8_gemm_evt_res_gate_sm120, gemm_fp8_gated_residual_tma, false)
 STRASSEN_BUNDLE_FIELD(svdq_quantize, svdquant_quantize, false)
 STRASSEN_BUNDLE_FIELD(svdq_gemm, svdquant_gemm, false)
-STRASSEN_BUNDLE_FIELD(w4a8_gemm, gemm_w4a8_mma, false)
 STRASSEN_BUNDLE_FIELD(w4a8_unpack, w4a8_unpack, false)
-STRASSEN_BUNDLE_FIELD(nvfp4_gemm, gemm_nvfp4, false)
-STRASSEN_BUNDLE_FIELD(nvfp4_sm100_available, gemm_nvfp4_tcgen05_available, false)
-STRASSEN_BUNDLE_FIELD(nvfp4_sm100_workspace_bytes, gemm_nvfp4_tcgen05_workspace_bytes, false)
-STRASSEN_BUNDLE_FIELD(nvfp4_sm100_swizzled_scale_bytes, gemm_nvfp4_tcgen05_swizzled_scale_bytes, false)
-STRASSEN_BUNDLE_FIELD(nvfp4_sm100_swizzle_scales, gemm_nvfp4_tcgen05_swizzle_scales, false)
-STRASSEN_BUNDLE_FIELD(nvfp4_sm100_gemm, gemm_nvfp4_tcgen05, false)
+STRASSEN_BUNDLE_FIELD(nvfp4_gemv, gemv_nvfp4, false)
+STRASSEN_BUNDLE_FIELD(nvfp4_quantize, quantize_nvfp4, false)
 STRASSEN_BUNDLE_FIELD(lora_bake_fp8_rowwise, lora_bake_fp8_rowwise, false)
 STRASSEN_BUNDLE_FIELD(lora_bake_int8_convrot, lora_bake_int8_hadamard, false)
 STRASSEN_BUNDLE_FIELD(lora_bake_nvfp4, lora_bake_nvfp4, false)
+STRASSEN_BUNDLE_FIELD(lora_bake_w4a8, lora_bake_w4a8, false)
 STRASSEN_BUNDLE_FIELD(lokr_expand_chunk, lokr_expand_chunk, false)
 STRASSEN_BUNDLE_FIELD(conv8, conv3d_int8_mma, false)
 STRASSEN_BUNDLE_FIELD(conv8_quant, group_norm_silu_quantize_int8, false)

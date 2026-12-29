@@ -148,6 +148,14 @@ pub(crate) fn canonicalize_llm_key(raw: &str) -> String {
             "layers.0.mlp.gate_proj" => Some("mtp.ffn_gate"),
             "layers.0.mlp.up_proj" => Some("mtp.ffn_up"),
             "layers.0.mlp.down_proj" => Some("mtp.ffn_down"),
+            "layers.0.mlp.gate" => Some("mtp.ffn_gate_inp"),
+            "layers.0.mlp.experts.gate_proj" => Some("mtp.ffn_gate_exps"),
+            "layers.0.mlp.experts.up_proj" => Some("mtp.ffn_up_exps"),
+            "layers.0.mlp.experts.down_proj" => Some("mtp.ffn_down_exps"),
+            "layers.0.mlp.shared_expert.gate_proj" => Some("mtp.ffn_gate_shexp"),
+            "layers.0.mlp.shared_expert.up_proj" => Some("mtp.ffn_up_shexp"),
+            "layers.0.mlp.shared_expert.down_proj" => Some("mtp.ffn_down_shexp"),
+            "layers.0.mlp.shared_expert_gate" => Some("mtp.ffn_gate_inp_shexp"),
             _ => None,
         };
         if let Some(m) = mapped {

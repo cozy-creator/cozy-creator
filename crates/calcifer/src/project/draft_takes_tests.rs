@@ -20,7 +20,11 @@ impl Page {
     }
 
     async fn put(&self, name: &str, id: &str, number: u32, active: bool, words: &str) -> reqwest::Response {
-        let draft = json!({ "number": number, "at_ms": 1000 + number, "active": active, "tool": "fixture/image", "fields": { "prompt": words } });
+        self.put_at(name, id, number, 1000 + i64::from(number), active, words).await
+    }
+
+    async fn put_at(&self, name: &str, id: &str, number: u32, at_ms: i64, active: bool, words: &str) -> reqwest::Response {
+        let draft = json!({ "number": number, "at_ms": at_ms, "active": active, "tool": "fixture/image", "fields": { "prompt": words } });
         self.http.put(format!("{}/assets/{name}/drafts/{id}", self.at)).json(&draft).send().await.unwrap()
     }
 
@@ -94,4 +98,15 @@ async fn drafts_stay_with_their_box() {
 
     assert_eq!(page.put("Singer", "c", 4, true, "Green").await.status(), 404);
     assert!(page.put("Slogan", "c", 0, true, "Green").await.status().is_client_error());
+
+    // Creation chronology (`at_ms DESC`) governs draft ordering even when an older draft carries a higher speculative number (cl-1854).
+    let _: Drafts = page.put_at("Slogan", "older-high", 9, 2000, false, "Older").await.json().await.unwrap();
+    let latest: Drafts = page.put_at("Slogan", "newer-low", 2, 5000, true, "Newer").await.json().await.unwrap();
+    let expected = vec![said("newer-low", true, "Newer"), said("older-high", false, "Older")];
+    assert_eq!(latest.takes.iter().map(|d| (d.id.clone(), d.active, d.fields["prompt"].as_str().unwrap().to_owned())).collect::<Vec<_>>(), expected);
+    assert_eq!(page.drafts("Slogan").await.1, expected);
+    drop(project);
+    api.projects.close_all_open(Instant::now() + std::time::Duration::from_secs(10));
+    let _reopened = api.projects.open(&api, &dir).unwrap();
+    assert_eq!(page.drafts("Slogan").await.1, expected, "creation order survives restart");
 }

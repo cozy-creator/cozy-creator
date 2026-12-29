@@ -8,13 +8,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::graph::{
-    AttentionMask, AttentionParams, DType, GateMode, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, PrecisionReq, TensorDesc,
+    AttentionMask, AttentionParams, DType, ElementwiseOp, GateMode, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, PrecisionReq, TensorDesc,
     ValId, ValueInfo, WeightEncoding, WeightRows,
 };
 
 /// Shorter sequences stay whole: they need little, and a kernel may take other tiles for a few heads there, which add up
 /// in another order.
 const FEWEST_ROWS: usize = 8192;
+
+#[cfg(test)]
+thread_local! {
+    /// Attention of so many rows is cut in this thread, for networks that a test can compute.
+    pub(crate) static CUT_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn fewest_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = CUT_FROM.get() {
+        return rows;
+    }
+    FEWEST_ROWS
+}
 
 /// A group's Q, K and V are made from so many parts of the rows, one after the other, as each part's norm lies beside them in
 /// 8 bits. More of them save next to nothing.
@@ -54,13 +68,13 @@ struct Chain {
 /// `graph` with every attention that can be taken apart in `groups` groups of heads, or `None` if it has none. Its inputs,
 /// outputs and states keep their numbers, so whoever binds them needs to know nothing of it.
 pub fn in_groups(graph: &OpGraph, groups: usize) -> Option<OpGraph> {
-    longer_in_groups(graph, groups, FEWEST_ROWS)
+    longer_in_groups(graph, groups, fewest_rows())
 }
 
 /// Whether [`in_groups`] can take anything of `graph` apart.
 pub fn has_groups(graph: &OpGraph) -> bool {
     goes_in_groups(graph) && {
-        let old = Old::new(graph, FEWEST_ROWS);
+        let old = Old::new(graph, fewest_rows());
         (0..graph.nodes.len()).any(|at| old.cut(at).is_some())
     }
 }
@@ -117,7 +131,12 @@ fn longer_in_groups(graph: &OpGraph, groups: usize, fewest_rows: usize) -> Optio
     }
 
     let (nodes, moved_to) = slices_at_once(new.nodes, &new.values, graph, fewest_rows);
-    let mut cut = OpGraph { values: new.values, nodes, fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
+    Some(rewritten(graph, new.values, nodes, |at| moved_to[now_at[at]]))
+}
+
+/// The graph that `nodes` and `values` make of `graph`, whose node `at` stands at `now_at(at)` in it, if it marks a block.
+fn rewritten(graph: &OpGraph, values: Vec<ValueInfo>, nodes: Vec<OpNode>, now_at: impl Fn(usize) -> usize) -> OpGraph {
+    let mut cut = OpGraph { values, nodes, fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
     for (at, node) in cut.nodes.iter_mut().enumerate() {
         node.id = NodeId(at as u32);
         for output in &node.outputs {
@@ -125,15 +144,100 @@ fn longer_in_groups(graph: &OpGraph, groups: usize, fewest_rows: usize) -> Optio
         }
     }
     for block in &mut cut.blocks {
-        block.enter_node = NodeId(moved_to[now_at[block.enter_node.index()]] as u32);
-        block.exit_node = NodeId(moved_to[now_at[block.exit_node.index()]] as u32);
+        block.enter_node = NodeId(now_at(block.enter_node.index()) as u32);
+        block.exit_node = NodeId(now_at(block.exit_node.index()) as u32);
         block.is_stripeable = cut.nodes[block.enter_node.index()..=block.exit_node.index()].iter().all(|node| node.op.is_stripeable());
     }
     cut.unwritten = by_segment(&cut);
     cut.unwritten.extend(merged_norms(&cut));
     cut.is_stripeable = cut.unwritten.is_empty() && cut.nodes.iter().all(|node| node.op.is_stripeable());
     cut.fingerprint = cut.compute_fingerprint();
-    Some(cut)
+    cut
+}
+
+/// A sum of what is there already and of parts of the rows, which are joined for it.
+struct Sum {
+    join: usize,
+    /// What makes each part, the part, and its rows.
+    parts: Vec<(usize, ValId, Range<usize>)>,
+    /// The single rows that the gate repeats, if it has other ones for other rows.
+    gate: Option<Vec<(ValId, usize)>>,
+    /// What cuts the gate out of something small, and stood behind the parts: it goes in front of the first one's sum.
+    ahead: BTreeSet<usize>,
+    /// Whether the result goes over the first operand.
+    over: bool,
+}
+
+/// `graph` with every sum over joined parts of the rows made part by part, each right behind the part itself (cr-732). The parts,
+/// the joined value and the result are then never there whole beside the first operand: the result goes over that, if nobody
+/// needs the rows any more. `None` if there's no such sum.
+pub fn sums_by_rows(graph: &OpGraph) -> Option<OpGraph> {
+    longer_sums_by_rows(graph, fewest_rows())
+}
+
+fn longer_sums_by_rows(graph: &OpGraph, fewest_rows: usize) -> Option<OpGraph> {
+    if !goes_in_groups(graph) {
+        return None;
+    }
+    let old = Old::new(graph, fewest_rows);
+    let sums: BTreeMap<usize, Sum> = (0..graph.nodes.len()).filter_map(|at| old.sum(at).map(|sum| (at, sum))).collect();
+    if sums.is_empty() {
+        return None;
+    }
+    let mut gone: BTreeSet<usize> = sums.iter().flat_map(|(&at, sum)| [at, sum.join]).collect();
+    for at in (0..graph.nodes.len()).rev() {
+        let mut readers = old.readers_of(at).peekable();
+        let copies = matches!(graph.nodes[at].op, OpKind::Expand { .. } | OpKind::Concat { .. });
+        if copies && readers.peek().is_some() && readers.all(|reader| gone.contains(&reader)) && old.segments(graph.nodes[at].outputs[0]).is_some() {
+            gone.insert(at);
+        }
+    }
+    let free = gone.iter().filter(|at| !sums.contains_key(at)).flat_map(|&at| graph.nodes[at].outputs.iter().copied()).collect();
+    gone.extend(sums.values().flat_map(|sum| sum.ahead.iter().copied()));
+    let mut new = New { values: graph.values.clone(), free, nodes: Vec::with_capacity(graph.nodes.len() * 2) };
+    let behind: BTreeMap<usize, (usize, usize)> = sums.iter().flat_map(|(&at, sum)| sum.parts.iter().enumerate().map(move |(nth, part)| (part.0, (at, nth)))).collect();
+    let (mut now_at, mut made) = (vec![0; graph.nodes.len()], BTreeMap::<usize, Vec<(usize, ValId)>>::new());
+    // The value that has the first operand's rows by now, with the sums over some of them.
+    let mut over = BTreeMap::<ValId, ValId>::new();
+    for (at, node) in graph.nodes.iter().enumerate() {
+        if !gone.contains(&at) {
+            now_at[at] = new.nodes.len();
+            let inputs = node.inputs.iter().map(|input| *over.get(input).unwrap_or(input)).collect();
+            new.nodes.push(OpNode { inputs, ..node.clone() });
+        }
+        let Some(&(of, nth)) = behind.get(&at) else { continue };
+        let (node, sum) = (&graph.nodes[of], &sums[&of]);
+        if !made.contains_key(&of) {
+            new.nodes.extend(sum.ahead.iter().map(|&at| graph.nodes[at].clone()));
+        }
+        let (_, part, rows) = &sum.parts[nth];
+        let (first, result) = (node.inputs[0], node.outputs[0]);
+        let whole = old.desc(result);
+        let axis = whole.shape.len() - 2;
+        let so_far = *over.get(&first).unwrap_or(&first);
+        let mut inputs = vec![new.slice(node, so_far, axis, rows), *part];
+        inputs.extend(match &sum.gate {
+            Some(segments) => Some(new.repeat(node, segments, rows)),
+            None => node.inputs.get(2).copied(),
+        });
+        let value = new.push(node, node.op.clone(), inputs, vec![with_axis(whole, axis, rows.len())])[0];
+        let made = made.entry(of).or_default();
+        made.push((rows.start, value));
+        let is_last = made.len() == sum.parts.len();
+        if sum.over {
+            let op = OpKind::WriteSlice { axes: vec![axis], const_starts: vec![Some(rows.start)] };
+            if is_last {
+                new.node(node, op, vec![so_far, value], vec![result]);
+                over.remove(&first);
+            } else {
+                over.insert(first, new.push(node, op, vec![so_far, value], vec![whole.clone()])[0]);
+            }
+        } else if is_last {
+            made.sort_unstable();
+            new.join(node, made.iter().map(|&(_, value)| value).collect(), axis, result);
+        }
+    }
+    new.free.is_empty().then(|| rewritten(graph, new.values, new.nodes, |at| now_at[at]))
 }
 
 /// Makes all slices of a long value where the first of them is, if nothing but slices reads it, and no part of it twice: then
@@ -257,7 +361,7 @@ fn merged_norms(graph: &OpGraph) -> BTreeSet<ValId> {
         let Some(&last) = readers.get(&read).and_then(|readers| readers.last()) else { continue };
         let between = &graph.nodes[at + 1..=last];
         let goes_to_8_bits = readers[&read].iter().all(|&reader| {
-            in_8_bits(reader) && matches!(&graph.nodes[reader].op, OpKind::Linear { in_features, weight, .. } if *in_features == width && weight.encoding == WeightEncoding::Int8)
+            in_8_bits(reader) && matches!(&graph.nodes[reader].op, OpKind::Linear { in_features, weight, .. } if *in_features == width && weight.encoding.computed() == WeightEncoding::Int8)
         });
         if goes_to_8_bits
             && !values.iter().any(|value| graph.outputs.contains(value))
@@ -436,7 +540,7 @@ impl<'g> Old<'g> {
                 let Some(&made) = self.makers.get(&node.inputs[0]) else { return };
                 let projection = &self.graph.nodes[made];
                 let OpKind::Linear { out_features, weight, .. } = &projection.op else { return };
-                let takes_part = matches!(weight.encoding, WeightEncoding::Int8 | WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32);
+                let takes_part = matches!(weight.encoding.computed(), WeightEncoding::Int8 | WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32);
                 if *out_features == heads * width && takes_part && weight.rows.is_none() && projection.block == attention.block {
                     parts.insert(at, Part::Split);
                     parts.insert(made, Part::Outputs);
@@ -469,6 +573,60 @@ impl<'g> Old<'g> {
             OpKind::Modulate { .. } | OpKind::RmsNorm { .. } | OpKind::LayerNorm { .. } => _ = parts.insert(at, Part::Again),
             _ => {}
         }
+    }
+
+    /// The sum `at`, if it can go by the parts of the rows that its second operand is joined from.
+    fn sum(&self, at: usize) -> Option<Sum> {
+        let node = &self.graph.nodes[at];
+        let sums = matches!((&node.op, node.inputs.len()), (OpKind::GateResidual { .. }, 3) | (OpKind::Elementwise(ElementwiseOp::Add), 2));
+        let &[result] = node.outputs.as_slice() else { return None };
+        let (&first, &second) = (node.inputs.first()?, node.inputs.get(1)?);
+        let whole = self.desc(result);
+        let (axis, all) = (whole.shape.len().checked_sub(2)?, rows_of(whole));
+        if !sums || first == second || all < self.fewest_rows || whole.shape[..axis].iter().any(|&len| len != 1) || self.desc(first) != whole || self.desc(second) != whole {
+            return None;
+        }
+        let &join = self.makers.get(&second)?;
+        let of_rows = matches!(self.graph.nodes[join].op, OpKind::Concat { axis: joined, update_in0_tail: false, has_snap_out: false } if joined == axis);
+        if !of_rows || self.graph.nodes[join].inputs.len() < 2 || self.only_reader(second, node) != Some(at) {
+            return None;
+        }
+        let (mut start, mut parts) = (0, Vec::new());
+        for &part in &self.graph.nodes[join].inputs {
+            let rows = start..start + rows_of(self.desc(part));
+            start = rows.end;
+            let &maker = self.makers.get(&part)?;
+            let alone = self.only_reader(part, node) == Some(join) && self.graph.nodes[maker].block == node.block && self.graph.nodes[maker].outputs.len() == 1;
+            alone.then(|| parts.push((maker, part, rows)))?;
+        }
+        let begins = parts.iter().map(|(maker, ..)| *maker).min()?;
+        let is_there = |value: ValId| self.makers.get(&value).is_none_or(|&maker| maker < begins);
+        let mut ahead = BTreeSet::new();
+        let gate = match node.inputs.get(2) {
+            Some(&gate) if self.desc(gate).shape.last() != self.desc(gate).numel().ok().as_ref() => {
+                let segments = self.segments(gate)?;
+                (segments.iter().map(|(_, times)| times).sum::<usize>() == all).then_some(())?;
+                Some(segments)
+            }
+            _ => None,
+        };
+        let mut needed: Vec<ValId> = gate.as_ref().map_or_else(|| node.inputs.get(2).copied().into_iter().collect(), |rows| rows.iter().map(|&(row, _)| row).collect());
+        while let Some(value) = needed.pop() {
+            if let Some(&maker) = self.makers.get(&value).filter(|_| !is_there(value)) {
+                let cuts = &self.graph.nodes[maker];
+                (matches!(cuts.op, OpKind::Slice { .. } | OpKind::Reshape { .. }) && cuts.block == node.block).then_some(())?;
+                ahead.insert(maker);
+                needed.extend(&cuts.inputs);
+            }
+        }
+        // Whoever still reads the first operand reads rows that have no sum in them yet.
+        let untouched = |reader: usize| match self.graph.nodes.get(reader).map(|node| &node.op) {
+            Some(&OpKind::Slice { axis: of, start, len }) if of == axis => parts.iter().all(|(maker, _, rows)| *maker > reader || rows.end <= start || start + len <= rows.start),
+            _ => false,
+        };
+        let held = self.graph.inputs.contains(&first) || self.graph.outputs.contains(&first);
+        let over = !held && self.readers.get(&first)?.iter().all(|&reader| reader < begins || reader == at || untouched(reader));
+        is_there(first).then_some(Sum { join, parts, gate, ahead, over })
     }
 
     fn only_reader(&self, value: ValId, of: &OpNode) -> Option<usize> {
@@ -796,6 +954,16 @@ pub(crate) mod tests {
                 assert_eq!(attentions, 2 * HEADS.div_ceil(HEADS.div_ceil(groups)));
                 assert_eq!(cut.blocks.iter().map(|block| block.weight_bytes).collect::<Vec<_>>(), graph.blocks.iter().map(|block| block.weight_bytes).collect::<Vec<_>>());
                 assert!(result(&cut, &store) == whole, "{groups} groups, joined {joined}, in place {in_place}");
+                // Each block's sum goes by the rows that its output projection is made in, over the hidden rows.
+                let summed = longer_sums_by_rows(&cut, ROWS).unwrap();
+                assert_eq!((&summed.inputs, &summed.outputs), (&graph.inputs, &graph.outputs));
+                let count = |graph: &OpGraph, which: fn(&OpKind) -> bool| graph.nodes.iter().filter(|node| which(&node.op)).count();
+                let adds = count(&summed, |op| matches!(op, OpKind::Elementwise(_)));
+                assert_eq!(adds, 2 * ranges(ROWS, ROWS.div_ceil(groups).next_multiple_of(128)).count());
+                // The first block's go over what the second one is to read, not over the graph's input.
+                assert_eq!(count(&summed, |op| matches!(op, OpKind::WriteSlice { .. })), adds / 2);
+                assert!(result(&summed, &store) == whole, "sums by rows in {groups} groups, joined {joined}, in place {in_place}");
+                assert!(longer_sums_by_rows(&graph, ROWS).is_none(), "nothing is joined there");
             }
         }
     }
@@ -996,7 +1164,8 @@ pub(crate) mod tests {
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
                 let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
                 // As the session plans it.
-                let policy = PlanSearchPolicy { tight: !graph.unwritten.is_empty(), ..PlanSearchPolicy::default() };
+                let waits = graph.nodes.iter().any(|node| matches!(node.op, OpKind::ToRam));
+                let policy = PlanSearchPolicy { tight: !graph.unwritten.is_empty(), over_operands: waits, ..PlanSearchPolicy::default() };
                 let ladder = compile_plan_for_with_policy(graph, &backend, &budget, policy).unwrap();
                 let values = graph.inputs.iter().map(|&input| {
                     let desc = graph.value_desc(input).unwrap();
@@ -1009,7 +1178,7 @@ pub(crate) mod tests {
                 for _ in 0..if capture { 3 } else { 1 } {
                     out = backend.execute_plan_with_graph_capture(graph, ladder.primary().unwrap(), &values).unwrap().outputs[&graph.outputs[0]].clone();
                 }
-                assert_eq!(backend.stats().cuda_graph_replays, if capture { 2 } else { 0 });
+                assert_eq!(backend.stats().cuda_graph_replays, if capture && !waits { 2 } else { 0 });
                 (out, ladder.least_bytes().unwrap())
             };
             let (whole, most) = run(&graph, false);
@@ -1030,6 +1199,12 @@ pub(crate) mod tests {
                 }
                 assert!(made == whole, "{mask:?}, parallel {parallel}: {groups} groups, captured {capture}");
                 assert!(least < most, "{groups} groups need {least} bytes, the whole {most}");
+                // With sums by rows, and every value in RAM that can wait there (cr-732).
+                let summed = sums_by_rows(&cut).unwrap_or(cut);
+                let waiting = crate::exec::waiting::in_ram(&summed, &crate::exec::waiting::can_wait(&summed).into_keys().collect()).unwrap();
+                let (made, less) = run(&waiting, capture);
+                assert!(made == whole, "{mask:?}, parallel {parallel}: {groups} groups, captured {capture}, with values in RAM");
+                assert!(less < least, "{groups} groups with values in RAM need {less} bytes, without {least}");
             }
         }
     }

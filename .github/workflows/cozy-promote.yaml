@@ -27,7 +27,7 @@ on:
         required: false
         default: false
       allow_bootstrap:
-        description: "Explicitly authorize promoting a brand-new GPU SKU whose bench-judge verdict is BOOTSTRAP (no prior baseline)"
+        description: "Allow a card with no journey's row in the ledger yet: its speed is a first entry, not compared"
         type: boolean
         required: false
         default: false
@@ -141,6 +141,7 @@ jobs:
           total_receipts=0
           gpu_receipts=0
           bench_judges_verified=0
+          bench_judges_compared=0
           ledger_files_verified=0
           verified_schema_hashes=()
           mkdir -p verified-runs
@@ -222,20 +223,18 @@ jobs:
                 j_limit=$(jq -r '.max_regression_pct // 999' "$jf")
                 [ "$j_schema" = "cozy.bench-judge/1" ] \
                   || { echo "::error::bench-judge $jf unexpected schema '$j_schema'"; exit 1; }
-                [ "$j_passed" = "true" ] \
-                  || { echo "::error::bench-judge $jf failed warm-perf gate (passed=$j_passed, verdict=$j_verdict)"; exit 1; }
-                if [ "$j_verdict" = "PASS" ]; then
-                  :
-                elif [ "$j_verdict" = "BOOTSTRAP" ] && [ "${ALLOW_BOOTSTRAP:-false}" = "true" ]; then
-                  echo "Allowing BOOTSTRAP bench-judge verdict for $jf (allow_bootstrap=true)"
+                if [ "$j_verdict" = "PASS" ] && [ "$j_passed" = "true" ]; then
+                  bench_judges_compared=$((bench_judges_compared + 1))
+                elif [ "$j_verdict" = "FIRST_ENTRY" ] && [ "${ALLOW_BOOTSTRAP:-false}" = "true" ]; then
+                  echo "::warning::bench-judge $jf: first entry, not compared (allow_bootstrap=true)"
                 else
-                  echo "::error::bench-judge $jf verdict '$j_verdict' rejected (promotion requires PASS; BOOTSTRAP requires explicit allow_bootstrap=true)"
+                  echo "::error::bench-judge $jf verdict '$j_verdict' (passed=$j_passed) rejected: promotion requires PASS, or a FIRST_ENTRY with allow_bootstrap=true"
                   exit 1
                 fi
                 awk -v lim="$j_limit" 'BEGIN { if (lim <= 0 || lim > 10.0) exit 1 }' \
                   || { echo "::error::bench-judge $jf max_regression_pct=$j_limit exceeds allowed 10.0% bar"; exit 1; }
                 bench_judges_verified=$((bench_judges_verified + 1))
-                echo "Verified bench-judge $jf (verdict=$j_verdict, max_regression_pct=$j_limit)"
+                echo "Read bench-judge $jf (verdict=$j_verdict, max_regression_pct=$j_limit)"
               done <<< "$judge_files"
 
               ledger_files=$(find "$run_dir" -type f -name 'ledger.jsonl' -size +0c)
@@ -308,7 +307,7 @@ jobs:
             echo ""
             echo "- Verified \`journeys.yaml\` runs: \`${journey_ids[*]}\` ($total_receipts receipt(s), $gpu_receipts GPU pod-verified)"
             echo "- Verified complete cell coverage: \`${required_cells[*]}\`"
-            echo "- Verified warm-perf judge (\`<= 10.0%\`) & ledger: $bench_judges_verified judge report(s), $ledger_files_verified ledger file(s)"
+            echo "- Speed judge (\`<= 10.0%\`): $bench_judges_compared report(s) compared, $((bench_judges_verified - bench_judges_compared)) first entry, not compared; $ledger_files_verified ledger file(s)"
             if [ "${#verified_schema_hashes[@]}" -gt 0 ]; then
               echo "- Verified pod \`SIDECAR_SCHEMA_HASH\`: \`${verified_schema_hashes[*]}\`"
             fi

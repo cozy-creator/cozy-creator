@@ -38,15 +38,16 @@ pub(crate) struct Going {
 
 /// What a walk tells its board.
 pub(crate) enum Told {
-    /// `name`'s version `number` (its `noun`) was made: the file people mean by it, and its run's execution time.
-    Landed { name: String, noun: String, number: u32, path: String, execution_ms: Option<u64> },
+    /// `name`'s version `number` (its `noun`), of id `take`, was made: the file people mean by it, and its run's execution time. The number may be
+    /// another than it was asked with.
+    Landed { take: String, name: String, noun: String, number: u32, path: String, execution_ms: Option<u64> },
     /// A line of the render's, of the asset `name` if it is of one.
     Said { message: String, name: Option<String> },
     /// A warning, of the asset `name` whose run gave it; with none, it names its asset itself, if it is of one.
     Warning { message: String, name: Option<String> },
     /// Something asked could not be made; the walk goes on with what does not read it. `name`, the asset, and `run`, the run that
-    /// failed, when it is of one: its row's `failure` holds this for later readers.
-    Failed { error: Error, name: Option<String>, run: Option<u64> },
+    /// failed, when it is of one: its row's `failure` holds this for later readers. `take`: the job it was, if that's known.
+    Failed { error: Error, name: Option<String>, run: Option<u64>, take: Option<String> },
     /// Asset `name`'s cut (`edit.mp4`, and its `.otio`) was made here, in `took_s`: `frames` long at `fps`, the takes in `retimed`
     /// retimed to it. `unchanged`: what it holds did not change, so it was left. `without`: what it was cut without, `<piece>: <why>`.
     Cut { name: String, cut: String, frames: u64, fps: f64, retimed: Vec<String>, took_s: f64, unchanged: bool, without: Vec<String> },
@@ -262,8 +263,10 @@ impl Jobs {
                 }
                 held.errors.push(error);
             }
-            Told::Landed { name, noun, number, path, execution_ms } => {
-                let mut job = held.take(None, &name, Some(number), None).unwrap_or_default();
+            Told::Landed { take, name, noun, number, path, execution_ms } => {
+                let known = (!take.is_empty()).then(|| held.take(Some(&take), &name, None, None)).flatten();
+                let row = known.or_else(|| held.take(None, &name, Some(number), None));
+                let mut job = row.unwrap_or(Job { id: take, ..Job::default() });
                 job = Job { id: job.id, asset: name.clone(), state: JobState::Done, noun, number: Some(number), shot: job.shot, took_ms: execution_ms, path: Some(path), run: job.run, machine: job.machine, ..Job::default() };
                 if let Some(at) = held.cuts.iter().position(|cut| cut.asset == name) {
                     let cut = held.cuts.remove(at);
@@ -272,10 +275,11 @@ impl Jobs {
                 terminal = Some(job.clone());
                 held.ended.push(job);
             }
-            Told::Failed { error, name: Some(name), run } => {
+            Told::Failed { error, name: Some(name), run, take } => {
                 let canceled = error.code == super::CANCELED
                     || run.and_then(|run| held.live.iter().find(|live| live.job.run == Some(run))).is_some_and(|live| live.settled && live.job.why.as_deref() == Some(CANCELED));
-                let job = held.take(None, &name, None, run).unwrap_or_default();
+                let id = take.unwrap_or_default();
+                let job = held.take(Some(&id), &name, None, run).unwrap_or(Job { id, ..Job::default() });
                 let state = if canceled { JobState::Canceled } else { JobState::Failed };
                 let job = Job { id: job.id, asset: name, state, noun: job.noun, number: job.number, shot: job.shot, run: job.run, machine: job.machine, took_ms: job.took_ms, error: Some(error), ..Job::default() };
                 terminal = Some(job.clone());
@@ -574,7 +578,8 @@ impl Held {
         at as u32 + 1
     }
 
-    /// The job matching `id` (when given), else `asset`'s version `number`, or run `run`, or else what the asset has coming.
+    /// The job matching `id` when it's given, or its run. Else `asset`'s version `number`, or run `run`, or else what the asset has coming: a take
+    /// that's known by its id, or its number, isn't told as another of its box.
     fn take(&mut self, id: Option<&str>, asset: &str, number: Option<u32>, run: Option<u64>) -> Option<Job> {
         if let Some(id) = id.filter(|s| !s.is_empty()) {
             if let Some(at) = self.live.iter().position(|live| live.job.id == id) {
@@ -586,6 +591,8 @@ impl Held {
             if let Some(at) = self.coming.iter().position(|job| job.id == id) {
                 return Some(self.coming.remove(at));
             }
+            let at = self.live.iter().position(|live| run.is_some() && live.job.run == run)?;
+            return Some(self.live.remove(at).job);
         }
         let fits = |job: &Job| match (run, number) {
             (Some(_), _) => job.run == run,
@@ -595,7 +602,7 @@ impl Held {
         if let Some(at) = self.live.iter().position(|live| fits(&live.job)) {
             return Some(self.live.remove(at).job);
         }
-        let by_name = |job: &Job| job.asset == asset;
+        let by_name = |job: &Job| job.asset == asset && (number.is_none() || job.number.is_none() || job.number == number);
         if let Some(at) = self.sending.iter().position(by_name) {
             return Some(self.sending.remove(at));
         }
@@ -662,7 +669,8 @@ fn sending(going: &Going) -> Job {
         gpus: going.gpus,
         asset: going.asset.clone(),
         noun: going.noun.clone(),
-        number: Some(going.number),
+        // The film of a shot is no take of its box.
+        number: (going.number > 0).then_some(going.number),
         run: (going.run > 0).then_some(going.run),
         ..Job::default()
     }

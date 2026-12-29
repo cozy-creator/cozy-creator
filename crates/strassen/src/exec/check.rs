@@ -307,7 +307,8 @@ fn check_input_in_backing(
     }
 }
 
-/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only an `unwritten` value may lie outside.
+/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only an `unwritten` value may lie outside, or a copy
+/// that waits in RAM.
 fn check_output_in_backing(
     graph: &OpGraph,
     val: ValId,
@@ -315,10 +316,49 @@ fn check_output_in_backing(
     arena_backing_bytes: u64,
     context: &str,
 ) -> Result<(u64, u64), CheckError> {
-    match graph.unwritten.contains(&val) {
+    match graph.unwritten.contains(&val) || graph.in_ram(val) {
         true => check_input_in_backing(slice, arena_backing_bytes, context),
         false => check_slice_in_backing(slice, arena_backing_bytes, context),
     }
+}
+
+/// What waits in RAM lies in the step's own page-locked RAM, within the bytes that the plan takes, and nothing else does.
+fn check_place_in_ram(graph: &OpGraph, plan: &CompiledPlan, val: ValId, slice: &ArenaSlice) -> Result<(), CheckError> {
+    if slice.in_ram().is_some() != graph.in_ram(val) {
+        return Err(CheckError::InvalidVmmReservation { context: format!("{val} is planned in RAM, or elsewhere, and the graph says the other") });
+    }
+    if let Some(at) = slice.in_ram() {
+        check_slice_in_backing(&ArenaSlice { offset: at, ..*slice }, plan.arena.ram_bytes, &format!("{val} in RAM"))?;
+    }
+    Ok(())
+}
+
+/// Only [`OpKind::FromRam`] reads what waits in RAM, and it reads one piece of it. That nobody reads a place there before it's
+/// written, or writes one that is still to be read, is what the check of the arena finds: the places in RAM are compared like
+/// all others, in the order of the computing stream, on which these copies run.
+fn check_copies_to_and_from_ram(graph: &OpGraph, node: &OpNode) -> Result<(), CheckError> {
+    let refuse = |detail: String| Err(CheckError::InvalidNodeBinding { node_id: node.id, detail });
+    let reads = matches!(node.op, OpKind::FromRam { .. });
+    if let Some(input) = node.inputs.iter().find(|&&input| graph.in_ram(input) != reads) {
+        return refuse(format!("{} reads {input}, which {} in RAM", node.op.tag(), if reads { "isn't" } else { "waits" }));
+    }
+    let (&[input], &[output]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return if reads || matches!(node.op, OpKind::ToRam) { refuse("a copy to or from RAM has one value on each side".to_owned()) } else { Ok(()) };
+    };
+    let (Some(from), Some(to)) = (graph.value_desc(input), graph.value_desc(output)) else { return refuse("missing descriptor".to_owned()) };
+    let as_expected = match node.op {
+        OpKind::ToRam => from == to,
+        OpKind::FromRam { axis, start, len } => {
+            axis < from.shape.len()
+                && from.shape[..axis].iter().all(|&len| len == 1)
+                && start.checked_add(len).is_some_and(|end| end <= from.shape[axis])
+                && to.dtype == from.dtype
+                && to.shape.len() == from.shape.len()
+                && to.shape.iter().zip(&from.shape).enumerate().all(|(at, (&to, &from))| to == if at == axis { len } else { from })
+        }
+        _ => true,
+    };
+    if as_expected { Ok(()) } else { refuse(format!("{} of {:?} gives {:?}", node.op.tag(), from.shape, to.shape)) }
 }
 
 /// The labels are written out only for an error: every output is compared with every live value.
@@ -593,10 +633,14 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         });
     }
     for (&val_id, slice) in &plan.arena.value_slices {
-        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.unwritten.contains(&val_id) || graph.inputs.contains(&val_id))) {
+        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.unwritten.contains(&val_id) || graph.inputs.contains(&val_id) || graph.in_ram(val_id))) {
             return Err(CheckError::InvalidVmmReservation {
                 context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
             });
+        }
+        check_place_in_ram(graph, plan, val_id, slice)?;
+        if graph.in_ram(val_id) && graph.outputs.contains(&val_id) {
+            return Err(CheckError::InvalidVmmReservation { context: format!("{val_id} waits in RAM, and the graph gives it out") });
         }
         let _ = check_input_in_backing(
             slice,
@@ -1373,6 +1417,10 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         detail: "OpKind::WeightH2D cannot execute as ComputeNode".to_owned(),
                     });
                 }
+                check_copies_to_and_from_ram(graph, node)?;
+                for (val, slice) in input_slices.iter().chain(output_slices) {
+                    check_place_in_ram(graph, plan, *val, slice)?;
+                }
                 if is_tiled && active_tile.is_none() {
                     return Err(CheckError::InvalidTileSchedule {
                         context: ctx.clone(),
@@ -2058,11 +2106,11 @@ fn verify_segment_opts(
         if let Some(&norm) = merged {
             in_8_bits = Some((start, norm));
         }
-        let quantizes = matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "gemm_nvfp4") || opt.is_some_and(|opt| opt.swiglu_linear_out.contains_key(&idx));
+        let quantizes = matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "cublaslt_matmul_nvfp4") || opt.is_some_and(|opt| opt.swiglu_linear_out.contains_key(&idx));
         let of_norm = graph.node(*node_id).is_some_and(|node| matches!(node.op, OpKind::Linear { .. })) && kernel_id == "gemm_int8_mma";
         let has_it = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val)) || (of_norm && in_8_bits == Some((start, *val)));
-        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && !skipped && merged.is_none());
-        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && !graph.in_place.contains(val) && !skipped && !has_it(val));
+        let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && slice.in_ram().is_none() && !skipped && merged.is_none());
+        let read = input_slices.iter().find(|(val, slice)| slice.is_outside() && slice.in_ram().is_none() && !graph.in_place.contains(val) && !skipped && !has_it(val));
         if quantizes && !skipped && in_8_bits.is_some_and(|(_, norm)| input_slices.iter().all(|&(val, _)| val != norm)) {
             in_8_bits = None;
         }
@@ -2120,7 +2168,8 @@ fn verify_segment_opts(
             else {
                 return Ok(());
             };
-            let in_scratch = scratch.is_some_and(|(_, need)| plan.quant_act_scratch_bytes >= need);
+            let unpacks = node_at(op_i)?.op.unpacks().is_some();
+            let in_scratch = !unpacks && scratch.is_some_and(|(_, need)| plan.quant_act_scratch_bytes >= need);
             let results = output_slices
                 .iter()
                 .map(|(v, s)| opt.alias_slice.get(v).copied().unwrap_or(*s));
@@ -2181,7 +2230,7 @@ fn verify_segment_opts(
             };
             let dim = *x_d.shape.last().unwrap_or(&0);
             let rows = x_d.numel().unwrap_or(0) / dim.max(1);
-            let need = act_quant_layout(rows, dim).map_or(u64::MAX, |(_, n)| n);
+            let need = act_quant_layout(WeightEncoding::Int8, rows, dim).map_or(u64::MAX, |(_, n)| n);
             if need > quant_act_scratch_backing {
                 return Err(CheckError::BackingOutOfBounds {
                     context: format!("{seg_ctx}.fused_mod_quant[{op_i}]"),
@@ -2221,7 +2270,7 @@ fn verify_segment_opts(
             for &c_op in &spec.consumer_ops {
                 let _ = node_at(c_op)?;
                 for &(_, input) in &spec.input_vals {
-                    keeps_unread(c_op, input, act_quant_layout(spec.m, spec.k), "fused_act_prologues")?;
+                    keeps_unread(c_op, input, act_quant_layout(WeightEncoding::Int8, spec.m, spec.k), "fused_act_prologues")?;
                 }
                 if opt.split_linear_in.contains_key(&c_op)
                     || opt.swiglu_linear_out.contains_key(&c_op)
@@ -2260,7 +2309,7 @@ fn verify_segment_opts(
         }
         for (&op_i, (h_slice, rows, ff)) in &opt.swiglu_linear_out {
             let _ = node_at(op_i)?;
-            keeps_unread(op_i, *h_slice, act_quant_layout(*rows, *ff), "swiglu_linear_out")?;
+            keeps_unread(op_i, *h_slice, act_quant_layout(WeightEncoding::Int8, *rows, *ff), "swiglu_linear_out")?;
             let _ = check_slice_in_backing(
                 h_slice,
                 arena_backing_bytes,

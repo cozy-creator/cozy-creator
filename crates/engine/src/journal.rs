@@ -41,6 +41,9 @@ pub(crate) struct Invocation {
     /// Dev-only: the Runtime's attention capture spec, passed to the executor verbatim.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attention_capture: String,
+    /// What of models its person agreed to download for it and what it calls to their own computer (`RunSpec::downloads`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub downloads: api::machine::Allowed,
     /// An explicit run GPU group; zero selects the package's widest supported group.
     #[serde(default)]
     pub gpus: u32,
@@ -568,6 +571,9 @@ pub(crate) struct Account {
     /// The disk had no room for its needs, and none of them came for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// Its person hasn't agreed to download so much to their own computer (`reclaim::agreed`): for a root, what it calls counts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unagreed: bool,
 }
 
 /// Weights arriving for a run (`access::meter`): their repositories, and the bytes here of their
@@ -4359,7 +4365,7 @@ impl Journal {
     /// was fetched for it too.
     pub(crate) fn needs(&mut self, id: &str, account: Account) -> io::Result<()> {
         self.update(id, |record| {
-            if record.state.terminal() || record.needs.is_some() {
+            if record.state.terminal() || record.needs.is_some() && !account.unagreed {
                 return Ok(false);
             }
             record.needs = Some(account);
@@ -4756,6 +4762,10 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
@@ -5024,6 +5034,7 @@ mod tests {
                 lane: "bf16".into(),
                 precision: "bf16".into(),
                 components: vec!["transformer".into()],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,
