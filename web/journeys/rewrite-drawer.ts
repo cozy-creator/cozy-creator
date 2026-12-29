@@ -1,5 +1,5 @@
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_TOOL } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_MODEL, VIDEO_TOOL } from "./harness"
 import { buildVideoShotYaml } from "./video-verify"
 
 const OUTDATED = "Something the last rewrite was written from has changed. A render asks for a new one."
@@ -51,7 +51,7 @@ test("a rewrite is only read, and one box can skip it", async ({ page }, info) =
   const shots = new StepScreenshots("rewrite-drawer", info)
   const scratch = createScratchProject("rewrite")
   try {
-    runCozy(["apply", "-f", "-"], scratch.projectDir, buildVideoShotYaml("shot", VIDEO_TOOL, "", 12345).yaml)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, buildVideoShotYaml("shot", VIDEO_MODEL, "", 12345).yaml)
     const { asked, state, patch, drawer, prompt, words, refresh, skip, badge } = await open(page, scratch)
     await prompt.click()
     await page.keyboard.type("A red lighthouse at noon.")
@@ -263,7 +263,7 @@ test("a prompt that mentions a box that isn't made waits for it", async ({ page 
   const shots = new StepScreenshots("rewrite-waits", info)
   const scratch = createScratchProject("rewrite_waits")
   try {
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `Performer:\n  kind: image\nshot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "<Performer> walks along a beach."\n`)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `Performer:\n  kind: image\nshot:\n  kind: video\n  ${VIDEO_MODEL}:\n    prompt: "<Performer> walks along a beach."\n`)
     const { asked, drawer, prompt, words, refresh } = await open(page, scratch)
     await expect(drawer).toContainText(WAITS)
     await expect(refresh).toBeDisabled()
@@ -295,7 +295,7 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
   try {
     const words12 = "A barista greets a regular and hands over a latte. Twelve seconds, no sound."
     const clip = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24")
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_MODEL}:\n    prompt: ""\n`)
     const { state, patch, focus, drawer, prompt, words, skip, badge } = await open(page, scratch)
     const names = focus.locator(".edit-parameters .ctl-name")
     await expect(names).toHaveText(["Turbo", "Quality"], { useInnerText: true })
@@ -347,6 +347,7 @@ test("a new H3 box opens on its words, and on a timeline only if somebody asks f
   const shots = new StepScreenshots("h3-new", info)
   const scratch = createScratchProject("h3_new")
   try {
+    // A file may name the function: its box has a timeline all the same.
     runCozy(["apply", "-f", "-"], scratch.projectDir, `film:\n  kind: video\n  ${VIDEO_TOOL}: {}\n`)
     const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
     const words = film.locator('[contenteditable][data-field="prompt"]')

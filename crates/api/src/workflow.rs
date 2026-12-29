@@ -10,7 +10,7 @@ use crate::{
     builtins,
     calcifer::{goes::filled_lines, tool::makes},
     error::{Error, Kind},
-    interface::{Callable, Interface, ToolRole, Type, Workflow},
+    interface::{Callable, Interface, ToolRole, Type, Wire, Workflow},
     model_ref::slot_leaf,
     target::display_package,
 };
@@ -101,6 +101,9 @@ pub struct Workflows {
     pub slots: BTreeMap<String, Vec<String>>,
 }
 
+/// The field of a clip that's edited in place, found by `<edit:…>` in the words.
+const PLATE: &str = "plate";
+
 /// A Character's face alone: `<Face:Mia>`.
 const FACE: &str = "face";
 
@@ -114,6 +117,12 @@ impl Flow {
 
     fn takes(&self, kind: &str) -> bool {
         self.workflow.kinds.iter().any(|takes| takes == kind)
+    }
+
+    /// Whether it counts in boxes of other makers' models: not where a built-in package has the word already.
+    pub fn counts_elsewhere(&self) -> bool {
+        let builtin = || BUILTINS.values().flat_map(|its| &its.flows).any(|flow| flow.is(&self.workflow.keyword));
+        flaw(&self.workflow).is_none() && !builtin()
     }
 
     /// Whether `word` asks for it, in a box of `kind`.
@@ -163,6 +172,40 @@ impl Flow {
         });
         Some(lines.filter_map(|(line, said)| said.then_some(line)).collect::<Vec<_>>().join("\n"))
     }
+}
+
+/// `name` however it's written: `first-frame`, `FirstFrame`, `first_frame`.
+fn spelled(name: &str) -> String {
+    name.replace(['-', '_'], "").to_ascii_lowercase()
+}
+
+/// What stands before a mention in boxes of any model: a function's own file, a face.
+fn in_use(word: &str) -> bool {
+    static FILES: LazyLock<std::collections::BTreeSet<String>> = LazyLock::new(|| {
+        let of = |package: &builtins::BuiltinPackage| package.interface().callables.iter().flat_map(|callable| &callable.request.fields).filter(|field| takes_file(field.ty.plain())).map(|field| spelled(&field.name)).collect::<Vec<_>>();
+        builtins::BUILTINS.iter().flat_map(of).collect()
+    });
+    let word = spelled(word);
+    word == FACE || FILES.contains(&word)
+}
+
+/// What is wrong with `flow`, whatever function has it.
+fn flaw(flow: &Workflow) -> Option<String> {
+    let word = &flow.keyword;
+    if !word.starts_with(|c: char| c.is_ascii_alphabetic()) || !word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Some(format!("{word:?} can't be a keyword: it's a letter, then letters, digits and -"));
+    }
+    if flow.kinds.is_empty() {
+        return Some(format!("{word} takes nothing"));
+    }
+    if spelled(word) == FACE || flow.on_take && (word.eq_ignore_ascii_case(EDIT) || in_use(word)) {
+        return Some(format!("{word} already stands for something in boxes of any model"));
+    }
+    // A mention there would bring in a file that nobody put into the words.
+    if [&flow.text, &flow.called, &serde_json::Value::Object(flow.sets.clone()).to_string()].iter().any(|said| said.contains('<')) {
+        return Some(format!("{word}: its text and settings can't mention anything with <…>"));
+    }
+    None
 }
 
 fn takes_file(ty: &Type) -> bool {
@@ -245,20 +288,22 @@ impl Workflows {
 
     /// The same, with the words of `installed` packages for something finished, after the built-in ones.
     pub fn runs_among(&self, installed: &[Flow], kind: &str, named: Option<&str>, words: &[Mentioned], chosen: Option<&WorkflowChoice>) -> Result<Option<Runs>, Error> {
+        let installed: Vec<&Flow> = installed.iter().filter(|flow| flow.counts_elsewhere()).collect();
+        let finishing = || FINISHING.iter().chain(installed.iter().copied());
         let mut asked: Option<(Flow, &Mentioned)> = None;
         for word in words {
             let Some(prefix) = word.prefix else { continue };
             let own: Vec<&Flow> = self.flows.iter().filter(|flow| flow.is(prefix) && flow.makes == kind).collect();
             let Some(flow) = own.iter().find(|flow| flow.takes(word.kind)).map(|flow| (*flow).clone()).or_else(|| {
-                FINISHING.iter().chain(installed).find(|flow| flow.is(prefix) && flow.takes(word.kind) && flow.makes == kind).cloned()
+                finishing().find(|flow| !self.has_file(prefix) && flow.is(prefix) && flow.takes(word.kind) && flow.makes == kind).cloned()
             }) else {
                 // Any model reads it, or it's one of the function's own files.
                 if prefix.eq_ignore_ascii_case(EDIT) || named.is_some() || own.is_empty() && self.has_file(prefix) {
                     continue;
                 }
-                let own = if own.is_empty() { FINISHING.iter().chain(installed).filter(|flow| flow.is(prefix) && flow.makes == kind).collect() } else { own };
+                let own = if own.is_empty() { finishing().filter(|flow| flow.is(prefix) && flow.makes == kind).collect() } else { own };
                 if own.is_empty() {
-                    if let Some(other) = self.flows.iter().chain(FINISHING.iter()).chain(installed).find(|flow| flow.is(prefix)) {
+                    if let Some(other) = self.flows.iter().chain(finishing()).find(|flow| flow.is(prefix)) {
                         return Err(refused(format!("{} makes {}, so it needs a box of its own.", other.workflow.keyword, article(&other.makes))));
                     }
                     return Err(refused(format!("Nothing here knows {prefix}.")).remedy(format!("Write <{}> to mention it.", word.name)));
@@ -279,7 +324,7 @@ impl Workflows {
             }
             // Edits of several are told apart as they're bound, where two spellings of one clip count once.
             let several = |other: &&Mentioned| other.prefix.is_some_and(|prefix| flow.is(prefix)) && !other.name.eq_ignore_ascii_case(word.name);
-            if !flow.is(EDIT) && words.iter().any(|other| several(&other)) {
+            if !(flow.is(EDIT) && flow.gets != Gets::Field) && words.iter().any(|other| several(&other)) {
                 return Err(refused(format!("{keyword} takes one {}.", article(word.kind).trim_start_matches("a "))).remedy("Give each a box of its own."));
             }
             if !flow.has_beside(words, word.name) {
@@ -302,8 +347,19 @@ impl Workflows {
     }
 
     fn has_file(&self, prefix: &str) -> bool {
-        let key = |name: &str| name.replace(['-', '_'], "").to_ascii_lowercase();
-        key(prefix) == FACE || self.files.iter().any(|name| key(name) == key(prefix))
+        spelled(prefix) == FACE || self.files.iter().any(|name| spelled(name) == spelled(prefix))
+    }
+
+    /// Whether `prefix` is a word in a box of this model, or one that every model reads: what it's put before has to be there.
+    pub fn knows(&self, installed: &[Flow], prefix: &str) -> bool {
+        let mut flows = self.flows.iter().chain(FINISHING.iter()).chain(installed.iter().filter(|flow| flow.counts_elsewhere()));
+        prefix.eq_ignore_ascii_case(EDIT) || !self.has_file(prefix) && flows.any(|flow| flow.is(prefix))
+    }
+
+    /// What was kept of a package, without the words that no package may declare.
+    pub fn sound(mut self) -> Self {
+        self.flows.retain(|flow| flaw(&flow.workflow).is_none());
+        self
     }
 
     /// The function that a model is first of all: what its boxes run where nothing says more.
@@ -340,12 +396,16 @@ fn flows(callable: &Callable, function: &str) -> Vec<Flow> {
     let Some(makes) = makes(callable) else { return vec![] };
     let fields = &callable.request.fields;
     let prompt = |name: &str| fields.iter().any(|field| field.name == name && matches!(field.ty.plain(), Type::Prompt(_)));
-    let gets = |flow: &Workflow| match (prompt(&flow.field), callable.supports_edit) {
-        (true, _) => Gets::Mentioned,
-        (false, Some(true)) => Gets::Marked,
-        _ => Gets::Field,
+    // A clip that's edited in place is found by its mark only in a video field that's called so and has to be filled.
+    let plate = |name: &str| callable.supports_edit == Some(true) && name == PLATE && fields.iter().any(|field| {
+        field.name == name && field.wire == Wire::Required && matches!(field.ty.plain(), Type::Asset(kind) | Type::Media { kind, .. } if kind == "video")
+    });
+    let gets = |flow: &Workflow| match () {
+        () if prompt(&flow.field) => Gets::Mentioned,
+        () if plate(&flow.field) => Gets::Marked,
+        () => Gets::Field,
     };
-    callable.workflows.iter().map(|flow| Flow { function: function.to_owned(), makes: makes.to_owned(), gets: gets(flow), workflow: flow.clone() }).collect()
+    callable.workflows.iter().filter(|flow| flaw(flow).is_none()).map(|flow| Flow { function: function.to_owned(), makes: makes.to_owned(), gets: gets(flow), workflow: flow.clone() }).collect()
 }
 
 fn article(kind: &str) -> &str {
@@ -375,11 +435,8 @@ pub fn fault(interface: &Interface) -> Option<String> {
         }
         for flow in &callable.workflows {
             let word = &flow.keyword;
-            if !word.starts_with(|c: char| c.is_ascii_alphabetic()) || !word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                return Some(format!("{word:?} can't be a keyword: it's a letter, then letters, digits and -"));
-            }
-            if flow.kinds.is_empty() {
-                return Some(format!("{word} takes nothing"));
+            if let Some(flaw) = flaw(flow) {
+                return Some(flaw);
             }
             let field = |function: &Callable, name: &str| function.request.fields.iter().any(|field| field.name.replace('_', "-").eq_ignore_ascii_case(&name.replace('_', "-")));
             if !word.eq_ignore_ascii_case(EDIT) && interface.callables.iter().any(|function| field(function, word)) {
@@ -472,7 +529,10 @@ mod tests {
             (flow.function, flow.makes, flow.workflow.keyword, flow.workflow.kinds) = (format!("{package}/sharpen"), "video".into(), keyword.into(), vec!["video".into()]);
             flow
         };
-        let installed = [named("acme/clean", "Enhance"), named("acme/large", "Upscale")];
+        let installed = [named("acme/clean", "Enhance"), named("acme/large", "Upscale"), named("acme/large", "Motion"), named("acme/large", "Edit"), named("acme/large", "First-Frame")];
+        let refused = |keyword: &str| of("ltx-2.5").runs_among(&installed, "video", None, &[Mentioned { prefix: Some(keyword), name: "Video1", kind: "video" }], None).map(|runs| runs.unwrap().function).map_err(|why| why.message.clone());
+        // A word that's in use already is no other maker's, also where this model has no such field.
+        assert_eq!((refused("Motion"), refused("Edit"), refused("First-Frame")), (Err("Nothing here knows Motion.".into()), Ok("generate".into()), Err("Nothing here knows First-Frame.".into())));
         let says = |keyword: &str| of("ltx-2.5").runs_among(&installed, "video", None, &[Mentioned { prefix: Some(keyword), name: "Video1", kind: "video" }], None).unwrap().unwrap().function;
         assert_eq!(says("Enhance"), "acme/clean/sharpen");
         assert_eq!(says("Upscale"), of("ltx-2.5").runs("video", None, &[word("Upscale:Video1", "video")], None).unwrap().unwrap().function);
@@ -481,7 +541,7 @@ mod tests {
     #[test]
     fn a_model_without_an_upscaler_uses_the_first_there_is() {
         let ltx = of("ltx-2.5");
-        assert!(say(&ltx, None, &[word("Upscale:Video1", "video")], None).ends_with("/upscale Keyword Video1 Field {}"));
+        assert_eq!(say(&ltx, None, &[word("Upscale:Video1", "video")], None), "seedvr2/upscale Keyword Video1 Field {}");
         // Another model's own keyword is none of its.
         assert_eq!(say(&ltx, None, &[word("Motion:Video1", "video")], None), "Nothing here knows Motion.");
         // One clip named twice is one clip.
@@ -534,6 +594,7 @@ mod tests {
                 "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]},
             }],
         });
+        let with = |mut flow: serde_json::Value, key: &str, value: serde_json::Value| { flow[key] = value; flow };
         let flow = |keyword: &str, field: &str, sets: serde_json::Value| serde_json::json!({"keyword": keyword, "does": "Slows it", "field": field, "kinds": ["video"], "sets": sets});
         for (workflow, says) in [
             (flow("Slow", "prompt", serde_json::json!({"pace": 1})), None),
@@ -542,6 +603,11 @@ mod tests {
             (flow("Slow", "clip", serde_json::json!({})), Some("Slow: make has no field clip")),
             (flow("Slow", "prompt", serde_json::json!({"speed": 1})), Some("Slow: make has no field speed")),
             (flow("slow down", "prompt", serde_json::json!({})), Some("\"slow down\" can't be a keyword: it's a letter, then letters, digits and -")),
+            (flow("Face", "prompt", serde_json::json!({})), Some("Face already stands for something in boxes of any model")),
+            (with(flow("Edit", "prompt", serde_json::json!({})), "on_take", true.into()), Some("Edit already stands for something in boxes of any model")),
+            (with(flow("First-Frame", "prompt", serde_json::json!({})), "on_take", true.into()), Some("First-Frame already stands for something in boxes of any model")),
+            (with(flow("Slow", "prompt", serde_json::json!({})), "text", "{on} at half speed, like <Video 1>".into()), Some("Slow: its text and settings can't mention anything with <…>")),
+            (with(flow("Slow", "prompt", serde_json::json!({})), "text", "{on} at half speed".into()), None),
         ] {
             let document = package(workflow);
             assert_eq!(fault(&Interface::parse(&document).unwrap()).as_deref(), says);

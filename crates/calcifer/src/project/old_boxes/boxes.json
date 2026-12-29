@@ -79,6 +79,18 @@
     "picked_up_rewritten": {"pickup": {"take": "<picked_up_rewritten.1>", "out_frame": 120}},
     "picked_up_plain": {"pickup": {"take": "<picked_up_plain.1>", "out_frame": 120}},
     "reads_it": {},
-    "reads_it, with what it reads": {"box": "reads_it", "names": ["unmade", "reads_it"]}
+    "reads_it, with what it reads": {"box": "reads_it", "names": ["unmade", "reads_it"]},
+    "qwen_image": {},
+    "qwen_image_edit": {},
+    "klein": {},
+    "ltx": {},
+    "chat": {}
+  },
+  "others": {
+    "qwen_image": {"qwen-image-2/image": {"prompt": "A lighthouse in fog", "seed": 7, "aspect_ratio": "3:2"}},
+    "qwen_image_edit": {"qwen-image-2/image": {"prompt": "<edit:Quay> at night, with <Performer>", "seed": 7}},
+    "klein": {"flux.3-klein/image": {"prompt": "<Performer> mends a net on <Quay>", "seed": 7}},
+    "ltx": {"ltx-2.5/generate": {"prompt": "A trawler comes in", "seed": 7}},
+    "chat": {"qwen4/write": {"prompt": "What is on <Quay>?", "seed": 7}}
   }
 }

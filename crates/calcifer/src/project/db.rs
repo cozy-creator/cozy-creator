@@ -417,7 +417,7 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(e)? {
         match row.map_err(e)? {
             (kind, name, value) if kind == "reserved" => lock.reserved.extend(unknown::read(&value).map(|tags| (name, tags))),
-            (kind, name, value) if kind == "workflows" => lock.workflows.extend(unknown::read(&value).map(|flows| (name, flows))),
+            (kind, name, value) if kind == "workflows" => lock.workflows.extend(unknown::read(&value).map(|flows: api::workflow::Workflows| (name, flows.sound()))),
             (kind, name, value) if kind == "makes" => drop(lock.makes.insert(name, value)),
             (kind, name, value) if kind == "release" => drop(lock.releases.insert(name, value)),
             _ => {}

@@ -18,6 +18,7 @@ import "./TakeActionPanel.css"
 
 const TEXT = ["prompt", "words"]
 const DRAWN = [...TEXT, "number", "choice", "toggle", "slot"]
+const NOTHING: Record<string, unknown> = {}
 /** A part of a clip, which is picked on the clip itself. */
 const PART = ["start_s", "end_s"]
 
@@ -33,7 +34,9 @@ function Panel({ name, number, action, x, y }: Acting) {
   const store = useCanvasStore()
   const view = useElement(name)
   const own = useRef<HTMLDivElement>(null)
-  const [typed, setTyped] = useState<Record<string, unknown>>({})
+  const kept = store.askingOf(name, number, action.tool.id)
+  const typed = useSignal(store.asking).get(kept)?.fields ?? NOTHING
+  const setTyped = (change: (now: Record<string, unknown>) => Record<string, unknown>) => store.setAsking(kept, name, change(store.asking.get().get(kept)?.fields ?? NOTHING))
   const [estimate, setEstimate] = useState<BoxEstimate>()
   const [at, setAt] = useState({ left: x, top: y })
   const { tool, field: takes } = action
@@ -81,12 +84,12 @@ function Panel({ name, number, action, x, y }: Acting) {
   const render = () => {
     if (missing) return
     close()
-    if (larger) store.upscale(name, made)
-    else store.run(name, { with: made })
+    if (larger) store.upscale(name, made, kept)
+    else store.run(name, { with: made, asking: kept })
   }
   const bound = (field: ToolField): Bound => {
     const write = (next: unknown) => setTyped((now) => ({ ...now, [field.field]: next }))
-    return { value: typed[field.field], draft: write, write, save() {}, submit: render, unset: () => setTyped(({ [field.field]: _, ...rest }) => rest) }
+    return { value: typed[field.field], draft: write, write, save() {}, tool, submit: render, unset: () => setTyped(({ [field.field]: _, ...rest }) => rest) }
   }
   return (
     <m.div

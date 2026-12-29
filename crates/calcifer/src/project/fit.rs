@@ -265,7 +265,7 @@ fn rendered(doc: &Doc, asked: &FitAsk) -> Vec<usize> {
         .names
         .iter()
         .filter_map(|name| find(doc, name).ok())
-        .filter(|&i| doc.makes(i) && doc.tool(i).is_none() && !tool::is_auto(&doc.target(i)))
+        .filter(|&i| doc.makes(i) && doc.assets[i].refused.is_none() && doc.tool(i).is_none() && !tool::is_auto(&doc.target(i)))
         .collect()
 }
 

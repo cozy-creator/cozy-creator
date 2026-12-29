@@ -7,7 +7,7 @@ import type { NodeRecord } from "../state"
 import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
 export const FIELD = "video_timeline"
-/** The model, and its function where a box names that. */
+/** The model, and its function where a box names that: from a file or `cozy apply`. */
 const TOOLS = ["minimax-h3", "minimax-h3/generate"]
 
 /** Whether `tool` makes shots of a timeline out of words. */
