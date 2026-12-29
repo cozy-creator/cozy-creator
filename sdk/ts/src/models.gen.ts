@@ -357,7 +357,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "ltx-2.5",
     function: "generate",
     title: "LTX 2.5",
-    summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
+    summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -908,13 +908,15 @@ export interface Ideogram46QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds. */
+/** Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds. */
 export interface Ltx25GenerateRequest {
   prompt?: ModelPromptInput;
   duration_s?: number;
   aspect_ratio?: string | null;
   resolution?: "540p" | "720p" | "1080p";
   seed?: number | null;
+  /** Read through an adapter that was trained for it, and that says how much smaller the clip has to be. */
+  guide?: ModelMediaInput | null;
 }
 
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
