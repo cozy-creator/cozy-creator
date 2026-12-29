@@ -220,7 +220,7 @@ impl Walk {
         for (film, whom) in films {
             let names = whom.iter().map(|one| one.name.as_str()).collect::<Vec<_>>().join(", ");
             let _row = self.films(name, &format!("looking for {names} in another shot"));
-            let taking = crate::Taking::new(&api.calcifer);
+            let taking = crate::Taking::new(&api.calcifer, film);
             let began = taking.clone();
             let place = crate::enhance::Place {
                 project: Some(self.project.id.clone()),

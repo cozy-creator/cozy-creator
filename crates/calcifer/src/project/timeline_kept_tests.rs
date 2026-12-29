@@ -715,6 +715,8 @@ impl Film {
         self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap()
     }
 
+    async fn run_row(&self, number: u64) -> crate::store::RunRow { self.api.projects.store(&self.api, &self.project.id).await.unwrap().run_by_number(number).unwrap().unwrap() }
+
     /// What run `number` was sent.
     pub(super) async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
 
@@ -780,6 +782,42 @@ fn a_shots_words_name_somebody() {
     }
     assert_eq!(says("Rain. <mara> runs, and Mara falls.", "Mara", &[]), Said::Mentioned);
     assert_eq!(says("Mara Lind comes in.", "Mara Lind", &["Mara"]), Said::Plainly(0..9));
+}
+
+/// Mara is found before the render that looks for her knows which run does: her picture stays until it has it.
+#[test]
+fn whoever_is_found_at_once_isnt_cleared_away() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        film.is_over().await;
+        film.changes(with_mara).await;
+        let unnoted = film.api.calcifer.unnoted.lock().await;
+        film.renders().await;
+        film.searched(3, Ok(Some(&still_at(root.path())))).await;
+        let landed = async {
+            loop {
+                let run = film.api.calcifer.record(&film.run_row(3).await).unwrap();
+                if !run.output.is_empty() && !run.output.iter().any(api::calcifer::OutputItem::owed) { break }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), landed).await.expect("the picture doesn't arrive");
+        // What would clear it away does so right after.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(unnoted);
+        let sent = film.sent(4).await;
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1, "{}", sent["prompt"]);
+        film.makes(4).await;
+        film.lands(2).await;
+        assert!(film.warnings().is_empty(), "{:?}", film.warnings());
+        film.api.down().await.unwrap();
+    });
 }
 
 /// Mara was found and Mara Lind wasn't: her words don't get Mara's picture.

@@ -2343,7 +2343,7 @@ impl LoopExecutor for CalciferLoopExecutor {
             let active_for_cb = active_run.clone();
             let began_cb = on_run_began.clone();
             // What it finds stays until it's kept here.
-            let taking = crate::Taking::new(&api.calcifer);
+            let taking = crate::Taking::new(&api.calcifer, film_sha256);
             let taken = taking.clone();
             let place = Place {
                 project: Some(project.id.clone()),
