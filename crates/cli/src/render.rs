@@ -668,7 +668,7 @@ impl<'a> Follow<'a> {
     async fn landed(&mut self, project: &Project, job: &Job, file: Option<&Path>) -> Result<(), Error> {
         let label = label(job);
         let Some(number) = job.number else {
-            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id": job.id, "state": job.state}));
+            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id": job.id, "state": job.state, "why": job.why}));
             return Ok(());
         };
         let held = project.versions(&job.asset).await.ok();

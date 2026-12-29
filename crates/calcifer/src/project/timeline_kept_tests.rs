@@ -1,6 +1,7 @@
 //! What a video's plan keeps of its finished shots (cl-1845): through a save typed before they were done, an Undo and a restart.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+use api::calcifer::project::JobState;
 use axum::{body::Bytes, extract::{Path, State}};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -132,6 +133,11 @@ impl Film {
         let (status, words) = (said.status(), said.text().await.unwrap());
         assert!(status.is_success(), "{what}: {status} {words}");
         serde_json::from_str(&words).unwrap_or_default()
+    }
+
+    /// How the renders ended for the command that follows them: once a take has left the walk, the board is all it has to go by.
+    fn told(&self) -> Vec<(JobState, String)> {
+        self.project.jobs.board().jobs.iter().filter(|job| job.asset == "Movie").map(|job| (job.state, job.why.clone().or(job.error.as_ref().map(|error| error.message.clone())).unwrap_or_default())).collect()
     }
 
     /// Every render asked is done.
@@ -416,6 +422,7 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         film.is_over().await;
         assert_eq!((film.runs().await, film.takes(), film.films("s3").len(), film.versions().len()), (2, [1, 0], 1, 0));
         assert!(film.project.folder.lock().unwrap().asset("Movie").unwrap().films.iter().all(|film| film.seed.is_some()), "nobody can make a film again without its seed");
+        assert_eq!(film.told(), [(JobState::Done, "the shot is made".to_owned())]);
 
         // The gap closed: two renders asked one after the other make the one shot that's missing once.
         film.changes(|plan| {
@@ -541,6 +548,7 @@ fn a_lost_shot_is_made_again_by_its_video() {
         film.loses(2).await;
         film.is_over().await;
         let failed = film.project.folder.lock().unwrap().asset("Movie").unwrap().failed.clone().expect("its box says why").error;
+        assert_eq!(film.told(), [(JobState::Failed, failed.message.clone())]);
         assert!(failed.next.iter().any(|next| next == "cozy render Movie") && !failed.next.iter().any(|next| next.contains("retry")), "{failed:?}");
         let again = reqwest::Client::new().post(format!("{}/runs/2/retry", film.at)).header("Idempotency-Key", "again").send().await.unwrap();
         assert_eq!((again.status().is_client_error(), film.runs().await), (true, 2), "{}", again.text().await.unwrap());

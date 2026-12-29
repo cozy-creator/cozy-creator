@@ -9262,8 +9262,11 @@ impl Walk {
                 None => None,
             },
         };
+        // Written down before it leaves the walk: whoever follows it finds it in one or the other.
+        let ended = |why: &str| keep_job(self.folder(), self.project.jobs.ended(Job { id: key.clone(), asset: name.clone(), state: JobState::Done, noun: "version".into(), why: Some(why.into()), ..Job::default() }));
         let Some((assembly, prepared_assembly)) = whole else {
             self.say(Told::Said { message: format!("{name}: the shot is made. The video is put together once all of its shots are."), name: Some(name.clone()) });
+            ended("the shot is made");
             return self.folder().update_walk(|walk| walk.leaves(&key, Left::Made));
         };
         let mut shot_media = BTreeMap::new();
@@ -9302,6 +9305,7 @@ impl Walk {
         // The same films in the same order are the video there is.
         if latest_lock.asset(&name).and_then(folder::Asset::latest_succeeded).is_some_and(|take| take.inputs == inputs_key) {
             self.say(Told::Said { message: format!("{name}: nothing has changed since its last take, so there's nothing to make."), name: Some(name.clone()) });
+            ended("nothing to do");
             return self.folder().update_walk(|walk| walk.leaves(&key, Left::Stands));
         }
 
