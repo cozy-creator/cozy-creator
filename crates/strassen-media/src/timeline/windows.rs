@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::{
-    Clip, ClipAudioMode, EditSourceClip, MAX_ASSEMBLY_PIECES, Rate, Shot, Timeline,
+    Clip, ClipAudioMode, EditSourceClip, MAX_ASSEMBLY_PIECES, MAX_SHOT_FRAMES_H3, Rate, Shot, Timeline,
     VideoTrack, name_key,
 };
 use crate::{FrameGrid, MediaError, Result};
@@ -684,6 +684,13 @@ impl Timeline {
                 return Err(MediaError::Config(format!(
                     "{} needs a prompt before rendering.",
                     shot.called()
+                )));
+            }
+            if shot.frames > MAX_SHOT_FRAMES_H3 {
+                return Err(MediaError::Config(format!(
+                    "{} is {} s long. Beside other shots it can be 15 s at most: shorten it first.",
+                    shot.called(),
+                    self.seconds(shot.frames)
                 )));
             }
             let is_edit = edit_plates.contains_key(&shot.id);

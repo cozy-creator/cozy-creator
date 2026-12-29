@@ -261,7 +261,7 @@ fn a_render_that_waits_for_its_rewriter_goes_once_settings_turn_it_off() {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = waits_for_its_rewriter(root.path()).await;
         let off = api::calcifer::ConfigSetRequest { key: "calcifer.prompt_enhancer".into(), value: Some("off".into()) };
-        let _ = crate::reports::patch(State(api.clone()), axum::Json(off)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let _ = crate::settings::patch(State(api.clone()), axum::Json(off)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
         let (target, _) = soon(plain_tests::first_run(&api, &project)).await;
         assert!(target.contains("minimax-h3"), "{target}");
         api.down().await.unwrap();

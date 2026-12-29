@@ -1679,7 +1679,8 @@ fn upgraded_v1_character_swap_preserves_box_edit_mode() {
             "v1->v2 upgrade must leave shot edit_mode unset: {served}"
         );
 
-        let ask = json!({"names": ["Swap"], "on": ["rental"]});
+        // By the timeline's own button: Render elsewhere goes by the box's own fields while its plan is an old one.
+        let ask = json!({"names": ["Swap"], "video_makes": ["swap_1"], "on": ["rental"]});
         super::render(&api, &project.id, serde_json::from_value(ask).unwrap())
             .await
             .unwrap_or_else(|refused| panic!("{:?}", refused.0));

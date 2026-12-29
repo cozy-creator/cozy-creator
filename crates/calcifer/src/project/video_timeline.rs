@@ -65,11 +65,12 @@ pub(super) fn served(value: &Value) -> Value {
     }
 }
 
-/// An old plan `held` with `splices` made at `path` of it as it's served, or saying `to` there. None: it's no old plan, or that isn't words of its.
-pub(super) fn typed_on_old(held: Option<&Value>, path: &str, splices: &[super::crdt::Splice], to: Option<&str>) -> Option<Value> {
+/// An old plan `held` with `splices` made at `path` of it as it's served, or saying `to` there, on what the same save has made of it so far (`now`).
+/// None: it's no old plan, or that isn't words of its.
+pub(super) fn typed_on_old(held: Option<&Value>, now: Option<&Value>, path: &str, splices: &[super::crdt::Splice], to: Option<&str>) -> Option<Value> {
     let steps = path.strip_prefix(VIDEO_TIMELINE)?.strip_prefix('.')?;
     let held = held.filter(|held| held.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1)))?;
-    let mut plan = served(held);
+    let mut plan = served(now.unwrap_or(held));
     let leaf = steps.split('.').try_fold(&mut plan, |at, step| match at {
         Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?),
         Value::Object(map) => map.get_mut(step),
@@ -122,9 +123,17 @@ fn plain_shot(value: &Value) -> Option<(String, f64)> {
     Some((words, frames as f64 * rate("den")? as f64 / rate("num")? as f64))
 }
 
-/// Whether box `held`'s plan goes the ordinary way (`plain_shot`).
+/// Whether `held` is a plan of one shot that's rendered as its box is (`plain_shot`).
 pub(super) fn is_plain(held: Option<&Value>) -> bool {
     held.is_some_and(|value| plain_shot(value).is_some())
+}
+
+/// An old plan that edits a source was never what Render made: a section of it is made when it's asked for by its name, and the whole when its asker
+/// was shown what that makes (`Runs::video_makes`).
+pub(super) fn old_over_a_source(value: &Value) -> bool {
+    value.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1))
+        && value.get("source").is_some_and(|source| !source.is_null())
+        && value.get("generate").and_then(Value::as_array).is_some_and(|spans| !spans.is_empty())
 }
 
 /// Whether a render of this box makes the shots of its timeline one by one.
@@ -132,13 +141,16 @@ pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return target_shot.is_some();
     };
-    // An old plan without a shot was never rendered: its box's own words are.
     let old = value.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1));
     if plain_shot(value).is_some() || old && value.get("generate").and_then(Value::as_array).is_none_or(Vec::is_empty) {
         return false;
     }
     if target_shot.is_some() {
         return true;
+    }
+    // Until somebody changes it, or asks for what it shows, the box goes by its own fields.
+    if old_over_a_source(value) {
+        return false;
     }
     match Timeline::from_value(value) {
         // Without a shot there's nothing to make here: the box goes by its own fields, as it always did.
@@ -405,7 +417,10 @@ pub(super) fn prepare_snapshot(
         let draft = parse(&value)?.ok_or_else(|| bad("Choose a saved video timeline."))?;
         check_media(lock, &draft)?;
         let resolved = resolve_target_shot(&draft, shot_id)
-            .ok_or_else(|| bad(format!("Timeline has no shot `{shot_id}`.")))?;
+            .ok_or_else(|| match value["generate"].as_array().is_some_and(|spans| spans.iter().any(|span| span["id"] == shot_id)) {
+                true => bad("Split the Generate span at the source boundary."),
+                false => bad(format!("Timeline has no shot `{shot_id}`.")),
+            })?;
         let assembly = draft.compile_shots(&h3_goes(), &BTreeSet::from([resolved.id.clone()])).map_err(bad)?;
         if assembly.edit_plates.contains_key(&resolved.id)
             && !(1..=strassen_media::timeline::MAX_SHOT_FRAMES_H3).contains(&resolved.frames)
@@ -413,14 +428,20 @@ pub(super) fn prepare_snapshot(
             return Err(bad("Edit shot duration must be between 1 and 362 frames."));
         }
         ensure_h3_tool_on_snapshot(held, &assembly);
+        // The shot's asked for by its name, so its plan counts, an old one too: as it's read here (`uses_timeline_executor`).
+        held.set(VIDEO_TIMELINE, served(&value));
         return Ok(());
     }
 
     for name in &asked.names {
         let Ok(held) = written.get_mut(name) else { continue };
-        let Some(value) = held.get(VIDEO_TIMELINE).filter(|v| !v.is_null()).cloned() else {
+        let Some(mut value) = held.get(VIDEO_TIMELINE).filter(|v| !v.is_null()).cloned() else {
             continue;
         };
+        if asked.video_makes.is_some() && old_over_a_source(&value) {
+            value = served(&value);
+            held.set(VIDEO_TIMELINE, value.clone());
+        }
         if !uses_timeline_executor(Some(&value), None) {
             continue;
         }
@@ -651,7 +672,7 @@ pub(super) fn called(doc: &Doc, i: usize, shots: &[String]) -> Vec<String> {
 /// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
 pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Option<api::calcifer::project::WillMake> {
     use api::calcifer::project::{ToMake, WillMake};
-    let value = doc.assets[i].video_timeline.as_ref().filter(|value| uses_timeline_executor(Some(value), None))?;
+    let value = doc.assets[i].video_timeline.as_ref().filter(|value| old_over_a_source(value) || uses_timeline_executor(Some(value), None))?;
     let refused = |why: String| ToMake { shots: vec![], refused: Some(why) };
     let plan = match Timeline::from_value(value) { Ok(plan) => plan, Err(why) => return Some(WillMake { video: refused(why.to_string()), ..WillMake::default() }) };
     let whole = |why: String| Some(WillMake { shots: plan.shots.iter().map(|shot| (shot.id.clone(), refused(why.clone()))).collect(), video: refused(why) });
@@ -903,12 +924,9 @@ pub(super) fn materialize_edit_plate(
     std::fs::create_dir_all(&dir).map_err(bad)?;
     let source = of.sha256.strip_prefix("sha256:").unwrap_or(&of.sha256);
     let file = dir.join(format!("{source}-{}-{}-plate-{}.mp4", of.source_start, of.source_end, assembly.fps.as_f64()));
-    if !file.is_file() {
-        // Whole under its name, or not there.
-        let making = tempfile::Builder::new().prefix(source).tempdir_in(&dir).map_err(bad)?;
-        let made = making.path().join("plate.mp4");
-        prepared.materialize_edit_plate(shot_id, &made).map_err(bad)?;
-        std::fs::rename(&made, &file).map_err(bad)?;
+    // Whole under its name, or not there; another shot may have cut the same meanwhile.
+    if !file.is_file() && let Err(error) = prepared.materialize_edit_plate(shot_id, &file) && !file.is_file() {
+        return Err(bad(error));
     }
     Ok(Plate { digest: folder::hash(&file)?, file, warnings: prepared.warnings.clone() })
 }
@@ -1272,17 +1290,18 @@ pub(super) fn prepare_shot_inputs(
     let mut last_frame = None;
     let mut keyframes_payload = None;
     if !resolved_kfs.is_empty() {
+        // The first picture is the first at any length. The last is only the last shown where H3 makes as many frames as the shot holds.
         let only_ends = resolved_kfs
             .iter()
-            .all(|(f, _, _)| *f == 0 || *f == shot.frames.saturating_sub(1));
+            .all(|(f, _, _)| *f == 0 || *f == shot.frames.saturating_sub(1) && shot.frames == frame_plan.total_model_frames);
         let fl2va_eligible = !is_edit
             && shot.continue_from.is_none()
-            && shot.refs.is_empty()
-            && extra_prompt_refs.is_empty()
-            && inline.is_empty()
-            && extract_bracketed_mentions(&rewritten_prompt).is_empty()
             && only_ends
-            && shot.frames == frame_plan.total_model_frames;
+            && (resolved_kfs.iter().all(|(f, _, _)| *f == 0)
+                || shot.refs.is_empty()
+                    && extra_prompt_refs.is_empty()
+                    && inline.is_empty()
+                    && extract_bracketed_mentions(&rewritten_prompt).is_empty());
         if fl2va_eligible {
             for (f, _, sha) in resolved_kfs {
                 if f == 0 {
@@ -1342,8 +1361,6 @@ pub(super) fn prepare_shot_inputs(
     fields.insert("prompt".into(), json!(rewritten_prompt));
 
     fields.extend(settings(node_fields, shot, has_audio_slice, is_edit));
-    if !is_edit {
-    }
     if let Some(seed) = explicit_seed {
         fields.insert("seed".into(), json!(seed));
     }

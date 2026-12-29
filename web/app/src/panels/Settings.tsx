@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import type { Appearance, Settings as SettingsDocument } from "../api/calcifer"
+import type { Appearance } from "../api/calcifer"
 import { appearanceQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { say } from "../ui/notes"
@@ -40,7 +40,7 @@ export function AppearanceChoice({ value, onChange, label }: { value: Appearance
   )
 }
 
-/** This computer's settings for every page (cl-1097): appearance, content filtering, and telemetry preferences. */
+/** This computer's settings for every page (cl-1097): appearance, content filtering, and what rewrites prompts. */
 export function Settings() {
   const { client } = useConnection()
   const queries = useQueryClient()
@@ -60,12 +60,12 @@ export function Settings() {
       say("Couldn't save how the page looks", error)
     })
   }
-  const changeSettings = (next: SettingsDocument) => {
+  const rewriteWith = (mode: string) => {
     const before = settings
-    queries.setQueryData(["settings"], next)
+    queries.setQueryData(["settings"], { ...settings, prompt_enhancer: mode })
     void ask.run(async () => {
       try {
-        queries.setQueryData(["settings"], await client.changeSettings(next))
+        queries.setQueryData(["settings"], await client.changeSetting("calcifer.prompt_enhancer", mode))
       } catch (failure) {
         queries.setQueryData(["settings"], before)
         throw failure
@@ -102,7 +102,7 @@ export function Settings() {
                     disabled={!settings}
                     title={title}
                     className={`tab ${active ? "on" : ""}`}
-                    onClick={() => settings && !active && changeSettings({ ...settings, prompt_enhancer: mode })}
+                    onClick={() => settings && !active && rewriteWith(mode)}
                   >
                     {label}
                   </button>
@@ -110,16 +110,6 @@ export function Settings() {
               })}
             </div>
             <p className="muted">Enhances prompts with Qwen-4 using each model&apos;s prompting guide, the model&apos;s official pipeline-specific enhancer (falls back to Qwen-4 when unsupported), or turns enhancement off to send raw prompts.</p>
-            <label className="row center">
-              <input
-                type="checkbox"
-                checked={settings?.send_performance_data ?? true}
-                disabled={!settings}
-                onChange={(event) => settings && changeSettings({ ...settings, send_performance_data: event.target.checked })}
-              />
-              Send anonymous performance data
-            </label>
-            <p className="muted">Sends each run's package, models, GPU, size, timings, and errors under a random install ID. Never sends prompts, images, names, or account.</p>
             <Failure error={ask.error} lead="Couldn't save the setting" />
           </>
         )}

@@ -996,8 +996,8 @@ impl Doc {
         let Some(timeline) = self.assets[i].video_timeline.as_ref().filter(|v| !v.is_null()) else {
             return Vec::new();
         };
-        // A plan that goes the ordinary way is read as its box's own words, once it's rendered.
-        if !include_raw_text && super::video_timeline::is_plain(Some(timeline)) {
+        // A box that goes the ordinary way reads what its own fields say, and one shot's words are put there as it's rendered (`shoot`).
+        if !include_raw_text && !super::video_timeline::uses_timeline_executor(Some(timeline), None) {
             return Vec::new();
         }
         let tags = self.tags(i).cloned().unwrap_or_default();

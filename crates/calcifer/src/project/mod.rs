@@ -61,6 +61,8 @@ mod video_timeline_tests;
 #[cfg(test)]
 mod director_tests;
 #[cfg(test)]
+mod old_boxes_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -4645,7 +4647,10 @@ async fn retry(
             let fields = v.fields.as_ref()?;
             fields.get("video_shot").or_else(|| fields.get("video_span"))?.as_str()
         }).map(str::to_owned);
-        if video_shot.is_some() {
+        // A shot's failure is its box's, with no take: of an old plan over a source, whose box would be rendered by its own fields instead.
+        let written = project.folder.written().map_err(Refusal)?;
+        let shot_of_old = version.is_none() && written.get(&held.name).and_then(|held| held.get(format::VIDEO_TIMELINE)).is_some_and(video_timeline::old_over_a_source);
+        if video_shot.is_some() || shot_of_old {
             return Err(Refusal(Error::new(Kind::Validation, "video_shot", "Review the current timeline and render the shot again. The saved timeline may have moved.")));
         }
         // Its own: another take of its box may have failed since, with another.
@@ -8794,7 +8799,9 @@ impl Walk {
         };
         let mut forced: BTreeSet<String> = one.iter().filter(|shot| !made(shot)).cloned().collect();
         let base_fields = doc.inputs_of(i);
-        let now = video_timeline::shots_now(&timeline, &schedule.order, doc, lock, stand, i, &forced, explicit_seed);
+        // A seed asked for the whole video is every shot's; asked for one shot, the others keep the films they have.
+        let films_seed = explicit_seed.filter(|_| one.is_none());
+        let now = video_timeline::shots_now(&timeline, &schedule.order, doc, lock, stand, i, &forced, films_seed);
         now.put_in(&mut timeline);
         // Of one shot: it, and what it can't be made without. Of the video: all it shows.
         let assembly = match &one {
@@ -8871,7 +8878,7 @@ impl Walk {
                 ));
             }
             let cur_lock = self.folder().lock()?;
-            let now = video_timeline::shots_now(&timeline, &schedule.order, doc, &cur_lock, stand, i, &forced, explicit_seed);
+            let now = video_timeline::shots_now(&timeline, &schedule.order, doc, &cur_lock, stand, i, &forced, films_seed);
             now.put_in(&mut timeline);
             let stale_in_wave: Vec<String> =
                 wave.iter().filter(|id| required_set.contains(*id) && if one.is_some() { forced.contains(*id) || !now.shows.contains_key(*id) } else { !now.plays.contains_key(*id) }).cloned().collect();
@@ -9210,9 +9217,11 @@ impl Walk {
                         all_warnings.extend(warnings);
                         forced.remove(&shot_id);
                     }
-                    Err(err) => {
-                        wave_error.get_or_insert(err);
-                    }
+                    // Why one can't be made comes before that another wasn't sent: that would only ask for both again.
+                    Err(err) => match &wave_error {
+                        Some(first) if first.code != UNMADE => {}
+                        _ => wave_error = Some(err),
+                    },
                 }
             }
             if let Some(err) = wave_error {
@@ -9222,7 +9231,7 @@ impl Walk {
 
         // Assemble the final multi-track composite movie on CPU.
         let latest_lock = self.folder().lock()?;
-        let now = video_timeline::shots_now(&timeline, &schedule.order, doc, &latest_lock, stand, i, &forced, explicit_seed.filter(|_| one.is_none()));
+        let now = video_timeline::shots_now(&timeline, &schedule.order, doc, &latest_lock, stand, i, &forced, films_seed);
         now.put_in(&mut timeline);
         let whole = match &one {
             None => Some((assembly, prepared_assembly)),
@@ -9869,7 +9878,11 @@ impl Walk {
         if run.status != RunStatus::Completed && !stopped {
             // Canceled because its machine stopped: not sent, as far as anyone paid for it.
             if run.status == RunStatus::Canceled && run.started_at_ms.is_none() && run.machine.as_deref().is_some_and(|machine| self.stopped.lock().expect("stopped lock").contains_key(machine)) {
-                self.not_sent(&pending.ask, pending.job_of(key), &name);
+                // A shot leaves alone: its video is still asked for, and its other shots may be running.
+                match pending.version.of_shot {
+                    Some(_) => folder.update_walk(|walk| walk.over(key))?,
+                    None => self.not_sent(&pending.ask, pending.job_of(key), &name),
+                }
                 return Ok(None);
             }
             if self.refused(key, run)? || self.roomless(key, run)? {

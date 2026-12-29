@@ -51,11 +51,11 @@ mod play;
 mod project;
 mod prompts_route;
 mod rentals;
-mod reports;
 mod responses;
 mod router;
 mod runs;
 pub mod serve;
+mod settings;
 mod slow;
 mod stages;
 mod state;
@@ -4621,10 +4621,6 @@ impl Calcifer {
                     self.lease_stays_outputs(id, &mut events).await;
                     let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
                     self.publish(id, events);
-                    // What it took, anonymously, unless this computer turned performance data off (cl-1006).
-                    if let (Some(machines), Ok(Some(row))) = (self.machines(), self.with_run_store(id.as_str(), |store| store.run(id.as_str()))) {
-                        machines.report_run(&row, &outcome);
-                    }
                     tracing::info!(run = %id, phase = "outcome_recorded", prior_batch_ms, store_ms,
                         elapsed_ms = received.elapsed().as_secs_f64() * 1000.0);
                     return Ok(());

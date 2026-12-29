@@ -432,8 +432,10 @@ export class Client {
     return this.json("/v1/settings", { signal })
   }
 
-  changeSettings(settings: Settings): Promise<Settings> {
-    return this.write("PUT", "/v1/settings", settings)
+  /** Changes one of this computer's settings and answers all: the others stay as they are, whatever this page read before. */
+  async changeSetting(key: string, value: string): Promise<Settings> {
+    await this.write("PATCH", "/v1/settings", { key, value })
+    return this.settings()
   }
 
   /** How the page looks everywhere (cl-1097); none: never set here. */
