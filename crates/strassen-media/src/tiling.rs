@@ -1367,28 +1367,35 @@ impl TileRow<'_> {
                                 .above
                                 .filter(|_| y < hidden && above_active.is_some_and(|aa| aa[c - 1]))
                                 .map(|(buf, _)| buf);
-                            if prev_cur {
+                            if prev_cur || prev_above.is_some() {
                                 let before = at(c - 1, y) + tw - overlap;
-                                if cur_valid {
-                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
-                                        *slot = read(self.tiles, before + x) * a[x] + *slot * b[x]
-                                    });
+                                let (da, db) = if y < hidden {
+                                    (down.0[y], down.1[y])
                                 } else {
-                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
-                                        *slot = read(self.tiles, before + x)
-                                    });
-                                }
-                            } else if let Some(above) = prev_above {
-                                let up_before = at(c - 1, th - hidden + y) + tw - overlap;
-                                if cur_valid {
-                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
-                                        *slot = read(above, up_before + x) * a[x] + *slot * b[x]
-                                    });
-                                } else {
-                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
-                                        *slot = read(above, up_before + x)
-                                    });
-                                }
+                                    (0.0, 1.0)
+                                };
+                                dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
+                                    let prev_v = match (prev_above, prev_cur) {
+                                        (Some(above), true) => {
+                                            let up_before =
+                                                at(c - 1, th - hidden + y) + tw - overlap;
+                                            read(above, up_before + x) * da
+                                                + read(self.tiles, before + x) * db
+                                        }
+                                        (Some(above), false) => {
+                                            let up_before =
+                                                at(c - 1, th - hidden + y) + tw - overlap;
+                                            read(above, up_before + x)
+                                        }
+                                        (None, true) => read(self.tiles, before + x),
+                                        (None, false) => unreachable!(),
+                                    };
+                                    *slot = if cur_valid {
+                                        prev_v * a[x] + *slot * b[x]
+                                    } else {
+                                        prev_v
+                                    };
+                                });
                             }
                         }
                     }

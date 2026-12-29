@@ -285,7 +285,11 @@ impl TileRows {
             } else if last {
                 done(self.finish_sum_sparse(one.to_vec()))?;
             }
-            self.came = if last { 0 } else { self.came + 1 };
+            if last {
+                self.came = 0;
+                break;
+            }
+            self.came += 1;
         }
         Ok(())
     }
