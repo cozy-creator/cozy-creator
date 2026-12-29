@@ -40,10 +40,84 @@ export function normalizeAngleMention(mention: string): string {
 /** An orbit's angles as a chip says them: `120°`, `90°–180°`. */
 export const degrees = (angled: Angled) => (angled.to === undefined ? `${angled.from}°` : `${angled.from}°–${angled.to}°`)
 
+export type FramePointSelector =
+  | { readonly by: "seconds"; readonly at_s: number }
+  | { readonly by: "frame"; readonly frame: number }
+  | { readonly by: "last" }
+
+export interface FramePoint {
+  readonly base: string
+  readonly selector: FramePointSelector
+  readonly rawSelector: string
+}
+
 const EDIT_PREFIX = /^edit:/i
 const ROLE_PREFIX = /^[a-z][a-z0-9_-]*$/i
 const FRAME_SPAN = /^\d+-\d*$/
+const FRAME_POINT = /^(?:\d+(?:\.\d+)?s|0|[1-9]\d*|last)$/i
 const ANGLE_SPAN = /^\d+(?:\.\d+)?(?:deg|°)(?:-\d+(?:\.\d+)?(?:deg|°))?$/i
+const ALL_DIGITS = /^\d+$/
+const VALID_MENTION_NAME = /^[\p{L}\p{N}_-]+$/u
+const KNOWN_MEDIA_SLOT_PREFIXES = new Set([
+  "first_frame",
+  "firstframe",
+  "last_frame",
+  "lastframe",
+  "plate",
+  "mask",
+  "face",
+])
+
+function isKnownMediaSlotPrefix(head: string): boolean {
+  return KNOWN_MEDIA_SLOT_PREFIXES.has(head.replace(/-/g, "_").toLowerCase())
+}
+
+/** Single-frame / timestamp selector (`seg1:7.2s`, `seg1:172`, `seg1:last`, `Video1:7.2s`, `first-frame:seg1:7.2s`).
+ *  Mirrors Rust `strassen_media::timeline::parse_inline_frame_mention`: rejects all-digit bases (`16:9`, `3:00`),
+ *  leading-zero frame indices (`0:07`, `seg1:07`), URLs (`https://...`), and media slot prefixes (`first-frame:last`). */
+export function framePointOf(mention: string): FramePoint | null {
+  if (rangeOf(mention) || angleOf(mention)) return null
+  const { rest } = splitRolePrefix(mention)
+  const prefix = mention.slice(0, mention.length - rest.length)
+  const colon = rest.indexOf(":")
+  if (colon <= 0) return null
+  const restBase = rest.slice(0, colon)
+  const rawSelector = rest.slice(colon + 1)
+  if (!FRAME_POINT.test(rawSelector)) return null
+  const namePart = restBase.split(".")[0] ?? ""
+  if (!namePart || !VALID_MENTION_NAME.test(namePart) || ALL_DIGITS.test(namePart)) return null
+  const base = prefix + restBase
+  const lower = rawSelector.toLowerCase()
+  if (lower === "last") {
+    return { base, selector: { by: "last" }, rawSelector: "last" }
+  }
+  if (lower.endsWith("s")) {
+    const at_s = Number(lower.slice(0, -1))
+    if (!Number.isFinite(at_s) || at_s < 0) return null
+    return { base, selector: { by: "seconds", at_s }, rawSelector }
+  }
+  const frame = Number(rawSelector)
+  if (!Number.isInteger(frame) || frame < 0) return null
+  return { base, selector: { by: "frame", frame }, rawSelector }
+}
+
+/** Human-readable selector label for a single-frame mention (`0:07.2`, `f172`, `last`). */
+export function formatFramePoint(selector: FramePointSelector): string {
+  if (selector.by === "last") return "last"
+  if (selector.by === "frame") return `f${selector.frame}`
+  const total = Math.max(0, selector.at_s)
+  const mins = Math.floor(total / 60)
+  const secs = total % 60
+  return `${mins}:${secs.toFixed(1).padStart(4, "0")}`
+}
+
+/** Canonical token string (`seg1:7.2s`, `seg1:172`, `seg1:last`) without outer angle brackets. */
+export function framePointToken(base: string, selector: FramePointSelector): string {
+  if (selector.by === "last") return `${base}:last`
+  if (selector.by === "frame") return `${base}:${Math.max(0, Math.round(selector.frame))}`
+  const rounded = Math.round(Math.max(0, selector.at_s) * 100) / 100
+  return `${base}:${rounded}s`
+}
 
 export type MentionRole =
   | { kind: "reference" }
@@ -74,7 +148,10 @@ export function splitRolePrefix(mention: string): { role: MentionRole; rest: str
   const tail = mention.slice(colon + 1)
   if (head.toLowerCase() === "edit") return { role: { kind: "edit" }, rest: tail }
   if (!ROLE_PREFIX.test(head) || tail.startsWith("//")) return { role: { kind: "reference" }, rest: mention }
-  if (!tail.includes(":") && (FRAME_SPAN.test(tail) || ANGLE_SPAN.test(tail))) {
+  if (!tail.includes(":") && (FRAME_SPAN.test(tail) || FRAME_POINT.test(tail) || ANGLE_SPAN.test(tail))) {
+    if (tail.toLowerCase() === "last" && isKnownMediaSlotPrefix(head)) {
+      return { role: { kind: "slot", raw: head, key: slotFieldKey(head) }, rest: tail }
+    }
     return { role: { kind: "reference" }, rest: mention }
   }
   return { role: { kind: "slot", raw: head, key: slotFieldKey(head) }, rest: tail }
@@ -94,8 +171,8 @@ export const rolePrefixOf = (mention: string): string => {
   return mention.slice(0, mention.length - splitRolePrefix(mention).rest.length)
 }
 
-/** What a mention names without its range or angle, preserving any role/slot prefix (`edit:clip:0-24` -> `edit:clip`, `plate:clip:0-24` -> `plate:clip`). */
-export const rawBaseOf = (mention: string): string => rangeOf(mention)?.base ?? angleOf(mention)?.base ?? mention
+/** What a mention names without its range, frame point, or angle, preserving any role/slot prefix (`edit:clip:0-24` -> `edit:clip`, `seg1:7.2s` -> `seg1`). */
+export const rawBaseOf = (mention: string): string => rangeOf(mention)?.base ?? angleOf(mention)?.base ?? framePointOf(mention)?.base ?? mention
 
 /** What a mention names, without its role/slot prefix, range, or angle (`first-frame:orbit:90°` -> `orbit`, `edit:clip:0-24` -> `clip`). */
 export const baseOf = (mention: string): string => stripRolePrefix(rawBaseOf(mention))

@@ -370,7 +370,7 @@ mod tests {
             n: 1,
             seeds: vec![],
             pickup: None,
-            video_span: None,
+            video_shot: None,
             rewriter: None,
             no_enhance: false,
         };
@@ -384,7 +384,7 @@ mod tests {
             pickup: None,
             question: None,
             pasted: vec![],
-            character_look: None, video_span: None,
+            character_look: None, video_shot: None, video_span: None, video_makes: None,
             returned: vec![],
             seeds: vec![],
             takes: vec![],
@@ -392,6 +392,7 @@ mod tests {
             agreed: None,
             rewriter: None,
             no_enhance: false,
+            downloads: true,
         };
 
         let code = submit(&ctx, &project, &args, runs).await.unwrap();

@@ -323,9 +323,9 @@ pub(crate) const COMES_WITH_RENDER: &str = "comes_with_render";
 pub(crate) const COMES_WITH_RENDER_SAID: &str = "Its models download with its render.";
 
 /// Whether `caller` may only read models that are here: a guess on a person's own computer, whose disk fills only with what that person
-/// asked for (cl-1762).
+/// asked for (cl-1762); and where they're asked first, what is made ready for a render too, as its yes comes with the render.
 pub(crate) fn only_held(store: &crate::storage::Store, caller: &str) -> bool {
-    guess(caller) && store.models_leave() > 0
+    guess(caller) && store.models_leave() > 0 || hidden(caller) && crate::reclaim::asks_first(store)
 }
 
 /// A list put, answered at once (cl-1123: 44082666492's took 1.27 s, most of an edit's way to its first byte): what it names and drops
@@ -430,6 +430,8 @@ fn unlisted(runs: &Runs, actor: &str) {
         named
     });
     lock(&PLANNING).retain(|id, _| named.contains(id));
+    // The models it was made ready with may go for others now.
+    crate::reclaim::ask_reclaimable();
 }
 
 /// The items kept only while their caller follows this machine go once it doesn't: off their lists, and what prepares one stops.
@@ -705,7 +707,7 @@ pub(crate) fn standing(store: &crate::storage::Store, busy: bool, mut states: Ve
         "failed" => state.reason.as_ref().is_some_and(|reason| [COMES_WITH_RENDER, "machine_disk_full"].contains(&reason.code.as_str())),
         _ => false,
     };
-    for state in states.iter_mut().filter(|state| guess(&state.id) && lost(state)) {
+    for state in states.iter_mut().filter(|state| (guess(&state.id) || only_held(store, &state.id)) && lost(state)) {
         let missing = needs.get(&state.id).map(|reads| reads.iter().map(|read| crate::access::missing(store, read)).sum::<u64>());
         if only_held(store, &state.id) {
             let refused = state.reason.as_ref().is_some_and(|reason| reason.code == COMES_WITH_RENDER);

@@ -54,7 +54,7 @@ use crate::writer::{Data, Writer};
 pub(crate) use engine::{tables, AS_IS};
 pub use engine::tables_digest;
 pub(crate) use order::constructor_order;
-pub use held::{cant_load, Archs};
+pub use held::{cant_load, experts_readable, Archs, LoadPart};
 pub use remote::Access;
 
 /// Where a convert's output goes: the writer, or anything that takes a D10 model.
@@ -930,7 +930,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     let read = |t: &source::Tensor| t.shape.is_empty() || matches!(t.dtype, Dtype::U8 | Dtype::I32 | Dtype::I64);
     set.read_ahead(|_, t| small(t) && read(t))?;
     let as_is = req.converter == Some(AS_IS);
-    // Transformers' stacked experts, one tensor per expert (`experts`), before any table reads the keys.
+    // Transformers' stacked experts as three banks a layer (`experts`), before any table reads the keys.
     let mut split = false;
     if !as_is {
         carriers::fold(&mut set)?;
@@ -1300,6 +1300,78 @@ mod tests {
             sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None,
             trained_on: None, to_run: None, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
+    }
+
+    /// Transformers' files of Qwen3.6 35B-A3B, small: a layer's experts and the draft head's become the banks that the kernels take, each
+    /// expert's gate rows and up rows apart.
+    #[test]
+    fn a_mixtures_experts_are_stored_as_the_kernels_take_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (experts, hidden, width) = (3_u8, 4_u64, 2_u64);
+        let config = json!({"architectures": ["Qwen3_5MoeForConditionalGeneration"], "model_type": "qwen3_5_moe", "text_config": {
+            "model_type": "qwen3_5_moe_text", "hidden_size": hidden, "num_hidden_layers": 1, "num_attention_heads": 1, "head_dim": 4, "vocab_size": 8,
+            "num_experts": experts, "num_experts_per_tok": 2, "moe_intermediate_size": width, "shared_expert_intermediate_size": width, "mtp_num_hidden_layers": 1}});
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        // Of one byte an element: `from` + 16 for each expert, + 0 in gate, + 1 in up, + 2 in down.
+        let gate_up = |from: u8| (0..experts).flat_map(|e| [[from + 16 * e; 8], [from + 16 * e + 1; 8]].concat()).collect::<Vec<u8>>();
+        let down = |from: u8| (0..experts).flat_map(|e| [from + 16 * e + 2; 8]).collect::<Vec<u8>>();
+        let e = u64::from(experts);
+        let tensors = [
+            ("model.language_model.embed_tokens.weight", vec![8, hidden], vec![9; 32]),
+            ("model.language_model.layers.0.mlp.experts.down_proj", vec![e, hidden, width], down(0)),
+            ("model.language_model.layers.0.mlp.experts.gate_up_proj", vec![e, 2 * width, hidden], gate_up(0)),
+            ("model.language_model.layers.0.mlp.gate.weight", vec![e, hidden], vec![9; 12]),
+            ("mtp.layers.0.mlp.experts.down_proj", vec![e, hidden, width], down(100)),
+            ("mtp.layers.0.mlp.experts.gate_up_proj", vec![e, 2 * width, hidden], gate_up(100)),
+            ("mtp.layers.0.mlp.gate.weight", vec![e, hidden], vec![9; 12]),
+            ("mtp.layers.0.mlp.shared_expert.up_proj.weight", vec![width, hidden], vec![9; 8]),
+            ("mtp.layers.0.mlp.shared_expert_gate.weight", vec![1, hidden], vec![9; 4]),
+        ];
+        let (mut head, mut data) = (serde_json::Map::new(), Vec::<u8>::new());
+        for (key, shape, bytes) in tensors {
+            head.insert(key.to_owned(), json!({"dtype": "U8", "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()]}));
+            data.extend(bytes);
+        }
+        let head = serde_json::to_vec(&head).unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), [&(head.len() as u64).to_le_bytes()[..], &head, &data].concat()).unwrap();
+
+        #[derive(Default)]
+        struct Stored(std::collections::BTreeMap<String, (Vec<u64>, Vec<u8>)>, String);
+        impl Sink for Stored {
+            fn begin(&mut self, layout: &Layout) -> Result<()> {
+                self.1 = layout.components.iter().map(|c| c.arch.clone()).collect::<Vec<_>>().join(" ");
+                Ok(())
+            }
+            fn wants(&mut self, _: &str, _: &plan::Out) -> crate::store::Result<bool> {
+                Ok(true)
+            }
+            fn put(&mut self, _: &str, out: &plan::Out, data: Data<'_>) -> crate::store::Result<()> {
+                let Data::Plain(data) = data else { panic!("{} is encoded", out.key) };
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes).unwrap();
+                self.0.insert(out.key.clone(), (out.shape.clone(), bytes));
+                Ok(())
+            }
+            fn commit(&mut self, _: Metadata, _: &dyn Fn(u64, u64)) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut stored = Stored::default();
+        convert(&Request {
+            sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None,
+            to_run: Some(&super::Archs::from([("model".to_owned(), vec!["cozy.qwen3_5_moe.lm/1".to_owned()])])), archs: &Default::default(),
+            access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
+        }, &mut stored).unwrap();
+        assert!(stored.1.contains("cozy.qwen3_5_moe.lm/1"), "{}", stored.1);
+        for (prefix, from) in [("blk.0", 0), ("mtp", 100)] {
+            for (at, (role, shape)) in (0..).zip([("gate", [e, width, hidden]), ("up", [e, width, hidden]), ("down", [e, hidden, width])]) {
+                let want = (0..experts).flat_map(|e| [from + 16 * e + at; 8]).collect::<Vec<u8>>();
+                assert_eq!(stored.0[&format!("{prefix}.ffn_{role}_exps.weight")], (shape.to_vec(), want), "{prefix} {role}");
+            }
+            assert!(stored.0.contains_key(&format!("{prefix}.ffn_gate_inp.weight")));
+        }
+        assert!(stored.0.contains_key("mtp.ffn_up_shexp.weight") && stored.0.contains_key("mtp.ffn_gate_inp_shexp.weight"));
+        assert!(!stored.0.keys().any(|key| key.contains("experts")), "{:?}", stored.0.keys());
     }
 
     /// An adapter no table converts is stored in the names the engine applies it by, as `migrate-v2` stores it.
@@ -1757,7 +1829,7 @@ mod tests {
         assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
         // A mixture of experts isn't the model without.
         let refused = import("moe", None, Some(&loads("cozy.qwen3_5.lm/1"))).unwrap_err();
-        assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
+        assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here. A newer Cozy may run it (`cozy update`)."));
         assert!(!warned.load(at));
         let stopped = import("toy", Some("alice/chat/1"), None);
         assert!(warned.load(at), "{stopped:?}");

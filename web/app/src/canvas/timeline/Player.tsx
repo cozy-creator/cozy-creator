@@ -1,6 +1,6 @@
 // One player for every video in Focus (cl-965): the transport under it (play, where it is of how long, a scrubber, volume), and a track on a time
 // ruler with a playhead. An Edit's track holds its clips (VideoEditor); a take's, its segments (Segments).
-import { type CSSProperties, useEffect } from "react"
+import { type CSSProperties, type ReactNode, useEffect } from "react"
 import { Icon, type IconName } from "../../ui/Icon"
 import { isTextInput } from "../../ui/press"
 import { useSignal } from "../../ui/signal"
@@ -14,7 +14,21 @@ export { type Playback, VideoPlayback }
 
 /** Under the player, as under any video: play, where it is of how long, a scrubber across the whole of it, volume/mute, and at its right end
  *  full screen (cl-1080), whose frame can. */
-export function Transport({ playback, frames, fps, remember, pictured }: { playback: Playback; frames: number; fps: number; remember?: () => void; pictured?: boolean }) {
+export function Transport({
+  playback,
+  frames,
+  fps,
+  remember,
+  pictured,
+  pinFrame,
+}: {
+  playback: Playback
+  frames: number
+  fps: number
+  remember?: () => void
+  pictured?: boolean
+  pinFrame?: ReactNode
+}) {
   const frame = useSignal(playback.frame)
   const playing = useSignal(playback.playing)
   const volume = useSignal(playerVolume)
@@ -52,6 +66,7 @@ export function Transport({ playback, frames, fps, remember, pictured }: { playb
         {timecode(Math.min(frame, frames), fps)} <span className="tl-of">/ {timecode(frames, fps)}</span>
       </span>
       <input className="tl-scrub" type="range" aria-label="Scrub" min={0} max={last} step={1} value={Math.min(frame, last)} disabled={!frames} onChange={(event) => playback.seek(Number(event.target.value))} />
+      {pinFrame}
       {remember && <button type="button" className="tb tl-go" aria-label="Remember this view" title="Remember this view (B)" aria-keyshortcuts="b" disabled={!pictured}
         onPointerDown={event => event.preventDefault()} onClick={remember}>
         <Icon name="picture" />

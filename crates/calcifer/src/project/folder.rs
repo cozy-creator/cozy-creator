@@ -26,8 +26,10 @@ use tracing::{info, warn};
 use tensorfs::err::{Code, Refusal};
 
 use super::{
+    copies::Copies,
     db::{self, CardRow, Extra, Stored},
     graph::name_key,
+    owed::{List, OnItsWay},
     written::Written,
 };
 
@@ -41,6 +43,9 @@ pub(super) const UNREAD: &str = "unread";
 const MACHINES: &str = "machines";
 /// Those of `MACHINES` that ended last, while no run has said so.
 const MACHINES_ENDED: &str = "machines_ended";
+/// `meta`'s key of the copies of what was deleted for good (`copies`): none, from a Cozy that left them, `gone`, or when the last file was deleted whose copies are owed.
+const COPIES: &str = "copies";
+const COPIES_GONE: &str = "gone";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
 const APPEARANCE: &str = "appearance";
 
@@ -263,6 +268,78 @@ pub(crate) type Files = BTreeMap<String, String>;
 /// A file's metadata, by its output name as in `Files`: what its function declared, or a person set (`orbit`).
 pub(crate) type Metadata = BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
+/// A shot's film has a number beyond this, so that its box's own takes count 1, 2, 3.
+pub(crate) const FILMS: u32 = 1_000_000;
+
+/// A take's or a film's number as a person sees it.
+pub(crate) fn shown(number: u32) -> u32 {
+    number.checked_sub(FILMS).filter(|film| *film > 0).unwrap_or(number)
+}
+
+/// A take that is the film of one shot of its box's timeline (cl-1845). The plan never names it: a shot plays the newest film made for what it says
+/// now, so no save, no new plan and no Undo takes one away.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OfShot {
+    /// The shot's id in the plan.
+    pub shot: String,
+    /// What it was made for, and what a person chose it for since, by `MadeFor::key`. Only ever added to.
+    #[serde(default)]
+    pub made_for: BTreeMap<String, MadeFor>,
+    /// The highest of a shot plays, then the highest id. Given as it's asked for or chosen.
+    #[serde(default)]
+    pub seq: u32,
+    /// The frames of the shot it was made for: a longer shot needs another film.
+    pub frames: u32,
+    /// How many of its frames are the shot's, from `offset` on.
+    pub holds: u32,
+    #[serde(default)]
+    pub offset: u32,
+    /// The frames its latents hold.
+    #[serde(default)]
+    pub carry: u32,
+    /// The take of its box that it was asked for with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked: String,
+}
+
+/// What a shot says, but for how long it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct MadeFor {
+    pub inputs: String,
+    /// What goes in at a time of its own: keyframes and sound. A film was made with those before its end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub along: Vec<Along>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Along {
+    pub frame: u32,
+    pub inputs: String,
+    /// Where it ends by itself, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u32>,
+}
+
+impl MadeFor {
+    pub(crate) fn key(&self) -> String {
+        super::format::digest(&serde_json::json!([self.inputs, self.along]))
+    }
+
+    /// Whether a film of `made` frames made for this is one for a shot of `frames` that says `now`.
+    fn suits(&self, made: u32, now: &MadeFor, frames: u32) -> bool {
+        let of = |along: &[Along]| -> Vec<(u32, String, Option<u32>)> {
+            along.iter().filter(|one| one.frame < frames).map(|one| (one.frame, one.inputs.clone(), one.until.filter(|until| *until < frames))).collect()
+        };
+        frames <= made && self.inputs == now.inputs && of(&self.along) == of(&now.along)
+    }
+}
+
+impl OfShot {
+    pub(crate) fn suits(&self, now: &MadeFor, frames: u32) -> bool {
+        self.made_for.values().any(|made| made.suits(self.frames, now, frames))
+    }
+}
+
 /// One result of a tool: its number, its files and the key it was made under.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Version {
@@ -298,6 +375,9 @@ pub(crate) struct Version {
     /// Its segments and their words, if it was made in several goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shot: Option<api::calcifer::goes::Shot>,
+    /// It's the film of a shot of its box's timeline, no take of the box itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of_shot: Option<OfShot>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -481,6 +561,9 @@ pub(crate) struct Asset {
     /// Versions set aside: off the list, on record until `reclaim`, each number still given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<Version>,
+    /// The films of its timeline's shots, also of shots its plan no longer has. Kept with its versions, and on none of their lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub films: Vec<Version>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tried: Option<Tried>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -568,14 +651,24 @@ impl Asset {
 
     /// The highest number it gave, whether that take landed or not, or holds from another computer.
     pub(crate) fn last_number(&self) -> u32 {
-        self.on_record().map(|version| version.number).chain(self.unread.iter().map(|unread| unread.number)).fold(self.numbered, u32::max)
+        self.numbers().filter(|number| *number <= FILMS).fold(self.numbered, u32::max)
     }
 
-    /// The answer a function gives the same `inputs` and `seed` every time, made already. `own` is the seed `inputs` themselves name, which a
-    /// version made with no other says nothing of. A chat's later turn has more than its inputs, and one someone stopped isn't the whole answer.
-    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
-        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
-        self.succeeded_versions().rev().filter(same).find(|version| !version.goes_on() && !version.stopped())
+    /// The highest number a film of a shot has.
+    pub(crate) fn last_film(&self) -> u32 {
+        self.numbers().fold(FILMS, u32::max)
+    }
+
+    fn numbers(&self) -> impl Iterator<Item = u32> {
+        self.on_record().map(|version| version.number).chain(self.unread.iter().map(|unread| unread.number))
+    }
+
+    /// The films of `shot`, the one that plays first of those that suit it.
+    pub(crate) fn films_of(&self, shot: &str) -> Vec<&Version> {
+        let key = name_key(shot);
+        let mut films: Vec<_> = self.films.iter().filter_map(|film| Some((film.of_shot.as_ref().filter(|of| name_key(&of.shot) == key)?, film))).collect();
+        films.sort_by(|(a, film), (b, other)| (b.seq, &other.id).cmp(&(a.seq, &film.id)));
+        films.into_iter().map(|(_, film)| film).collect()
     }
 
     /// Whether it has versions, of those this Cozy can't read too.
@@ -588,9 +681,14 @@ impl Asset {
         self.files().next().is_some() || !self.unread.is_empty()
     }
 
-    /// Its versions and those discarded.
+    /// Its versions, those discarded and its shots' films.
     pub(crate) fn on_record(&self) -> impl Iterator<Item = &Version> {
-        self.versions.iter().chain(&self.discarded)
+        self.versions.iter().chain(&self.discarded).chain(&self.films)
+    }
+
+    /// Its versions and those discarded: what the box itself had made.
+    pub(crate) fn own_takes(&self) -> impl Iterator<Item = &Version> {
+        self.versions.iter().chain(self.discarded.iter().filter(|take| take.of_shot.is_none()))
     }
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
@@ -605,6 +703,7 @@ impl Asset {
 
     /// The words version `number` was made from: its own, else those of the latest before it that holds any.
     pub(crate) fn text_of(&self, number: u32) -> Option<&str> {
+        if number > FILMS { return None }
         self.on_record().filter(|version| version.number <= number && version.text.is_some()).max_by_key(|version| version.number)?.text.as_deref()
     }
 
@@ -635,6 +734,11 @@ impl Asset {
         if version.id.is_empty() {
             version.id = self.version(version.number).filter(|held| !held.id.is_empty()).map_or_else(super::new_key, |held| held.id.clone());
         }
+        if version.of_shot.is_some() {
+            self.films.retain(|held| held.number != version.number);
+            self.films.push(version);
+            return self.films.sort_by_key(|film| film.number);
+        }
         let mut texts = self.texts();
         texts.extend(version.text.take().map(|text| (version.number, text)));
         self.versions.retain(|held| held.number != version.number);
@@ -658,11 +762,15 @@ impl Asset {
         self.versions.retain(|version| read.contains(&version.number));
         self.discarded.retain(|version| read.contains(&version.number));
         self.unread.retain(|version| read.contains(&version.number));
+        self.films.clear();
         self.keep_texts(texts);
     }
 
     /// Version `number` off the list and on record.
     pub(crate) fn discard(&mut self, number: u32) {
+        if let Some(at) = self.films.iter().position(|film| film.number == number) {
+            return self.discarded.push(self.films.remove(at));
+        }
         self.numbered = self.numbered.max(number);
         if let Some(at) = self.versions.iter().position(|version| version.number == number) {
             let version = self.versions.remove(at);
@@ -675,6 +783,7 @@ impl Asset {
     pub(crate) fn undiscard(&mut self, number: u32) {
         if let Some(at) = self.discarded.iter().position(|version| version.number == number) {
             let version = self.discarded.remove(at);
+            if version.of_shot.is_some() { return self.films.push(version) }
             self.versions.push(version);
             self.versions.sort_by_key(|version| version.number);
         }
@@ -693,7 +802,7 @@ pub(crate) struct Lock {
     pub assets: BTreeMap<String, Asset>,
     /// By idempotency key. Never in the lock's own rows, which a project copy carries: `Folder::lock` reads it from `WALK`.
     #[serde(skip)]
-    pub pending: BTreeMap<String, Pending>,
+    pub pending: OnItsWay,
     /// What `cozy run`s left here: they belong to no asset, and no memo holds them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<RunFile>,
@@ -738,7 +847,7 @@ impl RunFile {
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: BTreeMap::new(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
+        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
     }
 }
 
@@ -746,8 +855,8 @@ impl Default for Lock {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Owed {
     /// Each render not done, in the order asked.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asks: Vec<Ask>,
+    #[serde(default, skip_serializing_if = "List::is_none")]
+    pub asks: List<Ask>,
     /// The `Idempotency-Key`s this walk was asked under, and each ask's digest: a retry across a restart adds nothing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub asked: BTreeMap<String, String>,
@@ -778,8 +887,8 @@ pub(crate) struct WalkFile {
     /// work. A moved folder is the same project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound: Option<Bound>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pending: BTreeMap<String, Pending>,
+    #[serde(default, skip_serializing_if = "OnItsWay::is_none")]
+    pub pending: OnItsWay,
     #[serde(default)]
     pub walk: Owed,
     /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
@@ -836,6 +945,11 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Why a render isn't made where its project's walk doesn't go on (`Folder::unbind_elsewhere`).
+fn asked_elsewhere() -> Error {
+    Error::new(Kind::Unavailable, "render_elsewhere", "This render was asked for in another copy of this project or by another Cozy, so it isn't made here.").remedy("Press Render to make it here.")
+}
+
 /// A project's run is recorded in `tx`, for this Calcifer to go on with.
 pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     let Some(calcifer) = CALCIFER.get() else { return Ok(()) };
@@ -859,10 +973,10 @@ impl WalkFile {
             return Some((saved, whole));
         }
         let mut unread = vec![];
-        apart::<BTreeMap<String, Pending>, Pending>(&mut saved, "/pending", &mut unread);
+        apart::<OnItsWay, Pending>(&mut saved, "/pending", &mut unread);
         // One on its way is followed into its box by what of it can be read.
         let going: Vec<_> = unread.iter().filter_map(|piece| Some((piece["at"].as_str()?.strip_prefix("/pending/")?.to_owned(), mended(&piece["was"])?))).collect();
-        apart::<Vec<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
+        apart::<List<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
         apart::<BTreeMap<String, String>, String>(&mut saved, "/walk/asked", &mut unread);
         apart::<Vec<(String, String)>, (String, String)>(&mut saved, "/walk/renames", &mut unread);
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
@@ -897,15 +1011,6 @@ impl WalkFile {
         let Some(pending) = self.pending.get_mut(key) else { return };
         pending.run = number;
         self.walk.runs.insert(number, None);
-    }
-
-    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
-    pub(crate) fn owe_again(&mut self, key: &str) {
-        let Some(pending) = self.pending.remove(key) else { return };
-        if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
-            ask.sent.remove(&name_key(&pending.asset));
-            ask.takes.push(Take { asset: pending.asset, ..*take });
-        }
     }
 }
 
@@ -964,10 +1069,18 @@ impl Pending {
         if self.job.is_empty() { key } else { &self.job }
     }
 
-    /// The part of its film it makes anew: what it was asked, else as its version holds it.
+    /// The timeline shot it makes anew: what it was asked, else as its version holds it.
     pub(crate) fn interval(&self) -> Option<&str> {
-        let made = || self.version.fields.as_ref()?.get("video_span")?.as_str();
-        self.take.as_ref().map_or_else(made, |take| take.video_span.as_deref())
+        if self.version.of_shot.is_some() { return None }
+        let made = || {
+            self.version
+                .fields
+                .as_ref()?
+                .get("video_shot")
+                .or_else(|| self.version.fields.as_ref()?.get("video_span"))?
+                .as_str()
+        };
+        self.take.as_deref().map_or_else(made, Take::target_video_shot)
     }
 
     /// Approved when it lands (`--approve`).
@@ -989,11 +1102,18 @@ pub(crate) struct Ask {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sent: BTreeSet<String>,
     /// New versions of named assets, one each.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub takes: Vec<Take>,
+    #[serde(default, skip_serializing_if = "List::is_none")]
+    pub takes: List<Take>,
     /// On `new:<sku>`, the one rental it agreed to (cl-1066): its walk orders it as it sends, and its work goes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<crate::rentals::RenderOrder>,
+    /// `Runs::downloads`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub downloads: bool,
+    /// How much a person let each of its jobs download to their own computer (`downloads`), by key; what they let a job only ask for on its
+    /// way, by `beside` it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, api::machine::Allowed>,
 }
 
 impl Ask {
@@ -1014,14 +1134,6 @@ fn is_zero_f(n: &f64) -> bool {
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
         self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty() && self.messages.is_empty()
-    }
-
-    /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
-    pub(crate) fn settled(&mut self, ask: &str, asset: &str, key: &str) {
-        for mine in self.asks.iter_mut().filter(|mine| mine.id == ask) {
-            mine.sent.insert(name_key(asset));
-            mine.takes.retain(|take| take.key != key);
-        }
     }
 }
 
@@ -1078,7 +1190,10 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    /// One shot of its box's timeline alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_shot: Option<String>,
+    /// Legacy v1 alias for `video_shot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
@@ -1096,6 +1211,11 @@ pub(crate) struct Take {
 }
 
 impl Take {
+    /// Target timeline shot ID (`video_shot`, falling back to legacy `video_span`).
+    pub(crate) fn target_video_shot(&self) -> Option<&str> {
+        self.video_shot.as_deref().or(self.video_span.as_deref())
+    }
+
     /// Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
     pub(super) fn priority(&self) -> api::machine::Priority {
         match self.chat.as_ref().is_some_and(|asked| asked.waited) {
@@ -1129,7 +1249,11 @@ impl Lock {
             let mut others = held.on_record().map(|other| (other.number, &other.id)).chain(held.unread.iter().map(|other| (other.number, &other.id)));
             others.any(|(number, id)| number == version.number && *id != version.id)
         });
-        if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
+        match version.number == 0 || taken && !version.id.is_empty() {
+            true if version.of_shot.is_some() => self.asset(name).map_or(FILMS, Asset::last_film) + 1,
+            true => self.number(name, kind),
+            false => version.number,
+        }
     }
 
     /// Take `key` isn't needed, as its box has what it would make: the next one asked gets its number, unless one was asked since.
@@ -1280,14 +1404,16 @@ impl Lock {
     /// The row under `key` set aside, deleted now: what it holds stays, for Undo, until its window ends (`purge`), and that name starts with none.
     /// Whether it held a file, set aside so: its project's purge is due once the window ends.
     pub(crate) fn bury(&mut self, key: &str) -> bool {
-        let Some(mut held) = self.assets.remove(key).filter(Asset::holds) else { return false };
+        // One that holds nothing still knows the numbers it gave, for a box that comes back.
+        let Some(mut held) = self.assets.remove(key).filter(|held| held.holds() || held.numbered > 0) else { return false };
+        let holds = held.holds();
         if held.name.is_empty() {
             held.name = key.to_owned();
         }
         held.deleted_ms = Some(super::now_ms());
-        let free = (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key");
+        let free = self.free_row(key);
         self.assets.insert(free, held);
-        true
+        holds
     }
 
     /// `version`, which landed only after box `id`, `name` until then, was deleted, on that box's row set aside, so that it comes back and goes
@@ -1302,8 +1428,10 @@ impl Lock {
         // Listed already, as Cozy stopped before the walk had noted it: the same take, by the number it got.
         let listed = held.on_record().find(|other| other.id == version.id).map(|other| other.number);
         let taken = held.on_record().any(|other| other.number == version.number);
-        let number = listed.unwrap_or_else(|| if version.number == 0 || taken { held.last_number() + 1 } else { version.number });
-        held.numbered = held.numbered.max(number);
+        let film = version.of_shot.is_some();
+        let next = || if film { held.last_film() + 1 } else { held.last_number() + 1 };
+        let number = listed.unwrap_or_else(|| if version.number == 0 || taken { next() } else { version.number });
+        if !film { held.numbered = held.numbered.max(number); }
         held.list(Version { number, ..version });
         if stands {
             self.bury(&key);
@@ -1320,7 +1448,7 @@ impl Lock {
     fn listed(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
         let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
-        let versions = self.assets.values().flat_map(|held| &held.versions).chain(self.pending.values().map(|pending| &pending.version)).flat_map(Version::kept).map(String::as_str);
+        let versions = self.assets.values().flat_map(|held| held.versions.iter().chain(&held.films)).chain(self.pending.values().map(|pending| &pending.version)).flat_map(Version::kept).map(String::as_str);
         versions.chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
@@ -1330,7 +1458,7 @@ impl Lock {
     }
 
     /// Box `id`'s row a delete set aside, whatever it was called (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
-    /// nothing holds that name. Whether one came back.
+    /// nothing holds that name. Whether one came back. Of one whose window has ended only the numbers it gave do, so that none is given again.
     pub(crate) fn restore(&mut self, name: &str, id: &str) -> bool {
         let key = name_key(name);
         if self.assets.contains_key(&key) {
@@ -1338,11 +1466,16 @@ impl Lock {
         }
         let now = super::now_ms();
         let at = self.buried(name, id, |held| !held.lapsed(now) && held.holds()).cloned();
-        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
+        let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else {
+            let was = self.buried(name, id, |held| !id.is_empty() && held.id == id).map(|at| &self.assets[at]);
+            let numbered = was.map(|was| Asset { id: id.to_owned(), name: name.to_owned(), kind: was.kind.clone(), numbered: was.last_number(), ..Asset::default() });
+            if let Some(held) = numbered.filter(|held| held.numbered > 0) { self.assets.insert(key, held); }
+            return false;
+        };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
         held.name = name.to_owned();
-        if held.has_versions() {
+        if held.has_versions() || held.numbered > 0 {
             self.assets.insert(key, held);
         }
         true
@@ -1359,7 +1492,35 @@ impl Lock {
             row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
-        self.bury(&key);
+        // Deleted before, and back without its files since: what a render of it still brings has its three hours from now, not from then.
+        if !self.bury(&key)
+            && let Some(row) = self.buried(name, id, |held| !id.is_empty() && held.id == id).cloned().and_then(|at| self.assets.get_mut(&at))
+        {
+            row.deleted_ms = Some(super::now_ms());
+        }
+    }
+
+    /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
+    pub(crate) fn end(&mut self, name: &str, id: &str, ended: i64) {
+        if let Some(row) = self.buried(name, id, |held| held.id == id).cloned().and_then(|at| self.assets.get_mut(&at)) {
+            row.deleted_ms = Some(ended);
+        }
+    }
+
+    /// Take `number` of `name`, set aside, is past bringing back: on a row of its own that no box finds, for the purge.
+    pub(crate) fn end_take(&mut self, name: &str, number: u32, ended: i64) {
+        let held = self.asset_mut(name, "");
+        let Some(at) = held.discarded.iter().position(|take| take.number == number) else { return };
+        let take = held.discarded.remove(at);
+        let row = self.free_row("");
+        let mut gone = Asset { deleted_ms: Some(ended), ..Asset::default() };
+        gone.list(take);
+        self.assets.insert(row, gone);
+    }
+
+    /// A free key for a row set aside of what went by `key`.
+    fn free_row(&self, key: &str) -> String {
+        (1..).map(|n| format!("{key}{TOMBSTONE}{n}")).find(|at| !self.assets.contains_key(at)).expect("a free key")
     }
 
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.
@@ -1375,7 +1536,8 @@ impl Lock {
             rows.filter(|((was, _), _, held)| its(was, held) && wanted(held)).max_by_key(|((_, count), ..)| count.parse::<u32>().unwrap_or(0)).map(|(_, at, _)| at)
         };
         let its = if id.is_empty() { None } else { latest(&|_, held| held.id == id) };
-        its.or_else(|| latest(&|was, _| was == key))
+        // A deleted name is free again, so another box's row can have it: it counts only where one of the two has no id.
+        its.or_else(|| latest(&|was, held| was == key && (id.is_empty() || held.id.is_empty())))
     }
 
     /// The row a delete of box `id` set aside under `name`, the latest; none for a box with no id (nothing says it's the same box).
@@ -1388,6 +1550,17 @@ impl Lock {
             .filter(|(at, held)| at.starts_with(&prefix) && held.id == id)
             .max_by_key(|(at, _)| at[prefix.len()..].parse::<u32>().unwrap_or(0))
             .map(|(_, held)| held)
+    }
+
+    /// The answer a function gives the same `inputs` and `seed` every time, made already for box `name`. `own` is the seed `inputs` themselves
+    /// name, which a version made with no other says nothing of. A chat's later turn has more than its inputs, one someone stopped isn't the
+    /// whole answer, and one whose files are neither here nor on a machine is made anew when it's asked for (cl-1862).
+    pub(crate) fn made_of(&self, name: &str, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
+        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
+        let there = |sha256: &String| self.files.get(sha256).is_some_and(|file| file.here || file.stays());
+        self.asset(name)?.succeeded_versions().rev().filter(same).find(|version| {
+            !version.goes_on() && !version.stopped() && version.files.iter().all(|(role, sha256)| role.as_str() == super::format::CLEANED || there(sha256))
+        })
     }
 
     /// Whether `name` is a box deleted from the project that Undo can still bring back.
@@ -1416,7 +1589,7 @@ impl Lock {
         let kept = || self.assets.iter().filter(|(key, _)| keep(key)).map(|(_, asset)| asset);
         let pending = self.pending.values().map(|pending| &pending.version);
         let unread = kept().flat_map(|asset| &asset.unread).filter(|unread| !unread.discarded).flat_map(|unread| &unread.hashes);
-        kept().flat_map(|asset| &asset.versions).chain(pending).flat_map(Version::kept).chain(unread).map(String::as_str).collect()
+        kept().flat_map(|asset| asset.versions.iter().chain(&asset.films)).chain(pending).flat_map(Version::kept).chain(unread).map(String::as_str).collect()
     }
 }
 
@@ -2157,6 +2330,32 @@ impl Folder {
         })
     }
 
+    /// `copies`: whether what was deleted for good still has some.
+    pub(super) fn copies(&self) -> Result<Copies, Error> {
+        let kept = self.reading_db(|conn| db::try_meta(conn, COPIES))?.map_err(|why| Error::new(Kind::Unavailable, "project_db", why.to_string()))?;
+        Ok(match kept.as_deref() {
+            None => Copies::NeverLooked,
+            Some(COPIES_GONE) => Copies::Gone,
+            Some(since) => Copies::Owed { since_ms: since.parse().unwrap_or(i64::MAX) },
+        })
+    }
+
+    /// In the act that takes a file out of `files/`: its copies are to follow, by the next Cozy if this one stops.
+    pub(super) fn owe_copies(&self) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((COPIES.to_owned(), Some(super::now_ms().to_string())));
+            Ok(())
+        })
+    }
+
+    pub(super) fn copies_gone(&self) -> Result<(), Error> {
+        self.write_past(|conn| db::set_meta(conn, &self.db(), COPIES, Some(COPIES_GONE)))
+    }
+
+    /// As a Cozy left it that knew nothing of the copies.
+    #[cfg(test)]
+    pub(super) fn copies_unknown(&self) { self.write_past(|conn| db::set_meta(conn, &self.db(), COPIES, None)).unwrap(); }
+
     /// Its last machines, `named`, have ended: it has none chosen, which its next run says ([`Self::machines_ended`]).
     pub(crate) fn end_machines(&self, named: &[String]) -> Result<(), Error> {
         self.act(|| {
@@ -2369,13 +2568,13 @@ impl Folder {
         }
         let mut extra = act.extra.into_inner();
         let joined = act.joined.into_inner();
-        let entry = super::history::composed(self, act.made.into_inner(), &mut extra);
+        let entry = super::history::composed(self, act.made.into_inner(), &after.written, &mut extra);
         if let Some(key) = super::keyed::claimed() {
             extra.key = Some(key);
         }
         extra.answer = said;
         extra.packages = self.shared.packages.get().cloned();
-        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
+        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.director_turns.is_empty() && extra.director_turns_gone.is_empty() && extra.director_turn_ids_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
@@ -2476,6 +2675,27 @@ impl Folder {
             extra.ops_gone.extend(gone);
             Ok(())
         })
+    }
+
+    /// Director chat turns this act upserts, and any `box_id` threads cleared (`cl-1846`).
+    pub(super) fn write_director_turns(
+        &self,
+        turns: Vec<db::DirectorTurnRow>,
+        gone_boxes: Vec<String>,
+    ) -> Result<(), Error> {
+        self.act(|| {
+            let act = acting(self.id()).expect("in its act");
+            let mut extra = act.extra.borrow_mut();
+            extra.director_turns.extend(turns);
+            extra.director_turns_gone.extend(gone_boxes);
+            Ok(())
+        })
+    }
+
+    /// Read all persisted Director Chat turns for `box_id`, ordered oldest-first.
+    pub(super) fn director_turns(&self, box_id: &str) -> Result<Vec<db::DirectorTurnRow>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
     }
 
     /// The connection that writes, opened at the first write, once the project's first open has made `project.db`.
@@ -2618,6 +2838,11 @@ impl Folder {
     /// Every history row, oldest first.
     pub(super) fn ops(&self) -> Result<Vec<db::OpRow>, Error> {
         self.loaded()?.ops()
+    }
+
+    /// Whether [`Self::ops`] leaves one out that only a newer Cozy can read.
+    pub(super) fn ops_unread(&self) -> Result<bool, Error> {
+        Ok(self.loaded()?.ops_unread())
     }
 
     /// Its document as what's held stands, decoded now if nothing has since it was read: its rows serve every read, so only a write, a
@@ -3128,6 +3353,13 @@ impl Folder {
         }
         warn!("a project: its walk is of another project or Calcifer, so it doesn't go on here");
         self.act(|| {
+            // What it owed isn't made here: its boxes say so.
+            let boxes = self.reading_boxes(Written::names)?;
+            self.update_lock(|lock| {
+                let mut owed: Vec<String> = lock.walk.asks.iter().flat_map(|ask| ask.takes.iter()).map(|take| take.key.clone()).collect();
+                owed.extend(lock.pending.iter().map(|(key, sent)| sent.job_of(key).to_owned()));
+                for key in owed { lock.fails(&key, "", Failed::of(asked_elsewhere()), |name| boxes.contains(&name_key(name))); }
+            })?;
             self.writing_walk(|walk| {
                 let messages = super::chat_line::elsewhere(std::mem::take(&mut walk.walk.messages));
                 *walk = WalkFile { walk: Owed { messages, ..Owed::default() }, ..WalkFile::default() };
@@ -3461,7 +3693,7 @@ impl Folder {
         })?;
         self.drop_unused(&gone)?;
         let here = self.lock()?.files;
-        super::purge::forget_derived(&self.dir, &gone.into_iter().filter(|sha256| !here.contains_key(sha256)).collect(), &[]);
+        super::purge::forget_derived(&self.dir, &gone.into_iter().filter(|sha256| !here.contains_key(sha256)).collect());
         Ok(())
     }
 
@@ -4288,7 +4520,13 @@ pub(super) fn hash_unless(path: &Path, stop: impl Fn() -> bool) -> Result<Option
     hash_reader(&mut file, path, stop)
 }
 
+/// Each file `hash` read, for tests that count them.
+#[cfg(test)]
+pub(crate) static HASHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+
 pub(crate) fn hash(path: &Path) -> Result<String, Error> {
+    #[cfg(test)]
+    HASHED.lock().unwrap().push(path.to_owned());
     let mut file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
     Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
 }

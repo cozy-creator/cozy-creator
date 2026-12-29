@@ -29,6 +29,7 @@
 #![deny(unreachable_pub)]
 
 use std::collections::VecDeque;
+use std::ops::Range;
 #[cfg(feature = "ffmpeg")]
 use std::path::PathBuf;
 #[cfg(feature = "ffmpeg")]
@@ -132,6 +133,203 @@ pub fn recommended_source_alignment(
         VideoSourceAlignment::Stretch
     } else {
         VideoSourceAlignment::CoverCrop
+    }
+}
+
+/// Coarse per-pixel-frame active-edit spacetime mask derived from final-latent `z_gen` vs `z_src`
+/// (`M_dit(t, y, x)`, `cr-768`), clamping post-VAE Video Snapback `alpha == 0` strictly outside
+/// genuinely changed 3D latent regions while skipping Lab/Lanczos CPU work on untouched frames
+/// and scanlines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DitActiveSpacetimeMask {
+    /// Number of pixel frames (`active.len() == num_frames * grid_h * grid_w`).
+    pub num_frames: usize,
+    /// Coarse latent/token grid height.
+    pub grid_h: usize,
+    /// Coarse latent/token grid width.
+    pub grid_w: usize,
+    /// Row-major `[num_frames, grid_h, grid_w]` boolean active flags (`true` = active).
+    pub active: Vec<bool>,
+    /// Optional decoded spatial ROI `[y0, y1, x0, x1]` in grid coordinates when the VAE only
+    /// decoded a padded bounding box around `active` and left outside pixels zero-filled.
+    pub decoded_roi: Option<[usize; 4]>,
+}
+
+impl DitActiveSpacetimeMask {
+    /// Expand a coarse latent-frame boolean grid `[f_lat, grid_h, grid_w]` into a per-pixel-frame
+    /// [`DitActiveSpacetimeMask`] using the VAE's exact latent-to-pixel frame ranges.
+    pub fn from_latent_grid(
+        latent_active: &[bool],
+        f_lat: usize,
+        grid_h: usize,
+        grid_w: usize,
+        latent_pixel_ranges: &[Range<usize>],
+        num_pixel_frames: usize,
+    ) -> Result<Self> {
+        let cells_per_frame = grid_h
+            .checked_mul(grid_w)
+            .ok_or_else(|| MediaError::Geometry("DiT active grid spatial dims overflow".into()))?;
+        let expected_latent = f_lat
+            .checked_mul(cells_per_frame)
+            .ok_or_else(|| MediaError::Geometry("DiT active grid latent dims overflow".into()))?;
+        if cells_per_frame == 0 || f_lat == 0 || num_pixel_frames == 0 {
+            return Err(MediaError::Geometry(format!(
+                "DitActiveSpacetimeMask requires non-empty dims: f_lat={f_lat}, grid={grid_h}x{grid_w}, frames={num_pixel_frames}"
+            )));
+        }
+        if latent_active.len() != expected_latent {
+            return Err(MediaError::Geometry(format!(
+                "latent_active len {} != f_lat*grid_h*grid_w ({expected_latent})",
+                latent_active.len()
+            )));
+        }
+        if latent_pixel_ranges.len() != f_lat {
+            return Err(MediaError::Geometry(format!(
+                "latent_pixel_ranges len {} != f_lat ({f_lat})",
+                latent_pixel_ranges.len()
+            )));
+        }
+
+        let mut active = vec![false; num_pixel_frames * cells_per_frame];
+        let mut frame_covered = vec![false; num_pixel_frames];
+        for (t_l, range) in latent_pixel_ranges.iter().enumerate() {
+            let src = &latent_active[t_l * cells_per_frame..(t_l + 1) * cells_per_frame];
+            let lo = range.start.min(num_pixel_frames);
+            let hi = range.end.min(num_pixel_frames);
+            for f in lo..hi {
+                frame_covered[f] = true;
+                let dst = &mut active[f * cells_per_frame..(f + 1) * cells_per_frame];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d |= s;
+                }
+            }
+        }
+        // Any uncovered trailing pixel frame inherits the last latent frame conservatively.
+        let last_src = &latent_active[(f_lat - 1) * cells_per_frame..];
+        for (f, &covered) in frame_covered.iter().enumerate() {
+            if !covered {
+                active[f * cells_per_frame..(f + 1) * cells_per_frame].copy_from_slice(last_src);
+            }
+        }
+
+        Ok(Self {
+            num_frames: num_pixel_frames,
+            grid_h,
+            grid_w,
+            active,
+            decoded_roi: None,
+        })
+    }
+
+    /// Attach an optional spatial ROI `[y0, y1, x0, x1]` (in grid coordinates) indicating the
+    /// sub-rectangle of generated frames actually decoded by a spatial ROI-bbox VAE pass.
+    pub fn with_decoded_roi(mut self, roi: Option<[usize; 4]>) -> Result<Self> {
+        if let Some([y0, y1, x0, x1]) = roi
+            && (y0 >= y1 || y1 > self.grid_h || x0 >= x1 || x1 > self.grid_w)
+        {
+            return Err(MediaError::Geometry(format!(
+                "DitActiveSpacetimeMask decoded_roi [{y0}..{y1}, {x0}..{x1}] out of bounds for {}x{}",
+                self.grid_h, self.grid_w
+            )));
+        }
+        self.decoded_roi = roi;
+        Ok(self)
+    }
+
+    /// Returns `true` if `frame_idx` contains at least one active cell in `M_dit`.
+    #[inline]
+    pub fn frame_has_any_active(&self, frame_idx: usize) -> bool {
+        if self.num_frames == 0 {
+            return false;
+        }
+        let f = frame_idx.min(self.num_frames - 1);
+        let cells = self.grid_h * self.grid_w;
+        self.active[f * cells..(f + 1) * cells].iter().any(|&v| v)
+    }
+
+    fn expand_frame_to_measurement(&self, frame_idx: usize, mw: usize, mh: usize) -> Vec<bool> {
+        let f = frame_idx.min(self.num_frames.saturating_sub(1));
+        let cells = self.grid_h * self.grid_w;
+        let src = &self.active[f * cells..(f + 1) * cells];
+        let mut out = vec![false; mw * mh];
+        for my in 0..mh {
+            let gy = ((my * self.grid_h) / mh).min(self.grid_h - 1);
+            let src_row = gy * self.grid_w;
+            let dst_row = my * mw;
+            for mx in 0..mw {
+                let gx = ((mx * self.grid_w) / mw).min(self.grid_w - 1);
+                out[dst_row + mx] = src[src_row + gx];
+            }
+        }
+        out
+    }
+
+    /// Map `decoded_roi` onto the measurement grid `(mw, mh)`, rounding strictly inward and
+    /// insetting interior crop edges by 2 px to guard against H.264 4:2:0 / area-downscale
+    /// bleed at ROI borders. Never falls back to [`MeasurementDecodedRoi::FullFrame`] for a
+    /// cropped ROI even when the inset rectangle collapses to empty.
+    fn safe_decoded_roi_in_measurement(&self, mw: usize, mh: usize) -> MeasurementDecodedRoi {
+        let Some([ry0, ry1, rx0, rx1]) = self.decoded_roi else {
+            return MeasurementDecodedRoi::FullFrame;
+        };
+        if ry0 == 0 && ry1 == self.grid_h && rx0 == 0 && rx1 == self.grid_w {
+            return MeasurementDecodedRoi::FullFrame;
+        }
+        // Round strictly inward (`div_ceil` on min, floor on max) so measurement never touches
+        // undecoded zero-fill pixels on non-divisible ratios.
+        let mut my0 = (ry0 * mh).div_ceil(self.grid_h).min(mh);
+        let mut my1 = ((ry1 * mh) / self.grid_h).min(mh);
+        let mut mx0 = (rx0 * mw).div_ceil(self.grid_w).min(mw);
+        let mut mx1 = ((rx1 * mw) / self.grid_w).min(mw);
+        if my1 < my0 {
+            my1 = my0;
+        }
+        if mx1 < mx0 {
+            mx1 = mx0;
+        }
+        const EDGE_GUARD: usize = 2;
+        if ry0 > 0 {
+            my0 = (my0 + EDGE_GUARD).min(my1);
+        }
+        if ry1 < self.grid_h {
+            my1 = my1.saturating_sub(EDGE_GUARD).max(my0);
+        }
+        if rx0 > 0 {
+            mx0 = (mx0 + EDGE_GUARD).min(mx1);
+        }
+        if rx1 < self.grid_w {
+            mx1 = mx1.saturating_sub(EDGE_GUARD).max(mx0);
+        }
+        MeasurementDecodedRoi::Cropped([my0, my1, mx0, mx1])
+    }
+}
+
+/// Decoded spatial coverage mapped onto the `(mw, mh)` measurement grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeasurementDecodedRoi {
+    /// Full frame was decoded (no zero-filled border outside any ROI).
+    FullFrame,
+    /// Only `[y0..y1, x0..x1]` is safely inside the decoded ROI; outside pixels may be zero-filled
+    /// and must never enter blur/Lab/grade/edge measurements. Empty (`y0 == y1 || x0 == x1`) means
+    /// no safe interior measurement pixels exist (never misinterpreted as `FullFrame`).
+    Cropped([usize; 4]),
+}
+
+impl MeasurementDecodedRoi {
+    #[inline]
+    fn contains(self, x: usize, y: usize) -> bool {
+        match self {
+            Self::FullFrame => true,
+            Self::Cropped([y0, y1, x0, x1]) => y >= y0 && y < y1 && x >= x0 && x < x1,
+        }
+    }
+
+    #[inline]
+    fn bounds(self, mw: usize, mh: usize) -> [usize; 4] {
+        match self {
+            Self::FullFrame => [0, mh, 0, mw],
+            Self::Cropped(r) => r,
+        }
     }
 }
 
@@ -515,6 +713,7 @@ struct FrameStats {
     src_edge_energy: f64,
     still_edge_corr: f64,
     still_edge_energy: f64,
+    skipped_by_dit: bool,
 }
 
 struct PerFrameRaw {
@@ -524,6 +723,8 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
+    dit_active: Option<Vec<bool>>,
+    safe_roi: MeasurementDecodedRoi,
     stats: FrameStats,
 }
 
@@ -623,24 +824,39 @@ fn source_pixel_is_stable(orig_a: &[u8], orig_b: &[u8], px_idx: usize) -> bool {
     sum <= SOURCE_STABLE_RGB_L1_SUM
 }
 
+#[allow(clippy::too_many_arguments)]
 fn masked_edge_corr_and_energy(
     a: &[f32],
     b: &[f32],
-    de_corr: &[f32],
+    de_corr: Option<&[f32]>,
     threshold: f32,
+    exclude_mask: Option<&[bool]>,
     h: usize,
     w: usize,
+    roi: MeasurementDecodedRoi,
 ) -> (f64, f64) {
     let raw_m = ((0.04 * (h.max(w) as f64)).round() as usize).max(1);
     let m = raw_m.min((h.min(w).saturating_sub(1)) / 2);
+    let (y_lo, y_hi, x_lo, x_hi) = match roi {
+        MeasurementDecodedRoi::Cropped([ry0, ry1, rx0, rx1]) => (
+            (ry0 + 1).min(ry1),
+            ry1.saturating_sub(1).max(ry0),
+            (rx0 + 1).min(rx1),
+            rx1.saturating_sub(1).max(rx0),
+        ),
+        MeasurementDecodedRoi::FullFrame => (m, h - m, m, w - m),
+    };
+    let include = |i: usize| {
+        de_corr.is_none_or(|d| d[i] < threshold) && exclude_mask.is_none_or(|mask| !mask[i])
+    };
     let mut count = 0usize;
     let mut sum_a = 0.0_f64;
     let mut sum_b = 0.0_f64;
-    for y in m..(h - m) {
+    for y in y_lo..y_hi {
         let row = y * w;
-        for x in m..(w - m) {
+        for x in x_lo..x_hi {
             let i = row + x;
-            if de_corr[i] < threshold {
+            if include(i) {
                 sum_a += f64::from(a[i]);
                 sum_b += f64::from(b[i]);
                 count += 1;
@@ -655,11 +871,11 @@ fn masked_edge_corr_and_energy(
     let mut dot = 0.0_f64;
     let mut na2 = 0.0_f64;
     let mut nb2 = 0.0_f64;
-    for y in m..(h - m) {
+    for y in y_lo..y_hi {
         let row = y * w;
-        for x in m..(w - m) {
+        for x in x_lo..x_hi {
             let i = row + x;
-            if de_corr[i] < threshold {
+            if include(i) {
                 let da = f64::from(a[i]) - mean_a;
                 let db = f64::from(b[i]) - mean_b;
                 dot += da * db;
@@ -677,8 +893,9 @@ fn fit_robust_rgb_grade(
     gen_chw: &[f32],
     inliers: &[usize],
     hw: usize,
+    sample_total: usize,
 ) -> FrameGrade {
-    let min_inliers = (hw / 20).max(8);
+    let min_inliers = (sample_total / 20).max(8);
     if inliers.len() < min_inliers {
         return FrameGrade::IDENTITY;
     }
@@ -830,14 +1047,65 @@ fn downsample_rgb8_to_measurement(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_measurement_frame(
     orig_rgb: Vec<u8>,
-    gen_rgb: Vec<u8>,
+    mut gen_rgb: Vec<u8>,
     mw: usize,
     mh: usize,
     cfg: &VideoCompositeConfig,
+    dit_active: Option<Vec<bool>>,
+    safe_roi: MeasurementDecodedRoi,
+    frame_skipped_by_dit: bool,
 ) -> Result<PerFrameRaw> {
     let hw = mw * mh;
+    // Fast-path skip Lab/blur/edge work completely on untouched frames where M_dit == 0 (`cr-768`).
+    if frame_skipped_by_dit {
+        return Ok(PerFrameRaw {
+            orig_rgb,
+            gen_rgb,
+            raw_grade: FrameGrade::IDENTITY,
+            raw_soft: vec![0.0_f32; hw],
+            cleaned_core: vec![false; hw],
+            de_corr: vec![0.0_f32; hw],
+            dit_active,
+            safe_roi,
+            stats: FrameStats {
+                changed_fraction: 0.0,
+                still_fraction: 1.0,
+                still_half_mean_de: 0.0,
+                global_lab_shift_de: 0.0,
+                global_chroma_shift: 0.0,
+                edge_corr: 1.0,
+                src_edge_energy: 0.0,
+                still_edge_corr: 1.0,
+                still_edge_energy: 0.0,
+                skipped_by_dit: true,
+            },
+        });
+    }
+
+    // When the VAE decoded only a spatial ROI-bbox, replace zero-filled outside pixels with
+    // `orig_rgb` BEFORE Gaussian blur so zero artificial black-border edge ever bleeds inward.
+    if let MeasurementDecodedRoi::Cropped([sy0, sy1, sx0, sx1]) = safe_roi {
+        for y in 0..mh {
+            let row_off = y * mw * 3;
+            if y < sy0 || y >= sy1 || sx0 >= sx1 {
+                gen_rgb[row_off..row_off + mw * 3]
+                    .copy_from_slice(&orig_rgb[row_off..row_off + mw * 3]);
+            } else {
+                if sx0 > 0 {
+                    gen_rgb[row_off..row_off + sx0 * 3]
+                        .copy_from_slice(&orig_rgb[row_off..row_off + sx0 * 3]);
+                }
+                if sx1 < mw {
+                    gen_rgb[row_off + sx1 * 3..row_off + mw * 3]
+                        .copy_from_slice(&orig_rgb[row_off + sx1 * 3..row_off + mw * 3]);
+                }
+            }
+        }
+    }
+
     let orig_chw = rgb8_to_chw_f32(&orig_rgb, mw, mh);
     let gen_chw = rgb8_to_chw_f32(&gen_rgb, mw, mh);
 
@@ -851,7 +1119,10 @@ fn analyze_measurement_frame(
     let orig_lab = rgb_to_lab_chw_serial(&orig_blur, mh, mw);
     let gen_lab = rgb_to_lab_chw_serial(&gen_blur, mh, mw);
 
-    // 1. Median-centered Lab deviation so uniform darkening/contrast shifts never contaminate inlier selection.
+    // 1. Median-centered Lab deviation restricted to genuinely decoded background halo pixels
+    //    (`in_roi && !dit_active[i]`, falling back to all `in_roi` only if `< 16` background
+    //    pixels exist) so edited subjects occupying >50–65% of a tight spatial ROI never hijack
+    //    affine grade fitting or inflate `still_half_mean_de` into a false `Auto` bypass.
     let mut dl_vec = vec![0.0_f32; hw];
     let mut da_vec = vec![0.0_f32; hw];
     let mut db_vec = vec![0.0_f32; hw];
@@ -860,9 +1131,65 @@ fn analyze_measurement_frame(
         da_vec[i] = gen_lab[hw + i] - orig_lab[hw + i];
         db_vec[i] = gen_lab[2 * hw + i] - orig_lab[2 * hw + i];
     }
-    let med_dl = percentile_f32(&dl_vec, 0.5);
-    let med_da = percentile_f32(&da_vec, 0.5);
-    let med_db = percentile_f32(&db_vec, 0.5);
+
+    let [sy0, sy1, sx0, sx1] = safe_roi.bounds(mw, mh);
+    let roi_area = sy1.saturating_sub(sy0).saturating_mul(sx1.saturating_sub(sx0));
+    let mut used_bg_halo = false;
+    let sample_indices: Option<Vec<usize>> = if dit_active.is_some()
+        || !matches!(safe_roi, MeasurementDecodedRoi::FullFrame)
+    {
+        let mut bg = Vec::with_capacity(roi_area);
+        if let Some(ref dit) = dit_active {
+            for y in sy0..sy1 {
+                let row = y * mw;
+                for x in sx0..sx1 {
+                    let i = row + x;
+                    if !dit[i] {
+                        bg.push(i);
+                    }
+                }
+            }
+        }
+        if bg.len() >= MIN_RING_PIXELS {
+            used_bg_halo = true;
+            Some(bg)
+        } else {
+            bg.clear();
+            for y in sy0..sy1 {
+                let row = y * mw;
+                for x in sx0..sx1 {
+                    bg.push(row + x);
+                }
+            }
+            Some(bg)
+        }
+    } else {
+        None
+    };
+
+    let (med_dl, med_da, med_db, sample_total) = if let Some(ref indices) = sample_indices {
+        let mut rdl = Vec::with_capacity(indices.len());
+        let mut rda = Vec::with_capacity(indices.len());
+        let mut rdb = Vec::with_capacity(indices.len());
+        for &i in indices {
+            rdl.push(dl_vec[i]);
+            rda.push(da_vec[i]);
+            rdb.push(db_vec[i]);
+        }
+        (
+            percentile_f32(&rdl, 0.5),
+            percentile_f32(&rda, 0.5),
+            percentile_f32(&rdb, 0.5),
+            indices.len(),
+        )
+    } else {
+        (
+            percentile_f32(&dl_vec, 0.5),
+            percentile_f32(&da_vec, 0.5),
+            percentile_f32(&db_vec, 0.5),
+            hw,
+        )
+    };
 
     let mut dev = vec![0.0_f32; hw];
     for i in 0..hw {
@@ -871,17 +1198,30 @@ fn analyze_measurement_frame(
         let ddb = db_vec[i] - med_db;
         dev[i] = (ddl * ddl + dda * dda + ddb * ddb).sqrt();
     }
-    let p55_dev = percentile_f32(&dev, 0.55);
+    let p55_dev = if let Some(ref indices) = sample_indices {
+        let sample_dev: Vec<f32> = indices.iter().map(|&i| dev[i]).collect();
+        percentile_f32(&sample_dev, 0.55)
+    } else {
+        percentile_f32(&dev, 0.55)
+    };
     let inlier_cutoff = p55_dev.max(cfg.still_delta_e).min(14.0);
-    let mut inliers = Vec::with_capacity(hw);
-    for (i, &d) in dev.iter().enumerate() {
-        if d <= inlier_cutoff {
-            inliers.push(i);
+    let mut inliers = Vec::with_capacity(sample_total);
+    if let Some(ref indices) = sample_indices {
+        for &i in indices {
+            if dev[i] <= inlier_cutoff {
+                inliers.push(i);
+            }
+        }
+    } else {
+        for (i, &d) in dev.iter().enumerate() {
+            if d <= inlier_cutoff {
+                inliers.push(i);
+            }
         }
     }
 
     // 2. Fit robust per-channel RGB affine grade (gain, bias) on untouched inliers.
-    let raw_grade = fit_robust_rgb_grade(&orig_chw, &gen_chw, &inliers, hw);
+    let raw_grade = fit_robust_rgb_grade(&orig_chw, &gen_chw, &inliers, hw, sample_total.max(1));
     let mut gen_corr_chw = vec![0.0_f32; 3 * hw];
     for c in 0..3 {
         let base = c * hw;
@@ -898,32 +1238,42 @@ fn analyze_measurement_frame(
     let mut de_corr = vec![0.0_f32; hw];
     let mut changed_count = 0usize;
     let mut still_count = 0usize;
+    let mut still_roi_count = 0usize;
     let (mut sum_still_dl, mut sum_still_da, mut sum_still_db) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut sum_still_grade_drift = 0.0_f64;
 
-    for i in 0..hw {
-        let dl = corr_lab[i] - orig_lab[i];
-        let da = corr_lab[hw + i] - orig_lab[hw + i];
-        let db = corr_lab[2 * hw + i] - orig_lab[2 * hw + i];
-        let de = (dl * dl + da * da + db * db).sqrt();
-        de_corr[i] = de;
-        if de > cfg.changed_delta_e {
-            changed_count += 1;
-        }
-        if de < cfg.still_delta_e {
-            still_count += 1;
-            sum_still_dl += f64::from(dl_vec[i]);
-            sum_still_da += f64::from(da_vec[i]);
-            sum_still_db += f64::from(db_vec[i]);
-            let gdl = f64::from(corr_lab[i] - gen_lab[i]);
-            let gda = f64::from(corr_lab[hw + i] - gen_lab[hw + i]);
-            let gdb = f64::from(corr_lab[2 * hw + i] - gen_lab[2 * hw + i]);
-            sum_still_grade_drift += (gdl * gdl + gda * gda + gdb * gdb).sqrt();
+    for y in 0..mh {
+        let row = y * mw;
+        for x in 0..mw {
+            let i = row + x;
+            let dl = corr_lab[i] - orig_lab[i];
+            let da = corr_lab[hw + i] - orig_lab[hw + i];
+            let db = corr_lab[2 * hw + i] - orig_lab[2 * hw + i];
+            let de = (dl * dl + da * da + db * db).sqrt();
+            de_corr[i] = de;
+            let in_roi = safe_roi.contains(x, y);
+            let in_dit = in_roi && dit_active.as_ref().is_none_or(|m| m[i]);
+            if in_dit && de > cfg.changed_delta_e {
+                changed_count += 1;
+            }
+            if !in_dit || de < cfg.still_delta_e {
+                still_count += 1;
+                if in_roi && (!in_dit || de < cfg.still_delta_e) {
+                    still_roi_count += 1;
+                    sum_still_dl += f64::from(dl_vec[i]);
+                    sum_still_da += f64::from(da_vec[i]);
+                    sum_still_db += f64::from(db_vec[i]);
+                    let gdl = f64::from(corr_lab[i] - gen_lab[i]);
+                    let gda = f64::from(corr_lab[hw + i] - gen_lab[hw + i]);
+                    let gdb = f64::from(corr_lab[2 * hw + i] - gen_lab[2 * hw + i]);
+                    sum_still_grade_drift += (gdl * gdl + gda * gda + gdb * gdb).sqrt();
+                }
+            }
         }
     }
 
-    let (global_lab_shift_de, global_chroma_shift) = if still_count >= 16 {
-        let inv = 1.0 / still_count as f64;
+    let (global_lab_shift_de, global_chroma_shift) = if still_roi_count >= 16 {
+        let inv = 1.0 / still_roi_count as f64;
         let mdl = sum_still_dl * inv;
         let mda = sum_still_da * inv;
         let mdb = sum_still_db * inv;
@@ -940,41 +1290,75 @@ fn analyze_measurement_frame(
         (mean_de, mean_chroma)
     };
 
-    // Mean residual Lab ΔE over the stillest 50% of pixels (catches spatially non-uniform relights).
-    let half_n = (hw / 2).max(1);
-    let mut de_tmp = de_corr.clone();
-    de_tmp.select_nth_unstable_by(half_n - 1, f32::total_cmp);
-    let still_half_mean_de =
-        de_tmp[..half_n].iter().map(|&v| f64::from(v)).sum::<f64>() / half_n as f64;
+    // Mean residual Lab ΔE over the stillest 50% of decoded background pixels (catches
+    // non-uniform relights without being inflated by edited pixels inside a tight spatial ROI).
+    let mut de_tmp: Vec<f32> = if let Some(ref indices) = sample_indices {
+        indices.iter().map(|&i| de_corr[i]).collect()
+    } else {
+        de_corr.clone()
+    };
+    let still_half_mean_de = if de_tmp.is_empty() {
+        0.0
+    } else {
+        let half_n = (de_tmp.len() / 2).max(1);
+        de_tmp.select_nth_unstable_by(half_n - 1, f32::total_cmp);
+        de_tmp[..half_n].iter().map(|&v| f64::from(v)).sum::<f64>() / half_n as f64
+    };
 
     // 4. Normalized edge correlation on original vs generated (framing / camera shift guard).
     let orig_gray = mean_rgb_gray(&orig_chw, mh, mw);
     let gen_gray = mean_rgb_gray(&gen_chw, mh, mw);
     let orig_edges = edge_map(&orig_gray, mh, mw, false, &[], &[]);
     let gen_edges = edge_map(&gen_gray, mh, mw, false, &[], &[]);
-    let edge_corr = match_edges(&orig_edges, &gen_edges, mh, mw);
-    let src_edge_energy =
-        orig_edges.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64;
+    let (edge_corr, src_edge_energy) = match safe_roi {
+        MeasurementDecodedRoi::Cropped(_) => masked_edge_corr_and_energy(
+            &orig_edges,
+            &gen_edges,
+            None,
+            0.0,
+            if used_bg_halo {
+                dit_active.as_deref()
+            } else {
+                None
+            },
+            mh,
+            mw,
+            safe_roi,
+        ),
+        MeasurementDecodedRoi::FullFrame => (
+            match_edges(&orig_edges, &gen_edges, mh, mw),
+            orig_edges.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64,
+        ),
+    };
     let (still_edge_corr, still_edge_energy) = masked_edge_corr_and_energy(
         &orig_edges,
         &gen_edges,
-        &de_corr,
+        Some(&de_corr),
         cfg.changed_delta_e,
+        None,
         mh,
         mw,
+        safe_roi,
     );
 
-    // 5. Soft edit confidence + noise-cleaned core for temporal mask smoothing.
+    // 5. Soft edit confidence + noise-cleaned core for temporal mask smoothing (gated by M_dit).
     let delta_span = (cfg.changed_delta_e - cfg.still_delta_e).max(1.0);
     let low_de = cfg.still_delta_e + 0.35 * delta_span;
     let high_de = cfg.changed_delta_e + 0.35 * delta_span;
     let inv_span = 1.0 / (high_de - low_de).max(1e-3);
     let mut raw_soft = vec![0.0_f32; hw];
     let mut raw_core = vec![false; hw];
-    for i in 0..hw {
-        let d = de_corr[i];
-        raw_soft[i] = smoothstep01((d - low_de) * inv_span);
-        raw_core[i] = d > cfg.changed_delta_e;
+    for y in 0..mh {
+        let row = y * mw;
+        for x in 0..mw {
+            let i = row + x;
+            if !safe_roi.contains(x, y) || dit_active.as_ref().is_some_and(|m| !m[i]) {
+                continue;
+            }
+            let d = de_corr[i];
+            raw_soft[i] = smoothstep01((d - low_de) * inv_span);
+            raw_core[i] = d > cfg.changed_delta_e;
+        }
     }
     let cleaned_core = if mw.max(mh) >= 64 {
         prune_small_components(&raw_core, mw, mh, MIN_COMPONENT_AREA)
@@ -989,6 +1373,8 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
+        dit_active,
+        safe_roi,
         stats: FrameStats {
             changed_fraction: changed_count as f64 / hw as f64,
             still_fraction: still_count as f64 / hw as f64,
@@ -999,6 +1385,7 @@ fn analyze_measurement_frame(
             src_edge_energy,
             still_edge_corr,
             still_edge_energy,
+            skipped_by_dit: false,
         },
     })
 }
@@ -1015,6 +1402,9 @@ fn smooth_grade_window(
     let mut bias = [0.0_f64; 3];
     let mut wsum = 0.0_f64;
     for (k, item) in window.iter().enumerate().take(hi + 1).skip(lo) {
+        if item.stats.skipped_by_dit {
+            continue;
+        }
         let dist = k.abs_diff(center) as i32;
         let w = 0.72_f64.powi(dist);
         for c in 0..3 {
@@ -1022,6 +1412,9 @@ fn smooth_grade_window(
             bias[c] += w * f64::from(item.raw_grade.bias[c]);
         }
         wsum += w;
+    }
+    if wsum <= 0.0 {
+        return window[center].raw_grade;
     }
     let inv = 1.0 / wsum.max(1e-9);
     FrameGrade {
@@ -1067,9 +1460,17 @@ fn finalize_window_frame(
     }
 
     let cur = &window[center];
+    let smoothed_grade = smooth_grade_window(window, center, cfg.color_ema_radius);
+    if cur.stats.skipped_by_dit {
+        return (vec![0u8; hw], smoothed_grade, None, 0.0);
+    }
+
     let mut core = vec![false; hw];
     let mut core_count = 0usize;
     for i in 0..hw {
+        if cur.dit_active.as_ref().is_some_and(|m| !m[i]) {
+            continue;
+        }
         if cur.cleaned_core[i] {
             core[i] = true;
             core_count += 1;
@@ -1110,7 +1511,6 @@ fn finalize_window_frame(
         }
     }
 
-    let smoothed_grade = smooth_grade_window(window, center, cfg.color_ema_radius);
     if core_count == 0 {
         return (vec![0u8; hw], smoothed_grade, None, 0.0);
     }
@@ -1133,12 +1533,15 @@ fn finalize_window_frame(
         if any_bg {
             let d_in = euclidean_distance_transform_sq(&inv_dilated, mw, mh);
             for i in 0..hw {
-                core[i] = d_in[i] > close_r_sq;
+                core[i] = d_in[i] > close_r_sq && cur.dit_active.as_ref().is_none_or(|m| m[i]);
             }
         }
     }
 
     // 3. Exact 2D L2 EDT + compact-support C¹ cubic smoothstep feather (`cr-667` math).
+    //    When `M_dit` is present, strictly guarantee `alpha == 0` outside `M_dit` and smoothly
+    //    taper any feather reaching the `M_dit` boundary over `border_taper` so no grid-step edge
+    //    can ever appear.
     let dist_sq = euclidean_distance_transform_sq(&core, mw, mh);
     let total_reach = (2.0 * cfg.grow_fraction.max(0.0) * f64::from(long_meas)) as f32;
     let core_pad = total_reach * 0.25;
@@ -1146,12 +1549,26 @@ fn finalize_window_frame(
     let core_pad_sq = core_pad * core_pad;
     let total_reach_sq = total_reach * total_reach;
 
+    let dit_border_dist_sq = cur.dit_active.as_ref().and_then(|dit| {
+        if dit.iter().any(|&v| !v) {
+            let inv_dit: Vec<bool> = dit.iter().map(|&v| !v).collect();
+            Some(euclidean_distance_transform_sq(&inv_dit, mw, mh))
+        } else {
+            None
+        }
+    });
+    let border_taper = (feather * 0.5).clamp(1.0, 6.0);
+    let border_taper_sq = border_taper * border_taper;
+
     let mut alpha_u8 = vec![0u8; hw];
     let mut alpha_sum = 0.0_f64;
     if total_reach > 0.0 && feather > 0.0 {
         let inv_feather = 1.0 / feather;
         for i in 0..hw {
-            let a = if core[i] || dist_sq[i] <= core_pad_sq {
+            if cur.dit_active.as_ref().is_some_and(|m| !m[i]) {
+                continue;
+            }
+            let mut a = if core[i] || dist_sq[i] <= core_pad_sq {
                 1.0_f32
             } else if dist_sq[i] < total_reach_sq {
                 let d = dist_sq[i].sqrt();
@@ -1160,12 +1577,18 @@ fn finalize_window_frame(
             } else {
                 0.0_f32
             };
+            if a > 0.0
+                && let Some(ref bdist) = dit_border_dist_sq
+                && bdist[i] < border_taper_sq
+            {
+                a *= smoothstep01(bdist[i].sqrt() / border_taper);
+            }
             alpha_u8[i] = (a * 255.0 + 0.5) as u8;
             alpha_sum += f64::from(a);
         }
     } else {
         for i in 0..hw {
-            if core[i] {
+            if core[i] && cur.dit_active.as_ref().is_none_or(|m| m[i]) {
                 alpha_u8[i] = 255;
                 alpha_sum += 1.0;
             }
@@ -1188,28 +1611,35 @@ fn finalize_window_frame(
         let mut dls = Vec::new();
         let mut das = Vec::new();
         let mut dbs = Vec::new();
-        for i in 0..hw {
-            if core[i]
-                || dist_sq[i] <= min_r_sq
-                || dist_sq[i] > max_r_sq
-                || cur.de_corr[i] >= cfg.still_delta_e
-            {
-                continue;
+        for y in 0..mh {
+            let row = y * mw;
+            for x in 0..mw {
+                if !cur.safe_roi.contains(x, y) {
+                    continue;
+                }
+                let i = row + x;
+                if core[i]
+                    || dist_sq[i] <= min_r_sq
+                    || dist_sq[i] > max_r_sq
+                    || cur.de_corr[i] >= cfg.still_delta_e
+                {
+                    continue;
+                }
+                let p = i * 3;
+                let o_lab = linear_rgb_to_lab([
+                    srgb_lin[usize::from(cur.orig_rgb[p])],
+                    srgb_lin[usize::from(cur.orig_rgb[p + 1])],
+                    srgb_lin[usize::from(cur.orig_rgb[p + 2])],
+                ]);
+                let g_lab = linear_rgb_to_lab([
+                    gen_lin_luts[0][usize::from(cur.gen_rgb[p])],
+                    gen_lin_luts[1][usize::from(cur.gen_rgb[p + 1])],
+                    gen_lin_luts[2][usize::from(cur.gen_rgb[p + 2])],
+                ]);
+                dls.push(o_lab[0] - g_lab[0]);
+                das.push(o_lab[1] - g_lab[1]);
+                dbs.push(o_lab[2] - g_lab[2]);
             }
-            let p = i * 3;
-            let o_lab = linear_rgb_to_lab([
-                srgb_lin[usize::from(cur.orig_rgb[p])],
-                srgb_lin[usize::from(cur.orig_rgb[p + 1])],
-                srgb_lin[usize::from(cur.orig_rgb[p + 2])],
-            ]);
-            let g_lab = linear_rgb_to_lab([
-                gen_lin_luts[0][usize::from(cur.gen_rgb[p])],
-                gen_lin_luts[1][usize::from(cur.gen_rgb[p + 1])],
-                gen_lin_luts[2][usize::from(cur.gen_rgb[p + 2])],
-            ]);
-            dls.push(o_lab[0] - g_lab[0]);
-            das.push(o_lab[1] - g_lab[1]);
-            dbs.push(o_lab[2] - g_lab[2]);
         }
         (dls, das, dbs)
     };
@@ -1315,10 +1745,13 @@ struct Pass1Result {
     mean_edited_fraction: f64,
 }
 
-struct Pass1Runner {
+struct Pass1Runner<'a> {
     mw: usize,
     mh: usize,
     cfg: VideoCompositeConfig,
+    dit_mask: Option<&'a DitActiveSpacetimeMask>,
+    safe_roi: MeasurementDecodedRoi,
+    pushed_frames: usize,
     win_radius: usize,
     window: VecDeque<PerFrameRaw>,
     /// Index inside `window` of the next frame waiting to be finalized.
@@ -1330,17 +1763,28 @@ struct Pass1Runner {
     edited_frac_sum: f64,
 }
 
-impl Pass1Runner {
-    fn new(mw: usize, mh: usize, cfg: VideoCompositeConfig) -> Self {
+impl<'a> Pass1Runner<'a> {
+    fn new(
+        mw: usize,
+        mh: usize,
+        cfg: VideoCompositeConfig,
+        dit_mask: Option<&'a DitActiveSpacetimeMask>,
+    ) -> Self {
         let win_radius = cfg.temporal_mask_radius.max(cfg.color_ema_radius);
         let cap = PASS1_BATCH_FRAMES
             .saturating_add(win_radius.saturating_mul(2))
             .saturating_add(2)
             .min(4096);
+        let safe_roi = dit_mask.map_or(MeasurementDecodedRoi::FullFrame, |m| {
+            m.safe_decoded_roi_in_measurement(mw, mh)
+        });
         Self {
             mw,
             mh,
             cfg,
+            dit_mask,
+            safe_roi,
+            pushed_frames: 0,
             win_radius,
             window: VecDeque::with_capacity(cap),
             next_to_finalize: 0,
@@ -1359,9 +1803,32 @@ impl Pass1Runner {
         let mw = self.mw;
         let mh = self.mh;
         let cfg = self.cfg;
+        let dit_mask = self.dit_mask;
+        let safe_roi = self.safe_roi;
+        let base_idx = self.pushed_frames;
+        self.pushed_frames += pairs.len();
         let analyzed: Result<Vec<PerFrameRaw>> = pairs
             .into_par_iter()
-            .map(|(orig_rgb, gen_rgb)| analyze_measurement_frame(orig_rgb, gen_rgb, mw, mh, &cfg))
+            .enumerate()
+            .map(|(offset, (orig_rgb, gen_rgb))| {
+                let frame_idx = base_idx + offset;
+                let frame_skipped = dit_mask.is_some_and(|m| !m.frame_has_any_active(frame_idx));
+                let dit_frame = if frame_skipped {
+                    Some(vec![false; mw * mh])
+                } else {
+                    dit_mask.map(|m| m.expand_frame_to_measurement(frame_idx, mw, mh))
+                };
+                analyze_measurement_frame(
+                    orig_rgb,
+                    gen_rgb,
+                    mw,
+                    mh,
+                    &cfg,
+                    dit_frame,
+                    safe_roi,
+                    frame_skipped,
+                )
+            })
             .collect();
         for item in analyzed? {
             self.stats.push(item.stats);
@@ -1441,23 +1908,38 @@ fn evaluate_clip_bypass(
 ) -> ClipBypassSummary {
     let changed: Vec<f64> = stats.iter().map(|s| s.changed_fraction).collect();
     let still: Vec<f64> = stats.iter().map(|s| s.still_fraction).collect();
-    let still_half: Vec<f64> = stats.iter().map(|s| s.still_half_mean_de).collect();
-    let global_de: Vec<f64> = stats.iter().map(|s| s.global_lab_shift_de).collect();
-    let global_chroma: Vec<f64> = stats.iter().map(|s| s.global_chroma_shift).collect();
-    let edge_corrs: Vec<f64> = stats.iter().map(|s| s.edge_corr).collect();
-    let src_energies: Vec<f64> = stats.iter().map(|s| s.src_edge_energy).collect();
-    let still_edge_corrs: Vec<f64> = stats.iter().map(|s| s.still_edge_corr).collect();
-    let still_energies: Vec<f64> = stats.iter().map(|s| s.still_edge_energy).collect();
+    let active_stats: Vec<&FrameStats> = stats.iter().filter(|s| !s.skipped_by_dit).collect();
 
     let med_changed = median_f64(&changed);
     let med_still = median_f64(&still);
-    let med_still_half = median_f64(&still_half);
-    let med_global_de = median_f64(&global_de);
-    let med_global_chroma = median_f64(&global_chroma);
-    let med_edge_corr = median_f64(&edge_corrs);
-    let med_src_energy = median_f64(&src_energies);
-    let med_still_edge_corr = median_f64(&still_edge_corrs);
-    let med_still_energy = median_f64(&still_energies);
+    let (
+        med_still_half,
+        med_global_de,
+        med_global_chroma,
+        med_edge_corr,
+        med_src_energy,
+        med_still_edge_corr,
+        med_still_energy,
+    ) = if active_stats.is_empty() {
+        (0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+    } else {
+        let still_half: Vec<f64> = active_stats.iter().map(|s| s.still_half_mean_de).collect();
+        let global_de: Vec<f64> = active_stats.iter().map(|s| s.global_lab_shift_de).collect();
+        let global_chroma: Vec<f64> = active_stats.iter().map(|s| s.global_chroma_shift).collect();
+        let edge_corrs: Vec<f64> = active_stats.iter().map(|s| s.edge_corr).collect();
+        let src_energies: Vec<f64> = active_stats.iter().map(|s| s.src_edge_energy).collect();
+        let still_edge_corrs: Vec<f64> = active_stats.iter().map(|s| s.still_edge_corr).collect();
+        let still_energies: Vec<f64> = active_stats.iter().map(|s| s.still_edge_energy).collect();
+        (
+            median_f64(&still_half),
+            median_f64(&global_de),
+            median_f64(&global_chroma),
+            median_f64(&edge_corrs),
+            median_f64(&src_energies),
+            median_f64(&still_edge_corrs),
+            median_f64(&still_energies),
+        )
+    };
 
     let bypass_reason = if !cfg.auto_bypass {
         None
@@ -1868,6 +2350,20 @@ pub fn composite_video_rgb8_frames(
     gen_dims: (u32, u32),
     cfg: &VideoCompositeConfig,
 ) -> Result<(Option<Vec<Vec<u8>>>, VideoCompositeReport)> {
+    composite_video_rgb8_frames_with_dit_mask(orig_frames, orig_dims, gen_frames, gen_dims, cfg, None)
+}
+
+/// Variant of [`composite_video_rgb8_frames`] accepting an optional 3D latent active spacetime
+/// mask (`M_dit(t, y, x)`, `cr-768`) that strictly guarantees `alpha == 0` outside active regions
+/// and skips Lab/Lanczos work on untouched frames and scanlines.
+pub fn composite_video_rgb8_frames_with_dit_mask(
+    orig_frames: &[&[u8]],
+    orig_dims: (u32, u32),
+    gen_frames: &[&[u8]],
+    gen_dims: (u32, u32),
+    cfg: &VideoCompositeConfig,
+    dit_mask: Option<&DitActiveSpacetimeMask>,
+) -> Result<(Option<Vec<Vec<u8>>>, VideoCompositeReport)> {
     let started = Instant::now();
     if orig_frames.len() != gen_frames.len() {
         return Err(MediaError::Geometry(format!(
@@ -1962,7 +2458,7 @@ pub fn composite_video_rgb8_frames(
     }
 
     // Pass 1: sliding-window measurement analysis in bounded batches.
-    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg);
+    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, *cfg, dit_mask);
     for chunk_start in (0..num_frames).step_by(PASS1_BATCH_FRAMES) {
         let chunk_end = (chunk_start + PASS1_BATCH_FRAMES).min(num_frames);
         let batch: Result<Vec<(Vec<u8>, Vec<u8>)>> = (chunk_start..chunk_end)
@@ -2329,10 +2825,12 @@ enum StreamingCompositorMode {
         unfinished_composited: UnfinishedPath,
         /// Compact `for_keeping()` H3 edit MP4 encoded concurrently alongside the live compositor
         /// (~10 MB for 15 s) so BOTH `Auto` and `On` modes always recover gracefully without raw
-        /// RGB scratch files. Dropped before `unfinished_bypass` so ffmpeg exits before removal.
+        /// RGB scratch files. Omitted (`None`) when `partial_decode` is active because zero-filled
+        /// partial chunks cannot be delivered on bypass (caller runs full-frame fallback decode).
         fallback_writer: Option<Mp4StreamWriter>,
         fallback_error: Option<String>,
         unfinished_bypass: UnfinishedPath,
+        partial_decode: bool,
         compositor_error: Option<String>,
         composited_out_path: PathBuf,
         bypass_out_path: PathBuf,
@@ -2375,6 +2873,19 @@ impl StreamingVideoCompositor {
     pub fn start(
         cfg: StreamingCompositeConfig,
         audio: Option<(&[f32], &[f32])>,
+    ) -> Result<Self> {
+        Self::start_with_dit_mask(cfg, audio, None, false)
+    }
+
+    /// Variant of [`Self::start`] accepting an optional 3D latent active spacetime mask
+    /// (`M_dit(t, y, x)`, `cr-768`) and `partial_decode` flag (when `true`, omits the concurrent
+    /// fallback MP4 writer during overlapped compositing so the caller triggers a clean full-frame
+    /// VAE fallback decode if `Auto` bypasses or a source/writer error occurs).
+    pub fn start_with_dit_mask(
+        cfg: StreamingCompositeConfig,
+        audio: Option<(&[f32], &[f32])>,
+        dit_mask: Option<Arc<DitActiveSpacetimeMask>>,
+        partial_decode: bool,
     ) -> Result<Self> {
         let started = Instant::now();
         validate_local_path_no_nul(&cfg.orig_video_path)?;
@@ -2502,10 +3013,14 @@ impl StreamingVideoCompositor {
             })
             .transpose()?;
 
-        // Start the compact `for_keeping()` fallback MP4 writer first on the calling thread so
-        // BOTH `Auto` and `On` modes always have H3's finished edit to fall back to.
+        // Start the compact `for_keeping()` fallback MP4 writer on the calling thread unless
+        // `partial_decode` is active (zero-filled partial frames are never delivered on bypass).
         let unfinished_bypass = UnfinishedPath::new(cfg.bypass_out_path.clone());
-        let fallback_writer = Mp4StreamWriter::start(bypass_writer_cfg, audio)?;
+        let fallback_writer = if partial_decode {
+            None
+        } else {
+            Some(Mp4StreamWriter::start(bypass_writer_cfg, audio)?)
+        };
 
         let chunk_frames =
             choose_composite_chunk_frames(out_frame_bytes, composite_cfg.max_chunk_bytes);
@@ -2518,8 +3033,13 @@ impl StreamingVideoCompositor {
         let ring_frames = win_radius
             .saturating_add(composite_cfg.color_ema_radius)
             .saturating_add(ingest_step);
+        let fallback_writer_ram = if partial_decode {
+            0
+        } else {
+            mp4_writer_bytes(gen_w as usize, gen_h as usize, gen_chunk_frames)
+        };
         let estimated_host_ram_bytes = (mp4_writer_bytes(out_w as usize, out_h as usize, chunk_frames)
-            .saturating_add(mp4_writer_bytes(gen_w as usize, gen_h as usize, gen_chunk_frames))
+            .saturating_add(fallback_writer_ram)
             .saturating_add(ring_frames.saturating_mul(orig_frame_bytes.saturating_add(gen_frame_bytes)))
             .saturating_add(chunk_frames.saturating_mul(out_frame_bytes))
             .saturating_add(
@@ -2546,6 +3066,7 @@ impl StreamingVideoCompositor {
             let (chunk_tx, chunk_rx) =
                 mpsc::sync_channel::<(Vec<u8>, usize)>(STREAMING_CHANNEL_CAPACITY);
             let worker_cancelled = Arc::clone(&cancelled);
+            let worker_dit_mask = dit_mask.clone();
             let worker = thread::Builder::new()
                 .name("strassen-video-composite".into())
                 .spawn(move || -> Result<WorkerOutcome> {
@@ -2563,6 +3084,7 @@ impl StreamingVideoCompositor {
                         out_frame_bytes,
                         composite_cfg,
                         lanczos_plan,
+                        worker_dit_mask,
                     )
                 })
                 .map_err(|e| {
@@ -2575,6 +3097,10 @@ impl StreamingVideoCompositor {
 
         let (chunk_tx, worker, compositor_error) = match start_compositor() {
             Ok((tx, handle)) => (Some(tx), Some(handle), None),
+            Err(err) if partial_decode => {
+                unfinished_composited.remove_now();
+                return Err(err);
+            }
             Err(err) => {
                 unfinished_composited.remove_now();
                 (None, None, Some(err.to_string()))
@@ -2589,9 +3115,10 @@ impl StreamingVideoCompositor {
                 cancelled,
                 worker,
                 unfinished_composited,
-                fallback_writer: Some(fallback_writer),
+                fallback_writer,
                 fallback_error: None,
                 unfinished_bypass,
+                partial_decode,
                 compositor_error,
                 composited_out_path: cfg.composited_out_path,
                 bypass_out_path: cfg.bypass_out_path,
@@ -2602,6 +3129,32 @@ impl StreamingVideoCompositor {
                 started,
             }),
         })
+    }
+
+    /// Returns `true` when overlapped compositing is actively running (not pre-bypassed and not
+    /// already degraded to fallback-only).
+    #[inline]
+    pub fn will_composite_overlapped(&self) -> bool {
+        matches!(
+            self.mode,
+            Some(StreamingCompositorMode::Overlapped {
+                chunk_tx: Some(_),
+                ..
+            })
+        )
+    }
+
+    /// Returns `true` when overlapped compositing is running in `partial_decode` mode (no
+    /// concurrent fallback MP4 writer; caller handles full-frame fallback on bypass).
+    #[inline]
+    pub fn is_partial_decode_overlapped(&self) -> bool {
+        matches!(
+            self.mode,
+            Some(StreamingCompositorMode::Overlapped {
+                partial_decode: true,
+                ..
+            })
+        )
     }
 
     /// Estimated peak host RAM in bytes for both active `Mp4StreamWriter`s, sliding-window frame
@@ -2646,6 +3199,7 @@ impl StreamingVideoCompositor {
                 fallback_writer,
                 fallback_error,
                 unfinished_bypass,
+                partial_decode,
                 compositor_error,
                 frames_pushed,
                 ..
@@ -2681,7 +3235,7 @@ impl StreamingVideoCompositor {
                     unfinished_composited.remove_now();
                 }
 
-                if fallback_writer.is_none() && chunk_tx.is_none() {
+                if !*partial_decode && fallback_writer.is_none() && chunk_tx.is_none() {
                     let detail = fallback_error
                         .as_deref()
                         .or(compositor_error.as_deref())
@@ -2781,6 +3335,7 @@ impl StreamingVideoCompositor {
                 mut fallback_writer,
                 fallback_error,
                 mut unfinished_bypass,
+                partial_decode,
                 compositor_error,
                 composited_out_path,
                 bypass_out_path,
@@ -2879,6 +3434,17 @@ impl StreamingVideoCompositor {
                 let (mut report, source_error) =
                     fallback_info.expect("finish produces either composited or fallback outcome");
                 unfinished_composited.remove_now();
+                if partial_decode {
+                    drop(fallback_writer.take());
+                    unfinished_bypass.remove_now();
+                    report.elapsed_ms = started.elapsed().as_millis() as u64;
+                    return Ok(StreamingCompositeOutput {
+                        output_path: bypass_out_path,
+                        report,
+                        frames_written: 0,
+                        source_error,
+                    });
+                }
                 let fb = fallback_writer.take().ok_or_else(|| {
                     MediaError::Runtime(format!(
                         "fallback H3 MP4 writer unavailable ({})",
@@ -2967,6 +3533,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
     out_frame_bytes: usize,
     cfg: VideoCompositeConfig,
     lanczos_plan: Option<Lanczos3Plan>,
+    dit_mask: Option<Arc<DitActiveSpacetimeMask>>,
 ) -> Result<WorkerOutcome> {
     let (out_w, out_h) = (out_dims.0 as usize, out_dims.1 as usize);
     let luts = CompositeLuts::new(&geom);
@@ -2982,7 +3549,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
         ring_lab: Option<[f32; 3]>,
     }
 
-    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, cfg);
+    let mut pass1 = Pass1Runner::new(geom.mw, geom.mh, cfg, dit_mask.as_deref());
     let mut pending_native: VecDeque<(Arc<Vec<u8>>, Vec<u8>)> =
         VecDeque::with_capacity(pass1.win_radius + color_ema_radius + ingest_step + 2);
     let mut smoothed_ring_labs: Vec<Option<[f32; 3]>> = Vec::new();
@@ -2990,7 +3557,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
     let mut total_frames = 0usize;
     let mut peak_frame_chunk_bytes = 0usize;
 
-    let emit_ready = |pass1: &mut Pass1Runner,
+    let emit_ready = |pass1: &mut Pass1Runner<'_>,
                       pending: &mut VecDeque<(Arc<Vec<u8>>, Vec<u8>)>,
                       smoothed_ring_labs: &mut Vec<Option<[f32; 3]>>,
                       next_emit: &mut usize,
@@ -3093,9 +3660,12 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                 sub_pairs.push((orig_arc, gen_frame));
             }
 
+            let sub_base_tick = chunk_start_tick + sub_start;
             let meas_pairs: Result<Vec<(Vec<u8>, Vec<u8>)>> = sub_pairs
                 .par_iter()
-                .map(|(orig_arc, gen_frame)| {
+                .enumerate()
+                .map(|(offset, (orig_arc, gen_frame))| {
+                    let tick = sub_base_tick + offset;
                     let om = downsample_rgb8_to_measurement(
                         orig_arc,
                         geom.src_w,
@@ -3104,14 +3674,21 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                         geom.mw,
                         geom.mh,
                     )?;
-                    let gm = downsample_rgb8_to_measurement(
-                        gen_frame,
-                        geom.gen_w,
-                        geom.gen_h,
-                        None,
-                        geom.mw,
-                        geom.mh,
-                    )?;
+                    let gm = if dit_mask
+                        .as_deref()
+                        .is_some_and(|m| !m.frame_has_any_active(tick))
+                    {
+                        vec![0u8; geom.mw * geom.mh * 3]
+                    } else {
+                        downsample_rgb8_to_measurement(
+                            gen_frame,
+                            geom.gen_w,
+                            geom.gen_h,
+                            None,
+                            geom.mw,
+                            geom.mh,
+                        )?
+                    };
                     Ok((om, gm))
                 })
                 .collect();
@@ -4246,7 +4823,7 @@ mod tests {
                     orig_chw[c * hw + i] = oy;
                 }
             }
-            let grade = fit_robust_rgb_grade(&orig_chw, &gen_chw, &inliers, hw);
+            let grade = fit_robust_rgb_grade(&orig_chw, &gen_chw, &inliers, hw, hw);
             let g = grade.gain[0];
             if let Some(pg) = prev_gain {
                 max_step = max_step.max((g - pg).abs());
@@ -4380,7 +4957,7 @@ mod tests {
         );
         // 3. Stationary dropout site at frame t=3 (bridged by t=1,2 and t=4,5 on stable source)
         //    is covered by core (`alpha = 255`) in Pass 1 even when t=3 missed detection!
-        let mut p1 = Pass1Runner::new(w, h, cfg);
+        let mut p1 = Pass1Runner::new(w, h, cfg, None);
         p1.push_measurement_batch(
             orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
         )
@@ -4426,7 +5003,7 @@ mod tests {
             }
         }
         let cfg = VideoCompositeConfig::forced();
-        let mut p1 = Pass1Runner::new(w, h, cfg);
+        let mut p1 = Pass1Runner::new(w, h, cfg, None);
         p1.push_measurement_batch(vec![(orig.clone(), gen_halo)]).unwrap();
         let res = p1.finish();
         if let Some([dl, da, db]) = res.ring_labs[0] {
@@ -4915,6 +5492,7 @@ mod tests {
                     orig_frame_bytes,
                     cfg,
                     lanczos_plan,
+                    None,
                 )
             });
             for chunk in aligned_gen_frames.chunks(5) {
@@ -5527,5 +6105,364 @@ mod tests {
                 assert!(probe.has_audio, "mid-write fail {label} fallback MP4 must preserve audio");
             }
         }
+    }
+
+    #[test]
+    fn dit_active_spacetime_mask_forces_zero_alpha_outside_roi_and_preserves_inside() {
+        let (w, h) = (128usize, 64usize);
+        let num_frames = 5usize;
+        let orig_owned: Vec<Vec<u8>> = (0..num_frames)
+            .map(|t| make_textured_scene_frame(w, h, t))
+            .collect();
+        // Paint BOTH a true edit on the right half (x in 72..108) AND spurious grain/flicker on
+        // the far left (x in 4..28) which lies strictly outside M_dit(t, y, x).
+        let mut gen_owned: Vec<Vec<u8>> = Vec::with_capacity(num_frames);
+        for orig in &orig_owned {
+            let mut g = orig.clone();
+            for y in 16..48 {
+                for x in 72..108 {
+                    let p = (y * w + x) * 3;
+                    g[p] = 235;
+                    g[p + 1] = 45;
+                    g[p + 2] = 40;
+                }
+                for x in 4..28 {
+                    let p = (y * w + x) * 3;
+                    g[p] = g[p].saturating_add(55);
+                    g[p + 1] = g[p + 1].saturating_sub(45);
+                }
+            }
+            gen_owned.push(g);
+        }
+
+        // Coarse grid 2×4 (32×32 px per cell): ONLY right columns gx in {2, 3} are active!
+        let (f_lat, gh, gw) = (2usize, 2usize, 4usize);
+        let mut latent_active = vec![false; f_lat * gh * gw];
+        for fl in 0..f_lat {
+            for gy in 0..gh {
+                for gx in 2..gw {
+                    latent_active[(fl * gh + gy) * gw + gx] = true;
+                }
+            }
+        }
+        let ranges = vec![0..1, 1..5];
+        let dit_mask =
+            DitActiveSpacetimeMask::from_latent_grid(&latent_active, f_lat, gh, gw, &ranges, num_frames)
+                .unwrap();
+
+        let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
+        let (out_opt, rep) = composite_video_rgb8_frames_with_dit_mask(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &VideoCompositeConfig::auto(),
+            Some(&dit_mask),
+        )
+        .unwrap();
+        assert!(!rep.bypassed);
+        let out_frames = out_opt.expect("composited frames");
+
+        for f in 0..num_frames {
+            // Far left spurious flicker region (x in 4..28, strictly outside M_dit) MUST be
+            // 100% bit-exact to untouched native source (alpha == 0 guaranteed)!
+            for y in 16..48 {
+                for x in 4..28 {
+                    let p = (y * w + x) * 3;
+                    assert_eq!(
+                        &out_frames[f][p..p + 3],
+                        &orig_owned[f][p..p + 3],
+                        "frame {f} ({x},{y}) outside M_dit must stay bit-exact to native source"
+                    );
+                }
+            }
+            // Right-half edited center (x=90, y=32, inside M_dit) must carry the crimson edit!
+            let p_ed = (32 * w + 90) * 3;
+            assert!(
+                out_frames[f][p_ed] > 200 && out_frames[f][p_ed + 1] < 80,
+                "frame {f} inside M_dit must preserve edited pixels, got {:?}",
+                &out_frames[f][p_ed..p_ed + 3]
+            );
+        }
+    }
+
+    #[test]
+    fn dit_active_spacetime_mask_handles_skipped_frames_and_roi_zero_fill() {
+        let (w, h) = (192usize, 128usize);
+        let num_frames = 6usize;
+        let orig_owned: Vec<Vec<u8>> = (0..num_frames)
+            .map(|t| make_textured_scene_frame(w, h, t))
+            .collect();
+        // Latent grid: 2 latent frames × 8 × 12 (16×16 px per cell).
+        // Latent 0 (frames 0..2): 100% untouched (temporal chunk skipped -> all-zero gen frames!).
+        // Latent 1 (frames 2..6): localized edit at gx in 7..9, gy in 3..5; spatial ROI decoded at
+        // gx in 4..12, gy in 0..8 (left columns gx in 0..4 are all-zero outside ROI!).
+        let (f_lat, gh, gw) = (2usize, 8usize, 12usize);
+        let mut latent_active = vec![false; f_lat * gh * gw];
+        for gy in 3..5 {
+            for gx in 7..9 {
+                latent_active[(gh + gy) * gw + gx] = true;
+            }
+        }
+        let dit_mask = DitActiveSpacetimeMask::from_latent_grid(
+            &latent_active,
+            f_lat,
+            gh,
+            gw,
+            &[0..2, 2..6],
+            num_frames,
+        )
+        .unwrap()
+        .with_decoded_roi(Some([0, 8, 4, 12]))
+        .unwrap();
+
+        let mut gen_owned = Vec::with_capacity(num_frames);
+        for (f, orig) in orig_owned.iter().enumerate() {
+            if f < 2 {
+                // Skipped temporal chunk: all-zero placeholder frame.
+                gen_owned.push(vec![0u8; w * h * 3]);
+            } else {
+                let mut g = vec![0u8; w * h * 3];
+                for y in 0..h {
+                    for x in 64..w {
+                        let p = (y * w + x) * 3;
+                        // Simulate mild VAE darkening (-6 RGB) inside decoded ROI + crimson edit.
+                        g[p] = orig[p].saturating_sub(6);
+                        g[p + 1] = orig[p + 1].saturating_sub(6);
+                        g[p + 2] = orig[p + 2].saturating_sub(6);
+                    }
+                }
+                for y in 48..80 {
+                    for x in 112..144 {
+                        let p = (y * w + x) * 3;
+                        g[p] = 230;
+                        g[p + 1] = 40;
+                        g[p + 2] = 35;
+                    }
+                }
+                gen_owned.push(g);
+            }
+        }
+
+        let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
+        let (out_opt, rep) = composite_video_rgb8_frames_with_dit_mask(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &VideoCompositeConfig::auto(),
+            Some(&dit_mask),
+        )
+        .unwrap();
+        assert!(!rep.bypassed, "ROI/chunk-skip composite must not bypass: {rep:?}");
+        let out_frames = out_opt.unwrap();
+
+        // Skipped frames 0..2 must be 100% bit-exact untouched native source!
+        for f in 0..2 {
+            assert_eq!(out_frames[f], orig_owned[f], "skipped frame {f} must stay bit-exact");
+        }
+        // Active frames 2..6: left side outside ROI (x in 0..64) must stay 100% bit-exact source,
+        // and edited center (x=128, y=64) must carry the crimson edit!
+        for f in 2..num_frames {
+            for y in 0..h {
+                for x in 0..64 {
+                    let p = (y * w + x) * 3;
+                    assert_eq!(&out_frames[f][p..p + 3], &orig_owned[f][p..p + 3]);
+                }
+            }
+            let p_ed = (64 * w + 128) * 3;
+            assert!(
+                out_frames[f][p_ed] > 200 && out_frames[f][p_ed + 1] < 80,
+                "active frame {f} must preserve crimson edit inside ROI, got {:?}",
+                &out_frames[f][p_ed..p_ed + 3]
+            );
+        }
+    }
+
+    #[test]
+    fn dit_roi_over_60pct_edited_stays_active_and_recovers_background_grade() {
+        // Bottom-right localized edit occupying 62.2% of `decoded_roi` (~66% of inset `safe_roi`)
+        // with genuine VAE contrast/darkening drift on the decoded background halo.
+        // Without background-halo-only (`in_roi && !dit_active`) grade & `still_half_mean_de`,
+        // edited pixels hijack median/inliers and push `still_half_mean_de` > 10 into Auto bypass!
+        let (w, h) = (256usize, 192usize);
+        let num_frames = 4usize;
+        let orig_owned: Vec<Vec<u8>> = (0..num_frames)
+            .map(|t| make_textured_scene_frame(w, h, t))
+            .collect();
+
+        // 12×16 coarse grid (16×16 px per cell).
+        // `decoded_roi` = [3..12, 6..16] (9×10 = 90 cells = 46.9% of frame).
+        // `dit_active`  = [5..12, 8..16] (7×8 = 56 cells = 62.2% of decoded_roi, 29.2% of frame).
+        let (f_lat, gh, gw) = (1usize, 12usize, 16usize);
+        let mut latent_active = vec![false; f_lat * gh * gw];
+        for gy in 5..12 {
+            for gx in 8..16 {
+                latent_active[gy * gw + gx] = true;
+            }
+        }
+        let dit_mask = DitActiveSpacetimeMask::from_latent_grid(
+            &latent_active,
+            f_lat,
+            gh,
+            gw,
+            &[0..num_frames],
+            num_frames,
+        )
+        .unwrap()
+        .with_decoded_roi(Some([3, 12, 6, 16]))
+        .unwrap();
+
+        let mut gen_owned = Vec::with_capacity(num_frames);
+        for orig in &orig_owned {
+            let mut g = vec![0u8; w * h * 3];
+            // Decoded ROI pixels: y in 48..192, x in 96..256.
+            for y in 48..h {
+                for x in 96..w {
+                    let p = (y * w + x) * 3;
+                    if y >= 80 && x >= 128 {
+                        // Strongly edited subject (>60% of decoded ROI, ΔE >> 50).
+                        g[p] = 235;
+                        g[p + 1] = 30;
+                        g[p + 2] = 190;
+                    } else {
+                        // Decoded background halo with realistic VAE darkening (`gain=0.86, bias=-6`).
+                        for c in 0..3 {
+                            g[p + c] =
+                                ((f32::from(orig[p + c]) * 0.86 - 6.0).clamp(0.0, 255.0)) as u8;
+                        }
+                    }
+                }
+            }
+            gen_owned.push(g);
+        }
+
+        let cfg = VideoCompositeConfig::auto();
+        let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
+        let (out_opt, rep) = composite_video_rgb8_frames_with_dit_mask(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &cfg,
+            Some(&dit_mask),
+        )
+        .unwrap();
+        assert!(
+            !rep.bypassed,
+            ">60%-edited decoded ROI must NOT false-bypass Auto compositing: {rep:?}"
+        );
+        assert!(
+            rep.median_still_half_residual_de < 4.0,
+            "still_half_mean_de must stay low on decoded background halo, got {:.2}",
+            rep.median_still_half_residual_de
+        );
+
+        // Verify fitted affine grade cleanly recovers inverse of 0.86 darkening on the halo
+        // rather than getting skewed by the magenta edited subject.
+        let mut p1 = Pass1Runner::new(w, h, cfg, Some(&dit_mask));
+        p1.push_measurement_batch(
+            orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
+        )
+        .unwrap();
+        let p1_res = p1.finish();
+        for c in 0..3 {
+            let g = p1_res.grades[1].gain[c];
+            assert!(
+                (1.08..=1.28).contains(&g),
+                "channel {c} grade gain should recover inverse ~1.16 of 0.86 darkening, got {g:.3}"
+            );
+        }
+
+        let out_frames = out_opt.unwrap();
+        // Outside ROI (top-left) stays 100% bit-exact to untouched source.
+        for y in 0..48 {
+            for x in 0..96 {
+                let p = (y * w + x) * 3;
+                assert_eq!(&out_frames[1][p..p + 3], &orig_owned[1][p..p + 3]);
+            }
+        }
+        // Inside edited subject center carries the magenta edit (not cancelled out by bad grade!).
+        let p_ed = (136 * w + 192) * 3;
+        assert!(
+            out_frames[1][p_ed] > 200 && out_frames[1][p_ed + 1] < 80 && out_frames[1][p_ed + 2] > 160,
+            "edited subject center corrupted: {:?}",
+            &out_frames[1][p_ed..p_ed + 3]
+        );
+    }
+
+    #[test]
+    fn safe_decoded_roi_rounds_inward_and_narrow_roi_never_reads_zero_fill() {
+        // Non-divisible ratio (48×84 grid mapped to 219×384 measurement grid).
+        let (gh, gw) = (48usize, 84usize);
+        let mask = DitActiveSpacetimeMask::from_latent_grid(
+            &vec![true; gh * gw],
+            1,
+            gh,
+            gw,
+            &[0..2],
+            2,
+        )
+        .unwrap()
+        .with_decoded_roi(Some([10, 38, 20, 60]))
+        .unwrap();
+        let safe = mask.safe_decoded_roi_in_measurement(384, 219);
+        assert_eq!(
+            safe,
+            MeasurementDecodedRoi::Cropped([
+                (10 * 219usize).div_ceil(48) + 2,
+                (38 * 219usize) / 48 - 2,
+                (20 * 384usize).div_ceil(84) + 2,
+                (60 * 384usize) / 84 - 2,
+            ]),
+            "safe ROI must round strictly inward + inset 2 px on interior crop edges"
+        );
+
+        // Narrow ROI collapsing under EDGE_GUARD MUST remain `Cropped` (empty), NEVER `FullFrame`!
+        let narrow = DitActiveSpacetimeMask::from_latent_grid(
+            &vec![true; gh * gw],
+            1,
+            gh,
+            gw,
+            &[0..2],
+            2,
+        )
+        .unwrap()
+        .with_decoded_roi(Some([10, 11, 20, 21]))
+        .unwrap();
+        let narrow_safe = narrow.safe_decoded_roi_in_measurement(64, 36);
+        match narrow_safe {
+            MeasurementDecodedRoi::Cropped([y0, y1, x0, x1]) => {
+                assert!(y0 == y1 || x0 == x1, "narrow ROI expected empty interior, got {narrow_safe:?}");
+            }
+            MeasurementDecodedRoi::FullFrame => {
+                panic!("narrow cropped ROI must NEVER fall back to FullFrame");
+            }
+        }
+
+        // End-to-end check: all-zero outside pixels with a collapsed narrow ROI must neither panic
+        // nor trigger a false relight/framing bypass from reading zero-filled undecoded pixels.
+        let (w, h) = (64usize, 36usize);
+        let orig = vec![
+            make_textured_scene_frame(w, h, 0),
+            make_textured_scene_frame(w, h, 1),
+        ];
+        let gen_zeros = vec![vec![0u8; w * h * 3]; 2];
+        let orig_refs: Vec<&[u8]> = orig.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_zeros.iter().map(Vec::as_slice).collect();
+        let (out_opt, rep) = composite_video_rgb8_frames_with_dit_mask(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &VideoCompositeConfig::auto(),
+            Some(&narrow),
+        )
+        .unwrap();
+        assert!(!rep.bypassed, "narrow ROI with zero-fill outside must not false-bypass: {rep:?}");
+        assert_eq!(out_opt.unwrap(), orig, "collapsed narrow ROI must preserve native source bit-exact");
     }
 }

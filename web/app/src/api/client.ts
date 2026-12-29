@@ -20,6 +20,11 @@ import type {
   Code,
   Copied,
   Copies,
+  DirectorCleared,
+  DirectorSend,
+  DirectorSendReply,
+  DirectorStopped,
+  DirectorThread,
   Draft,
   Drafts,
   Ended,
@@ -39,6 +44,7 @@ import type {
   InstalledPackages,
   JsonValue,
   Keepalive,
+  Leftovers,
   Machine,
   MachineList,
   MachineUpdate,
@@ -93,6 +99,8 @@ import type {
   VaultEvent,
   WorkNow,
   WorkSay,
+  Deleted,
+  Restored,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -408,12 +416,14 @@ export class Client {
     throw failure
   }
 
-  private write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
+  write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     const text = JSON.stringify(body)
     const asked = keyOf(method, path, text, key, options?.action)
     if (asked) headers["Idempotency-Key"] = asked
-    return this.json(path, { method, headers, body: text }, options)
+    return this.send(path, { method, headers, body: text }, options).then((res) =>
+      res.status === 204 ? (undefined as T) : (res.json() as Promise<T>),
+    )
   }
 
   status(): Promise<CalciferStatus> {
@@ -424,8 +434,10 @@ export class Client {
     return this.json("/v1/settings", { signal })
   }
 
-  changeSettings(settings: Settings): Promise<Settings> {
-    return this.write("PUT", "/v1/settings", settings)
+  /** Changes one of this computer's settings and answers all: the others stay as they are, whatever this page read before. */
+  async changeSetting(key: string, value: string): Promise<Settings> {
+    await this.write("PATCH", "/v1/settings", { key, value })
+    return this.settings()
   }
 
   /** How the page looks everywhere (cl-1097); none: never set here. */
@@ -691,14 +703,14 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -727,6 +739,26 @@ export class Client {
     return this.write("PATCH", `${project(id)}/assets/${encodeURIComponent(name)}/messages/${take}`, change, undefined, write)
   }
 
+  /** Reads the focused video node's Qwen-4 Director Chat thread (cl-1846). */
+  directorThread(id: string, name: string): Promise<DirectorThread> {
+    return this.json(`${project(id)}/assets/${encodeURIComponent(name)}/director`)
+  }
+
+  /** Sends one user message to the focused video node's Qwen-4 Director Chat (cl-1846). */
+  sendDirectorMessage(id: string, name: string, body: DirectorSend, write: Write = {}): Promise<DirectorSendReply> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director`, body, undefined, write)
+  }
+
+  /** Stops any active Qwen-4 Director Chat turn on the focused video node (cl-1846). */
+  stopDirector(id: string, name: string, write: Write = {}): Promise<DirectorStopped> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/stop`, {}, undefined, write)
+  }
+
+  /** Clears the focused video node's Director Chat thread (cl-1846). */
+  clearDirectorThread(id: string, name: string, write: Write = {}): Promise<DirectorCleared> {
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/director`, undefined, undefined, write)
+  }
+
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */
   setMachines(id: string, machines: string[]): Promise<ProjectMachines> {
     return this.write("PUT", `${project(id)}/machines`, { machines })
@@ -745,6 +777,11 @@ export class Client {
   /** The project called `name`: its folder renamed where it is (cl-1097). */
   renameProject(id: string, name: string): Promise<ProjectMoved> {
     return this.write("PUT", `${project(id)}/name`, { name })
+  }
+
+  /** Files its renders made and nothing in it uses any more (cl-1841). */
+  leftovers(id: string, signal?: AbortSignal): Promise<Leftovers> {
+    return this.json(`${project(id)}/leftovers`, { signal })
   }
 
   /** Its folder moved to the trash (cl-1097). */
@@ -785,6 +822,16 @@ export class Client {
   /** One take or version off its box. Its number is kept, and its file until `reclaim`. */
   discardVersion(id: string, name: string, number: number, write: Write = {}): Promise<VersionMoved> {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}`, {}, undefined, write)
+  }
+
+  /** Plays `film` for its timeline shot from now on until the shot changes or gets a newer film (cl-1845). */
+  chooseShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
+  }
+
+  /** Discards one timeline shot film (undoable via project history, cl-1845). */
+  discardShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
   }
 
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */
@@ -846,9 +893,11 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/crop`, body, undefined, write)
   }
 
-  /** The project's history, newest first. */
-  history(id: string, limit: number): Promise<History> {
-    return this.json(`${project(id)}/history?limit=${limit}`)
+  /** The project's history, newest first (optionally filtered to a scope: `"canvas"` or `"node:<box_id>"`). */
+  history(id: string, limit: number, scope?: string): Promise<History> {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (scope) query.set("scope", scope)
+    return this.json(`${project(id)}/history?${query}`)
   }
 
   /** An entry taken back: by its id, or the edit this page called it. */
@@ -859,6 +908,20 @@ export class Client {
   /** What undo took back, done again. */
   redo(id: string, target: HistoryStep, write: Write = {}): Promise<HistoryStepped> {
     return this.write("POST", `${project(id)}/history/redo`, target, undefined, write)
+  }
+
+  /** What was deleted and can still come back, newest first. */
+  deleted(id: string): Promise<Deleted> {
+    return this.json(`${project(id)}/deleted`)
+  }
+
+  restoreDeleted(id: string, item: string, write: Write = {}): Promise<Restored> {
+    return this.write("POST", `${project(id)}/deleted/${encodeURIComponent(item)}`, {}, undefined, write)
+  }
+
+  /** One of them gone for good now, if it's still as it was listed. */
+  async forgetDeleted(id: string, item: string): Promise<void> {
+    await this.send(`${project(id)}/deleted/${encodeURIComponent(item)}`, { method: "DELETE" })
   }
 
   /** What can be dropped on a canvas: installed tools only (`cozy/edit`, local code, built-in Strassen/LLM packages, and installed `.wasm` packages). */
@@ -901,6 +964,11 @@ export class Client {
   /** Asset `name`'s renders that wait for room for their prompt's rewriter go with the prompt as it was written (cl-1762). */
   async asWritten(id: string, name: string, once?: AbortSignal): Promise<void> {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
+  }
+
+  /** Asset `name`'s renders that wait for a person's word may download to this computer; with `budget`, the models there may take that much. */
+  async agreeToDownloads(id: string, name: string, budget?: number, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/downloads`, { method: "POST", body: JSON.stringify({ budget_bytes: budget }), headers: { "Content-Type": "application/json" } }, { once })
   }
 
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */
@@ -1109,6 +1177,11 @@ export class Client {
 
   model(name: string, signal?: AbortSignal): Promise<ModelDetail> {
     return this.json(model(name), { signal })
+  }
+
+  /** What a box shows of a model: its triggers, strength, tags and family, as this computer keeps them; without its releases. */
+  keptModel(name: string, signal?: AbortSignal): Promise<ModelDetail> {
+    return this.json(`${model(name)}?kept=true`, { signal })
   }
 
   /** The families a model's weights can verify as, for its owner to pick from. */

@@ -1,21 +1,6 @@
 import type { ToolField } from "../api/calcifer"
 import { fieldWords, optionWord } from "./controls"
 
-type MaybeInferableField = ToolField & { readonly inferable?: boolean }
-
-/**
- * Known hidden-inferable invocation parameters across built-in tools (`cl-1844`).
- * Used alongside `ToolField.inferable` when Calcifer omits `inferable: false` on the wire
- * or runs an older schema without `ToolField.inferable`.
- */
-export const KNOWN_INFERABLE_HIDDEN_FIELDS: ReadonlySet<string> = new Set([
-  "duration_s",
-  "generate_audio",
-  "hear_source_audio",
-  "carried_frames",
-  "edit",
-])
-
 /** Compact read-only chip representing one inferred or manually overridden hidden parameter. */
 export interface InferredParamChip {
   readonly key: string
@@ -102,10 +87,36 @@ function compareParamKeys(a: string, b: string): number {
 
 /** Whether `field` is hidden from Focus parameter controls and eligible for Qwen-4 auto inference. */
 export function isHiddenInferableField(field: ToolField): boolean {
-  if (!field.hidden) return false
-  const inferable = (field as MaybeInferableField).inferable
-  if (typeof inferable === "boolean") return inferable
-  return KNOWN_INFERABLE_HIDDEN_FIELDS.has(field.field)
+  return Boolean(field.hidden && field.inferable)
+}
+
+const LENGTH = /^duration(_s)?$/
+
+/** What the box, else its tool, has for a hidden field that Qwen4 chooses otherwise; undefined for a field it doesn't have. */
+function unwritten(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, name: string): unknown {
+  const field = fields.find((field) => field.field === name)
+  return field && isHiddenInferableField(field) ? (values[name] ?? field.default) : undefined
+}
+
+/** What a prompt sent as it's written is made with, as nobody reads a length or a sound out of it: "5 s long, with sound" (cl-1844). Empty where
+ *  the tool hides nothing. */
+export function madeAsWritten(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>): string {
+  const of = (name: string) => unwritten(fields, values, name)
+  // Shots on a timeline have lengths of their own.
+  const [length, kind, sound, source] = [values.video_timeline ? undefined : of("duration_s") ?? of("duration"), of("edit"), of("generate_audio"), of("hear_source_audio")]
+  return [
+    typeof kind === "string" ? formatEditMode(kind) : "",
+    typeof length === "number" ? `${formatNumber(length)} s long` : "",
+    typeof sound !== "boolean" ? "" : sound ? "with sound" : source ? "with the source's sound" : "without sound",
+  ].filter(Boolean).join(", ")
+}
+
+/** The length in seconds that the box's time is reckoned for while Qwen4 hasn't chosen one; undefined once it has, or somebody else did. */
+export function lengthNotChosen(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, chosen: unknown): number | undefined {
+  const name = fields.find((field) => LENGTH.test(field.field) && isHiddenInferableField(field))?.field
+  if (!name || values.video_timeline || typeof values[name] === "number" || (isPlainObject(chosen) && typeof chosen[name] === "number")) return undefined
+  const length = unwritten(fields, values, name)
+  return typeof length === "number" ? length : undefined
 }
 
 /**
@@ -154,8 +165,9 @@ export function collectHiddenInferableOverrides(
   fields: readonly ToolField[],
   values: Readonly<Record<string, unknown>>,
 ): InferredParamChip[] {
+  // A length that was set counts where nobody chooses one, too: an edit is as long as its clip otherwise.
   const hiddenInferable = fields
-    .filter(isHiddenInferableField)
+    .filter((field) => isHiddenInferableField(field) || (field.hidden && LENGTH.test(field.field)))
     .sort((a, b) => compareParamKeys(a.field, b.field))
   const overrides: InferredParamChip[] = []
   for (const field of hiddenInferable) {

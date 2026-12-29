@@ -2893,6 +2893,58 @@ mod tests {
     }
 
     #[test]
+    fn a_lora_replaces_only_the_weights_it_changes_and_leaves_the_model_as_it_was() {
+        let fmt = LoraFormat::StandardLora;
+        let lora = |name: &str, layers: &[(&str, f32)]| {
+            let layers = layers.iter().map(|&(layer, by)| {
+                LoraLayerDelta::new(layer, 4, 4, 1, 1.0, vec![1.0, 0.0, 0.0, 0.0], vec![by, 0.0, 0.0, 0.0], None, fmt).unwrap()
+            });
+            Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(name, fmt, 1.0, layers.collect())))
+        };
+        let none = Arc::new(LoraSet::empty());
+        let (a, b) = (lora("a", &[("first", 5.0)]), lora("b", &[("first", 0.3), ("second", 7.0)]));
+        let words = lora("words", &[("words", 0.7), ("first", 2.0)]);
+        let store = || {
+            let store = CheckpointWeightStore::new();
+            for (layer, by) in [("first", 1.0), ("second", 0.1), ("third", 3.0)] {
+                let eye: Vec<f32> = (0..16).map(|i| if i % 5 == 0 { by } else { 0.0 }).collect();
+                store.insert_f32("model", format!("{layer}.weight"), [4, 4], &eye).unwrap();
+            }
+            store.insert_f32("text_encoder", "words.weight", [4, 4], &[0.5; 16]).unwrap();
+            Arc::new(store)
+        };
+        let mut harness = LocalRunHarness::new();
+        let open = |env: &InvocationEnv<'_>| HostAuthorSession::open_inner(env, store(), false).unwrap();
+        let run = |host: &mut HostAuthorSession, env: &mut InvocationEnv<'_>| -> Vec<u32> {
+            let out = host.run_request(env, 1, |req| {
+                Box::pin(async move {
+                    let x = req.import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?).await?;
+                    // As a prompt is encoded: kept for the next run.
+                    let words = req.reusable().compute(&x, |ops, v| ops.slot("text_encoder")?.linear("words", v, 4)).await?;
+                    let y = req
+                        .compute(&words, |ops, v| {
+                            let first = ops.linear("first", v, 4)?;
+                            let second = ops.linear("second", first, 4)?;
+                            ops.linear("third", second, 4)
+                        })
+                        .await?;
+                    req.readback(&y).await
+                })
+            });
+            out.unwrap().to_f32().unwrap().into_iter().map(f32::to_bits).collect()
+        };
+        let mut shared = open(&harness.env());
+        // What each of them changes, or changed, leaves. The last three change the text encoder, and back.
+        for (loras, gone) in [(&a, 0), (&none, 1), (&b, 2), (&a, 2), (&none, 1), (&words, 2), (&none, 2), (&words, 2)] {
+            let mut env = harness.env().with_loras(Arc::clone(loras));
+            let got = run(&mut shared, &mut env);
+            let left = shared.last_weight_invalidation();
+            assert_eq!(left.evicted_pinned_weights, gone);
+            assert_eq!(got, run(&mut open(&env), &mut env), "as in a session that held nothing before");
+        }
+    }
+
+    #[test]
     fn host_author_session_auto_mounts_registered_llm_arch_and_encodes_on_device() {
         use crate::llm_arch::register_global_llm_arch;
         use crate::native_llm::{
@@ -3361,8 +3413,11 @@ mod tests {
         let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
         let mut host = HostAuthorSession::open_cpu(strassen::Engine::cpu(strassen::SmArch::Sm89), Arc::clone(&store)).unwrap();
 
-        // A video, its upscale and the next video, as one loaded model serves them.
-        host.mount_plan(&with(None), &plan).unwrap();
+        // A video with a LoRA, its upscale without one and the next video, as one loaded model serves them. The LoRA is a view over the model.
+        let view = Arc::new(tensorfs::store::Checkpoint::clone(&small_checkpoint(&tfs, true, "part", "cozy.test/1", &[("a", Dtype::F32, &[1.0]), ("lora", Dtype::F32, &[5.0])])).over(&model.id().sha256));
+        let mut video = with(None);
+        video.insert_checkpoint("model", view, None);
+        host.mount_plan(&video, &plan).unwrap();
         let loaded = store.slot_revisions()["model"];
         assert!(store.resolve("upscaler", "a").is_err());
         host.mount_plan(&with(Some(&first)), &plan).unwrap();

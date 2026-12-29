@@ -51,6 +51,10 @@ pub(super) fn current(_: &Path, _: &ServiceSpec) -> bool {
     false
 }
 
+pub(super) fn ended(_: &ServiceSpec) -> Option<String> {
+    None
+}
+
 pub(super) fn start(dir: &Path, spec: &ServiceSpec) -> Result<Option<Detached>> {
     if running(dir, &spec.name)?.is_some() {
         return Ok(None);

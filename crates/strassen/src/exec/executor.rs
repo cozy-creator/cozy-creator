@@ -1731,6 +1731,15 @@ pub(crate) fn planned_tensors(graph: &OpGraph, inputs: &BTreeMap<ValId, ExecInpu
     bound.collect()
 }
 
+/// Those that a step reads where they lie, so that they can't leave the card.
+pub(crate) fn read_where_they_lie(inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u64> {
+    let direct = inputs.values().filter_map(|input| match input {
+        ExecInput::DeviceDirect(handle) => Some(handle.id()),
+        _ => None,
+    });
+    direct.collect()
+}
+
 pub(crate) fn surviving_bytes(graph: &OpGraph, bindings: &BTreeMap<ValId, ExecOutputBinding>) -> u64 {
     let on_device = |(id, binding): (&ValId, &ExecOutputBinding)| {
         matches!(binding, ExecOutputBinding::Device).then_some(*id)

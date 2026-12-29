@@ -1232,29 +1232,6 @@ impl AttentionPolicy {
     }
 }
 
-/// Scale-grid update policy for native CUDA quantized-lane LoRA/LoKr baking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum QuantBakeGrid {
-    /// Recompute exact per-row (`fp8.rowwise`/`int8.convrot`) or per-16-block (`nvfp4`) scales.
-    #[default]
-    Refit,
-    /// Keep existing row scales (`fp8.rowwise`/`int8.convrot`) or grow `nvfp4` block scales only
-    /// where baked values exceed `E2M1_OUTGROWN = 7/6` of the block's max.
-    Keep,
-}
-
-impl QuantBakeGrid {
-    #[inline]
-    pub const fn to_abi(self) -> i32 {
-        match self {
-            Self::Refit => 0,
-            Self::Keep => 1,
-        }
-    }
-}
-
 /// Recognized LoRA / adapter checkpoint format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

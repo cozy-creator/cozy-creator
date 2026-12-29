@@ -45,6 +45,9 @@ pub(crate) async fn search(ctx: &Context, args: Ls, role: &str) -> Result<ExitCo
         include_expert: args.expert,
     };
     let view = read(ctx, &ask).await?;
+    if view.kept {
+        output::warn("the Hub isn't answering: these are the models this computer has seen. There may be newer versions, and others.");
+    }
 
     let browser = super::live::Catalog::new(ask.clone(), view, super::live::local_inventory(ctx).await);
     if ctx.json {

@@ -563,9 +563,14 @@ enum Stitched {
     Last(LastFrames),
 }
 
+enum StitchWork {
+    Tiles(HostTensor),
+    SkipWindow,
+}
+
 /// Makes frames of tiles on a thread of its own. One row of tiles may wait for it and one window's frames for the caller.
 struct Stitching {
-    tiles: Option<SyncSender<HostTensor>>,
+    tiles: Option<SyncSender<StitchWork>>,
     made: Option<Receiver<AuthorResult<Stitched>>>,
     worker: Option<JoinHandle<()>>,
     out: SliceStitchOutput,
@@ -584,18 +589,23 @@ impl Drop for Stitching {
 impl Stitching {
     fn start(plan: &TiledVaePlan, grid: &TileGridPlan, mut frames: FramesOfBands, world_size: usize) -> Self {
         let batch = TiledVaePlan::balanced_tile_batch(grid.num_tiles(), plan.tile_batch_size).max(1);
-        let (tiles, waiting) = std::sync::mpsc::sync_channel::<HostTensor>(grid.num_cols().div_ceil(batch));
+        let (tiles, waiting) = std::sync::mpsc::sync_channel::<StitchWork>(grid.num_cols().div_ceil(batch));
         let (done, made) = std::sync::mpsc::sync_channel(1);
         let mut rows = TileRows::new(grid.clone(), plan.blend_mode, 1);
         let worker = std::thread::spawn(move || {
-            while let Ok(tiles) = waiting.recv() {
+            while let Ok(work) = waiting.recv() {
                 let mut whole = Vec::new();
-                let stitched = with_bounded_media_pool(world_size, || {
-                    rows.push(&tiles, |band| {
-                        whole.extend(frames.push(band)?);
-                        Ok(())
-                    })
-                });
+                let stitched = match work {
+                    StitchWork::Tiles(tiles) => with_bounded_media_pool(world_size, || {
+                        rows.push(&tiles, |band| {
+                            whole.extend(frames.push(band)?);
+                            Ok(())
+                        })
+                    }),
+                    StitchWork::SkipWindow => frames.skip_window().map(|chunk| {
+                        whole.extend(chunk);
+                    }),
+                };
                 for made in whole.into_iter().map(|frames| Ok(Stitched::Frames(frames))).chain(stitched.err().map(Err)) {
                     let failed = made.is_err();
                     if done.send(made).is_err() || failed {
@@ -634,8 +644,16 @@ impl Stitching {
     /// Waits while a row of tiles is waiting already. The frames that are ready are taken before, so the thread never waits for this one
     /// while this one waits for it.
     fn give<S>(&mut self, tiles: HostTensor, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
+        self.send_work(StitchWork::Tiles(tiles), state, on_frames)
+    }
+
+    fn skip_window<S>(&mut self, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
+        self.send_work(StitchWork::SkipWindow, state, on_frames)
+    }
+
+    fn send_work<S>(&mut self, work: StitchWork, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
         self.take_ready(state, on_frames)?;
-        if self.tiles.as_ref().is_none_or(|to| to.send(tiles).is_err()) {
+        if self.tiles.as_ref().is_none_or(|to| to.send(work).is_err()) {
             self.take_ready(state, on_frames)?;
             return Err(tiled_err("stitching", "its thread ended early"));
         }
@@ -669,6 +687,7 @@ async fn decode_temporal_slice<'r, S, F>(
     slice: TemporalWindowSlice,
     z_denorm: &[f32],
     shape: [usize; 5],
+    active_windows: Option<&[bool]>,
     state: &mut S,
     on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
     decode_tile_batch: &mut F,
@@ -684,9 +703,15 @@ where
     let (zp, zpsh): (&[f32], &[usize]) = z_pad.as_ref().map_or((z_denorm, &shape), |(b, s)| (b, s));
     let world_size = req.distributed().rank().world_size.max(1);
     let grid = grid_of(plan, zpsh)?;
-    let frames = FramesOfBands::new(temporal.clone(), slice, plan.pix_h, plan.pixel_mean, plan.pixel_std);
+    let frames = FramesOfBands::new(temporal.clone(), slice, plan.pix_h, plan.pix_w, plan.pixel_mean, plan.pixel_std);
     let mut stitching = Stitching::start(plan, &grid, frames, world_size);
-    for window in &temporal.windows[slice.window_start..slice.window_end] {
+    for (idx, window) in temporal.windows[slice.window_start..slice.window_end].iter().enumerate() {
+        let win_idx = slice.window_start + idx;
+        if active_windows.is_some_and(|flags| !flags[win_idx]) {
+            req.check_cancelled()?;
+            stitching.skip_window(state, on_frames)?;
+            continue;
+        }
         let (z, z_shape) = with_bounded_media_pool(world_size, || slice_axis_f32(zp, zpsh, 2, window.latent_start, window.latent_len()))
             .map_err(|e| tiled_err("slice_window", e))?;
         decode_tiles(req, plan, &grid, (&z, &z_shape), state, decode_tile_batch, |state, tiles| stitching.give(tiles, state, on_frames)).await?;
@@ -890,6 +915,75 @@ pub async fn decode_tiled_distributed<'r, S, F>(
     wire_dtype: DType,
     rank0_z_denorm_f32: Option<(&[f32], [usize; 5])>,
     state: &mut S,
+    on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
+    on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
+    decode_tile_batch: F,
+) -> AuthorResult<usize>
+where
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+{
+    decode_tiled_distributed_inner(
+        req,
+        rank0_plan,
+        rank0_oom,
+        local_vae_ready,
+        wire_dtype,
+        rank0_z_denorm_f32,
+        None,
+        state,
+        on_reset,
+        on_frames,
+        decode_tile_batch,
+    )
+    .await
+}
+
+/// Variant of [`decode_tiled_distributed`] accepting an optional single-GPU per-temporal-window
+/// active mask (`false` = skip GPU VAE decode for that temporal chunk and emit exact-length
+/// placeholder frames, `cr-768`). Ignored on distributed multi-GPU runs.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_tiled_distributed_with_active_windows<'r, S, F>(
+    req: &mut Request<'r>,
+    rank0_plan: Option<TiledVaePlan>,
+    rank0_oom: Option<TiledVaeOomPolicy>,
+    local_vae_ready: bool,
+    wire_dtype: DType,
+    rank0_z_denorm_f32: Option<(&[f32], [usize; 5])>,
+    rank0_active_windows: Option<&[bool]>,
+    state: &mut S,
+    on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
+    on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
+    decode_tile_batch: F,
+) -> AuthorResult<usize>
+where
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+{
+    decode_tiled_distributed_inner(
+        req,
+        rank0_plan,
+        rank0_oom,
+        local_vae_ready,
+        wire_dtype,
+        rank0_z_denorm_f32,
+        rank0_active_windows,
+        state,
+        on_reset,
+        on_frames,
+        decode_tile_batch,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decode_tiled_distributed_inner<'r, S, F>(
+    req: &mut Request<'r>,
+    rank0_plan: Option<TiledVaePlan>,
+    rank0_oom: Option<TiledVaeOomPolicy>,
+    local_vae_ready: bool,
+    wire_dtype: DType,
+    rank0_z_denorm_f32: Option<(&[f32], [usize; 5])>,
+    rank0_active_windows: Option<&[bool]>,
+    state: &mut S,
     mut on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
     mut on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
     mut decode_tile_batch: F,
@@ -981,6 +1075,19 @@ where
     };
 
     let temporal = initial_plan.temporal.clone().ok_or_else(|| tiled_err("decode_tiled_distributed", "missing temporal plan"))?;
+    let active_windows = if distributed_active {
+        None
+    } else if let Some(flags) = rank0_active_windows {
+        if flags.len() != temporal.windows.len() {
+            return Err(tiled_err(
+                "decode_tiled_distributed",
+                format!("active_windows len {} != temporal windows {}", flags.len(), temporal.windows.len()),
+            ));
+        }
+        Some(flags)
+    } else {
+        None
+    };
     let win_plan = TemporalWindowPlan::build(temporal.windows.len(), if distributed_active { world_size } else { 1 });
     let my_slice = if distributed_active { win_plan.slice_for_rank(rank_cfg.rank) } else { TemporalWindowSlice::all(temporal.windows.len()) };
 
@@ -1013,12 +1120,12 @@ where
                 return Ok(LocalSliceDone::Idle);
             }
             if is_leader {
-                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, state, &mut on_frames, &mut decode_tile_batch).await?;
+                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, active_windows, state, &mut on_frames, &mut decode_tile_batch).await?;
                 Ok(LocalSliceDone::Leader { emitted_frames: out.emitted_rgb8_frames, tail_overlap: out.tail_f32 })
             } else {
                 let layout = SliceFrameLayout::compute(&temporal, cur_plan.pix_h, cur_plan.pix_w, cur_plan.out_channels, &my_slice)?;
                 let (mut rgb8, mut rgb8_frames) = (Vec::with_capacity(layout.rgb8_bytes), 0usize);
-                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, state, &mut |_, ch| {
+                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, None, state, &mut |_, ch| {
                     rgb8_frames += ch.num_frames;
                     rgb8.extend_from_slice(&ch.data);
                     Ok(())
@@ -1128,6 +1235,9 @@ pub struct DistributedMp4Sink<'a> {
     /// Exclusive last decoded frame index to deliver (`<= temporal.output_frames`).
     /// When `None`, delivers through `temporal.output_frames`.
     pub deliver_end_frame: Option<usize>,
+    /// Optional single-GPU per-temporal-window active mask (`false` = skip GPU VAE decode for
+    /// that temporal chunk and emit exact-length placeholder frames, `cr-768`).
+    pub active_windows: Option<Vec<bool>>,
 }
 
 impl<'a> DistributedMp4Sink<'a> {
@@ -1137,6 +1247,7 @@ impl<'a> DistributedMp4Sink<'a> {
             audio: None,
             deliver_start_frame: 0,
             deliver_end_frame: None,
+            active_windows: None,
         }
     }
 
@@ -1148,6 +1259,11 @@ impl<'a> DistributedMp4Sink<'a> {
     pub fn with_frame_range(mut self, start_frame: usize, end_frame: usize) -> Self {
         self.deliver_start_frame = start_frame;
         self.deliver_end_frame = Some(end_frame);
+        self
+    }
+
+    pub fn with_active_windows(mut self, active_windows: Option<Vec<bool>>) -> Self {
+        self.active_windows = active_windows;
         self
     }
 }
@@ -1288,11 +1404,12 @@ where
     let rank_cfg = req.distributed().rank();
     let (is_dist, is_leader) = (rank_cfg.is_distributed(), rank_cfg.rank == 0);
 
-    let active_mp4 = if is_leader {
+    let (active_mp4, active_windows) = if is_leader {
         let init = (|| {
-            let sink = rank0_mp4.ok_or_else(|| {
+            let mut sink = rank0_mp4.ok_or_else(|| {
                 tiled_err("decode_tiled_distributed_to_mp4", "rank 0 missing rank0_mp4")
             })?;
+            let active_windows = sink.active_windows.take();
             let plan = rank0_plan.as_ref().ok_or_else(|| {
                 tiled_err("decode_tiled_distributed_to_mp4", "rank 0 missing rank0_plan")
             })?;
@@ -1301,10 +1418,10 @@ where
             })?;
             let writer = mp4_writer_bytes(sink.mp4_cfg.width as usize, sink.mp4_cfg.height as usize, window_frame_geometry(temporal).0);
             let _ = req.memory_phase(MemoryPhase::NeedsRam { bytes: ram_of(plan, temporal) + writer as u64 });
-            ActiveMp4Sink::start(sink, temporal.output_frames)
+            Ok::<_, AuthorError>((ActiveMp4Sink::start(sink, temporal.output_frames)?, active_windows))
         })();
         match init {
-            Ok(active) => Some(active),
+            Ok((active, windows)) => (Some(active), windows),
             Err(err) => {
                 if is_dist {
                     let _ = req.distributed().all_true(false);
@@ -1313,7 +1430,7 @@ where
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     struct Mp4DecodeState<'m, 'u, S> {
@@ -1326,13 +1443,14 @@ where
         user: state,
     };
 
-    let _ = decode_tiled_distributed(
+    let _ = decode_tiled_distributed_inner(
         req,
         rank0_plan,
         rank0_oom,
         local_vae_ready,
         wire_dtype,
         rank0_z_denorm_f32,
+        active_windows.as_deref(),
         &mut mp4_state,
         |st| {
             on_reset(st.user)?;
@@ -2794,5 +2912,71 @@ mod tests {
         let (cr, calls) = cancel_res.into_iter().next().unwrap();
         assert!(matches!(cr, Err(AuthorError::Cancelled)));
         assert_eq!((calls, cancel_reliefs[0].load(Ordering::SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn active_windows_skips_untouched_temporal_chunks_and_preserves_exact_frame_count() {
+        // 17 latent frames -> 4 causal temporal windows (`[0..7)`, `[5..12)`, `[10..17)`, `[15..22)`),
+        // `output_frames = 56` (`17 * 3 + 5` or exact `CausalTemporalDecodePlan::with_params(17, 17, 4, 3)`).
+        let temporal = CausalTemporalDecodePlan::with_params(17, 17, 4, 3).unwrap();
+        let n_win = temporal.windows.len();
+        assert_eq!(n_win, 3);
+        let plan = TiledVaePlan {
+            pix_h: 16,
+            pix_w: 16,
+            out_channels: 3,
+            spatial_ratio: 16,
+            tile_size_px: None,
+            min_overlap_px: 0,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            tile_batch_size: 1,
+            temporal: Some(temporal.clone()),
+            pixel_mean: [0.0; 3],
+            pixel_std: [1.0; 3],
+        };
+        let shape = [1usize, 3, 17, 1, 1];
+        let z = vec![0.5_f32; shape.iter().product()];
+
+        // Skip window 0 AND window 2 (first and last!), decoding ONLY middle window 1!
+        let active = [false, true, false];
+        let (res, _, _, _) = run_gang(1, |_, req| {
+            let mut decoded_windows = 0usize;
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            let total = block_on(decode_tiled_distributed_inner(
+                req,
+                Some(plan.clone()),
+                Some(TiledVaeOomPolicy::default()),
+                true,
+                DType::F32,
+                Some((&z, shape)),
+                Some(&active),
+                &mut (),
+                |_| Ok(()),
+                |_, ch| {
+                    let fb = ch.width * ch.height * 3;
+                    for f in ch.data.chunks_exact(fb) {
+                        frames.push(f.to_vec());
+                    }
+                    Ok(())
+                },
+                async |_, _, _, sh| {
+                    decoded_windows += 1;
+                    let ot = sh[2] * 4;
+                    HostTensor::from_f32(&vec![1.0_f32; sh[0] * 3 * ot * 16 * 16], [sh[0], 3, ot, 16, 16])
+                },
+            ))
+            .unwrap();
+            (total, decoded_windows, frames)
+        });
+        let (total, decoded_windows, frames) = res.into_iter().next().unwrap();
+        assert_eq!(decoded_windows, 1, "only the 1 active window must invoke decode_tile_batch");
+        assert_eq!(total, temporal.output_frames);
+        assert_eq!(frames.len(), temporal.output_frames);
+        // Window 0 (0..17): skipped -> all-zero placeholder frames.
+        assert!(frames[..17].iter().all(|f| f.iter().all(|&b| b == 0)));
+        // Window 1 (17..34): decoded -> all 255 (never blended with black zeros at 17..22!).
+        assert!(frames[17..34].iter().all(|f| f.iter().all(|&b| b == 255)));
+        // Window 2 + trailing tail (34..output_frames): skipped -> all-zero placeholder frames.
+        assert!(frames[34..].iter().all(|f| f.iter().all(|&b| b == 0)));
     }
 }

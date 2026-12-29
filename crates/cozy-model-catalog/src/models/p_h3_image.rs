@@ -28,7 +28,7 @@ pub struct UpscaleInput {
     pub image: StagedMedia,
     #[cozy(default = 8, range(1.0..=16.0), extra_json = "{\"step\":1,\"unit\":\"MP\"}")]
     pub megapixels: f64,
-    #[cozy(default = 0.85, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.85, gt = 0.0, le = 1.0, hidden)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }

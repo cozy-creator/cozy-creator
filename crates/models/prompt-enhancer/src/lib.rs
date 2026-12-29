@@ -246,19 +246,20 @@ fn parse_inferable_params(raw: &[Value]) -> Vec<InferableParamSpec> {
         .collect()
 }
 
-/// Append a compact JSON-envelope addendum to the system prompt when user-unset inferable
-/// invocation parameters are present (`xs-291`).
-fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -> String {
-    let mut out = String::from(guide.trim_end());
-    out.push_str(
-        "\n\n## Structured Output & Parameter Inference\n\
-         Because optional invocation parameters are unset, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
-         {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}}\n\n\
-         Rules for `params`:\n\
-         - ONLY include a key from the list below when the user's prompt clearly implies a specific value; omit any parameter not clearly implied (or return `{}` if none apply).\n\
-         - Use exact valid values matching each parameter's type, choices, or bounds.\n\
-         - Never drop any media labels (`<Picture 1>`, `<image1>`, `image 1`) from `prompt`.\n\n\
-         Inferable parameters:\n",
+/// Whether `text` holds an object of a prompt and settings or a part of it, however it's quoted.
+fn holds_envelope(text: &str) -> bool {
+    official::holds_json_envelope(text, &["prompt", "params"])
+}
+
+/// The question for the settings alone, asked before the prompt. In one JSON object with the prompt, Qwen4 wrote them into its text and left
+/// out the parts after them in half of the edits (cl-1844).
+fn ask_for_settings(guide: &str, specs: &[InferableParamSpec]) -> String {
+    let mut out = format!(
+        "{}\n\n## This time: the settings alone\n\
+         Don't write the prompt yet. Read the request as the guide above says and choose its unset settings. Answer with ONLY one JSON object of settings, no fences and no commentary, as `{{\"name\": value}}`:\n\
+         - Name a setting only where the user's words, or the guide's rule for it, call for a value; leave the others out (`{{}}` if none).\n\
+         - Use exact valid values matching each setting's type, choices or bounds.\n\nSettings:\n",
+        guide.trim_end()
     );
     for spec in specs {
         out.push_str(&spec.format_prompt_line());
@@ -267,66 +268,37 @@ fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -
     out
 }
 
-/// Whether `text` holds the asked-for object or a part of it, however it's quoted.
-fn holds_envelope(text: &str) -> bool {
-    official::holds_json_envelope(text, &["prompt", "params"])
-}
-
-fn extract_structured_reply_fields(
-    reply: &Map<String, Value>,
-    specs: &[InferableParamSpec],
-) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
-    let prompt = reply
-        .get("prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("it has no \"prompt\", or an empty one")?
-        .to_owned();
-    let params = (reply
-        .get("params")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten())
-    .filter_map(|(key, value)| {
-        let spec = specs.iter().find(|spec| spec.name == *key)?;
-        Some((key.clone(), sanitize_param_value(value, spec)?))
-    })
-    .collect();
-    Ok((prompt, params))
-}
-
-/// The prompt and the sanitized `params` of a structured reply. Tries strict full-string JSON
-/// first, then falls back to `extract_last_json_object_with_any_key` when Qwen-4 wraps a valid
-/// structured envelope (`{"prompt": "...", "params": {...}}`) in brief prose. Plain text without
-/// any JSON envelope is returned as-is; anything else is rejected as a failed rewrite so raw JSON
-/// never leaks into diffusion models and stray `{"prompt": "..."}` quotes inside prose sentences
-/// are never fished out as prompts.
-fn parse_qwen4_structured_reply(
-    raw: &str,
-    specs: &[InferableParamSpec],
-) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
+/// The settings that `raw` names, those that may be chosen and fit. None: it isn't an object of settings.
+fn chosen_settings(raw: &str, specs: &[InferableParamSpec]) -> Option<BTreeMap<String, Value>> {
     let cleaned = api::think::strip_think_blocks(raw);
     let text = strip_markdown_fence(&cleaned);
-    if let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) {
-        return extract_structured_reply_fields(&reply, specs);
+    let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+    let said = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(said)) => said,
+        _ => api::param_inference::extract_last_json_object_with_any_key(text, &names)?,
+    };
+    Some(specs.iter().filter_map(|spec| Some((spec.name.clone(), sanitize_param_value(said.get(&spec.name)?, spec)?))).collect())
+}
+
+/// `canonical` with each setting as it will be made: `chosen`, else its tool's own.
+fn with_settings(mut canonical: CanonicalPrompt, specs: &[InferableParamSpec], chosen: &BTreeMap<String, Value>) -> CanonicalPrompt {
+    for spec in specs {
+        let Some(value) = chosen.get(&spec.name).or(spec.default.as_ref()) else { continue };
+        let text = || value.as_str().map(str::to_owned);
+        match spec.name.as_str() {
+            "duration_s" | "duration" => canonical.duration_s = value.as_f64(),
+            "generate_audio" => canonical.generate_audio = value.as_bool(),
+            "hear_source_audio" => canonical.hear_source_audio = value.as_bool(),
+            "edit" => canonical.edit_mode = text(),
+            "aspect_ratio" => canonical.aspect_ratio = text(),
+            _ => {}
+        }
     }
-    if let Some(reply) = api::param_inference::extract_last_json_object_with_any_key(text, &["prompt"])
-        && reply.get("params").is_some_and(Value::is_object)
-    {
-        return extract_structured_reply_fields(&reply, specs);
-    }
-    if holds_envelope(text) {
-        return Err("it isn't one valid JSON object");
-    }
-    Ok((raw.to_owned(), BTreeMap::new()))
+    canonical
 }
 
 /// What the second request for a plain-text rewrite says after the guide.
 const ONCE_MORE_PLAIN: &str = "Your last answer could not be used. Answer with the finished prompt alone, in the format above. No notes, no analysis, nothing in bold, no negative prompt. Keep every media label, and word for word what the user put in quotation marks.";
-
-/// What the second request for a structured JSON rewrite says after the guide.
-const ONCE_MORE_STRUCTURED: &str = "Your last answer could not be used. Respond with ONLY the single valid JSON object {\"prompt\": \"...\", \"params\": {...}} matching the schema above (no markdown fences, no commentary, no notes, no analysis, nothing in bold, no negative prompt). Inside `prompt`, keep every required media label and word for word what the user put in quotation marks.";
 
 /// Why an answer isn't used, as its writer is told.
 struct Unused {
@@ -374,18 +346,26 @@ fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
     Ok(raw)
 }
 
-/// Qwen4's `answer` to `canonical`, and the settings that `specs` ask for.
-fn read_qwen4(canonical: &CanonicalPrompt, form: PromptForm, answer: &ChildCallResponse, specs: &[InferableParamSpec]) -> Read {
-    let raw = whole(answer)?;
-    let (prompt, params) = match specs {
-        [] => (raw.to_owned(), BTreeMap::new()),
-        _ => parse_qwen4_structured_reply(raw, specs)?,
-    };
-    let prompt = read_rewrite(canonical, form, &prompt)?;
+/// Qwen4's `answer` to `canonical`, for a request whose `settings` are chosen: they're no words for the video model.
+fn read_qwen4(canonical: &CanonicalPrompt, form: PromptForm, answer: &ChildCallResponse, settings: &[InferableParamSpec]) -> std::result::Result<String, Unused> {
+    let prompt = read_rewrite(canonical, form, whole(answer)?)?;
     if holds_notes(&prompt) {
         return Err(ValidationError::Notes.into());
     }
-    Ok((prompt, params))
+    if !settings.is_empty() {
+        if !matches!(form, PromptForm::Json { .. }) && holds_envelope(&prompt) {
+            return Err("it's an object, where only the prompt's own text was asked for".into());
+        }
+        let named = |line: &str| {
+            let (name, _) = line.split_once([':', '='])?;
+            let name = name.trim_matches(|c: char| c.is_whitespace() || "`*\"'-".contains(c));
+            settings.iter().find(|spec| spec.name == name || (spec.name == "edit" && name == "edit_mode"))
+        };
+        if let Some(spec) = prompt.lines().find_map(named) {
+            return Err(format!("it has a line with the setting {}, which isn't part of the prompt", spec.name).as_str().into());
+        }
+    }
+    Ok(prompt)
 }
 
 /// The answer of a model's own rewriter, taken out of what its makers have it write. `asked`: as it was asked, with its pictures' places.
@@ -409,6 +389,20 @@ fn read_official(canonical: &CanonicalPrompt, asked: &CanonicalPrompt, form: Pro
     Ok((prompt, ratio.map(|ratio| ("aspect_ratio".to_owned(), ratio)).into_iter().collect()))
 }
 
+/// What `op` answers. Until then the run is where its call is: its model loading, or answering.
+async fn answer_of(req: &mut Request<'_>, op: LlmAskChildOp, env: ChildCallEnvelope) -> Result<ChildCallResponse> {
+    let call = req.spawn(op, env);
+    let mut events = call.events();
+    let mut said = String::new();
+    while let Some(event) = events.next().await? {
+        if let ChildEvent::Progress { message, .. } = event && !message.is_empty() && message != said {
+            req.stage(&message);
+            said = message;
+        }
+    }
+    call.await
+}
+
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
 pub mod ops {
     use super::*;
@@ -430,7 +424,7 @@ pub mod ops {
             payload.insert("seed".into(), attempt.into());
             let env = ChildCallEnvelope::new(Value::Object(payload))
                 .with_models(build_child_model_override("model", checkpoint, &[]));
-            let reply = req.spawn(QWEN4_ASK_OP, env).await?;
+            let reply = answer_of(req, QWEN4_ASK_OP, env).await?;
             let read = check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string())
                 .and_then(|()| divide::answered(reply.raw_text(), &input.prompt, input.segments.len(), &input.pictures));
             match read {
@@ -633,7 +627,7 @@ pub mod ops {
                 let env = ChildCallEnvelope::new(Value::Object(payload))
                     .with_models(build_child_model_override("model", &plan.checkpoint, &plan.loras))
                     .with_saved(saved_files.clone());
-                match read_official(&canonical, asked, form, plan.unwrap, &req.spawn(op, env).await?, &inferable_specs) {
+                match read_official(&canonical, asked, form, plan.unwrap, &answer_of(req, op, env).await?, &inferable_specs) {
                     Ok((prompt, params)) => {
                         return Ok(EnhanceOutput {
                             prompt,
@@ -651,13 +645,7 @@ pub mod ops {
             // Default `"qwen4"` mode (and fallback when `mode == "official"` targets a model
             // without a declared native rewriter): resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
-            let system = if inferable_specs.is_empty() {
-                guide
-            } else {
-                append_inferable_params_addendum(&guide, &inferable_specs)
-            };
-            let user_json = serde_json::to_string_pretty(&canonical)
-                .unwrap_or_else(|_| canonical.prompt.clone());
+            let system = guide;
             let checkpoint = input
                 .checkpoint
                 .as_deref()
@@ -666,8 +654,9 @@ pub mod ops {
                 .unwrap_or_else(|| default_qwen4_checkpoint())
                 .to_owned();
 
+            let as_json = |asked: &CanonicalPrompt| serde_json::to_string_pretty(asked).unwrap_or_else(|_| asked.prompt.clone());
             let mut payload = Map::new();
-            payload.insert("prompt".into(), Value::String(user_json));
+            payload.insert("prompt".into(), Value::String(as_json(&canonical)));
             payload.insert("system".into(), Value::String(system.clone()));
             if !capped_images.is_empty() {
                 payload.insert(
@@ -686,31 +675,44 @@ pub mod ops {
             }
             api::builtins::plain_sampling("qwen4/ask", &mut payload);
 
-            // A rewrite that can't be used is asked for once more, with the concise reason and a
-            // perturbed seed, while preserving the active plain vs structured JSON contract.
             let base_seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(0);
+            let ask = |payload: &Map<String, Value>| {
+                ChildCallEnvelope::new(Value::Object(payload.clone()))
+                    .with_models(build_child_model_override("model", &checkpoint, &input.loras))
+                    .with_saved(saved_files.clone())
+            };
+
+            // First what nobody has set, then the prompt with it given. No usable answer to that, twice: it's made as its tool does.
+            let mut params = BTreeMap::new();
+            if !inferable_specs.is_empty() {
+                let mut question = payload.clone();
+                question.insert("system".into(), Value::String(ask_for_settings(&system, &inferable_specs)));
+                question.insert("max_tokens".into(), json!(200));
+                for attempt in 0..2u64 {
+                    question.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
+                    let answer = answer_of(req, QWEN4_ASK_OP, ask(&question)).await?;
+                    match whole(&answer) {
+                        Ok(raw) => if let Some(chosen) = chosen_settings(raw, &inferable_specs) {
+                            params = chosen;
+                            break;
+                        },
+                        Err(unused) if unused.by_machine => return Err(unused.ends("Qwen-4")),
+                        Err(_) => {}
+                    }
+                }
+            }
+            let canonical = with_settings(canonical, &inferable_specs, &params);
+            payload.insert("prompt".into(), Value::String(as_json(&canonical)));
+
+            // A rewrite that can't be used is asked for once more, with the concise reason and a perturbed seed.
             let mut unused = Unused::from("");
             for attempt in 0..2u64 {
-                if attempt == 0 {
-                    payload.insert("system".into(), Value::String(system.clone()));
-                    payload.insert("seed".into(), json!(base_seed));
-                } else {
-                    let retry_guidance = if inferable_specs.is_empty() {
-                        ONCE_MORE_PLAIN
-                    } else {
-                        ONCE_MORE_STRUCTURED
-                    };
-                    payload.insert(
-                        "system".into(),
-                        Value::String(format!("{system}\n\n{retry_guidance} Reason: {}.", unused.why)),
-                    );
-                    payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
+                if attempt > 0 {
+                    payload.insert("system".into(), Value::String(format!("{system}\n\n{ONCE_MORE_PLAIN} Reason: {}.", unused.why)));
                 }
-                let env = ChildCallEnvelope::new(Value::Object(payload.clone()))
-                    .with_models(build_child_model_override("model", &checkpoint, &input.loras))
-                    .with_saved(saved_files.clone());
-                match read_qwen4(&canonical, form, &req.spawn(QWEN4_ASK_OP, env).await?, &inferable_specs) {
-                    Ok((prompt, params)) => {
+                payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
+                match read_qwen4(&canonical, form, &answer_of(req, QWEN4_ASK_OP, ask(&payload)).await?, &inferable_specs) {
+                    Ok(prompt) => {
                         return Ok(EnhanceOutput {
                             prompt,
                             rewriter: "qwen4".to_owned(),
@@ -808,9 +810,17 @@ mod tests {
             let again = self.captured.lock().unwrap().len() > 1;
             let response = self.response.lock().unwrap();
             let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
-            Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
+            let (call, completer) = PendingChild::channel(call_index, child_cancel, || {});
+            for stage in CALLS_STAGES {
+                completer.push_event(ChildEvent::Progress { step: 0, total: 0, message: stage.into() });
+            }
+            completer.complete(Ok(body));
+            Ok(call)
         }
     }
+
+    /// Where Qwen4 is on the way to its answer. An enhancer's run says so for each of its calls.
+    const CALLS_STAGES: [&str; 2] = ["loading qwen4 (23.3GB) on GPU 0", "answering"];
 
     fn run_enhance_with_mock(
         input_json: Value,
@@ -860,6 +870,7 @@ mod tests {
             .map(|out| out.value)
         };
         let captured = std::mem::take(&mut *dispatcher.captured.lock().unwrap());
+        assert_eq!(harness.sink.stages, CALLS_STAGES.repeat(captured.len()));
         (res, captured)
     }
 
@@ -1108,134 +1119,69 @@ mod tests {
         assert_eq!(parsed[1].description.as_deref(), Some("walking dog"));
     }
 
+    /// The settings are asked for by themselves; the prompt is then asked for with them given, as plain text (cl-1844).
     #[test]
-    fn enhance_qwen4_structured_reply_is_the_object_or_plain_text_or_a_failed_rewrite() {
+    fn the_settings_nobody_set_are_chosen_first_and_the_prompt_is_written_for_them() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let inferable = json!([
-            {
-                "name": "aspect_ratio",
-                "type": "aspect_ratio",
-                "min_ratio": 0.0625,
-                "max_ratio": 16.0
-            },
-            {
-                "name": "duration_s",
-                "type": "float",
-                "min": 5.0,
-                "max": 15.0,
-                "default": 5.0
-            }
-        ]);
-        let req = json!({
-            "prompt": "a wide panoramic sunset over alpine peaks",
-            "target_model": "qwen-image-2/image",
-            "inferable_params": inferable,
-        });
-
-        // 1. The object, thought about and fenced, and it drops unknown/out-of-range keys cleanly.
-        let (ok, calls) = run_enhance_with_mock(
-            req.clone(),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": [
-                    "<think>user wants panoramic</think>\n```json\n{\"prompt\":\"A sweeping wide panoramic golden sunset over jagged snow-capped alpine peaks.\",\"params\":{\"aspect_ratio\":\"16:9\",\"duration_s\":999,\"undeclared\":\"evil\"}}\n```"
+        let ask = |settings: &str, prompt: &str| {
+            let request = json!({
+                "prompt": "Head swap with <r1>.", "target_model": "minimax-h3/edit", "seed": 41,
+                "media": [{"slot": 1, "role": "edit", "kind": "video", "label": "", "asset": "sha256:1111"}],
+                "inferable_params": [
+                    {"name": "edit", "type": "choice", "choices": ["head_swap", "vfx_edit"], "default": "vfx_edit"},
+                    {"name": "hear_source_audio", "type": "bool", "default": true},
+                    {"name": "generate_audio", "type": "bool", "default": false}
                 ],
-                "finish_reason": "stop"
-            }),
-        );
-        let out: EnhanceOutput = serde_json::from_value(ok.expect("structured enhance succeeds")).unwrap();
-        assert_eq!(
-            out.prompt,
-            "A sweeping wide panoramic golden sunset over jagged snow-capped alpine peaks."
-        );
-        assert_eq!(out.params.len(), 1);
-        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
-        assert!(!out.params.contains_key("duration_s"));
-        assert!(!out.params.contains_key("undeclared"));
-        assert!(
-            calls[0].payload["payload"]["system"]
-                .as_str()
-                .unwrap()
-                .contains("Structured Output & Parameter Inference")
-        );
-
-        // 2. Falls back cleanly to plain text when Qwen-4 ignores JSON envelope (even with incidental `{x}`).
-        let (plain_ok, _) = run_enhance_with_mock(
-            req.clone(),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": ["A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}."],
-                "finish_reason": "stop"
-            }),
-        );
-        let plain_out: EnhanceOutput =
-            serde_json::from_value(plain_ok.expect("plain fallback succeeds")).unwrap();
-        assert_eq!(
-            plain_out.prompt,
-            "A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}."
-        );
-        assert!(plain_out.params.is_empty());
-
-        // 2b. Multi-byte UTF-8 (CJK / leading emoji) plain-text fallback must never panic on prefix check.
-        for utf8_plain in [
-            "夕阳下的雪山全景，金色余晖洒满群峰。",
-            "🌅✨ Golden sunset light over alpine ridges.",
-        ] {
-            let (utf8_ok, _) = run_enhance_with_mock(
-                req.clone(),
-                StagedInputs::new(),
-                dir.path().to_path_buf(),
-                json!({ "texts": [utf8_plain], "finish_reason": "stop" }),
-            );
-            let utf8_out: EnhanceOutput =
-                serde_json::from_value(utf8_ok.expect("UTF-8 plain fallback succeeds")).unwrap();
-            assert_eq!(utf8_out.prompt, utf8_plain);
-            assert!(utf8_out.params.is_empty());
+            });
+            let said = |text: &str| json!({"texts": [text], "finish_reason": "stop"});
+            let mut answers = said(settings);
+            answers["again"] = said(prompt);
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+            (made.map(|made| serde_json::from_value::<EnhanceOutput>(made).unwrap()), calls)
+        };
+        let shot = "summary:\n[video editing] A head swap.\n\ndetailed_description:\n[Shot 1] He sings on.";
+        for settings in [r#"{"edit": "head_swap", "generate_audio": "loud", "steps": 4}"#, "```json\n{\"edit\": \"head_swap\"}\n```", "<think>his head</think>It's {\"edit\": \"head_swap\"}"] {
+            let (made, calls) = ask(settings, shot);
+            let made = made.unwrap();
+            assert_eq!((made.prompt.as_str(), made.params), (shot, BTreeMap::from([("edit".to_owned(), json!("head_swap"))])), "{settings}");
+            assert_eq!(calls.len(), 2);
+            let (first, second) = (&calls[0].payload["payload"], &calls[1].payload["payload"]);
+            assert!(first["system"].as_str().unwrap().contains("- edit (choice, choices: head_swap | vfx_edit") && !first["prompt"].as_str().unwrap().contains("edit_mode"));
+            let (system, asked) = (second["system"].as_str().unwrap(), serde_json::from_str::<Value>(second["prompt"].as_str().unwrap()).unwrap());
+            assert!(!system.contains("the settings alone") && first["system"].as_str().unwrap().starts_with(system.trim_end()));
+            assert_eq!((&asked["edit_mode"], &asked["hear_source_audio"], &asked["generate_audio"]), (&json!("head_swap"), &json!(true), &json!(false)));
         }
-
-        // 2c. Prose-wrapped valid structured JSON envelope (`{"prompt": ..., "params": {...}}`)
-        //     extracts cleanly on Attempt 1 without falling into retry.
-        for prose_wrapped in [
-            r#"Here is the enhanced prompt: {"prompt":"A wide alpine sunset at dusk.","params":{"aspect_ratio":"16:9"}}"#,
-            r#"{"prompt":"A wide alpine sunset at dusk.","params":{"aspect_ratio":"16:9"}} Note: {chose wide framing}"#,
-        ] {
-            let (wrapped_ok, wrapped_calls) = run_enhance_with_mock(
-                req.clone(),
-                StagedInputs::new(),
-                dir.path().to_path_buf(),
-                json!({ "texts": [prose_wrapped], "finish_reason": "stop" }),
-            );
-            let wrapped_out: EnhanceOutput =
-                serde_json::from_value(wrapped_ok.expect("prose-wrapped JSON parses on Attempt 1"))
-                    .unwrap();
-            assert_eq!(wrapped_calls.len(), 1);
-            assert_eq!(wrapped_out.prompt, "A wide alpine sunset at dusk.");
-            assert_eq!(wrapped_out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        // Nothing to choose, or no answer to it, twice: as the tool does by itself.
+        for (settings, asked) in [("{}", 2), ("I'd say a head swap.", 3)] {
+            let (made, calls) = ask(settings, if asked == 2 { shot } else { "I'd say a head swap." });
+            assert_eq!(calls[1..].iter().filter(|call| call.payload["payload"]["system"].as_str().unwrap().contains("the settings alone")).count(), asked - 2, "{settings}");
+            assert!(made.map_or(true, |made| made.params.is_empty()), "{settings}");
         }
+    }
 
-        // 3. Anything else that holds the object or a part of it is a failed rewrite, never a prompt.
-        for bad in [
-            r#"{"prompt":"A wide sunset.","params":{"aspect_ratio":"16:9""#,
-            r#"{"params":{"aspect_ratio":"16:9"}}"#,
-            "```json\n{\"prompt\": broken}\n```",
-            r#"{"prompt":{"summary":"A wide sunset."},"params":{}}"#,
-            r#"Enhanced result: {"prompt":"A wide sunset.","params":{"duration_s":10"#,
-            r#"Enhanced result: {"pro"#,
-            "{'prompt': 'A wide sunset.', 'params': {'duration_s': 10}}",
-            r#""prompt": "A wide sunset.", "params": {"duration_s": 10}"#,
-            "{\"prompt\":\"summary:\nA wide sunset.\",\"params\":{}}",
-            r#"A terminal shows the line {"prompt": "login"} in green letters, rain on the window."#,
-        ] {
-            let (answer, _) = run_enhance_with_mock(
-                req.clone(),
-                StagedInputs::new(),
-                dir.path().to_path_buf(),
-                json!({ "texts": [bad], "finish_reason": "stop" }),
-            );
-            assert!(answer.is_err(), "{bad} became {answer:?}");
+    /// H3 reads what it's sent as words, LTX any text: a prompt with the settings in it is asked for again, and then not sent (cl-1844).
+    #[test]
+    fn a_prompt_with_the_settings_in_it_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ask = |target: &str, prompt: &str| {
+            let request = json!({"prompt": "Waves roll onto a beach.", "target_model": target, "inferable_params": [{"name": "duration_s", "type": "float", "min": 1.0, "max": 20.0, "default": 5.0}, {"name": "generate_audio", "type": "bool", "default": true}]});
+            let said = |text: &str| json!({"texts": [text], "finish_reason": "stop"});
+            let mut answers = said("{}");
+            answers["again"] = said(prompt);
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+            (made.map(|made| made["prompt"].as_str().unwrap().to_owned()).map_err(|error| error.to_string()), calls.len())
+        };
+        let shot = "integrated_multimodal_description: [Shot 1] Long waves roll onto a wide beach at dusk.\noverall_soundscape: Surf.\nnon_diegetic_music: N/A";
+        let words = "Long waves roll onto a wide beach at dusk, foam hissing over the sand.";
+        for (target, prompt) in [("minimax-h3/generate", shot), ("ltx-2.5/generate", words)] {
+            assert_eq!(ask(target, prompt), (Ok(prompt.to_owned()), 2), "{target}");
+            for line in ["generate_audio: false", "`duration_s`: 15", "duration_s = 8"] {
+                let (made, calls) = ask(target, &format!("{prompt}\n\n{line}"));
+                assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("a line with the setting")), "{target} {line}: {made:?}");
+            }
         }
+        let (made, calls) = ask("ltx-2.5/generate", &json!({"prompt": words, "params": {"duration_s": 8}}).to_string());
+        assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("it's an object")), "{made:?}");
     }
 
     #[test]
@@ -1370,55 +1316,6 @@ mod tests {
         let mut second = said("The coat in <Picture 1> is red now.", "stop");
         second["again"] = said(edit, "stop");
         assert_eq!(ask("official", "p-h3-image/generate", second), (Ok(edit.to_owned()), 2));
-    }
-
-    #[test]
-    fn structured_retry_preserves_json_schema_passes_reason_and_perturbs_seed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let req = json!({
-            "prompt": "a wide panoramic alpine valley at sunrise",
-            "target_model": "qwen-image-2/image",
-            "seed": 7,
-            "inferable_params": [{
-                "name": "aspect_ratio",
-                "type": "aspect_ratio",
-                "min_ratio": 0.0625,
-                "max_ratio": 16.0
-            }]
-        });
-        let (ok, calls) = run_enhance_with_mock(
-            req,
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": ["{\"prompt\": \"truncated"],
-                "finish_reason": "stop",
-                "again": {
-                    "texts": ["{\"prompt\":\"A sweeping wide panoramic sunrise over an alpine valley.\",\"params\":{\"aspect_ratio\":\"16:9\"}}"],
-                    "finish_reason": "stop"
-                }
-            }),
-        );
-        let out: EnhanceOutput =
-            serde_json::from_value(ok.expect("structured retry must succeed")).unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(out.prompt, "A sweeping wide panoramic sunrise over an alpine valley.");
-        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
-        let retry_sys = calls[1].payload["payload"]["system"].as_str().unwrap();
-        assert!(
-            retry_sys.contains(ONCE_MORE_STRUCTURED),
-            "structured retry must use structured JSON guidance: {retry_sys}"
-        );
-        assert!(
-            !retry_sys.contains(ONCE_MORE_PLAIN),
-            "structured retry must NOT contradict JSON schema with plain-text-only ONCE_MORE_PLAIN"
-        );
-        assert!(
-            retry_sys.contains("Reason: it isn't one valid JSON object."),
-            "structured retry must include concise rejection reason: {retry_sys}"
-        );
-        assert_eq!(calls[0].payload["payload"]["seed"], json!(7));
-        assert_eq!(calls[1].payload["payload"]["seed"], json!(8));
     }
 
     #[test]

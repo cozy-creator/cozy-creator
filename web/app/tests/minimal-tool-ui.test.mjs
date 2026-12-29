@@ -77,6 +77,8 @@ const {
   collectHiddenInferableOverrides,
   formatInferredParamChips,
   isHiddenInferableField,
+  lengthNotChosen,
+  madeAsWritten,
 } = await import("../src/canvas/inferredParams.ts")
 const { selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
 const { goingOn } = await import("../src/canvas/toolchange.ts")
@@ -118,7 +120,7 @@ const H3_EDIT = {
     { field: "prompt", type: "prompt", label: "Prompt" },
     { field: "quality", type: "choice", label: "Quality", options: ["fast", "standard", "full"], default: "standard" },
     { field: "turbo", type: "toggle", label: "Turbo", default: true },
-    { field: "duration_s", type: "number", label: "Duration", hidden: true, inferable: true },
+    { field: "duration_s", type: "number", label: "Duration", hidden: true },
     { field: "generate_audio", type: "toggle", label: "Generate audio", hidden: true, inferable: true, default: false },
     { field: "hear_source_audio", type: "toggle", label: "Hear source audio", hidden: true, inferable: true, default: true },
     { field: "edit", type: "choice", label: "Edit mode", hidden: true, inferable: true, default: "vfx_edit" },
@@ -249,26 +251,16 @@ describe("cl-1844: legacy/CLI sticky hidden-inferable override detection", () =>
       ],
     )
 
-    // Works when Calcifer omits `inferable` on known hidden fields (pre-PR-1A / skip_serializing_if),
-    // AND works for arbitrary custom tools declaring `hidden: true, inferable: true`.
-    const withoutFlag = [
-      { field: "duration_s", type: "number", label: "Duration", hidden: true },
+    // What a tool hides and Qwen4 chooses is what Calcifer says, for a tool of somebody's own too, and never by a field's name.
+    const own = [
       { field: "steps", type: "number", label: "Steps", hidden: true },
       { field: "motion_scale", type: "number", label: "Motion scale", hidden: true, inferable: true },
     ]
-    assert.equal(isHiddenInferableField(withoutFlag[0]), true)
-    assert.equal(isHiddenInferableField(withoutFlag[1]), false)
-    assert.equal(isHiddenInferableField(withoutFlag[2]), true)
-    assert.deepEqual(
-      collectHiddenInferableOverrides(withoutFlag, { duration_s: 5, steps: 20, motion_scale: 1.25 }).map((o) => [
-        o.key,
-        o.label,
-      ]),
-      [
-        ["duration_s", "5 s"],
-        ["motion_scale", "Motion scale: 1.25"],
-      ],
-    )
+    assert.equal(isHiddenInferableField(own[0]), false)
+    assert.deepEqual(collectHiddenInferableOverrides(own, { steps: 5, motion_scale: 1.25 }).map((o) => o.label), ["Motion scale: 1.25"])
+
+    // An edit's length isn't chosen by Qwen4, and one that was set is still said.
+    assert.deepEqual(collectHiddenInferableOverrides(H3_EDIT.fields, { duration_s: 8 }).map((o) => o.label), ["8 s"])
 
     // Visible duration_s (e.g. LTX 2.5 before Phase 2) never triggers the hidden override pill.
     assert.deepEqual(collectHiddenInferableOverrides(LTX_GENERATE.fields, { duration_s: 12 }), [])
@@ -326,6 +318,22 @@ describe("cl-1844: toolchange never copies hidden fields across tool switches", 
     assert.equal(toEdit.row.fields?.prompt, "Rain on neon streets")
     assert.deepEqual(toEdit.row.fields?.edit_frame, { x: 0, y: 0, w: 1, h: 1 })
 
+    // A timeline goes with the model that makes its shots, is said, and Undo has it back.
+    const plan = { version: 2, fps: { num: 24, den: 1 }, frames: 120, shots: [{ id: "seg1", frames: 120, prompt: "Rain" }], clips: [] }
+    const planned = { ...h3Asset.fields, video_timeline: plan }
+    const off = goingOn(h3Asset, planned, H3_GENERATE, LTX_GENERATE)
+    assert.deepEqual([off.fields.video_timeline, "video_timeline" in off.row.fields, off.lost, off.back.fields.video_timeline], [null, false, ["its timeline"], plan])
+    assert.equal("video_timeline" in goingOn(h3Asset, planned, LTX_GENERATE, H3_GENERATE).fields, false)
+    const auto = goingOn(h3Asset, planned, H3_GENERATE, { ...LTX_GENERATE, id: "cozy/auto" })
+    assert.deepEqual(["video_timeline" in auto.fields, auto.lost], [false, []], "Auto leaves it, and says nothing of it")
+    // So it is for a box without a model: an imported film, and one of words alone.
+    for (const more of [{ prefixes: [{ number: 1 }] }, {}]) {
+      const bare = { ...h3Asset, tool: undefined, ...more }
+      const on = goingOn(bare, planned, undefined, LTX_GENERATE)
+      assert.deepEqual([on.fields.video_timeline, "video_timeline" in on.row.fields, on.lost, on.back.fields.video_timeline], [null, false, ["its timeline"], plan])
+      assert.deepEqual(goingOn(bare, planned, undefined, H3_GENERATE).lost, [])
+    }
+
     // MiniMax H3 Generate (legacy hidden duration_s=12) -> LTX (visible duration_s): hidden override on `from` is NOT copied!
     const toLtx = goingOn(h3Asset, h3Asset.fields, H3_GENERATE, LTX_GENERATE)
     assert.equal(toLtx.fields.duration_s, null)
@@ -382,6 +390,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
           resolve({ lost: [] })
         }),
       history: async () => ({ entries: [], undo: null, redo: null }),
+      canvas: async () => ({ seq: 1, cards: { [nodeName]: { x: 0, y: 0 } } }),
     }
 
     const store = new CanvasStore(client, { add: (action) => queue.push(action), edits: () => [] }, "p")
@@ -410,6 +419,8 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
       heads: ["h1"],
       seq: 1,
     })
+    // Its box is open: Undo is the box's there.
+    store.focusedName.set(nodeName)
 
     return { store, queue, patched, undone }
   }
@@ -486,7 +497,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     undoAction.done(undoRes, 2)
     await tick()
     assert.equal(undone.length, 1)
-    assert.deepEqual(undone[0].target, { edit: firstEdit })
+    assert.deepEqual(undone[0].target, { edit: firstEdit, scope: store.nodeScopeFor(nodeName) })
 
     // 6. A second Reset to Auto allocates a distinct UUID (never colliding with earlier history entries).
     void resetHiddenOverrides(store, nodeName, overrides)
@@ -542,7 +553,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     undoAction.done(undoRes, 3)
     await tick()
     assert.equal(undone.length, 1)
-    assert.deepEqual(undone[0].target, { edit: switchAction.edit })
+    assert.deepEqual(undone[0].target, { edit: switchAction.edit, scope: store.nodeScopeFor(nodeName) })
   })
 
   it("CanvasStore.setTool: MiniMax H3 -> MiniMax H3 Edit / LTX 2.5 / cozy/auto clears all 4 hidden fields while preserving prompt & shared fields, and Undo restores", async () => {
@@ -613,7 +624,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
       undoAction.done(undoRes, 3)
       await tick()
       assert.equal(undone.length, 1)
-      assert.deepEqual(undone[0].target, { edit: switchAction.edit })
+      assert.deepEqual(undone[0].target, { edit: switchAction.edit, scope: store.nodeScopeFor(nodeName) })
     }
   })
 
@@ -648,5 +659,76 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     assert.equal(store.valueOf(nodeName, "duration_s"), undefined)
     assert.equal(store.valueOf(nodeName, "instructions"), undefined)
     assert.deepEqual(collectHiddenInferableOverrides(H3_GENERATE.fields, store.get(nodeName)?.asset?.fields), [])
+  })
+
+  it("says a tool put on a closed box, and a star, with an Undo of its own", async () => {
+    const { notes } = await vite.ssrLoadModule("/src/ui/notes.ts")
+    const said = () => notes.get().at(-1)
+    const { store, queue, undone } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat", duration_s: 12 })
+    store.focusedName.set(null)
+
+    store.putTool("shot", H3_GENERATE)
+    assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
+    assert.match(said().message, /^shot now uses /)
+    const { edit } = queue.shift()
+    assert.equal(store.history.nextUndo(), undefined, "the canvas has nothing to undo")
+    said().action.run()
+    assert.equal(store.get("shot").asset.tool, LTX_GENERATE.id)
+    assert.equal(store.valueOf("shot", "duration_s"), 12)
+    await queue.shift().send("u1", "a2", 2)
+    assert.deepEqual(undone[0].target, { edit })
+
+    store.star("shot", true)
+    assert.equal(said().message, "Starred shot")
+    const star = queue.shift()
+    said().action.run()
+    await queue.shift().send("u2", "a3", 3)
+    assert.deepEqual(undone[1].target, { edit: star.edit })
+  })
+
+  it("a refused Undo says only that it was refused, and the box's edit is still there to undo", async () => {
+    const { notes, past, unread } = await vite.ssrLoadModule("/src/ui/notes.ts")
+    const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
+    const { store, queue } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
+    const switched = () => (store.setTool("shot", H3_GENERATE.id), queue.shift())
+    const { edit } = switched()
+    const [listed, count] = [past.get().length, unread.get()]
+    store.undo()
+    assert.match(notes.get().at(-1).message, /^Undone: /)
+    queue.shift().refused(new ApiError(409, { kind: "conflict", code: "history_conflict", message: "shot has changed since. Delete it instead.", next: [] }))
+    assert.deepEqual(past.get().slice(listed).map((note) => note.message), ["shot has changed since. Delete it instead."])
+    assert.equal(unread.get(), count + 1)
+    assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
+    assert.equal(store.history.nextUndo().target.edit, edit)
+  })
+
+  it("a box that another pushed aside goes where Calcifer puts it later", () => {
+    const { store } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
+    const rec = store.get("shot")
+    const target = { x: 300, y: 0, w: 240 }
+    store.commitRecord({ ...rec, pose: { kind: "moving", target, from: { x: 0, y: 0, w: 240 }, baseCanvasSeq: 1, edits: new Set(["drop"]), stage: "in_flight" } })
+    store.pushesSent({ moves: { shot: target }, ids: new Map([[rec.id, target]]), placed: {} })
+    store.applyRows({ shot: { x: 0, y: 0, w: 240 } }, store.canvasSeq + 1)
+    const { pose } = store.get("shot")
+    assert.equal((pose.card ?? pose.target).x, 0)
+  })
+})
+
+describe("cl-1844: a prompt sent as it's written, and the time before a length is chosen", () => {
+  it("says what the box has, else what its tool has", () => {
+    assert.equal(madeAsWritten(H3_GENERATE.fields, { prompt: "Snow, 12 seconds, silent" }), "5 s long, with sound")
+    assert.equal(madeAsWritten(H3_GENERATE.fields, { duration_s: 12, generate_audio: false }), "12 s long, without sound")
+    assert.equal(madeAsWritten(H3_EDIT.fields, {}), "VFX edit, with the source's sound")
+    assert.equal(madeAsWritten(LTX_GENERATE.fields, {}), "")
+    assert.equal(madeAsWritten(H3_GENERATE.fields, { video_timeline: { version: 1 } }), "with sound")
+  })
+  it("names the length a time holds for until Qwen4 or somebody has chosen one", () => {
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, {}, undefined), 5)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, {}, { generate_audio: false }), 5)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, {}, { duration_s: 12 }), undefined)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, { duration_s: 8 }, undefined), undefined)
+    assert.equal(lengthNotChosen(H3_EDIT.fields, {}, undefined), undefined)
+    assert.equal(lengthNotChosen(LTX_GENERATE.fields, {}, undefined), undefined)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, { video_timeline: { version: 1 } }, undefined), undefined)
   })
 })

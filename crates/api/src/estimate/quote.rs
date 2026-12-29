@@ -16,6 +16,8 @@ use super::{
 
 /// Why a machine with no GPU isn't quoted for a function that builds a model (`quote`): a `Quote::refusal`'s code.
 pub const NO_GPU: &str = "no_gpu";
+/// The same where the machine has one that Cozy can't use: its driver is too old, say.
+pub const GPU_UNUSABLE: &str = "gpu_unusable";
 /// Why a machine with fewer GPUs in service than explicitly requested isn't quoted (`quote`): a `Quote::refusal`'s code.
 pub const INSUFFICIENT_GPUS: &str = "insufficient_gpus";
 /// Why a machine isn't quoted that has too little memory for the files of an encrypted project's run (`quote`): a `Quote::refusal`'s code.
@@ -422,6 +424,14 @@ fn held<'f>(frame: &'f StatusFrame, model: &v1::ModelRef) -> Option<&'f v1::Chec
     named.or_else(pulled).map(|(_, c)| c)
 }
 
+/// `frame`'s disk for a job that reads `models`: what of those may go for a download makes no room for this one, which holds them as it
+/// asks for the room. Counted, it was sent, refused and sent again without end (cl-1762).
+pub fn disk_for(frame: &StatusFrame, models: &[v1::ModelRef]) -> Option<v1::Disk> {
+    let own: BTreeMap<&str, u64> = models.iter().filter_map(|model| held(frame, model)).map(|held| (held.manifest.as_str(), held.going_bytes)).collect();
+    let disk = frame.disk.as_ref()?;
+    Some(v1::Disk { reclaimable_bytes: disk.reclaimable_bytes.saturating_sub(own.values().sum()), ..disk.clone() })
+}
+
 /// The bytes of `model` `frame`'s store lacks: of a checkpoint held in part, what the components the call reads lack, where its machine
 /// says that (cl-1763), else what all of it lacks, no more than the call fetches of it; else all the call fetches of it (`ModelRef::bytes`).
 fn absent(frame: &StatusFrame, model: &v1::ModelRef) -> Fetch {
@@ -456,6 +466,11 @@ fn fetches(frame: &StatusFrame, function: &str, model: &v1::ModelRef) -> Fetch {
         (Some(None), _) | (None, 0) => absent(frame, model),
         (None, reads) => absent(frame, model).at_most(reads),
     }
+}
+
+/// What each of `job`'s models has to download on `frame`'s machine before a run of it, in their order: together its quote's `fetch_bytes`.
+pub fn brings(frame: &StatusFrame, job: &EstimateJob) -> Vec<u64> {
+    job.models.iter().map(|model| fetches(frame, &job.function, model).bytes).collect()
 }
 
 /// The bytes of `model` its machine still has to find room for on its disk before a call of it runs (cl-1175): none while an idle executor
@@ -656,8 +671,7 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
     let mut assigned_idle_slots: usize = 0;
     let mut assigned_vram_by_fn: HashMap<String, usize> = HashMap::new();
     let mut warm: HashSet<String> = queue.iter().map(|root| root.function.clone()).filter(|function| !function.is_empty()).collect();
-    // What a download may take on its disk, and what its queue still brings into it.
-    let lacks = |bytes| frame.disk.as_ref().map_or(0, |disk| disk.lacks(bytes));
+    // What its queue still brings onto its disk.
     let mut coming: u64 = queue.iter().map(|root| root.bytes_left).sum();
     let lost = frame.gpus.iter().any(|gpu| !gpu.out_of_service.is_empty());
     // Each code's install, once, after those ahead of it.
@@ -756,7 +770,10 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // GPU"): its own runs of it, or its CPU row. Never a minute assumed. One that hasn't said what it has isn't judged so.
         let gpuless = frame.gpus.is_empty() && frame.booting.is_none() && frame.node.phase.is_known();
         if job.gpu && gpuless && !matches!(quote.basis, Basis::Measured | Basis::Reference) {
-            quote.refusal = refused(NO_GPU, "it has no GPU, and this needs one".into());
+            quote.refusal = match frame.node.gpu_problems.is_empty() {
+                true => refused(NO_GPU, "it has no GPU, and this needs one".into()),
+                false => refused(GPU_UNUSABLE, format!("it can't use its GPU: {}", frame.node.gpu_problems.join("; "))),
+            };
             asked.push((None, quote));
             continue;
         }
@@ -776,6 +793,7 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         let told = job.disk.as_ref().filter(|told| told.worker_id == frame.node.worker_id && frame.node.models_bytes <= told.models_bytes + told.bytes / 100);
         let lands = told.map_or(lands, |told| lands.max(told.bytes));
         // One that brings nothing is short of nothing, however little is free.
+        let lacks = |bytes| disk_for(frame, &job.models).map_or(0, |disk| disk.lacks(bytes));
         let short = if lands > 0 { lacks(lands.saturating_add(coming)) } else { 0 };
         if short > 0 {
             (quote.short_bytes, quote.fetch_bytes) = (short, lands);
@@ -1008,6 +1026,14 @@ mod tests {
             let frame = StatusFrame { disk: disk(54), activity: vec![coming], ..frame_with_gpus(1, 1, &[]) };
             assert_eq!(quote(&frame, 1_000, &asks(22), &References::default())[0].short_bytes, short, "{subject}");
         }
+        // What may go counts, but not where it's the job's own: it would be refused there, for good.
+        let held = v1::Checkpoint { manifest: "sha256:own".into(), tree: "sha256:own".into(), bytes: 30, held_bytes: 30, going_bytes: 30, ..Default::default() };
+        let mut frame = StatusFrame { disk: disk(54), models: vec![v1::Model { model: "org/own".into(), checkpoints: vec![held], ..Default::default() }], ..frame_with_gpus(1, 1, &[]) };
+        frame.disk.as_mut().unwrap().reclaimable_bytes = 30;
+        let mut both = asks(22);
+        assert_eq!(quote(&frame, 1_000, &both, &References::default())[0].short_bytes, 0);
+        both[0].models.push(v1::ModelRef { checkpoint: "sha256:own".into(), bytes: 30, model: "org/own".into(), ..Default::default() });
+        assert_eq!(quote(&frame, 1_000, &both, &References::default())[0].short_bytes, 18);
         // A machine that refused it says what it takes there, until it holds more than then; it says nothing of another machine.
         let told = |worker_id: &str| [EstimateJob { disk: Some(v1::DiskNeeds { worker_id: worker_id.into(), models_bytes: 100, bytes: 30 }), ..asks(22)[0].clone() }];
         for (worker, models_bytes, short) in [("here", 100, 1), ("elsewhere", 100, 0), ("here", 122, 0)] {

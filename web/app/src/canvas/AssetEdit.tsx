@@ -120,7 +120,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const text = (
     <>
       <MentionText
-        key={store.activeDraftIdOf(name) ?? "live"}
+        key={store.activeDraftOf(name)?.createdAt ?? "live"}
         asset={name}
         place={place}
         field={field}

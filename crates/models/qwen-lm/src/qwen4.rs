@@ -35,13 +35,12 @@ use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::common::{
-    JsonObj, default_conv_kernel, default_eps, default_full_attention_interval,
-    default_mrope_11_11_10, default_rope_theta_10m, default_true, embed_3d, hf_text_obj, opt_bool,
+    JsonObj, MoeConfig, default_conv_kernel, default_eps, default_full_attention_interval,
+    default_mrope_11_11_10, default_rope_theta_10m, default_true, embed_3d, hf_text_obj, moe_ffn, opt_bool,
     opt_f32, opt_u32, opt_u64_vec, opt_usize, opt_usize_vec, parse_hf_json_root,
     parse_max_position_embeddings, parse_mrope_sections, parse_mtp_draft_flag,
     parse_partial_rotary_dim, parse_rope_theta, parse_tie_word_embeddings, post_attn_norm_key,
     req_usize, resolve_lm_head_key, rms_norm_qwen, rope_is_interleaved, says_gguf_values,
-    swiglu_named,
 };
 use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_select};
 
@@ -606,6 +605,16 @@ impl Qwen4Config {
         Ok(())
     }
 
+    fn moe(&self) -> MoeConfig {
+        MoeConfig {
+            experts: self.num_experts,
+            top_k: self.num_experts_per_tok,
+            hidden: self.moe_intermediate_size,
+            shared_hidden: self.shared_expert_intermediate_size,
+            renorm: self.norm_topk_prob,
+        }
+    }
+
     fn as_qwen35_attn_cfg(&self) -> Qwen35Config {
         Qwen35Config {
             vocab_size: self.vocab_size,
@@ -620,6 +629,7 @@ impl Qwen4Config {
             mrope_sections: self.mrope_sections,
             rope_theta: self.rope_theta,
             intermediate_size: self.moe_intermediate_size.max(1),
+            moe: None,
             rms_norm_eps: self.rms_norm_eps,
             zero_centered_rmsnorm: self.zero_centered_rmsnorm,
             gdn_repeat_interleave: self.gdn_repeat_interleave,
@@ -1224,67 +1234,6 @@ fn qsa_attn<'g>(
     )
 }
 
-/// MoE routed experts (packed 3D `[E, out, in]` or per-expert fallback) + optional sigmoid-gated
-/// shared SwiGLU expert (`ffn_{gate,up,down}_shexp` * `sigmoid(ffn_gate_inp_shexp(x))`).
-fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen4Config) -> AuthorResult<Value<'g>> {
-    let x_shape = b.shape(x)?;
-    let packed = b.has_weight("ffn_up_exps.weight");
-    let (gate_proj, up_proj, down_proj) = if packed {
-        ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
-    } else {
-        ("ffn_gate", "ffn_up", "ffn_down")
-    };
-    let routed = b.moe(
-        "",
-        x,
-        &Moe {
-            experts: c.num_experts,
-            top_k: c.num_experts_per_tok,
-            shared: 0,
-            hidden: c.moe_intermediate_size,
-            act: FfnAct::SwiGlu,
-            router: Router {
-                dtype: DType::F32,
-                score: RouterScore::Softmax,
-                renorm: c.norm_topk_prob,
-                combine: DType::F32,
-            },
-            keys: MoeKeys {
-                router: "ffn_gate_inp".to_owned(),
-                expert_prefix: "experts".to_owned(),
-                shared_prefix: None,
-                gate_proj: gate_proj.to_owned(),
-                up_proj: up_proj.to_owned(),
-                down_proj: down_proj.to_owned(),
-                packed_experts: packed,
-            },
-        },
-    )?;
-
-    if c.shared_expert_intermediate_size > 0 && b.has_weight("ffn_up_shexp.weight") {
-        let shared = swiglu_named(
-            b,
-            x,
-            "ffn_gate_shexp",
-            "ffn_up_shexp",
-            "ffn_down_shexp",
-            c.shared_expert_intermediate_size,
-            c.hidden_size,
-        )?;
-        if !b.has_weight("ffn_gate_inp_shexp.weight") {
-            return b.add(routed, shared);
-        }
-        // One stream, added to under a gate per token.
-        let (d, gate) = (c.hidden_size, b.linear("ffn_gate_inp_shexp", x, 1)?);
-        let n = x_shape.iter().product::<usize>() / d;
-        let (routed, shared) = (b.reshape(routed, [n, 1, d])?, b.reshape(shared, [n, d])?);
-        let out = b.gated_stream_add(routed, shared, b.reshape(gate, [n, 1])?, 1.0)?;
-        b.reshape(out, x_shape)
-    } else {
-        Ok(routed)
-    }
-}
-
 /// Project Qwen4 logits (sharing one `gather_rows` when `separate_carry` is `None`) and select
 /// hidden carry rows.
 fn project_qwen4_out<'g>(
@@ -1374,7 +1323,7 @@ pub fn forward<'g>(
                 cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
                 let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
-                let ffn_out = moe_ffn(b, ffn_in, &c)?;
+                let ffn_out = moe_ffn(b, ffn_in, c.hidden_size, &c.moe())?;
                 hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)
             })?;
 
@@ -1422,7 +1371,7 @@ pub fn forward<'g>(
                     c.rms_norm_eps,
                     c.zero_centered_rmsnorm,
                 )?;
-                let mlp = moe_ffn(b, fn_in, &c)?;
+                let mlp = moe_ffn(b, fn_in, c.hidden_size, &c.moe())?;
                 b.add(u, mlp)
             })?;
             x = o.tap_layer("l_out", Some(i), x);
@@ -1484,7 +1433,7 @@ pub fn draft_forward<'g>(
         cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
         let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
-        let ffn_out = moe_ffn(b, ffn_in, &c)?;
+        let ffn_out = moe_ffn(b, ffn_in, c.hidden_size, &c.moe())?;
         cur = hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)?;
         let own_head = b
             .has_weight("nextn.hc_head_norm.weight")

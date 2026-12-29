@@ -82,7 +82,7 @@ export function Gpus({ machine, status }: { machine: Machine; status: MachineSta
           })}
         </ul>
       ) : (
-        <p className="muted">No GPUs. Runs here use the CPU.</p>
+        <p className="muted">No GPU that Cozy can use. Models need one.</p>
       )}
       {status.gpu_problems?.map((problem) => (
         <p className="gpu-problem" key={problem}>

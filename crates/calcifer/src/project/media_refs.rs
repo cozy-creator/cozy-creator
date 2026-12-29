@@ -1,6 +1,43 @@
 //! Keep project-owned references independently of their original boxes.
-use super::{Doc, Lock, Value, folder, written::Boxed};
+use super::{Doc, Lock, Value, folder, history::Change, written::Boxed};
 use std::collections::BTreeSet;
+
+fn timeline_digests(timeline: Option<&Value>) -> Vec<&str> {
+    let Some(draft) = timeline else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    // Legacy v1 single source
+    if let Some(s) = draft.get("source").and_then(|s| s.get("sha256")).and_then(Value::as_str) {
+        out.push(s);
+    }
+    // Canonical v2 time-aligned layers
+    for field in ["edit_sources", "audio_tracks"] {
+        for clip in draft.get(field).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = clip.get("sha256").and_then(Value::as_str) {
+                out.push(s);
+            }
+        }
+    }
+    // Files its shots read, and keyframes
+    for shot in draft.get("shots").and_then(Value::as_array).into_iter().flatten() {
+        for r in shot.get("refs").and_then(Value::as_array).into_iter().flatten() {
+            if r.get("kind").and_then(Value::as_str) == Some("digest")
+                && let Some(s) = r.get("sha256").and_then(Value::as_str)
+            {
+                out.push(s);
+            }
+        }
+        for kf in shot.get("keyframes").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(img) = kf.get("image").and_then(Value::as_str)
+                && img.starts_with("sha256:")
+            {
+                out.push(img);
+            }
+        }
+    }
+    out
+}
 
 fn digests<'a>(character: Option<&'a Value>, timeline: Option<&'a Value>) -> impl Iterator<Item = &'a str> {
     let items = |field: &str| character.and_then(|value| value.get(field)?.as_array()).into_iter().flatten();
@@ -26,12 +63,31 @@ fn digests<'a>(character: Option<&'a Value>, timeline: Option<&'a Value>) -> imp
             .chain(take["sources"].as_array().into_iter().flatten())
             .filter_map(Value::as_str)
     });
-    let source = timeline.and_then(|draft| draft["source"]["sha256"].as_str());
-    raws.chain(sheets).chain(source).filter(|id| folder::valid_sha256(id))
+    let tl = timeline_digests(timeline);
+    raws.chain(sheets).chain(tl).filter(|id| folder::valid_sha256(id))
 }
 
 pub(super) fn of_box(held: &Boxed) -> BTreeSet<String> {
     digests(held.get("character"), held.get(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
+}
+
+/// The files that a take's settings, as it was made with them, name themselves.
+pub(super) fn of_take(version: &folder::Version) -> BTreeSet<String> {
+    let field = |field: &str| version.fields.as_ref().and_then(|fields| fields.get(field));
+    digests(field("character"), field(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
+}
+
+/// The files that its box named itself before or after `change`.
+pub(super) fn of_change(change: &Change) -> BTreeSet<String> {
+    match change {
+        Change::Asset { before, after, .. } => before.iter().chain(after).flat_map(of_box).collect(),
+        Change::Fields { fields, .. } => {
+            let (character, timeline) = (fields.get("character"), fields.get(super::format::VIDEO_TIMELINE));
+            let before = digests(character.map(|(was, _)| was), timeline.map(|(was, _)| was));
+            before.chain(digests(character.map(|(_, is)| is), timeline.map(|(_, is)| is))).map(str::to_owned).collect()
+        }
+        Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => BTreeSet::new(),
+    }
 }
 
 /// The files that a box as it was asked names itself.

@@ -36,12 +36,15 @@ pub(crate) async fn context<T>(scope: Option<Scope>, work: impl std::future::Fut
     PROJECT.scope(scope, work).await
 }
 
+/// What Calcifer keeps in a project beside its files.
+pub(crate) const OWN: &str = ".vault-calcifer";
+
 /// A local-code cache belongs to its project even when it is only being described.
 /// Revalidate the live view before any cache hit; a locked project never falls back.
 pub(crate) fn cache(scope: Option<&Scope>, ordinary: PathBuf, name: &str) -> Result<PathBuf, Error> {
     let Some(scope) = scope else { return Ok(ordinary) };
     crate::project::vault::require_path(&scope.storage.view_root)?;
-    let dir = scope.storage.view_root.join(".vault-calcifer").join(name);
+    let dir = scope.storage.view_root.join(OWN).join(name);
     fs::create_dir_all(&dir).map_err(|_| error("cannot open private code staging"))?;
     platform::durable::set_mode(&dir, 0o700).map_err(|_| error("cannot protect private code staging"))?;
     Ok(dir)
@@ -398,7 +401,7 @@ pub(crate) fn input_root(out_dir: &Path, ordinary: &Path) -> Result<PathBuf, Err
     let Some(scope) = of_output(out_dir)? else {
         return Ok(ordinary.to_owned());
     };
-    let path = scope.storage.view_root.join(".vault-inputs");
+    let path = scope.storage.view_root.join(crate::runs::files::STAGED);
     fs::create_dir_all(&path).map_err(|_| error("cannot open private input staging"))?;
     platform::durable::set_mode(&path, 0o700)
         .map_err(|_| error("cannot protect private input staging"))?;

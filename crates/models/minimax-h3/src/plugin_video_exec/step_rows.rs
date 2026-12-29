@@ -154,11 +154,13 @@ pub(super) fn resolve_reference_image_short_edge(
     *candidates.last().unwrap_or(&256)
 }
 
-/// The rows of one denoise step, and into how many stretches they fall that are modulated alike.
+/// The rows of one denoise step, how many of them it makes, where the others are only read, and into how many stretches they fall
+/// that are modulated alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StepRows {
     pub(crate) fewest: usize,
     pub(crate) most: usize,
+    pub(crate) made: usize,
     pub(crate) stretches: usize,
 }
 
@@ -203,6 +205,7 @@ impl MinimaxH3Request {
         let target =
             H3SequenceGeometry::build(self.width, self.height, frames, 128, Vec::new()).map_err(geometry)?;
         let mut rows = target.total_tokens - if self.generate_audio { 0 } else { target.audio_tokens };
+        let made = rows;
         if let Some(plate) = plate {
             let (fewest, most) =
                 kept(self.width, self.height, plate.guide_frames as usize, plate.guide_video_latents as usize);
@@ -277,7 +280,7 @@ impl MinimaxH3Request {
             vision += reference_image_vision_tokens(w, h);
             stretches += 3;
         }
-        Ok(StepRows { fewest: rows + vision, most: rows + vision + may_stay, stretches })
+        Ok(StepRows { fewest: rows + vision, most: rows + vision + may_stay, made, stretches })
     }
 
     /// What a redo of a part of `source` renders.
@@ -351,7 +354,7 @@ impl MinimaxH3UpscaleRequest {
         let rows = plan.windows.iter().map(|window| window.num_rows).max()?;
         let resizer = LatentResizer3DConfig::canonical();
         let latents = plan.upscale_passes_latent_hw.iter().map(|&hw| latent_resizer_bytes(&resizer, latent_frames as usize, hw)).max();
-        Some((StepRows { fewest: rows, most: rows, stretches: 3 }, latents.unwrap_or(0)))
+        Some((StepRows { fewest: rows, most: rows, made: rows, stretches: 3 }, latents.unwrap_or(0)))
     }
 }
 

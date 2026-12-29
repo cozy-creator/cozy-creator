@@ -1,0 +1,48 @@
+name: FFmpeg
+description: The FFmpeg that Cozy installs on Linux x64, as `crates/platform/src/tools.rs` pins it
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        set -euo pipefail
+        pin="$(sed -n '/("linux", "x86_64") => riedl!(/,/),/p' crates/platform/src/tools.rs | sed -nE 's/^ +"([^"]+)",?$/\1/p' | xargs)"
+        read -r build ffmpeg ffprobe rest <<< "$pin"
+        [[ "$build" == linux/amd64/* && "$ffmpeg" =~ ^[0-9a-f]{64}$ && "$ffprobe" =~ ^[0-9a-f]{64}$ && -z "$rest" ]] \
+          || { echo "::error::tools.rs pins no FFmpeg for Linux x64 that this can read: $pin"; exit 1; }
+        dir="$RUNNER_TOOL_CACHE/ffmpeg/${build##*/}"
+        printf '%s\n' "build=$build" "ffmpeg=$ffmpeg" "ffprobe=$ffprobe" "dir=$dir" "key=ffmpeg-${ffmpeg:0:12}-${ffprobe:0:12}" >> "$GITHUB_OUTPUT"
+        echo "$dir" >> "$GITHUB_PATH"
+    - id: cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.pin.outputs.dir }}
+        key: ${{ steps.pin.outputs.key }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        BUILD: ${{ steps.pin.outputs.build }}
+        DIR: ${{ steps.pin.outputs.dir }}
+        ffmpeg: ${{ steps.pin.outputs.ffmpeg }}
+        ffprobe: ${{ steps.pin.outputs.ffprobe }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$DIR"
+        for tool in ffmpeg ffprobe; do
+          for try in 1 2 3 4 5; do
+            curl -fsSL "https://ffmpeg.martin-riedl.de/download/$BUILD/$tool.zip" -o "$RUNNER_TEMP/$tool.zip" \
+              && echo "${!tool}  $RUNNER_TEMP/$tool.zip" | sha256sum --check --quiet && break
+            [ "$try" -lt 5 ] || { echo "::error::$tool: no download with the pinned checksum in 5 tries"; exit 1; }
+            sleep $((try * 10))
+          done
+          unzip -q -o "$RUNNER_TEMP/$tool.zip" "$tool" -d "$DIR"
+        done
+    # A branch finds only its own caches, its base's and master's: each trial branch would keep one more copy that no other can use.
+    - if: steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/'))
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.pin.outputs.dir }}
+        key: ${{ steps.pin.outputs.key }}
+    - shell: bash
+      run: ffmpeg -version | head -1 && ffprobe -version | head -1
