@@ -322,15 +322,9 @@ pub(super) struct DirectorLoopState {
     pub message_undo_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_shot_id: Option<String>,
-    /// Set of `(name_key(shot_id), film_id)` pairs inspected via `watch_shot`.
-    #[serde(default)]
-    pub watched_films: BTreeSet<(String, String)>,
     /// Most recently rendered `film_id` per `name_key(shot_id)`.
     #[serde(default)]
     pub latest_film_by_shot: BTreeMap<String, String>,
-    /// Those of them that Qwen4 saw beside a picture of what they have to match (`director_compare`): accepting one says what differs.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub compared_films: BTreeSet<String>,
     /// Plain-English diagnoses recorded per `film_id`.
     #[serde(default)]
     pub diagnoses_by_film: BTreeMap<String, String>,
@@ -1268,8 +1262,6 @@ pub(super) async fn execute_propose_loop(
         status_message: "Awaiting explicit approval click to start rendering.".to_owned(),
         message_undo_tag: Some(format!("director_loop:{proposal_id}")),
         current_shot_id: None,
-        watched_films: BTreeSet::new(),
-        compared_films: BTreeSet::new(),
         latest_film_by_shot: BTreeMap::new(),
         diagnoses_by_film: BTreeMap::new(),
         rendered_films_by_shot: BTreeMap::new(),
@@ -1670,7 +1662,7 @@ pub(super) fn execute_watch_shot(
             all => all,
         },
     };
-    rel_timestamps.truncate(room);
+    let left_out = rel_timestamps.split_off(room.min(rel_timestamps.len()));
     let file_timestamps: Vec<f64> = rel_timestamps.iter().map(|t| offset_s + *t).collect();
     if let Some(c) = args.crop {
         c.validate()
@@ -1731,6 +1723,9 @@ pub(super) fn execute_watch_shot(
         "audio": audio_meta,
         "frame_markers": markers.join(" "),
     });
+    if !left_out.is_empty() {
+        summary["not_shown_s"] = json!(left_out);
+    }
     if !compare.is_empty() {
         summary["compare_with"] = json!(compare);
     }
@@ -2791,8 +2786,8 @@ pub(super) async fn prepare_resume(
         known_price(&other)?;
         let name = other.target_machine.clone().unwrap_or_default();
         state.status_message = match &state.target_machine {
-            Some(was) if *was != name => format!("{was} isn't ready any more, {name} is."),
-            _ => format!("The price of {name} has changed."),
+            Some(was) if req.on.is_empty() => format!("{was} isn't ready any more, {name} is."),
+            _ => format!("{name} has another price than was agreed to."),
         };
         state.other_machine = Some(DirectorLoopMachine { name, usd_micros_per_hour: other.hourly_usd_micros, estimated_per_render_usd_micros: other.estimated_per_render_usd_micros.filter(|_| !other.is_local_machine) });
         return waits(project, state);
@@ -3026,6 +3021,16 @@ struct WatchHistoryEntry {
     film_id: String,
     digests: Vec<String>,
     compacted: bool,
+    /// Qwen4 was asked with these pictures among its messages.
+    seen: bool,
+    /// Among them is one of what the film has to match (`director_compare`): accepting it says what differs.
+    compared: bool,
+}
+
+/// The look at `film_id` that Qwen4 still has before it: its pictures are among the messages, and it has been asked with them. No other look counts, not one from
+/// before a pause, nor one of the same answer, nor one whose pictures gave way to others.
+fn in_view<'a>(looks: &'a [WatchHistoryEntry], shot_key: &str, film_id: &str) -> Option<&'a WatchHistoryEntry> {
+    looks.iter().rev().find(|look| look.seen && !look.compacted && look.shot_key == shot_key && look.film_id == film_id)
 }
 
 fn compact_watch_history(
@@ -3554,7 +3559,7 @@ async fn run_approved_loop(
             .collect();
         let unwatched: Vec<&str> = remaining
             .iter()
-            .filter(|shot| state.latest_film_by_shot.get(&name_key(shot)).is_some_and(|film| !state.watched_films.contains(&(name_key(shot), film.clone()))))
+            .filter(|shot| state.latest_film_by_shot.contains_key(&name_key(shot)))
             .map(String::as_str)
             .collect();
         let prompt = format!(
@@ -3696,6 +3701,7 @@ async fn run_approved_loop(
                 messages: messages.clone(),
             }) => match res {
                 Ok(reply) => {
+                    watch_entries.iter_mut().filter(|look| !look.compacted).for_each(|look| look.seen = true);
                     let dispatched = vlm_dispatched_run
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3829,7 +3835,7 @@ async fn run_approved_loop(
                 break;
             }
 
-            let mut watch_images_for_msg: Option<(String, String, Vec<String>)> = None;
+            let mut watch_images_for_msg: Option<(String, String, Vec<String>, bool)> = None;
             if matches!(call.name.as_str(), RENDER_SHOT_TOOL | ACCEPT_SHOT_TOOL) {
                 again.extend(fallen_out(&project, &box_id, &box_name, state).await?);
             }
@@ -3925,9 +3931,7 @@ async fn run_approved_loop(
                                     if let Some(prev_film_id) =
                                         state.latest_film_by_shot.get(&shot_key).cloned()
                                     {
-                                        if !state
-                                            .watched_films
-                                            .contains(&(shot_key.clone(), prev_film_id.clone()))
+                                        if in_view(&watch_entries, &shot_key, &prev_film_id).is_none()
                                         {
                                             retry_reject = Some(Did::failed(
                                                 json!({
@@ -3935,7 +3939,7 @@ async fn run_approved_loop(
                                                     "shot_id": args.shot_id,
                                                     "film_id": prev_film_id,
                                                     "message": format!(
-                                                        "Watch film `{prev_film_id}` of shot `{}` with watch_shot before retrying it.",
+                                                        "You don't have film `{prev_film_id}` of shot `{}` before you now. Watch it with watch_shot, and render again in your next answer.",
                                                         args.shot_id
                                                     )
                                                 })
@@ -4304,16 +4308,12 @@ async fn run_approved_loop(
                     match tokio::task::block_in_place(|| execute_watch_shot(&api, &project, &box_id, &box_name, &call.arguments)) {
                         Ok((did, shot_id, film_id, digests, compared)) => {
                             let sk = name_key(&shot_id);
-                            if compared {
-                                state.compared_films.insert(film_id.clone());
-                            }
                             // The film that was there before the loop, looked at without `render_shot` before: a render after it is a second try, not "made already".
                             if !state.latest_film_by_shot.contains_key(&sk) {
                                 state.made(&shot_id, &film_id);
                             }
-                            state.watched_films.insert((sk.clone(), film_id.clone()));
                             save_state(&project, state)?;
-                            watch_images_for_msg = Some((sk, film_id, digests));
+                            watch_images_for_msg = Some((sk, film_id, digests, compared));
                             did
                         }
                         Err(err) => Did::failed(err.message.clone(), "Could not watch shot"),
@@ -4380,21 +4380,21 @@ async fn run_approved_loop(
                                     .to_string(),
                                     "Another film was chosen meanwhile",
                                 )
-                            } else if !state.watched_films.contains(&(sk.clone(), film_id.clone())) {
+                            } else if in_view(&watch_entries, &sk, &film_id).is_none() {
                                 Did::failed(
                                     json!({
                                         "status": "watch_required",
                                         "shot_id": args.shot_id,
                                         "film_id": film_id,
                                         "message": format!(
-                                            "Watch film `{film_id}` of shot `{}` with watch_shot before accepting it.",
+                                            "You don't have film `{film_id}` of shot `{}` before you now. Watch it with watch_shot before accepting it, and judge it in your next answer.",
                                             args.shot_id
                                         )
                                     })
                                     .to_string(),
                                     "Watch film before accepting",
                                 )
-                            } else if state.compared_films.contains(&film_id) && args.differs.as_deref().is_none_or(|differs| differs.trim().is_empty()) {
+                            } else if in_view(&watch_entries, &sk, &film_id).is_some_and(|look| look.compared) && args.differs.as_deref().is_none_or(|differs| differs.trim().is_empty()) {
                                 Did::failed(
                                     json!({
                                         "status": "differences_unsaid",
@@ -4780,7 +4780,7 @@ async fn run_approved_loop(
             };
 
             let msg_idx = messages.len();
-            if let Some((shot_key, film_id, digests)) = watch_images_for_msg {
+            if let Some((shot_key, film_id, digests, compared)) = watch_images_for_msg {
                 messages.push(json!({
                     "role": "tool",
                     "call": call.id,
@@ -4793,6 +4793,8 @@ async fn run_approved_loop(
                     film_id,
                     digests,
                     compacted: false,
+                    seen: false,
+                    compared,
                 });
                 let (released, still_needed) =
                     compact_watch_history(&mut messages, &mut watch_entries, None);

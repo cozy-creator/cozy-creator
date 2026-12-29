@@ -256,6 +256,62 @@ fn a_film_from_before_the_loop_that_was_found_wrong_is_made_again() {
     });
 }
 
+const UNSEEN: &str = "before you now. Watch it with watch_shot before accepting it";
+
+/// It was watched, and then the loop was paused: after Go on Qwen4 has only the words of that look, so it doesn't count, and the shot is to be watched first.
+#[test]
+fn a_look_from_before_a_pause_doesnt_count() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1)])).await;
+        film.makes(1).await;
+        assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Paused);
+        let qwen4 = Qwen4::says(&film, [accept(S1), render(S1), watch(S1), accept(S1)]);
+        let (_, end) = goes_on(&film, DirectorLoopResume::default(), qwen4.clone()).await.unwrap();
+        let done = ends(&film, end.unwrap()).await;
+        assert!(qwen4.was_told("to be watched first: s1") && qwen4.was_told(UNSEEN) && qwen4.was_told("and render again in your next answer"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 1), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Watched and accepted in one answer: Qwen4 hadn't been sent a frame yet.
+#[test]
+fn a_look_of_the_same_answer_doesnt_count() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let qwen4 = Qwen4::says(&film, [render(S1), and(watch(S1), accept(S1)), accept(S1)]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told(UNSEEN), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 1), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Twelve pictures stay before Qwen4: a look whose pictures gave way to later ones doesn't count any more.
+#[test]
+fn a_look_that_gave_way_to_others_doesnt_count() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let qwen4 = Qwen4::says(&film, [render(S1), render("s2"), watch(S1), watch("s2"), watch("s2"), accept(S1), watch(S1), and(accept(S1), accept("s2"))]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told(UNSEEN), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Nobody was found of whom the shot takes over: there's nothing to compare, and nothing is asked of it.
 #[test]
 fn without_a_picture_nothing_is_said_of_likeness() {
@@ -383,7 +439,7 @@ fn a_new_film_of_an_accepted_shot_is_watched_too() {
         film.makes(1).await;
         film.makes(2).await;
         let done = ends(&film, end).await;
-        assert!(qwen4.was_told("not the one you accepted") && qwen4.was_told("with watch_shot before accepting it"), "{}", qwen4.told.lock().unwrap());
+        assert!(qwen4.was_told("not the one you accepted") && qwen4.was_told(UNSEEN), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await, film.films(S1).len()), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
         film.api.down().await.unwrap();
     });
