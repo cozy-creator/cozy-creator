@@ -844,7 +844,7 @@ const EDIT_SLOTS: &[SlotSpec] = &[
     h3_plate_slot("head_swap", "alissonerdx/minimax-h3-head-swap@0.1.0", "request.edit == \"head_swap\""),
     h3_plate_slot("style_transfer", "alissonerdx/minimax-h3-style-transfer@0.1.0", "request.edit == \"style_transfer\""),
     h3_plate_slot("vfx_edit", "alissonerdx/minimax-h3-vfx-edit@0.1.0", "request.edit == \"vfx_edit\""),
-    h3_plate_slot("motion_transfer", "alissonerdx/minimax-h3-motion-transfer@0.1.0", "request.edit == \"motion_transfer\""),
+    h3_plate_slot("motion_transfer", "alissonerdx/minimax-h3-motion-transfer@0.2.0", "request.edit == \"motion_transfer\""),
 ];
 
 const H3_BASE_COMPONENT_USE: &[(&str, &[&str])] = &[

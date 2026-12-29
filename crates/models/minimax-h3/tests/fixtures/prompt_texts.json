@@ -1280,5 +1280,53 @@
       "non_diegetic_music:",
       "N/A"
     ]
+  },
+  {
+    "name": "motion transfer, as a person types it",
+    "request": {
+      "plate": "plate_file",
+      "edit": "motion_transfer",
+      "duration_s": 5,
+      "prompt": {
+        "text": "<hero> takes the dancer's place.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "?"
+    ]
+  },
+  {
+    "name": "motion transfer, as Qwen4 writes it, with a further clip and a sound",
+    "request": {
+      "plate": "plate_file",
+      "edit": "motion_transfer",
+      "duration_s": 5,
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is a creature with blue fur and a thick tail, shown in <beast>.\n<rain> is how the rain falls.\n\nsummary:\n[video editing] The dancer in the guide plate is replaced by <Subject 1>, reproducing the exact motion, timing and camera movement of the guide plate.\n\nretention_analysis:\n<Subject 1>: attribute_transfer\n\ndetailed_description:\n[Shot 1] <Subject 1> hops twice and spins around once, in rain like in <rain>. The guide plate's rooftop stays.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "rain",
+            "type": "video",
+            "file": "rain_file"
+          },
+          {
+            "key": "beast",
+            "type": "image",
+            "file": "beast_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "?"
+    ]
   }
 ]

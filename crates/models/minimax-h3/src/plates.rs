@@ -24,7 +24,7 @@ pub const H3_PLATE_CHARACTER_SWAP_REF: &str = "alissonerdx/minimax-h3-character-
 pub const H3_PLATE_HEAD_SWAP_REF: &str = "alissonerdx/minimax-h3-head-swap@0.1.0";
 pub const H3_PLATE_STYLE_TRANSFER_REF: &str = "alissonerdx/minimax-h3-style-transfer@0.1.0";
 pub const H3_PLATE_VFX_EDIT_REF: &str = "alissonerdx/minimax-h3-vfx-edit@0.1.0";
-pub const H3_PLATE_MOTION_TRANSFER_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.1.0";
+pub const H3_PLATE_MOTION_TRANSFER_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.2.0";
 
 pub const H3_ORB360_DEFAULT_REF: &str = "matlowai/orb360@0.1.1";
 pub const H3_ORB360_TRIGGER: &str = "ORB360_CW";
@@ -128,6 +128,12 @@ impl PlateMode {
         }
     }
 
+    /// Whether H3 gets the clip as an ordinary reference, `<Video 1>`, and not frame by frame on the result's clock (cr-804).
+    #[inline]
+    pub const fn clip_is_a_reference(self) -> bool {
+        matches!(self, Self::MotionTransfer)
+    }
+
     pub fn spec(self) -> PlateSpec {
         PlateSpec {
             mode: self,
@@ -137,8 +143,8 @@ impl PlateMode {
             trigger: self.prompt_trigger().to_owned(),
             default_strength: self.default_strength(),
             extra_input_channels: 0,
-            uses_guide_rows: true,
-            qwen_sees_plate: false,
+            uses_guide_rows: !self.clip_is_a_reference(),
+            qwen_sees_plate: self.clip_is_a_reference(),
             description: self.description().to_owned(),
         }
     }

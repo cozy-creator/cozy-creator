@@ -41,6 +41,9 @@ const REF2VA_TASKS: [&str; 6] = [
     "audio reference",
 ];
 
+/// What the maker of Motion Transfer v2.0 has every text end its shots with.
+const MOTION_TRANSFER_CLOSING: &str = include_str!("motion_transfer_closing.txt");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptReferenceKind {
@@ -54,6 +57,8 @@ pub enum PromptReferenceKind {
     Video,
     /// Aligned edit plate (`qwen_sees_plate == false`); packed last and never named `<Video N>`.
     AnchorVideo,
+    /// The clip of an edit whose LoRA takes it as a reference: `<Video 1>`.
+    SourceVideo,
     /// Soft set/layout picture (`attribute_transfer`, read at 512 px).
     WorldState,
     /// Edit target image (`role == "edit"`); uses `partially_preserved` while applying edits.
@@ -65,7 +70,7 @@ impl PromptReferenceKind {
     pub const fn ref_kind(self) -> RefKind {
         match self {
             Self::Audio => RefKind::Audio,
-            Self::Video | Self::AnchorVideo => RefKind::Video,
+            Self::Video | Self::AnchorVideo | Self::SourceVideo => RefKind::Video,
             _ => RefKind::Image,
         }
     }
@@ -74,7 +79,7 @@ impl PromptReferenceKind {
     pub const fn slot_kind(self) -> &'static str {
         match self {
             Self::Audio => "audio",
-            Self::Video | Self::AnchorVideo => "video",
+            Self::Video | Self::AnchorVideo | Self::SourceVideo => "video",
             _ => "picture",
         }
     }
@@ -89,6 +94,7 @@ impl PromptReferenceKind {
             Self::Audio => "audio",
             Self::Video => "video",
             Self::AnchorVideo => "anchor_video",
+            Self::SourceVideo => "source_video",
             Self::WorldState => "world_state",
             Self::EditImage => "edit_image",
         }
@@ -543,7 +549,12 @@ pub fn segment_call(
     }
 
     let mut work = fill_sections(&normalize_prompt_headers(text), &[("non_diegetic_music", "N/A")]);
-    let sections = parse_sections(&work);
+    // Motion transfer's clip is a reference, and its words are its LoRA's own (cr-804). Qwen4 calls the clip of any edit the guide plate.
+    let from_clip = used.iter().any(|r| r.kind == K::SourceVideo);
+    if from_clip {
+        work = work.replace("the guide plate", "<Video 1>").replace("The guide plate", "<Video 1>");
+    }
+    let mut sections = parse_sections(&work);
 
     let (mut retained, mut copied_audio) = (BTreeSet::new(), BTreeSet::new());
     if let Some(ra) = sections.get("retention_analysis") {
@@ -565,7 +576,14 @@ pub fn segment_call(
         }
     }
 
-    let editing = used.iter().any(|r| r.kind == K::AnchorVideo);
+    if from_clip && !work.contains(MOTION_TRANSFER_CLOSING.trim())
+        && let Some(shots) = sections.get("detailed_description")
+    {
+        let end = shots.body_start + work[shots.body_start..shots.body_end].trim_end().len();
+        work.insert_str(end, &format!(" {}", MOTION_TRANSFER_CLOSING.trim()));
+        sections = parse_sections(&work);
+    }
+    let editing = from_clip || used.iter().any(|r| r.kind == K::AnchorVideo);
     let has_characters = used.iter().any(|r| r.kind == K::Character);
     let used_names: BTreeSet<String> = used.iter().map(|r| r.name.clone()).collect();
     let child: BTreeMap<(String, &'static str), usize> = build_numbering(&used)
@@ -585,7 +603,7 @@ pub fn segment_call(
     // With a picture of who comes back it's told that it makes them, not that it goes on from them.
     if options.continues && !used.iter().any(|r| r.returns) { tasks.insert("video continuation"); }
     if options.keyframes { tasks.insert("keyframe completion"); }
-    if used.iter().any(|r| !matches!(r.kind, K::Audio | K::AnchorVideo)) {
+    if !from_clip && used.iter().any(|r| !matches!(r.kind, K::Audio | K::AnchorVideo)) {
         tasks.insert("reference generation");
     }
 
@@ -641,6 +659,12 @@ pub fn segment_call(
         } else {
             match r.kind {
                 K::Audio => format!("{slot} is the supplied audio reference for <{}>.", r.name),
+                K::SourceVideo => {
+                    if !retained.contains(&(r.name.clone(), "video")) {
+                        retention.push(format!("{slot}: partially_preserved"));
+                    }
+                    format!("{slot} is the source video to edit.")
+                }
                 K::Video if parse_media_label(&r.name).is_some() => format!("{slot} is a video reference."),
                 K::Video => format!("<{}> is the video reference in {slot}.", r.name),
                 K::WorldState => {
@@ -678,7 +702,8 @@ pub fn segment_call(
             && r.kind.ref_kind() == RefKind::Image
             && !matches!(r.kind, K::WorldState | K::EditImage)
         {
-            retention.push(format!("<{}>: {KEEP_LOOK_RETENTION}", r.name));
+            let keeps = if from_clip { "attribute_transfer" } else { KEEP_LOOK_RETENTION };
+            retention.push(format!("<{}>: {keeps}", r.name));
         }
     }
 

@@ -1648,7 +1648,7 @@ async fn prepare_and_encode_h3_conditions(
     }
 
     // 4. Guide video (decoded ONCE with bounded `frame_cap`, encoded, dropped immediately).
-    let owned_guide = if let Some(src) = guide_src {
+    let owned_guide = if let Some(src) = guide_src.filter(|_| !eff_req.clip_is_a_reference()) {
         let frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames;
         let g = decode_video_source(
             src,
