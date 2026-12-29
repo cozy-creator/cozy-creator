@@ -30,6 +30,7 @@ def old_yes(name, button):
     check(f"{name}: a yes to another figure is refused and says so", "not what you agreed to" in words, words[-500:].replace("\n", " ")); check(f"{name}: the page sends what it showed", bool(sent) and sent[-1]["bytes"] > 7e9 and bool(sent[-1]["models"]), sent[-1:])
     check(f"{name}: nothing is set or fetched, and it still asks", budget() == had and gone() < was + 0.3 and note().count() == 1, (budget(), gone()))
 # The chat of a video, with no Qwen4 here and no budget.
+link(40) # as a fast line at home: at a runner's full speed its one disk saves nothing meanwhile
 p.goto(f"{s.base}/nodes/film", timeout=120000); p.get_by_role("button", name="Timeline", exact=True).first.click(timeout=60000); p.locator("#tab-chat").click(timeout=60000); type_in = p.locator(".director-composer [contenteditable]").first; type_in.click(); type_in.type("Make it rain in the second half."); s.shot("chat-0-typed")
 p.locator(".director-send").first.click(); p.locator("#tab-video").click()
 until("the Video tab says that a question waits", lambda: p.locator("#tab-chat .tab-badge-asks").count() == 1, 120); s.shot("chat-1-badge"); p.locator("#tab-chat").click(); words = asks("chat-1-asks"); check("the message stands there once", p.get_by_text("Make it rain in the second half.").count() == 1, p.inner_text(".director-log")[:400])
