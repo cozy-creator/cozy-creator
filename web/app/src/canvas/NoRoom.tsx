@@ -46,7 +46,7 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
         {budget.over && <p className="muted">{budget.over}</p>}
         <div className="ways">
           {held.budget && (
-            <button type="button" className="tb primary canvas-control" disabled={budget.bytes === undefined} onClick={() => store.agreeToDownloads(name, budget.bytes)}>
+            <button type="button" className="tb primary canvas-control" disabled={budget.bytes === undefined} onClick={() => store.agreeToDownloads(name, undefined, budget.bytes)}>
               OK, render
             </button>
           )}
@@ -71,7 +71,7 @@ const GB = 1e9
 export function BudgetField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   return (
     <>
-      <input className="budget canvas-control" inputMode="numeric" aria-label="GB for Cozy's models" value={value} size={Math.max(3, value.length)} onChange={(event) => onChange(event.target.value.replace(/\D/g, "").slice(0, 6))} /> GB
+      <input className="budget canvas-control" inputMode="decimal" aria-label="GB for Cozy's models" value={value} size={Math.max(3, value.length)} onChange={(event) => onChange(event.target.value.replace(/[^\d.]/g, "").slice(0, 13))} /> GB
     </>
   )
 }
@@ -79,12 +79,12 @@ export function BudgetField({ value, onChange }: { value: string; onChange: (val
 /** A budget as it's written: what it comes to (none: the disk has no such room, or nothing is written), that it's `over` what the disk has,
  *  or too `small` for no question to be asked. */
 function useBudget(budget?: Budget | null) {
-  const offered = budget ? String(Math.floor(budget.offered_bytes / GB)) : ""
+  const offered = budget ? String(budget.offered_bytes / GB) : ""
   // Until it's written over it's what is offered now, which can come or grow while the notice stands.
   const [written, setValue] = useState<string>()
   const value = written ?? offered
   if (!budget) return { value, setValue, bytes: undefined }
-  const bytes = value === offered ? budget.offered_bytes : Number(value) * GB
+  const bytes = value === offered ? budget.offered_bytes : Math.round(Number(value) * GB)
   const over = bytes > budget.most_bytes ? `The disk has room for up to ${Math.floor(budget.most_bytes / GB)} GB.` : undefined
   const small = bytes < budget.enough_bytes ? `Running well on your own computer takes about ${diskBytes(budget.enough_bytes)}. With less, Cozy asks before each download.` : undefined
   return { value, setValue, bytes: over || !bytes ? undefined : bytes, over, small }
@@ -92,9 +92,11 @@ function useBudget(budget?: Budget | null) {
 
 /** Before Cozy's models come to a person's own computer (cl-1762): how much of it they may take, told once and changed right here, and one
  *  press lets the render go on. With less than Cozy needs to run well, each render that downloads asks. */
-export function AsksNotice({ name, asks }: { name: string; asks: Asks }) {
+export function AsksNotice({ name, asks, chat = false }: { name: string; asks: Asks; /** For a message in its video's chat, which no rental is ordered for. */ chat?: boolean }) {
   const store = useCanvasStore()
   const { missed } = asks
+  // The disk has no room for it, whatever they agree to.
+  const short = asks.short_bytes > 0
   const [renting, setRenting] = useState(Boolean(missed))
   const budget = useBudget(asks.budget)
   if (renting) return <RentInstead name={name} missed={missed} why={asks.detail} onDone={() => setRenting(false)} />
@@ -110,13 +112,19 @@ export function AsksNotice({ name, asks }: { name: string; asks: Asks }) {
         )}
         <p className="muted">{asks.detail}</p>
         {(budget.over ?? budget.small) && <p className="muted">{budget.over ?? budget.small}</p>}
+        {short && <p className="muted">Free {diskBytes(asks.short_bytes)} more and it goes on here.</p>}
         <div className="ways">
-          <button type="button" className="tb primary canvas-control" disabled={Boolean(asks.budget) && budget.bytes === undefined} onClick={() => store.agreeToDownloads(name, budget.bytes)}>
-            {asks.budget ? "OK, render" : `Download ${asks.size} and render`}
-          </button>
-          <button type="button" className="tb canvas-control" onClick={() => setRenting(true)}>
-            Render on a new rental
-          </button>
+          {!short && (
+            <button type="button" className="tb primary canvas-control" disabled={Boolean(asks.budget) && budget.bytes === undefined} onClick={() => store.agreeToDownloads(name, asks, budget.bytes)}>
+              {asks.budget ? "OK" : `Download ${asks.size}`}
+              {chat ? (asks.budget ? ", go on" : " and go on") : asks.budget ? ", render" : " and render"}
+            </button>
+          )}
+          {!chat && (
+            <button type="button" className={`tb ${short ? "primary" : ""} canvas-control`} onClick={() => setRenting(true)}>
+              Render on a new rental
+            </button>
+          )}
         </div>
       </div>
     </div>

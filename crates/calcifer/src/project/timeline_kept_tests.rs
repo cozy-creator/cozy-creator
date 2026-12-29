@@ -973,7 +973,7 @@ fn a_search_asks_before_it_downloads_its_model_here() {
             let owed = film.project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes.len()).collect::<Vec<_>>();
             assert_eq!((film.runs().await, film.takes(), owed), (2, [1, 0], vec![1]), "it went on without a word");
 
-            film.asks(Method::POST, "assets/Movie/downloads", json!({})).await;
+            film.asks(Method::POST, "assets/Movie/downloads", json!({"bytes": asks.bytes, "models": asks.models})).await;
             let again = film.run(3).await;
             assert_eq!((&again.target, again.spec.downloads.bytes), (&search.target, 37 * GB));
             film.searched(3, Ok(Some(&still_at(root.path())))).await;

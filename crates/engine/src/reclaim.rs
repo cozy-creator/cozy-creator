@@ -993,8 +993,10 @@ pub(crate) fn agreed(store: &crate::storage::Store, engine: &crate::execution::E
         }
     }
     let (free, take) = (measure(store.root()).map_or(0, |disk| disk.available), usage().map_or(0, |usage| usage.models));
-    let asks = room::asks(needs, &[], take, free, store.budget());
+    let clears = usage().map_or(0, |usage| usage.reclaimable);
+    let asks = room::asks(needs, &[], take, free, clears, store.budget());
     let agree = match &asks.budget {
+        _ if asks.short_bytes > 0 => room::ways(&asks),
         Some(budget) => format!("To agree: `{}`, and run it again.", room::sets(budget)),
         None => "A render asks you for that. For no more questions allow them 100 GB: `cozy config set machine.models_budget 100GB`.".to_owned(),
     };

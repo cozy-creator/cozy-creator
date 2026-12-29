@@ -1,4 +1,5 @@
 import type {
+  Asks,
   Account,
   Appearance,
   Agreed,
@@ -966,9 +967,11 @@ export class Client {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
   }
 
-  /** Asset `name`'s renders that wait for a person's word may download to this computer; with `budget`, the models there may take that much. */
-  async agreeToDownloads(id: string, name: string, budget?: number, once?: AbortSignal): Promise<void> {
-    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/downloads`, { method: "POST", body: JSON.stringify({ budget_bytes: budget }), headers: { "Content-Type": "application/json" } }, { once })
+  /** Asset `name`'s renders that wait for a person's word may download what they were `shown`, and no more, to this computer; with `budget`,
+   *  the models there may take that much. */
+  async agreeToDownloads(id: string, name: string, shown?: Pick<Asks, "bytes" | "models">, budget?: number, once?: AbortSignal): Promise<void> {
+    const said = { bytes: shown?.bytes ?? 0, models: shown?.models ?? [], budget_bytes: budget }
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/downloads`, { method: "POST", body: JSON.stringify(said), headers: { "Content-Type": "application/json" } }, { once })
   }
 
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */
