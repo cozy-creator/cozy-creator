@@ -41,17 +41,18 @@ export function isVideoTimelineNode(view: NodeRecord | undefined): boolean {
 const MOVED = ["first_frame", "last_frame", "keyframes", "seed"]
 
 /** An H3 box's fields once its own words are its timeline's first shot, of its length and seed, and with its pictures. What else the box says
- * (Quality, Turbo, sound) goes for all its shots. One of more than 15 seconds has only its words: it's rendered as its box, which keeps the rest. */
-export function timelineFromWords(view: NodeRecord): { [FIELD]: VideoPlanV2; [moved: string]: unknown } {
-  const plan = planFromWords(view)
-  if (plan.frames > MAX_SHOT_FRAMES) return { [FIELD]: { ...plan, shots: plan.shots.map(({ seed: _seed, keyframes: _keyframes, ...shot }) => shot) } }
+ * (Quality, Turbo, sound) goes for all its shots. One of more than 15 seconds has only its words: it's rendered as its box, which keeps the rest.
+ * `chosen`: what Qwen4 read out of the words and the box shows. Nobody reads a shot's words for that, so the shot says it itself. */
+export function timelineFromWords(view: NodeRecord, chosen: Readonly<Record<string, unknown>> = {}): { [FIELD]: VideoPlanV2; [moved: string]: unknown } {
+  const plan = planFromWords(view, chosen)
+  if (plan.frames > MAX_SHOT_FRAMES) return { [FIELD]: { ...plan, shots: plan.shots.map(({ seed: _seed, keyframes: _keyframes, generate_audio: _sound, hear_source_audio: _hears, ...shot }) => shot) } }
   return { [FIELD]: plan, ...Object.fromEntries(MOVED.filter((field) => valueIn(view, field) != null).map((field) => [field, null])) }
 }
 
-function planFromWords(view: NodeRecord): VideoPlanV2 {
+function planFromWords(view: NodeRecord, chosen: Readonly<Record<string, unknown>>): VideoPlanV2 {
   const plan = initialPlanV2(undefined, 0)
   const fps = rateOf(plan)
-  const seconds = Number(valueIn(view, "duration_s") ?? valueIn(view, "duration")) || 5
+  const seconds = Number(valueIn(view, "duration_s") ?? valueIn(view, "duration") ?? chosen.duration_s) || 5
   const frames = Math.max(1, Math.round(seconds * fps))
   const picture = (field: string, at_s: number): ShotKeyframe[] => {
     const image = valueIn(view, field)
@@ -60,11 +61,12 @@ function planFromWords(view: NodeRecord): VideoPlanV2 {
   const pinned = valueIn(view, "keyframes")
   const keyframes = [...picture("first_frame", 0), ...(Array.isArray(pinned) ? (pinned as ShotKeyframe[]) : []), ...picture("last_frame", maxKeyframeSeconds(frames, fps))].sort((a, b) => a.at_s - b.at_s)
   const seed = Number(valueIn(view, "seed") ?? NaN)
+  const sound = Object.fromEntries((["generate_audio", "hear_source_audio"] as const).filter((field) => valueIn(view, field) == null && typeof chosen[field] === "boolean").map((field) => [field, chosen[field] as boolean]))
   const { plan: made, shotId } = addShotAndClip(plan, { at: 0, prompt: String(valueIn(view, "prompt") ?? ""), keyframes })
   return {
     ...made,
     frames,
-    shots: made.shots.map((shot) => (shot.id === shotId ? { ...shot, frames, ...(Number.isInteger(seed) ? { seed } : {}) } : shot)),
+    shots: made.shots.map((shot) => (shot.id === shotId ? { ...shot, frames, ...(Number.isInteger(seed) ? { seed } : {}), ...sound } : shot)),
     clips: made.clips.map((clip) => ({ ...clip, out: frames })),
   }
 }
