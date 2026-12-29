@@ -738,11 +738,17 @@ impl Fetch {
         if !kept.is_empty() {
             return Ok(());
         }
+        // A link is looked at where its file is: not in a folder that doesn't answer. All are asked for before the first is wanted, else what
+        // comes after it would never be.
+        if self.machine.shared().is_some() {
+            for (header, components) in selected {
+                let checkpoint = checkpoint(self.store(), header)?;
+                self.machine.answers(&storage::chunks_for_checkpoint(self.store(), &checkpoint, components).objects).map_err(failed)?;
+            }
+        }
         for (header, components) in selected {
             let checkpoint = checkpoint(self.store(), header)?;
             let resolved = storage::chunks_for_checkpoint(self.store(), &checkpoint, components);
-            // A link is looked at where its file is: not in a folder that doesn't answer.
-            self.machine.answers(&resolved.objects).map_err(failed)?;
             let grant_components: &[String] = if resolved.uses_side_file_tables {
                 &[]
             } else {

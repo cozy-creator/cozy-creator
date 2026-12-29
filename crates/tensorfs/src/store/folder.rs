@@ -72,7 +72,7 @@ impl Store {
     }
 
     /// `object` at `dest`, the one store-to-folder writer: inside this store a hard link of its
-    /// blob; in a folder its caller owns a checked copy, where an edit must not reach the stored
+    /// blob, or a copy where that's a link to others' (`link`); in a folder its caller owns a checked copy, where an edit must not reach the stored
     /// object. A file already there stays only when it holds exactly these bytes.
     pub fn materialize(&self, object: &ObjectRef, dest: &Path) -> Result<()> {
         let src = self.path(object)?;
@@ -85,7 +85,7 @@ impl Store {
             let (temp, file) = temp_beside(dest)?;
             drop(file);
             let _ = fs::remove_file(&temp);
-            if fs::hard_link(&src, &temp).is_ok() {
+            if !self.is_link(&object.sha256) && fs::hard_link(&src, &temp).is_ok() {
                 return fs::rename(&temp, dest).map_err(fail("rename into", dest));
             }
         } else if File::open(dest).ok().is_some_and(|mut held| same_bytes(&mut held, object)) {

@@ -128,6 +128,11 @@ fn a_shared_file_is_linked_once_it_was_hashed_and_a_damaged_one_comes_from_the_o
         assert!(stage.store.read(object).unwrap() == bytes && stage.reader().inner().read_document(object).unwrap() == bytes);
     }
     assert_eq!([&good, &bad, &small].map(|object| stage.store.is_link(&object.sha256)), [cfg!(unix), false, false]);
+    // A snapshot in the store holds the bytes, not a second link that nobody would check.
+    let snapshot = stage.store.root().join("tmp/snapshot/weights");
+    stage.store.materialize(&good, &snapshot).unwrap();
+    assert!(fs::symlink_metadata(&snapshot).unwrap().is_file() && fs::read(&snapshot).unwrap() == large(1));
+    fs::remove_dir_all(snapshot.parent().unwrap()).unwrap();
     assert_eq!(all(&stage.base()), before, "the shared folder is only read");
     stage.fetch(&[&good]).unwrap();
     assert_eq!(stage.asked(), Vec::<String>::new());

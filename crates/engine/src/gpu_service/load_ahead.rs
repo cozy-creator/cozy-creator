@@ -363,7 +363,7 @@ impl Pool {
                     _ => state.held_back.clone(),
                 }
             };
-            let chunks = crate::stage::ordered(&self.store, &item.selected());
+            let chunks = self.to_stage(&item.selected());
             if chunks.is_empty() {
                 continue;
             }

@@ -3334,6 +3334,16 @@ impl Pool {
         self.machine.get().is_none_or(|machine| plan.read().iter().all(|(header, components)| machine.reaches(header, components)))
     }
 
+    /// What of `selected` is read into RAM ahead, in order: nothing that's linked from a folder known not to answer, whose readers would hang
+    /// and keep every other model's from beginning.
+    fn to_stage(&self, selected: &[(String, Vec<String>)]) -> Vec<crate::stage::Chunk> {
+        let mut chunks = crate::stage::ordered(&self.store, selected);
+        if self.machine.get().and_then(|machine| machine.shared()).is_some_and(|folder| !folder.answering()) {
+            chunks.retain(|chunk| !self.store.is_link(&chunk.object.sha256));
+        }
+        chunks
+    }
+
     fn sync_permanent_rank_models(
         &self,
         ranks: &[(PhysicalGpuId, u64, Option<u32>)],
@@ -13512,6 +13522,7 @@ mod option_b_pool_tests {
             Some(crate::access::Fetch::new(machine.clone(), hub.clone(), u64::MAX)),
             None,
         );
+        let both_fetch = crate::access::Fetch::new(machine.clone(), hub.clone(), u64::MAX);
         let offline_plan = plan_for("warm-offline", &local_header);
         let no_hub = hub.clone().map(|hub| crate::hub::Source { origin: "not a hub".into(), ..hub });
         let offline_fetch = crate::access::Fetch::new(machine.clone(), no_hub, u64::MAX);
@@ -13561,6 +13572,10 @@ mod option_b_pool_tests {
 
             // A load that nobody waits for asks first too, with nothing to download: it would hold the GPU as long as the folder hangs.
             assert!(!pool.can_be_read(&linked_plan) && pool.can_be_read(&local_plan));
+            assert_eq!((pool.to_stage(&linked_plan.read()).len(), pool.to_stage(&local_plan.read()).len()), (0, 1));
+            // Refused as a whole, and again: what comes first isn't wanted without what comes after it.
+            let both = [local_plan.read(), linked_plan.read()].concat();
+            assert!(both_fetch.keep(&both).is_err() && both_fetch.keep(&both).is_err());
             pool.set_members("w", vec![unfetched_member]);
             pool.keep(&engine, "w");
             assert_eq!((pool.members("w")[0].1, pool.level(&linked_plan.construction)), (AWAY, None));
