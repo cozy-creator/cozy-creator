@@ -2856,13 +2856,14 @@ pub struct DirectorLoopView {
     pub max_retries_per_shot: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attempts_by_shot: BTreeMap<String, u32>,
-    pub estimated_per_render_usd_micros: u64,
-    #[serde(default)]
-    pub max_single_render_overrun_usd_micros: u64,
+    /// What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_per_render_usd_micros: Option<u64>,
     pub is_local_machine: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_machine: Option<String>,
-    pub default_max_usd_micros: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_usd_micros: Option<u64>,
     pub max_usd_micros: u64,
     pub spent_usd_micros: u64,
     pub in_flight_reserved_usd_micros: u64,

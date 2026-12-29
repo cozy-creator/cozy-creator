@@ -60,6 +60,8 @@ mod picture_size_tests;
 #[cfg(test)]
 mod timeline_kept_tests;
 #[cfg(test)]
+mod director_loop_walk_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod director_tests;
@@ -1944,16 +1946,7 @@ impl Project {
         for cancel in active {
             let _ = cancel.send(true);
         }
-        let active_loops: Vec<_> = self
-            .director_loop_active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        for active_loop in active_loops {
-            let _ = active_loop.cancel.send(true);
-        }
+        // A director loop isn't told: as stopped by its person it would cancel the shot that's being made, which goes on once Cozy is back.
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.stopped = true;
         std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);
@@ -5692,6 +5685,19 @@ impl Asking {
             // A timeline that can't be rendered yet leaves its box as it is.
             let _ = video_timeline::shoot(api, held);
         }
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let stand = doc.stand(&lock);
+        Some(Self { doc, lock, stand })
+    }
+
+    /// `folder` as it stands, but for box `name`, which is its timeline's `shot` alone as H3 gets it, without its references. None: there's none such.
+    fn of_shot(folder: &Folder, name: &str, shot: &str) -> Option<Self> {
+        let lock = folder.lock().ok()?;
+        let mut written = folder.written().ok()?;
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let alone = video_timeline::alone(&doc, doc.find(name)?, shot)?;
+        let at = written.find(name)?;
+        alone.into_iter().for_each(|(field, value)| written.boxes[at].set(&field, value));
         let doc = Doc::of(folder, &written, &lock).ok()?;
         let stand = doc.stand(&lock);
         Some(Self { doc, lock, stand })

@@ -67,7 +67,6 @@ function baseLoop(overrides = {}) {
     renders_used: 0,
     max_retries_per_shot: 1,
     estimated_per_render_usd_micros: 150_000,
-    max_single_render_overrun_usd_micros: 300_000,
     is_local_machine: false,
     target_machine: "gpu-pod-1",
     default_max_usd_micros: 600_000,
@@ -100,10 +99,7 @@ describe("directorLoop view-model helpers", () => {
     assert.equal(summary.mayRewriteScriptsText, "May rewrite scripts of: Opening (s1), Harbor (s2)")
     assert.equal(summary.maxRendersText, "At most 4 renders (up to 1 retry/shot)")
     assert.equal(summary.estimatedCostText, "~$0.15 / render on gpu-pod-1")
-    assert.ok(
-      summary.overrunNote?.includes("$0.30") && summary.overrunNote.includes("Qwen-4"),
-      `unexpected overrun note: ${summary.overrunNote}`,
-    )
+    assert.match(summary.overrunNote, /under way isn't stopped at this sum/)
     assert.equal(summary.defaultCapInput, "0.60")
     assert.equal(summary.editableCap, true)
     assert.equal(canStartLoop(baseLoop(), "0.60"), true)
@@ -111,12 +107,20 @@ describe("directorLoop view-model helpers", () => {
     assert.equal(canStartLoop(baseLoop(), "bad"), false)
   })
 
+  it("makes no number up where nothing says how long a render takes", () => {
+    const unknown = baseLoop({ estimated_per_render_usd_micros: null, default_max_usd_micros: null })
+    const summary = describeApprovalSummary(unknown)
+    assert.equal(summary.estimatedCostText, "Not known: nothing says yet how long a render takes on gpu-pod-1")
+    assert.equal(summary.defaultCapInput, "")
+    assert.equal(canStartLoop(unknown, ""), false, "the person says the sum")
+    assert.equal(canStartLoop(unknown, "2"), true)
+  })
+
   it("shows No cost on this computer ($0 local GPU) when targeting local GPU", () => {
     const local = baseLoop({
       is_local_machine: true,
       target_machine: "local",
       estimated_per_render_usd_micros: 0,
-      max_single_render_overrun_usd_micros: 0,
       default_max_usd_micros: 0,
       max_usd_micros: 0,
     })

@@ -543,6 +543,19 @@ fn settings(node_fields: &Map<String, Value>, shot: &Shot, hears: bool, is_edit:
     ].into_iter().filter_map(|(field, value)| Some((field.to_owned(), value?))).collect()
 }
 
+/// What asset `i` would say if it were its timeline's `shot` alone: the function that makes it, its words, length and settings.
+pub(super) fn alone(doc: &Doc, i: usize, shot: &str) -> Option<Map<String, Value>> {
+    let timeline = Timeline::from_value(doc.assets[i].video_timeline.as_ref()?).ok()?;
+    let shot = timeline.shot(shot)?;
+    let is_edit = edit_plate(&timeline, shot).is_some();
+    let mut fields = settings(&doc.inputs_of(i), shot, !sound_along(&timeline, shot).is_empty(), is_edit);
+    fields.insert("tool".to_owned(), json!(if is_edit { "_/minimax-h3/edit" } else { "_/minimax-h3/generate" }));
+    fields.insert("prompt".to_owned(), json!(shot.prompt));
+    fields.insert("duration_s".to_owned(), json!(f64::from(shot.frames) / timeline.fps.as_f64()));
+    fields.insert(VIDEO_TIMELINE.to_owned(), Value::Null);
+    Some(fields)
+}
+
 fn take_of(film: &Version) -> Option<ShotTake> {
     let of = film.of_shot.as_ref()?;
     let latents = film.files.get("latents").cloned();

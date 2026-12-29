@@ -45,15 +45,14 @@ export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary
   const maxRendersText = `At most ${loop.max_renders} render${loop.max_renders === 1 ? "" : "s"} (up to ${loop.max_retries_per_shot} ${retryWord}/shot)`
   const estimatedCostText = loop.is_local_machine
     ? "No cost on this computer ($0 local GPU)"
-    : loop.target_machine
-      ? `~${formatUsdMicros(loop.estimated_per_render_usd_micros)} / render on ${loop.target_machine}`
-      : `~${formatUsdMicros(loop.estimated_per_render_usd_micros)} / render (requires a ready GPU machine; never rents)`
-  const overrun = loop.max_single_render_overrun_usd_micros ?? 0
+    : !loop.target_machine
+      ? "Not known: no GPU machine is ready, and this never rents one"
+      : loop.estimated_per_render_usd_micros == null
+        ? `Not known: nothing says yet how long a render takes on ${loop.target_machine}`
+        : `~${formatUsdMicros(loop.estimated_per_render_usd_micros)} / render on ${loop.target_machine}`
   const overrunNote = loop.is_local_machine
     ? null
-    : overrun > 0
-      ? `Each render can take longer than estimated (up to ~${formatUsdMicros(overrun)} per render); loop checks budget before every render, cutout, and Qwen-4 check.`
-      : "Each render can take longer than estimated; loop checks budget before every render, cutout, and Qwen-4 check."
+    : "A render that's under way isn't stopped at this sum. It's looked at before each render, cutout and answer of Qwen4."
   return {
     shotLabels,
     shotsText,
@@ -61,7 +60,7 @@ export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary
     maxRendersText,
     estimatedCostText,
     overrunNote,
-    defaultCapInput: usdMicrosToInput(loop.is_local_machine ? 0 : loop.default_max_usd_micros),
+    defaultCapInput: loop.is_local_machine ? "0.00" : loop.default_max_usd_micros == null ? "" : usdMicrosToInput(loop.default_max_usd_micros),
     editableCap: !loop.is_local_machine,
   }
 }

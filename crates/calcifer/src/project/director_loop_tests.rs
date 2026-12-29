@@ -568,11 +568,10 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
         assert_eq!(proposal.max_renders, 4);
         assert_eq!(proposal.max_retries_per_shot, 1);
         assert!(!proposal.is_local_machine);
-        assert!(proposal.estimated_per_render_usd_micros > 0);
-        assert_eq!(
-            proposal.default_max_usd_micros,
-            proposal.estimated_per_render_usd_micros * 4
-        );
+        // Nothing here says how long a render takes on that machine, or what it costs: no number is made up, and Start wants the person's own sum.
+        assert_eq!((proposal.estimated_per_render_usd_micros, proposal.default_max_usd_micros), (None, None));
+        let unsaid = director_loop::prepare_start(&api, &project, "Movie", DirectorLoopStart::default()).await.err().unwrap();
+        assert_eq!(unsaid.code, "director_loop_sum_missing");
 
         // `POST .../director/loop/start` WITHOUT `Idempotency-Key` MUST fail!
         let no_key_err = director_chat::loop_start(
@@ -640,8 +639,8 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
         let local_prop = local_thread.loop_state.unwrap();
         if platform::Os::CURRENT.local_inference() {
             assert!(local_prop.is_local_machine);
-            assert_eq!(local_prop.estimated_per_render_usd_micros, 0);
-            assert_eq!(local_prop.default_max_usd_micros, 0);
+            assert_eq!(local_prop.estimated_per_render_usd_micros, Some(0));
+            assert_eq!(local_prop.default_max_usd_micros, Some(0));
         }
 
         api.down().await.unwrap();
@@ -2146,63 +2145,15 @@ fn real_shot_aware_quote_and_qwen4_cost_metering() {
         });
         create_video_box(&api, &project, "Movie", tl).await;
         director_loop::toggle_loop(&api, &project, "Movie", true).await.unwrap();
-        let (box_id, _, _) = director_chat::resolve_video_box(&project, "Movie").unwrap();
 
-        // Fallback (no history): 15s 1080p non-turbo MUST quote dramatically higher than 5s 480p turbo!
-        let q_fast = director_loop::quote_ready_machine_for_box(
-            &api,
-            &project,
-            Some(&box_id),
-            Some("Movie"),
-            &["fast_5s".to_owned()],
-            &[],
-        )
-        .unwrap();
-        let q_heavy = director_loop::quote_ready_machine_for_box(
-            &api,
-            &project,
-            Some(&box_id),
-            Some("Movie"),
-            &["heavy_15s".to_owned()],
-            &[],
-        )
-        .unwrap();
-        assert!(
-            q_heavy.estimated_per_render_usd_micros > q_fast.estimated_per_render_usd_micros * 4,
-            "15s 1080p ({}) must quote far above 5s 480p turbo ({}) — never a flat 90s constant",
-            q_heavy.estimated_per_render_usd_micros,
-            q_fast.estimated_per_render_usd_micros
-        );
-        assert!(q_heavy.max_single_render_overrun_usd_micros > q_heavy.estimated_per_render_usd_micros);
-
-        // Historical `RunJournal` timing overrides fallback: 5s 720p took 240s (240_000ms) ->
-        // heavy 15s 1080p quote jumps correspondingly!
-        let _hist = insert_metered_run_row_with_payload(
-            &api,
-            &project,
-            "rental",
-            "_/minimax-h3/generate",
-            json!({ "duration": 5.0, "quality": "720p", "turbo": false }),
-            6_000_000,
-            240_000,
-            RunStatus::Completed,
-        )
-        .await;
-        let q_heavy_hist = director_loop::quote_ready_machine_for_box(
-            &api,
-            &project,
-            Some(&box_id),
-            Some("Movie"),
-            &["heavy_15s".to_owned()],
-            &[],
-        )
-        .unwrap();
-        assert!(
-            q_heavy_hist.estimated_per_render_usd_micros > q_heavy.estimated_per_render_usd_micros,
-            "historical 240s/5s H3 run must increase quote ({} vs fallback {})",
-            q_heavy_hist.estimated_per_render_usd_micros,
-            q_heavy.estimated_per_render_usd_micros
-        );
+        // Each shot is asked about as H3 gets it: its own length and settings, not its box's.
+        let asked = |shot: &str| {
+            let asking = super::Asking::of_shot(&project.folder, "Movie", shot).unwrap();
+            let made = asking.doc.assets[asking.doc.find("Movie").unwrap()].made.clone();
+            ["duration_s", "quality", "turbo"].map(|field| made.get(field).cloned().unwrap_or_default())
+        };
+        assert_eq!(asked("fast_5s"), [json!(5.0), json!("480p"), json!(true)]);
+        assert_eq!(asked("heavy_15s"), [json!(15.0), json!("1080p"), json!(false)]);
 
         // Qwen-4 review/think cost metering: each Qwen-4 round meters its actual `RunJournal` run
         // into `spent_usd_micros` and halts with `BudgetReached` BEFORE the next Qwen-4 step!

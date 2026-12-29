@@ -967,7 +967,11 @@ export type DirectorLoopToggle = { enabled: boolean, };
 
 export type DirectorLoopToggled = { box_id: string, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
 
-export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number }, estimated_per_render_usd_micros: number, max_single_render_overrun_usd_micros: number, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros: number, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null, };
+export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number }, 
+/**
+ * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+ */
+estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null, };
 
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 

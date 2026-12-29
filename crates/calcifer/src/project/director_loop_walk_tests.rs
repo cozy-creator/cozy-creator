@@ -1,0 +1,212 @@
+//! The director loop over the real walk (cl-1848): what it does as something else changes, renders, fails or closes meanwhile. Qwen4 is scripted, and
+//! the machine that makes the films.
+use std::{collections::VecDeque, sync::{Arc, Mutex}, time::Duration};
+
+use api::{
+    calcifer::project::{Called, DirectorLoopResume, DirectorLoopStart, DirectorLoopStatus, DirectorLoopView},
+    error::Error,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::{
+    director_chat::{self, DirectorModel, DirectorModelReply, DirectorModelRequest},
+    director_loop::{self, CalciferLoopExecutor},
+    migrate_tests::build_test_api,
+    plain_tests::deep,
+    timeline_kept_tests::{Film, served},
+    vault::locking_tests::silent_machine,
+};
+use crate::{compute_machine::BoxFuture, store::RunJournal as _};
+
+const S1: &str = "s1";
+
+/// What Qwen4 answers, in turn, and what happens to the project just before it does.
+struct Qwen4 {
+    answers: Mutex<VecDeque<(Option<(Method, String, Value)>, DirectorModelReply)>>,
+    /// What it was told last.
+    told: Mutex<String>,
+    at: String,
+}
+
+impl Qwen4 {
+    fn says(film: &Film, answers: impl IntoIterator<Item = (Option<(Method, String, Value)>, DirectorModelReply)>) -> Arc<Self> {
+        Arc::new(Self { answers: Mutex::new(answers.into_iter().collect()), told: Mutex::default(), at: film.at.clone() })
+    }
+
+    fn was_told(&self, words: &str) -> bool { self.told.lock().unwrap().contains(words) }
+}
+
+impl DirectorModel for Qwen4 {
+    fn complete<'a>(&'a self, req: DirectorModelRequest) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+        Box::pin(async move {
+            *self.told.lock().unwrap() = json!(req.messages).to_string();
+            let Some((first, reply)) = self.answers.lock().unwrap().pop_front() else { return Ok(DirectorModelReply { answer_text: "Done.".into(), ..Default::default() }) };
+            if let Some((how, what, body)) = first {
+                let done = reqwest::Client::new().request(how, format!("{}/{what}", self.at)).json(&body).send().await.unwrap();
+                assert!(done.status().is_success(), "{}", done.text().await.unwrap());
+            }
+            Ok(reply)
+        })
+    }
+}
+
+fn calls(name: &str, args: Value) -> (Option<(Method, String, Value)>, DirectorModelReply) {
+    let id = args.to_string();
+    let call = Called { id: format!("{name}-{id}"), name: name.into(), arguments: id, own: true, did: String::new(), failed: false };
+    (None, DirectorModelReply { calls: vec![call], ..Default::default() })
+}
+
+fn after(first: (Method, &str, Value), answer: (Option<(Method, String, Value)>, DirectorModelReply)) -> (Option<(Method, String, Value)>, DirectorModelReply) {
+    (Some((first.0, first.1.to_owned(), first.2)), answer.1)
+}
+
+const GOOD: &str = "The ferry leaves as it should.";
+
+async fn proposes(film: &Film, shots: &[&str]) {
+    director_loop::toggle_loop(&film.api, &film.project, "Movie", true).await.unwrap();
+    let (id, name, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
+    let asked = json!({"shot_ids": shots, "max_renders": 6, "max_retries_per_shot": 1, "rationale": "A test."});
+    let did = director_loop::execute_propose_loop(&film.api, &film.project, &id, &name, &asked.to_string()).await.unwrap();
+    assert!(!did.failed, "{}", did.output);
+}
+
+type Ends = tokio::sync::oneshot::Receiver<Result<DirectorLoopView, Error>>;
+
+async fn starts(film: &Film, qwen4: Arc<Qwen4>) -> Ends {
+    let asked = DirectorLoopStart { max_usd_micros: Some(5_000_000), ..Default::default() };
+    director_loop::spawn_start_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap()
+}
+
+async fn ends(film: &Film, ends: Ends) -> DirectorLoopView {
+    tokio::time::timeout(Duration::from_secs(90), ends).await.unwrap_or_else(|_| panic!("it doesn't end: {:?}", film.project.jobs.board().ended)).unwrap().unwrap()
+}
+
+async fn view(film: &Film) -> DirectorLoopView {
+    serde_json::from_value(film.asks(Method::GET, "assets/Movie/director", json!({})).await["loop_state"].clone()).unwrap()
+}
+
+/// The person changes the shot's words while Qwen4 looks at its film: it isn't taken for a film of the new words, which are made then.
+#[test]
+fn a_film_isnt_accepted_for_words_it_wasnt_made_for() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let mut changed = film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["fields"]["video_timeline"].clone();
+        changed["shots"][0]["prompt"] = json!("A ferry leaves the quay at night.");
+        let accept = || calls("accept_shot", json!({"shot_id": S1, "reason": GOOD}));
+        let watch = || calls("watch_shot", json!({"shot_id": S1}));
+        let qwen4 = Qwen4::says(&film, [
+            calls("render_shot", json!({"shot_id": S1})), watch(),
+            after((Method::PATCH, "assets/Movie", json!({"fields": {"video_timeline": changed}})), accept()),
+            calls("render_shot", json!({"shot_id": S1, "reason": "It was made for the words of before."})), watch(), accept(),
+        ]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("was changed since"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, film.films(S1).len()), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
+        assert_eq!(film.shown().await.into_iter().filter(|(shot, _, suits)| shot == S1 && *suits).count(), 1, "the first film counts as one of the new words");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Cozy closes while the loop's shot is made. It's made once, Go on waits for it and takes it over, and all it cost is in the sum.
+#[test]
+fn a_restart_loses_neither_the_shot_nor_what_it_cost() {
+    let root = tempfile::tempdir().unwrap();
+    let at = root.path().to_owned();
+    deep(async move {
+        let film = Film::of(&at).await;
+        proposes(&film, &[S1]).await;
+        let qwen4 = Qwen4::says(&film, [calls("render_shot", json!({"shot_id": S1}))]);
+        let _end = starts(&film, qwen4).await;
+        film.accepted(1).await;
+        super::chat_fit_tests::exits(&film.api).await;
+    });
+    let at = root.path().to_owned();
+    deep(async move {
+        let api = build_test_api(&at);
+        let told = silent_machine(&api, "rental", at.join("rental.key")).await;
+        let project = api.projects.open(&api, &at.join("project")).unwrap();
+        let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+        api.calcifer.attach_project(&store).unwrap();
+        super::take_up(&api, &store).unwrap();
+        let film = Film { at: served(&api, &project).await, api, project, told, clip: at.join("clip.mp4") };
+        let paused = view(&film).await;
+        assert_eq!((paused.status, paused.spent_usd_micros), (DirectorLoopStatus::Paused, 0), "{}", paused.status_message);
+        assert!(paused.status_message.contains("still being made"), "{}", paused.status_message);
+
+        let qwen4 = Qwen4::says(&film, [calls("watch_shot", json!({"shot_id": S1})), calls("accept_shot", json!({"shot_id": S1, "reason": GOOD}))]);
+        let end = director_loop::spawn_resume_with(&film.api, &film.project, "Movie", DirectorLoopResume::default(), move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
+        // 100 s at $3.60 an hour.
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        store.journal_write(|tx| Ok(tx.execute("UPDATE runs SET agreed = ?1", [json!({"usd_micros_per_hour": 3_600_000}).to_string()])?)).unwrap();
+        film.makes(1).await;
+        let done = ends(&film, end).await;
+        assert_eq!((done.status, film.runs().await, film.films(S1).len(), done.renders_used), (DirectorLoopStatus::Completed, 1, 1, 1), "{}", done.status_message);
+        assert!(done.spent_usd_micros > 0 && done.in_flight_reserved_usd_micros == 0, "the shot's cost is lost: {done:?}");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The person renders the shot themselves meanwhile: the loop waits, looks at that film, and has paid and tried nothing.
+#[test]
+fn the_persons_own_render_is_waited_for_and_used() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let own = json!({"names": ["Movie"], "on": ["rental"], "video_shot": S1});
+        super::render(&film.api, &film.project.id, serde_json::from_value(own).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        film.accepted(1).await;
+        let qwen4 = Qwen4::says(&film, [calls("render_shot", json!({"shot_id": S1})), calls("watch_shot", json!({"shot_id": S1})), calls("accept_shot", json!({"shot_id": S1, "reason": GOOD}))]);
+        let end = starts(&film, qwen4).await;
+        let waits = async { while !view(&film).await.status_message.contains("Waiting for your own render") { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(30), waits).await.expect("it says what it waits for");
+        film.makes(1).await;
+        let done = ends(&film, end).await;
+        assert_eq!((done.status, film.runs().await, done.renders_used, done.attempts_by_shot.get(S1).copied().unwrap_or(0)), (DirectorLoopStatus::Completed, 1, 0, 0), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Whom Qwen4 wants to take over from a later shot into the one it goes on from isn't looked for, as nothing could be made so; it's told, and goes on.
+#[test]
+fn a_loop_in_the_plan_is_refused_before_anybody_is_cut_out() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": S1, "selector": {"by": "last"}}])).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let qwen4 = Qwen4::says(&film, [
+            calls("render_shot", json!({"shot_id": S1})), calls("render_shot", json!({"shot_id": "s2"})),
+            calls("extract_subject_anchor", json!({"shot_id": "s2", "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": [S1]})),
+        ]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("would wait for each other"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Paused, 2), "somebody was looked for, and paid: {}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// An error ends it with its own words, never as if Cozy had been closed.
+#[test]
+fn an_error_is_told_as_one() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let qwen4 = Qwen4::says(&film, [after((Method::DELETE, "assets/Movie", json!({})), calls("render_shot", json!({"shot_id": S1})))]);
+        let end = starts(&film, qwen4).await;
+        let done = ends(&film, end).await;
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Paused, 0));
+        assert!(done.status_message.contains("because of an error") && done.status_message.contains("deleted"), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}

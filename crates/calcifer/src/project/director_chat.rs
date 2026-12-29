@@ -1953,7 +1953,7 @@ async fn execute_director_loop(
         }
         let final_loop_enabled = director_loop::is_loop_enabled(&project, &box_id).unwrap_or(false);
         let loop_state = if final_loop_enabled {
-            director_loop::read_view(&api, &project, &box_id, &final_name)
+            director_loop::read_view(&api, &project, &box_id, &final_name).await
                 .ok()
                 .flatten()
         } else {
@@ -2263,7 +2263,7 @@ pub(super) async fn read(
     }
     let loop_enabled = director_loop::is_loop_enabled(&project, &box_id).map_err(Refusal)?;
     let loop_state = if loop_enabled {
-        director_loop::read_view(&api, &project, &box_id, &box_name).map_err(Refusal)?
+        director_loop::read_view(&api, &project, &box_id, &box_name).await.map_err(Refusal)?
     } else {
         None
     };

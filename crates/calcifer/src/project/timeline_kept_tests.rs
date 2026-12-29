@@ -9,16 +9,16 @@ use serde_json::{Value, json};
 use super::{Project, assets, migrate_tests::build_test_api, plain_tests::{self, deep}, vault::locking_tests::silent_machine, video_timeline_tests::filmed};
 use crate::{api::Api, store::{RunFilter, RunJournal as _}};
 
-struct Film {
-    api: Arc<Api>,
-    project: Arc<Project>,
-    told: Arc<crate::compute_machine::tests::Told>,
-    clip: PathBuf,
+pub(super) struct Film {
+    pub(super) api: Arc<Api>,
+    pub(super) project: Arc<Project>,
+    pub(super) told: Arc<crate::compute_machine::tests::Told>,
+    pub(super) clip: PathBuf,
     /// The project's address, as a page asks it.
-    at: String,
+    pub(super) at: String,
 }
 
-async fn served(api: &Arc<Api>, project: &Project) -> String {
+pub(super) async fn served(api: &Arc<Api>, project: &Project) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
     let routes = super::routes(api).with_state(api.clone());
@@ -35,7 +35,7 @@ fn two_shots() -> Value {
 }
 
 impl Film {
-    async fn of(root: &std::path::Path) -> Self {
+    pub(super) async fn of(root: &std::path::Path) -> Self {
         let (api, project, _) = plain_tests::stage(root).await;
         Self::within(api, project, root).await
     }
@@ -61,20 +61,20 @@ impl Film {
 
     fn plan(&self) -> Value { self.project.folder.written().unwrap().get("Movie").unwrap().get("video_timeline").cloned().unwrap() }
 
-    fn films(&self, shot: &str) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).iter().map(|film| film.id.clone()).collect() }
+    pub(super) fn films(&self, shot: &str) -> Vec<String> { self.project.folder.lock().unwrap().asset("Movie").unwrap().films_of(shot).iter().map(|film| film.id.clone()).collect() }
 
     /// How many films each of its two shots has.
     fn takes(&self) -> [usize; 2] { ["s1", "s2"].map(|shot| self.films(shot).len()) }
 
     /// What the page is told: of each film its shot, whether it plays, and whether it was made for what the shot says now.
-    async fn shown(&self) -> Vec<(String, bool, bool)> {
+    pub(super) async fn shown(&self) -> Vec<(String, bool, bool)> {
         let model = super::model::of(&self.api, &self.project).await.unwrap();
         let i = model.doc.find("Movie").unwrap();
         model.row(&self.project, i).films.into_iter().map(|film| (film.shot, film.plays, film.suits)).collect()
     }
 
     /// Changes the plan as the page does, and saves it.
-    async fn changes(&self, change: impl FnOnce(&mut Value)) {
+    pub(super) async fn changes(&self, change: impl FnOnce(&mut Value)) {
         let mut plan = self.plan();
         change(&mut plan);
         self.saves(plan).await;
@@ -92,16 +92,16 @@ impl Film {
         super::render(&self.api, &self.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
     }
 
-    async fn runs(&self) -> usize { self.api.projects.store(&self.api, &self.project.id).await.unwrap().runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() }
+    pub(super) async fn runs(&self) -> usize { self.api.projects.store(&self.api, &self.project.id).await.unwrap().runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.len() }
 
-    async fn accepted(&self, number: u64) {
+    pub(super) async fn accepted(&self, number: u64) {
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let there = async { while !store.run_by_number(number).unwrap().is_some_and(|run| run.state == crate::store::State::Accepted) { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), there).await.unwrap_or_else(|_| panic!("run {number} isn't there: {:?}", self.project.jobs.board().ended));
     }
 
     /// Its machine has made run `number`'s film.
-    async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
+    pub(super) async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
 
     async fn makes_a(&self, number: u64, clip: &std::path::Path) {
         self.accepted(number).await;
@@ -133,7 +133,7 @@ impl Film {
         tokio::time::timeout(Duration::from_secs(60), landed).await.unwrap_or_else(|_| panic!("it doesn't land: {:?}, {:?}", self.versions(), self.project.jobs.board().ended));
     }
 
-    async fn asks(&self, how: reqwest::Method, what: &str, body: Value) -> Value {
+    pub(super) async fn asks(&self, how: reqwest::Method, what: &str, body: Value) -> Value {
         let said = reqwest::Client::new().request(how, format!("{}/{what}", self.at)).json(&body).send().await.unwrap();
         let (status, words) = (said.status(), said.text().await.unwrap());
         assert!(status.is_success(), "{what}: {status} {words}");
