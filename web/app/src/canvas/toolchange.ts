@@ -210,10 +210,12 @@ export function hiddenFieldsClearedOnSwitch(
 /** Where `tool` takes the clip that it changes: MiniMax H3 Edit's plate. */
 export const plateOf = (tool: Tool | undefined) => tool?.fields.find(isEditPlate)
 
+/** Whether the words of `field` may mention a clip. */
+const takesClips = (field: ToolField) => field.type === "prompt" && (!field.takes || field.takes.includes("video"))
+
 /** What changes a clip in the package of `tool`, which itself makes a new video from what its words mention: MiniMax H3 Edit for MiniMax H3 (cl-1887). */
 export function clipEditor(tools: Iterable<Tool>, tool: Tool | undefined): Tool | undefined {
-  const mentions = tool?.fields.some((field) => field.type === "prompt" && (!field.takes || field.takes.includes("video")))
-  if (!tool || !mentions || tool.makes !== "video" || tool.fields.some((field) => field.type === "slot" && field.required && field.accept === "video")) return undefined
+  if (!tool || !tool.fields.some(takesClips) || tool.makes !== "video" || tool.fields.some((field) => field.type === "slot" && field.required && field.accept === "video")) return undefined
   return [...tools].find((other) => other.id !== tool.id && other.package === tool.package && other.makes === "video" && !other.hidden_in_palette && plateOf(other))
 }
 
@@ -222,10 +224,12 @@ export const clipsIn = (words: unknown, role: "edit" | "reference", isVideo: (me
   [...new Set(textsIn(words).flatMap(mentionsIn))].filter((mention) => mentionRoleOf(mention).kind === role && isVideo(mention))
 
 /** The clip a box changes stays that as its tool becomes `to` (cl-1887): the one clip its words mention, trim and all, as `<Edit:Clip>` where `to` changes
- *  clips; and the one it changed as a plain mention where `to` only makes new videos, which would take the mark for what comes before. */
+ *  clips; and the one it changed as a plain mention where `to` only makes new videos, which would take the mark for what comes before. Words that take no
+ *  clip get none. */
 function clipKept(fields: Fields, from: Tool | undefined, to: Tool, isVideo: (mention: string) => boolean): Fields {
-  const field = mainText(to.fields)?.field
-  if (!field || to.makes !== "video") return {}
+  const reads = mainText(to.fields)
+  if (!reads || to.makes !== "video") return {}
+  const { field } = reads
   const words = fields[field]
   const marked = clipsIn(words, "edit", isVideo)
   const plate = plateOf(to)
@@ -237,7 +241,7 @@ function clipKept(fields: Fields, from: Tool | undefined, to: Tool, isVideo: (me
   const was = plateOf(from)
   const held = was && typeof fields[was.field] === "string" ? mentionsIn(fields[was.field] as string)[0] : undefined
   let kept = marked.length ? mentionsSaid(words, (mention) => (marked.includes(mention) ? stripRolePrefix(mention) : mention)) : words
-  if (held && !textsIn(kept).flatMap(mentionsIn).some((mention) => baseOf(mention) === baseOf(held))) kept = withLead(`<${held}>`, kept)
+  if (held && takesClips(reads) && !textsIn(kept).flatMap(mentionsIn).some((mention) => baseOf(mention) === baseOf(held))) kept = withLead(`<${held}>`, kept)
   return { ...(kept !== words ? { [field]: kept } : {}), ...(was && fields[was.field] != null ? { [was.field]: null } : {}) }
 }
 

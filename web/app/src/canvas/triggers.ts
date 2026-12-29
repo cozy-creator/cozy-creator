@@ -4,6 +4,7 @@ import { useConnection } from "../app/Connection"
 import type { CanvasStore } from "./CanvasStore"
 import { lookupTool } from "./autoRoute"
 import { mainText } from "./controls"
+import { draftsOf } from "./state"
 
 // A LoRA's triggers (Paul, 11-12): its Hub card's, shown on its row beneath the box and drawn in a token colour wherever a prompt of that
 // box says them; the first is appended to a box's prompt when it's added. They stay plain text, sent as written. Each is one entry, as
@@ -82,14 +83,15 @@ export const promptOf = (tool: Tool | undefined): string | undefined => mainText
 // A LoRA a tool's rule chose (cl-1281; Paul, 11-18: "when you add in lora-A in the webui, it modifies your prompt to append the trigger word
 // for that lora … which you as an author (the end user) can remove"): the change this page made that brings one in (an edit's type, a tool
 // put on, a box made) puts its first trigger after the prompt as adding a LoRA does, and takes the one it replaced off where the page put it. A
-// load, a reload or another writer's change brings nothing, so a trigger deleted stays deleted. It's one step with that change (cl-1887).
+// load, a reload or another writer's change brings nothing, so a trigger deleted stays deleted. It's one step with the tool that brings it, unless something was written since (cl-1887).
 
 const seen = new WeakMap<CanvasStore, Map<string, string[]>>()
 const turns = new WeakMap<CanvasStore, Map<string, Promise<void>>>()
 const chosenOf = (chosen: Chosen[]) => [...new Set(chosen.map((held) => identityOf(held.model)))]
 
-/** Box `name` read with `now` chosen, its view having held `was` (none: not known); `mine`, a read of this page's own write. */
-export function chose(store: CanvasStore, name: string, was: Chosen[] | null | undefined, now: Chosen[] | null | undefined, mine: boolean) {
+/** Box `name` read with `now` chosen, its view having held `was` (none: not known); `mine`, a read of this page's own write; `edit`, the step that put
+ *  its tool on, where this is the first read of it. */
+export function chose(store: CanvasStore, name: string, was: Chosen[] | null | undefined, now: Chosen[] | null | undefined, mine: boolean, edit?: string) {
   let held = seen.get(store)
   if (!held) seen.set(store, (held = new Map()))
   // What it last held as this page knew it: a read that didn't know says nothing of it.
@@ -103,7 +105,6 @@ export function chose(store: CanvasStore, name: string, was: Chosen[] | null | u
   const left = before.filter((model) => !after.includes(model))
   if (!brought.length && !left.length) return
   const id = store.idOf(name)
-  const edit = store.history.standing(store.nodeScopeFor(name))
   const turnKey = id ?? name
   let queue = turns.get(store)
   if (!queue) turns.set(store, (queue = new Map()))
@@ -147,12 +148,15 @@ async function retrigger(store: CanvasStore, id: string | undefined, name: strin
   const currentAsset = store.get(current)?.asset
   const field = promptOf(lookupTool(store.tools.get(), currentAsset?.tool, currentAsset?.kind))
   if (!field) return
+  const follows = edit !== undefined && store.history.standing(store.nodeScopeFor(current)) === edit && !draftsOf(store.get(current))
   const said = store.valueOf(current, field)
   const text = typeof said === "string" ? said : ""
   const without = unappended(text, removing.filter((word) => !adding.includes(word) && !staying.includes(word))) ?? text
   const next = appended(without, adding) ?? without
-  const stands = store.history.standing(store.nodeScopeFor(current)) === edit
-  if (next !== text) store.putOn(current, { [field]: next }, stands ? edit : undefined)
+  if (next === text) return
+  // What's typed and not saved yet is a step before it.
+  if (!follows) void store.save(current)
+  store.putOn(current, { [field]: next }, follows ? edit : undefined)
 }
 
 // The highlight: ranges over each prompt's own text nodes (never its chips), one CSS highlight for the page, so nothing a person types moves.

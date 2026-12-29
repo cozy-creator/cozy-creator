@@ -367,6 +367,7 @@ export interface Placement<T> {
 const ROWED = ["tool", "fields", "timeline", "pinned", "approved", "version", "versions", "prefixes", "sha256"] as const
 /** What a change says, where that isn't what its step is called, and what else a click does, beside Undo. */
 type Told = { said: string; other: NonNullable<SayOffer["other"]> }
+const without = (lost: string[]) => (lost.length ? `, which doesn't take ${lost.join(" or ")}` : "")
 
 const rowOf = (asset: Asset): Partial<Asset> => Object.fromEntries(ROWED.map((field) => [field, asset[field]]))
 
@@ -581,6 +582,9 @@ export class CanvasStore {
   private landings = new Set<string>()
   private early = new Map<string, Snap[]>()
   private offers = new Map<string, number>()
+  /** Each box's note of `offerSwap` and its last step that put a tool on, by box. */
+  private swaps = new Map<NodeId, number>()
+  private toolSteps = new Map<NodeId, { edit: string; tool: string }>()
   private carets = new Map<string, (name: string) => void>()
   private hearing = new Set<() => void>()
   /** The files this page has itself. */
@@ -965,6 +969,8 @@ export class CanvasStore {
     this.byRun.clear()
     this.early.clear()
     this.offers.clear()
+    this.swaps.clear()
+    this.toolSteps.clear()
     this.dropTargets.clear()
     this.carets.clear()
     this.owners.clear()
@@ -2469,7 +2475,7 @@ export class CanvasStore {
     const prevAsset = prev.serverAsset ?? prev.asset
     const assetChanged = prevAsset !== asset
     if (assetChanged) {
-      chose(this, cur.localName, prevAsset?.chosen, asset.chosen, mine)
+      chose(this, cur.localName, prevAsset?.chosen, asset.chosen, mine, mine && asset.chosen ? this.putBy(id, asset.tool) : undefined)
     }
 
     const latest = latestSucceededVersion(asset)
@@ -4248,8 +4254,8 @@ export class CanvasStore {
       rec.id,
       key,
       step,
-      `${name} now uses ${toolName(tool)}${step.lost.length ? `, which doesn't take ${step.lost.join(" or ")}` : ""}`,
-      tool === picked ? undefined : this.changesClip(rec.id, tool, picked),
+      `${name} now uses ${toolName(tool)}${without(step.lost)}`,
+      tool === picked ? undefined : this.changesClip(rec.id, tool, picked, step.lost),
     )
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
@@ -4268,16 +4274,33 @@ export class CanvasStore {
     return toolFor(tools.values(), tool, lookupTool(tools, rec.asset?.tool, rec.asset?.kind), rec.asset!, marked)
   }
 
-  /** Said where `editor` goes on for the tool that was picked, which a click puts there after all: a new video, not the clip changed. */
-  private changesClip(id: NodeId, editor: Tool, picked: Tool): Told {
+  /** Said where `editor` goes on for the tool that was picked, which a click puts there after all: a new video, not the clip changed. What the box
+   *  loses with it comes first, as the line may be cut. */
+  private changesClip(id: NodeId, editor: Tool, picked: Tool, lost: string[]): Told {
     const run = () => {
       const rec = this.getById(id)
-      if (!rec) return
-      this.setTool(rec.localName, picked.id)
-      const edit = this.history.standing(this.nodeScopeFor(rec.localName))
-      if (edit) this.offer(edit, `${rec.localName} now uses ${modelLabel(picked)}`)
+      if (!rec || lookupTool(this.tools.get(), rec.asset?.tool, rec.asset?.kind)?.id !== editor.id) return
+      const put = this.setTool(rec.localName, picked.id)
+      if (put) this.offer(put.edit, `${rec.localName} now uses ${modelLabel(picked)}${without(put.lost)}`)
     }
-    return { said: `This changes your clip, so it's ${modelLabel(editor)}`, other: { label: "Make a new video from it", run } }
+    const label = modelLabel(editor)
+    const said = lost.length ? `It's ${label} now, without ${lost.join(" and ")}: this changes your clip` : `This changes your clip, so it's ${label}`
+    return { said, other: { label: "Make a new video from it", run } }
+  }
+
+  /** The note that `edit` put another tool on box `id` than was picked: it goes with the box's next step, which its click isn't about. */
+  private offerSwap(id: NodeId, edit: string, told: Told): number {
+    const note = this.offer(edit, told.said, told.other)
+    this.swaps.set(id, note)
+    return note
+  }
+
+  /** The step that put `tool` on box `id`, told once: what follows from it is one step with it. */
+  private putBy(id: NodeId, tool: string | null | undefined): string | undefined {
+    const held = this.toolSteps.get(id)
+    if (!held || held.tool !== lookupTool(this.tools.get(), tool)?.id) return undefined
+    this.toolSteps.delete(id)
+    return held.edit
   }
 
   /** What changes the one clip that `name` mentions, where its own tool only makes a new video from it: that tool, and whether it takes just the
@@ -4393,9 +4416,10 @@ export class CanvasStore {
         refused: () => removePast(note),
       },
     )
-    if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
+    if (step.row.tool) this.toolSteps.set(id, { edit, tool: step.row.tool })
+    else this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
-    note = this.offer(edit, told?.said ?? said, told?.other)
+    note = told ? this.offerSwap(id, edit, told) : this.offer(edit, said)
   }
 
   pin(name: string, number: number, edit?: string) {
@@ -5568,7 +5592,8 @@ export class CanvasStore {
     return pruneTyped
   }
 
-  setTool(name: string, tool: string) {
+  /** Puts `tool` on box `name`: the step it is, and which add-ons that takes off. None: it has it already. */
+  setTool(name: string, tool: string): { edit: string; lost: string[] } | undefined {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
@@ -5581,6 +5606,7 @@ export class CanvasStore {
     if (swapped) tool = swapped.id
     const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
     const edit = this.stepNode(key, `Switched ${key} to ${label}`)
+    let lost: string[] = []
     const currentFields: Record<string, unknown> = valuesOf(rec)
     const sendFields: Record<string, JsonValue> = {
       ...hiddenFieldsClearedOnSwitch(currentFields, fromTool, toTool),
@@ -5594,7 +5620,8 @@ export class CanvasStore {
         sendFields[field] = value as JsonValue
       }
       if (!isAutoTool(tool)) {
-        const { kept: addOns } = addOnsOn(currentFields, fromTool, toTool)
+        const { kept: addOns, lost: off } = addOnsOn(currentFields, fromTool, toTool)
+        lost = off
         if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(currentFields.lora)) {
           sendFields.lora = (addOns.lora ?? null) as JsonValue
         }
@@ -5624,9 +5651,9 @@ export class CanvasStore {
     )
     this.syncActiveDraftFromLive(rec.id)
     this.reshape(key)
-    if (!swapped || !picked) return
-    const { said, other } = this.changesClip(rec.id, swapped, picked)
-    this.offer(edit, said, other)
+    this.toolSteps.set(rec.id, { edit, tool })
+    if (swapped && picked) this.offerSwap(rec.id, edit, this.changesClip(rec.id, swapped, picked, lost))
+    return { edit, lost }
   }
 
   pinAutoSetup(name: string, patch: PinSetupPatch) {
@@ -6223,6 +6250,11 @@ export class CanvasStore {
   }
 
   private stepNode(name: string, words: string, edit?: string): string {
+    const id = this.idOf(name)
+    if (id && this.swaps.has(id)) {
+      dismiss(this.swaps.get(id)!)
+      this.swaps.delete(id)
+    }
     return this.step(words, [name], edit, this.nodeScopeFor(name), this.idOf(name), true)
   }
 

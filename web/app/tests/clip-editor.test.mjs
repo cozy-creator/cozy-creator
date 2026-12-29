@@ -14,6 +14,7 @@ const EDITS = tool("_/minimax-h3/edit", "MiniMax H3 Edit", [
 ])
 const UPSCALES = tool("_/minimax-h3/upscale", "Upscale", [{ field: "video", type: "slot", label: "Video", required: true, accept: "video" }, prompt])
 const OTHER = tool("_/ltx-2.5/generate", "LTX 2.5", [prompt], { package_title: "LTX 2.5" })
+const WORDS = tool("_/words/generate", "Words", [{ ...prompt, takes: [] }], { package_title: "Words" })
 
 const take = (seconds, field = "video") => ({
   number: 1, id: "take-1", prefix: "aa", main: { output: field, path: `files/aa.${field}`, sha256: "a".repeat(64), field, width: 1280, height: 720, duration_ms: seconds * 1000 },
@@ -39,7 +40,7 @@ describe("a clip stays the one to change (cl-1887)", () => {
     const store = new CanvasStore(client, { add: (action) => queue.push(action), edits: () => [] }, "p")
     store.attach(new Proxy({}, { get: () => () => undefined }))
     store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }
-    store.tools.set(new Map([MAKES, EDITS, UPSCALES, OTHER].map((one) => [one.id, one])))
+    store.tools.set(new Map([MAKES, EDITS, UPSCALES, OTHER, WORDS].map((one) => [one.id, one])))
     store.applyCanvas({ shot: { x: 0, y: 0 }, Clip: { x: 500, y: 0 }, Second: { x: 900, y: 0 }, Photo: { x: 0, y: 500 } })
     store.applyState({
       id: "p", name: "p", queue: [], entities: [], heads: ["h1"], seq: 1,
@@ -119,16 +120,82 @@ describe("a clip stays the one to change (cl-1887)", () => {
     assert.equal(line({ tool: EDITS.id, fields: { prompt: "<Edit:Clip>" } }), null)
   })
 
-  it("the word a tool's LoRA brings into the prompt is one step with the change of the tool", async () => {
+  it("what the box loses is said in the same note", () => {
+    for (const pick of ["putTool", "setTool"]) {
+      const { store, tool } = project({ tool: OTHER.id, fields: { prompt: "<Edit:Clip> in the rain", lora: [{ ref: "a/film-grain@1.0.0" }] } })
+      store[pick]("shot", pick === "putTool" ? MAKES : MAKES.id)
+      const said = notes.get().at(-1)
+      assert.deepEqual([tool(), said.message], [EDITS.id, "It's MiniMax H3 Edit now, without the LoRA film-grain: this changes your clip"], pick)
+      assert.deepEqual([said.action.label, said.other.label], ["Undo", "Make a new video from it"])
+    }
+  })
+
+  it("the note goes once the box changes again, and an old one's click does nothing", () => {
+    const { store, queue, tool } = project({ prefixes: [take(8)], versions: 1 })
+    store.putTool("shot", MAKES)
+    const said = notes.get().at(-1)
+    store.putOn("shot", { prompt: "in the rain" })
+    assert.ok(!notes.get().some((note) => note.id === said.id))
+    store.setTool("shot", MAKES.id)
+    const [steps, last] = [queue.length, notes.get().at(-1)?.id]
+    said.other.run()
+    assert.deepEqual([tool(), queue.length, notes.get().at(-1)?.id], [MAKES.id, steps, last])
+  })
+
+  it("the clip goes before the words only where they take one", () => {
+    const edited = { tool: EDITS.id, prefixes: [take(8)], versions: 1, fields: { plate: "<self.1>", prompt: "make it rain" } }
+    for (const [to, says] of [[OTHER, "<self.1> make it rain"], [WORDS, "make it rain"]]) for (const pick of ["putTool", "setTool"]) {
+      const { store, words, tool } = project(edited)
+      store[pick]("shot", pick === "putTool" ? to : to.id)
+      assert.deepEqual([tool(), words()], [to.id, says], pick)
+    }
+  })
+
+  describe("the word a tool's LoRA brings into the prompt", () => {
     const lora = [{ slot: "vfx_edit", model: "a/vfx-edit@1.0.0" }]
-    const { store, words, queue } = project({ tool: MAKES.id, fields: { prompt: "<Clip> with a blue coat" }, chosen: lora })
-    store.modelDetail = async () => ({ kind: "lora", triggers: ["vfx_edit:"] })
-    store.setTool("shot", EDITS.id)
-    const { edit } = queue[0]
-    chose(store, "shot", [], lora, true)
-    await new Promise((done) => setTimeout(done, 20))
-    assert.equal(words(), "<Edit:Clip> with a blue coat, vfx_edit:")
-    assert.equal(store.history.nextUndo(store.nodeScopeFor("shot")).target.edit, edit)
+    const edits = () => {
+      const held = project({ tool: MAKES.id, fields: { prompt: "<Clip> with a blue coat" }, chosen: lora })
+      held.store.modelDetail = async () => ({ kind: "lora", triggers: ["vfx_edit:"] })
+      held.store.focusedName.set("shot")
+      held.store.setTool("shot", EDITS.id)
+      /** The first read that has the tool, as `applyReconciledAsset` tells it. */
+      const read = async () => {
+        chose(held.store, "shot", [], lora, true, held.store.putBy(held.store.idOf("shot"), EDITS.id))
+        await new Promise((done) => setTimeout(done, 20))
+      }
+      return { ...held, read }
+    }
+
+    it("is one step with the change of the tool", async () => {
+      const { store, words, tool, read } = edits()
+      await read()
+      assert.equal(words(), "<Edit:Clip> with a blue coat, vfx_edit:")
+      store.undo()
+      assert.deepEqual([tool(), words()], [MAKES.id, "<Clip> with a blue coat"])
+    })
+
+    it("is a step of its own once something was typed since, saved or not", async () => {
+      for (const saved of [true, false]) {
+        const { store, queue, words, tool, read } = edits()
+        const scope = store.nodeScopeFor("shot")
+        const put = queue[0].edit
+        store.setDraft("shot", "prompt", "<Edit:Clip> with a red coat")
+        if (saved) void store.save("shot")
+        const typed = saved && store.history.nextUndo(scope).target.edit
+        await read()
+        assert.equal(words(), "<Edit:Clip> with a red coat, vfx_edit:")
+        const steps = []
+        for (let i = 0; i < 3; i++) {
+          steps.push(store.history.nextUndo(scope).target.edit)
+          store.undo()
+        }
+        // The word, what was typed, the tool: each its own.
+        assert.equal(new Set(steps).size, 3, String(saved))
+        assert.equal(steps[2], put)
+        if (saved) assert.equal(steps[1], typed)
+        assert.deepEqual([tool(), words(), store.history.nextUndo(scope)], [MAKES.id, "<Clip> with a blue coat", undefined])
+      }
+    })
   })
 
   it("a box with shots of its own never becomes the one that changes a clip by itself", () => {
