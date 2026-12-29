@@ -63,23 +63,6 @@ pub(super) fn find_cached_cutout(dir: &Path, key: &str) -> Result<Option<(String
     file.map(|file| Ok((folder::hash(&file)?, file))).transpose()
 }
 
-/// Look up any derived image in `dir` matching exact `sha256:` content digest (for VLM/upload staging).
-pub(super) fn find_cached_cutout_by_sha(dir: &Path, sha256: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| ["png", "webp", "jpg"].contains(&e))
-            && folder::hash(&p).ok().as_deref() == Some(sha256)
-        {
-            return Some(p);
-        }
-    }
-    None
-}
-
 /// Resolve all subject/place cutouts requested by `shot.refs` against upstream shots' rendered films.
 pub(super) fn wanted_for_shot(name: &str, timeline: &Timeline, shot: &Shot) -> Result<Vec<CutoutSpec>, Error> {
     let fps = timeline.fps.as_f64();

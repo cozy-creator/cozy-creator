@@ -1446,11 +1446,22 @@ pub(super) fn persist_watch_frame(
     Ok((format!("sha256:{hex}"), dest))
 }
 
-/// Look up a cached watch frame by `sha256:` digest strictly inside `watch_cache_dir`
-/// (`<source_64_hex>-watch-<png_64_hex>.png`).
-pub(super) fn find_watch_frame_file(
+fn owned_by_project_lock(path: &std::path::Path, lock: &Lock) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some((src_hex, _)) = name.split_once('-') else {
+        return false;
+    };
+    src_hex.len() == 64
+        && src_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && lock.files.contains_key(&format!("sha256:{src_hex}"))
+}
+
+fn find_watch_frame_in_dir(
     folder: &Folder,
     home: &platform::paths::Home,
+    lock: &Lock,
     sha256: &str,
 ) -> Option<PathBuf> {
     let hex = sha256.strip_prefix("sha256:")?;
@@ -1466,11 +1477,42 @@ pub(super) fn find_watch_frame_file(
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(&suffix))
+            && owned_by_project_lock(&p, lock)
         {
             return Some(p);
         }
     }
     None
+}
+
+/// Resolve a project-owned derived media cache file (`watch_shot` PNG, cutout, or timeline
+/// artifact) by `sha256:` digest strictly inside J8-safe `private_io::cache` directories.
+pub(super) fn find_cached_media_file(
+    folder: &Folder,
+    home: &platform::paths::Home,
+    lock: &Lock,
+    sha256: &str,
+) -> Option<PathBuf> {
+    if let Some(path) = find_watch_frame_in_dir(folder, home, lock, sha256) {
+        return Some(path);
+    }
+    if let Ok(dir) = cutouts::cutout_cache_dir(folder, home)
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && owned_by_project_lock(&p, lock)
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| ["png", "webp", "jpg"].contains(&e))
+                && super::folder::hash(&p).ok().as_deref() == Some(sha256)
+            {
+                return Some(p);
+            }
+        }
+    }
+    find_cached_timeline_artifact(folder, home, sha256)
 }
 
 /// Reclaim ephemeral watch PNGs once a shot is accepted or compacted.
@@ -1540,14 +1582,7 @@ pub(super) fn attach_cached_media_files(
                     && !lock.files.contains_key(text)
                     && !clips.contains_key(text) =>
             {
-                if let Some(path) = find_watch_frame_file(folder, home, text)
-                    .or_else(|| {
-                        cutouts::cutout_cache_dir(folder, home)
-                            .ok()
-                            .and_then(|dir| cutouts::find_cached_cutout_by_sha(&dir, text))
-                    })
-                    .or_else(|| find_cached_timeline_artifact(folder, home, text))
-                {
+                if let Some(path) = find_cached_media_file(folder, home, lock, text) {
                     clips.insert(text.clone(), path);
                 }
             }
