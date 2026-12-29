@@ -7716,9 +7716,18 @@ impl Walk {
         {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let Walker { graph, readings, names, placed, quoting, waiting, unable, asked, .. } = &mut *walker;
-            // One given its turn before, on its way there, is that one.
-            for job in graph.jobs.iter().filter(|job| job.state == walker::State::Going) {
-                if let Some(placed) = placed.get(&job.key) { ahead.remove(&placed.soonest.machine.to_string()); }
+            let stuck = |key: &String| waiting.contains(key) || unable.contains_key(key) || asked.contains_key(key);
+            // One given its turn before, on its way there, is that one; so is one that may go nowhere else, though its quote is still being read.
+            for (id, job) in graph.jobs.iter().enumerate() {
+                if ahead.is_empty() { break; }
+                match job.state {
+                    walker::State::Going => { placed.get(&job.key).map(|placed| ahead.remove(&placed.soonest.machine.to_string())); }
+                    walker::State::Waiting if ready.contains(&id) && job.kind == JobKind::Take && !stuck(&job.key) => {
+                        let ask = lock.walk.asks.iter().find(|ask| ask.id == job.ask);
+                        if let Some([On::Machine(only)]) = ask.map(|ask| ask.goes(&job.key).on.as_slice()) { ahead.remove(only); }
+                    }
+                    _ => {}
+                }
             }
             let names = self.names_now(names);
             for id in graph.take_ready(&ready) {
@@ -7753,9 +7762,8 @@ impl Walk {
                 // booting, whose boot counts as its preparation: no wait past it), so nothing commits early to the wrong queue or to a
                 // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends. Behind
                 // rewrites made ahead alone, one goes at a time (`ahead`, cl-1855).
-                let stuck = quoting.contains(&key) || waiting.contains(&key) || unable.contains_key(&key) || asked.contains_key(&key);
                 let mut held_for = |soonest: &Offer| soonest.ready_at_ms.is_some()
-                    || (soonest.waits_ms(now_ms()) != Some(0) && (stuck || !soonest.fits || !ahead.remove(&soonest.machine.to_string())));
+                    || (soonest.waits_ms(now_ms()) != Some(0) && (quoting.contains(&key) || stuck(&key) || !soonest.fits || !ahead.remove(&soonest.machine.to_string())));
                 if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| held_for(&placed.soonest)) {
                     acts.push(Act::Held { id });
                     continue;
