@@ -39,7 +39,7 @@ use api::param_inference::{
     InferableParamSpec, extract_json_object_lenient, sanitize_param_value, strip_markdown_fence,
 };
 use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
-use cozy_plugin_spec::{NativeOutputUnwrapSpec, PromptForm, PromptFormKind, StagedInputs, ph3_upsampler};
+use cozy_plugin_spec::{NativeOutputUnwrapSpec, PromptForm, PromptFormKind, StagedInputs, h3_sections, ph3_upsampler};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen::prelude::*;
@@ -521,7 +521,12 @@ fn build_qwen4_user_prompt(
                 tags.push("mentioned: false".to_owned());
             }
             let safe_id = asset.id.replace("<__media__>", "");
-            out.push_str(&format!("- <{}> ({})", safe_id.trim(), tags.join(", ")));
+            // In angle brackets stands only what the prompt may cite: Qwen4 cites what it sees that way (cl-1851).
+            let name = match asset.is_selectable_reference() {
+                true => format!("<{}>", safe_id.trim()),
+                false => safe_id.trim().to_owned(),
+            };
+            out.push_str(&format!("- {name} ({})", tags.join(", ")));
             if attached_image_indices.contains(&idx) {
                 out.push_str(": <__media__>");
             }
@@ -692,7 +697,10 @@ fn read_qwen4_plan(
             if map.is_empty() {
                 return Err(Unused::from("it has no \"prompt\", or an empty one"));
             }
-            PromptBody::JsonObject(map.clone())
+            match form {
+                PromptForm::H3Sections => PromptBody::Text(h3_sections::written_out(map).ok_or("its \"prompt\" has something else than MiniMax-H3's sections, each with its text")?),
+                _ => PromptBody::JsonObject(map.clone()),
+            }
         }
         _ => return Err(Unused::from("its \"prompt\" must be text or a JSON object")),
     };
@@ -2925,7 +2933,7 @@ N/A";
     #[test]
     fn the_settings_nobody_set_are_chosen_first_and_the_plan_is_made_for_them() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ask = |settings: &str, prompt: &str| {
+        let ask = |settings: &str| {
             let request = json!({
                 "prompt": "Head swap with <r1>.", "target_model": "minimax-h3/edit", "prompt_form": "h3_sections", "seed": 41,
                 "available_assets": [
@@ -2939,6 +2947,11 @@ N/A";
                 ],
             });
             let said = |text: String| json!({"texts": [text], "finish_reason": "stop"});
+            // The main part last and out of place: each by its name, and the prompt has them in H3's order.
+            let prompt = json!({
+                "subject_definitions": "<Subject 1> is the man in <r1>.", "summary": "[video editing] A head swap.", "retention_analysis": "<Subject 1>: fully_preserved - his head.",
+                "overall_soundscape": "His voice.", "non_diegetic_music": "N/A", "detailed_description": "[Shot 1] <Subject 1> sings on.",
+            });
             let mut answers = said(settings.to_owned());
             answers["again"] = said(json!({"references": ["r1"], "params": {}, "prompt": prompt}).to_string());
             let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
@@ -2946,7 +2959,7 @@ N/A";
         };
         let shot = "subject_definitions:\n<Subject 1> is the man in <r1>.\n\nsummary:\n[video editing] A head swap.\n\nretention_analysis:\n<Subject 1>: fully_preserved - his head.\n\ndetailed_description:\n[Shot 1] <Subject 1> sings on.\n\noverall_soundscape:\nHis voice.\n\nnon_diegetic_music:\nN/A";
         for settings in [r#"{"edit": "head_swap", "generate_audio": "loud", "steps": 4}"#, "```json\n{\"edit\": \"head_swap\"}\n```", "<think>his head</think>It's {\"edit\": \"head_swap\"}"] {
-            let (made, calls) = ask(settings, shot);
+            let (made, calls) = ask(settings);
             let made = made.unwrap();
             assert_eq!((made.prompt.as_str(), made.params), (shot, BTreeMap::from([("edit".to_owned(), json!("head_swap"))])), "{settings}");
             assert_eq!(calls.len(), 2);
@@ -2959,10 +2972,12 @@ N/A";
                 assert!(asked.contains(given) && !first["prompt"].as_str().unwrap().contains(given), "{given}: {asked}");
             }
             assert_eq!(second["schema"]["properties"]["params"]["properties"], json!({}), "nothing is left to choose");
+            assert_eq!(second["schema"]["properties"]["prompt"]["required"], json!(h3_sections::REF2VA_SECTIONS), "an edit has all six");
+            assert!(asked.contains("- plate (kind: video") && asked.contains("- <r1> (") && !asked.contains("<plate>"), "in brackets stands only what may be cited: {asked}");
         }
         // Nothing to choose, or no answer to it, twice: as the tool does by itself.
         for (settings, asked) in [("{}", 0), ("I'd say a head swap.", 1)] {
-            let (made, calls) = ask(settings, shot);
+            let (made, calls) = ask(settings);
             assert_eq!(calls[1..].iter().filter(|call| call.payload["payload"]["system"].as_str().unwrap().contains("the settings alone")).count(), asked, "{settings}");
             assert!(made.unwrap().params.is_empty(), "{settings}");
         }

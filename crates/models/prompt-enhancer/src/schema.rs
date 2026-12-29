@@ -13,7 +13,7 @@ use api::{
     invocation_plan::{PromptBody, PromptBundle},
     param_inference::InferableParamSpec,
 };
-use cozy_plugin_spec::PromptForm;
+use cozy_plugin_spec::{PromptForm, h3_sections::{BASE_SECTIONS, REF2VA_SECTIONS}};
 use serde_json::{Map, Value, json};
 
 pub const MAX_PROMPT_TEXT_LEN: u32 = 6000;
@@ -366,25 +366,33 @@ fn ideogram_i2i_schema() -> Value {
     })
 }
 
+fn prompt_text() -> Value {
+    json!({ "type": "string", "minLength": 1, "maxLength": MAX_PROMPT_TEXT_LEN })
+}
+
+/// Each of H3's sections by its own name. Written as one text, Qwen4 left the main one out of an edit now and then (cl-1851).
+fn sections(names: &[&str]) -> Value {
+    let each: Map<String, Value> = names.iter().map(|name| ((*name).to_owned(), prompt_text())).collect();
+    json!({ "type": "object", "required": names, "additionalProperties": false, "properties": each })
+}
+
+fn needs_reference(bundle: &PromptBundle) -> bool {
+    bundle.ref_limits.as_ref().and_then(|limits| limits.min_total).is_some_and(|least| least >= 1)
+}
+
 fn build_prompt_schema(bundle: &PromptBundle, form: PromptForm) -> Value {
     match form {
-        PromptForm::Words | PromptForm::H3Sections => json!({
-            "type": "string",
-            "minLength": 1,
-            "maxLength": MAX_PROMPT_TEXT_LEN
-        }),
+        PromptForm::Words => prompt_text(),
+        PromptForm::H3Sections if bundle.has_edit() || bundle.has_locked_selectable_ref() || needs_reference(bundle) => sections(&REF2VA_SECTIONS),
+        PromptForm::H3Sections if bundle.selectable_asset_ids().is_empty() => sections(&BASE_SECTIONS),
+        PromptForm::H3Sections => json!({ "anyOf": [sections(&REF2VA_SECTIONS), sections(&BASE_SECTIONS)] }),
         PromptForm::Json { .. } => {
             // Ideogram 4.6 is currently the sole `PromptForm::Json` model; extend with a per-shape
             // match here if future JSON-form models declare distinct `keys` / `with_media` schemas.
             let has_selectable = !bundle.selectable_asset_ids().is_empty();
-            let requires_ref = bundle
-                .ref_limits
-                .as_ref()
-                .and_then(|l| l.min_total)
-                .is_some_and(|m| m >= 1);
             if !has_selectable {
                 ideogram_t2i_schema()
-            } else if bundle.has_locked_selectable_ref() || requires_ref {
+            } else if bundle.has_locked_selectable_ref() || needs_reference(bundle) {
                 ideogram_i2i_schema()
             } else {
                 // Qwen-4 may choose `[]` (T2I) or 1+ references (I2I); zero siblings beside `anyOf`.
@@ -560,6 +568,13 @@ mod tests {
                 json!(["references", "params", "prompt"]),
                 "{label}: wrong required order"
             );
+
+            let form_of = |schema: &Value| schema["required"].as_array().map(Vec::len);
+            match label {
+                "h3_t2v" => assert_eq!(form_of(&schema["properties"]["prompt"]), Some(3)),
+                "h3_ref2v" => assert_eq!(schema["properties"]["prompt"]["anyOf"].as_array().unwrap().iter().map(form_of).collect::<Vec<_>>(), [Some(6), Some(3)]),
+                _ => {}
+            }
 
             // Must parse cleanly under Strassen's strict `JsonSchema::parse`!
             let serialized = serde_json::to_string(&schema).expect("serialize schema");

@@ -1,5 +1,7 @@
 //! How MiniMax-H3 reads the headings of its prompt, shared between `minimax-h3` and the form a rewrite is checked against.
 
+use serde_json::{Map, Value};
+
 pub const REF2VA_SECTIONS: [&str; 6] = [
     "subject_definitions",
     "summary",
@@ -9,6 +11,18 @@ pub const REF2VA_SECTIONS: [&str; 6] = [
     "non_diegetic_music",
 ];
 
+/// The parts of a film from words or from its first and last picture.
+pub const BASE_SECTIONS: [&str; 3] = ["integrated_multimodal_description", "overall_soundscape", "non_diegetic_music"];
+
+/// The prompt as H3 reads it, from an answer with each part by its own name: each under its heading, in H3's order whatever order they came
+/// in. None: one of them is no text, or no part of H3's.
+pub fn written_out(parts: &Map<String, Value>) -> Option<String> {
+    let place = |name: &str| REF2VA_SECTIONS.iter().position(|part| *part == if name == BASE_SECTIONS[0] { "detailed_description" } else { name });
+    let mut texts = parts.iter().map(|(name, text)| Some((place(name)?, name, text.as_str()?.trim()))).collect::<Option<Vec<_>>>()?;
+    texts.sort_by_key(|(place, ..)| *place);
+    Some(texts.iter().map(|(_, name, text)| format!("{name}:\n{text}")).collect::<Vec<_>>().join("\n\n"))
+}
+
 /// A line that begins with a heading. `is_imd`: it's `integrated_multimodal_description`, the base form's name for the description.
 #[derive(Clone, Copy, Debug)]
 pub struct ParsedSectionLine {
@@ -16,29 +30,6 @@ pub struct ParsedSectionLine {
     pub body_start: usize,
     pub is_bracket: bool,
     pub is_imd: bool,
-}
-
-/// `prompt` with its parts in H3's order, where a rewriter wrote them in another: H3 takes them as they come. What stands before the
-/// first heading stays there. None: they're in order, or one is there twice.
-pub fn in_order(prompt: &str) -> Option<String> {
-    let (mut before, mut parts) = (String::new(), Vec::<(usize, String)>::new());
-    for line in prompt.lines() {
-        if let Some(head) = parse_section_line(line) {
-            parts.push((REF2VA_SECTIONS.iter().position(|part| *part == head.canonical)?, String::new()));
-        }
-        let into = parts.last_mut().map_or(&mut before, |(_, text)| text);
-        into.push_str(line);
-        into.push('\n');
-    }
-    if parts.is_sorted_by_key(|(place, _)| *place) {
-        return None;
-    }
-    parts.sort_by_key(|(place, _)| *place);
-    if parts.windows(2).any(|two| two[0].0 == two[1].0) {
-        return None;
-    }
-    let texts = std::iter::once(before.as_str()).chain(parts.iter().map(|(_, text)| text.as_str()));
-    Some(texts.map(str::trim).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n\n"))
 }
 
 fn canonicalize_header_token(raw: &str) -> Option<(&'static str, bool)> {
@@ -87,21 +78,18 @@ pub fn parse_section_line(line: &str) -> Option<ParsedSectionLine> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
-    fn parts_written_in_another_order_are_put_in_h3s_and_nothing_else_is_touched() {
-        let right = "subject_definitions:\nN/A\n\nsummary:\n[video editing] Snow.\n\nretention_analysis:\nGuide plate: fully_preserved\n\ndetailed_description:\nGrey light. [Shot 1] Snow falls.\nIt settles.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A";
-        assert_eq!(in_order(right), None);
-        let (front, rest) = right.split_once("detailed_description:").unwrap();
-        let (main, sound) = rest.split_once("overall_soundscape:").unwrap();
-        let last = |heading: &str| format!("{front}overall_soundscape:{sound}\n\n{heading}{}", main.trim_end());
-        assert_eq!(in_order(&last("detailed_description:")).as_deref(), Some(right));
-        // Its other heading keeps its name, which H3 reads as this one.
-        assert_eq!(in_order(&last("integrated_multimodal_description:")).unwrap(), right.replace("detailed_description:", "integrated_multimodal_description:"));
-
-        assert_eq!(in_order("Two in one.\noverall_soundscape: Wind.\nintegrated_multimodal_description: [Shot 1] A kite."), Some("Two in one.\n\nintegrated_multimodal_description: [Shot 1] A kite.\n\noverall_soundscape: Wind.".into()));
-        assert_eq!(in_order("overall_soundscape: Wind.\nsummary: One.\nsummary: Two."), None);
-        assert_eq!(in_order("A kite in a tree."), None);
+    fn an_answer_by_section_is_written_in_h3s_order_whatever_order_it_came_in() {
+        let written = |answer: Value| written_out(answer.as_object().unwrap());
+        let edit = json!({"summary": "[video editing] Snow.", "subject_definitions": "N/A", "overall_soundscape": "N/A", "non_diegetic_music": "N/A", "retention_analysis": "Guide plate: partially_preserved", "detailed_description": " Grey light. [Shot 1] Snow falls.\n"});
+        assert_eq!(written(edit).unwrap(), "subject_definitions:\nN/A\n\nsummary:\n[video editing] Snow.\n\nretention_analysis:\nGuide plate: partially_preserved\n\ndetailed_description:\nGrey light. [Shot 1] Snow falls.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A");
+        let film = json!({"overall_soundscape": "Wind.", "integrated_multimodal_description": "[Shot 1] A kite.", "non_diegetic_music": "N/A"});
+        assert_eq!(written(film).unwrap(), "integrated_multimodal_description:\n[Shot 1] A kite.\n\noverall_soundscape:\nWind.\n\nnon_diegetic_music:\nN/A");
+        assert_eq!(written(json!({"summary": 3})), None);
+        assert_eq!(written(json!({"notes": "Snow."})), None);
     }
 }

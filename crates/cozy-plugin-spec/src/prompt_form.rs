@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::h3_sections::{in_order, parse_section_line};
+use crate::h3_sections::parse_section_line;
 
 /// Serializable identifier of a model's declared [`PromptForm`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -186,12 +186,9 @@ impl PromptForm {
         matches!(self, Self::Json { .. })
     }
 
-    /// `prompt` with what can be put right without asking again: the brackets at the end of a JSON one, of which Qwen4 now and then closes
-    /// one too few or one too many after a text that's whole, and the order of H3's parts. None: it needs nothing, or that isn't what's wrong.
-    pub fn mended(self, prompt: &str) -> Option<String> {
-        if self == Self::H3Sections {
-            return in_order(prompt);
-        }
+    /// `prompt` with the brackets at its end put right: Qwen4 now and then closes one too few or one too many there, after a text that's
+    /// whole. None: it needs nothing, or that isn't what's wrong.
+    pub fn closed(self, prompt: &str) -> Option<String> {
         let is_json = |text: &str| serde_json::from_str::<Value>(text).is_ok();
         if !matches!(self, Self::Json { .. }) || is_json(prompt) {
             return None;

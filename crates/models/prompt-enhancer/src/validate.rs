@@ -265,7 +265,7 @@ pub fn validate_prompt_body(
     match body {
         PromptBody::Text(raw) => {
             let cleaned = validate_prompt_text(&raw)?;
-            let cleaned = form.mended(&cleaned).unwrap_or(cleaned);
+            let cleaned = form.closed(&cleaned).unwrap_or(cleaned);
             if holds_notes(&cleaned) {
                 return Err(ValidationError::Notes);
             }
@@ -585,7 +585,7 @@ fn before_negative_prompt(text: &str) -> &str {
 /// omit references. The request itself is none, unless it was in that form already.
 pub fn read_rewrite(canonical: &CanonicalPrompt, form: PromptForm, raw: &str) -> Result<String, ValidationError> {
     let prompt = validate_enhanced_output(canonical, raw)?;
-    let prompt = form.mended(&prompt).unwrap_or(prompt);
+    let prompt = form.closed(&prompt).unwrap_or(prompt);
     let missed = |text: &str| form.missed_by(text, !canonical.media.is_empty());
     let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
     if words(&prompt) == words(&canonical.prompt) && (form == PromptForm::Words || missed(&canonical.prompt).is_some()) {
