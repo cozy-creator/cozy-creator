@@ -1228,6 +1228,32 @@ impl Holding {
         }
     }
 
+    /// A project-owned derived cache file (`watch_shot` keyframes, cutouts, timeline frames) under
+    /// `private_io::cache` (J8-safe for encrypted projects), verified against `written`'s digest.
+    pub(crate) async fn cached_media_file(
+        &self,
+        field: &str,
+        written: &str,
+        home: &platform::paths::Home,
+        memo: Option<&FsPath>,
+    ) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Ok(expected) = written.parse::<api::ids::Digest>() else {
+            return Ok(None);
+        };
+        let _access = vault::admit_root(&self.dir).await?;
+        let physical = vault::resolve_path(&self.dir)?;
+        let folder = Folder::at(&physical);
+        let lock = folder.lock()?;
+        let Some(path) = director_loop::find_cached_media_file(&folder, home, &lock, written) else {
+            return Ok(None);
+        };
+        let digest = api::digests::of(memo, &path)?;
+        if digest != expected {
+            return Err(check_files::damaged(field, &path, &expected));
+        }
+        Ok(Some((path, digest)))
+    }
+
     /// `cozy run`'s written fields bound as Render binds a box's: mentions read this project's boxes, then the run's own references
     /// (`inline`, each with its file here), ranges are cut here, and `pickup.` terms are the gesture. Answers the call, the files it
     /// names, each where the call reads it (a box's `video.file`, cl-1183): the run's own (`given`, as attached), the project's (fetched

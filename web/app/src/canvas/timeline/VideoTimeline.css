@@ -1803,6 +1803,8 @@
   padding: 8px 14px;
   border-bottom: 1px solid var(--line);
   background: var(--well);
+  max-height: 55%;
+  overflow-y: auto;
 }
 
 .director-autonomous-banner {
