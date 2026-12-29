@@ -2574,7 +2574,9 @@ impl AuthorSession {
         let nearly = needs < room.saturating_add(ladder.largest_block());
         tracing::info!(needs_mib = needs >> 20, room_mib = room >> 20, nearly, "room for all of it beside the smallest plan");
         // With room for one slot the card waits for each block it copies. If blocks that bring their own along leave room for two, that
-        // is faster. A block of leeway, as less may be free than was counted, and nobody's RAM is taken for it (cr-808).
+        // is faster. A block of leeway, as less may be free than was counted, and nobody's RAM is taken for it. Moving costs 0.3 s a GB
+        // once, and a step wins 0.007 to 0.05 s for each GB it copies, the least on a slow card: few steps don't earn it back (cr-808).
+        const MOVING_COSTS: u64 = 40;
         let ahead = |ladder: &PlanLadder, taken: u64| Some(ladder.start(room.saturating_sub(taken), None)).filter(|&at| ladder.copies_ahead(at));
         if !graph.travels.is_empty() && ahead(ladder, kept.saturating_add(ladder.largest_block())).is_none() {
             let beside = self.backend.kept_bytes(&tensors_of(inputs), &planned_tensors(graph, inputs)).saturating_add(surviving_bytes(graph, output_bindings));
@@ -2582,9 +2584,11 @@ impl AuthorSession {
                 && let Some(at) = ahead(&with_blocks.ladder, beside)
             {
                 let plan = with_blocks.ladder.plan(at)?;
-                let away = graph.travels.keys().filter(|&&val| plan.away(graph, val)).filter_map(|&val| graph.value_desc(val)?.byte_len().ok()).sum();
-                let has_ram = self.backend.tensor_store().has_free_ram_for(away);
-                tracing::info!(away_mib = away >> 20, has_ram, "beside all of it a step has room for one slot, and with its blocks for two");
+                let away = graph.travels.keys().filter(|&&val| plan.away(graph, val)).filter_map(|&val| graph.value_desc(val)?.byte_len().ok()).sum::<u64>();
+                let wins = compiled.ladder.plan(compiled.ladder.last())?.bytes_moved_per_step.saturating_mul(self.spec.hw_budget.steps as u64);
+                let pays = wins >= away.saturating_mul(MOVING_COSTS);
+                let has_ram = pays && self.backend.tensor_store().has_free_ram_for(away);
+                tracing::info!(away_mib = away >> 20, pays, has_ram, "beside all of it a step has room for one slot, and with its blocks for two");
                 if has_ram {
                     return Ok((false, 0));
                 }
@@ -3060,7 +3064,7 @@ mod tests {
     fn keys_and_values_dont_take_the_second_slot() {
         static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (graph, kept, store) = blocks_that_read_kept_rows(6);
-        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2000));
         session.rebind_weights(store);
         let ram = varena::PinnedHostBudget::with_limit(48 << 20);
         ram.asks_idle(|_, _| _ = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -3083,6 +3087,8 @@ mod tests {
         assert!(stays(one_slot) && ASKED.load(std::sync::atomic::Ordering::Relaxed) == 0, "an idle model has the RAM, and keeps it");
         drop(idle);
         assert!(!stays(one_slot));
+        session.spec.hw_budget.steps = 4;
+        assert!(session.can_stay(&graph, &on_card, &inputs, &BTreeMap::new()).unwrap().0, "four steps don't earn the moving back");
     }
 
     /// With all it reads on the card a step finds no room: it goes whole with its blocks taking their own along, and only if
