@@ -902,7 +902,7 @@ impl ExecHostCore {
     /// Attach or clear a shared [`strassen::LiveVramCapController`] on the underlying
     /// `AuthorSession` so step-boundary `ShrinkVram` / `ExpandVram` transitions apply live
     /// (`cr-721` Phase 3).
-    pub fn set_vram_cap_controller(
+    pub(crate) fn set_vram_cap_controller(
         &mut self,
         controller: Option<Arc<strassen::LiveVramCapController>>,
     ) {
@@ -912,7 +912,7 @@ impl ExecHostCore {
 
     /// Immediately apply a live VRAM cap change on an idle session, returning
     /// `(actual_vram_bytes, invalidated_graphs)` (`cr-721` Phase 3).
-    pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
+    pub(crate) fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let out = sess.apply_live_vram_cap(cap_bytes);
         self.residency.sync_from_session(&sess);

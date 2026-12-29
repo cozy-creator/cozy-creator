@@ -272,12 +272,12 @@ pub struct Core {
 /// Parameters derived by `Core` for the next `ClientMsg::AcquireLease` request (`cr-721`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExternalLeaseRequestSpec {
-    pub job_id: JobId,
-    pub min_vram_bytes: u64,
-    pub ideal_vram_bytes: u64,
-    pub min_gpus: u32,
-    pub ideal_gpus: u32,
-    pub priority: Priority,
+    pub(super) job_id: JobId,
+    pub(super) min_vram_bytes: u64,
+    pub(super) ideal_vram_bytes: u64,
+    pub(super) min_gpus: u32,
+    pub(super) ideal_gpus: u32,
+    pub(super) priority: Priority,
 }
 
 /// Deterministic planning outcome for a partial external arbiter `ServerMsg::Yield` (`cr-721` Phase 2).
@@ -841,6 +841,9 @@ impl Core {
     /// Compute the [`ExternalLeaseRequestSpec`] for the highest-priority waiting (paused or queued)
     /// job when requesting a lease from an external GPU arbiter (`cr-721` Phase 2/3).
     ///
+    /// - Both `min_vram_bytes` and `ideal_vram_bytes` include the worker's own CUDA context +
+    ///   reserve (`LEAST_VRAM_BYTES`, capped at the largest GPU's total VRAM for non-zero demand)
+    ///   so granting `min_vram_bytes` always yields enough [`GpuRecord::leased_room`] to dispatch.
     /// - Reports elastic width range `min_gpus..=ideal_gpus` from `effective_widths` (e.g. `1..=4`
     ///   for `minimax-h3` on a 4-GPU container).
     /// - Because this client advertises `supports_vram_shrink: true`, does NOT artificially clamp
@@ -5425,8 +5428,8 @@ mod tests {
         let mut small = job(1, Priority::Normal, "birefnet", vec![1]);
         (small.per_rank_vram_bytes, small.needs_vram_bytes) = (1_203 * MIB, Some(1_203 * MIB));
         assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(small))).is_empty());
-        let (_, least, ..) = c.external_lease_request_spec().unwrap();
-        let of = |cap| Event::ExternalLeaseGranted(ExternalGpuLease { lease_id: "lease-b".into(), gpu_indices: vec![0], vram_cap_bytes: cap, time_slice_ms: 0 });
+        let least = c.external_lease_request_spec().unwrap().min_vram_bytes;
+        let of = |cap| Event::ExternalLeaseGranted(ExternalGpuLease { lease_id: "lease-b".into(), gpu_indices: vec![0], vram_cap_bytes: cap, time_slice_ms: 0, ..Default::default() });
         let mut short = c.clone();
         assert!(dispatched(&short.apply(Tick(6), of(least - MIB))).is_empty() && short.held_external_lease_insufficient_for_waiting());
         assert_eq!(dispatched(&c.apply(Tick(6), of(least))), [JobId(1)]);
@@ -5438,7 +5441,7 @@ mod tests {
         let mut large = job(2, Priority::Normal, "h3", vec![1]);
         (large.per_rank_vram_bytes, large.needs_vram_bytes) = (24_269 * MIB, Some(24_269 * MIB));
         assert!(dispatched(&c.apply(Tick(5), Event::SubmitJob(large))).is_empty());
-        let (_, least, ..) = c.external_lease_request_spec().unwrap();
+        let least = c.external_lease_request_spec().unwrap().min_vram_bytes;
         assert_eq!(least, 24 * GIB);
         assert_eq!(dispatched(&c.apply(Tick(6), of(least))), [JobId(2)]);
 
@@ -5596,7 +5599,8 @@ mod tests {
 
         // 1. Lite 4x container on 96 GiB GPU (`vram_share_bytes = 24 GiB`): a 9315 MiB model does
         //    NOT get inflated to 31.9 GiB, so all 4 warm/cold Lite tenants co-pack (`4 * ~9.6 GiB
-        //    = 38.4 GiB << 96 GiB`) while still reserving 512 MiB cold CUDA context overhead.
+        //    = 38.4 GiB << 96 GiB`) while reserving 512 MiB worker CUDA context overhead in both
+        //    `min_vram_bytes` and `ideal_vram_bytes` (matching `GpuRecord::leased_room`).
         let steady = 9315 * MIB;
         let mut spec = job(10, Priority::Normal, "klein", vec![1]);
         spec.per_rank_vram_bytes = 4 * GIB;
@@ -5606,7 +5610,7 @@ mod tests {
         let req = c.external_lease_request_spec().expect("cold lease spec");
         assert_eq!(
             (req.job_id, req.min_vram_bytes, req.ideal_vram_bytes, req.min_gpus, req.ideal_gpus),
-            (JobId(10), 4 * GIB, steady + CUDA, 1, 1)
+            (JobId(10), 4 * GIB + CUDA, steady + CUDA, 1, 1)
         );
         assert!(
             req.ideal_vram_bytes.saturating_mul(4) < 96 * GIB,
@@ -5614,7 +5618,8 @@ mod tests {
             req.ideal_vram_bytes / MIB
         );
 
-        // Once GPU 0 has the model warm, the 512 MiB cold overhead drops back to exact steady demand.
+        // Even once GPU 0 has the model warm, the worker's 512 MiB CUDA context remains accounted
+        // inside the arbiter cap so `leased_room(grant)` still matches model demand.
         let _ = c.apply(
             Tick(4),
             Event::WarmModelsUpdated {
@@ -5624,10 +5629,9 @@ mod tests {
             },
         );
         let warm_req = c.external_lease_request_spec().expect("warm lease spec");
-        assert_eq!((warm_req.min_vram_bytes, warm_req.ideal_vram_bytes), (4 * GIB, steady));
+        assert_eq!((warm_req.min_vram_bytes, warm_req.ideal_vram_bytes), (4 * GIB + CUDA, steady + CUDA));
 
-        // 2. Multi-GPU elastic gang (`allowed_widths = [1, 2]`): sends min_gpus=1, ideal_gpus=2;
-        //    1 warm GPU is NOT enough (`warm_count < ideal_gpus`), so it stays cold until BOTH GPUs warm.
+        // 2. Multi-GPU elastic gang (`allowed_widths = [1, 2]`): sends min_gpus=1, ideal_gpus=2.
         let mut gang = job(11, Priority::Interactive, "gang-model", vec![1, 2]);
         gang.per_rank_vram_bytes = 4 * GIB;
         gang.concurrent_vram_bytes = 12 * GIB;
@@ -5655,13 +5659,13 @@ mod tests {
             },
         );
         let all_warm = c.external_lease_request_spec().expect("all-warm gang");
-        assert_eq!(all_warm.ideal_vram_bytes, 12 * GIB);
+        assert_eq!(all_warm.ideal_vram_bytes, 12 * GIB + CUDA);
 
         // 3. Elastic VRAM shrink client (`supports_vram_shrink: true`): does NOT artificially clamp
         //    `ideal_vram_bytes` down to `vram_share_bytes` (e.g. 24 GiB Lite) — a 40 GiB model
         //    requests its full 40 GiB + CUDA ideal (capped only at physical GPU total) while
-        //    keeping `min_vram_bytes` at its streaming floor so `cozy-arbiterd` grants full speed
-        //    when solo and shrinks live via `ShrinkVram` when neighbors arrive (`cr-721` Phase 3).
+        //    keeping `min_vram_bytes` at its streaming floor (+ CUDA) so `cozy-arbiterd` grants
+        //    full speed when solo and shrinks live via `ShrinkVram` when neighbors arrive (`cr-721` Phase 3).
         let mut multi = job(12, Priority::Interactive, "multi-slot", vec![1]);
         multi.per_rank_vram_bytes = 6 * GIB;
         multi.concurrent_vram_bytes = 40 * GIB;
@@ -5680,7 +5684,7 @@ mod tests {
         let req2 = c2.external_lease_request_spec().unwrap();
         assert_eq!(
             (req2.min_vram_bytes, req2.ideal_vram_bytes),
-            (6 * GIB, 40 * GIB + CUDA),
+            (6 * GIB + CUDA, 40 * GIB + CUDA),
             "supports_vram_shrink client must request true ideal_vram_bytes without artificial share clamp"
         );
 

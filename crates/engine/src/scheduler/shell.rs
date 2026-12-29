@@ -11369,7 +11369,7 @@ mod tests {
                     ideal_vram_bytes,
                     ..
                 } => {
-                    assert_eq!(min_vram_bytes, 6 * GIB);
+                    assert_eq!(min_vram_bytes, 6 * GIB + (512 << 20));
                     assert!(
                         ideal_vram_bytes >= 40 * GIB,
                         "solo client supporting ShrinkVram must request full ideal VRAM (got {} GiB)",
