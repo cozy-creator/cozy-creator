@@ -12,6 +12,7 @@ import { ratioWords } from "./ratios"
 import {
   aspectOf,
   faceOf,
+  holdsPictures,
   madeHere,
   paints,
   ratioOf,
@@ -25,7 +26,6 @@ import { onlyHere, type PageFiles } from "./pageFiles"
 import type { NodeRecord } from "./state"
 import { isVideoTimelineNode } from "./timeline/opens"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
-import { holdsPictures } from "./toolchange"
 
 /** An empty box for a picture, a video or a sound whose model was taken off: it asks for one. */
 const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !holdsPictures(asset)

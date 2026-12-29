@@ -64,6 +64,9 @@ export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failur
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
 }
 
+/** Whether the container already holds a file or a version. A box of words is its words, whatever versions a tool wrote on it (xs-204). */
+export const holdsPictures = (asset: Asset) => asset.kind !== "text" && Boolean(asset.prefixes?.some((version) => !version.failure) || asset.sha256)
+
 /** Why `node`'s last render failed, as long as that's so: not once it's asked again, whoever asked. Other words alone change nothing about it. */
 export function whyFailed(node: NodeRecord): ErrorBody | null {
   const { asset } = node
