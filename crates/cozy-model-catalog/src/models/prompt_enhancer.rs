@@ -15,7 +15,7 @@ pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"na
 pub const ENHANCE_AVAILABLE_ASSETS_TYPE_JSON: &str = r#"{"list":{"fields":[{"name":"id","type":"str"},{"name":"group","type":{"union":["str","null"]},"wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"},{"default":true,"name":"mentioned","type":"bool","wire":"optional"},{"default":false,"name":"locked_edit","type":"bool","wire":"optional"},{"default":false,"name":"locked_include","type":"bool","wire":"optional"},{"default":false,"name":"slot_only","type":"bool","wire":"optional"},{"name":"asset_type","type":{"union":["str","null"]},"wire":"optional"},{"default":{},"name":"metadata","type":{"map":{"key":"str","value":"any"}},"wire":"optional"}]}}"#;
 
 /// Typed JSON output schema for `_/prompt-enhancer/enhance`.
-pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"},{"name":"references","type":{"list":"any"},"wire":"optional"},{"default":{},"name":"params","type":{"map":{"key":"str","value":"any"}},"wire":"optional"}]}"#;
+pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"},{"name":"references","type":{"list":"any"},"wire":"optional"},{"default":{},"name":"params","type":{"map":{"key":"str","value":"any"}},"wire":"optional"},{"name":"workflow","type":{"fields":[{"name":"keyword","type":"str","wire":"optional"},{"name":"on","type":"str","wire":"optional"},{"name":"said","type":"str","wire":"optional"},{"default":false,"name":"unsure","type":"bool","wire":"optional"}]},"wire":"optional"},{"name":"unwritten","type":"str","wire":"optional"}]}"#;
 
 /// Execution mode for `_/prompt-enhancer/enhance` (`"qwen4"` or `"official"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
@@ -84,6 +84,9 @@ pub struct EnhanceInput {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[cozy(default, max_length = 32)]
     pub inferable_params: Vec<Value>,
+    /// What the words may mean beside this request: each workflow of the model on each clip they name (`{ keyword, does, on, request }`, `request` as this input is with that keyword typed). Qwen-4 chooses one of them, or none.
+    #[cozy(default, max_length = 64)]
+    pub workflows: Vec<Value>,
     /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
     pub seed: Option<u64>,
 }

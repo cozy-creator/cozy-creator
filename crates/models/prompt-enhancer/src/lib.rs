@@ -25,6 +25,7 @@ pub mod image_cap;
 pub mod official;
 pub mod schema;
 mod size;
+mod workflow;
 pub mod validate;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -62,6 +63,7 @@ pub use official::{
     unwrap_native_output, unwrap_native_output_structured,
 };
 pub use schema::build_invocation_plan_schema;
+pub use workflow::WorkflowRead;
 pub use validate::{
     ValidationError, holds_notes, read_rewrite, validate_enhanced_output, validate_prompt_body,
     validate_prompt_text, validate_semantic_tags_and_slots,
@@ -79,6 +81,12 @@ pub struct EnhanceOutput {
     pub references: Option<Vec<SelectedRef>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
+    /// What the words were taken for, where they left it open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowRead>,
+    /// Why there are no words of Qwen4's: `prompt` is the person's then. It's no failure only where `workflow` was chosen, which holds all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwritten: Option<String>,
 }
 
 impl WireSchema for EnhanceOutput {
@@ -101,6 +109,8 @@ impl WireSchema for EnhanceOutput {
                         },
                     },
                 },
+                { "name": "workflow", "schema": Option::<Value>::wire_schema_json() },
+                { "name": "unwritten", "schema": Option::<String>::wire_schema_json() },
             ],
         })
     }
@@ -977,15 +987,42 @@ pub mod ops {
     #[entrypoint(package = "_/prompt-enhancer")]
     async fn enhance(
         req: &mut Request<'_>,
-        input: prompt_enhancer::EnhanceInput,
+        mut input: prompt_enhancer::EnhanceInput,
     ) -> Result<EnhanceOutput> {
-        let prompt_trimmed = input.prompt.trim();
-        if prompt_trimmed.is_empty() {
+        if input.prompt.trim().is_empty() {
             return Err(AuthorError::InvalidOp {
                 op: "enhance_empty_prompt".into(),
                 detail: "prompt must be non-empty".into(),
             });
         }
+
+        // What the words want done with a clip they name comes first: the request goes on as the one that it is then (cl-1912).
+        let mut workflow = None;
+        let offers = workflow::offers(&std::mem::take(&mut input.workflows));
+        if input.mode == prompt_enhancer::EnhancerMode::Qwen4 && !offers.is_empty() {
+            let names = parse_available_assets(&input.available_assets).into_iter()
+                .map(|asset| match asset.group {
+                    Some(group) => (group, "character".to_owned()),
+                    None => (asset.id, asset.kind),
+                })
+                .collect();
+            let checkpoint = input.checkpoint.as_deref().map(str::trim).filter(|named| !named.is_empty()).unwrap_or_else(|| default_qwen4_checkpoint());
+            let env = ChildCallEnvelope::new(Value::Object(workflow::asked(input.prompt.trim(), &names, &offers)))
+                .with_models(build_child_model_override("model", checkpoint, &input.loras));
+            let answer = match answer_of(req, QWEN4_ASK_OP, env).await {
+                Ok(answer) => whole(&answer).ok().map(str::to_owned),
+                Err(canceled @ (AuthorError::Cancelled | AuthorError::ChildCancelled { .. })) => return Err(canceled),
+                Err(_) => None,
+            };
+            let (chosen, read) = workflow::chosen(answer.as_deref(), &input.prompt, &offers);
+            if let Some(chosen) = chosen {
+                let request = chosen.request().map_err(|why| AuthorError::InvalidOp { op: "enhance_workflow".into(), detail: why.to_string() })?;
+                let prompt_enhancer::EnhanceInput { images, mode, checkpoint, loras, guide, seed, .. } = input;
+                input = prompt_enhancer::EnhanceInput { images, mode, checkpoint, loras, guide, seed, workflows: vec![], ..request };
+            }
+            workflow = Some(read);
+        }
+        let prompt_trimmed = input.prompt.trim();
 
         let media = parse_canonical_media(&input.media);
         let canonical = CanonicalPrompt {
@@ -1147,6 +1184,8 @@ pub mod ops {
                             rewriter_label: Some(plan.label),
                             references: None,
                             params: BTreeMap::new(),
+                            workflow: None,
+                            unwritten: None,
                         });
                     }
                     Err(why) => unused = why,
@@ -1401,10 +1440,25 @@ pub mod ops {
                             rewriter_label: Some("Qwen-4".to_owned()),
                             references: Some(selected_refs),
                             params,
+                            workflow,
+                            unwritten: None,
                         });
                     }
                     Err(why) => unused = why,
                 }
+            }
+            // What's done with the clip is known all the same, and goes out with the person's own words.
+            if !unused.by_machine && workflow.as_ref().is_some_and(|read| read.keyword.is_some()) {
+                return Ok(EnhanceOutput {
+                    prompt: prompt_trimmed.to_owned(),
+                    rewriter: "qwen4".to_owned(),
+                    checkpoint,
+                    rewriter_label: Some("Qwen-4".to_owned()),
+                    references: None,
+                    params,
+                    workflow,
+                    unwritten: Some(unused.why),
+                });
             }
             Err(unused.ends("Qwen-4"))
         }
@@ -1501,9 +1555,11 @@ mod tests {
             });
             let again = self.captured.lock().unwrap().len() > 1;
             let response = self.response.lock().unwrap();
-            // The question about size is the one that may be answered with null.
+            // The questions about size and about what's done with a clip are those that may be answered with null.
+            let asked = self.captured.lock().unwrap().last().unwrap().payload["payload"].clone();
+            let which = if asked["schema"]["anyOf"][1]["properties"].get("keyword").is_some() { "workflow" } else { "size" };
             let answer = match self.captured.lock().unwrap().last().unwrap().payload["payload"]["schema"].get("anyOf") {
-                Some(_) => response.get("size").map(Value::to_string).ok_or_else(|| AuthorError::ChildDispatch { code: "no_memory".into(), detail: "no room for a chat".into() }),
+                Some(_) => response.get(which).map(Value::to_string).ok_or_else(|| AuthorError::ChildDispatch { code: "no_memory".into(), detail: "no room for a chat".into() }),
                 None => Ok(response.get("again").filter(|_| again).unwrap_or(&response).to_string()),
             };
             let (call, completer) = PendingChild::channel(call_index, child_cancel, || {});
@@ -2988,6 +3044,55 @@ N/A";
 
     /// A prompt that says nothing about size is rewritten by the very question it's always been. One that asks for a shape is rewritten for
     /// that, as if it had been set by hand, and the size it asks for is told to nobody but the render (cl-1806).
+    #[test]
+    fn what_the_words_do_with_a_clip_is_read_first_and_goes_on_as_its_keyword() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        let words = "Mach die Haustür in <Clip> blau";
+        let setting = |name: &str, default: bool| json!({"name": name, "type": "bool", "default": default});
+        let clip = |role: &str, slot: bool| json!({"id": if slot { "plate" } else { "Clip" }, "kind": "video", "role": role, "mentioned": true, "locked_edit": slot, "locked_include": slot, "slot_only": slot});
+        let film = json!({"prompt": words, "target_model": "minimax-h3/generate", "prompt_form": "h3_sections", "available_assets": [clip("reference", false)],
+            "inferable_params": [{"name": "duration_s", "type": "float", "min": 5.0, "max": 15.0, "default": 5.0}, setting("generate_audio", true)]});
+        let edit = json!({"prompt": "Mach die Haustür in <edit:Clip> blau", "target_model": "minimax-h3/edit", "prompt_form": "h3_sections", "edit_mode": "vfx_edit",
+            "available_assets": [clip("edit", true)], "locked_params": {"edit": "vfx_edit"}, "inferable_params": [setting("generate_audio", false)]});
+        let ask = |request: &Value, answer: Value| {
+            let sections = json!({"integrated_multimodal_description": "[Shot 1] The door is blue.", "overall_soundscape": "Wind.", "non_diegetic_music": "N/A"});
+            let mut response = json!({"texts": [json!({"references": [], "params": {}, "prompt": sections}).to_string()], "finish_reason": "stop"});
+            if answer != json!("fails") { response["workflow"] = json!({"texts": [answer.to_string()], "finish_reason": "stop"}); }
+            let (answer, calls) = run_enhance_with_mock(request.clone(), StagedInputs::new(), spool.clone(), response);
+            (serde_json::from_value::<EnhanceOutput>(answer.unwrap()).unwrap().workflow, calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>())
+        };
+        let (nothing, plain) = ask(&film, Value::Null);
+        let (_, typed) = ask(&edit, Value::Null);
+        assert_eq!((nothing, plain.len(), typed.len()), (None, 2, 2));
+        assert_ne!(plain, typed);
+
+        let mut open = film.clone();
+        open["workflows"] = json!([{"keyword": "Edit", "does": "Changes something in the clip.", "on": "Clip", "request": edit}]);
+        // A new video: the same questions as if nothing had been open, after one that has neither the guide nor much to read.
+        let (read, calls) = ask(&open, Value::Null);
+        assert_eq!((read, &calls[1..]), (Some(WorkflowRead::default()), &plain[..]));
+        assert_eq!(calls[0]["prompt"], json!(json!({"prompt": words, "names": {"Clip": "video"}, "clips": ["Clip"]}).to_string()));
+        assert!(calls[0]["system"].as_str().unwrap().ends_with("- `Edit`: Changes something in the clip.") && calls[0]["system"].as_str().unwrap().len() < 3000);
+        // Its keyword: the same questions as if it had been typed.
+        let (read, calls) = ask(&open, json!({"said": "Haustür in <Clip> blau", "keyword": "Edit", "on": "Clip"}));
+        assert_eq!((read.unwrap().keyword.as_deref(), &calls[1..]), (Some("Edit"), &typed[..]));
+        // Its text fails twice: what's done with the clip holds, with the person's words and why.
+        let offer = json!({"said": "Haustür in <Clip> blau", "keyword": "Edit", "on": "Clip"});
+        let broken = json!({"texts": ["no plan"], "finish_reason": "stop", "workflow": {"texts": [offer.to_string()], "finish_reason": "stop"}});
+        let (answer, _) = run_enhance_with_mock(open.clone(), StagedInputs::new(), spool.clone(), broken.clone());
+        let output: EnhanceOutput = serde_json::from_value(answer.unwrap()).unwrap();
+        assert_eq!((output.workflow.unwrap().keyword.as_deref(), output.prompt.as_str()), (Some("Edit"), edit["prompt"].as_str().unwrap()));
+        assert!(output.unwritten.is_some_and(|why| !why.is_empty()));
+        assert!(run_enhance_with_mock(film.clone(), StagedInputs::new(), spool.clone(), broken).0.is_err());
+        // Without the person's words for it, or without an answer, it's a new video, and that's said.
+        for answer in [json!({"said": "make the door blue", "keyword": "Edit", "on": "Clip"}), json!("fails")] {
+            let (read, calls) = ask(&open, answer);
+            assert_eq!((read, &calls[1..]), (Some(WorkflowRead { unsure: true, ..Default::default() }), &plain[..]));
+        }
+    }
+
     #[test]
     fn size_and_shape_are_read_in_a_question_of_their_own() {
         let dir = tempfile::tempdir().unwrap();

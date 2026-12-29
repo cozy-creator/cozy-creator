@@ -103,7 +103,7 @@ fn unnamed(text: &str) -> String {
 }
 
 /// Whether `said` stands in `written`: whole words, where words have spaces.
-fn stands_in(said: &str, written: &str) -> bool {
+pub(crate) fn stands_in(said: &str, written: &str) -> bool {
     let (said, written) = (unnamed(said), unnamed(written));
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
     let whole = |at: usize| {
