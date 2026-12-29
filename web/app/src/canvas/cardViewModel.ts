@@ -28,7 +28,7 @@ import { isVideoTimelineNode } from "./timeline/opens"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 
 /** An empty box for a picture, a video or a sound whose model was taken off: it asks for one. */
-const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !holdsPictures(asset)
+const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !asset.sha256 && !asset.prefixes?.some((version) => !version.failure)
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 export const HERE_THUMB = 960
