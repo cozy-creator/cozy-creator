@@ -3,7 +3,7 @@ A. The same renders by both, the same seeds: the same time, the same picture? Wi
 B. With the change: models fill the budget and the one unused longest is still loaded. Does it go by itself, on the disk too, and does the render that needed the room come? Then the other way round."""
 import glob, hashlib, json, os, re, signal, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
-out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True); T0 = time.time(); END = float(os.environ.get("END", T0 + 600)); env = {**os.environ, "NO_COLOR": "1"}; fill = Path("/srv/way/fill/filler"); TOOL, WIDE = "flux.3-klein/image", "qwen-image-2/image"
+out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True); T0 = time.time(); END = float(os.environ.get("END", T0 + 600)); env = {**os.environ, "NO_COLOR": "1"}; fill = Path("/srv/way/fill/filler"); TOOL, ASK = "flux.3-klein/image", "qwen3.5/ask"
 def say(*a): print(f"{time.time() - T0:7.1f}", *a, flush=True)
 def left(): return END - time.time()
 def run(*args, cwd="", stdin=None):
@@ -32,7 +32,7 @@ def side(which, first=True):
     if which == "mine": run("config", "set", "machine.models_budget", "500GB")
     t = time.time(); k = calcifer("sidecars/provision", {}); say("  kernels:", k.get("status"), f"{time.time() - t:.0f} s")
     if not first: return
-    box("sea", TOOL, "a wooden sailing boat leaves the harbour at dawn, gulls over its mast"); box("wide", WIDE, "a wide view of the harbour at dawn")
+    box("sea", TOOL, "a wooden sailing boat leaves the harbour at dawn, gulls over its mast")
 def stop():
     try: pid = holder()["pid"]; os.kill(pid, signal.SIGTERM)
     except Exception as e: return say("nothing to stop", e)
@@ -43,8 +43,12 @@ def stop():
 
 def taken(): return sum(f.stat().st_blocks for f in Path("/home/person/store").rglob("*") if f.is_file() and ("/blobs/" in str(f) or "/tmp/partial-" in str(f))) * 512 / 1e9
 def card(): return subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+def command(name, seed):
+    """A question has no seed: it's another one each time, or a kept answer would pass for speed."""
+    if name == "sea": return [cozy, "render", "sea", "--seed", str(seed), "--on", "local"]
+    run("apply", "-f", "-", stdin=json.dumps({"ask": {"kind": "text", "rewriter": "off", ASK: {"prompt": f"Tell in three sentences how a boat of {seed} m leaves a harbour at dawn."}}})); return [cozy, "render", "ask", "--on", "local"]
 def render(name, seed):
-    t = time.time(); p = subprocess.Popen([cozy, "render", name, "--seed", str(seed), "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    line = command(name, seed); t = time.time(); p = subprocess.Popen(line, cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
     try: got = p.communicate(timeout=max(20, min(400, left() - 20)))
     except subprocess.TimeoutExpired: p.kill(); got = p.communicate(); say(f"!! {name} seed {seed}: not over in time; doing: {doing()}")
     o = subprocess.CompletedProcess([], p.returncode, *got); took = time.time() - t; r = (runs() or [{}])[0]
@@ -52,29 +56,31 @@ def render(name, seed):
     say(f"  {name} seed {seed}: exit {o.returncode}, {took:.1f} s, run {r.get('execution_ms') or r.get('duration_ms') or '?'} ms, {digest}, card {card()}, {taken():.1f} GB of models"); return o, took, digest
 def words(o): return re.sub(r"\s+", " ", (o.stdout + o.stderr))[-900:]
 # The models come first, and count for neither. Then both in turns, each time started anew, each seed once for each: a kept result is no speed.
-side("rc"); say("  the models come:"); render("sea", 100); render("wide", 100); stop(); seen = {"rc": {}, "mine": {}}
+side("rc"); say("  the models come:"); render("sea", 100); render("ask", 100); stop(); seen = {"rc": {}, "mine": {}}
 for turn in (1, 2, 3, 4):
     for which in ("rc", "mine"):
         side(which, turn == 1 and which == "mine")
-        for name, seed in (("sea", 1), ("wide", 1), ("sea", 2), ("sea", 3)): seen[which][name, seed + 10 * turn] = render(name, seed + 10 * turn)[1:]
+        for name, seed in (("sea", 1), ("ask", 1), ("sea", 2), ("sea", 3)): seen[which][name, seed + 10 * turn] = render(name, seed + 10 * turn)[1:]
         if (which, turn) != ("mine", 4): stop()
 for of, a in seen["rc"].items():
-    b = seen["mine"][of]; say(f"A. {of[0]} {of[1]}: rc {a[0]:.1f} s, mine {b[0]:.1f} s,", "the same picture" if a[1] == b[1] and a[1] != "-" else f"ANOTHER picture {a[1]} {b[1]}")
-for name in ("sea", "wide"):
+    b = seen["mine"][of]; say(f"A. {of[0]} {of[1]}: rc {a[0]:.1f} s, mine {b[0]:.1f} s,", *(["the same picture" if a[1] == b[1] and a[1] != "-" else f"ANOTHER picture {a[1]} {b[1]}"] if of[0] == "sea" else []))
+for name in ("sea", "ask"):
     for which in ("rc", "mine"): say(f"A. {name}, all of {which}: {sorted(round(t[0], 1) for of, t in seen[which].items() if of[0] == name)}")
-have = held(); say("== B. held:", have, f"{taken():.1f} GB")
-flux = sum(v for k, v in have.items() if "flux" in k or "klein" in k); rest = taken() - flux; budget = 28 ; say(f"flux and its own {flux:.1f}, the rest {rest:.1f}: the budget is {budget} GB")
-o, *_ = render("wide", 3); run("model", "uninstall", next(k for k in have if "flux-3" in k)); say("  FLUX.3 removed:", held(), f"{taken():.1f} GB"); run("config", "set", "machine.models_budget", f"{budget}GB"); time.sleep(4)
-for name, other in (("sea", "wide"), ("wide", "sea")):
-    before = held(); say(f"  {name} needs what {other} takes; loaded now: {card()}"); o, took, digest = render(name, 5); after = held(); say("   ", words(o)); say("    gone by themselves:", sorted(set(before) - set(after)), "| here:", after, f"| {taken():.1f} GB, within {budget}:", "PASS" if taken() <= budget + .5 else "FAIL", "| made:", "PASS" if digest != "-" else "FAIL", "| went:", "PASS" if set(before) - set(after) else "FAIL")
+have = held(); full = taken(); say("== B. held:", have, f"{full:.1f} GB"); ask_gb = max(v for k, v in have.items() if "qwen3.5" in k); budget = int(full - ask_gb / 2); say(f"either has room within {budget} GB, both together don't")
+run("model", "uninstall", next(k for k in have if "qwen3.5" in k)); say("  the language model removed:", held(), f"{taken():.1f} GB"); run("config", "set", "machine.models_budget", f"{budget}GB"); time.sleep(4)
+# Below 100 GB each download is asked for in the page; a terminal's render says it and goes on.
+for name, other in (("ask", "sea"), ("sea", "ask")):
+    before = held(); say(f"  {name} needs what {other} takes; loaded now: {card()}"); o, took, digest = render(name, 5); after = held(); say("   ", words(o)); say("    gone by themselves:", sorted(set(before) - set(after)), "| here:", after, f"| {taken():.1f} GB, within {budget}:", "PASS" if taken() <= budget + .5 else "FAIL", "| made:", "PASS" if o.returncode == 0 else "FAIL", "| went:", "PASS" if set(before) - set(after) else "FAIL")
     say("    said:", [(a.get("kind"), a.get("display_label") or a.get("subject")) for a in local().get("finished") or []][:6])
-say("  sea is asked for while wide renders, whose model has to go for it: it waits, then comes; now", card())
-before = len(runs()); w = subprocess.Popen([cozy, "render", "wide", "--seed", "6", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL); time.sleep(2.5); o, took, digest = render("sea", 6)
-try: told = w.communicate(timeout=30)[0]
+say("  ask while sea renders, whose model has to go for it: it waits, then comes; now", card())
+line = command("ask", 6); before = len(runs()); w = subprocess.Popen(command("sea", 6), cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL); time.sleep(2.5); t = time.time()
+try: o = subprocess.run(line, cwd=proj, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=max(20, min(300, left() - 20))); code, text = o.returncode, words(o)
+except subprocess.TimeoutExpired: code, text = "not over in time", doing()
+try: told = w.communicate(timeout=60)[0]
 except subprocess.TimeoutExpired: w.kill(); told = w.communicate()[0]
-more = runs()[: len(runs()) - before]; say("   ", words(o)); say("    wide ended with", w.returncode, "| runs:", [(r.get("name"), r.get("status")) for r in more], "| both:", "PASS" if w.returncode == 0 and digest != "-" else "FAIL", "| not sent again and again:", "PASS" if len(more) <= 4 else "FAIL")
+more = runs()[: len(runs()) - before]; say(f"    {time.time() - t:.1f} s:", text); say("    sea ended with", w.returncode, "| runs:", [(r.get("name"), r.get("status")) for r in more], "| both:", "PASS" if w.returncode == 0 and code == 0 else "FAIL", "| not sent again and again:", "PASS" if len(more) <= 3 else "FAIL")
 run("config", "set", "machine.models_budget", "5GB"); time.sleep(4)
-p = subprocess.Popen([cozy, "render", "wide", "--seed", "7", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "Cozy's models may use 5 GB here" in text else "FAIL")
+p = subprocess.Popen(command("sea", 7), cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "Cozy's models may use 5 GB here" in text else "FAIL")
 for log in Path(HOME, ".cozy").rglob("*.log*"):
     for line in log.read_text(errors="replace").splitlines():
         if any(w in line for w in ("let go of", "a download may take", "room check", "panicked")): say("LOG", line[:260])
