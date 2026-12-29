@@ -3103,7 +3103,7 @@ fn what_takes_the_place_of_a_persons_is_asked_about() {
     })).unwrap();
     let takes = |op: Value| {
         let call = timeline_edit::parse_args(&json!({ "summary": "Set", "ops": [op] }).to_string()).unwrap_or_else(|errors| panic!("{errors:?}"));
-        functions::timeline_takes("Film", Some(&plan), &call.ops, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).map(|takes| takes.does)
+        functions::timeline_takes("Film", Some(&plan), &call.ops, &BTreeSet::new(), &BTreeMap::new(), &Default::default(), &BTreeSet::new()).map(|takes| takes.does)
     };
     let song = |source: &str, at: f64| json!({ "op": "upsert_audio_track", "audio_track": { "id": "song", "source": source, "at_s": at, "in_s": 0.0, "out_s": 8.0 } });
     let film = |source: &str| json!({ "op": "upsert_edit_source", "edit_source": { "id": "film", "source": source, "at_s": 0.0, "in_s": 0.0, "out_s": 5.0 } });
