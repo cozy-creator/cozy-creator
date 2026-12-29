@@ -550,10 +550,13 @@ pub fn segment_call(
     }
 
     let mut work = fill_sections(&normalize_prompt_headers(text), &[("non_diegetic_music", "N/A")]);
-    // Motion transfer's clip is a reference, and its words are its LoRA's own (cr-804). Qwen4 calls the clip of any edit the guide plate.
+    // Motion transfer's clip is a reference, and its words are its LoRA's own (cr-804). Qwen4 calls the clip of any edit the guide plate, and
+    // the words without Qwen4 the guide video.
     let from_clip = used.iter().any(|r| r.kind == K::SourceVideo);
     if from_clip {
-        work = work.replace("the guide plate", "<Video 1>").replace("The guide plate", "<Video 1>");
+        for name in ["the guide plate", "The guide plate", "Guide plate", "guide plate", "the guide video", "The guide video"] {
+            work = work.replace(name, "<Video 1>");
+        }
     }
     let mut sections = parse_sections(&work);
 
