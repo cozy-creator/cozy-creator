@@ -476,7 +476,9 @@ mod tests {
         ] {
             let document = package(workflow);
             assert_eq!(fault(&Interface::parse(&document).unwrap()).as_deref(), says);
-            assert_eq!(crate::package_manifest::PackageManifest::validate_for_publish(&document).err(), says.map(|says| vec![format!("workflows: {says}")]));
+            // It has no module either, which isn't what this is about.
+            let refused = crate::package_manifest::PackageManifest::validate_for_publish(&document).unwrap_err();
+            assert_eq!(refused.iter().find_map(|why| why.strip_prefix("workflows: ")), says);
         }
     }
 
