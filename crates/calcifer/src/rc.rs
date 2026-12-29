@@ -829,6 +829,11 @@ mod tests {
         assert!(!on_rc(&frame.node.version), "plain stock release must not count as on_rc");
         machines.record_test_frame(name, frame.clone());
 
+        // One that its image brought up on 0.30 moves too, though 0.1.0 is the smaller number.
+        insert_rental(&machines, "pod-before", "rent-before-1", &root);
+        machines.record_test_frame("pod-before", ready_frame("0.30.0-rc.768+g61fd24f7", "boot-1", "linux/x86_64"));
+        assert!(machines.current("pod-before").await.unwrap().update().is_some_and(|update| update.target.contains(&rc_version)));
+
         // Queue a user job BEFORE `current()` runs so `busy > 0` (the exact fresh-rental boot race).
         queue_job(&calcifer, "job-1", name).await;
         assert_eq!(calcifer.busy(name).unwrap(), 1);

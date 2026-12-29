@@ -124,7 +124,7 @@ pub fn compare_rc_build(
 
 /// Whether a machine on `current` moves onto the newest of the RC's `builds` ([`rc_builds`]): never back from a newer build. Only
 /// from the release of the RC's own version it does (`0.30.0` onto `0.30.0-rc.1`), unless the index is the old one kept while
-/// it's replaced.
+/// it's replaced. From 0.29 and 0.30 it goes on to 0.1.0's.
 pub fn moves_onto_rc(builds: &[Build], current: &str, from_old_index: bool) -> bool {
     let Some(newest) = builds.first() else { return false };
     let listed: Vec<String> = builds.iter().map(|build| build.version.clone()).collect();
@@ -133,7 +133,9 @@ pub fn moves_onto_rc(builds: &[Build], current: &str, from_old_index: bool) -> b
         VersionMove::Stay => false,
         VersionMove::Down => {
             let release = |version: &str| version.trim_start_matches('v').split(['-', '+']).next().map(str::to_owned);
-            !dev(current) && !from_old_index && release(&newest.version) == release(current)
+            // 0.29 and 0.30 came before 0.1.0, the first release: until no machine runs one.
+            let before = |version: &str| ["0.29.", "0.30."].iter().any(|minor| version.trim_start_matches('v').starts_with(minor));
+            (before(current) && !before(&newest.version)) || (!dev(current) && !from_old_index && release(&newest.version) == release(current))
         }
     }
 }
@@ -395,6 +397,10 @@ mod tests {
         assert!(!moves(0, "0.29.1", false));
         assert!(!moves(0, "0.30.0", false));
         assert!(!moves(3, versions[1], false), "no build for this platform");
+        let first = rc_builds(&format!("{}  cozy-0.1.0-rc.1+g44444444-linux-x86_64\n", "b".repeat(64)), "cozy", "linux/x86_64");
+        for (current, goes) in [("0.30.0-rc.768+g61fd24f7", true), ("0.29.0-dev+g0efc56fd", true), ("0.29.0", true), ("0.1.0-rc.2+g55555555", false), ("0.2.0-rc.1+g66666666", false)] {
+            assert_eq!(moves_onto_rc(&first, current, false), goes, "{current}");
+        }
     }
 
     #[test]
