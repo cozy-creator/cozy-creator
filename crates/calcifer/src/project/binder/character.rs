@@ -17,7 +17,7 @@ pub(super) struct Subject {
 }
 
 /// Said where a rewrite can't be used because its people can't be told apart.
-pub(super) const WHO_IS_WHO: &str = "Your prompt went out as you wrote it: Qwen4's rewrite didn't say clearly which Character is who. \"Refresh\" at the enhanced prompt asks for a new one.";
+pub(super) const WHO_IS_WHO: &str = "Your prompt went out as you wrote it: the rewrite didn't say clearly which Character is who. \"Refresh\" at the enhanced prompt asks for a new one.";
 
 impl Subject {
     fn token(&self) -> String {

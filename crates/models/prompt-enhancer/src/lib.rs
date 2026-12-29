@@ -38,7 +38,7 @@ use api::invocation_plan::{
 use api::param_inference::{
     InferableParamSpec, extract_json_object_lenient, sanitize_param_value, strip_markdown_fence,
 };
-use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
+use cozy_model_catalog::models::{minimax_h3::subjects, prompt_enhancer, qwen3_5, qwen4};
 use cozy_plugin_spec::{NativeOutputUnwrapSpec, PromptForm, PromptFormKind, StagedInputs, h3_sections, ph3_upsampler};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -662,13 +662,21 @@ fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
 /// typed otherwise (`ground_six_section_rewrite`). Read as it is there, with the pictures' labels for their names.
 fn tells_people_apart(prompt: &PromptBody, bundle: &PromptBundle, chosen: &[&AvailableAsset]) -> bool {
     let labels: HashMap<String, String> = chosen.iter().enumerate().map(|(i, asset)| (asset.id.clone(), format!("<Picture {}>", i + 1))).collect();
-    let mut people: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let name = |asset: &AvailableAsset| asset.group.clone().unwrap_or_else(|| asset.id.clone());
+    let mut people: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for asset in chosen.iter().filter(|asset| matches!(asset.role, AssetRole::CharacterBody | AssetRole::CharacterFace)) {
-        people.entry(asset.group.as_deref().unwrap_or(&asset.id)).or_default().push(labels[&asset.id].clone());
+        people.entry(name(asset)).or_default().push(labels[&asset.id].clone());
+    }
+    if people.is_empty() {
+        return true;
     }
     let mut prompt = prompt.clone();
     expand_semantic_tags(&mut prompt, bundle, chosen, &labels);
-    people.is_empty() || cozy_model_catalog::models::minimax_h3::subjects::numbers(&prompt.to_rendered_string(), &people.into_values().collect::<Vec<_>>()).is_some()
+    let prompt = prompt.to_rendered_string();
+    let Some(numbers) = subjects::numbers(&prompt, &people.values().cloned().collect::<Vec<_>>()) else { return false };
+    let has_body = |who: &str| bundle.available_assets.iter().any(|asset| asset.role == AssetRole::CharacterBody && name(asset) == who);
+    let faces: Vec<usize> = people.keys().zip(numbers).filter(|(who, _)| !has_body(who)).map(|(_, n)| n).collect();
+    subjects::sanitize_face_retention(&prompt, &faces).is_some()
 }
 
 /// Parse and validate Qwen-4's `InvocationPlan` JSON (`{ references, params, prompt }`) against
@@ -820,7 +828,7 @@ fn read_qwen4_plan(
             &bundle.available_assets,
         )?;
         if form == PromptForm::H3Sections && !tells_people_apart(&validated_body, bundle, &selected_assets) {
-            return Err(Unused::from("it isn't clear who is who: `subject_definitions` needs one entry for each person, which begins with their own <Subject N> and names all their pictures and nobody else's"));
+            return Err(Unused::from("it isn't clear who is who: `subject_definitions` and `retention_analysis` need one entry for each person, which begins with their own <Subject N> and tells of nobody else; the first names all their pictures"));
         }
     }
 
@@ -2968,6 +2976,16 @@ N/A";
         assert!(made.unwrap()["prompt"].as_str().unwrap().starts_with(&format!("subject_definitions:\n{ilse}\n{dario}\n\nsummary:")));
         assert!(calls.len() == 2 && calls[1].payload["payload"]["system"].as_str().unwrap().contains("it isn't clear who is who"));
         assert_eq!(calls[0].payload["payload"]["schema"]["properties"]["prompt"]["anyOf"][0]["properties"]["subject_definitions"]["type"], "array");
+
+        // One known by their face alone mustn't share a line in `retention_analysis` either: they'd get somebody's clothes.
+        let face = |id: &str| AvailableAsset { id: format!("{id}.face"), group: Some(id.into()), kind: "image".into(), role: AssetRole::CharacterFace, asset: "sha256:1111".into(), description: None, mentioned: true, locked_edit: false, locked_include: false, slot_only: false, asset_type: None, metadata: Map::new(), raw_ref: None };
+        let faces = [face("ilse"), face("dario")];
+        let bundle: PromptBundle = serde_json::from_value(json!({"human_prompt": "", "available_assets": faces, "target_model": "minimax-h3/generate", "prompt_form": "h3_sections"})).unwrap();
+        let told = |kept: &str| {
+            let text = format!("subject_definitions:\n<Subject 1> is <ilse.face>.\n<Subject 2> is <dario.face>.\n\nretention_analysis:\n{kept}\n\ndetailed_description:\n[Shot 1] They wave.");
+            tells_people_apart(&PromptBody::Text(text), &bundle, &faces.iter().collect::<Vec<_>>())
+        };
+        assert!(told("<Subject 1>: her face.\n<Subject 2>: his face.") && !told("<Subject 1> and <Subject 2>: both faces."));
     }
 
     /// The settings are asked for by themselves; the plan is then asked for with them given (cl-1844).
