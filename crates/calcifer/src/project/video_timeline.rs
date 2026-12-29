@@ -678,7 +678,10 @@ pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: u
     let refused = |why: String| ToMake { shots: vec![], refused: Some(why) };
     let plan = match Timeline::from_value(value) { Ok(plan) => plan, Err(why) => return Some(WillMake { video: refused(why.to_string()), ..WillMake::default() }) };
     let whole = |why: String| Some(WillMake { shots: plan.shots.iter().map(|shot| (shot.id.clone(), refused(why.clone()))).collect(), video: refused(why) });
-    if no_model(value) { return whole("This box has no model. Change its timeline, and H3 makes it.".into()) }
+    if no_model(value) {
+        let helps = if plan.one_long_shot().is_some() { "Shorten or divide its shot" } else { "Change its timeline" };
+        return whole(format!("This box has no model. {helps}, and H3 makes it."))
+    }
     if let Some(issue) = plan.validate_detailed().into_iter().find(|issue| issue.code != "timeline_dependency_cycle") { return whole(issue.message) }
     let order = match plan.schedule() { Ok(schedule) => schedule.order, Err(_) => return whole("Some shots wait for each other. Remove one of their links.".into()) };
     let now = shots_now(&plan, &order, doc, lock, stand, i, &BTreeSet::new(), None);

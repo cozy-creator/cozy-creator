@@ -61,7 +61,11 @@ function planFromWords(view: NodeRecord, chosen: Readonly<Record<string, unknown
   const pinned = valueIn(view, "keyframes")
   const keyframes = [...picture("first_frame", 0), ...(Array.isArray(pinned) ? (pinned as ShotKeyframe[]) : []), ...picture("last_frame", maxKeyframeSeconds(frames, fps))].sort((a, b) => a.at_s - b.at_s)
   const seed = Number(valueIn(view, "seed") ?? NaN)
-  const sound = Object.fromEntries((["generate_audio", "hear_source_audio"] as const).filter((field) => valueIn(view, field) == null && typeof chosen[field] === "boolean").map((field) => [field, chosen[field] as boolean]))
+  // That it hears no sound isn't said: that would hold for a song that's laid under it later, too.
+  const sound = {
+    ...(valueIn(view, "generate_audio") == null && typeof chosen.generate_audio === "boolean" ? { generate_audio: chosen.generate_audio } : {}),
+    ...(valueIn(view, "hear_source_audio") == null && chosen.hear_source_audio === true ? { hear_source_audio: true } : {}),
+  }
   const { plan: made, shotId } = addShotAndClip(plan, { at: 0, prompt: String(valueIn(view, "prompt") ?? ""), keyframes })
   return {
     ...made,

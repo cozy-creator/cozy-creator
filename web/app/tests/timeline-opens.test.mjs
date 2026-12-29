@@ -98,9 +98,10 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     // Qwen4 read a length and no sound out of the words, and the box shows it. What somebody set themselves comes first, and goes for all shots.
     const read = { duration_s: 12, generate_audio: false, hear_source_audio: false }
     const [shot] = timelineFromWords(box({ prompt: "Twelve seconds, no sound." }), read).video_timeline.shots
-    assert.deepEqual([shot.frames, shot.generate_audio, shot.hear_source_audio], [288, false, false])
+    assert.deepEqual([shot.frames, shot.generate_audio, "hear_source_audio" in shot], [288, false, false], "a song laid under it later is heard")
     const [own] = timelineFromWords(box({ prompt: "Fog", duration_s: 6, generate_audio: true }), read).video_timeline.shots
-    assert.deepEqual([own.frames, "generate_audio" in own, own.hear_source_audio], [144, false, false])
+    assert.deepEqual([own.frames, "generate_audio" in own, "hear_source_audio" in own], [144, false, false])
+    assert.equal(timelineFromWords(box({ prompt: "To the song" }), { hear_source_audio: true }).video_timeline.shots[0].hear_source_audio, true)
     const { video_timeline: read40 } = timelineFromWords(box({ prompt: "Fog" }), { ...read, duration_s: 40 })
     assert.ok(!tooLong(read40) && !("generate_audio" in read40.shots[0]), "a long one is rendered as its box, whose words are read")
 
