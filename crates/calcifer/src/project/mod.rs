@@ -327,6 +327,8 @@ pub(crate) struct Project {
     working: Mutex<HashMap<String, bool>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
+    /// What such a turn waits for its person's word on, by the same id.
+    director_asks: Mutex<HashMap<String, director_chat::Asking>>,
     /// The summaries of its chats under way (`chat_fit`).
     sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
@@ -763,6 +765,7 @@ impl Projects {
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
                     director_active: Mutex::default(),
+                    director_asks: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
@@ -2244,10 +2247,7 @@ impl HeldBack {
     /// What a terminal can do about it.
     fn ways(&self) -> String {
         match &self.asks {
-            Some(asks) => match &asks.budget {
-                Some(budget) => format!(" To agree: `{}`.", ::api::room::sets(budget)),
-                None => " Agree to it on its box.".into(),
-            },
+            Some(asks) => format!(" {}", ::api::room::ways(asks)),
             None if self.offer.short_bytes > 0 => placement::ways_out(&self.offer, now_ms()),
             None => String::new(),
         }
@@ -4806,6 +4806,17 @@ async fn as_written(State(api): State<Arc<Api>>, Path((id, name)): Path<(String,
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What a person is asked before `bytes` of `models` come to this computer, by its disk as it last said.
+fn asks_here(api: &Api, bytes: u64, models: &[String]) -> Asks {
+    let disk = api.machines.frame("local").and_then(|frame| frame.disk).unwrap_or_default();
+    ::api::room::asks(bytes, models, disk.models_bytes, disk.free_bytes, disk.reclaimable_bytes, api.machines.models_budget())
+}
+
+/// Whether `said`, a person's yes to what they were shown, answers `asks`: it asks for no more, and for nothing else.
+fn answers(said: &Downloads, asks: &Asks) -> bool {
+    asks.short_bytes == 0 && asks.bytes <= said.bytes.saturating_add(said.bytes / 100) && asks.models.iter().all(|model| said.models.contains(model))
+}
+
 /// What job `key` waits for its person's word on: this computer's machine said how much, or the plan foresaw it. The larger, so that one word
 /// is enough.
 fn asks_of<'a>(walker: &'a Walker, key: &str) -> Option<&'a Asks> {
@@ -4814,20 +4825,36 @@ fn asks_of<'a>(walker: &'a Walker, key: &str) -> Option<&'a Asks> {
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/downloads`: a person lets its waiting renders download what they need, and with `budget_bytes`
-/// says how much Cozy's models may take of this computer from now on (cl-1762).
+/// says how much Cozy's models may take of this computer from now on (cl-1762). A yes is one to what they were shown: if more or something
+/// else is asked for by now, nothing is agreed to or set, and its box asks anew.
 async fn downloads(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, body: Result<Bytes, BytesRejection>) -> Result<StatusCode, Refusal> {
     let asked: Downloads = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
-    // Each question by whose it is: a job's own, or one of what it asks for on its way.
-    let waiting: Vec<(String, String, u64)> = {
+    // Each question by whose it is: a job's own, or one of what it asks for on its way; and what isn't answered by what they were shown.
+    let (mut waiting, mut other): (Vec<(String, String, u64)>, Option<Asks>) = (vec![], None);
+    // With nothing shown they only allow Cozy's models more: that's an answer to no question, and none stands in its way.
+    let shown = asked.bytes > 0;
+    if shown {
         let walker = project.walker.lock().expect("walker lock");
         let own = walker.graph.jobs.iter().filter(|job| name_key(&job.asset) == name_key(&name));
-        own.filter_map(|job| {
-            let asks = asks_of(&walker, &job.key)?;
+        for job in own {
+            let Some(asks) = asks_of(&walker, &job.key) else { continue };
+            if !answers(&asked, asks) {
+                other = Some(asks.clone());
+                continue;
+            }
             let on_its_way = walker.asked.get(&job.key).is_some_and(|asked| asked.beside && std::ptr::eq(&asked.asks, asks));
-            Some((job.ask.clone(), if on_its_way { beside(&job.key) } else { job.key.clone() }, asks.bytes))
-        }).collect()
-    };
+            waiting.push((job.ask.clone(), if on_its_way { beside(&job.key) } else { job.key.clone() }, asks.bytes));
+        }
+    }
+    // The chat of a video's box asks there too.
+    let director = shown && director_chat::agrees(&project, &name, &asked).unwrap_or_else(|asks| { other = Some(asks); false });
+    if let Some(asks) = other.filter(|_| waiting.is_empty() && !director) {
+        crate::events::project_settled(&project.folder.dir);
+        // Short, its figure first, as the page cuts it off: the box says the rest.
+        let said = format!("It downloads {} now, not what you agreed to.", asks.size);
+        return Err(Refusal(Error::new(Kind::Conflict, "downloads_changed", said)));
+    }
     let agree = |walk: &mut folder::Owed| {
         for ask in &mut walk.asks {
             for (_, key, bytes) in waiting.iter().filter(|(of, ..)| *of == ask.id) {
@@ -6163,11 +6190,8 @@ impl Walk {
                 ask.agreed.retain(|of, _| of != key && (!on_its_way || *of != beside(key)));
             }
         })?;
-        let api = self.host.api();
-        let disk = api.machines.frame("local").and_then(|frame| frame.disk).unwrap_or_default();
-        let asks = ::api::room::asks(bytes, models, disk.models_bytes, disk.free_bytes, api.machines.models_budget());
-        let said = asks.budget.as_ref().map_or_else(|| " Agree to it on its box.".to_owned(), |budget| format!(" To agree: `{}`.", ::api::room::sets(budget)));
-        self.say(Told::Warning { message: format!("{name}: {} {}{said}", asks.line, asks.detail), name: Some(name.to_owned()) });
+        let asks = asks_here(&self.host.api(), bytes, models);
+        self.say(Told::Warning { message: format!("{name}: {} {} {}", asks.line, asks.detail, ::api::room::ways(&asks)), name: Some(name.to_owned()) });
         self.project.walker.lock().expect("walker lock").asked.insert(key.to_owned(), Unagreed { asks, beside: on_its_way });
         crate::events::project_settled(&self.folder().dir);
         Ok(())
@@ -6179,18 +6203,22 @@ impl Walk {
         if self.project.walker.lock().expect("walker lock").asked.is_empty() {
             return Ok(());
         }
-        let within = self.host.api().machines.models_budget();
+        let api = self.host.api();
+        let within = api.machines.models_budget();
+        let room = api.machines.frame("local").and_then(|frame| frame.disk).map_or(0, |disk| (disk.free_bytes + disk.reclaimable_bytes).saturating_sub(::api::room::KEPT_FREE));
         let walk = self.folder().walk_now()?;
-        let held: Vec<(String, u64, bool, Option<String>)> = {
+        // One that the disk had no room for has its turn again once there is some.
+        let held: Vec<(String, u64, bool, bool, Option<String>)> = {
             let walker = self.project.walker.lock().expect("walker lock");
-            walker.asked.iter().map(|(key, asked)| (key.clone(), asked.asks.bytes, asked.beside, walker.graph.id_ask(key))).collect()
+            let has_room = |asks: &Asks| asks.short_bytes > 0 && room >= asks.bytes;
+            walker.asked.iter().map(|(key, asked)| (key.clone(), asked.asks.bytes, asked.beside, has_room(&asked.asks), walker.graph.id_ask(key))).collect()
         };
-        let waits = |(key, bytes, on_its_way, ask): &(String, u64, bool, Option<String>)| {
+        let waits = |(key, bytes, on_its_way, has_room, ask): &(String, u64, bool, bool, Option<String>)| {
             let Some(ask) = walk.walk.asks.iter().find(|mine| Some(&mine.id) == ask.as_ref()) else { return false };
             let here = self.may_go(&ask.id, ask.goes(key)).map_or(true, |on| on.iter().any(On::is_local));
             let agreed = on_its_way.then(|| ask.agreed.get(&beside(key))).flatten().or_else(|| ask.agreed.get(key));
             let agreed = within.is_some() && covers(agreed, *bytes);
-            here && !agreed && within.is_none_or(|within| within < ::api::room::ENOUGH)
+            here && !agreed && !has_room && within.is_none_or(|within| within < ::api::room::ENOUGH)
         };
         for (key, ..) in held.iter().filter(|held| !waits(held)) {
             self.project.walker.lock().expect("walker lock").asked.remove(key);
@@ -7192,7 +7220,8 @@ impl Walk {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
                     if asks_nobody {
-                        let why = format!("{} {} To agree: `{}`, and render it again", asks.line, asks.detail, asks.budget.as_ref().map(::api::room::sets).unwrap_or_default());
+                        let again = if asks.budget.is_some() { " Then render it again" } else { "" };
+                        let why = format!("{} {} {}{again}", asks.line, asks.detail, ::api::room::ways(&asks)).trim_end_matches('.').to_owned();
                         walker.placed.remove(&unsent.key);
                         walker.unquoted.insert(unsent.key.clone(), Unquoted { code: UNQUOTED, why, gave_up: true, silent: vec![] });
                         continue;
@@ -11301,7 +11330,7 @@ pub(crate) async fn downloads_here(api: &Arc<Api>, hub: &str, dir: &FsPath, read
         match placement::pictures(api, std::slice::from_ref(&here), false, now_ms()).await.remove(0) {
             Ok(picture) => break picture,
             // It says so once it serves.
-            Err(_) if api.machines.frame("local").is_some_and(|frame| frame.booting.is_some()) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Err(_) if api.machines.local_runs() && api.machines.frame("local").is_some_and(|frame| frame.booting.is_some()) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             Err(_) => return Ok(None),
         }
     };
@@ -11313,6 +11342,7 @@ pub(crate) async fn downloads_here(api: &Arc<Api>, hub: &str, dir: &FsPath, read
     let Some(asks) = placement::asks(&job, &picture, within, &HashSet::new()) else { return Ok(None) };
     let said = format!("{} {}", asks.line, asks.detail);
     match &asks.budget {
+        _ if asks.short_bytes > 0 => Err(Error::new(Kind::Capacity, "machine_disk_full", said).remedy(format!("Free {} more, or run it on a rental.", ::api::room::bytes(asks.short_bytes))).next("cozy machine rent")),
         Some(budget) => Err(Error::new(Kind::Conflict, NO_BUDGET, said).remedy("Agree to that, or to another figure, and run it again.").next(::api::room::sets(budget))),
         None => Ok(Some(said)),
     }

@@ -32,6 +32,11 @@ it("says whether the GPU's or the machine's memory ran out", async () => {
     assert.equal(headline("device_out_of_memory", technical), "Shot 1 didn't render — the GPU ran out of memory.")
     assert.equal(formatErrorNotice("Couldn't render", new Error(technical)).headline, "Couldn't render — the GPU ran out of memory.")
 
+    // Why a yes to a download didn't count stays in its own words (cl-1896).
+    const changed = "It downloads 50 GB now, not what you agreed to."
+    const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
+    assert.equal(formatErrorNotice("Couldn't go on with boat", new ApiError(409, { kind: "conflict", code: "downloads_changed", message: changed })).headline, `Couldn't go on with boat: ${changed}`)
+
     // A machine that refuses the connection didn't answer; nothing says a download failed (cl-1858).
     const refusedBy = (machine) => ({ kind: "unavailable", code: "machine_unreachable", message: `${machine} hasn't answered for 1m 53s: 10.0.0.4:36721: Connection refused (os error 111)., after 5 attempts in 24 s` })
     assert.equal(formatRenderFailure("Shot 1", refusedBy("studio")).headline, "Shot 1 didn't render — studio didn't answer.")

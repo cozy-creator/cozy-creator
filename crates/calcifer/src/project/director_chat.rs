@@ -17,12 +17,12 @@ use api::{
     calcifer::{
         Agreed, On,
         project::{
-            Called, DirectorCleared, DirectorSend, DirectorSendReply, DirectorStopped,
+            Asks, Called, Downloads, DirectorCleared, DirectorSend, DirectorSendReply, DirectorStopped,
             DirectorThread, DirectorTurnView, TimelineSyncCursor,
         },
     },
     error::{Error, Kind},
-    machine::Priority,
+    machine::{Allowed, Priority},
 };
 use axum::{
     Json,
@@ -75,6 +75,33 @@ pub(super) struct ActiveDirector {
     pub turn_id: String,
     pub cancel: watch::Sender<bool>,
     pub done: watch::Receiver<bool>,
+}
+
+/// What a turn waits for its person's word on, and that word once it's given.
+pub(super) struct Asking {
+    asks: Asks,
+    agreed: watch::Sender<Option<Allowed>>,
+}
+
+/// A question to a person, until it's answered or its turn is stopped.
+struct Question<'a>(&'a Project, &'a str);
+
+impl Drop for Question<'_> {
+    fn drop(&mut self) {
+        self.0.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(self.1);
+    }
+}
+
+/// Whether the turn under way in the chat of box `name` waited for `said`, and goes on by it. Err: it asks for something else by now.
+pub(super) fn agrees(project: &Project, name: &str, said: &Downloads) -> Result<bool, Asks> {
+    let Ok((box_id, ..)) = resolve_video_box(project, name) else { return Ok(false) };
+    let asking = project.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(asking) = asking.get(&box_id) else { return Ok(false) };
+    if !super::answers(said, &asking.asks) {
+        return Err(asking.asks.clone());
+    }
+    asking.agreed.send_replace(Some(Allowed { bytes: asking.asks.bytes, word: new_key() }));
+    Ok(true)
 }
 
 /// Persisted JSON payload inside `director_turns.record`.
@@ -343,6 +370,9 @@ fn combined_cancel_signal(
 struct Qwen4DirectorModel {
     api: Arc<Api>,
     project: Arc<Project>,
+    box_id: String,
+    /// What the person has agreed to download to their own computer for it.
+    allowed: std::sync::Mutex<Allowed>,
     on: Vec<On>,
     hub: String,
     agreed: Option<Agreed>,
@@ -357,7 +387,42 @@ impl Qwen4DirectorModel {
             hub: self.hub.clone(),
             priority: Priority::Interactive,
             cancel: Some(self.cancel.clone()),
+            downloads: self.allowed.lock().expect("allowed lock").clone(),
             ..Default::default()
+        }
+    }
+
+    /// Asks Qwen4. If it would have to come to its person's own computer for that, they are asked first, and it goes on once they agree, or
+    /// once Cozy's models may take what they need. Where the disk has no room for it, that's the answer.
+    async fn ask(&self, input: Map<String, Value>) -> Result<::api::calcifer::Run, Error> {
+        loop {
+            let why = match vlm::run_call_with_agreed(&self.api, self.place(), vlm::QWEN4_ASK, input.clone(), self.agreed.as_ref()).await {
+                Err(why) if vlm::unagreed(&why).is_some() => why,
+                answered => return answered,
+            };
+            let bytes = vlm::unagreed(&why).unwrap_or_default();
+            let (agreed, mut word) = watch::channel(None);
+            let asking = Asking { asks: super::asks_here(&self.api, bytes, &["Qwen4".to_owned()]), agreed };
+            if asking.asks.short_bytes > 0 {
+                return Err(why);
+            }
+            self.project.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(self.box_id.clone(), asking);
+            let _open = Question(&self.project, &self.box_id);
+            crate::events::project_settled(&self.project.folder.dir);
+            let (mut changed, mut cancel) = (self.api.calcifer.machines_changed(), self.cancel.clone());
+            let allowed = loop {
+                if self.api.machines.models_budget().is_some_and(|within| within >= ::api::room::ENOUGH) {
+                    // Whatever the machine knows of that yet.
+                    break Some(word.borrow().clone().unwrap_or_else(Allowed::any));
+                }
+                tokio::select! {
+                    _ = cancel.wait_for(|stopped| *stopped) => break None,
+                    Ok(said) = word.wait_for(Option::is_some) => break said.clone(),
+                    Ok(()) = changed.changed() => {}
+                }
+            };
+            let Some(allowed) = allowed else { return Err(why) };
+            *self.allowed.lock().expect("allowed lock") = allowed;
         }
     }
 }
@@ -369,14 +434,7 @@ impl DirectorModel for Qwen4DirectorModel {
     ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
         Box::pin(async move {
             let input = normalize_input_for_ask(build_qwen4_ask_input(req));
-            let run = vlm::run_call_with_agreed(
-                &self.api,
-                self.place(),
-                vlm::QWEN4_ASK,
-                input,
-                self.agreed.as_ref(),
-            )
-            .await?;
+            let run = self.ask(input).await?;
 
             let mut probe = Turn {
                 functions: director_function_names(),
@@ -400,14 +458,7 @@ impl DirectorModel for Qwen4DirectorModel {
     ) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(async move {
             let input = normalize_input_for_ask(input);
-            let run = vlm::run_call_with_agreed(
-                &self.api,
-                self.place(),
-                vlm::QWEN4_ASK,
-                input,
-                self.agreed.as_ref(),
-            )
-            .await?;
+            let run = self.ask(input).await?;
             Ok(normalize_ask_result(run.result.unwrap_or_default()))
         })
     }
@@ -2144,7 +2195,9 @@ pub(super) async fn read(
     {
         last.ended = CLOSED_BEFORE_DONE.to_owned();
     }
+    let asks = project.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&box_id).map(|asking| asking.asks.clone());
     Ok(Json(DirectorThread {
+        asks,
         box_id,
         box_name,
         turns,
@@ -2170,6 +2223,7 @@ pub(super) async fn send(
     let on = target.on;
     let hub = ask.hub;
     let agreed = ask.agreed;
+    let (box_id, ..) = resolve_video_box(&project, &name).map_err(Refusal)?;
     let (_, rx) = start_director_turn(
         &api,
         &project,
@@ -2181,6 +2235,8 @@ pub(super) async fn send(
             Arc::new(Qwen4DirectorModel {
                 api: api_for_model,
                 project: project_for_model,
+                box_id,
+                allowed: Default::default(),
                 on,
                 hub,
                 agreed,

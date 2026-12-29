@@ -54,7 +54,7 @@ function ModelsBudget({ settings }: { settings?: SettingsDocument }) {
   const [written, setWritten] = useState<string>()
   const status = data?.machines.find((machine) => machine.kind === "local")?.status
   const set = Number(settings?.entries?.find((entry) => entry.key === "machine.models_budget")?.value ?? 0)
-  const now = set ? String(Math.floor(set / GB)) : ""
+  const now = set ? String(set / GB) : ""
   const value = written ?? now
   const gb = Number(value)
   const save = () => {

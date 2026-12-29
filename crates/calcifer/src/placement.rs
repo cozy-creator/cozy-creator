@@ -1386,7 +1386,7 @@ pub(crate) fn asks(job: &Job, picture: &Picture, within: Option<u64>, coming: &H
     let each: Vec<(String, u64)> = brings(job, &picture.frame).into_iter().filter(|(model, _)| !coming.contains(model)).collect();
     let bytes = each.iter().map(|(_, bytes)| bytes).sum();
     let models: Vec<String> = each.iter().map(|(model, _)| crate::display_label::human_model_label("", model, None)).collect();
-    (bytes >= room::LARGE).then(|| room::asks(bytes, &models, disk.models_bytes, disk.free_bytes, within))
+    (bytes >= room::LARGE).then(|| room::asks(bytes, &models, disk.models_bytes, disk.free_bytes, disk.reclaimable_bytes, within))
 }
 
 /// What `job`'s render downloads first to this computer, whose `frame` it is: each model that isn't there whole, and its bytes, the
