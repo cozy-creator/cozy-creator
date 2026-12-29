@@ -2826,6 +2826,8 @@ impl Reactor {
                     let _ = reply.send(killed);
                 }
                 InboxMsg::AttachArbiter(client) => {
+                    self.arbiter_vram_share_bytes
+                        .store(client.vram_share_bytes().unwrap_or(0), Ordering::Release);
                     self.arbiter = Some(client);
                     self.arbiter_disconnected_reason = None;
                     self.apply_event(CoreEvent::ExternalArbiterConfigured { required: true });
@@ -2982,13 +2984,10 @@ impl Reactor {
                 }
                 InboxMsg::ArbiterReconnected => {
                     self.arbiter_disconnected_reason = None;
-                    self.arbiter_vram_share_bytes.store(
-                        self.arbiter
-                            .as_ref()
-                            .and_then(|a| a.vram_share_bytes())
-                            .unwrap_or(0),
-                        Ordering::Release,
-                    );
+                    if let Some(a) = &self.arbiter {
+                        self.arbiter_vram_share_bytes
+                            .store(a.vram_share_bytes().unwrap_or(0), Ordering::Release);
+                    }
                     self.maybe_request_external_lease();
                 }
                 InboxMsg::Replay { from_seq, reply } => drop(reply.send(self.wal.replay(from_seq))),

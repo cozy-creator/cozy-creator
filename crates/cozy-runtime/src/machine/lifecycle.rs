@@ -275,7 +275,7 @@ impl Lifecycle {
         grace: i64,
         arbiter_managed: bool,
     ) -> io::Result<Arc<Self>> {
-        if arbiter_managed {
+        let mut ledger: Ledger = if arbiter_managed {
             match std::fs::remove_file(&path) {
                 Ok(()) => tracing::info!(
                     target: crate::config::MACHINE,
@@ -289,17 +289,19 @@ impl Lifecycle {
                     "failed to remove stale idle.json on arbiter-managed boot: {e}"
                 ),
             }
-        }
-        let fresh = fresh || !rental || arbiter_managed;
-        let mut ledger: Ledger = match std::fs::read(&path) {
-            // Unreadable, the idle clock starts over: at worst a rental waits one more grace.
-            Ok(raw) if !fresh => serde_json::from_slice(&raw).unwrap_or_else(|e| {
-                tracing::warn!("the idle ledger is unreadable, so the idle clock starts over: {e}");
-                Ledger::default()
-            }),
-            Ok(_) => Ledger::default(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ledger::default(),
-            Err(e) => return Err(e),
+            Ledger::default()
+        } else {
+            let fresh = fresh || !rental;
+            match std::fs::read(&path) {
+                // Unreadable, the idle clock starts over: at worst a rental waits one more grace.
+                Ok(raw) if !fresh => serde_json::from_slice(&raw).unwrap_or_else(|e| {
+                    tracing::warn!("the idle ledger is unreadable, so the idle clock starts over: {e}");
+                    Ledger::default()
+                }),
+                Ok(_) => Ledger::default(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ledger::default(),
+                Err(e) => return Err(e),
+            }
         };
         if ledger.idle_since_ms == 0 {
             ledger.idle_since_ms = now_ms();

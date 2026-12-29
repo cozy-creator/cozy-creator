@@ -2356,16 +2356,20 @@ impl Pool {
     /// Shortfall bytes to fit `needed_bytes` alongside current warm residents (`Some(0)` if both
     /// fit, `None` when no free-VRAM telemetry is observed -> fail closed on selected GPU, `#5158`).
     fn vram_shortfall_on_gpu(
-        &self, gpu: &PhysicalGpuId, ordinal: usize, pid: Option<u32>, needed_bytes: u64,
+        &self,
+        gpu: &PhysicalGpuId,
+        ordinal: usize,
+        pid: Option<u32>,
+        needed_bytes: u64,
+        external_vram_cap: Option<u64>,
         overlays: &BTreeMap<PhysicalGpuId, GpuStatusOverlay>,
     ) -> Option<u64> {
         if needed_bytes == 0 { return Some(0); }
         let raw_free = overlays.get(gpu).filter(|ov| ov.telemetry_reported).map(|ov| ov.nvml_free_bytes)
             .or_else(|| self.devices.get(ordinal).and_then(|d| d.memory.as_ref()).and_then(|m| m.free()))?;
-        let active_cap = self
-            .scheduler
-            .active_external_lease()
-            .map(|l| l.vram_cap_bytes);
+        let active_cap = external_vram_cap
+            .filter(|&c| c > 0)
+            .or_else(|| self.scheduler.active_external_lease().map(|l| l.vram_cap_bytes));
         let (eff_free, eff_need) = match effective_gpu_limit(self.config.gpu_memory_limit, active_cap) {
             Some(cap) => {
                 let tracked = self.tracked_resident_bytes_on(ordinal, pid);
@@ -2385,8 +2389,9 @@ impl Pool {
     /// When a permanent parent is active/parked on `gpu`:
     /// - Validates `child_required_vram` (the child's real minimum floor, not the full lease
     ///   ceiling `C`) against live free VRAM and remaining lease headroom `C - parent_used`.
-    /// - Caps the child's `external_vram_cap_bytes` to `C.saturating_sub(parent_used).max(1)` so
-    ///   `parent + child` stay within the granted arbiter lease cap `C`.
+    /// - Caps the child's `external_vram_cap_bytes` to the tighter effective limit minus
+    ///   `parent_used` (`.max(1)`) so `parent + child` stay within both the granted arbiter lease
+    ///   cap and any configured `gpu_memory_limit`.
     fn standalone_parent_parked_vram_check(
         &self,
         gpu: &PhysicalGpuId,
@@ -2398,18 +2403,27 @@ impl Pool {
         if !self.is_permanent_gpu_active(gpu) {
             return (Some(0), external_vram_cap);
         }
-        let shortfall =
-            self.vram_shortfall_on_gpu(gpu, ordinal, None, child_required_vram, overlays);
-        let child_cap = external_vram_cap.filter(|&c| c > 0).map(|lease_cap| {
-            let tracked = self.tracked_resident_bytes_on(ordinal, None);
-            let parent_used = tracked.max(
-                overlays.get(gpu).map_or(0, |ov| {
-                    ov.varena_reclaimable_bytes
-                        .saturating_add(ov.varena_pinned_bytes)
-                }),
-            );
-            lease_cap.saturating_sub(parent_used).max(1)
-        });
+        let shortfall = self.vram_shortfall_on_gpu(
+            gpu,
+            ordinal,
+            None,
+            child_required_vram,
+            external_vram_cap,
+            overlays,
+        );
+        let child_cap = external_vram_cap
+            .filter(|&c| c > 0)
+            .and_then(|c| effective_gpu_limit(self.config.gpu_memory_limit, Some(c)))
+            .map(|effective_cap| {
+                let tracked = self.tracked_resident_bytes_on(ordinal, None);
+                let parent_used = tracked.max(
+                    overlays.get(gpu).map_or(0, |ov| {
+                        ov.varena_reclaimable_bytes
+                            .saturating_add(ov.varena_pinned_bytes)
+                    }),
+                );
+                effective_cap.saturating_sub(parent_used).max(1)
+            });
         (shortfall, child_cap)
     }
     fn is_construction_resident_on_gpu(
@@ -2490,7 +2504,7 @@ impl Pool {
             }
             EvictTarget::FitIncoming(need) => {
                 if keep.is_some_and(|k| self.is_construction_resident_on_gpu(gpu, inc, pid, ordinal, k, &overlays)) { return (0, 0); }
-                match self.vram_shortfall_on_gpu(gpu, ordinal, pid, need, &overlays) { Some(0) => return (0, 0), other => other }
+                match self.vram_shortfall_on_gpu(gpu, ordinal, pid, need, None, &overlays) { Some(0) => return (0, 0), other => other }
             }
         };
         let constructions = self.resident_constructions_for_permanent_rank(gpu, inc, pid, ordinal, keep);
@@ -2551,7 +2565,7 @@ impl Pool {
                 EvictTarget::All => EvictTarget::All,
                 EvictTarget::Shortfall(0) => continue,
                 EvictTarget::Shortfall(s) => EvictTarget::Shortfall(s),
-                EvictTarget::FitIncoming(need) => match self.vram_shortfall_on_gpu(&gpu, ord, pid, need, &overlays) {
+                EvictTarget::FitIncoming(need) => match self.vram_shortfall_on_gpu(&gpu, ord, pid, need, grant.external_vram_cap_bytes, &overlays) {
                     Some(0) => continue, Some(s) => EvictTarget::Shortfall(s), None => EvictTarget::All,
                 },
             };
@@ -3102,6 +3116,70 @@ impl Pool {
         Some(holders)
     }
 
+    /// Reconcile quarantined GPUs in `self.foreign` against current device memory readings and
+    /// still-living killed-executor `active_holder_gpus`. Returns `(returned_to_service,
+    /// any_newly_stalled, remaining_quarantined)`.
+    ///
+    /// When `--gpu-arbiter-socket` is active, any GPU whose killed earlier executors have all
+    /// exited (`!active_holder_gpus.contains(&d)`) returns to service immediately even if sibling
+    /// processes still hold `> IDLE_USE` on the shared physical GPU, while any unexited executor
+    /// (including one stuck in kernel D-state) stays in `active_holder_gpus` and keeps the GPU
+    /// quarantined.
+    fn reconcile_foreign_gpus(
+        &self,
+        active_holder_gpus: &std::collections::BTreeSet<usize>,
+        readings: &[(usize, Option<u64>)],
+        told: &mut std::collections::BTreeSet<usize>,
+    ) -> (Vec<usize>, bool, usize) {
+        let arbiter_managed = self.has_arbiter();
+        let mut back = Vec::new();
+        let mut foreign = self.foreign.lock().unwrap();
+        for &(d, used) in readings {
+            if arbiter_managed && !active_holder_gpus.contains(&d) {
+                if foreign.remove(&d).is_some() {
+                    back.push(d);
+                }
+                continue;
+            }
+            match used {
+                Some(u) if u <= IDLE_USE => {
+                    if foreign.remove(&d).is_some() {
+                        back.push(d);
+                    }
+                }
+                Some(u) => {
+                    // When we ended an earlier executor of ours and GPU used bytes are still
+                    // falling, the driver is actively releasing memory — reset the stillness clock
+                    // rather than failing waiting runs at 60 s from boot.
+                    if let Some(entry) = foreign.get_mut(&d) {
+                        if !entry.ended.is_empty() && u < entry.bytes {
+                            entry.bytes = u;
+                            entry.at = std::time::Instant::now();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        // From now runs waiting on it fail (`unservable`), for their clients to place them again: dispatch looks once.
+        let settled = foreign.iter().any(|(d, f)| {
+            let ended_stuck = !f.ended.is_empty() && {
+                let ended_births: Vec<Birth> = f.ended.iter().filter_map(|pid| Birth::of(*pid).ok()).collect();
+                !ended_births.is_empty() && platform::contain::all_stuck(&ended_births)
+            };
+            (ended_stuck || f.at.elapsed() >= platform::contain::STALL) && told.insert(*d)
+        });
+        let left = foreign.len();
+        drop(foreign);
+        for d in &back {
+            tracing::info!(target: crate::config::MACHINE, "GPU {}: the memory held at start is back; in service", self.index(*d));
+        }
+        if !back.is_empty() || settled {
+            self.refresh_out();
+        }
+        (back, settled, left)
+    }
+
     /// At its start, before any executor of this run: a GPU whose memory is in use is held by
     /// processes this machine doesn't run (cl-935: across heine's Engine restart an earlier
     /// executor kept 20 GB of GPU 0, and the next run there failed out of memory). Each earlier
@@ -3136,26 +3214,33 @@ impl Pool {
             // Its ended executors' exits wake it, and a hold's stall once. It samples each 2 s only
             // a GPU it holds none of: memory others hold (a container's pids aren't its own) or not back yet.
             holders.retain(|(_, exact)| !exact.ended());
-            let (sample, stall) = {
+            let (sample, stall, arbiter_cleared) = {
                 let Some(pool) = pool.upgrade() else { return };
                 let foreign = pool.foreign.lock().unwrap();
+                let arbiter_cleared = pool.has_arbiter()
+                    && foreign.keys().any(|d| !holders.iter().any(|(held, _)| held == d));
                 let sample = foreign.iter().any(|(d, f)| f.pids.len() > f.ended.len() || !holders.iter().any(|(held, _)| held == d));
                 let stall = foreign.iter().filter(|(d, _)| !told.contains(*d))
                     .map(|(_, f)| (f.at + platform::contain::STALL).saturating_duration_since(std::time::Instant::now())).min();
-                (sample, stall)
+                (sample, stall, arbiter_cleared)
             };
-            let timeout = [sample.then_some(std::time::Duration::from_secs(2)), stall].into_iter().flatten().min();
-            let waitables: Vec<_> = std::iter::once(woken.waitable())
-                .chain(holders.iter().map(|(_, exact)| exit_waitable(exact)))
-                .collect();
-            let ready = match platform::signal::wait_any_for(&waitables, timeout) {
-                Ok(ready) => ready,
-                Err(error) => return tracing::warn!("GPUs held at start: {error}"),
-            };
-            if stopped.load(Ordering::Acquire) || ready.iter().any(|ready| ready.index == 0) {
-                return;
+            if !arbiter_cleared {
+                let timeout = [sample.then_some(std::time::Duration::from_secs(2)), stall].into_iter().flatten().min();
+                let waitables: Vec<_> = std::iter::once(woken.waitable())
+                    .chain(holders.iter().map(|(_, exact)| exit_waitable(exact)))
+                    .collect();
+                let ready = match platform::signal::wait_any_for(&waitables, timeout) {
+                    Ok(ready) => ready,
+                    Err(error) => return tracing::warn!("GPUs held at start: {error}"),
+                };
+                if stopped.load(Ordering::Acquire) || ready.iter().any(|ready| ready.index == 0) {
+                    return;
+                }
+                holders.retain(|(_, exact)| !exact.ended());
             }
             let Some(pool) = pool.upgrade() else { return };
+            let active_holder_gpus: std::collections::BTreeSet<usize> =
+                holders.iter().map(|(d, _)| *d).collect();
             let held: Vec<usize> = pool.foreign.lock().unwrap().keys().copied().collect();
             // Read off the lock: a wedged driver blocks a read.
             let readings: Vec<(usize, Option<u64>)> = held.iter().copied().map(|d| {
@@ -3165,44 +3250,7 @@ impl Pool {
                     .map(|r| r.total.saturating_sub(r.free));
                 (d, used)
             }).collect();
-            let mut back = Vec::new();
-            let mut foreign = pool.foreign.lock().unwrap();
-            for (d, used) in readings {
-                match used {
-                    Some(u) if u <= IDLE_USE => {
-                        foreign.remove(&d);
-                        back.push(d);
-                    }
-                    Some(u) => {
-                        // Cl-1376: when we ended an earlier executor of ours and GPU used bytes
-                        // are still falling, the driver is actively releasing memory — reset the
-                        // stillness clock rather than failing waiting runs at 60 s from boot.
-                        if let Some(entry) = foreign.get_mut(&d) {
-                            if !entry.ended.is_empty() && u < entry.bytes {
-                                entry.bytes = u;
-                                entry.at = std::time::Instant::now();
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
-            // From now runs waiting on it fail (`unservable`), for their clients to place them again: dispatch looks once.
-            let settled = foreign.iter().any(|(d, f)| {
-                let ended_stuck = !f.ended.is_empty() && {
-                    let ended_births: Vec<Birth> = f.ended.iter().filter_map(|pid| Birth::of(*pid).ok()).collect();
-                    !ended_births.is_empty() && platform::contain::all_stuck(&ended_births)
-                };
-                (ended_stuck || f.at.elapsed() >= platform::contain::STALL) && told.insert(*d)
-            });
-            let left = foreign.len();
-            drop(foreign);
-            for d in &back {
-                tracing::info!(target: crate::config::MACHINE, "GPU {}: the memory held at start is back; in service", pool.index(*d));
-            }
-            if !back.is_empty() || settled {
-                pool.refresh_out();
-            }
+            let (_, _, left) = pool.reconcile_foreign_gpus(&active_holder_gpus, &readings, &mut told);
             if left == 0 {
                 return;
             }
@@ -13958,6 +14006,108 @@ mod option_b_pool_tests {
     }
 
     #[test]
+    fn foreign_watcher_returns_arbiter_gpu_once_killed_executor_exits_despite_sibling_vram() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let gpu_row = crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: "GPU-sweep-0".into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        };
+
+        // 1. Arbiter-managed pool after crash-restart sweep killed our own stale executor on GPU 0
+        //    while a sibling container still holds 20 GiB (> IDLE_USE) on the shared card.
+        let mut arbiter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "host": { "mode": "dedicated" },
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        arbiter_cfg.inventory = vec![gpu_row.clone()];
+        let arbiter_pool =
+            Pool::new(&dir.path().join("arbiter-sweep"), arbiter_cfg, store.clone()).expect("arbiter pool");
+        arbiter_pool.foreign.lock().unwrap().insert(
+            0,
+            Foreign {
+                at: std::time::Instant::now(),
+                bytes: 24 * GIB,
+                pids: vec![42_001],
+                ended: vec![42_001],
+            },
+        );
+        arbiter_pool.refresh_out();
+        assert_eq!(arbiter_pool.serving_width(), 0);
+
+        // While the killed earlier executor is still alive (e.g. exiting or stuck in D-state),
+        // GPU 0 stays quarantined.
+        let mut told = std::collections::BTreeSet::new();
+        let active_holders = std::collections::BTreeSet::from([0usize]);
+        let (back, _, left) =
+            arbiter_pool.reconcile_foreign_gpus(&active_holders, &[(0, Some(20 * GIB))], &mut told);
+        assert!(back.is_empty());
+        assert_eq!(left, 1);
+        assert_eq!(arbiter_pool.serving_width(), 0);
+
+        // Once all killed earlier executors on GPU 0 have exited, GPU 0 immediately returns to
+        // service even though the sibling still holds 20 GiB (> IDLE_USE).
+        let no_holders = std::collections::BTreeSet::new();
+        let (back, _, left) =
+            arbiter_pool.reconcile_foreign_gpus(&no_holders, &[(0, Some(20 * GIB))], &mut told);
+        assert_eq!(back, vec![0]);
+        assert_eq!(left, 0);
+        assert_eq!(arbiter_pool.serving_width(), 1);
+        assert!(arbiter_pool.out_of_service().is_empty());
+        arbiter_pool.stop().expect("stop arbiter pool");
+
+        // 2. Non-arbiter dedicated pool keeps GPU 0 quarantined while used > IDLE_USE even after
+        //    killed executors exit, and returns to service only once used <= IDLE_USE.
+        let mut standalone_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "host": { "mode": "dedicated" },
+            "arbiter_managed": false,
+        }))
+        .unwrap();
+        standalone_cfg.inventory = vec![gpu_row];
+        let standalone_pool =
+            Pool::new(&dir.path().join("standalone-sweep"), standalone_cfg, store).expect("standalone pool");
+        standalone_pool.foreign.lock().unwrap().insert(
+            0,
+            Foreign {
+                at: std::time::Instant::now(),
+                bytes: 24 * GIB,
+                pids: vec![42_002],
+                ended: vec![42_002],
+            },
+        );
+        standalone_pool.refresh_out();
+        let mut standalone_told = std::collections::BTreeSet::new();
+        let (back, _, left) = standalone_pool.reconcile_foreign_gpus(
+            &no_holders,
+            &[(0, Some(20 * GIB))],
+            &mut standalone_told,
+        );
+        assert!(back.is_empty());
+        assert_eq!(left, 1);
+        assert_eq!(standalone_pool.serving_width(), 0);
+
+        let (back, _, left) = standalone_pool.reconcile_foreign_gpus(
+            &no_holders,
+            &[(0, Some(IDLE_USE))],
+            &mut standalone_told,
+        );
+        assert_eq!(back, vec![0]);
+        assert_eq!(left, 0);
+        assert_eq!(standalone_pool.serving_width(), 1);
+        standalone_pool.stop().expect("stop standalone pool");
+    }
+
+    #[test]
     fn free_vram_uses_welcome_vram_share_and_ignores_transient_lease_cap() {
         const GIB: u64 = 1 << 30;
         const CUDA: u64 = 512 << 20;
@@ -14119,8 +14269,65 @@ mod option_b_pool_tests {
             pool.standalone_parent_parked_vram_check(&gpu_id, 0, 12 * GIB, Some(16 * GIB), &overlays);
         assert_eq!(refuse_shortfall, Some(2 * GIB), "child needing 12 GiB must fail with 2 GiB shortfall");
 
+        // Even if the arbiter disconnects after GangGrant cleared `active_external_lease`, the
+        // grant's explicit `external_vram_cap` still enforces remaining lease headroom rather than
+        // falling back to raw 90 GiB physical free VRAM.
+        pool.scheduler().set_external_lease_for_test(None);
+        assert!(pool.scheduler().active_external_lease().is_none());
+        let (disc_shortfall, disc_cap) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 12 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(disc_shortfall, Some(2 * GIB), "disconnect after GangGrant must still enforce lease cap");
+        assert_eq!(disc_cap, Some(10 * GIB));
+
+        // When `external_vram_cap` is None (non-arbiter), child_cap stays None.
+        let (non_arb_shortfall, non_arb_cap) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, None, &overlays);
+        assert_eq!(non_arb_shortfall, Some(0));
+        assert_eq!(non_arb_cap, None);
+
         drop(_parent_guard);
         pool.stop().expect("stop pool");
+
+        // When configured `gpu_memory_limit` (12 GiB) is tighter than the external lease cap
+        // (16 GiB), both admission shortfall and `child_cap` honor the tighter 12 GiB ceiling
+        // (12 - 6 = 6 GiB remaining).
+        let mut tighter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+            "gpu_memory_limit": 12 * GIB,
+        }))
+        .unwrap();
+        tighter_cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: gpu_id.as_str().into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        }];
+        let tighter_store = crate::storage::open(&dir.path().join("store-tighter")).expect("store");
+        let tighter_pool =
+            Pool::new(&dir.path().join("pool-tighter"), tighter_cfg, tighter_store).expect("tighter pool");
+        let _tighter_guard = tighter_pool.mark_permanent_gpus_active(std::slice::from_ref(&gpu_id));
+        let (tight_admit_shortfall, tight_child_cap) = tighter_pool
+            .standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(tight_admit_shortfall, Some(0));
+        assert_eq!(
+            tight_child_cap,
+            Some(6 * GIB),
+            "child cap must honor tighter gpu_memory_limit (12 - 6 = 6 GiB)"
+        );
+        let (tight_refuse_shortfall, _) = tighter_pool
+            .standalone_parent_parked_vram_check(&gpu_id, 0, 8 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(
+            tight_refuse_shortfall,
+            Some(2 * GIB),
+            "child needing 8 GiB must fail against 6 GiB remaining under tighter gpu_memory_limit"
+        );
+        drop(_tighter_guard);
+        tighter_pool.stop().expect("stop tighter pool");
     }
 
     #[test]
