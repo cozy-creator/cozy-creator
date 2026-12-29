@@ -4733,6 +4733,8 @@ fn deleted_why(name: &str) -> String {
 /// it still waits for (`Walk::send`), and a run it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None
 /// of it is asked again, a restart too. Answers what left and the runs canceled.
 fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
+    // The renders with something to make, from before any of it ends: the walk may finish one in between.
+    let had: Vec<Ask> = project.folder.walk_now()?.walk.asks.iter().filter(|ask| !ask.takes.is_empty()).cloned().collect();
     let (waiting, going, stopped) = {
         let mut walker = project.walker.lock().expect("walker lock");
         let (dropped, going) = walker.graph.cancel(wanted);
@@ -4755,14 +4757,14 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
             dropped.push(job);
         }
         let owed: Vec<String> = dropped.iter().map(|job| name_key(&job.asset)).collect();
-        let had: BTreeSet<String> = walk.walk.asks.iter().filter(|ask| !ask.takes.is_empty()).map(|ask| ask.id.clone()).collect();
         let gone: Vec<String> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| wanted(&take.asset, &take.key)).map(|take| take.key.clone()).collect();
         gone.iter().for_each(|key| walk.leaves(key, Left::Canceled));
         for ask in &mut walk.walk.asks {
-            let had = had.contains(&ask.id);
             ask.sent.extend(owed.iter().cloned());
-            // A render on `new` with nothing left to make stops its order (cl-1066).
-            if had && ask.takes.is_empty() && ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)]) {
+        }
+        // A render on `new` with nothing left to make stops its order (cl-1066).
+        for ask in had.iter().filter(|ask| ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)])) {
+            if walk.walk.asks.iter().find(|now| now.id == ask.id).is_none_or(|now| now.takes.is_empty()) {
                 orders.push(order_key(&project.id, &ask.id));
             }
         }
@@ -6102,11 +6104,19 @@ impl Walk {
                 self.project.walker.lock().expect("walker lock").readings.remove(digest);
                 self.folder().drop_snapshot(digest);
             }
-            // What of it nobody ended can't be made any more, and says so.
-            let left: Vec<String> = asks.iter().filter(|ask| ask.id == id).flat_map(|ask| &ask.takes).map(|take| take.key.clone()).collect();
+            // What of it nobody ended can't be made any more, and says so. What was canceled a moment ago needn't: whoever did says it (`stop_jobs`).
+            let left: Vec<(String, bool)> = {
+                let walker = self.project.walker.lock().expect("walker lock");
+                asks.iter().filter(|ask| ask.id == id).flat_map(|ask| &ask.takes).map(|take| (take.key.clone(), walker.graph.canceled(&take.key))).collect()
+            };
             let boxes = self.folder().reading_boxes(written::Written::names)?;
             self.folder().update_lock(|lock| {
-                for key in &left { lock.fails(key, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))); }
+                for (key, canceled) in &left {
+                    match canceled {
+                        true => lock.leaves(key, Left::Canceled),
+                        false => _ = lock.fails(key, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))),
+                    }
+                }
                 lock.finishes(id);
             })
         })?;
