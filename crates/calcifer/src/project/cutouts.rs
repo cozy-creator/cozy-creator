@@ -46,7 +46,7 @@ impl Wanted {
     pub(super) fn kept(&self, dir: &Path) -> Result<Option<(String, PathBuf)>, Error> { find_cached_cutout(dir, &self.kept_as()) }
 
     /// Is there once they were looked for and weren't found. It says that to a person; the next render looks again.
-    fn unfound(&self, dir: &Path) -> PathBuf {
+    pub(super) fn unfound(&self, dir: &Path) -> PathBuf {
         dir.join(self.kept_as()).with_extension("unfound")
     }
 }

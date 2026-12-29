@@ -24,6 +24,7 @@ mod crdt;
 mod crop;
 mod cutouts;
 mod director_chat;
+mod director_compare;
 mod director_loop;
 mod director_sync;
 mod timeline_diff;

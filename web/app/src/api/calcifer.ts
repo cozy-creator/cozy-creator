@@ -971,7 +971,32 @@ export type DirectorCleared = { box_id: string, cleared: number, };
 
 export type DirectorLoopCandidateFilm = { shot_id: string, film_id: string, attempt: number, video_sha256?: string | null, video_path?: string | null, thumb_url?: string | null, video_url?: string | null, diagnosis?: string | null, plays: boolean, };
 
-export type DirectorLoopResume = { on?: Array<On>, hub?: string, };
+/**
+ * A machine that a loop could go on on, and what it costs.
+ */
+export type DirectorLoopMachine = { name: string,
+/**
+ * None: it costs nothing.
+ */
+usd_micros_per_hour?: number | null,
+/**
+ * None: nothing here says how long a render takes there.
+ */
+estimated_per_render_usd_micros?: number | null, };
+
+export type DirectorLoopResume = {
+/**
+ * The loop that was paused; another one isn't gone on with.
+ */
+proposal_id?: string | null,
+/**
+ * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
+ */
+on?: Array<On>, usd_micros_per_hour?: number | null,
+/**
+ * The most it may cost in all from now on; none: as approved. A loop that cost nothing until now needs one on a rental.
+ */
+max_usd_micros?: number | null, hub?: string, };
 
 export type DirectorLoopShot = { id: string, label?: string | null, };
 
@@ -987,7 +1012,11 @@ export type DirectorLoopView = { box_id: string, proposal_id: string, status: Di
 /**
  * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
  */
-estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null, };
+estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null,
+/**
+ * It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
+ */
+other_machine?: DirectorLoopMachine | null, };
 
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 

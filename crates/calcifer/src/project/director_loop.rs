@@ -37,7 +37,7 @@ use api::{
         MachineKind, MachineState, On, Status as RunStatus,
         goes::FINDER,
         project::{
-            Called, DirectorLoopCandidateFilm, DirectorLoopResume, DirectorLoopShot,
+            Called, DirectorLoopCandidateFilm, DirectorLoopMachine, DirectorLoopResume, DirectorLoopShot,
             DirectorLoopStart, DirectorLoopStatus, DirectorLoopToggled, DirectorLoopView, Runs,
             TimelineSyncCursor,
         },
@@ -64,7 +64,7 @@ use super::{
     director_chat::{
         self, DirectorModel, DirectorModelReply, DirectorModelRequest, DirectorTurnRecord,
     },
-    director_sync,
+    director_compare, director_sync,
     fit, folder::{Folder, Lock, MadeFor, Version},
     format::VIDEO_TIMELINE,
     functions, host::Host,
@@ -88,6 +88,9 @@ pub(super) const EXTRACT_ANCHOR_TOOL: &str = "extract_subject_anchor";
 /// Exact message shown when no ready GPU machine is available (the loop never rents).
 pub(super) const NO_READY_MACHINE_MSG: &str =
     "No ready GPU machine is available; the director loop does not rent machines.";
+
+/// Its machine went while it worked. Go on looks for one again.
+const ITS_MACHINE_IS_GONE: &str = "The loop's machine isn't ready any more. Go on looks for one that is, and starts none by itself.";
 
 /// Hard ceiling on renders allowed in any single approved loop.
 pub(super) const MAX_LOOP_RENDERS: u32 = 30;
@@ -217,7 +220,7 @@ Follow these strict rules:\n\
 2. Call `render_shot` to render one shot at a time. Never attempt to render shots outside the approved list.\n\
 3. After EVERY `render_shot`, immediately call `watch_shot` on that rendered film to inspect its actual keyframes and audio diagnostics before judging.\n\
 4. If the watched film has defects and retries remain, refine the shot prompt/refs via `edit_video_timeline` (never overwriting user-locked continuity fields or manual notes) and call `render_shot` again with a concrete plain-English `reason` diagnosing what was wrong in the watched film.\n\
-5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates. Accepting ends that shot: a film whose shot you still want to change isn't accepted, it's a try. Change the shot and render it again.\n\
+5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates. Where the film came with a picture of somebody or something it has to match, judge by the pictures whether it's the same one, never by earlier words, and name every difference in `differs`. Without such a picture say nothing of likeness. If it isn't the same one, don't accept it: render again and say what differs. Accepting ends that shot: a film whose shot you still want to change isn't accepted, it's a try. Change the shot and render it again.\n\
 6. If you want to carry a character or background from an already-rendered shot into a downstream shot, use `extract_subject_anchor`, before you render that one. Its prompt has to say what they do there, by the same name as `label`.\n\
 7. If the loop pauses, reaches its retry/render/USD budget, or stops, halt immediately and present the rendered takes clearly so the user can decide.";
 
@@ -319,9 +322,6 @@ pub(super) struct DirectorLoopState {
     pub message_undo_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_shot_id: Option<String>,
-    /// Set of `(name_key(shot_id), film_id)` pairs inspected via `watch_shot`.
-    #[serde(default)]
-    pub watched_films: BTreeSet<(String, String)>,
     /// Most recently rendered `film_id` per `name_key(shot_id)`.
     #[serde(default)]
     pub latest_film_by_shot: BTreeMap<String, String>,
@@ -337,6 +337,9 @@ pub(super) struct DirectorLoopState {
     /// By `name_key(shot_id)`, the film that a shot plays though the loop neither made nor accepted it last: the person's choice, which stands.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chosen_films: BTreeMap<String, String>,
+    /// Its machine isn't ready any more, and this one is: it waits for the person's click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_machine: Option<DirectorLoopMachine>,
     /// Side-by-side comparison entries surfaced when retry or budget limit is reached.
     #[serde(default)]
     pub candidate_films: Vec<DirectorLoopCandidateFilm>,
@@ -410,6 +413,7 @@ impl DirectorLoopState {
             message_undo_tag: self.message_undo_tag.clone(),
             candidate_films: self.candidate_films.clone(),
             current_shot_id: self.current_shot_id.clone(),
+            other_machine: self.other_machine.clone().filter(|_| self.status == DirectorLoopStatus::Paused),
         }
     }
 
@@ -1082,6 +1086,7 @@ pub(super) fn loop_tool_schemas() -> Vec<Value> {
                 "shot_id": { "type": "string" },
                 "film_id": { "type": "string", "description": "Optional specific watched film ID (defaults to latest film of shot_id)." },
                 "reason": { "type": "string", "description": "Plain-English summary of why this take matches the brief." },
+                "differs": { "type": "string", "description": "Needed where watch_shot showed pictures to compare with: every difference you see between them and the film, in face, hair, clothes, shape, edges, pattern and colours. `nothing` only if there is none." },
                 "continuity_patch": { "type": "object", "description": "Optional ContinuityLedgerPatch updates observed in actual pixels." }
             }
         }
@@ -1257,12 +1262,12 @@ pub(super) async fn execute_propose_loop(
         status_message: "Awaiting explicit approval click to start rendering.".to_owned(),
         message_undo_tag: Some(format!("director_loop:{proposal_id}")),
         current_shot_id: None,
-        watched_films: BTreeSet::new(),
         latest_film_by_shot: BTreeMap::new(),
         diagnoses_by_film: BTreeMap::new(),
         rendered_films_by_shot: BTreeMap::new(),
         accepted_shots: BTreeMap::new(),
         chosen_films: BTreeMap::new(),
+        other_machine: None,
         candidate_films: Vec::new(),
     };
     save_state(project, &state)?;
@@ -1559,7 +1564,7 @@ pub(super) fn execute_watch_shot(
     box_id: &str,
     box_name: &str,
     arguments: &str,
-) -> Result<(Did, String, String, Vec<String>), Error> {
+) -> Result<(Did, String, String, Vec<String>, bool), Error> {
     let args: WatchShotArgs = serde_json::from_str(arguments).map_err(|e| {
         Error::new(
             Kind::Validation,
@@ -1638,7 +1643,10 @@ pub(super) fn execute_watch_shot(
     let duration_s = f64::from(shot.frames) / fps_f;
     let offset_frames = film.of_shot.as_ref().map_or(0, |of| of.offset);
     let offset_s = f64::from(offset_frames) / fps_f;
-    let rel_timestamps = match args.timestamps_s {
+    let home = api.machines.hubs.home();
+    let beside = director_compare::beside(project, home, &live_name, &shot.id, &film.id)?;
+    let room = MAX_LIVE_WATCH_IMAGES.saturating_sub(beside.iter().filter(|one| one.png.is_some()).count()).max(2);
+    let mut rel_timestamps: Vec<f64> = match args.timestamps_s {
         Some(ts) if !ts.is_empty() => {
             if ts.len() > MAX_LIVE_WATCH_IMAGES {
                 return Err(Error::new(
@@ -1649,8 +1657,12 @@ pub(super) fn execute_watch_shot(
             }
             ts.into_iter().map(|t| t.clamp(0.0, duration_s)).collect()
         }
-        _ => default_watch_timestamps(duration_s, args.sample_count),
+        _ => match default_watch_timestamps(duration_s, args.sample_count) {
+            all if all.len() > room => default_watch_timestamps(duration_s, Some(room)),
+            all => all,
+        },
     };
+    let left_out = rel_timestamps.split_off(room.min(rel_timestamps.len()));
     let file_timestamps: Vec<f64> = rel_timestamps.iter().map(|t| offset_s + *t).collect();
     if let Some(c) = args.crop {
         c.validate()
@@ -1667,7 +1679,6 @@ pub(super) fn execute_watch_shot(
                 )
             })?;
 
-    let home = api.machines.hubs.home();
     let mut digests = Vec::with_capacity(extracted.len());
     let mut markers = Vec::with_capacity(extracted.len());
     let mut actual_rel_ts = Vec::with_capacity(extracted.len());
@@ -1688,23 +1699,45 @@ pub(super) fn execute_watch_shot(
         None
     };
 
-    let summary = json!({
+    let frames = digests.len();
+    let mut compare = Vec::new();
+    for one in &beside {
+        match &one.png {
+            Some(png) => {
+                compare.push(format!("<frame_{}> {}", digests.len(), one.shows));
+                digests.push(persist_watch_frame(&project.folder, home, &one.film, png)?.0);
+            }
+            None => compare.push(one.shows.clone()),
+        }
+    }
+    let compared = digests.len() > frames;
+
+    let mut summary = json!({
         "shot_id": shot.id,
         "film_id": film.id,
         "video_sha256": video_sha256,
         "duration_s": (duration_s * 1000.0).round() / 1000.0,
-        "frames_sampled": digests.len(),
+        "frames_sampled": frames,
         "timestamps_s": actual_rel_ts,
         "crop": args.crop,
         "audio": audio_meta,
         "frame_markers": markers.join(" "),
     });
+    if !left_out.is_empty() {
+        summary["not_shown_s"] = json!(left_out);
+    }
+    if !compare.is_empty() {
+        summary["compare_with"] = json!(compare);
+    }
+    if compared {
+        summary["asked"] = json!("Is it the very same one in the film as in those pictures? Look at both, not at what was said before: face, hair, clothes, shape, edges, pattern, colours. Name every difference.");
+    }
     let did = Did {
         output: summary.to_string(),
-        said: format!("Watched shot `{}` ({} frames)", shot.id, digests.len()),
+        said: format!("Watched shot `{}` ({frames} frames)", shot.id),
         ..Did::default()
     };
-    Ok((did, shot.id.clone(), film.id.clone(), digests))
+    Ok((did, shot.id.clone(), film.id.clone(), digests, compared))
 }
 
 // ============================================================================
@@ -2692,12 +2725,19 @@ pub(super) async fn prepare_resume(
     api::calcifer::machine_set(&req.on)?;
     reject_any_rent(&req.on)?;
 
-    let quote = match kept(api, project, box_name).await? {
+    // The machine it was approved for, or the one the person names now. Is that one gone, another that's ready is offered, and nothing starts.
+    let (quote, other) = match kept(api, project, box_name).await? {
         Some((name, state)) => {
             let on = if req.on.is_empty() { &state.target_on } else { &req.on };
-            quote_ready_machine_for_box(api, project, &name, &state.allowed_shots, on).await?
+            let quote = quote_ready_machine_for_box(api, project, &name, &state.allowed_shots, on).await?;
+            let same = quote.target_machine.is_some() && (quote.target_machine == state.target_machine || price_is(&quote, req.usd_micros_per_hour) && !req.on.is_empty());
+            match quote.target_machine.is_some() {
+                _ if same => (quote, None),
+                true => (quote.clone(), Some(quote)),
+                false => (quote, Some(quote_ready_machine_for_box(api, project, &name, &state.allowed_shots, &[]).await?).filter(|other| other.target_machine.is_some())),
+            }
         }
-        None => ready_machine(api, project, &req.on)?,
+        None => (ready_machine(api, project, &req.on)?, None),
     };
 
     let _access = vault::admit_root(&project.root).await?;
@@ -2731,6 +2771,9 @@ pub(super) async fn prepare_resume(
             "This director loop is not paused.",
         ));
     }
+    if req.proposal_id.as_ref().is_some_and(|asked| *asked != state.proposal_id) {
+        return Err(Error::new(Kind::Conflict, "director_loop_replaced", "Another director loop is paused here by now. Look at it, then go on."));
+    }
     if state.allowed_shots.is_empty() {
         return Err(Error::new(
             Kind::Validation,
@@ -2739,16 +2782,33 @@ pub(super) async fn prepare_resume(
         ));
     }
 
+    if let Some(other) = other {
+        known_price(&other)?;
+        let name = other.target_machine.clone().unwrap_or_default();
+        let asked = match req.on.first() {
+            Some(On::Machine(asked)) => Some(asked),
+            _ => state.target_machine.as_ref(),
+        };
+        state.status_message = match asked {
+            Some(asked) if *asked != name => format!("{asked} isn't ready any more, {name} is."),
+            _ => format!("{name} has another price than was agreed to."),
+        };
+        state.other_machine = Some(DirectorLoopMachine { name, usd_micros_per_hour: other.hourly_usd_micros, estimated_per_render_usd_micros: other.estimated_per_render_usd_micros.filter(|_| !other.is_local_machine) });
+        return waits(project, state);
+    }
     if quote.target_machine.is_none() {
-        state.status = DirectorLoopStatus::Stopped;
-        state.status_message = NO_READY_MACHINE_MSG.to_owned();
-        save_state(project, &state)?;
-        let view = state.to_view();
-        keyed::answering(axum::http::StatusCode::OK, &view);
-        crate::events::project_changed(&project.folder.dir);
-        return Ok((view, None));
+        state.other_machine = None;
+        state.status_message = format!("{} isn't ready any more, and neither is another. The loop doesn't rent any: Go on once one is, or Stop to end it.", state.target_machine.as_deref().unwrap_or("Its machine"));
+        return waits(project, state);
     }
     known_price(&quote)?;
+    if let Some(sum) = req.max_usd_micros {
+        state.max_usd_micros = sum;
+    }
+    if !quote.is_local_machine && state.max_usd_micros == 0 {
+        return Err(Error::new(Kind::Validation, "director_loop_sum_missing", format!("This loop cost nothing until now, and {} costs something. Say how much it may spend in all.", quote.target_machine.as_deref().unwrap_or_default())));
+    }
+    state.other_machine = None;
 
     let (guard, cancel_rx, pause_rx, active_run) =
         LoopActiveGuard::acquire(project, &box_id, &state.proposal_id)?;
@@ -2768,6 +2828,18 @@ pub(super) async fn prepare_resume(
         view,
         Some((box_id, live_name, state, guard, cancel_rx, pause_rx, active_run)),
     ))
+}
+
+/// Whether a machine costs what was shown for it.
+fn price_is(quote: &ReadyMachineQuote, shown: Option<u64>) -> bool { quote.is_local_machine && shown.is_none() || quote.hourly_usd_micros.is_some() && quote.hourly_usd_micros == shown }
+
+/// It stays paused, and says why.
+fn waits<T>(project: &Arc<Project>, state: DirectorLoopState) -> Result<(DirectorLoopView, Option<T>), Error> {
+    save_state(project, &state)?;
+    let view = state.to_view();
+    keyed::answering(axum::http::StatusCode::OK, &view);
+    crate::events::project_changed(&project.folder.dir);
+    Ok((view, None))
 }
 
 /// Spawn detached autonomous director loop execution on `project.spawn` (for HTTP start/resume
@@ -2929,6 +3001,8 @@ struct AcceptShotArgs {
     film_id: Option<String>,
     reason: String,
     #[serde(default)]
+    differs: Option<String>,
+    #[serde(default)]
     continuity_patch: Option<timeline_edit::ContinuityLedgerPatch>,
 }
 
@@ -2951,6 +3025,25 @@ struct WatchHistoryEntry {
     film_id: String,
     digests: Vec<String>,
     compacted: bool,
+    /// Qwen4 was asked with these pictures among its messages.
+    seen: bool,
+    /// Among them is one of what the film has to match (`director_compare`): accepting it says what differs.
+    compared: bool,
+}
+
+/// Why a film needs no look before its shot is made again.
+#[derive(Clone, Copy, PartialEq)]
+enum Known {
+    /// It was of other words already as the run began: there's nothing to judge.
+    Outdated,
+    /// It was accepted in this run.
+    Accepted,
+}
+
+/// The look at `film_id` that Qwen4 still has before it: its pictures are among the messages, and it has been asked with them. No other look counts, not one from
+/// before a pause, nor one of the same answer, nor one whose pictures gave way to others.
+fn in_view<'a>(looks: &'a [WatchHistoryEntry], shot_key: &str, film_id: &str) -> Option<&'a WatchHistoryEntry> {
+    looks.iter().rev().find(|look| look.seen && !look.compacted && look.shot_key == shot_key && look.film_id == film_id)
 }
 
 fn compact_watch_history(
@@ -3479,7 +3572,7 @@ async fn run_approved_loop(
             .collect();
         let unwatched: Vec<&str> = remaining
             .iter()
-            .filter(|shot| state.latest_film_by_shot.get(&name_key(shot)).is_some_and(|film| !state.watched_films.contains(&(name_key(shot), film.clone()))))
+            .filter(|shot| plays_now(&project, &live_name, shot).ok().flatten().is_some_and(|film| state.latest_film_by_shot.get(&name_key(shot)) == Some(&film)))
             .map(String::as_str)
             .collect();
         let prompt = format!(
@@ -3501,6 +3594,19 @@ async fn run_approved_loop(
 
     let mut own_notes = timeline_edit::Notes::new();
     let mut watch_entries: Vec<WatchHistoryEntry> = Vec::new();
+    // Films that need no look before their shot is made again.
+    let mut known_films: BTreeMap<String, Known> = {
+        let _access = vault::admit_root(&project.root).await?;
+        project.require_view()?;
+        let (live_name, _, _) = director_chat::current_box_by_id(&project, &box_id, &box_name)?;
+        let mut outdated = BTreeMap::new();
+        for shot in &state.allowed_shots {
+            if let Some(film) = state.latest_film_by_shot.get(&name_key(shot)) && plays_now(&project, &live_name, shot)?.as_ref() != Some(film) {
+                outdated.insert(film.clone(), Known::Outdated);
+            }
+        }
+        outdated
+    };
 
     let tools_payload = json!({ "functions": tools, "choice": "auto" });
     let base_input = director_chat::build_qwen4_ask_input(DirectorModelRequest {
@@ -3621,6 +3727,7 @@ async fn run_approved_loop(
                 messages: messages.clone(),
             }) => match res {
                 Ok(reply) => {
+                    watch_entries.iter_mut().filter(|look| !look.compacted).for_each(|look| look.seen = true);
                     let dispatched = vlm_dispatched_run
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3754,7 +3861,7 @@ async fn run_approved_loop(
                 break;
             }
 
-            let mut watch_images_for_msg: Option<(String, String, Vec<String>)> = None;
+            let mut watch_images_for_msg: Option<(String, String, Vec<String>, bool)> = None;
             if matches!(call.name.as_str(), RENDER_SHOT_TOOL | ACCEPT_SHOT_TOOL) {
                 again.extend(fallen_out(&project, &box_id, &box_name, state).await?);
             }
@@ -3844,15 +3951,14 @@ async fn run_approved_loop(
                             } else {
                                 let attempts = state.attempts_for(&args.shot_id);
                                 let max_attempts = state.max_attempts_per_shot();
-                                // Retry checks: MUST have watched the latest film AND supplied a diagnosis!
+                                // The last film is judged before another is paid, whatever Qwen4 has changed since: it's in view, and what's wrong is said.
                                 let mut retry_reject: Option<Did> = None;
                                 {
                                     if let Some(prev_film_id) =
                                         state.latest_film_by_shot.get(&shot_key).cloned()
                                     {
-                                        if !state
-                                            .watched_films
-                                            .contains(&(shot_key.clone(), prev_film_id.clone()))
+                                        let known = known_films.get(&prev_film_id).copied();
+                                        if known.is_none() && in_view(&watch_entries, &shot_key, &prev_film_id).is_none()
                                         {
                                             retry_reject = Some(Did::failed(
                                                 json!({
@@ -3860,7 +3966,7 @@ async fn run_approved_loop(
                                                     "shot_id": args.shot_id,
                                                     "film_id": prev_film_id,
                                                     "message": format!(
-                                                        "Watch film `{prev_film_id}` of shot `{}` with watch_shot before retrying it.",
+                                                        "You don't have film `{prev_film_id}` of shot `{}` before you now. Watch it with watch_shot, and render again in your next answer.",
                                                         args.shot_id
                                                     )
                                                 })
@@ -3870,7 +3976,7 @@ async fn run_approved_loop(
                                         } else {
                                             let reason =
                                                 args.reason.as_deref().unwrap_or("").trim();
-                                            if reason.chars().count() < MIN_DIAGNOSIS_CHARS {
+                                            if reason.chars().count() < MIN_DIAGNOSIS_CHARS && known != Some(Known::Outdated) {
                                                 retry_reject = Some(Did::failed(
                                                     json!({
                                                         "status": "diagnosis_required",
@@ -3881,7 +3987,7 @@ async fn run_approved_loop(
                                                     .to_string(),
                                                     "Diagnosis required before retrying",
                                                 ));
-                                            } else {
+                                            } else if !reason.is_empty() {
                                                 state
                                                     .diagnoses_by_film
                                                     .insert(prev_film_id, reason.to_owned());
@@ -4070,8 +4176,8 @@ async fn run_approved_loop(
                                                 // Never dispatched anything -> refund reservation & render count, stop cleanly.
                                                 state.unasked(&args.shot_id);
                                                 state.nothing_in_flight();
-                                                state.status = DirectorLoopStatus::Stopped;
-                                                state.status_message = NO_READY_MACHINE_MSG.to_owned();
+                                                state.status = DirectorLoopStatus::Paused;
+                                                state.status_message = ITS_MACHINE_IS_GONE.to_owned();
                                                 {
                                                     let _access = vault::admit_root(&project.root).await?;
                                                     if project.require_view().is_ok() {
@@ -4227,11 +4333,14 @@ async fn run_approved_loop(
                     let _access = vault::admit_root(&project.root).await?;
                     project.require_view()?;
                     match tokio::task::block_in_place(|| execute_watch_shot(&api, &project, &box_id, &box_name, &call.arguments)) {
-                        Ok((did, shot_id, film_id, digests)) => {
+                        Ok((did, shot_id, film_id, digests, compared)) => {
                             let sk = name_key(&shot_id);
-                            state.watched_films.insert((sk.clone(), film_id.clone()));
+                            // The film that was there before the loop, looked at without `render_shot` before: a render after it is a second try, not "made already".
+                            if !state.latest_film_by_shot.contains_key(&sk) {
+                                state.made(&shot_id, &film_id);
+                            }
                             save_state(&project, state)?;
-                            watch_images_for_msg = Some((sk, film_id, digests));
+                            watch_images_for_msg = Some((sk, film_id, digests, compared));
                             did
                         }
                         Err(err) => Did::failed(err.message.clone(), "Could not watch shot"),
@@ -4298,19 +4407,30 @@ async fn run_approved_loop(
                                     .to_string(),
                                     "Another film was chosen meanwhile",
                                 )
-                            } else if !state.watched_films.contains(&(sk.clone(), film_id.clone())) {
+                            } else if in_view(&watch_entries, &sk, &film_id).is_none() {
                                 Did::failed(
                                     json!({
                                         "status": "watch_required",
                                         "shot_id": args.shot_id,
                                         "film_id": film_id,
                                         "message": format!(
-                                            "Watch film `{film_id}` of shot `{}` with watch_shot before accepting it.",
+                                            "You don't have film `{film_id}` of shot `{}` before you now. Watch it with watch_shot before accepting it, and judge it in your next answer.",
                                             args.shot_id
                                         )
                                     })
                                     .to_string(),
                                     "Watch film before accepting",
+                                )
+                            } else if in_view(&watch_entries, &sk, &film_id).is_some_and(|look| look.compared) && args.differs.as_deref().is_none_or(|differs| differs.trim().is_empty()) {
+                                Did::failed(
+                                    json!({
+                                        "status": "differences_unsaid",
+                                        "shot_id": args.shot_id,
+                                        "film_id": film_id,
+                                        "message": "You saw this film beside pictures of what it has to match. Say in `differs` what differs between them, or `nothing`. If it isn't the same one, render the shot again instead.",
+                                    })
+                                    .to_string(),
+                                    "Say what differs before accepting",
                                 )
                             } else if let Err(why) = {
                                 let _access = vault::admit_root(&project.root).await?;
@@ -4366,9 +4486,13 @@ async fn run_approved_loop(
                                     project.require_view()?;
                                     state.made(&args.shot_id, &film_id);
                                     state.accepted_shots.insert(sk.clone(), film_id.clone());
+                                    known_films.insert(film_id.clone(), Known::Accepted);
                                     state
                                         .diagnoses_by_film
-                                        .insert(film_id.clone(), args.reason.trim().to_owned());
+                                        .insert(film_id.clone(), match args.differs.as_deref().map(str::trim) {
+                                            Some(differs) if !differs.is_empty() && !differs.eq_ignore_ascii_case("nothing") => format!("{} What differs: {differs}", args.reason.trim()),
+                                            _ => args.reason.trim().to_owned(),
+                                        });
                                     save_state(&project, state)?;
                                 }
 
@@ -4563,8 +4687,8 @@ async fn run_approved_loop(
                                                 Err(err) if err.code == "director_loop_no_ready_machine" => {
                                                     state.in_flight_reserved_usd_micros = 0;
                                                     state.in_flight_run_id = None;
-                                                    state.status = DirectorLoopStatus::Stopped;
-                                                    state.status_message = NO_READY_MACHINE_MSG.to_owned();
+                                                    state.status = DirectorLoopStatus::Paused;
+                                                    state.status_message = ITS_MACHINE_IS_GONE.to_owned();
                                                     let _access = vault::admit_root(&project.root).await?;
                                                     if project.require_view().is_ok() {
                                                         let _ = save_state(&project, state);
@@ -4684,7 +4808,7 @@ async fn run_approved_loop(
             };
 
             let msg_idx = messages.len();
-            if let Some((shot_key, film_id, digests)) = watch_images_for_msg {
+            if let Some((shot_key, film_id, digests, compared)) = watch_images_for_msg {
                 messages.push(json!({
                     "role": "tool",
                     "call": call.id,
@@ -4697,6 +4821,8 @@ async fn run_approved_loop(
                     film_id,
                     digests,
                     compacted: false,
+                    seen: false,
+                    compared,
                 });
                 let (released, still_needed) =
                     compact_watch_history(&mut messages, &mut watch_entries, None);
@@ -4885,6 +5011,13 @@ fn accept_film(project: &Project, name: &str, shot_id: &str, film_id: &str) -> R
     Ok(Ok(()))
 }
 
+/// The film that shot `shot_id` of box `name` plays, if one suits what it says now.
+fn plays_now(project: &Project, name: &str, shot_id: &str) -> Result<Option<String>, Error> {
+    Ok(shot_now(project, name, shot_id)?.and_then(|(shot, says, films)| {
+        films.into_iter().find(|film| film.of_shot.as_ref().is_some_and(|of| of.suits(&says, shot.frames))).map(|film| film.id)
+    }))
+}
+
 /// Takes the acceptance back of each shot that doesn't play its accepted film any more, and says of each what's to be done. A shot that plays another film
 /// of what it says now has that one looked at, whoever made or chose it, before another is paid.
 async fn fallen_out(project: &Project, box_id: &str, box_name: &str, state: &mut DirectorLoopState) -> Result<Vec<String>, Error> {
@@ -4895,9 +5028,7 @@ async fn fallen_out(project: &Project, box_id: &str, box_name: &str, state: &mut
     for shot_id in state.allowed_shots.clone() {
         let key = name_key(&shot_id);
         let Some(latest) = state.latest_film_by_shot.get(&key).cloned() else { continue };
-        let plays = shot_now(project, &name, &shot_id)?.and_then(|(shot, says, films)| {
-            films.into_iter().find(|film| film.of_shot.as_ref().is_some_and(|of| of.suits(&says, shot.frames))).map(|film| film.id)
-        });
+        let plays = plays_now(project, &name, &shot_id)?;
         let accepted = state.accepted_shots.get(&key).cloned();
         if accepted.is_some() && accepted != plays {
             state.accepted_shots.remove(&key);

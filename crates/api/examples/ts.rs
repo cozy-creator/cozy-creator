@@ -93,6 +93,7 @@ fn main() {
     v.visit::<project::DirectorCleared>();
     v.visit::<project::DirectorStopped>();
     v.visit::<project::DirectorLoopView>();
+    v.visit::<project::DirectorLoopMachine>();
     v.visit::<project::DirectorLoopStart>();
     v.visit::<project::DirectorLoopResume>();
     v.visit::<project::DirectorLoopToggle>();

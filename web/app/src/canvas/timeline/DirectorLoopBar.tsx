@@ -11,6 +11,7 @@ import {
   candidateFilmMedia,
   describeApprovalSummary,
   describeBudgetProgress,
+  describeOtherMachine,
   groupCandidateFilmsByShot,
   parseUsdInputToMicros,
 } from "./directorLoop"
@@ -151,12 +152,22 @@ export function DirectorLoopBar({
     }
   }
 
-  const handleResume = async () => {
+  const other = describeOtherMachine(loop)
+  const otherSum = parseUsdInputToMicros(capInput)
+
+  const handleResume = async (there = false) => {
     if (busy || !canResumeLoop(loop)) return
     setBusy(true)
     setError(null)
     try {
-      const next = await client.resumeDirectorLoop(projectId, boxName, {})
+      const next = await client.resumeDirectorLoop(projectId, boxName, {
+        proposal_id: loop.proposal_id,
+        ...(there && other && {
+          on: [other.name],
+          usd_micros_per_hour: loop.other_machine?.usd_micros_per_hour,
+          max_usd_micros: other.needsSum ? otherSum : undefined,
+        }),
+      })
       onChange?.(next)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not resume director loop.")
@@ -276,6 +287,27 @@ export function DirectorLoopBar({
       {loop.status !== "proposed" && (
         <>
           {loop.status_message && <div className="dl-msg">{loop.status_message}</div>}
+          {other && (
+            <div className="dl-row" data-testid="director-loop-other-machine">
+              <span className="dl-label">{other.name}:</span>
+              <span>{other.costText}</span>
+              {other.needsSum && (
+                <label className="dl-cap-field">
+                  <span className="dl-label">Max spend (USD):</span>
+                  <span>$</span>
+                  <input
+                    className="dl-cap-input"
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Max spend in USD"
+                    value={capInput}
+                    disabled={busy}
+                    onChange={(e) => setCapInput(e.target.value)}
+                  />
+                </label>
+              )}
+            </div>
+          )}
           <div className="dl-actions">
             {canPauseLoop(loop) && (
               <button type="button" className="dl-btn" disabled={busy} onClick={handlePause}>
@@ -286,10 +318,10 @@ export function DirectorLoopBar({
               <button
                 type="button"
                 className="dl-btn dl-btn-primary"
-                disabled={busy}
-                onClick={handleResume}
+                disabled={busy || (other?.needsSum === true && !(otherSum !== null && otherSum > 0))}
+                onClick={() => handleResume(other !== null)}
               >
-                Go on
+                {other ? `Go on with ${other.name}` : "Go on"}
               </button>
             )}
             {canStopLoop(loop) && (
