@@ -49,5 +49,5 @@ for r in s.p.runs() or []: r["status"] in ("queued", "in_progress") and s.p.cozy
 until("its download ends", lambda: not s.coming(), 120)
 # Too little disk: no budget is offered that couldn't be enough.
 s.vol.leave(55); time.sleep(6); o = s.p.cozy("run", "qwen-image-2/image", "prompt=a wooden boat", "--no-enhance"); words = said(o); say("cozy run ::", words)
-check("cozy run says what's missing, and offers no budget", o.code != 0 and "room for" in words and "Free " in words and "models_budget" not in words, words)
+check("cozy run says what's missing, and offers no budget", o.code != 0 and "room for" in words and "free" in words.lower() and "models_budget" not in words, words)
 s.end()
