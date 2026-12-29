@@ -1695,7 +1695,7 @@ impl<'a> Binder<'a> {
             None => self.call.doc.assets[self.box_of(mention)?].kind.clone(),
         };
         Some(match mention.span {
-            Some(Span::Angle(_)) if kind == "video" => "image".to_owned(),
+            Some(span) if span.is_single_frame() && kind == "video" => "image".to_owned(),
             _ => kind,
         })
     }
@@ -1714,7 +1714,10 @@ impl<'a> Binder<'a> {
         let cut = match mention.span {
             None => return Some(Some(named)),
             Some(Span::Frames(from, to)) => self.range(&named, from, to).map(|cut| Some((cut, named.kind.clone()))),
-            Some(span) => self.turned(&named, span),
+            Some(span @ (Span::Frame(_) | Span::Second(_) | Span::LastFrame)) => {
+                self.single_frame(&named, span).map(|cut| Some((cut, "image".to_owned())))
+            }
+            Some(span @ (Span::Angle(_) | Span::Turn(_, _))) => self.turned(&named, span),
         };
         match cut {
             // A cut is a file of its own: what its source's file says of itself, and a picture's version's other files, aren't its.
@@ -1810,6 +1813,68 @@ impl<'a> Binder<'a> {
         Ok(self.cut(&named.file, Range::Frames { from, to }))
     }
 
+    /// Single frame of a canvas video (`<Video1:7.2s>`, `<Video1:172>`, `<Video1:last>`),
+    /// extracted on demand as a PNG image without creating stray canvas nodes (`cl-1845` §2.4).
+    fn single_frame(&mut self, named: &Named, span: Span) -> Result<String, String> {
+        if named.kind != "video" {
+            return Err(format!("is {}, and only a video can select a single frame", a(&named.kind)));
+        }
+        let file = self.call.lock.files.get(&named.file);
+        let measured = file.map_or(0, |f| match f.frames {
+            0 if f.fps > 0.0 => (f.lasts_ms() as f64 / 1000.0 * f.fps).round() as u64,
+            frames => frames,
+        });
+        let frames = u32::try_from(measured).unwrap_or(u32::MAX);
+        let fps = file.map_or(0.0, |f| f.fps);
+        let idx = match span {
+            Span::Frame(n) => {
+                if frames > 0 && n >= frames {
+                    self.warn(format!(
+                        "{}: <{}> asks for frame {n} past its {frames} frames, so Cozy used its last frame.",
+                        self.call.name, named.key
+                    ));
+                    frames - 1
+                } else {
+                    n
+                }
+            }
+            Span::Second(sec) => {
+                if fps <= 0.0 {
+                    if self.foreseen {
+                        0
+                    } else {
+                        return Err("isn't measured yet, so no timestamp frame of it can be found".into());
+                    }
+                } else {
+                    let raw = (sec * fps).round();
+                    let raw_u64 = if raw.is_finite() && raw >= 0.0 { raw as u64 } else { 0 };
+                    if frames > 0 && raw_u64 >= u64::from(frames) {
+                        self.warn(format!(
+                            "{}: <{}> asks for {sec}s past its {frames} frames, so Cozy used its last frame.",
+                            self.call.name, named.key
+                        ));
+                        frames - 1
+                    } else {
+                        u32::try_from(raw_u64).unwrap_or(u32::MAX)
+                    }
+                }
+            }
+            Span::LastFrame => {
+                if frames == 0 {
+                    if self.foreseen {
+                        0
+                    } else {
+                        return Err("isn't measured yet, so its last frame can't be found".into());
+                    }
+                } else {
+                    frames - 1
+                }
+            }
+            _ => unreachable!("non-single-frame span"),
+        };
+        Ok(self.cut(&named.file, Range::Frame(idx)))
+    }
+
     /// An orbit's frame at an angle, as a picture, or its turn from one angle to another, as a clip, to be cut, with the kind it is. An angle
     /// is the frame `floor(angle / degrees × frames) mod frames`, as the page shows it, and a turn the frames shown while turning. A looping
     /// orbit's angles wrap, and its turn may cross 0°; another's are held to its turn, said. None: the video isn't an orbit.
@@ -1834,7 +1899,9 @@ impl<'a> Binder<'a> {
         let first = |angle: f64| (at(angle) + EVEN).floor() as u32;
         let end = |angle: f64| (at(angle) - EVEN).ceil() as u32;
         let range = match span {
-            Span::Frames(..) => unreachable!("frames are a range"),
+            Span::Frames(..) | Span::Frame(_) | Span::Second(_) | Span::LastFrame => {
+                unreachable!("only orbit angle/turn spans reach turned()")
+            }
             Span::Angle(angle) if loops => Range::Frame(first(angle.rem_euclid(degrees)) % frames),
             Span::Angle(angle) => {
                 if angle < 0.0 {

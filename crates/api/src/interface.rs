@@ -925,6 +925,9 @@ pub struct When {
     pub field: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<Value>,
+    /// Only the prompt's rewriter goes by it: a value that somebody set counts all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_rewriter: bool,
 }
 
 /// Conditional numeric upper bound (`extra.max_when`): tightens the effective upper bound of a
@@ -1015,7 +1018,7 @@ impl Struct {
         };
         let given = self.fields.iter().filter(|field| values.contains_key(&field.name));
         let conditional = given.filter_map(|field| Some((field.name.clone(), field.when()?)));
-        conditional.filter(|(_, when)| held(when.field.as_str()).is_some_and(|value| !when.holds(&value))).collect()
+        conditional.filter(|(_, when)| !when.for_rewriter && held(when.field.as_str()).is_some_and(|value| !when.holds(&value))).collect()
     }
 
     /// `when`, of one of its fields, in words.

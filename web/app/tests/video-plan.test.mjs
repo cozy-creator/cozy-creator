@@ -44,9 +44,19 @@ registerHooks({
   },
 })
 
-const { digestOf, initialPlan, rateOf, sourceFrames, spanAt, splitAt, validPlan } = await import(
-  "../src/canvas/timeline/videoPlan.ts"
-)
+const {
+  classifySavedPlan,
+  digestOf,
+  initialPlan,
+  planAsV1View,
+  rateOf,
+  sourceFrames,
+  spanAt,
+  splitAt,
+  validPlan,
+  validPlanV1,
+  validPlanV2,
+} = await import("../src/canvas/timeline/videoPlan.ts")
 
 const SHA1 = "a".repeat(64)
 
@@ -122,5 +132,81 @@ describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
     assert.equal(toggled.plan.generate[0].cut, false)
     assert.equal(spanAt(toggled.plan, 24)?.id, toggled.selected)
     assert.equal(spanAt(toggled.plan, 10), undefined)
+  })
+
+  it("validates canonical v2 plans, classifies saved modes, and projects v2 to v1 views cleanly", () => {
+    const v1 = initialPlan(makeTake({ frames: 240 }), 10)
+    const { plan: withSpan } = splitAt(v1, 120, true)
+    const v2 = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      edit_sources: [{ id: "source-0", at: 0, in: 0, out: 240, take_id: "take-1", sha256: `sha256:${SHA1}`, retain_audio: true }],
+      shots: [{ id: "shot_1", frames: 120, prompt: "Add snow" }],
+      clips: [{ id: "clip-shot_1", shot_id: "shot_1", track: "V1", at: 120, in: 0, out: 120 }],
+    }
+    assert.equal(validPlanV2(v2), true)
+    assert.equal(validPlan(v2), true)
+
+    const projected = planAsV1View(v2)
+    assert.equal(projected.version, 1)
+    assert.equal(projected.generate.length, 1)
+
+    // Guard v2 timelines as read-only for the legacy v1 editor so edits never overwrite v2 data.
+    assert.equal(classifySavedPlan(null).kind, "empty")
+    assert.equal(classifySavedPlan(withSpan).kind, "editable_v1")
+    assert.equal(classifySavedPlan(v2).kind, "readonly_v2")
+    assert.equal(classifySavedPlan({ version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips: [] }).kind, "invalid")
+
+    // Accepts an undivided >362-frame standalone V1 shot served by Calcifer from a legacy v1 draft.
+    const undividedLong = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 720,
+      shots: [{ id: "long_walk", frames: 720, prompt: "A 30-second walk across town." }],
+      clips: [{ id: "clip-long_walk", shot_id: "long_walk", track: "V1", at: 0, in: 0, out: 720 }],
+    }
+    assert.equal(validPlanV2(undividedLong), true)
+    assert.equal(classifySavedPlan(undividedLong).kind, "readonly_v2")
+
+    // `planAsV1View` emits unique span IDs even when a single shot has 2 V1 clips.
+    const splitV2 = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      shots: [{ id: "master", frames: 240, prompt: "Wide shot" }],
+      clips: [
+        { id: "c1", shot_id: "master", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "master", track: "V1", at: 120, in: 120, out: 240 },
+      ],
+    }
+    const splitProjected = planAsV1View(splitV2)
+    assert.equal(validPlanV1(splitProjected), true)
+    assert.notEqual(splitProjected.generate[0].id, splitProjected.generate[1].id)
+
+    // Rejects >362 frames and overlapping V2 clips
+    assert.equal(
+      validPlanV2({
+        version: 2,
+        fps: { num: 24, den: 1 },
+        frames: 480,
+        shots: [{ id: "s1", frames: 363, prompt: "too long" }],
+        clips: [],
+      }),
+      false,
+    )
+    assert.equal(
+      validPlanV2({
+        version: 2,
+        fps: { num: 24, den: 1 },
+        frames: 240,
+        shots: [{ id: "b1", frames: 120, prompt: "B1" }],
+        clips: [
+          { id: "c1", shot_id: "b1", track: "V2", at: 0, in: 0, out: 120 },
+          { id: "c2", shot_id: "b1", track: "V2", at: 60, in: 0, out: 120 },
+        ],
+      }),
+      false,
+    )
   })
 })

@@ -157,7 +157,11 @@ impl Take<'_> {
         if let Some(failure) = &version.failure {
             take.insert("error".to_owned(), json!(failure));
             if full {
-                take.insert("fields".to_owned(), json!(version.fields));
+                let fields = version.fields.clone().map(|mut f| {
+                    super::video_timeline::upgrade_fields_map(&mut f);
+                    f
+                });
+                take.insert("fields".to_owned(), json!(fields));
                 if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
                 if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
             }
@@ -181,7 +185,11 @@ impl Take<'_> {
         }
         if full {
             // A stored authoring snapshot is different from a resolved executor request.
-            take.insert("fields".to_owned(), json!(version.fields));
+            let fields = version.fields.clone().map(|mut f| {
+                super::video_timeline::upgrade_fields_map(&mut f);
+                f
+            });
+            take.insert("fields".to_owned(), json!(fields));
             take.insert("outputs".to_owned(), json!(version.files));
             if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
             if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
@@ -251,7 +259,7 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
     if let Some(plan) = &view.video_timeline {
-        node.insert(VIDEO_TIMELINE.to_owned(), plan.clone());
+        node.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(plan));
     }
     if let Some(asset_type) = &view.asset_type {
         node.insert(ASSET_TYPE.to_owned(), json!(asset_type));

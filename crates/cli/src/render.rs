@@ -86,9 +86,9 @@ pub(crate) struct Args {
     /// Pick up from here: keep a take up to a frame and render the rest again. One node.
     #[arg(long, value_name = "<NAME.N>@FRAME")]
     pickup: Option<String>,
-    /// Render one saved video edit and keep the rest of the source footage.
-    #[arg(long, value_name = "SPAN_ID", conflicts_with = "pickup")]
-    video_span: Option<String>,
+    /// Render one shot of a video's timeline alone, and before it only what it can't be made without.
+    #[arg(long = "video-shot", visible_alias = "video-span", value_name = "SHOT_ID", conflicts_with = "pickup")]
+    video_shot: Option<String>,
     /// Prompt enhancer override for this render (`auto`, `native`, `qwen4` or `off`).
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
@@ -120,7 +120,7 @@ pub(crate) async fn render_node(
             n: 1,
             seeds: vec![],
             pickup: None,
-            video_span: None,
+            video_shot: None,
             rewriter,
             no_enhance,
         },
@@ -179,7 +179,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             pickup,
             question: None,
             pasted: vec![],
-            character_look: None, video_span: args.video_span.clone(),
+            character_look: None, video_shot: args.video_shot.clone(), video_span: None, video_makes: None,
             returned: vec![],
             seeds: args.seeds.clone(),
             takes: vec![],
@@ -203,7 +203,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         pickup,
         question: None,
         pasted: vec![],
-        character_look: None, video_span: args.video_span.clone(),
+        character_look: None, video_shot: args.video_shot.clone(), video_span: None, video_makes: None,
         returned: vec![],
         seeds: args.seeds.clone(),
         takes: vec![],
@@ -668,7 +668,7 @@ impl<'a> Follow<'a> {
     async fn landed(&mut self, project: &Project, job: &Job, file: Option<&Path>) -> Result<(), Error> {
         let label = label(job);
         let Some(number) = job.number else {
-            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id": job.id, "state": job.state}));
+            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id": job.id, "state": job.state, "why": job.why}));
             return Ok(());
         };
         let held = project.versions(&job.asset).await.ok();

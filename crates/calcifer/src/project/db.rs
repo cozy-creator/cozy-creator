@@ -364,7 +364,11 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
             held.unread.push(Unread::of(id_of(&record), number, discarded, record));
             continue;
         };
-        if discarded { held.discarded.push(version) } else { held.versions.push(version) }
+        match discarded {
+            true => held.discarded.push(version),
+            false if version.of_shot.is_some() => held.films.push(version),
+            false => held.versions.push(version),
+        }
     }
     let mut rows = conn.prepare("SELECT sha256, record FROM lock_files").map_err(e)?;
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(e)? {
@@ -594,7 +598,7 @@ pub(crate) fn data_version(conn: &Connection) -> i64 {
 /// `rows` of the project at `at`, each take with a time: a rendered one gets it as the document first has it, which these missed. Their files say when.
 fn made_at(at: &Path, mut rows: BTreeMap<String, Asset>) -> BTreeMap<String, Asset> {
     let files: Vec<_> = at.with_file_name(super::folder::FILES).read_dir().into_iter().flatten().flatten().collect();
-    for take in rows.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded)).filter(|take| take.created_at_ms.is_none()) {
+    for take in rows.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films)).filter(|take| take.created_at_ms.is_none()) {
         let Some(hex) = take.main().map(|sha256| super::folder::hex_of(sha256).to_owned()) else { continue };
         let file = files.iter().find(|file| file.file_name().to_string_lossy().starts_with(&hex));
         let landed = file.and_then(|file| file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
@@ -1103,7 +1107,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
 
 /// The asset row of the lock, without its versions, which have rows of their own.
 fn bare(held: &Asset) -> Asset {
-    Asset { versions: vec![], discarded: vec![], ..held.clone() }
+    Asset { versions: vec![], discarded: vec![], films: vec![], ..held.clone() }
 }
 
 fn asset_record(held: &Asset) -> String {
@@ -1419,7 +1423,7 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         fn numbered(held: Option<&Asset>) -> BTreeMap<u32, (bool, Row<'_>)> {
             let mut rows = BTreeMap::new();
             let Some(held) = held else { return rows };
-            rows.extend(held.versions.iter().map(|v| (v.number, (false, Row::Read(v)))));
+            rows.extend(held.versions.iter().chain(&held.films).map(|v| (v.number, (false, Row::Read(v)))));
             rows.extend(held.discarded.iter().map(|v| (v.number, (true, Row::Read(v)))));
             // One without a row counts as gone, so no other ever takes its place.
             for v in &held.unread {

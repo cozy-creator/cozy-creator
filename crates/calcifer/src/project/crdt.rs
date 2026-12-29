@@ -550,6 +550,7 @@ impl Document {
                 for (version, is_discarded) in asset
                     .versions
                     .iter()
+                    .chain(&asset.films)
                     .map(|v| (v, false))
                     .chain(asset.discarded.iter().map(|v| (v, true)))
                 {
@@ -674,7 +675,7 @@ impl Document {
             }
             let Some(number) = fields[SELECTED_VERSION].as_u64() else { continue };
             let Some(pin) = fields["approved"].as_str().filter(|p| !p.is_empty()) else { continue };
-            let matching: Vec<_> = asset.on_record()
+            let matching: Vec<_> = asset.own_takes()
                 .filter(|v| v.main().is_some_and(|sha| folder::hex_of(sha).starts_with(pin)))
                 .collect();
             let Some(take) = matching.first() else { continue };
@@ -1339,7 +1340,7 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
             .flat_map(|old| old.on_record())
             .map(|version| (version.number, version.id.clone()))
             .collect();
-        for version in held.versions.iter_mut().chain(&mut held.discarded) {
+        for version in held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films) {
             if version.id.is_empty() {
                 version.id = known
                     .get(&version.number)
@@ -2015,7 +2016,7 @@ fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, 
 }
 
 /// What `splices` make of `text`.
-fn spliced(text: &str, splices: &[Splice]) -> String {
+pub(super) fn spliced(text: &str, splices: &[Splice]) -> String {
     let mut words: Vec<char> = text.chars().collect();
     for splice in splices {
         let at = (splice.at as usize).min(words.len());
@@ -2266,6 +2267,7 @@ fn put_changed(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<
 pub(super) fn has_canonical_content(asset: &Asset) -> bool {
     !asset.versions.is_empty()
         || !asset.discarded.is_empty()
+        || !asset.films.is_empty()
         || asset.deleted_ms.is_some()
         || asset.held.is_some()
         || !asset.held_media.is_empty()
@@ -2286,6 +2288,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "imported": version.imported,
         "seams": version.seams,
         "shot": version.shot,
+        "of_shot": version.of_shot,
         "run_id": version.run_id,
         "execution_ms": version.execution_ms,
         "tool": version.tool,
@@ -2307,6 +2310,7 @@ fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
     let mut versions: Vec<(String, Value)> = asset
         .versions
         .iter()
+        .chain(&asset.films)
         .map(|v| (v.id.clone(), canonical_version_sig(asset, v, false)))
         .chain(
             asset
@@ -2454,6 +2458,9 @@ fn known_version(
     if version.shot.is_some() {
         map.insert("shot".into(), encoded(&version.shot));
     }
+    if version.of_shot.is_some() {
+        map.insert("of_shot".into(), encoded(&version.of_shot));
+    }
     map.insert("run_id".into(), encoded(&version.run_id));
     map.insert("execution_ms".into(), json!(version.execution_ms));
     map.insert("tool".into(), encoded(&version.tool));
@@ -2491,6 +2498,7 @@ fn asset_doc_value(
     for (version, is_discarded) in asset
         .versions
         .iter()
+        .chain(&asset.films)
         .map(|v| (v, false))
         .chain(asset.discarded.iter().map(|v| (v, true)))
     {
@@ -3005,7 +3013,7 @@ fn project_asset_numbers(
     local_runs: &BTreeMap<String, u64>,
 ) -> Result<(Vec<Version>, Vec<Version>, u32, Vec<folder::Unread>), Error> {
     entries.sort_by(|a, b| (a.original_number, &a.id).cmp(&(b.original_number, &b.id)));
-    let mut prev = 0u32;
+    let (mut prev, mut own) = (0u32, 0u32);
     let mut last_text: Option<String> = None;
     let mut versions = Vec::new();
     let mut discarded = Vec::new();
@@ -3017,6 +3025,8 @@ fn project_asset_numbers(
                 .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?,
         );
         prev = assigned;
+        // The films of a box's shots count on their own.
+        if assigned <= folder::FILMS { own = assigned; }
         if entry.purged {
             continue;
         }
@@ -3027,7 +3037,7 @@ fn project_asset_numbers(
         };
         take.number = assigned;
         take.original_number = (claimed != assigned).then_some(claimed);
-        let full_text = take.text.take();
+        let full_text = take.text.take().filter(|_| take.of_shot.is_none());
         take.text = full_text.clone().filter(|t| Some(t) != last_text.as_ref());
         last_text = full_text.or(last_text);
         if entry.discarded {
@@ -3036,7 +3046,7 @@ fn project_asset_numbers(
             versions.push(take);
         }
     }
-    Ok((versions, discarded, prev, unread))
+    Ok((versions, discarded, own, unread))
 }
 
 fn project_assets_from_doc(
@@ -3072,6 +3082,7 @@ fn project_assets_from_doc(
         let entries: Vec<RawVersionDoc> = raw.versions.into_values().collect();
         let (versions, discarded, numbered, unread) = project_asset_numbers(entries, &local_runs)?;
 
+        let (films, versions) = versions.into_iter().partition(|version| version.of_shot.is_some());
         let mut asset = Asset {
             id: asset_id.clone(),
             name: raw.name,
@@ -3079,6 +3090,7 @@ fn project_assets_from_doc(
             versions,
             numbered: local.map_or(numbered, |l| numbered.max(l.numbered)),
             discarded,
+            films,
             tried: local.and_then(|l| l.tried.clone()),
             failed: local.and_then(|l| l.failed.clone()),
             deleted_ms: raw.deleted_ms,

@@ -1,0 +1,3719 @@
+{
+  "plain": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> walks along the harbour wall.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> walks along the harbour wall."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "one_shot": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "duration_s": 8.0,
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> walks along the harbour wall.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 8.0,
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> walks along the harbour wall."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "as_written": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "as_written, as written": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 8.0,
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "two seeds": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "seed": 101
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "seed": 102
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "three takes": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "rewritten": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "duration_s": 5.0,
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> ties up a boat.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <Performer> ties up a boat.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> ties up a boat."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "seeded": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "duration_s": 10.0,
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "Fog rolls over the quay.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: Fog rolls over the quay.",
+            "references": []
+          },
+          "duration_s": 10.0,
+          "seed": 7
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "Fog rolls over the quay."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "first_frame": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Fog comes in over the quay.",
+            "references": []
+          },
+          "duration_s": 5.0,
+          "first_frame": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "first_frame",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "two_frames": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "duration_s": 5.0,
+          "images": [
+            "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "first_frame",
+              "kind": "image",
+              "label": "",
+              "asset": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+            },
+            {
+              "slot": 2,
+              "role": "last_frame",
+              "kind": "image",
+              "label": "",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "Somebody comes to stand on the empty quay.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "images.1",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 1
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.1.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: Somebody comes to stand on the empty quay.",
+            "references": []
+          },
+          "duration_s": 5.0,
+          "first_frame": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+          "last_frame": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "first_frame",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "last_frame",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "Somebody comes to stand on the empty quay."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "steps": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "duration_s": 5.0,
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "Gulls circle a trawler.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: Gulls circle a trawler.",
+            "references": []
+          },
+          "duration_s": 5.0,
+          "turbo": false,
+          "quality": "full",
+          "steps": 24,
+          "seed": "drawn"
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "Gulls circle a trawler."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "every_setting": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> hums as in <Film>.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              },
+              {
+                "key": "Film",
+                "type": "video",
+                "file": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "duration_s": 5.0,
+          "aspect_ratio": "9:16",
+          "first_frame": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+          "hear_source_audio": true,
+          "generate_audio": false,
+          "quality": "fast",
+          "carried_frames": 39,
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.1.file",
+            "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+            "length": 50938,
+            "media_type": "video/mp4",
+            "order": 1
+          },
+          {
+            "field": "first_frame",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+        "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "with_a_lora": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Two fighters on the quay.",
+            "references": []
+          },
+          "duration_s": 15.083333333333334,
+          "seed": 7
+        },
+        "inputs": [],
+        "models": [
+          {
+            "parameter": "fl2va_segment.models.base_model",
+            "repository": "",
+            "release": "",
+            "lane": "",
+            "manifest": "",
+            "manifest_length": 0,
+            "adapters": [
+              {
+                "component": "",
+                "model": "",
+                "release": "",
+                "lane": "",
+                "manifest": "",
+                "strength": "0.8",
+                "source": "hf://someone/wushu",
+                "profiles": []
+              }
+            ],
+            "source": "",
+            "profiles": [],
+            "trained_on": ""
+          },
+          {
+            "parameter": "fl2va_segment.models.text_encoder",
+            "repository": "someone/encoder",
+            "release": "1.0.0",
+            "lane": "",
+            "manifest": "",
+            "manifest_length": 0,
+            "adapters": [],
+            "source": "",
+            "profiles": [],
+            "trained_on": ""
+          },
+          {
+            "parameter": "ref2va_segment.models.base_model",
+            "repository": "",
+            "release": "",
+            "lane": "",
+            "manifest": "",
+            "manifest_length": 0,
+            "adapters": [
+              {
+                "component": "",
+                "model": "",
+                "release": "",
+                "lane": "",
+                "manifest": "",
+                "strength": "0.8",
+                "source": "hf://someone/wushu",
+                "profiles": []
+              }
+            ],
+            "source": "",
+            "profiles": [],
+            "trained_on": ""
+          },
+          {
+            "parameter": "ref2va_segment.models.text_encoder",
+            "repository": "someone/encoder",
+            "release": "1.0.0",
+            "lane": "",
+            "manifest": "",
+            "manifest_length": 0,
+            "adapters": [],
+            "source": "",
+            "profiles": [],
+            "trained_on": ""
+          }
+        ],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "long_plain": [
+    {
+      "target": "_/prompt-enhancer/divide",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "divide",
+        "payload": {
+          "pictures": [
+            "Performer"
+          ],
+          "prompt": "<Performer> mends a net, then rows out for half a minute.",
+          "segments": [
+            {
+              "start_s": 0.0,
+              "end_s": 10.1
+            },
+            {
+              "start_s": 10.1,
+              "end_s": 20.0
+            },
+            {
+              "start_s": 20.0,
+              "end_s": 30.0
+            }
+          ]
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "duration_s": 10.125,
+          "prompt": {
+            "text": "integrated_multimodal_description: [Shot 1] Photorealistic film. <Performer>. A quay. Part 1. End 1.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> mends a net, then rows out for half a minute."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": [
+        {
+          "looks_for": null,
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. End 1. Photorealistic film. <Performer>. A quay. Part 2. End 2.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 9.916666666666666,
+            "seed": 3344595609062871,
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+                "latents": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+                "own": true
+              },
+              "out_frame": 243
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        },
+        {
+          "looks_for": {
+            "video": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+            "look_for": [
+              {
+                "looks": "A quay.",
+                "place": true,
+                "from_s": 0.0,
+                "until_s": 20.041666666666668
+              }
+            ]
+          },
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. End 2. Photorealistic film. <Performer>. A quay. Part 3. End 3.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 10.625,
+            "seed": 3444597933762076,
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+                "latents": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+                "own": true
+              },
+              "out_frame": 481
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "long_undivided": [
+    {
+      "target": "_/prompt-enhancer/divide",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "divide",
+        "payload": {
+          "pictures": [
+            "Performer"
+          ],
+          "prompt": "<Performer> mends a net, then rows out for half a minute.",
+          "segments": [
+            {
+              "start_s": 0.0,
+              "end_s": 10.1
+            },
+            {
+              "start_s": 10.1,
+              "end_s": 20.0
+            },
+            {
+              "start_s": 20.0,
+              "end_s": 30.0
+            }
+          ]
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "duration_s": 10.125,
+          "first_frame": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+          "prompt": {
+            "text": "integrated_multimodal_description: [Shot 1] Photorealistic film. <Performer>. A quay. Part 1. End 1.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "first_frame",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> mends a net, then rows out for half a minute."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": [
+        {
+          "looks_for": null,
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. End 1. Photorealistic film. <Performer>. A quay. Part 2. End 2.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 9.916666666666666,
+            "seed": 3344595609062871,
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+                "latents": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+                "own": true
+              },
+              "out_frame": 243
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        },
+        {
+          "looks_for": {
+            "video": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+            "look_for": [
+              {
+                "looks": "A quay.",
+                "place": true,
+                "from_s": 0.0,
+                "until_s": 20.041666666666668
+              }
+            ]
+          },
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. End 2. Photorealistic film. <Performer>. A quay. Part 3. End 3.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 10.625,
+            "seed": 3444597933762076,
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+                "latents": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+                "own": true
+              },
+              "out_frame": 481
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "long_as_written": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "duration_s": 10.125,
+          "prompt": {
+            "text": "<Performer> mends a net, then rows out for half a minute.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": [
+        {
+          "looks_for": null,
+          "payload": {
+            "prompt": {
+              "text": "<Performer> mends a net, then rows out for half a minute.",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 9.916666666666666,
+            "seed": "drawn",
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+                "latents": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+                "own": true
+              },
+              "out_frame": 243
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        },
+        {
+          "looks_for": null,
+          "payload": {
+            "prompt": {
+              "text": "<Performer> mends a net, then rows out for half a minute.",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 10.625,
+            "seed": "drawn",
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+                "latents": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+                "own": true
+              },
+              "out_frame": 481
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "long_divided": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "duration_s": 10.125,
+          "first_frame": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+          "prompt": {
+            "text": "integrated_multimodal_description: [Shot 1] Photorealistic film. Handheld. <Performer>. Low sun. A stone quay. <Performer> mends a net. The net is whole.\noverall_soundscape: Gulls.\nnon_diegetic_music: N/A",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "first_frame",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> mends a net, then rows out for half a minute."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": [
+        {
+          "looks_for": null,
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. The net is whole. Photorealistic film. Handheld. <Performer>. a dog: grey, one white ear. Low sun. A stone quay. The dog watches the water. The dog lies down.\noverall_soundscape: Gulls.\nnon_diegetic_music: N/A",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 9.916666666666666,
+            "seed": 3344595609062871,
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+                "latents": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+                "own": true
+              },
+              "out_frame": 243
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        },
+        {
+          "looks_for": null,
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. The dog lies down. Photorealistic film. Handheld. <Performer>. Low sun. A stone quay. <Performer> rows out. The boat is far out.\noverall_soundscape: Gulls.\nnon_diegetic_music: N/A",
+              "references": [
+                {
+                  "key": "Performer",
+                  "type": "image",
+                  "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                  "description": "",
+                  "role": "reference"
+                }
+              ]
+            },
+            "duration_s": 10.625,
+            "seed": 3444597933762076,
+            "last_frame": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+                "latents": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+                "own": true
+              },
+              "out_frame": 481
+            }
+          },
+          "inputs": [
+            {
+              "field": "prompt.references.0.file",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "last_frame",
+              "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "length": 198,
+              "media_type": "image/png",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "divided_elsewhere": [
+    {
+      "target": "_/prompt-enhancer/divide",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "divide",
+        "payload": {
+          "pictures": [],
+          "prompt": "A trawler comes in.",
+          "segments": [
+            {
+              "start_s": 0.0,
+              "end_s": 10.1
+            },
+            {
+              "start_s": 10.1,
+              "end_s": 20.0
+            },
+            {
+              "start_s": 20.0,
+              "end_s": 30.0
+            }
+          ]
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "duration_s": 10.125,
+          "prompt": {
+            "text": "integrated_multimodal_description: [Shot 1] Photorealistic film. <Performer>. A quay. Part 1. End 1.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+            "references": []
+          },
+          "seed": 7
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "A trawler comes in."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": [
+        {
+          "looks_for": null,
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. End 1. Photorealistic film. <Performer>. A quay. Part 2. End 2.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+              "references": []
+            },
+            "duration_s": 9.916666666666666,
+            "seed": 3344595609062871,
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+                "latents": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+                "own": true
+              },
+              "out_frame": 243
+            }
+          },
+          "inputs": [
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:bbadb0c87e7a33b7b2656de54bb4ca81daf26ddb5e9a60f32157bb1cd6757679",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:96b3e2d9cb5427636a3191f60ae9e229b169a6cfcbd49d2a8799a51b761caf4f",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        },
+        {
+          "looks_for": {
+            "video": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+            "look_for": [
+              {
+                "looks": "A quay.",
+                "place": true,
+                "from_s": 0.0,
+                "until_s": 20.041666666666668
+              }
+            ]
+          },
+          "payload": {
+            "prompt": {
+              "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. End 2. Photorealistic film. <Performer>. A quay. Part 3. End 3.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+              "references": []
+            },
+            "duration_s": 10.625,
+            "seed": 3444597933762076,
+            "pickup": {
+              "take": {
+                "type": "video",
+                "file": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+                "latents": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+                "own": true
+              },
+              "out_frame": 481
+            }
+          },
+          "inputs": [
+            {
+              "field": "pickup.take.file",
+              "digest": "sha256:3b857b8441d7c9e734535d6b82f69a34c6fcd63ed0ef989ff03808ecb29a2f1f",
+              "length": 9,
+              "media_type": "video/mp4",
+              "order": 0
+            },
+            {
+              "field": "pickup.take.latents",
+              "digest": "sha256:8d0bf6183ecb14c9661372dcd27872a7384e4a4adab95e93547c2c0b7fd70380",
+              "length": 9,
+              "media_type": "application/x-safetensors",
+              "order": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "edit": [
+    {
+      "target": "_/minimax-h3/edit",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "edit",
+        "payload": {
+          "plate": "frames 120 to 239 of the film, video|256|144|24/1 and audio|0/0",
+          "edit": "vfx_edit",
+          "prompt": {
+            "text": "Fog fills the harbour",
+            "references": []
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "plate",
+            "digest": "frames 120 to 239 of the film, video|256|144|24/1 and audio|0/0",
+            "length": "its own",
+            "media_type": "video/mp4",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "frames 120 to 239 of the film, video|256|144|24/1 and audio|0/0"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "swap": [
+    {
+      "target": "_/minimax-h3/edit",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "edit",
+        "payload": {
+          "plate": "frames 48 to 239 of the film, video|256|144|24/1 and audio|0/0",
+          "edit": "character_swap",
+          "hear_source_audio": false,
+          "generate_audio": true,
+          "prompt": {
+            "text": "The man becomes <Performer>",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "turbo": false,
+          "quality": "full",
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "plate",
+            "digest": "frames 48 to 239 of the film, video|256|144|24/1 and audio|0/0",
+            "length": "its own",
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "frames 48 to 239 of the film, video|256|144|24/1 and audio|0/0"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "swap_whole": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "edit_mode": "character_swap",
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": true
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": false
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "edit",
+              "kind": "video",
+              "label": "",
+              "asset": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+            },
+            {
+              "slot": 2,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "The man becomes <Performer>",
+          "target_model": "minimax-h3/edit"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+            "length": 50938,
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "media.1.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/edit",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "edit",
+        "payload": {
+          "plate": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+          "edit": "character_swap",
+          "prompt": {
+            "text": "Rewritten: The man becomes <Performer>",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "plate",
+            "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+            "length": 50938,
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "The man becomes <Performer>"
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "swap_plain": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "edit_mode": "character_swap",
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": true
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": false
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "edit",
+              "kind": "video",
+              "label": "",
+              "asset": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+            },
+            {
+              "slot": 2,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "The man becomes <Performer>",
+          "target_model": "minimax-h3/edit"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+            "length": 50938,
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "media.1.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 1
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/edit",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "edit",
+        "payload": {
+          "plate": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+          "edit": "character_swap",
+          "prompt": {
+            "text": "Rewritten: The man becomes <Performer>",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "plate",
+            "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+            "length": 50938,
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "The man becomes <Performer>"
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "style_plain": [
+    {
+      "target": "_/minimax-h3/edit",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "edit",
+        "payload": {
+          "plate": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+          "edit": "style_transfer",
+          "prompt": {
+            "text": "As a woodcut",
+            "references": []
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "plate",
+            "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+            "length": 50938,
+            "media_type": "video/mp4",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "edit_of_a_shot": [
+    {
+      "target": "_/minimax-h3/edit",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "edit",
+        "payload": {
+          "plate": "frames 0 to 359 of the film, video|256|144|24/1 and audio|0/0",
+          "edit": "vfx_edit",
+          "prompt": {
+            "text": "Fog fills the harbour",
+            "references": []
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "plate",
+            "digest": "frames 0 to 359 of the film, video|256|144|24/1 and audio|0/0",
+            "length": "its own",
+            "media_type": "video/mp4",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "frames 0 to 359 of the film, video|256|144|24/1 and audio|0/0"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "only_a_source": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> walks along the harbour wall.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> walks along the harbour wall."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "no_shot_yet": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> walks along the harbour wall.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: <Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> walks along the harbour wall."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "over_the_edge": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "<Performer> walks along the harbour wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "over_the_edge, its shot": [
+    {
+      "refused": "Split the Generate span at the source boundary."
+    }
+  ],
+  "picked_up": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "duration_s": 6,
+          "pickup": {
+            "take": {
+              "type": "video",
+              "file": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+              "description": "",
+              "latents": "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+              "own": true
+            },
+            "out_frame": 120
+          },
+          "prompt": {
+            "text": "<Performer> goes on along the wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "pickup.take.file",
+            "digest": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+            "length": 5928,
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "pickup.take.latents",
+            "digest": "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+            "length": 18,
+            "media_type": "application/octet-stream",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+        "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "picked_up, earlier": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "duration_s": 6,
+          "pickup": {
+            "take": {
+              "type": "video",
+              "file": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+              "description": "",
+              "latents": null,
+              "own": true
+            },
+            "out_frame": 60
+          },
+          "prompt": {
+            "text": "<Performer> goes on along the wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "pickup.take.file",
+            "digest": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+            "length": 5928,
+            "media_type": "video/mp4",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "picked_up_rewritten": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            },
+            {
+              "name": "carried_frames",
+              "type": "choice",
+              "choices": [
+                22,
+                39,
+                56
+              ],
+              "default": 22
+            }
+          ],
+          "media": [
+            {
+              "slot": 1,
+              "role": "reference",
+              "kind": "image",
+              "label": "<Performer>",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "<Performer> goes on along the wall.",
+          "target_model": "minimax-h3/generate"
+        },
+        "inputs": [
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "media.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "pickup": {
+            "take": {
+              "type": "video",
+              "file": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+              "description": "",
+              "latents": "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+              "own": true
+            },
+            "out_frame": 120
+          },
+          "prompt": {
+            "text": "Rewritten: <Performer> goes on along the wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": "drawn"
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "pickup.take.file",
+            "digest": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+            "length": 5928,
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "pickup.take.latents",
+            "digest": "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+            "length": 18,
+            "media_type": "application/octet-stream",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+        "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "prompt": "<Performer> goes on along the wall."
+        },
+        "rewriter": "qwen4"
+      },
+      "later parts": null
+    }
+  ],
+  "picked_up_plain": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "pickup": {
+            "take": {
+              "type": "video",
+              "file": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+              "description": "",
+              "latents": "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+              "own": true
+            },
+            "out_frame": 120
+          },
+          "prompt": {
+            "text": "<Performer> goes on along the wall.",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "pickup.take.file",
+            "digest": "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7",
+            "length": 5928,
+            "media_type": "video/mp4",
+            "order": 0
+          },
+          {
+            "field": "pickup.take.latents",
+            "digest": "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+            "length": 18,
+            "media_type": "application/octet-stream",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+        "sha256:a8ba9b38629a2e5e5fc66fb5bcd633efe80a5ee0e5f1acb12a243c4c997fd664",
+        "sha256:bf74239c09b91c88143b8cf0ce282b9f8fba65629a0f19bde40fffb623f1ccc7"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ],
+  "reads_it": [
+    {
+      "ended": "reads_it: Render unmade first: it has no video yet."
+    }
+  ],
+  "reads_it, with what it reads": [
+    {
+      "target": "_/minimax-h3/generate",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/minimax-h3",
+            "release": ""
+          }
+        },
+        "entrypoint": "generate",
+        "payload": {
+          "prompt": {
+            "text": "A lighthouse in a storm.",
+            "references": []
+          },
+          "duration_s": 8.0,
+          "seed": 7
+        },
+        "inputs": [],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    }
+  ]
+}

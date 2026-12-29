@@ -280,7 +280,8 @@ pub(super) async fn copy(
                 // Versions of its own, a chat's still going on from each other.
                 let mut versions = held.versions;
                 let mut ids = BTreeMap::new();
-                for version in &mut versions {
+                let mut films = held.films;
+                for version in versions.iter_mut().chain(&mut films) {
                     let id = super::new_key();
                     let old = std::mem::replace(&mut version.id, id.clone());
                     if !old.is_empty() {
@@ -295,7 +296,7 @@ pub(super) async fn copy(
                     }
                 }
                 take_ids.insert(key.clone(), ids);
-                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
+                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
             }
         })?;
         // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.
@@ -355,15 +356,38 @@ fn remap_copied_pins(
             continue;
         }
         if field == format::VIDEO_TIMELINE {
-            if let Some(pin) = value.get_mut("source").and_then(|source| source.get_mut("take_id"))
-                && let Some(old) = pin.as_str().filter(|s| !s.is_empty())
-                && let Some(id) = take_ids
-                    .get(&name_key(&held.name))
-                    .and_then(|ids| ids.get(old))
-                    .map(String::as_str)
-                    .or_else(|| copied_takes.get(old).copied().flatten())
-            {
-                *pin = Value::String(id.to_owned());
+            let remap_take_id = |pin: &mut Value| {
+                if let Some(old) = pin.as_str().filter(|s| !s.is_empty())
+                    && let Some(id) = take_ids
+                        .get(&name_key(&held.name))
+                        .and_then(|ids| ids.get(old))
+                        .map(String::as_str)
+                        .or_else(|| copied_takes.get(old).copied().flatten())
+                {
+                    *pin = Value::String(id.to_owned());
+                }
+            };
+            // Legacy v1 single source
+            if let Some(pin) = value.get_mut("source").and_then(|source| source.get_mut("take_id")) {
+                remap_take_id(pin);
+            }
+            // Canonical v2 edit_sources & audio_tracks
+            for key in ["edit_sources", "audio_tracks"] {
+                for clip in value.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(pin) = clip.get_mut("take_id") {
+                        remap_take_id(pin);
+                    }
+                }
+            }
+            // Files its shots read
+            for shot in value.get_mut("shots").and_then(Value::as_array_mut).into_iter().flatten() {
+                for r in shot.get_mut("refs").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if r.get("kind").and_then(Value::as_str) == Some("digest")
+                        && let Some(pin) = r.get_mut("take_id")
+                    {
+                        remap_take_id(pin);
+                    }
+                }
             }
             continue;
         }
@@ -420,7 +444,10 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 warnings: version.warnings.clone(),
                 pickup: version.pickup.clone(),
                 text: lock.asset(&asset.name).and_then(|held| held.text_of(version.number)).map(str::to_owned),
-                fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
+                fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()).map(|mut fields| {
+                    super::video_timeline::upgrade_fields_map(&mut fields);
+                    fields
+                }),
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                 routed: version.routed.clone(),
                 inferred_params: version.inferred_params.clone(),
@@ -689,6 +716,11 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
+                // An old plan is typed on as it's shown, and saved as that.
+                if let Some(plan) = super::video_timeline::typed_on_old(held.get(format::VIDEO_TIMELINE), fields.get(format::VIDEO_TIMELINE), path, splices, typed.to.get(path).map(String::as_str)) {
+                    fields.insert(format::VIDEO_TIMELINE.to_owned(), plan);
+                    continue;
+                }
                 let Some(super::crdt::Typed { place, words, lost, .. }) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
                 lost.into_iter().try_for_each(|lost| folder.keep_beside(lost))?;
                 let (field, rest) = place.split_first().expect("a field");

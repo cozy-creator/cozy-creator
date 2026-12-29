@@ -17,7 +17,7 @@ import { lay, type Layout, timecode } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport, type Playback } from "./Player"
 import { Preview } from "./Preview"
-import { digestOf, initialPlan, rateOf, spanAt, splitAt, validPlan, type GenerationSpan, type SourceTake, type VideoPlan } from "./videoPlan"
+import { classifySavedPlan, digestOf, initialPlan, planAsV1View, rateOf, spanAt, splitAt, validPlanV1, type GenerationSpan, type SourceTake, type VideoPlan } from "./videoPlan"
 import "./VideoTimeline.css"
 
 const FIELD = "video_timeline"
@@ -45,14 +45,18 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
   }
   const saved = valueIn(view, FIELD)
   const take = activeTake(view)
-  if (saved != null && !validPlan(saved)) return { invalid: true as const }
+  const classified = classifySavedPlan(saved)
+  if (classified.kind === "invalid") return { invalid: true as const }
+  if (classified.kind === "readonly_v2") {
+    return { invalid: false as const, readonlyV2: true as const, direct: true as const, plan: classified.plan }
+  }
   const seconds =
     [valueIn(view, "duration_s"), valueIn(view, "duration")]
       .map(Number)
       .find((n) => n > 0 && Number.isFinite(n)) ?? 5
   const original = initialPlan(take, seconds)
   // The wire format permits any order. Never sort the project snapshot in place.
-  const plan = saved ? { ...saved, generate: [...saved.generate].sort((a, b) => a.start - b.start) } : original
+  const plan = classified.kind === "editable_v1" ? planAsV1View(classified.plan) : original
   const matchesSource = Boolean(take && plan.source && plan.source.sha256 === digestOf(take.file))
   const differsFromSource = Boolean(plays && take && plan.source && !matchesSource)
   const showingTake = Boolean(differsFromSource && !inspectSource)
@@ -65,7 +69,7 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
       plan.frames === original.frames,
   )
   const direct = showingTake || untrimmedSource
-  return { invalid: false as const, plan, direct, take, differsFromSource, showingTake }
+  return { invalid: false as const, readonlyV2: false as const, plan, direct, take, differsFromSource, showingTake }
 }
 
 function sources(store: CanvasStore, view: NodeRecord, shown?: SourceTake) {
@@ -122,6 +126,37 @@ export function VideoTimeline({
     return (
       <div className="tl canvas-control video-plan" role="alert">
         This timeline needs a newer editor. Its data is unchanged.
+      </div>
+    )
+  }
+  if (mode.readonlyV2) {
+    const fps = rateOf(mode.plan)
+    const duration = (mode.plan.frames / fps).toFixed(2)
+    const shotCount = mode.plan.shots.length
+    const clipCount = mode.plan.clips.length
+    const v2Count = mode.plan.clips.filter((c) => c.track === "V2").length
+    const audioCount = mode.plan.audio_tracks?.length ?? 0
+    const editSourceCount = mode.plan.edit_sources?.length ?? 0
+    return (
+      <div className="tl canvas-control video-plan" role="region" aria-label="Video timeline v2 summary">
+        <div className="tl-bar">
+          <span className="plan-status">
+            Multi-track v2 timeline (read-only preview) · {shotCount} {shotCount === 1 ? "shot" : "shots"} · {clipCount}{" "}
+            {clipCount === 1 ? "clip" : "clips"}
+            {v2Count > 0 ? ` (${v2Count} V2)` : ""}
+            {editSourceCount > 0 ? ` · ${editSourceCount} source` : ""}
+            {audioCount > 0 ? ` · ${audioCount} audio` : ""} · {duration} s ({mode.plan.frames} f @ {fps.toFixed(2).replace(/\.00$/, "")} fps)
+          </span>
+        </div>
+        {mode.plan.shots.length > 0 && (
+          <div className="plan-inputs">
+            {mode.plan.shots.map((shot) => (
+              <div key={shot.id} className="plan-status">
+                <strong>{shot.label?.trim() || shot.id}</strong> ({shot.frames} f): {shot.prompt.trim() || "No prompt"}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     )
   }
@@ -257,11 +292,16 @@ function Timeline({
   function write(next: VideoPlan | null, draft = false): boolean {
     const current = store.getById(view.id)
     if (!current || !store.active) return false
-    if (!deepEqualDraftValue(valueIn(current, FIELD), saved)) {
+    const latest = valueIn(current, FIELD)
+    if (classifySavedPlan(latest).kind === "readonly_v2") {
+      say("This timeline uses multi-track v2 format and cannot be overwritten by the legacy editor.")
+      return false
+    }
+    if (!deepEqualDraftValue(latest, saved)) {
       say("This timeline has changed. Review the latest version before editing.")
       return false
     }
-    if (next && !validPlan(next)) {
+    if (next && !validPlanV1(next)) {
       say("Choose a valid frame range without overlapping another edit.")
       return false
     }

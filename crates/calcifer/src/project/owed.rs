@@ -50,12 +50,18 @@ impl WalkFile {
         self.pending.0.insert(key.to_owned(), pending);
     }
 
+    /// One shot of video `pending.job` is noted as sent under `key`. The video itself stays asked for until it's put together.
+    pub(crate) fn sends_shot(&mut self, key: &str, pending: Pending) {
+        self.pending.0.insert(key.to_owned(), pending);
+    }
+
     /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it. False:
     /// nothing says what it was asked as, so it stays, and is its caller's to end (`Lock::fails`).
     #[must_use]
     pub(crate) fn owe_again(&mut self, key: &str) -> bool {
         let Some(sent) = self.pending.0.get(key) else { return true };
-        if sent.stopped {
+        // A shot's run: its video is still asked for, and asks for it again.
+        if sent.stopped || sent.version.of_shot.is_some() {
             self.pending.0.remove(key);
             return true;
         }

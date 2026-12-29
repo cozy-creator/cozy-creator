@@ -296,7 +296,7 @@ impl Checks {
                 }
                 if projected
                     .asset(name)
-                    .is_none_or(|held| held.on_record().all(folder::Version::is_failed))
+                    .is_none_or(|held| held.own_takes().all(folder::Version::is_failed))
                     && let Some(pin) =
                         old.and_then(|b| format::approved_file(b.get("approved"), lock))
                 {
@@ -367,7 +367,7 @@ impl Checks {
                     .or_default()
                     .push((key, Some(input)));
             }
-            if matches!(read.span, Some(graph::Span::Angle(_))) && actual == "video" {
+            if read.span.is_some_and(graph::Span::is_single_frame) && actual == "video" {
                 actual = "image";
             }
             if !actual.is_empty()

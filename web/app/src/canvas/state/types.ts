@@ -31,6 +31,7 @@ export interface GlimpseFrame {
 /** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
   readonly characterLook?: string
+  readonly videoShot?: string
   readonly videoSpan?: string
   readonly pickup?: Pickup
   readonly take?: string

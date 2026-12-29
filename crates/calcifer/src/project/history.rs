@@ -1049,6 +1049,7 @@ impl<'a> Now<'a> {
                 }
                 Change::Take { id, number, noun, before, after, .. } => {
                     let (now, number) = self.folder.reading_lock(|lock| took(lock, &name, id, *number)).unwrap_or((Took::Absent, *number));
+                    let number = super::folder::shown(number);
                     now.is(*way.ends(before, after).0) || stays(match now {
                         Took::Absent => format!("{name}'s {noun} {number} is gone. Clearing out unused files removed it, so it can't come back"),
                         Took::Listed => format!("{name}'s {noun} {number} is back already"),
@@ -1426,6 +1427,7 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         };
     }
     if let Some(Change::Take { name, number, noun, before, after, .. }) = changes.iter().find(|change| matches!(change, Change::Take { .. })) {
+        let number = super::folder::shown(*number);
         return match (before, after) {
             (_, Took::Discarded) | (_, Took::Absent) => format!("Discarded {noun} {number} of {name}"),
             (Took::Absent, _) => format!("Added {noun} {number} to {name}"),
@@ -1448,10 +1450,17 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
             None => format!("Approved {name}"),
         };
     }
+    if let [(name, only)] = fields.as_slice() && only.keys().all(|key| key == super::format::VIDEO_TIMELINE) {
+        return format!("Changed the timeline of {name}");
+    }
     if let Some((_, first)) = fields.first() {
         let said: Vec<&str> = first
             .keys()
-            .map(|k| if k.as_str() == "rewriter" { "prompt enhancer" } else { k.as_str() })
+            .map(|k| match k.as_str() {
+                "rewriter" => "prompt enhancer",
+                super::format::VIDEO_TIMELINE => "timeline",
+                other => other,
+            })
             .collect();
         let on: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
         return format!("Set {} on {}", listing(&said), listing(&on));
@@ -1562,6 +1571,7 @@ fn kept(method: &Method, path: &str) -> bool {
         ("POST", ["functions", _]) => true,
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
+        ("DELETE", ["assets", _, "films", _]) => true,
         ("PATCH", ["canvas"]) => true,
         ("POST", ["deleted", _]) => true,
         _ => false,
@@ -2014,7 +2024,7 @@ fn same_fields(a: &Boxed, b: &Boxed) -> bool {
 fn took(lock: &Lock, name: &str, id: &str, number: u32) -> (Took, u32) {
     let at = |versions: &[super::folder::Version]| versions.iter().find(|version| if id.is_empty() { version.number == number } else { version.id == id }).map(|version| version.number);
     let Some(held) = lock.asset(name) else { return (Took::Absent, number) };
-    match (at(&held.versions), at(&held.discarded)) {
+    match (at(&held.versions).or_else(|| at(&held.films)), at(&held.discarded)) {
         (Some(now), _) => (Took::Listed, now),
         (_, Some(now)) => (Took::Discarded, now),
         _ => (Took::Absent, number),
