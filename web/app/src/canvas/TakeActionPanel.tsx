@@ -49,7 +49,7 @@ function Panel({ name, number, action, x, y }: Acting) {
     .map((field) => (field.field in action.sets ? { ...field, default: action.sets[field.field] as ToolField["default"] } : field))
   const missing = tool.fields.find((field) => field.required && field.default == null && fields[field.field] == null)
   const close = () => store.acting.set(null)
-  useClosesInPlace(true, (element) => Boolean(own.current?.contains(element) || element.closest(".mention-menu, .choice-menu, .media-picker")), close)
+  useClosesInPlace(true, (element) => Boolean(own.current?.contains(element) || element.closest(".name-menu, .slot-picker-menu")), close)
   useLayoutEffect(() => {
     const box = own.current?.getBoundingClientRect()
     if (box) setAt({ left: Math.max(8, Math.min(x, window.innerWidth - box.width - 8)), top: Math.max(8, Math.min(y, window.innerHeight - box.height - 8)) })
