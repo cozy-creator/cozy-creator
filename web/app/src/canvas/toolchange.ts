@@ -1,5 +1,5 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
-import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
+import { addOnsOf, modelsOf, takenOff, wordOf } from "./checkpoints"
 import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
 import { angleOf, baseOf, framePointOf, isEditMention, mentionRoleOf } from "./ranges"
 import { madeHere, toolName } from "./shown"
@@ -387,14 +387,3 @@ export function wontGoOn(tool: Tool, asset: Asset, name: string): string | null 
   if (asset.kind === "text" && asset.tool && readsFrom(tool, "text", true)) return `${toolName(tool)} can't read what ${name}'s tool writes yet`
   return `${toolName(tool)} can't use ${KIND_WORDS[asset.kind] ?? asset.kind}, so it can't go on ${name}`
 }
-
-/** A tool carried: dropped on a box it goes on, or takes the place of the one there, and the box opens (`putTool`); on a box of another kind it reads,
- *  a new box beside it reads it. On open canvas it's a new box. Anywhere else nothing changes, and a note says why. */
-export const carryingTool = (tool: Tool): Carried => ({
-  canvas: true,
-  whyNot(name, view) {
-    if (!view?.asset) return `${toolName(tool)} can't go on ${name}`
-    return wontGoOn(tool, view.asset, name)
-  },
-  put: (store, name) => store.putTool(name, tool),
-})

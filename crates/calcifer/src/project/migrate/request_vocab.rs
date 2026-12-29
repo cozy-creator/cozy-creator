@@ -138,7 +138,7 @@ fn plain(tool: &str) -> &str {
 }
 
 /// The built-in model whose boxes' words lead to the function `tool` names.
-fn model_of(tool: &str) -> Option<&str> {
+pub(in crate::project) fn model_of(tool: &str) -> Option<&str> {
     let (package, function) = plain(tool).rsplit_once('/')?;
     api::workflow::Workflows::builtin(package)?.leads(function).then_some(package)
 }

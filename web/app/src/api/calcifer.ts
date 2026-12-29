@@ -192,7 +192,16 @@ omitted_references?: Array<string>,
 /**
  * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
  */
-shot?: string | null, };
+shot?: string | null,
+/**
+ * The box it makes a take of with another tool than that box's own: asked again there, with the same.
+ */
+with?: AskedWith | null, };
+
+/**
+ * A take asked with another tool than its box's own (`project::Runs::with`), as its run keeps it.
+ */
+export type AskedWith = { box_id: string, with: With, };
 
 /**
  * A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
@@ -4114,7 +4123,11 @@ unattended?: boolean,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean, };
+no_enhance?: boolean,
+/**
+ * Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
+ */
+with?: With | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -4378,6 +4391,10 @@ after?: string | null,
  * A Character's: the destination Look id (`"default"` or a named Look's id).
  */
 character_look?: string | null,
+/**
+ * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+ */
+with?: With | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
@@ -5112,6 +5129,10 @@ character_look?: string | null,
  */
 face?: MainFile | null,
 /**
+ * The tool it was asked with in place of its box's own (`Runs.with`), for this take alone.
+ */
+with?: string | null,
+/**
  * What its run said of it, a line each.
  */
 said?: Array<string>,
@@ -5203,6 +5224,11 @@ video: ToMake,
  * Of one shot alone, by its id.
  */
 shots: { [key in string]: ToMake }, };
+
+/**
+ * What one take of a box is made with in place of the box's own tool and fields (cl-1912).
+ */
+export type With = { tool: string, fields: Record<string, unknown>, };
 
 /**
  * What a call of a chat's would do once its person agrees (`Function::asks`).

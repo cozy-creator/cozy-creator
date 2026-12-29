@@ -979,6 +979,7 @@ impl TimelineV1 {
             {
                 let mut prev_part_id: Option<(String, u32, u32)> = None;
                 let mut part_num = 1usize;
+                let first = shots.len();
                 for (idx, part) in parts.iter().enumerate() {
                     let seg_prompt = if part.prompt.trim().is_empty() {
                         &span.prompt
@@ -1074,6 +1075,11 @@ impl TimelineV1 {
                             prev_gen = chain;
                         }
                     }
+                }
+                // What was typed before it was divided: the first shot's name, which a person sees and no render sends.
+                let typed = span.prompt.trim();
+                if !typed.is_empty() && !shots[first..].iter().any(|shot| shot.prompt.contains(typed)) {
+                    shots[first].label = Some(typed.to_owned());
                 }
                 continue;
             }

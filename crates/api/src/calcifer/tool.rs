@@ -2057,9 +2057,10 @@ mod tests {
         assert!(crate::builtins::tool_of("seedvr2").is_none(), "it only works on something finished");
         let h3 = crate::builtins::tool_of("minimax-h3").unwrap();
         let has = |field: &str| h3.fields.iter().any(|held| held.field == field);
-        assert_eq!((h3.function.as_str(), h3.makes.as_str(), h3.name.as_str()), ("", "video", "shot"));
+        assert_eq!((h3.function.as_str(), h3.makes.as_str(), h3.name.as_str()), ("", "video", "shot_1"));
         assert!(has("first_frame") && has("edit") && !has("plate") && !has("video"), "what a new video or an edit asks for, but no file that a word is for");
-        assert!(h3.models.iter().any(|slot| slot.slot == "turbo_lora") && h3.models.iter().filter(|slot| slot.slot == "base_model").count() == 1);
+        let slot = |name: &str| h3.models.iter().filter(|held| crate::model_ref::slot_leaf(&held.slot) == name).map(|held| held.default.clone()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!((slot("base_model").len(), slot("motion_transfer").len()), (1, 1), "one base model for all of them, and an edit's own LoRA beside it");
         assert!(
             crate::builtins::find("qwen4")
                 .unwrap()
@@ -2090,7 +2091,7 @@ mod tests {
         });
         let iface = Interface::parse(&doc).expect("valid interface");
         let tools = tools_of("acme/order-test", "1.0.0", &iface, "Order Test");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/order-test/render", "acme/order-test"]);
         assert_eq!(tools[0].router_priority, 0);
         let te = tools[0].models.iter().find(|m| m.slot == "text_encoder").unwrap();
         let dit = tools[0].models.iter().find(|m| m.slot == "model").unwrap();

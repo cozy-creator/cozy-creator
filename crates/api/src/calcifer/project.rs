@@ -414,6 +414,9 @@ pub struct TakeNow {
     /// A Character's: the destination Look id (`"default"` or a named Look's id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
     /// Queued, and none of the machines it may go to can run it, or what it waits for: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -1106,6 +1109,9 @@ pub struct VersionPrefix {
     /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<MainFile>,
+    /// The tool it was asked with in place of its box's own (`Runs.with`), for this take alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
     /// What its run said of it, a line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
@@ -1856,6 +1862,19 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+    /// Made with this tool and these fields in place of all the box's own, which stay as they are: one box's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
+}
+
+/// What one take of a box is made with in place of the box's own tool and fields (cl-1912).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct With {
+    pub tool: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    pub fields: Map<String, Value>,
 }
 
 impl Runs {
@@ -1876,6 +1895,9 @@ fn one() -> u32 {
 pub struct FitAsk {
     #[serde(default)]
     pub names: Vec<String>,
+    /// As a render asked with it (`Runs.with`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
 }
 
 /// How this computer would do what a render asks: each tool it would do poorly. Empty: well enough, or nothing says otherwise.

@@ -9,11 +9,12 @@ export function RunsLine({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   useSignal(store.tools)
   const refused = view.asset?.runs?.refused
+  const elsewhere = store.runsElsewhere(name)
   const taken = store.wordsTakenFor(name)
-  if (!refused && !taken) return null
+  if (!refused && !elsewhere && !taken) return null
   return (
     <div className="status runs-line canvas-control" role="group" aria-label="What this renders">
-      {refused ? <p role="alert">{refused}</p> : taken?.by ? <p>{taken.keyword} runs with {taken.by}.</p> : (
+      {refused ? <p role="alert">{refused}</p> : elsewhere ? <p>{elsewhere.keyword} runs with {elsewhere.by}.</p> : (
         <>
           <p>Makes a new video, with {listed(taken!.clips.map((clip) => `<${clip}>`))} as {taken!.clips.length > 1 ? "references" : "a reference"}.</p>
           {taken!.change && (
