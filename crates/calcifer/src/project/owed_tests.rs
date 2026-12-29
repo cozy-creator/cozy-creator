@@ -76,6 +76,41 @@ fn a_render_thats_held_says_when_its_machines_cant_be_read() {
     });
 }
 
+/// A lock cancels a render that waits: it ends in the walk first, and then in the walk that's saved. The walk goes on in between, and doesn't
+/// take it for one whose words were lost. The rental that was ordered for it, which its Hub hasn't answered yet, buys nothing more (cl-1894).
+#[test]
+fn a_render_that_a_lock_canceled_isnt_called_lost() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, ask) = boat_waits(root.path()).await;
+        let agreed = api::calcifer::Agreed { usd_micros_per_hour: 5_000_000 };
+        project.folder.update_walk(|walk| {
+            let ask = &mut walk.walk.asks[0];
+            ask.order = Some(crate::rentals::RenderOrder { sku: "rtx-5090".into(), gpus: None, agreed });
+            ask.target.on = vec![api::calcifer::On::New("rtx-5090".into())];
+        }).unwrap();
+        let key = super::order_key(&project.id, &ask.id);
+        let body = json!({"request": {"sku": "rtx-5090"}, "quote": {"price_usd_micros_per_hour": 1, "container_disk_gb": 80, "expected_price": {}}});
+        api.calcifer.store().begin_ask(&crate::store::Ask {
+            key: key.clone(), kind: crate::store::AskKind::Rent, hub: api.machines.hubs.default_origin(), digest: "order".into(), body: body.to_string().into(),
+            machine: Some("rent-abc".into()), run: None, state: crate::store::AskState::Pending, reason: None,
+        }).unwrap();
+        let unsaved = api.calcifer.unsaved.lock().await;
+        let (locks, locked) = (api.clone(), project.clone());
+        // As `vault::end_work` calls it.
+        let canceled = tokio::task::spawn_blocking(move || super::cancelled(&locks, &locked, &[super::format::ALL.to_owned()], &[], &|name| format!("{name}: the project was locked")).map(drop).map_err(|refused| refused.0));
+        soon(async { while !project.walker.lock().unwrap().graph.open_jobs().is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
+        // It may have gone on by itself already.
+        project.asked.notify_one();
+        soon(async { while !walk(&project).walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        drop(unsaved);
+        canceled.await.unwrap().unwrap();
+        let order: serde_json::Value = serde_json::from_slice(&api.calcifer.store().ask(&key).unwrap().unwrap().body).unwrap();
+        assert_eq!((owes(&project), why(&project, "Boat"), order["stopped"].as_bool()), (vec![], None, Some(true)));
+        api.down().await.unwrap();
+    });
+}
+
 /// It's noted as sent, and no run of it was recorded: it's sent again, under the same key.
 #[test]
 fn a_render_noted_as_sent_without_a_run_is_owed_again() {
@@ -83,8 +118,11 @@ fn a_render_noted_as_sent_without_a_run_is_owed_again() {
         let root = tempfile::tempdir().unwrap();
         let (api, project, ask) = boat_waits(root.path()).await;
         let key = ask.takes[0].key.clone();
-        project.folder.update_walk(|walk| walk.sends(&key, sent(&ask))).unwrap();
-        assert!(owes(&project).is_empty());
+        // Looked at in the same write: the walk may owe it again by itself right after.
+        project.folder.update_walk(|walk| {
+            walk.sends(&key, sent(&ask));
+            assert!(walk.walk.asks.iter().all(|ask| ask.takes.is_empty()));
+        }).unwrap();
         project.asked.notify_one();
         soon(async { while owes(&project) != [key.clone()] { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
         free(&api, 60);

@@ -80,6 +80,8 @@ pub(crate) struct Spec {
     pub attention_kernel: String,
     /// Dev-only: the Runtime's attention capture spec; its run, and every child, always runs.
     pub attention_capture: String,
+    /// `RunSpec::downloads`; a child has its root's.
+    pub downloads: api::machine::Allowed,
     /// Project authority scope for isolating cross-request KV prefix caches across projects.
     pub project_scope: Option<String>,
     pub gpus: u32,
@@ -108,6 +110,12 @@ pub(crate) struct Spec {
     /// The spec as sent less its access, kept in the journal while it prepares so a restart
     /// prepares it again; empty for a child run.
     pub journaled: Vec<u8>,
+}
+
+/// Why `Service::room_for` lets a run's models not come.
+fn roomless(why: String) -> Refused {
+    let (code, said) = crate::access::code_of(&why);
+    refused(code, said)
 }
 
 /// What `Runs::draft` makes of a run sent.
@@ -1218,6 +1226,7 @@ impl Runs {
             },
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
+            downloads: spec.downloads.clone(),
             project_scope: spec.project_scope.clone(),
             gpus: if spec.parent.is_empty() { 0 } else { spec.gpus },
             lane: spec.lane.clone(),
@@ -1561,7 +1570,7 @@ impl Runs {
             if let Some(name) = destination.strip_prefix("local/") {
                 // A local alias (`cozy model install … local/name`): the model, held by name.
                 // Ask `room_for` for what's linked before copying it in, as a download does.
-                let room = |linked: u64| self.service.room_for(id, linked, 0);
+                let room = |linked: &[ObjectRef]| self.service.room_for(id, crate::reclaim::Coming::of(publisher.store(), linked));
                 crate::storage::set_local_with_room(publisher.store(), name, &header, &files, &spec.lane, Some(&room))
                     .map_err(|e| match e.kind() {
                         io::ErrorKind::StorageFull => refused("machine_disk_full", e.to_string().trim_start_matches("machine_disk_full: ")),
@@ -1772,7 +1781,7 @@ impl Runs {
             // 'downloading weights... installing...' but those are just phases it's skipping").
             let engine = &self.service.engine;
             let waits: std::sync::Mutex<std::collections::BTreeMap<String, crate::activity::Waiting>> = std::sync::Mutex::default();
-            let room = |absent, cut| self.service.room_for(id, absent, cut);
+            let room = |coming| self.service.room_for(id, coming);
             let warn = |warning: &str| {
                 if let Err(error) = engine.append_warning(id, warning) {
                     crate::private_io::warning(engine, id, format_args!("{warning} ({error})"));
@@ -2128,7 +2137,7 @@ impl Runs {
                     false => call_order(&record),
                 });
                 let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), order);
-                let room = |missing, cut| self.service.room_for(id, missing, cut);
+                let room = |coming| self.service.room_for(id, coming);
                 // What came before its install comes on until its executor asks; else its extras come now, behind every run's
                 // needs, while they fit on the disk beside them (Paul, 11-12: never waited on).
                 let before = early.take();
@@ -2237,10 +2246,7 @@ impl Runs {
             };
             let mut moved = tensorfs::fetch::Landed::default();
             if !reads.needed.is_empty() || !reads.extras.is_empty() {
-                let fits = |absent: u64, cut: u64| match absent.saturating_sub(cut) > crate::reclaim::for_models(self.publisher.store())?.free() {
-                    true => Err(refused("machine_disk_full", crate::reclaim::no_room(self.publisher.store(), absent))),
-                    false => Ok(()),
-                };
+                let fits = |coming: crate::reclaim::Coming| self.fits(id, &coming);
                 let (sure, guess) = (|rank| self.order(id, &spec, rank), |rank| self.order_guess(id, rank));
                 // A caller's guess (cl-1104): what nothing of was here is its own to bring, the first to go on a short disk, and
                 // its download ends for a run's need that has to make room.
@@ -2407,7 +2413,7 @@ impl Runs {
     /// all in the download line.
     #[allow(clippy::too_many_arguments)]
     fn download(&self, hub: Option<hub::Source>, reads: &crate::access::Needs, order: (&dyn Fn(u32) -> u64, &dyn Fn(u32) -> u64),
-        room: impl FnOnce(u64, u64) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
+        room: impl FnOnce(crate::reclaim::Coming) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub, u64::MAX);
         let (engine, caller) = (&self.service.engine, self.service.engine.run_name(id));
         crate::ahead::lines(caller.sent_as(), &fetch, reads);
@@ -2419,8 +2425,7 @@ impl Runs {
         if lined.account.needs > 0 && crate::ahead::only_held(self.publisher.store(), caller.sent_as()) {
             return Err(refused(crate::ahead::COMES_WITH_RENDER, crate::ahead::COMES_WITH_RENDER_SAID));
         }
-        let (under_way, cut) = fetch.set_aside(&lined);
-        room(lined.account.needs.saturating_sub(under_way), cut)?;
+        room(fetch.coming(&lined))?;
         for note in &lined.held_back {
             if let Err(error) = self.service.engine.append_warning(id, note) {
                 crate::private_io::warning(&self.service.engine, id, format_args!("{note} ({error})"));
@@ -2510,6 +2515,16 @@ impl Runs {
         }
     }
 
+    /// Whether `coming`, which run `id` fetches ahead of any need, may come and fits as the disk is: it makes no room.
+    fn fits(&self, id: &str, coming: &crate::reclaim::Coming) -> Result<(), Refused> {
+        let store = self.publisher.store();
+        crate::reclaim::agreed(store, &self.service.engine, id, coming).map_err(roomless)?;
+        match coming.bytes() - coming.cut > crate::reclaim::for_models(store)?.free() {
+            true => Err(refused("machine_disk_full", crate::reclaim::no_room(store, coming.bytes()))),
+            false => Ok(()),
+        }
+    }
+
     /// `reads` in the machine's download line under `fetch` at run `id`'s place, nothing gated on them yet: what of its needs
     /// isn't here gets room as any run's need does (a fetch ahead's only where it fits); its extras come while they fit beside
     /// what comes first. `listed`: the machine lists the needed ones as run `id`'s download, as it will wait on them; not a
@@ -2535,12 +2550,10 @@ impl Runs {
         };
         let lined = fetch.lined_sized(reads, &sure, &|rank| self.order_guess(id, rank), free)?;
         // What another download under way has taken its room for already isn't asked again (cl-1256).
-        let (under_way, cut) = fetch.set_aside(&lined);
-        let needed = lined.account.needs.saturating_sub(under_way);
+        let coming = fetch.coming(&lined);
         match ahead {
-            false => self.service.room_for(id, needed, cut).map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")))?,
-            true if needed.saturating_sub(cut) > free => return Err(refused("machine_disk_full", crate::reclaim::no_room(self.publisher.store(), needed))),
-            true => {}
+            false => self.service.room_for(id, coming).map_err(roomless)?,
+            true => self.fits(id, &coming)?,
         }
         for note in &lined.held_back {
             crate::private_io::warning(&self.service.engine, id, format_args!("{note}"));
@@ -2728,8 +2741,7 @@ impl Runs {
                 // `downloaded` is all the function may read on this disk once its warm run ends, its on-demand models'
                 // too, so its first call waits on no download (cl-790). Room is made for it as for a run.
                 if let (Level::Downloaded, Some(plan)) = (item.level, &plan) {
-                    let room = |absent, cut| self.service.room_for(id, absent, cut)
-                        .map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")));
+                    let room = |coming| self.service.room_for(id, coming).map_err(roomless);
                     let reads = crate::access::Needs { needed: plan.read(), ..Default::default() };
                     let (sure, guess) = (|rank| self.order(id, spec, rank), |rank| self.order_guess(id, rank));
                     self.download(hub.clone(), &reads, (&sure, &guess), room, stoppable, id, &|| ())?;
@@ -3080,6 +3092,7 @@ impl Runs {
             input: spec.input.clone(),
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
+            downloads: spec.downloads.clone(),
             project_scope: spec.project_scope.clone(),
             gpus: spec.gpus,
             lane: spec.lane.clone(),
@@ -3229,6 +3242,7 @@ impl Runs {
                 .as_ref()
                 .map(|c| c.attention_capture.clone())
                 .unwrap_or_default(),
+            downloads: Default::default(),
             project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
             gpus: context.as_ref().map_or(0, |c| c.gpus),
             lane: String::new(),
@@ -3552,6 +3566,7 @@ impl Runs {
             },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
+            downloads: Default::default(),
             project_scope: context.project_scope,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
@@ -3818,6 +3833,7 @@ impl Runs {
                 }
             }
         }
+        crate::reclaim::agreed(store, engine, id, &crate::reclaim::Coming::of(store, &machine.to_come(absent.clone()).map_err(crate::access::failed)?)).map_err(roomless)?;
         crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {}", crate::reclaim::size(bytes)));
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
@@ -4182,7 +4198,7 @@ mod model_need_tests {
         Spec {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), project_scope: None, gpus: 0, lane: String::new(),
+            attention_capture: String::new(), downloads: Default::default(), project_scope: None, gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
             owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
         }
@@ -4652,7 +4668,12 @@ mod model_need_tests {
         assert_eq!((lined.account.extras, lined.held_back.len()), (0, 0));
         drop(fetch);
 
-        // Asked for, both come.
+        // While a person is asked first, neither does a render that waits, until it's sent.
+        listed(crate::ahead::UPCOMING, &[("waits", &with_lora)]);
+        assert_eq!((stands("cozy:upcoming:waits"), weights()), (waits(), [false; 2]));
+
+        // Within a budget both come once they're asked for.
+        store.set_budget(Some(1 << 60));
         listed(crate::ahead::UPCOMING, &[("asked", &with_lora)]);
         assert_eq!((stands("cozy:upcoming:asked").0.as_str(), weights()), ("succeeded", [true; 2]));
         assert_eq!(stands("cozy:prepare:plain"), ("evicted".to_owned(), String::new(), None), "its caller sends it again");
@@ -5263,6 +5284,37 @@ mod model_need_tests {
         // Without a word of the kind, that of `vfx_edit`.
         let refused = prepared(&runs, "edit", json!({"seed": 1}), &shared).unwrap_err().message;
         assert!(refused.contains("vfx_edit"), "{refused}");
+    }
+
+    /// The strength of an edit's own LoRA reaches the plan, and with it the executor and the memo: no run gets what another strength made.
+    #[test]
+    fn a_lora_in_a_slot_of_its_own_runs_at_the_strength_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let shared = ["base_model", "text_encoder", "turbo_lora"].map(|slot| local_choice(slot, if slot == "base_model" { "base" } else { "other" }, &[]));
+        // What's chosen for the other kinds of edit, a strength included, has no part in this one.
+        let beside = |strength: Option<&str>, others: &str| {
+            let slot = |slot: &str, strength: Option<&str>| stored::ModelChoice { strength: strength.map(Into::into), ..local_choice(slot, "other", &[]) };
+            let others = ["character_swap", "head_swap", "style_transfer", "motion_transfer"].map(|kind| slot(kind, Some(others)));
+            [&shared[..], &others, &[slot("vfx_edit", strength)]].concat()
+        };
+        let ask = |strength: Option<&str>| prepared(&runs, "edit", json!({"edit": "vfx_edit"}), &beside(strength, "0.3"));
+        let plans = || runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap().len();
+        let mut memos = BTreeSet::new();
+        for (asked, strength) in [(None, None), (Some("0.7"), Some(0.7)), (Some("0"), Some(0.0))] {
+            let plan = ask(asked).unwrap().0;
+            assert_eq!(plan.sources.iter().map(|source| (source.parameter.as_str(), source.strength)).collect::<Vec<_>>(), [("vfx_edit", strength)]);
+            let memo = call_memo::models(Some(&plan), &[]).to_string();
+            let made = plans();
+            prepare(&runs, asked_of("edit", json!({"edit": "vfx_edit"}), &beside(asked, "0.9"), (true, ""))).unwrap();
+            assert_eq!(plans(), made, "another kind's strength makes no other plan");
+            assert_eq!(memo.contains("strength"), strength.is_some(), "one that says nothing keeps its memo");
+            memos.insert(memo);
+        }
+        assert_eq!(memos.len(), 3);
+        for wrong in ["1e39", "1e-50", "strong"] {
+            assert!(ask(Some(wrong)).unwrap_err().message.contains(wrong));
+        }
     }
 
     #[test]

@@ -237,6 +237,46 @@ mod pagination_tests {
         }
     }
 
+    /// A slot's own LoRA is filled in as those on a model are; what was given stays, and a model that is no LoRA gets none.
+    #[test]
+    fn every_lora_without_a_strength_is_found() {
+        let lora = |strength: &str| ::api::machine::Adapter { model: "author/look".into(), strength: strength.into(), ..Default::default() };
+        let slot = |strength: Option<&str>, adapters| ::api::machine::ModelChoice { model: "author/own".into(), strength: strength.map(Into::into), adapters, ..Default::default() };
+        for (mut choice, found) in [
+            (slot(Some(""), vec![]), vec!["author/own"]),
+            (slot(Some("0"), vec![]), vec![]),
+            (slot(None, vec![lora(""), lora("0.5")]), vec!["author/look"]),
+        ] {
+            assert_eq!(without_strength(&mut choice).map(|(_, model, _)| model.to_owned()).collect::<Vec<_>>(), found);
+        }
+    }
+
+    /// A slot's own LoRA takes what the Hub last said of it. One that's here and of which nothing is known runs at 1, says so, and its card
+    /// isn't asked for; a slot left at its default has no strength to fill in, and is said nothing of.
+    #[tokio::test]
+    async fn a_slots_own_lora_takes_its_known_strength_and_asks_for_none() {
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        hub.set_nonblocking(true).unwrap();
+        let origin = Origin::parse(&format!("http://{}", hub.local_addr().unwrap())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let config = ::api::config::Config { hub_url: origin.clone(), ..Default::default() };
+        let machines = crate::machines::Machines::start_with_resume(crate::Calcifer::open(&home.calcifer()).unwrap(), home, dir.path(), &config, false);
+        let card: types::ModelCard = serde_json::from_value(serde_json::json!({
+            "model": {"org": "author", "name": "known", "role": "lora", "strength": 0.6}, "releases": [], "checkpoints": []
+        })).unwrap();
+        machines.hubs.model_tags.record_card(origin.as_str(), &card);
+        let held = ::api::machine::Model { model: "author/held".into(), ..Default::default() };
+        machines.record_test_frame("local", ::api::machine::StatusFrame { models: vec![held], ..Default::default() });
+        let slot = |model: &str, strength: Option<&str>| ::api::machine::ModelChoice { model: model.into(), strength: strength.map(Into::into), ..Default::default() };
+        let mut models = vec![slot("author/known", Some("")), slot("author/held", Some("")), slot("author/known", Some("0")), slot("author/held", None)];
+        let warnings = recommended(&machines, origin.as_str(), &mut [&mut models]).await;
+        assert_eq!(models.iter().map(|slot| slot.strength.as_deref()).collect::<Vec<_>>(), [Some("0.6"), Some("1"), Some("0"), None]);
+        assert!(matches!(&warnings[..], [one] if one.message.starts_with("author/held: ")), "{:?}", warnings.iter().map(|one| &one.message).collect::<Vec<_>>());
+        assert!(hub.accept().is_err(), "nobody is asked");
+    }
+
     fn rows(names: &[&str]) -> Vec<FoundModel> {
         names.iter().map(|name| FoundModel { model: (*name).into(), ..Default::default() }).collect()
     }
@@ -599,16 +639,27 @@ const RECOMMENDED_CONCURRENCY: usize = 8;
 /// How long each of them is waited for.
 const RECOMMENDED_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The LoRAs of a choice that were given without a strength, the slot's own model among them where that is one: source, model, and the
+/// strength to fill in.
+fn without_strength(choice: &mut ::api::machine::ModelChoice) -> impl Iterator<Item = (&str, &str, &mut String)> {
+    let ::api::machine::ModelChoice { source, model, strength, adapters, .. } = choice;
+    let (source, model): (&str, &str) = (source, model);
+    let own = strength.iter_mut().map(move |strength| (source, model, strength));
+    let on_it = adapters.iter_mut().filter(|a| a.retired_scale.is_none()).map(|a| (a.source.as_str(), a.model.as_str(), &mut a.strength));
+    own.chain(on_it).filter(|(.., strength)| strength.is_empty())
+}
+
 /// Each LoRA in `models` given without a strength, at its recommended one, else 1: the one default for `cozy run --lora <ref>`, a box's
 /// LoRAs and a warm set. It's what the Hub last said of it (`ModelTags`). Only for one it said nothing of, and that isn't on this computer,
 /// is its card asked for. A source or local alias takes 1; so does one whose strength isn't known, with a warning (cl-1401).
 pub(crate) async fn recommended(machines: &Arc<crate::machines::Machines>, hub: &str, models: &mut [&mut [::api::machine::ModelChoice]]) -> Vec<::api::calcifer::Warning> {
     let hubs = &machines.hubs;
     let hub = if hub.trim().is_empty() { hubs.default_origin() } else { hub.trim().to_owned() };
-    let mut open: Vec<&mut ::api::machine::Adapter> = models.iter_mut().flat_map(|models| models.iter_mut()).flat_map(|choice| choice.adapters.iter_mut())
-        .filter(|adapter| adapter.strength.is_empty() && adapter.retired_scale.is_none()).collect();
-    let named = |adapter: &::api::machine::Adapter| (adapter.source.is_empty() && !adapter.model.starts_with("local/") && adapter.model.split('/').count() == 2).then(|| adapter.model.clone());
-    let unknown: BTreeSet<String> = open.iter().filter_map(|adapter| named(adapter)).filter(|model| hubs.model_tags.strength_for(&hub, model).is_none()).collect();
+    // Each with the Hub model whose card says it, if it's one.
+    let named = |source: &str, model: &str| (source.is_empty() && !model.starts_with("local/") && model.split('/').count() == 2).then(|| model.to_owned());
+    let open: Vec<(Option<String>, &mut String)> = models.iter_mut().flat_map(|models| models.iter_mut()).flat_map(without_strength)
+        .map(|(source, model, strength)| (named(source, model), strength)).collect();
+    let unknown: BTreeSet<String> = open.iter().filter_map(|(model, _)| model.clone()).filter(|model| hubs.model_tags.strength_for(&hub, model).is_none()).collect();
     let here = if unknown.is_empty() { vec![] } else { machines.models_here().await };
     let read = stream::iter(unknown).map(|model| {
         let (hub, held) = (&hub, here.iter().any(|held| held.model == model));
@@ -630,12 +681,12 @@ pub(crate) async fn recommended(machines: &Arc<crate::machines::Machines>, hub: 
         }
     });
     let read: BTreeMap<String, Result<Option<f64>, String>> = read.buffer_unordered(RECOMMENDED_CONCURRENCY).collect().await;
-    for adapter in &mut open {
-        let strength = named(adapter).and_then(|model| match read.get(&model) {
+    for (model, unset) in open {
+        let strength = model.and_then(|model| match read.get(&model) {
             Some(read) => read.clone().ok(),
             None => hubs.model_tags.strength_for(&hub, &model),
         });
-        adapter.strength = strength.flatten().and_then(|strength| refs::strength(&strength.to_string()).ok()).unwrap_or_else(|| "1".to_owned());
+        *unset = strength.flatten().and_then(|strength| refs::strength(&strength.to_string()).ok()).unwrap_or_else(|| "1".to_owned());
     }
     let unread = read.into_iter().filter_map(|(model, read)| Some((model, read.err()?)));
     unread.map(|(model, why)| ::api::calcifer::Warning {

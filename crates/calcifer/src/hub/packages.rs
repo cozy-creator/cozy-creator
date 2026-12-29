@@ -258,6 +258,7 @@ fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Opti
         spec: v1::RunSpec {
             kind: v1::RunKind::Warm,
             source: Some(Source::Release(release)),
+            downloads: v1::Allowed::any(),
             ..Default::default()
         },
         inputs,

@@ -45,13 +45,14 @@ fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String,
     let mut read = statement.query([held])?;
     while let Some(row) = read.next()? {
         let id: String = row.get(1)?;
-        let (tool, fields) = match serde_json::from_str(&row.get::<_, String>(5)?) {
+        let (tool, mut fields): (Option<String>, serde_json::Map<String, serde_json::Value>) = match serde_json::from_str(&row.get::<_, String>(5)?) {
             Ok(record) => record,
             Err(error) => {
                 tracing::warn!(draft = %id, "a box's draft can't be read, so it isn't shown: {}", super::unparsed(&error));
                 continue;
             }
         };
+        super::video_timeline::upgrade_fields_map(&mut fields);
         let draft = Draft { id, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, tool, fields };
         found.entry(row.get(0)?).or_default().push(draft);
     }

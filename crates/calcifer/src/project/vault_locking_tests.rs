@@ -405,6 +405,34 @@ async fn unlock_preempts_lock_lapsed_without_waiting_for_lock_force() {
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
 }
 
+/// What Cozy itself has open for a moment as the view is to be unmounted, its database read by a page, say, is never taken for another program's:
+/// neither while it's open nor as it closes. The lock goes on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_goes_on_past_what_cozy_reads_for_a_moment() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    for n in 0..10u64 {
+        let vault = open_test_vault(&api, temp.path(), &format!("read-{n}"), "secret-passphrase-read");
+        let (database, busy) = (vault.mount.view.join(db::DB), vault.mount.busy_unmount.clone());
+        busy.store(true, Ordering::Release);
+        let reads = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(1_200);
+            while Instant::now() < until {
+                let open = fs::File::open(&database).unwrap();
+                std::thread::sleep(Duration::from_millis(7 + 3 * n));
+                drop(open);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            busy.store(false, Ordering::Release);
+        });
+        let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+        reads.join().unwrap();
+        assert_eq!(changed.unwrap_or_else(|refused| panic!("try {n}: {}", refused.message)).vault.state, "locked");
+    }
+}
+
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -474,7 +502,7 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
 /// A machine called `name`, which takes a run and says nothing more of it; and what it's told.
 pub(in crate::project) async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
     use api::calcifer::{MachineKind, MachineState};
-    if name == "local" { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
+    if name == "local" && !api.machines.local_runs() { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
     let address = format!("in-process://{name}");
     let machine = crate::compute_machine::tests::FakeMachine::serving(&address);
     let told = machine.told.clone();

@@ -319,6 +319,7 @@ impl InProcessHost {
                 grant,
                 visible_devices,
                 gpu_memory_limit,
+                models_budget,
                 mode,
                 display_pace,
                 logs,
@@ -381,7 +382,7 @@ impl InProcessHost {
                 .map(|stuck| format!("the engine before this one ({})", stuck.line()));
             let (owner_lock, store_writer, store) =
                 crate::serve::own(&engine, &layout.store, false, holder.as_deref())?;
-            crate::reclaim::share(&store);
+            crate::reclaim::share(&store, models_budget);
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
@@ -1309,6 +1310,11 @@ impl InProcessMachine {
     /// `waited_for` says what the renders waiting for this machine read, whenever an old model may go for another (`reclaim::share`).
     pub fn keeps(&self, waited_for: Arc<dyn Fn() -> Vec<String> + Send + Sync>) {
         *crate::reclaim::WAITED_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waited_for);
+    }
+
+    /// Its models may take `most` in all from now on (`machine.models_budget`).
+    pub fn models_budget(&self, most: Option<u64>) {
+        if let Ok(live) = self.live() { live.runs.service.models_budget(most); }
     }
 
     /// Notifies the local machine that project `project`'s folder is gone.
@@ -2918,6 +2924,8 @@ mod tests {
         config.machine.root = Some(dir.join("machine-root"));
         config.machine.store = Some(dir.join("tensorfs-store"));
         config.machine.visible_devices = Some(String::new());
+        // Nobody is there to say how much of this computer models may take.
+        config.machine.models_budget = Some(500_000_000_000);
         LocalBootOptions {
             home,
             config,

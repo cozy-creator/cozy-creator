@@ -105,15 +105,28 @@ pub(crate) struct Mention<'a> {
     pub span: Option<Span>,
 }
 
-/// What a mention names of a video, after its `:`.
+/// What a mention names of a video or timeline shot, after its `:`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Span {
-    /// Frames `in` to `out` (not counting it), or to its end: `:48-120`, `:48-`.
+    /// Frames `in` to `out` (not counting it), or to its end: `:48-120`, `:48-` -> `"video"`.
     Frames(u32, Option<u32>),
-    /// An orbit's frame at this angle, as a picture: `:120deg`.
+    /// Single 0-based frame index: `:0`, `:172` -> `"image"`.
+    Frame(u32),
+    /// Single frame at timestamp in seconds: `:7.2s`, `:0s`, `:12.5s` -> `"image"`.
+    Second(f64),
+    /// Final visible frame of a video or shot: `:last` -> `"image"`.
+    LastFrame,
+    /// An orbit's frame at this angle, as a picture: `:120deg` -> `"image"`.
     Angle(f64),
-    /// An orbit's turn from one angle to another, as a clip: `:90deg-180deg`.
+    /// An orbit's turn from one angle to another, as a clip: `:90deg-180deg` -> `"video"`.
     Turn(f64, f64),
+}
+
+impl Span {
+    /// Whether this span selects a single still image frame rather than a video clip.
+    pub(crate) fn is_single_frame(self) -> bool {
+        matches!(self, Self::Frame(_) | Self::Second(_) | Self::LastFrame | Self::Angle(_))
+    }
 }
 
 impl Mention<'_> {
@@ -129,6 +142,9 @@ impl Mention<'_> {
         match self.span {
             None => {}
             Some(Span::Frames(from, to)) => out.push_str(&format!(":{from}-{}", to.map_or_else(String::new, |to| to.to_string()))),
+            Some(Span::Frame(at)) => out.push_str(&format!(":{at}")),
+            Some(Span::Second(sec)) => out.push_str(&format!(":{sec}s")),
+            Some(Span::LastFrame) => out.push_str(":last"),
             Some(Span::Angle(at)) => out.push_str(&format!(":{at}deg")),
             Some(Span::Turn(from, to)) => out.push_str(&format!(":{from}deg-{to}deg")),
         }
@@ -159,7 +175,16 @@ impl Mention<'_> {
     }
 }
 
-/// Strips a leading role/slot prefix (`edit:` or `<slot-name>:`) when present, keeping `<clip:48-120>` and `<orbit:90deg>` spans unambiguous.
+fn is_known_media_slot(head: &str) -> bool {
+    matches!(
+        slot_field_key(head).as_str(),
+        "first_frame" | "last_frame" | "plate" | "mask" | "face"
+    )
+}
+
+/// Strips a leading role/slot prefix (`edit:` or `<slot-name>:`) when present, keeping `<clip:48-120>`,
+/// `<Video1:7.2s>`, `<seg1:172>`, `<seg1:last>`, and `<orbit:90deg>` spans unambiguous while preserving
+/// known media slot prefixes targeting a box literally named `last` (`<first-frame:last>`).
 pub(crate) fn strip_role(inner: &str) -> (MentionRole<'_>, &str) {
     let Some((head, tail)) = inner.split_once(':') else {
         return (MentionRole::Reference, inner);
@@ -169,6 +194,9 @@ pub(crate) fn strip_role(inner: &str) -> (MentionRole<'_>, &str) {
     }
     if is_role_prefix(head) && !tail.starts_with("//") {
         if !tail.contains(':') && span_of(tail).is_some() {
+            if tail.eq_ignore_ascii_case("last") && is_known_media_slot(head) {
+                return (MentionRole::Slot(head), tail);
+            }
             return (MentionRole::Reference, inner);
         }
         return (MentionRole::Slot(head), tail);
@@ -185,6 +213,13 @@ pub(crate) fn mention(inner: &str) -> Option<Mention<'_>> {
     };
     let mut parts = head.split('.');
     let name = parts.next().filter(|name| is_name(name))?;
+    // Guard ratios (`<16:9>`) and clock timestamps (`<3:00>`, `<0:07>`, `<12:30s>`):
+    // single-frame selectors require at least one non-ASCII-digit in the target name.
+    if matches!(span, Some(Span::Frame(_) | Span::Second(_) | Span::LastFrame))
+        && name.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let (mut version, mut part) = (None, None);
     for (n, word) in parts.enumerate() {
         match word.parse::<u32>() {
@@ -208,19 +243,48 @@ pub(crate) fn is_malformed_edit(inner: &str) -> bool {
     matches!(malformed_role(inner), Some(MentionRole::Edit))
 }
 
-/// `48-120`, `48-`, `120deg` or `90deg-180deg`.
+/// `48-120`, `48-`, `172`, `0`, `7.2s`, `last`, `120deg` or `90deg-180deg`.
 fn span_of(text: &str) -> Option<Span> {
-    let number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit()).then(|| text.parse::<u32>().ok()).flatten();
-    let degrees = |text: &str| {
-        let digits = text.strip_suffix("deg")?;
+    let uint = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    // Single-frame index forbids multi-digit leading zeros ("00", "07") so clock times never match.
+    let single_frame = |s: &str| {
+        if s.len() > 1 && s.starts_with('0') {
+            return None;
+        }
+        uint(s)
+    };
+    let decimal_with_suffix = |s: &str, suffix: &str| {
+        let digits = s.strip_suffix(suffix)?;
         let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
         let plain = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-        (plain(whole) && plain(fraction)).then(|| digits.parse::<f64>().ok()).flatten().filter(|at| at.is_finite())
+        (plain(whole) && plain(fraction))
+            .then(|| digits.parse::<f64>().ok())
+            .flatten()
+            .filter(|at| at.is_finite() && *at >= 0.0)
     };
+    if text.eq_ignore_ascii_case("last") {
+        return Some(Span::LastFrame);
+    }
     match text.split_once('-') {
-        None => Some(Span::Angle(degrees(text)?)),
-        Some((from, to)) if from.ends_with("deg") => Some(Span::Turn(degrees(from)?, degrees(to)?)),
-        Some((from, to)) => Some(Span::Frames(number(from)?, if to.is_empty() { None } else { Some(number(to)?) })),
+        None => {
+            if let Some(deg) = decimal_with_suffix(text, "deg") {
+                Some(Span::Angle(deg))
+            } else if let Some(sec) = decimal_with_suffix(text, "s") {
+                Some(Span::Second(sec))
+            } else {
+                Some(Span::Frame(single_frame(text)?))
+            }
+        }
+        Some((from, to)) if from.ends_with("deg") => {
+            Some(Span::Turn(decimal_with_suffix(from, "deg")?, decimal_with_suffix(to, "deg")?))
+        }
+        Some((from, to)) => {
+            Some(Span::Frames(uint(from)?, if to.is_empty() { None } else { Some(uint(to)?) }))
+        }
     }
 }
 
@@ -563,5 +627,70 @@ mod tests {
         assert_eq!(mention_moved("first-frame", "first-frame", "opening"), Some("opening".into()));
         assert_eq!(mention_moved("edit:other", "hero", "protagonist"), None);
         assert_eq!(mention_moved("first-frame:other", "hero", "protagonist"), None);
+    }
+
+    #[test]
+    fn single_frame_selectors_disambiguate_ratios_clocks_urls_and_slot_named_last() {
+        assert_eq!(
+            mention("Video1:7.2s"),
+            Some(Mention { role: MentionRole::Reference, name: "Video1", version: None, part: None, span: Some(Span::Second(7.2)) })
+        );
+        assert_eq!(
+            mention("Video1.2:7.2s"),
+            Some(Mention { role: MentionRole::Reference, name: "Video1", version: Some(2), part: None, span: Some(Span::Second(7.2)) })
+        );
+        assert_eq!(
+            mention("seg1:7.2s"),
+            Some(Mention { role: MentionRole::Reference, name: "seg1", version: None, part: None, span: Some(Span::Second(7.2)) })
+        );
+        assert_eq!(
+            mention("seg1:172"),
+            Some(Mention { role: MentionRole::Reference, name: "seg1", version: None, part: None, span: Some(Span::Frame(172)) })
+        );
+        assert_eq!(
+            mention("seg1:0"),
+            Some(Mention { role: MentionRole::Reference, name: "seg1", version: None, part: None, span: Some(Span::Frame(0)) })
+        );
+        assert_eq!(
+            mention("seg1:last"),
+            Some(Mention { role: MentionRole::Reference, name: "seg1", version: None, part: None, span: Some(Span::LastFrame) })
+        );
+        assert_eq!(
+            mention("first-frame:seg1:last"),
+            Some(Mention { role: MentionRole::Slot("first-frame"), name: "seg1", version: None, part: None, span: Some(Span::LastFrame) })
+        );
+        assert_eq!(
+            mention("first-frame:Video1:7.2s"),
+            Some(Mention { role: MentionRole::Slot("first-frame"), name: "Video1", version: None, part: None, span: Some(Span::Second(7.2)) })
+        );
+        // Box literally named `last` under a known slot prefix stays Slot(first-frame), name = "last".
+        assert_eq!(
+            mention("first-frame:last"),
+            Some(Mention { role: MentionRole::Slot("first-frame"), name: "last", version: None, part: None, span: None })
+        );
+        assert_eq!(
+            mention("edit:last"),
+            Some(Mention { role: MentionRole::Edit, name: "last", version: None, part: None, span: None })
+        );
+        assert!(Span::Frame(172).is_single_frame());
+        assert!(Span::Second(7.2).is_single_frame());
+        assert!(Span::LastFrame.is_single_frame());
+        assert!(Span::Angle(90.0).is_single_frame());
+        assert!(!Span::Frames(0, Some(24)).is_single_frame());
+        assert!(!Span::Turn(0.0, 90.0).is_single_frame());
+
+        // Ratios, clock timestamps, and URLs are never parsed as mentions.
+        for non_mention in ["16:9", "3:00", "0:07", "12:30s", "https://example.com"] {
+            assert_eq!(mention(non_mention), None, "unexpected mention for {non_mention}");
+            assert_eq!(malformed_role(non_mention), None, "unexpected malformed role for {non_mention}");
+        }
+
+        // Rename preservation across single-frame selectors.
+        assert_eq!(mention_moved("Video1:7.2s", "Video1", "Intro"), Some("Intro:7.2s".into()));
+        assert_eq!(mention_moved("Video1.2:last", "Video1", "Intro"), Some("Intro.2:last".into()));
+        assert_eq!(mention_moved("first-frame:Video1:172", "Video1", "Intro"), Some("first-frame:Intro:172".into()));
+        assert_eq!(mention("seg1:7.2s").unwrap().spelled("seg1"), "seg1:7.2s");
+        assert_eq!(mention("seg1:172").unwrap().spelled("seg1"), "seg1:172");
+        assert_eq!(mention("seg1:last").unwrap().spelled("seg1"), "seg1:last");
     }
 }

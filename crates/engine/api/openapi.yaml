@@ -1037,6 +1037,7 @@ components:
         tree: {type: string, description: '`sha256:<hex>` of its tree, as a Hub card names the checkpoint.'}
         bytes: {type: integer, format: int64, minimum: 0, description: Its closure's bytes.}
         held_bytes: {type: integer, format: int64, minimum: 0, description: Of them, those held.}
+        going_bytes: {type: integer, format: int64, minimum: 0, description: "Of those held, the ones that may go for a download (the disk's reclaimable bytes have them): no room for a call that reads this one."}
         drive_bytes: {type: integer, format: int64, minimum: 0, description: "Of those not held, the ones its machine's NFS drive holds (cl-1282)."}
     CheckpointRef:
       type: object
@@ -1058,6 +1059,7 @@ components:
         models_bytes: {type: integer, format: int64, minimum: 0}
         reclaimable_bytes: {type: integer, format: int64, minimum: 0}
         reserve_bytes: {type: integer, format: int64, minimum: 0}
+        budget_bytes: {type: integer, format: int64, minimum: 0, description: "The most its models may take in all (`machine.models_budget`), which `reserve_bytes` has in it; 0: not set."}
         runs_bytes: {type: integer, format: int64, minimum: 0}
         runtime_bytes: {type: integer, format: int64, minimum: 0}
         total_bytes: {type: integer, format: int64, minimum: 0}

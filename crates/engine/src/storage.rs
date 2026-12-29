@@ -257,7 +257,7 @@ pub(crate) fn set_local_with_room(
     header: &ObjectRef,
     files: &BTreeMap<String, ObjectRef>,
     lane: &str,
-    room: Option<&dyn Fn(u64) -> Result<(), String>>,
+    room: Option<&dyn Fn(&[ObjectRef]) -> Result<(), String>>,
 ) -> io::Result<ObjectRef> {
     let model = format!("local/{name}");
     if !tensorfs::format::model_name(&model) {
@@ -898,10 +898,14 @@ mod tests {
         let letting = crate::reclaim::Letting { ended: &empty, loaded: &loaded, released: &released };
         assert!(!crate::reclaim::frees(lane, &letting), "reclaim::frees must never evict a held lane");
         assert_eq!(
-            crate::reclaim::room_freed(&room, &letting),
+            crate::reclaim::room_freed(&store, &room, &letting),
             room.spare,
             "reclaim::room_freed must never count a held lane as freeable"
         );
+        // One that only an idle executor holds goes for a download: what it holds counts, as it lets go of it.
+        let idle = std::collections::BTreeSet::from([std::process::id()]);
+        let letting = crate::reclaim::Letting { ended: &idle, loaded: &loaded, released: &released };
+        assert_eq!(crate::reclaim::room_freed(&store, &room, &letting), room.spare + blob.length);
         assert_eq!(
             room.lane_exclusive_bytes(lane),
             blob.length,

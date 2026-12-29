@@ -268,6 +268,78 @@ pub(crate) type Files = BTreeMap<String, String>;
 /// A file's metadata, by its output name as in `Files`: what its function declared, or a person set (`orbit`).
 pub(crate) type Metadata = BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
+/// A shot's film has a number beyond this, so that its box's own takes count 1, 2, 3.
+pub(crate) const FILMS: u32 = 1_000_000;
+
+/// A take's or a film's number as a person sees it.
+pub(crate) fn shown(number: u32) -> u32 {
+    number.checked_sub(FILMS).filter(|film| *film > 0).unwrap_or(number)
+}
+
+/// A take that is the film of one shot of its box's timeline (cl-1845). The plan never names it: a shot plays the newest film made for what it says
+/// now, so no save, no new plan and no Undo takes one away.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OfShot {
+    /// The shot's id in the plan.
+    pub shot: String,
+    /// What it was made for, and what a person chose it for since, by `MadeFor::key`. Only ever added to.
+    #[serde(default)]
+    pub made_for: BTreeMap<String, MadeFor>,
+    /// The highest of a shot plays, then the highest id. Given as it's asked for or chosen.
+    #[serde(default)]
+    pub seq: u32,
+    /// The frames of the shot it was made for: a longer shot needs another film.
+    pub frames: u32,
+    /// How many of its frames are the shot's, from `offset` on.
+    pub holds: u32,
+    #[serde(default)]
+    pub offset: u32,
+    /// The frames its latents hold.
+    #[serde(default)]
+    pub carry: u32,
+    /// The take of its box that it was asked for with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked: String,
+}
+
+/// What a shot says, but for how long it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct MadeFor {
+    pub inputs: String,
+    /// What goes in at a time of its own: keyframes and sound. A film was made with those before its end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub along: Vec<Along>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Along {
+    pub frame: u32,
+    pub inputs: String,
+    /// Where it ends by itself, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u32>,
+}
+
+impl MadeFor {
+    pub(crate) fn key(&self) -> String {
+        super::format::digest(&serde_json::json!([self.inputs, self.along]))
+    }
+
+    /// Whether a film of `made` frames made for this is one for a shot of `frames` that says `now`.
+    fn suits(&self, made: u32, now: &MadeFor, frames: u32) -> bool {
+        let of = |along: &[Along]| -> Vec<(u32, String, Option<u32>)> {
+            along.iter().filter(|one| one.frame < frames).map(|one| (one.frame, one.inputs.clone(), one.until.filter(|until| *until < frames))).collect()
+        };
+        frames <= made && self.inputs == now.inputs && of(&self.along) == of(&now.along)
+    }
+}
+
+impl OfShot {
+    pub(crate) fn suits(&self, now: &MadeFor, frames: u32) -> bool {
+        self.made_for.values().any(|made| made.suits(self.frames, now, frames))
+    }
+}
+
 /// One result of a tool: its number, its files and the key it was made under.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Version {
@@ -303,6 +375,9 @@ pub(crate) struct Version {
     /// Its segments and their words, if it was made in several goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shot: Option<api::calcifer::goes::Shot>,
+    /// It's the film of a shot of its box's timeline, no take of the box itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of_shot: Option<OfShot>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -486,6 +561,9 @@ pub(crate) struct Asset {
     /// Versions set aside: off the list, on record until `reclaim`, each number still given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<Version>,
+    /// The films of its timeline's shots, also of shots its plan no longer has. Kept with its versions, and on none of their lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub films: Vec<Version>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tried: Option<Tried>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,7 +651,24 @@ impl Asset {
 
     /// The highest number it gave, whether that take landed or not, or holds from another computer.
     pub(crate) fn last_number(&self) -> u32 {
-        self.on_record().map(|version| version.number).chain(self.unread.iter().map(|unread| unread.number)).fold(self.numbered, u32::max)
+        self.numbers().filter(|number| *number <= FILMS).fold(self.numbered, u32::max)
+    }
+
+    /// The highest number a film of a shot has.
+    pub(crate) fn last_film(&self) -> u32 {
+        self.numbers().fold(FILMS, u32::max)
+    }
+
+    fn numbers(&self) -> impl Iterator<Item = u32> {
+        self.on_record().map(|version| version.number).chain(self.unread.iter().map(|unread| unread.number))
+    }
+
+    /// The films of `shot`, the one that plays first of those that suit it.
+    pub(crate) fn films_of(&self, shot: &str) -> Vec<&Version> {
+        let key = name_key(shot);
+        let mut films: Vec<_> = self.films.iter().filter_map(|film| Some((film.of_shot.as_ref().filter(|of| name_key(&of.shot) == key)?, film))).collect();
+        films.sort_by(|(a, film), (b, other)| (b.seq, &other.id).cmp(&(a.seq, &film.id)));
+        films.into_iter().map(|(_, film)| film).collect()
     }
 
     /// Whether it has versions, of those this Cozy can't read too.
@@ -586,9 +681,14 @@ impl Asset {
         self.files().next().is_some() || !self.unread.is_empty()
     }
 
-    /// Its versions and those discarded.
+    /// Its versions, those discarded and its shots' films.
     pub(crate) fn on_record(&self) -> impl Iterator<Item = &Version> {
-        self.versions.iter().chain(&self.discarded)
+        self.versions.iter().chain(&self.discarded).chain(&self.films)
+    }
+
+    /// Its versions and those discarded: what the box itself had made.
+    pub(crate) fn own_takes(&self) -> impl Iterator<Item = &Version> {
+        self.versions.iter().chain(self.discarded.iter().filter(|take| take.of_shot.is_none()))
     }
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
@@ -603,6 +703,7 @@ impl Asset {
 
     /// The words version `number` was made from: its own, else those of the latest before it that holds any.
     pub(crate) fn text_of(&self, number: u32) -> Option<&str> {
+        if number > FILMS { return None }
         self.on_record().filter(|version| version.number <= number && version.text.is_some()).max_by_key(|version| version.number)?.text.as_deref()
     }
 
@@ -633,6 +734,11 @@ impl Asset {
         if version.id.is_empty() {
             version.id = self.version(version.number).filter(|held| !held.id.is_empty()).map_or_else(super::new_key, |held| held.id.clone());
         }
+        if version.of_shot.is_some() {
+            self.films.retain(|held| held.number != version.number);
+            self.films.push(version);
+            return self.films.sort_by_key(|film| film.number);
+        }
         let mut texts = self.texts();
         texts.extend(version.text.take().map(|text| (version.number, text)));
         self.versions.retain(|held| held.number != version.number);
@@ -656,11 +762,15 @@ impl Asset {
         self.versions.retain(|version| read.contains(&version.number));
         self.discarded.retain(|version| read.contains(&version.number));
         self.unread.retain(|version| read.contains(&version.number));
+        self.films.clear();
         self.keep_texts(texts);
     }
 
     /// Version `number` off the list and on record.
     pub(crate) fn discard(&mut self, number: u32) {
+        if let Some(at) = self.films.iter().position(|film| film.number == number) {
+            return self.discarded.push(self.films.remove(at));
+        }
         self.numbered = self.numbered.max(number);
         if let Some(at) = self.versions.iter().position(|version| version.number == number) {
             let version = self.versions.remove(at);
@@ -673,6 +783,7 @@ impl Asset {
     pub(crate) fn undiscard(&mut self, number: u32) {
         if let Some(at) = self.discarded.iter().position(|version| version.number == number) {
             let version = self.discarded.remove(at);
+            if version.of_shot.is_some() { return self.films.push(version) }
             self.versions.push(version);
             self.versions.sort_by_key(|version| version.number);
         }
@@ -958,10 +1069,18 @@ impl Pending {
         if self.job.is_empty() { key } else { &self.job }
     }
 
-    /// The part of its film it makes anew: what it was asked, else as its version holds it.
+    /// The timeline shot it makes anew: what it was asked, else as its version holds it.
     pub(crate) fn interval(&self) -> Option<&str> {
-        let made = || self.version.fields.as_ref()?.get("video_span")?.as_str();
-        self.take.as_ref().map_or_else(made, |take| take.video_span.as_deref())
+        if self.version.of_shot.is_some() { return None }
+        let made = || {
+            self.version
+                .fields
+                .as_ref()?
+                .get("video_shot")
+                .or_else(|| self.version.fields.as_ref()?.get("video_span"))?
+                .as_str()
+        };
+        self.take.as_deref().map_or_else(made, Take::target_video_shot)
     }
 
     /// Approved when it lands (`--approve`).
@@ -988,6 +1107,13 @@ pub(crate) struct Ask {
     /// On `new:<sku>`, the one rental it agreed to (cl-1066): its walk orders it as it sends, and its work goes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<crate::rentals::RenderOrder>,
+    /// `Runs::downloads`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub downloads: bool,
+    /// How much a person let each of its jobs download to their own computer (`downloads`), by key; what they let a job only ask for on its
+    /// way, by `beside` it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, api::machine::Allowed>,
 }
 
 impl Ask {
@@ -1064,7 +1190,10 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    /// One shot of its box's timeline alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_shot: Option<String>,
+    /// Legacy v1 alias for `video_shot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
@@ -1082,6 +1211,11 @@ pub(crate) struct Take {
 }
 
 impl Take {
+    /// Target timeline shot ID (`video_shot`, falling back to legacy `video_span`).
+    pub(crate) fn target_video_shot(&self) -> Option<&str> {
+        self.video_shot.as_deref().or(self.video_span.as_deref())
+    }
+
     /// Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
     pub(super) fn priority(&self) -> api::machine::Priority {
         match self.chat.as_ref().is_some_and(|asked| asked.waited) {
@@ -1115,7 +1249,11 @@ impl Lock {
             let mut others = held.on_record().map(|other| (other.number, &other.id)).chain(held.unread.iter().map(|other| (other.number, &other.id)));
             others.any(|(number, id)| number == version.number && *id != version.id)
         });
-        if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
+        match version.number == 0 || taken && !version.id.is_empty() {
+            true if version.of_shot.is_some() => self.asset(name).map_or(FILMS, Asset::last_film) + 1,
+            true => self.number(name, kind),
+            false => version.number,
+        }
     }
 
     /// Take `key` isn't needed, as its box has what it would make: the next one asked gets its number, unless one was asked since.
@@ -1290,8 +1428,10 @@ impl Lock {
         // Listed already, as Cozy stopped before the walk had noted it: the same take, by the number it got.
         let listed = held.on_record().find(|other| other.id == version.id).map(|other| other.number);
         let taken = held.on_record().any(|other| other.number == version.number);
-        let number = listed.unwrap_or_else(|| if version.number == 0 || taken { held.last_number() + 1 } else { version.number });
-        held.numbered = held.numbered.max(number);
+        let film = version.of_shot.is_some();
+        let next = || if film { held.last_film() + 1 } else { held.last_number() + 1 };
+        let number = listed.unwrap_or_else(|| if version.number == 0 || taken { next() } else { version.number });
+        if !film { held.numbered = held.numbered.max(number); }
         held.list(Version { number, ..version });
         if stands {
             self.bury(&key);
@@ -1308,7 +1448,7 @@ impl Lock {
     fn listed(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
         let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
-        let versions = self.assets.values().flat_map(|held| &held.versions).chain(self.pending.values().map(|pending| &pending.version)).flat_map(Version::kept).map(String::as_str);
+        let versions = self.assets.values().flat_map(|held| held.versions.iter().chain(&held.films)).chain(self.pending.values().map(|pending| &pending.version)).flat_map(Version::kept).map(String::as_str);
         versions.chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
@@ -1373,7 +1513,9 @@ impl Lock {
         let Some(at) = held.discarded.iter().position(|take| take.number == number) else { return };
         let take = held.discarded.remove(at);
         let row = self.free_row("");
-        self.assets.insert(row, Asset { versions: vec![take], deleted_ms: Some(ended), ..Asset::default() });
+        let mut gone = Asset { deleted_ms: Some(ended), ..Asset::default() };
+        gone.list(take);
+        self.assets.insert(row, gone);
     }
 
     /// A free key for a row set aside of what went by `key`.
@@ -1447,7 +1589,7 @@ impl Lock {
         let kept = || self.assets.iter().filter(|(key, _)| keep(key)).map(|(_, asset)| asset);
         let pending = self.pending.values().map(|pending| &pending.version);
         let unread = kept().flat_map(|asset| &asset.unread).filter(|unread| !unread.discarded).flat_map(|unread| &unread.hashes);
-        kept().flat_map(|asset| &asset.versions).chain(pending).flat_map(Version::kept).chain(unread).map(String::as_str).collect()
+        kept().flat_map(|asset| asset.versions.iter().chain(&asset.films)).chain(pending).flat_map(Version::kept).chain(unread).map(String::as_str).collect()
     }
 }
 
@@ -2432,7 +2574,7 @@ impl Folder {
         }
         extra.answer = said;
         extra.packages = self.shared.packages.get().cloned();
-        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
+        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.director_turns.is_empty() && extra.director_turns_gone.is_empty() && extra.director_turn_ids_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
@@ -2533,6 +2675,27 @@ impl Folder {
             extra.ops_gone.extend(gone);
             Ok(())
         })
+    }
+
+    /// Director chat turns this act upserts, and any `box_id` threads cleared (`cl-1846`).
+    pub(super) fn write_director_turns(
+        &self,
+        turns: Vec<db::DirectorTurnRow>,
+        gone_boxes: Vec<String>,
+    ) -> Result<(), Error> {
+        self.act(|| {
+            let act = acting(self.id()).expect("in its act");
+            let mut extra = act.extra.borrow_mut();
+            extra.director_turns.extend(turns);
+            extra.director_turns_gone.extend(gone_boxes);
+            Ok(())
+        })
+    }
+
+    /// Read all persisted Director Chat turns for `box_id`, ordered oldest-first.
+    pub(super) fn director_turns(&self, box_id: &str) -> Result<Vec<db::DirectorTurnRow>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
     }
 
     /// The connection that writes, opened at the first write, once the project's first open has made `project.db`.

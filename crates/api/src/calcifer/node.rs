@@ -198,8 +198,12 @@ pub fn model_slots(tool: &Tool) -> Vec<(String, Option<String>)> {
     slots
 }
 
-/// A field's value when nothing sets it: its default, `[]` for a list, else null.
+/// A field's value when nothing sets it: its default, `[]` for a list, else null. Null too where the prompt's rewriter chooses then: its
+/// default isn't what is made, and the same value written on purpose has to be told from it (cl-1844).
 pub fn unset(field: &ToolField) -> Value {
+    if field.inferable {
+        return Value::Null;
+    }
     match (&field.default, field.ty) {
         (Some(value), _) => value.clone(),
         (None, FieldType::Group) if field.list => json!([]),
@@ -226,30 +230,12 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("kind".to_owned(), json!({"enum": KINDS, "description": "What it is. Implied by its tool, or by a take's file, on create"})),
         ("asset_type".to_owned(), json!({"enum": ["character", "prop", "environment", null], "description": "Semantic asset category for reference handling"})),
         ("video_timeline".to_owned(), json!({
-            "type":["object","null"],"description":"Video draft on one frame clock. Use null to remove the draft.",
-            "required":["version","fps","frames","generate"],"additionalProperties":false,
-            "properties":{
-                "version":{"const":1},"frames":{"type":"integer","minimum":1},
-                "fps":{"type":"object","required":["num","den"],"additionalProperties":false,
-                       "properties":{"num":{"type":"integer","minimum":1},"den":{"type":"integer","minimum":1}}},
-                "source":{"type":["object","null"],"required":["at","in","out","sha256"],"additionalProperties":false,
-                    "properties":{"at":{"type":"integer","minimum":0},"in":{"type":"integer","minimum":0},
-                        "out":{"type":"integer","minimum":1},"take_id":{"type":["string","null"]},
-                        "sha256":{"type":"string","pattern":"^sha256:[a-f0-9]{64}$"}}},
-                "generate":{"type":"array","items":{"type":"object","required":["id","start","end","prompt","cut"],
-                    "additionalProperties":false,"properties":{"id":{"type":"string","minLength":1},
-                        "start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":1},
-                        "prompt":{"type":"string"},"cut":{"type":"boolean"},
-                        "same":{"type":["object","null"],"description":"What holds in all of a long shot, as Qwen-4 divided it","additionalProperties":false,
-                            "properties":{"look":{"type":"string"},"people":{"type":"array","items":{"type":"string"}},"place":{"type":"string"},
-                                "light":{"type":"string"},"camera":{"type":"string"},"sound":{"type":"string"},"music":{"type":"string"}}},
-                        "segments":{"type":["array","null"],"description":"What happens in each part of a long shot. They fill it without gaps",
-                            "items":{"type":"object","required":["start","end","prompt"],"additionalProperties":false,
-                                "properties":{"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":1},
-                                    "prompt":{"type":"string"},"ends":{"type":"string"},
-                                    "in_picture":{"type":["array","null"],"items":{"type":"string"},"description":"Whom the picture shows as it ends"},
-                                    "place_in_picture":{"type":["boolean","null"],"description":"Whether it shows the place then"}}}}}}}
-            }
+            "description": "Multi-track video timeline on one frame clock (v2 canonical, v1 read-compatible). Use null to remove the draft.",
+            "oneOf": [
+                {"$ref": "#/$defs/video_timeline_v2"},
+                {"$ref": "#/$defs/video_timeline_v1"},
+                {"type": "null"}
+            ]
         })),
         ("character".to_owned(), json!({
             "type":"object", "required":["raws","looks"],
@@ -305,6 +291,241 @@ pub fn schema(tools: &[Tool]) -> Value {
         }
         dependent.insert(tool.id.clone(), tie);
     }
+    let shot_ref_schema = json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "required": ["kind", "mention"],
+                "additionalProperties": false,
+                "properties": {
+                    "kind": {"const": "mention"},
+                    "mention": {"type": "string", "minLength": 1},
+                    "label": {"type": ["string", "null"]},
+                    "role": {"enum": ["reference", "voice", "style", "motion", null]},
+                    "voice_owner": {"type": ["string", "null"]}
+                }
+            },
+            {
+                "type": "object",
+                "required": ["kind", "shot_id", "selector"],
+                "additionalProperties": false,
+                "properties": {
+                    "kind": {"const": "shot_frame"},
+                    "shot_id": {"type": "string", "minLength": 1},
+                    "selector": {
+                        "oneOf": [
+                            {"type": "object", "required": ["by", "frame"], "additionalProperties": false, "properties": {"by": {"const": "frame"}, "frame": {"type": "integer", "minimum": 0}}},
+                            {"type": "object", "required": ["by", "at_s"], "additionalProperties": false, "properties": {"by": {"const": "seconds"}, "at_s": {"type": "number", "minimum": 0}}},
+                            {"type": "object", "required": ["by"], "additionalProperties": false, "properties": {"by": {"const": "last"}}}
+                        ]
+                    },
+                    "label": {"type": ["string", "null"]},
+                    "subject": {"type": ["string", "null"], "maxLength": 400},
+                    "place": {"type": "boolean"}
+                }
+            },
+            {
+                "type": "object",
+                "required": ["kind", "sha256", "media"],
+                "additionalProperties": false,
+                "properties": {
+                    "kind": {"const": "digest"},
+                    "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+                    "media": {"enum": ["image", "video", "audio"]},
+                    "take_id": {"type": ["string", "null"]},
+                    "label": {"type": ["string", "null"]}
+                }
+            }
+        ]
+    });
+    let shot_schema = json!({
+        "type": "object",
+        "required": ["id", "frames", "prompt"],
+        "additionalProperties": false,
+        "properties": {
+            "id": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]+$"},
+            "label": {"type": ["string", "null"]},
+            "color": {"type": ["integer", "null"], "minimum": 0, "maximum": 7},
+            "frames": {"type": "integer", "minimum": 1, "maximum": 362},
+            "prompt": {"type": "string"},
+            "continue_from": {
+                "type": ["object", "null"],
+                "required": ["shot_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "shot_id": {"type": "string", "minLength": 1},
+                    "carried_frames": {"enum": [22, 39, 56], "default": 22},
+                    "out_frame": {"type": ["integer", "null"], "minimum": 22}
+                }
+            },
+            "refs": {"type": "array", "items": shot_ref_schema},
+            "keyframes": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "required": ["image", "at_s"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "image": {"type": "string", "minLength": 1},
+                        "at_s": {"type": "number", "minimum": 0}
+                    }
+                }
+            },
+            "edit_mode": {"enum": ["character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit", null]},
+            "hear_source_audio": {"type": ["boolean", "null"]},
+            "generate_audio": {"type": ["boolean", "null"]},
+            "seed": {"type": ["integer", "null"], "minimum": 0},
+            "quality": {"type": ["string", "null"]},
+            "turbo": {"type": ["boolean", "null"]}
+        }
+    });
+    let clip_schema = json!({
+        "type": "object",
+        "required": ["id", "shot_id", "at", "in", "out"],
+        "additionalProperties": false,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "shot_id": {"type": "string", "minLength": 1},
+            "track": {"enum": ["V1", "V2"], "default": "V1"},
+            "at": {"type": "integer", "minimum": 0},
+            "in": {"type": "integer", "minimum": 0},
+            "out": {"type": "integer", "minimum": 1},
+            "audio_mode": {"enum": ["use_shot", "mute", "replace", "mix", null]},
+            "audio_gain_db": {"type": ["number", "null"], "minimum": -60, "maximum": 12}
+        }
+    });
+    let edit_source_schema = json!({
+        "type": "object",
+        "required": ["id", "at", "in", "out", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "at": {"type": "integer", "minimum": 0},
+            "in": {"type": "integer", "minimum": 0},
+            "out": {"type": "integer", "minimum": 1},
+            "take_id": {"type": ["string", "null"]},
+            "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+            "source_mention": {"type": ["string", "null"]},
+            "retain_audio": {"type": "boolean", "default": true}
+        }
+    });
+    let audio_track_schema = json!({
+        "type": "object",
+        "required": ["id", "at", "in_s", "out_s", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "lane": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+            "at": {"type": "integer", "minimum": 0},
+            "in_s": {"type": "number", "minimum": 0},
+            "out_s": {"type": "number", "exclusiveMinimum": 0},
+            "take_id": {"type": ["string", "null"]},
+            "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+            "source_mention": {"type": ["string", "null"]},
+            "feed_to_model": {"type": "boolean", "default": true},
+            "gain_db": {"type": "number", "minimum": -60, "maximum": 12, "default": 0},
+            "muted": {"type": "boolean", "default": false}
+        }
+    });
+    defs.insert("video_timeline_v2".to_owned(), json!({
+        "type": "object",
+        "description": "Canonical multi-track video timeline v2: concrete <=15 s Shots, V1/V2 Clips, Edit Source clips, and time-aligned Audio tracks.",
+        "required": ["version", "fps", "frames"],
+        "additionalProperties": false,
+        "properties": {
+            "version": {"const": 2},
+            "frames": {"type": "integer", "minimum": 1},
+            "fps": {
+                "type": "object",
+                "required": ["num", "den"],
+                "additionalProperties": false,
+                "properties": {
+                    "num": {"type": "integer", "minimum": 1},
+                    "den": {"type": "integer", "minimum": 1}
+                }
+            },
+            "shots": {"type": "array", "items": shot_schema},
+            "clips": {"type": "array", "items": clip_schema},
+            "edit_sources": {"type": "array", "items": edit_source_schema},
+            "audio_tracks": {"type": "array", "items": audio_track_schema}
+        }
+    }));
+    defs.insert("video_timeline_v1".to_owned(), json!({
+        "type": "object",
+        "description": "Legacy video timeline v1 (read-compatible; upgraded to v2 on execution/edit).",
+        "required": ["version", "fps", "frames", "generate"],
+        "additionalProperties": false,
+        "properties": {
+            "version": {"const": 1},
+            "frames": {"type": "integer", "minimum": 1},
+            "fps": {
+                "type": "object",
+                "required": ["num", "den"],
+                "additionalProperties": false,
+                "properties": {
+                    "num": {"type": "integer", "minimum": 1},
+                    "den": {"type": "integer", "minimum": 1}
+                }
+            },
+            "source": {
+                "type": ["object", "null"],
+                "required": ["at", "in", "out", "sha256"],
+                "additionalProperties": false,
+                "properties": {
+                    "at": {"type": "integer", "minimum": 0},
+                    "in": {"type": "integer", "minimum": 0},
+                    "out": {"type": "integer", "minimum": 1},
+                    "take_id": {"type": ["string", "null"]},
+                    "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
+                }
+            },
+            "generate": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["id", "start", "end", "prompt", "cut"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1},
+                        "start": {"type": "integer", "minimum": 0},
+                        "end": {"type": "integer", "minimum": 1},
+                        "prompt": {"type": "string"},
+                        "cut": {"type": "boolean"},
+                        "same": {
+                            "type": ["object", "null"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "look": {"type": "string"},
+                                "people": {"type": "array", "items": {"type": "string"}},
+                                "place": {"type": "string"},
+                                "light": {"type": "string"},
+                                "camera": {"type": "string"},
+                                "sound": {"type": "string"},
+                                "music": {"type": "string"}
+                            }
+                        },
+                        "segments": {
+                            "type": ["array", "null"],
+                            "items": {
+                                "type": "object",
+                                "required": ["start", "end", "prompt"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "start": {"type": "integer", "minimum": 0},
+                                    "end": {"type": "integer", "minimum": 1},
+                                    "prompt": {"type": "string"},
+                                    "ends": {"type": "string"},
+                                    "in_picture": {"type": ["array", "null"], "items": {"type": "string"}},
+                                    "place_in_picture": {"type": ["boolean", "null"]}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }));
     defs.insert("take".to_owned(), json!({
         "type": "object",
         "description": "A take is read-only, but one with only `file` imports that file, relative to the file, as the next take",
@@ -396,7 +617,7 @@ pub fn field_schema(field: &ToolField) -> Value {
         }
         FieldType::Choice => {
             let mut options = field.options.clone().unwrap_or_default();
-            if field.auto { options.push(Value::Null); }
+            if field.auto || field.inferable { options.push(Value::Null); }
             json!({"enum": options})
         }
         FieldType::Shape => match &field.ratios {
@@ -439,7 +660,7 @@ pub fn field_schema(field: &ToolField) -> Value {
     if let Some(description) = &field.description {
         said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{description} {ours}.")));
     }
-    if let Some(default) = &field.default {
+    if let Some(default) = field.default.as_ref().filter(|_| !field.inferable) {
         said["default"] = default.clone();
     }
     said
@@ -468,7 +689,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         "A file: node name to node, each in this order:".to_owned(),
         row("kind", "image, video, audio, text or edit; implied by its tool or a take's file"),
         row("asset_type", "character, prop or environment, or null"),
-        row("video_timeline", "video node: fps {num,den}, frame count, optional pinned source and ordered generation spans (version 1)"),
+        row("video_timeline", "video node: multi-track v2 timeline (shots, V1/V2 clips, edit_sources, audio_tracks; v1 read-compatible)"),
         row("character", "image node without a tool: raws and looks. Each Look selects its approved take by ID"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),
@@ -664,7 +885,11 @@ fn row(name: &str, said: &str) -> String {
 
 /// A field's type in words, its range, choices and default.
 pub fn words(field: &ToolField) -> String {
-    let default = |shown: &str| if field.default.is_some() { format!(", default {shown}") } else { String::new() };
+    let default = |shown: &str| match (field.default.is_some(), field.inferable) {
+        (true, true) => format!(", chosen from the prompt if unset ({shown} if that's sent as written)"),
+        (true, false) => format!(", default {shown}"),
+        (false, _) => String::new(),
+    };
     let value = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
     let default_value = field.default.as_ref().map(value).unwrap_or_default();
     let said = match field.ty {
@@ -739,10 +964,11 @@ mod tests {
         let said = field.description.clone().expect("the package describes it");
         let lines = explain_tool(&tool, &[]).unwrap();
         let at = lines.iter().position(|line| line.starts_with("hear_source_audio ")).unwrap();
-        assert_eq!((lines[at].ends_with("true or false, default true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
+        assert_eq!((lines[at].ends_with("true or false, chosen from the prompt if unset (true if that's sent as written)"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
         assert_eq!(explain_tool(&tool, &["hear_source_audio"]).unwrap()[1..], [said.clone()]);
         let schema = block_schema(&tool);
         assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(said));
+        assert_eq!((schema["properties"]["hear_source_audio"].get("default"), &schema["properties"]["turbo"]["default"]), (None, &json!(true)));
         assert!(schema["properties"]["turbo"].get("description").is_none());
         assert_eq!(explain_tool(&tool, &["turbo"]).unwrap().len(), 1);
         let seed = ToolField { ty: FieldType::Seed, description: Some("Which noise it starts from.".into()), ..ToolField::default() };

@@ -211,6 +211,8 @@ pub(crate) struct Job {
     pub(crate) within: Mutex<Option<crate::activity::Waiting>>,
     /// Its run's place in this machine's install and download lines (`origin::priority`).
     pub(crate) order: u64,
+    /// Makes room for a model that comes for its run from elsewhere, or for an adapter, if it may come (`Service::room_for`).
+    pub(crate) imports: Option<Box<dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync>>,
     /// The checkpoints its resolutions landed, open until its preparation's plan holds them (`Prepared::held`).
     pub(crate) held: Mutex<Vec<tensorfs::store::Checkpoint>>,
 }
@@ -475,6 +477,7 @@ impl Publisher {
             order: request.order,
             caller: service.engine.run_name(&run),
             installs: installs_of(&service.engine, &run),
+            imports: Some(self.imports(service, &run)),
             waiting: (!run.is_empty()).then(|| {
                 Box::new(move |reason| {
                     if let Err(error) = engine.waiting(&run, reason) {
@@ -517,7 +520,7 @@ impl Publisher {
         }
         let import = crate::activity::Import::new(&choice.source, job.caller.sent_as());
         let only_held = crate::ahead::only_held(&self.store, job.caller.sent_as());
-        let made = self.make(ModelSource::Named(&choice.source), choice, providers, kept, Some(&Loads::of(slot, &choice.components)), only_held, job.ends(&self.machine), &|stage, moved, total| {
+        let made = self.make(ModelSource::Named(&choice.source), choice, providers, kept, Some(&Loads::of(slot, &choice.components)), only_held, job.imports.as_deref(), job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -607,6 +610,20 @@ impl Publisher {
         &self.machine
     }
 
+    /// Whatever is here of `models`, by any release and lane, stays until `job`'s plan holds what it reads.
+    fn hold_all(&self, models: impl Iterator<Item = String>, job: &Job) {
+        let here = models.filter(|name| !name.is_empty()).filter_map(|name| self.store.get_ref(&name).ok().flatten());
+        let held: Vec<_> = here.flat_map(|model| model.releases.into_iter().flat_map(|release| release.lanes.into_values()).chain(model.checkpoints)).filter_map(|tree| storage::checkpoint(&self.store, &tree.id()).ok()).collect();
+        job.held.lock().unwrap().extend(held);
+    }
+
+    /// `Job::imports` of run `run`.
+    fn imports(&self, service: &Arc<Service>, run: &str) -> Box<dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync> {
+        let (store, service, run) = (self.store.clone(), service.clone(), run.to_owned());
+        // A rental's store makes room for each of its files as it comes.
+        Box::new(move |coming| if store.models_leave() > 0 { service.room_for(&run, coming) } else { Ok(()) })
+    }
+
     /// A provider source or a written file made into a local model (`make_source`), as a run's refusal.
     pub(crate) fn make_source(
         &self,
@@ -617,7 +634,7 @@ impl Publisher {
         stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
-        self.make(source, choice, providers, (engine, "", false), None, false, stop, progress)
+        self.make(source, choice, providers, (engine, "", false), None, false, None, stop, progress)
             .map_err(|(code, message)| Refused { code, message, locked: None })
     }
 
@@ -628,7 +645,7 @@ impl Publisher {
     /// encrypted project asked for stays in its own records.
     #[allow(clippy::too_many_arguments)]
     fn make(&self, source: ModelSource<'_>, choice: &stored::ModelChoice, providers: &Providers,
-        (engine, caller, serves): (&crate::execution::Engine, &str, bool), to_run: Option<&Loads>, only_held: bool, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
+        (engine, caller, serves): (&crate::execution::Engine, &str, bool), to_run: Option<&Loads>, only_held: bool, imports: Option<&(dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync)>, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
         let (source, written) = match source {
@@ -656,7 +673,7 @@ impl Publisher {
                     }
                 }
             }
-            let made = make_source(&self.store, (source, written), choice, providers, to_run, only_held, stop, progress)?;
+            let made = make_source(&self.store, (source, written), choice, providers, to_run, only_held, imports, stop, progress)?;
             if written.is_none() {
                 match encrypted {
                     true => engine.keep_named(caller, &asked, made.model.clone()),
@@ -676,7 +693,7 @@ impl Publisher {
     /// resolved it; else one of its commit's components, or its structure).
     #[allow(clippy::too_many_arguments)]
     fn pull(&self, source: &hub::Source, named: &Named, granted: Option<origin::Remote>, components: Option<&[String]>, order: u64, stop: Option<&Stop>,
-        room: Option<&dyn Fn(u64, u64) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
+        room: Option<&dyn Fn(crate::reclaim::Coming) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
         let _inventory = crate::held_models::ModelChange;
         let header = named.header()?;
         let remote = match granted {
@@ -698,7 +715,6 @@ impl Publisher {
             (false, Code::CAPACITY_EXHAUSTED) => ("machine_disk_full", crate::reclaim::advised(&refused("", e).1, &self.store, 0)),
             (false, _) => unsigned(source, refused("model_download_failed", e.clone()), &e),
         };
-        let aside = |lacks: &mut dyn Iterator<Item = &ObjectRef>| lacks.map(|o| self.store.set_aside(o)).fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         let (started, subject) = (Instant::now(), named.shown());
         let failed = |e: Refusal| {
             storage::transport(&self.store, "pull-failed", &subject, &format!("origin={}: {e}", source.origin));
@@ -800,8 +816,7 @@ impl Publisher {
             let lacks = self.machine.lacks(&rest_refs).map_err(failed)?;
             let absent: u64 = lacks.iter().map(|o| o.length).sum();
             if let Some(room) = room {
-                let (under_way, cut) = aside(&mut lacks.iter());
-                room(absent.saturating_sub(under_way), cut).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+                room(crate::reclaim::Coming::of(&self.store, &lacks)).map_err(roomless)?;
             }
             let order = origin::priority::with_absent(order, absent);
             let progress = Arc::new(Counted::default());
@@ -870,8 +885,7 @@ impl Publisher {
         let lacks = self.machine.lacks(&chunks).map_err(failed)?;
         let absent: u64 = lacks.iter().map(|o| o.length).sum();
         if let Some(room) = room {
-            let (under_way, cut) = aside(&mut lacks.iter());
-            room(absent.saturating_sub(under_way), cut).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+            room(crate::reclaim::Coming::of(&self.store, &lacks)).map_err(roomless)?;
         }
         // Re-band class-0 queued-root pulls (e.g. small LoRA adapters during resolve) by their exact
         // missing bytes so a tiny LoRA never HOL-blocks behind a multi-GiB download (Owner decision 2026-12-13).
@@ -897,9 +911,9 @@ impl Publisher {
 
     /// `named` downloaded whole at `order`, as a request's weights are: what a caller asked for
     /// whole (an adapter).
-    fn ensure(&self, source: &hub::Source, named: &Named, order: u64, stop: Option<&Stop>,
+    fn ensure(&self, source: &hub::Source, named: &Named, order: u64, stop: Option<&Stop>, room: Option<&dyn Fn(crate::reclaim::Coming) -> Result<(), String>>,
         bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<Landed, Failure> {
-        self.pull(source, named, None, None, order, stop, None, bytes).map(|(landed, _)| landed)
+        self.pull(source, named, None, None, order, stop, room, bytes).map(|(landed, _)| landed)
     }
 
     /// A Hub checkpoint's header, landed at once and held by `job` (`Job::held`): which of its chunks come, and when, its calls
@@ -1254,7 +1268,7 @@ impl Publisher {
         structure: bool,
         order: u64,
         stop: Option<&Stop>,
-        room: &dyn Fn(u64, u64) -> Result<(), String>,
+        room: &dyn Fn(crate::reclaim::Coming) -> Result<(), String>,
         warn: &dyn Fn(&str),
         bytes: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<(Named, Landed), Refused> {
@@ -1267,7 +1281,7 @@ impl Publisher {
         let components = structure.then_some(&[][..]);
         let granted = granted.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Asked for room, it has the header.
-        let room = |absent, cut| {
+        let room = |coming: crate::reclaim::Coming| {
             let read = named.header().ok().and_then(|header| storage::structure(&self.store, &header.id()).ok());
             let runs = read.map_or(Ok(()), |(header, read)| match old(&read) {
                 true => Err(("model_outdated", outdated(&read, &header.id(), &named.model))),
@@ -1276,7 +1290,7 @@ impl Publisher {
             if let Err((_, why)) = runs {
                 warn(&why);
             }
-            room(absent, cut)
+            room(coming)
         };
         let (moved, held) = self.pull(source, &named, granted, components, order, stop, Some(&room), bytes).map_err(failed)?;
         if tensorfs_tools::family::Facts::of(held.header()).is_some_and(|facts| facts.lora) {
@@ -2092,13 +2106,13 @@ impl Publisher {
 
     /// The plan of a call of `request`'s function, from its installation's interface alone: each slot resolved and its structure
     /// landed, nothing journaled, so its environment need not be built yet (cl-966). None: it loads no model.
-    pub(crate) fn predicted(&self, service: &Service, request: &Request, observe: Option<Observer>, stop: Option<&Stop>) -> Result<Option<Plan>, Failure> {
+    pub(crate) fn predicted(&self, service: &Arc<Service>, request: &Request, observe: Option<Observer>, stop: Option<&Stop>) -> Result<Option<Plan>, Failure> {
         let installation = request.installed.as_ref().ok_or(("release_root_installation_absent", "This package is not installed on the machine yet.".to_string()))?;
         if !declares_models(installation, &request.entrypoint) {
             return Ok(None);
         }
         let gpu = service.pool().ok_or(("capability_unavailable", "This machine is not configured to run models.".to_string()))?;
-        let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.run_name(&request.run), ..Default::default() };
+        let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.run_name(&request.run), imports: Some(self.imports(service, &request.run)), ..Default::default() };
         let Granted { grants, unbound, choices, .. } = self.grants(service, &gpu, installation, request, &job)?;
         let native_executor = installation_native_executor(service, installation);
         let multi_gpu_group = plan_supports_multi_gpu_group(
@@ -2298,6 +2312,10 @@ impl Publisher {
             let needs = free_vram.and_then(|_| gpu_bytes(&self.store, &grant.manifest));
             Ok((grant, warnings, needs, imported))
         };
+        // A LoRA, or a model from elsewhere, makes room as its slot is bound: what's here for another slot mustn't go for it.
+        if self.store.models_leave() > 0 {
+            self.hold_all(slots.iter().filter_map(|slot| slot_choice(slot, &choices)).map(|choice| choice.model), job);
+        }
         // Each slot on a thread of its own: a cold call's names and headers come in one round, not one after another.
         // Each thread works in the run's project, as this one does.
         let private = crate::private_io::current();
@@ -2677,6 +2695,7 @@ fn make_source(
     providers: &Providers,
     to_run: Option<&Loads>,
     only_held: bool,
+    imports: Option<&(dyn Fn(crate::reclaim::Coming) -> Result<(), String> + Send + Sync)>,
     stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
@@ -2710,6 +2729,15 @@ fn make_source(
     }
     if only_held {
         return Err(comes_with_render());
+    }
+    if let Some(may) = imports {
+        use tensorfs_tools::import::remote;
+        let read = |member: &remote::Member| remote::Scope::new(&access, None).read_small(member);
+        let taken = remote::parse(source).and_then(|spec| remote::list(&spec, &access)).and_then(|listed| remote::select(listed, None, remote::Files::All, &read)).map_err(failed)?;
+        let far = taken.iter().filter(|member| matches!(member.at, remote::At::Remote { .. }));
+        // One whose provider doesn't say how long it is may be of any length.
+        let objects = far.map(|member| (format!("{pinned}/{}", member.path), member.length.unwrap_or(::api::room::LARGE))).collect();
+        may(crate::reclaim::Coming { objects, cut: 0 }).map_err(roomless)?;
     }
     // What the import downloaded, for its transport line.
     let downloaded = std::sync::atomic::AtomicU64::new(0);
@@ -2780,6 +2808,12 @@ pub(crate) fn outdated(read: &Header, id: &str, model: &str) -> String {
         _ => format!("{model} was imported by an earlier version of Cozy. Import it again, then run this again: cozy {noun} install {} {model}",
             source.unwrap_or("<its source>")),
     }
+}
+
+/// Why `reclaim` lets a run's models not come.
+fn roomless(why: String) -> Failure {
+    let (code, said) = crate::access::code_of(&why);
+    (code, said.to_owned())
 }
 
 /// The reader a request with no sign-in reads as: public content only.
@@ -3637,13 +3671,14 @@ fn apply_adapters(
             }
             downloads = !publisher.pulled_whole(&named, None);
             let _download = job.within(crate::activity::Kind::Download, &adapter.model);
-            publisher.ensure(source, &named, job.order, job.stop.as_ref(), &|d, t| job.bytes(d, t))?;
+            let room = job.imports.as_deref().map(|may| may as &dyn Fn(crate::reclaim::Coming) -> Result<(), String>);
+            publisher.ensure(source, &named, job.order, job.stop.as_ref(), room, &|d, t| job.bytes(d, t))?;
             named.header()?.id()
         } else {
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, job.caller.sent_as());
             let asked = stored::ModelChoice { profiles: adapter.profiles.clone(), ..Default::default() };
-            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, (&service.engine, job.caller.sent_as(), publisher.serves(source)), None, crate::ahead::only_held(store, job.caller.sent_as()), job.ends(&publisher.machine), &|stage, moved, total| {
+            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, (&service.engine, job.caller.sent_as(), publisher.serves(source)), None, crate::ahead::only_held(store, job.caller.sent_as()), job.imports.as_deref(), job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;
@@ -4228,6 +4263,53 @@ fn select_unpinned_installation<'a>(
 mod tests {
     use super::*;
     use crate::native_executor::NativeExecutor;
+
+    /// Models fill their budget, as they do after a while. For a LoRA, or a model from elsewhere, the one unused longest goes too (cl-1762).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_lora_makes_room_like_any_other_model() {
+        const SIZE: u64 = 3 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        if crate::reclaim::measure(dir.path()).unwrap().available < 12 << 30 {
+            return; // Too small a disk for it.
+        }
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        // As large as it says, though nothing is written.
+        let weights = ObjectRef { length: SIZE, ..ObjectRef::of(b"weights") };
+        let path = store.path(&weights).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rustix::fs::fallocate(std::fs::File::create(&path).unwrap(), rustix::fs::FallocateFlags::empty(), 0, SIZE).unwrap();
+        let header = tensorfs::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+        let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+        store.update_ref("org/old", |_| {
+            let mut model = tensorfs::format::Model::new("org/old");
+            model.set_lane("1.0.0", "bf16", tree.clone());
+            Some(model)
+        }).unwrap();
+        store.used(&header.sha256, [&header, &weights, &tree]).unwrap();
+        let hour_ago = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+        [&header, &tree].iter().map(|object| store.root().join("uses").join(&object.sha256)).filter(|record| record.exists())
+            .for_each(|record| platform::durable::set_times(&record, hour_ago).unwrap());
+        store.share_disk(1, std::time::Duration::MAX, |_| false);
+        store.set_budget(Some(SIZE + SIZE / 2));
+        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store.clone()).unwrap();
+        let publisher = Publisher::new(crate::origin::Machine::new(store.clone(), None).unwrap());
+        service.configure_publisher(publisher.clone());
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), downloads: api::machine::Allowed::any(), ..Default::default() };
+        let run = crate::journal::Accepting { id: "run", digest: "run", invocation, objects: &[], spec: b"{}" };
+        let run = service.engine.accept_runs("u", vec![run], false).unwrap().remove(0).unwrap().0.id;
+        let lora = |bytes: u64| publisher.imports(&service, &run)(crate::reclaim::Coming { objects: [("a look".to_owned(), bytes)].into(), cut: 0 });
+        let refused = lora(2 * SIZE).unwrap_err();
+        assert!(refused.starts_with("machine_disk_full: ") && store.holds(&weights), "{refused}");
+        assert_eq!(service.engine.get(&run).unwrap().needs.map(|account| (account.needs, account.refused)), Some((2 * SIZE, true)));
+        // Not what the same run reads.
+        let job = Job::default();
+        publisher.hold_all(["org/old".to_owned()].into_iter(), &job);
+        assert!(lora(SIZE).is_err() && store.holds(&weights));
+        drop(job);
+        assert_eq!((lora(SIZE), store.holds(&weights)), (Ok(()), false));
+    }
 
     #[test]
     fn a_model_the_hub_doesnt_have_is_said_by_its_name() {
@@ -5004,6 +5086,7 @@ mod tests {
                 manifest: orb360_sha.clone(),
                 length: 1024,
                 components: vec![],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,
@@ -5622,7 +5705,7 @@ mod tests {
             for hub in order {
                 let (source, releases): (_, &[&str]) = if hub == "ours" { (&own, &["1.0.0"]) } else { (&guest, &["1.0.0", "1.0.99"]) };
                 for release in releases {
-                    publisher.download(&service, source, named(release), &Hardware::default(), false, 0, None, &|_, _| Ok(()), &|_| (), &|_, _| ()).unwrap_or_else(|refused| panic!("{}", refused.message));
+                    publisher.download(&service, source, named(release), &Hardware::default(), false, 0, None, &|_| Ok(()), &|_| (), &|_, _| ()).unwrap_or_else(|refused| panic!("{}", refused.message));
                 }
             }
             // Nobody is asked: `Signs` would wait for what isn't here.

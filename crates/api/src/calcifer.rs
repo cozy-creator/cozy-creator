@@ -231,6 +231,9 @@ pub struct RunRequest {
     /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
     #[serde(skip)]
     pub plain: bool,
+    /// The same, of what Calcifer asks for by itself: `machine::RunSpec::downloads` of the render it's for.
+    #[serde(skip)]
+    pub downloads: crate::machine::Allowed,
     /// Calcifer's own to say: nobody pressed anything for it. It goes only to a machine that can run it and has its model, as nobody's told
     /// of a download.
     #[serde(skip)]
@@ -731,11 +734,14 @@ pub struct AskedPrompt {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, serde_json::Value>,
+    /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
 }
 
 impl AskedPrompt {
     pub fn is_empty(&self) -> bool {
-        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty()
+        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty() && self.shot.is_none()
     }
 }
 
@@ -1814,6 +1820,9 @@ pub struct MachineStatus {
     /// What a download leaves free there (`machine::Disk::reserve_bytes`): 50 GB on a person's own computer (cl-1762).
     #[serde(default)]
     pub disk_leaves_bytes: u64,
+    /// The most that models may take there, as its person set it (`machine.models_budget`); 0: not set.
+    #[serde(default)]
+    pub disk_budget_bytes: u64,
     /// The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
     /// has room.
     #[serde(default)]

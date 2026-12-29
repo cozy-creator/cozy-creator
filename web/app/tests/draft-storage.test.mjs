@@ -64,7 +64,7 @@ const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } })
     asked = false
     const prev = store.getById(ID)
     store.commitRecord({ ...prev, asset: asset(), serverAsset: asset(), overlay: { kind: "idle" } })
-    store.applyReconciledAsset(ID, prev, asset(), false, false, { seqAt: () => 1, queued: new Set(), noRoom: new Map(), noMachine: new Map(), rewriting: new Set(), fetching: new Map(), warnings: new Map() })
+    store.applyReconciledAsset(ID, prev, asset(), false, false, { seqAt: () => 1, queued: new Set(), noRoom: new Map(), noMachine: new Map(), asks: new Map(), rewriting: new Set(), fetching: new Map(), warnings: new Map() })
   }
   return { store, calcifer, client, answer, queue, turn, reread, all: async () => { while (await turn()); } }
 }
@@ -310,7 +310,7 @@ const rendered = async (calcifer) => {
   const read = (going, prefixes = []) => {
     const prev = store.getById(ID)
     const asset = { ...prev.serverAsset, prefixes: [{ number: 1 }, ...prefixes], takes: going ? [{ id: take, queued: false }] : [], fields: { ...it.calcifer.fields } }
-    store.applyReconciledAsset(ID, prev, asset, true, false, { seqAt: () => 9, queued: new Set(), noRoom: new Map(), noMachine: new Map(), rewriting: new Set(), fetching: new Map(), warnings: new Map() })
+    store.applyReconciledAsset(ID, prev, asset, true, false, { seqAt: () => 9, queued: new Set(), noRoom: new Map(), noMachine: new Map(), asks: new Map(), rewriting: new Set(), fetching: new Map(), warnings: new Map() })
   }
   return { ...it, take, read }
 }

@@ -337,6 +337,7 @@ pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
                 if gone.contains(key) {
                     held.versions.clear();
                     held.discarded.clear();
+                    held.films.clear();
                     held.unread.clear();
                     held.held = None;
                     held.held_media.clear();

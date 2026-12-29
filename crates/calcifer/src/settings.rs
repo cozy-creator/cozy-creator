@@ -22,6 +22,20 @@ impl Machines {
         self.calcifer.machine_changed();
     }
 
+    /// The most that Cozy's models may take of this computer (`machine.models_budget`). None: nobody has said yet.
+    pub(crate) fn models_budget(&self) -> Option<u64> {
+        *lock(&self.models_budget)
+    }
+
+    /// They may take `most` from now on. A render that waits for that goes on (cl-1762).
+    fn models_may_take(&self, most: Option<u64>) {
+        *lock(&self.models_budget) = most;
+        if let Some((_, host)) = self.local.in_process() {
+            host.machine().models_budget(most);
+        }
+        self.calcifer.machine_changed();
+    }
+
     pub(crate) fn settings(&self) -> Settings {
         let (dev, use_ssh) = *lock(&self.dev_ssh);
         let prompt_enhancer = self.prompt_enhancer();
@@ -49,6 +63,10 @@ impl Machines {
         match entry.key.as_str() {
             "calcifer.prompt_enhancer" => {
                 self.rewrites_with(parsed.calcifer.prompt_enhancer.unwrap_or_default());
+                applied_live = true;
+            }
+            "machine.models_budget" => {
+                self.models_may_take(parsed.machine.models_budget);
                 applied_live = true;
             }
             "dev" | "calcifer.use_ssh" => {

@@ -239,6 +239,7 @@ pub(crate) struct Engine {
     /// The machine's persistent model-weights store (also holds run objects in local mode).
     pub(crate) store: Arc<crate::storage::Store>,
     roots: Mutex<crate::storage::Roots>,
+    pub(crate) brought: Mutex<crate::reclaim::Brought>,
     private_roots: Mutex<HashMap<String, Arc<Mutex<crate::storage::Roots>>>>,
     /// Projects whose folders are gone, whose records go as the last of their runs ends (cl-1031).
     gone: Mutex<HashSet<String>>,
@@ -550,6 +551,7 @@ impl Engine {
             triage_memory: Mutex::new(HashMap::new()),
             store,
             roots: Mutex::default(),
+            brought: Mutex::default(),
             private_roots: Mutex::default(),
             gone: Mutex::default(),
             away: Mutex::default(),
@@ -1621,10 +1623,13 @@ impl Engine {
         match crate::private_io::current() {
             Some(scope) => {
                 let store = crate::private_io::store(&scope)?;
-                self.roots_of(&scope).lock().unwrap().reset(&store, objects)
+                self.roots_of(&scope).lock().unwrap().reset(&store, objects)?;
             }
-            None => self.roots.lock().unwrap().reset(self.run_store(), objects),
+            None => self.roots.lock().unwrap().reset(self.run_store(), objects)?,
         }
+        // The models of a run that ended may go for others now.
+        crate::reclaim::ask_reclaimable();
+        Ok(())
     }
 
     /// Writes a run object (input/output/tree manifest) into the appropriate run store, sealing
@@ -2351,7 +2356,7 @@ impl Engine {
     pub(crate) fn needs(&self, id: &str, account: crate::journal::Account) -> io::Result<()> {
         let key = self.run_key(id);
         if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
-            if !live.record.state.terminal() && live.record.needs.is_none() {
+            if !live.record.state.terminal() && (live.record.needs.is_none() || account.unagreed) {
                 live.record.needs = Some(account);
             }
             Ok(())

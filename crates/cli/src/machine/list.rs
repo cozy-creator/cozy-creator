@@ -640,7 +640,10 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
                     !(strassen && matches!(*kind, "package environments" | "Runtime"))
                 })
                 .chain([("other", other)])
-                .map(|(kind, bytes)| format!("{kind} {}", crate::output::bytes(bytes)))
+                .map(|(kind, bytes)| match status.disk_budget_bytes {
+                    most if most > 0 && kind == "models" => format!("{kind} {} of the {} they may take", crate::output::bytes(bytes), ::api::room::bytes(most)),
+                    _ => format!("{kind} {}", crate::output::bytes(bytes)),
+                })
                 .collect();
             fields.push(("disk use".into(), parts.join(" · ")));
         }

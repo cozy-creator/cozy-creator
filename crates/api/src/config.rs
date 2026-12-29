@@ -152,6 +152,10 @@ pub struct MachineConfig {
     /// for a smaller one (`cozy machine update --gpu-memory-limit`).
     #[serde(deserialize_with = "size")]
     pub gpu_memory_limit: Option<u64>,
+    /// The most that Cozy's models may take in all on a person's own computer (`500GB` or bytes, cl-1762). Absent: a render that has
+    /// to download there tells the person first, and waits for their word.
+    #[serde(deserialize_with = "size")]
+    pub models_budget: Option<u64>,
     /// `shared` (a guest: memory goes back to the computer's other work, one environment is
     /// imported ahead of a request) or `dedicated` (the machine's alone). Absent: a rental is
     /// dedicated, anything else shared.
@@ -852,6 +856,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "machine.listen_host", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
     KeySpec { key: "machine.securefs", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
     KeySpec { key: "machine.gpu_memory_limit", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Size },
+    KeySpec { key: "machine.models_budget", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Size },
     KeySpec { key: "machine.mode", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
     KeySpec { key: "machine.vault_enabled", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
     KeySpec { key: "machine.vault_quota_bytes", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Size },
@@ -911,6 +916,7 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "machine.listen_host" => config.machine.listen_host.clone().unwrap_or_default(),
         "machine.securefs" => config.machine.securefs.as_ref().map_or_else(String::new, |p| p.display().to_string()),
         "machine.gpu_memory_limit" => config.machine.gpu_memory_limit.map_or_else(String::new, |b| b.to_string()),
+        "machine.models_budget" => config.machine.models_budget.map_or_else(String::new, |b| b.to_string()),
         "machine.mode" => config.machine.mode.map_or_else(String::new, |m| m.name().to_owned()),
         "machine.vault_enabled" => config.machine.vault_enabled.to_string(),
         "machine.vault_quota_bytes" => config.machine.vault_quota_bytes.map_or_else(String::new, |b| b.to_string()),

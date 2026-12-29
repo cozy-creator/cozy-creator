@@ -373,6 +373,8 @@ fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&A
             tree: tree.id(),
             bytes,
             held_bytes,
+            // As last measured, once it's told (`reclaim::going`).
+            going_bytes: 0,
             drive_bytes,
             components,
         });
@@ -661,8 +663,8 @@ mod tests {
 
         // 1. `room` callback is asked for exact total linked bytes and refuses before copying.
         let asked = std::sync::atomic::AtomicU64::new(0);
-        let refuse_room = |bytes: u64| -> Result<(), String> {
-            asked.store(bytes, Ordering::Relaxed);
+        let refuse_room = |linked: &[ObjectRef]| -> Result<(), String> {
+            asked.store(linked.iter().map(|object| object.length).sum(), Ordering::Relaxed);
             Err("machine_disk_full: no model room".into())
         };
         let err = storage::set_local_with_room(&store, "denied", &header, &Default::default(), "bf16", Some(&refuse_room)).unwrap_err();
@@ -715,7 +717,7 @@ mod tests {
                 }
             });
             let _stop = StopOnDrop(&stop_gc, &start_gc);
-            let trigger_gc = |_linked: u64| -> Result<(), String> {
+            let trigger_gc = |_: &[ObjectRef]| -> Result<(), String> {
                 // Synchronous GC inside `room` proves the closure is already pinned before copying begins.
                 let _ = store.collect_garbage(u64::MAX, std::time::Duration::ZERO);
                 gc_runs.fetch_add(1, Ordering::Relaxed);

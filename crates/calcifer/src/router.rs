@@ -1394,6 +1394,7 @@ pub(crate) async fn route_with_api(
     hub: &str,
     input: RouteInput,
     refresh_catalog: bool,
+    downloads: ::api::machine::Allowed,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<AutoRoutePlan, Error> {
     route_with_api_options(
@@ -1407,6 +1408,7 @@ pub(crate) async fn route_with_api(
         input,
         refresh_catalog,
         ::api::machine::Priority::Normal,
+        downloads,
         cancel,
     )
     .await
@@ -1534,6 +1536,7 @@ pub(crate) async fn route_with_api_options(
     input: RouteInput,
     refresh_catalog: bool,
     priority: ::api::machine::Priority,
+    downloads: ::api::machine::Allowed,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<(AutoRoutePlan, vlm::ChatExecution), Error> {
     let prepared = prepare_route_with_api(
@@ -1562,6 +1565,7 @@ pub(crate) async fn route_with_api_options(
         stop: Vec::new(),
         priority,
         allow_rent: true,
+        downloads,
         cancel,
     };
     let (raw_output, execution) = vlm::complete_chat_with_execution(backend, chat_req).await?;
