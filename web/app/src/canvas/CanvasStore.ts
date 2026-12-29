@@ -3767,15 +3767,16 @@ export class CanvasStore {
       const rec = this.getById(id)
       if (rec) this.retry(rec.localName)
     }
+    const timeline = Boolean(this.getById(id)?.asset?.will_make)
     const action =
       versionNumber !== undefined
         ? { label: `View v${versionNumber}`, run: jump }
-        : formatted.retryable
+        : formatted.retryable && !timeline
           ? { label: "Retry", run: retryTarget }
           : { label: "View", run: jump }
     this.note(formatted.headline, undefined, {
       action,
-      other: failure.code === UNWRITTEN && versionNumber === undefined ? { label: AS_WRITTEN, run: () => this.retryAsWritten(id) } : undefined,
+      other: failure.code === UNWRITTEN && versionNumber === undefined && !timeline ? { label: AS_WRITTEN, run: () => this.retryAsWritten(id) } : undefined,
       remedy: formatted.remedy,
       technical: formatted.technical,
       copy: formatted.copy,
@@ -3788,9 +3789,11 @@ export class CanvasStore {
     if (rec) this.retry(rec.localName, { asWritten: true })
   }
 
-  retry(name: string, how: Pick<Also, "asWritten"> = {}) {
+  retry(name: string, how: Pick<Also, "asWritten" | "videoMakes"> = {}) {
     const rec = this.get(name)
     if (!rec?.asset) return
+    // Nothing says whether its timeline failed, one shot of it, or the box's own render: what's made next is the timeline's button to say.
+    if (rec.asset.will_make && !how.videoMakes) return this.ports.openHere(rec.localName)
     if (this.chatOf(name)) {
       const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
       return failed ? this.askAgain(name, failed) : undefined
