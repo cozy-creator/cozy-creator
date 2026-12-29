@@ -6419,6 +6419,7 @@ impl ExecutorSession {
                 let serving = self.active_fetcher.serving(&req_id, None);
                 let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
                     let held = (gang_vram_guard, active_model_leases, invoke_lease_guard, serving);
+                    let _stage_step_clock_guard = StageStepClockGuard(thread_req_id.clone());
                     let _cancel_flag_guard =
                         CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id);
                     let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
