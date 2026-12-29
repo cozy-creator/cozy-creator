@@ -433,6 +433,29 @@ async fn a_lock_goes_on_past_what_cozy_reads_for_a_moment() {
     }
 }
 
+/// A request of Cozy's own that waits for something slow, a Hub that doesn't answer, say, holds the project longer than a lock waits its turn. The lock
+/// isn't refused: it goes on once that's over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_lock_goes_on_past_a_request_that_waits() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "asks", "secret-passphrase-asks");
+    let (has, holds) = tokio::sync::oneshot::channel();
+    let root = vault.root.clone();
+    let asks = tokio::spawn(async move {
+        let _read = admit_root(&root).await.unwrap();
+        has.send(()).unwrap();
+        tokio::time::sleep(LOCK_DRAIN + Duration::from_secs(2)).await;
+    });
+    holds.await.unwrap();
+    let began = Instant::now();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert!(began.elapsed() > LOCK_DRAIN && began.elapsed() < LOCK_FORCE && !vault.mount.forced_end.load(Ordering::Acquire), "{:?}", began.elapsed());
+    asks.await.unwrap();
+}
+
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
