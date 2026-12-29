@@ -54,12 +54,12 @@ pub(crate) fn same_minor(a: &str, b: &str) -> bool {
 
 /// Whether release `machine` is of an older major or minor than `own`: a machine moves up for work, never down.
 fn older_minor(machine: &str, own: &str) -> bool {
-    let minor = |release: &str| -> Option<(u64, u64)> {
+    let minor = |release: &str| -> Option<semver::Version> {
         let mut parts = release.trim_start_matches('v').split(['.', '+', '-']);
-        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        Some(semver::Version::new(parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, 0))
     };
     match (minor(machine), minor(own)) {
-        (Some(machine), Some(own)) => machine < own,
+        (Some(machine), Some(own)) => ::api::prerelease::order(&machine, &own).is_lt(),
         _ => true,
     }
 }
@@ -188,9 +188,16 @@ impl Machines {
         if !older_minor(&frame.node.version, own) {
             return Ok(Before::Nothing);
         }
+        if held {
+            return Ok(Before::Nothing);
+        }
+        self.to_minor(name, &frame, own, !dev_build()).await
+    }
+
+    /// `current`, of a machine on an older minor than this cozy's, `own`, which is `released`: there's a release of it to fetch.
+    pub(crate) async fn to_minor(self: &Arc<Self>, name: &str, frame: &v1::StatusFrame, own: &str, released: bool) -> Result<Before, Error> {
         let row = self.named(name)?;
-        let others = row.as_ref().is_some_and(|row| row.kind == MachineKind::Peer || !self.ordered_here(row));
-        if others || held {
+        if row.as_ref().is_some_and(|row| row.kind == MachineKind::Peer || !self.ordered_here(row)) {
             return Ok(Before::Nothing);
         }
         let id = row.as_ref().and_then(|row| row.rental_id.clone()).unwrap_or_else(|| name.to_owned());
@@ -211,13 +218,13 @@ impl Machines {
             };
         }
         let working = self.calcifer.each_store(|store| store.working(name)).map_err(internal)?.into_iter().sum::<u32>() > 0;
-        if working || self.others_on(&frame) > 0 {
+        if working || self.others_on(frame) > 0 {
             return as_is("it has other work, so its update waits".into());
         }
         let m = self.show(name).await?;
         let engine = match placed(self, &m).await {
             Some(installed) => Component::Version(installed),
-            None if !dev_build() => Component::Version(own.into()),
+            None if released => Component::Version(own.into()),
             None if m.status.as_ref().is_some_and(|status| status.node.platform == format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)) => {
                 Component::File(this_build().await?)
             }
@@ -774,10 +781,12 @@ fn newer(a: &str, b: &str) -> bool {
     let read = |v: &str| {
         let core = v.split('+').next().unwrap_or(v);
         let (numbers, pre) = core.split_once('-').map_or((core, None), |(numbers, pre)| (numbers, Some(pre)));
-        let numbers: Vec<u64> = numbers.split('.').map(|part| part.parse().unwrap_or(0)).collect();
-        (numbers, pre.is_none())
+        let mut numbers = numbers.split('.').map(|part| part.parse().unwrap_or(0));
+        let mut next = || numbers.next().unwrap_or(0);
+        (semver::Version::new(next(), next(), next()), pre.is_none())
     };
-    read(a) > read(b)
+    let (a, b) = (read(a), read(b));
+    ::api::prerelease::order(&a.0, &b.0).then(a.1.cmp(&b.1)).is_gt()
 }
 
 #[cfg(test)]
@@ -830,18 +839,28 @@ mod tests {
         };
         let (own, build) = (::api::RELEASE, format!("{}+gabc", ::api::RELEASE));
         for (version, peer, versions, is, remedy, next) in [
-            ("0.0.9+gabc", false, format!("0.0.9, and this computer {own}"), "older", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
-            ("0.0.9+gabc", true, format!("0.0.9, and this computer {own}"), "older", "Run cozy update on pod", None),
+            ("0.29.0+gabc", false, format!("0.29.0, and this computer {own}"), "older", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
+            ("0.29.0+gabc", true, format!("0.29.0, and this computer {own}"), "older", "Run cozy update on pod", None),
             ("99.0.0", true, format!("99.0.0, and this computer {own}"), "newer", "Update this computer with `cozy update`", Some("cozy update")),
             (build.as_str(), false, format!("{build}, and this computer {}", ::api::VERSION), "of another build", "Update it with `cozy machine update pod`", Some("cozy machine update pod")),
         ] {
             let message = format!("It has no field called shine. pod runs Cozy {versions}. Its built-ins are {is}, which may be why. {remedy}.");
             assert_eq!(said(version, peer, "invalid_request"), (message, next.map(str::to_owned).into_iter().collect::<Vec<_>>()));
         }
-        let (message, next) = said("0.0.9", true, "release_absent");
-        assert!(message.starts_with("pod found no flux.3-klein to run. pod runs Cozy 0.0.9, and this computer ") && next.is_empty(), "{message} {next:?}");
-        for (version, code) in [(::api::VERSION, "invalid_request"), ("0.0.9", "cuda_out_of_memory")] {
+        let (message, next) = said("0.29.0", true, "release_absent");
+        assert!(message.starts_with("pod found no flux.3-klein to run. pod runs Cozy 0.29.0, and this computer ") && next.is_empty(), "{message} {next:?}");
+        for (version, code) in [(::api::VERSION, "invalid_request"), ("0.29.0", "cuda_out_of_memory")] {
             assert_eq!(said(version, false, code), ("It has no field called shine.".to_owned(), vec![]));
+        }
+    }
+
+    #[test]
+    fn what_came_before_the_first_release_is_older() {
+        for (machine, own, older) in [
+            ("0.30.0-rc.768+g61fd24f7", "0.1.0", true), ("0.29.0", "0.1.0-rc.1", true), ("0.29.0", "0.30.0", true), ("0.1.0", "0.2.0", true),
+            ("0.1.0", "0.30.0-rc.768+g61fd24f7", false), ("0.1.0", "0.1.1", false), ("0.2.0", "0.1.0", false),
+        ] {
+            assert_eq!(older_minor(machine, own), older, "{machine} for {own}");
         }
     }
 
@@ -891,6 +910,15 @@ mod tests {
         assert_eq!(hub_update_components(&ahead, &status, false), vec![("engine", Component::Version("0.2.0".into()))]);
         // A `cozy` already placed by `cozy update` goes with the update instead.
         assert!(hub_update_components(&ahead, &status, true).is_empty());
+
+        // What came before the first release goes on to it, and it never goes back to that.
+        for before in ["0.29.0", "0.30.0-rc.555+gf0ed759c"] {
+            status.node.version = before.into();
+            assert_eq!(hub_update_components(&same, &status, false), vec![("engine", Component::Version("0.1.0".into()))], "{before}");
+            status.node.version = "0.1.0".into();
+            let target = api::hub::types::Software { cozy: before.into(), ..Default::default() };
+            assert!(hub_update_components(&target, &status, false).is_empty(), "{before}");
+        }
 
         // Older unpinned target is skipped; a pinned one downgrades.
         status.node.version = "0.2.0".into();

@@ -516,7 +516,7 @@ fn moves(version: &str, current: &str) -> Move {
     ) else {
         return Move::Stay;
     };
-    match version.cmp_precedence(&current) {
+    match api::prerelease::order(&version, &current) {
         std::cmp::Ordering::Less => Move::Down,
         std::cmp::Ordering::Greater => Move::Up,
         std::cmp::Ordering::Equal if !current.build.is_empty() || !current.pre.is_empty() => Move::Up,
@@ -787,6 +787,8 @@ mod tests {
         assert_eq!(moves("0.28.0", "0.29.0-dev+g11111111"), Move::Down);
         assert_eq!(moves("0.28.0", "0.29.0-rc.18+g11111111"), Move::Down);
         assert_eq!(moves("0.29.0", "0.29.0"), Move::Stay);
+        // The Latest is still 0.29.0 while 0.1.0 is tried; and the way on from what came before.
+        assert_eq!((moves("0.29.0", "0.1.0"), moves("0.1.0", "0.30.0-rc.768+g61fd24f7"), moves("0.1.0", "0.29.0")), (Move::Down, Move::Up, Move::Up));
     }
 
     #[test]

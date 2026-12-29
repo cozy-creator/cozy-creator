@@ -481,6 +481,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
+ "semver",
  "serde",
  "serde_ignored",
  "serde_json",

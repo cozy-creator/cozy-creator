@@ -34,6 +34,7 @@ pep440_rs.workspace = true
 reqwest.workspace = true
 rusqlite = { workspace = true, features = ["backup", "functions", "hooks"] }
 rustls.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_ignored.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
