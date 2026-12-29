@@ -400,12 +400,18 @@ impl Machine {
 
     /// Whether what of `components` of `header` is linked from the shared folder still fits its files there.
     pub(crate) fn still(&self, header: &str, components: &[String]) -> bool {
-        if self.shared().is_none() {
-            return true;
-        }
-        let Ok(checkpoint) = crate::storage::checkpoint(&self.store, header) else { return false };
-        let objects = crate::storage::chunks_for_checkpoint(&self.store, &checkpoint, components).objects;
-        self.answers(&objects).is_ok() && objects.iter().all(|object| self.store.holds(object))
+        self.linked(header, components, |objects| self.answers(objects).is_ok() && objects.iter().all(|object| self.store.holds(object)))
+    }
+
+    /// Whether what of `components` of `header` is linked from the shared folder can be looked at there now.
+    pub(crate) fn reaches(&self, header: &str, components: &[String]) -> bool {
+        self.linked(header, components, |objects| self.answers(objects).is_ok())
+    }
+
+    /// What `asks` says of the objects of `components` of `header`; without a shared folder, true.
+    fn linked(&self, header: &str, components: &[String], asks: impl Fn(&[ObjectRef]) -> bool) -> bool {
+        self.shared().is_none() || crate::storage::checkpoint(&self.store, header)
+            .is_ok_and(|checkpoint| asks(&crate::storage::chunks_for_checkpoint(&self.store, &checkpoint, components).objects))
     }
 
     /// Of `absent`, objects the store lacks, those whose bytes come, taking room on the disk: all but what the shared folder has and is

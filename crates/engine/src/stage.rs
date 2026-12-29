@@ -44,6 +44,9 @@ pub(crate) struct Chunk {
 pub(crate) struct Stage {
     /// Each one's file and length, and whether it's a table's.
     chunks: Vec<(PathBuf, u64, bool)>,
+    /// Of those, the ones linked from the folder of shared models, and what of them it found in RAM or read.
+    linked: HashSet<PathBuf>,
+    linked_in: AtomicU64,
     /// What of them the page cache held as it began.
     cached: AtomicU64,
     /// What it read from disk.
@@ -89,7 +92,8 @@ impl Stage {
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
     }
-    /// What of it the page cache holds now (the kernel may have taken some back since), as looked at within `LOOKED`.
+    /// What of it the page cache holds now (the kernel may have taken some back since), as looked at within `LOOKED`. What's linked counts as
+    /// it was read: Status asks each second, and never waits for that folder.
     pub(crate) fn resident(&self) -> u64 {
         let mut looked = self.looked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((at, bytes)) = *looked {
@@ -97,7 +101,8 @@ impl Stage {
                 return bytes;
             }
         }
-        let bytes = self.chunks.iter().map(|(path, length, _)| in_cache(path, *length)).sum();
+        let own = self.chunks.iter().filter(|(path, ..)| !self.linked.contains(path));
+        let bytes = own.map(|(path, length, _)| in_cache(path, *length)).sum::<u64>() + self.linked_in.load(Ordering::Relaxed);
         *looked = Some((Instant::now(), bytes));
         bytes
     }
@@ -187,9 +192,12 @@ fn start_beside(
     background: bool,
     ended: impl FnOnce(&Stage) + Send + 'static,
 ) -> Arc<Stage> {
+    let linked = chunks.iter().filter(|chunk| store.is_link(&chunk.object.sha256)).filter_map(|chunk| store.path(&chunk.object).ok()).collect();
     let chunks = chunks.iter().filter_map(|Chunk { object, table }| Some((store.path(object).ok()?, object.length, *table))).collect();
     let stage = Arc::new(Stage {
         chunks,
+        linked,
+        linked_in: AtomicU64::new(0),
         cached: AtomicU64::new(0),
         read: AtomicU64::new(0),
         live: AtomicUsize::new(1),
@@ -209,6 +217,8 @@ fn start_beside(
         let cached: Vec<bool> = stage.chunks.iter().map(|(path, length, _)| in_cache(path, *length) >= *length).collect();
         let there: u64 = stage.chunks.iter().zip(&cached).filter(|(_, cached)| **cached).map(|((_, length, _), _)| length).sum();
         stage.cached.store(there, Ordering::Relaxed);
+        let linked = stage.chunks.iter().zip(&cached).filter(|((path, ..), cached)| **cached && stage.linked.contains(path));
+        stage.linked_in.store(linked.map(|((_, length, _), _)| length).sum(), Ordering::Relaxed);
         let room = AtomicI64::new(room(there));
         let next = AtomicUsize::new(0);
         // Each reader's next piece fits.
@@ -246,6 +256,9 @@ fn start_beside(
                         break;
                     }
                     stage.read.fetch_add(n as u64, Ordering::Relaxed);
+                    if stage.linked.contains(path) {
+                        stage.linked_in.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                     if stage.stopped() || !live() {
                         stage.stop();
                         return;
@@ -347,5 +360,32 @@ mod tests {
         let second = run(&tables, 0, i64::MAX, usize::MAX);
         assert_eq!((second.resident(), second.short()), (whole(&tables), false), "the next call reads the rest");
         assert_eq!(run(&tables, 0, i64::MAX, usize::MAX).read(), 0, "what's cached isn't read again");
+    }
+
+    /// Status asks each second what of it is still in RAM: once a folder of shared models hangs, that isn't looked at there.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_linked_is_not_looked_at_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (theirs, store) = (Store::shared(dir.path().join("base")).unwrap(), Store::shared(dir.path().join("store")).unwrap());
+        let (shared, own) = (theirs.put_bytes(&[1; 8192]).unwrap(), store.put_bytes(&[2; 4096]).unwrap());
+        let file = theirs.path(&shared).unwrap();
+        let place = store.path(&shared).unwrap();
+        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        platform::durable::symlink_dated(&file, &place, std::fs::metadata(&file).unwrap().modified().unwrap()).unwrap();
+        let chunks = [&shared, &own].map(|object| Chunk { object: object.clone(), table: false }).to_vec();
+        let stage = start_beside(&store, chunks, |_| i64::MAX, || i64::MAX, || true, false, |_| {});
+        while !stage.ended() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+        let (tell, told) = std::sync::mpsc::channel();
+        let asks = std::thread::spawn(move || tell.send(stage.resident()));
+        let said = told.recv_timeout(Duration::from_secs(10));
+        // Whoever still waits there goes on.
+        let _ = std::fs::OpenOptions::new().read(true).write(true).open(&file);
+        let _ = asks.join();
+        assert_eq!(said, Ok(8192 + 4096));
     }
 }
