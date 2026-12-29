@@ -1228,30 +1228,16 @@ impl Holding {
         }
     }
 
-    /// A project-owned derived cache file (`watch_shot` keyframes, cutouts, timeline frames) under
-    /// `private_io::cache` (J8-safe for encrypted projects), verified against `written`'s digest.
-    pub(crate) async fn cached_media_file(
-        &self,
-        field: &str,
-        written: &str,
-        home: &platform::paths::Home,
-        memo: Option<&FsPath>,
-    ) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
-        let Ok(expected) = written.parse::<api::ids::Digest>() else {
-            return Ok(None);
-        };
+    /// The frame of one of this project's films that the director loop had cut out to look at, by its hash, for `field`.
+    pub(crate) async fn watched_frame(&self, field: &str, written: &str, home: &platform::paths::Home, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Ok(expected) = written.parse::<api::ids::Digest>() else { return Ok(None) };
         let _access = vault::admit_root(&self.dir).await?;
-        let physical = vault::resolve_path(&self.dir)?;
-        let folder = Folder::at(&physical);
-        let lock = folder.lock()?;
-        let Some(path) = director_loop::find_cached_media_file(&folder, home, &lock, written) else {
-            return Ok(None);
-        };
-        let digest = api::digests::of(memo, &path)?;
-        if digest != expected {
-            return Err(check_files::damaged(field, &path, &expected));
+        let folder = Folder::at(&vault::resolve_path(&self.dir)?);
+        let Some(path) = director_loop::watched_frame(&folder, home, &folder.lock()?, written) else { return Ok(None) };
+        match api::digests::of(memo, &path)? {
+            digest if digest == expected => Ok(Some((path, digest))),
+            _ => Err(check_files::damaged(field, &path, &expected)),
         }
-        Ok(Some((path, digest)))
     }
 
     /// `cozy run`'s written fields bound as Render binds a box's: mentions read this project's boxes, then the run's own references
@@ -1339,7 +1325,6 @@ impl Holding {
         }
         let mut payload = Value::Object(std::mem::take(&mut bound.payload));
         binder::cuts_filled(&mut payload, &bound.cut_slots, &digests);
-        director_loop::attach_cached_media_files(&payload, &folder, &clips.home, &lock, &mut cut);
         let mut files = vec![];
         for (field, _, sha256) in tools::files_in(&payload, &folder, &lock, &cut) {
             if let Some(file) = given.iter().find(|file| file.digest.to_string() == sha256) {

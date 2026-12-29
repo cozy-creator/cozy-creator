@@ -17,7 +17,7 @@ use super::{
     timeline_kept_tests::{Film, served},
     vault::locking_tests::silent_machine,
 };
-use crate::compute_machine::BoxFuture;
+use crate::{compute_machine::BoxFuture, store::RunJournal as _};
 
 const S1: &str = "s1";
 
@@ -110,6 +110,41 @@ fn a_film_isnt_accepted_for_words_it_wasnt_made_for() {
         assert!(qwen4.was_told("was changed since"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await, film.films(S1).len()), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
         assert_eq!(film.shown().await.into_iter().filter(|(shot, _, suits)| shot == S1 && *suits).count(), 1, "the first film counts as one of the new words");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Qwen4's own requests this time, not a script of them: the frames it asked to watch are sent to it, though no file of the project holds them.
+#[test]
+fn what_is_watched_reaches_qwen4() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let (api, project) = (film.api.clone(), film.project.clone());
+        let asked = DirectorLoopStart { max_usd_micros: Some(5_000_000), ..Default::default() };
+        let end = director_loop::spawn_start_with(&film.api, &film.project, "Movie", asked, move |cancel, on, hub, active, began| director_loop::qwen4_loop_model(api, project, on, hub, cancel, active, began), Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        let answers = async |number: u64, name: &str, args: Value| {
+            film.accepted(number).await;
+            let run = store.run_by_number(number).unwrap().unwrap();
+            let call = json!({"id": format!("call-{number}"), "name": name, "arguments": args.to_string()});
+            let answer = json!({"status": "succeeded", "result": {"texts": [""], "items": [{"text": "", "thinking": "", "calls": [call]}]}, "outputs": []});
+            let events = store.settle(run.id.as_str(), &serde_json::from_value(answer).unwrap(), 1).unwrap();
+            film.api.calcifer.publish(&run.id, events);
+            film.api.calcifer.wake(&run.id);
+        };
+        answers(1, "render_shot", json!({"shot_id": S1})).await;
+        film.makes(2).await;
+        answers(3, "watch_shot", json!({"shot_id": S1, "sample_count": 3})).await;
+        film.accepted(4).await;
+        let sent = serde_json::to_value(&store.run_by_number(4).unwrap().unwrap().spec).unwrap().to_string();
+        let watched = std::fs::read_dir(film.project.folder.dir.join(crate::private_io::OWN).join("clips")).unwrap().flatten()
+            .filter_map(|entry| Some(entry.file_name().to_str()?.split_once("-watch-")?.1.trim_end_matches(".png").to_owned())).collect::<Vec<_>>();
+        assert!(!watched.is_empty() && watched.iter().all(|hash| sent.contains(hash)), "{watched:?} in {sent}");
+        answers(4, "accept_shot", json!({"shot_id": S1, "reason": GOOD})).await;
+        let done = ends(&film, end).await;
+        assert_eq!((done.status, film.films(S1).len()), (DirectorLoopStatus::Completed, 1), "{}", done.status_message);
         film.api.down().await.unwrap();
     });
 }
