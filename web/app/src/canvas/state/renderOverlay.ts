@@ -485,7 +485,6 @@ export function reconcileRenderFromSnapshot(
 
     // Reconcile watched take
     if (watchTakeId !== undefined) {
-      const still = listed.has(watchTakeId) || takes.some((t) => t.id === watchTakeId)
       if (!opts.here && !asset.takes?.length && !takes.length && !opts.queued && askSeq === null) {
         watchTakeId = undefined
       } else {
@@ -503,13 +502,13 @@ export function reconcileRenderFromSnapshot(
             watchTakeId = undefined
             viewedChange = { set: true, value: landedNumber === asset.version ? undefined : landedNumber }
             if (asset.kind === "video") clearVideoDraftMode = true
-          } else if (!still) {
-            watchTakeId = undefined
           }
         }
       }
     }
   }
+  // Gone without a version: it made nothing, which leaves the box just as it was before it.
+  if (watchTakeId !== undefined && !listed.has(watchTakeId) && !takes.some((t) => t.id === watchTakeId)) watchTakeId = undefined
 
   const making = asset.making ?? []
   const latest = latestSucceeded(asset)
