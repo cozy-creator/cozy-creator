@@ -825,6 +825,10 @@ fn failed_and_stopped_runs_meter_actual_run_journal_cost_not_previous_take() {
             "prior",
         )
         .unwrap();
+        // It was made for other words than the shot says now: one that suits it would be used, and nothing rendered.
+        let mut changed = three_shot_timeline();
+        changed["shots"][0]["prompt"] = json!(changed["shots"][0]["prompt"].as_str().unwrap().replace("misty", "sunny"));
+        let _ = assets::patch(State(api.clone()), AxumPath((project.id.clone(), "Movie".to_owned())), Ok(Bytes::from(json!({"fields": {VIDEO_TIMELINE: changed}}).to_string()))).await.unwrap();
 
         // Insert a FAILED run (60s @ $3.60/hr = $0.06 = 60,000 micros) and a CANCELED run
         // (45s @ $3.60/hr = $0.045 = 45,000 micros) into RunJournal!
