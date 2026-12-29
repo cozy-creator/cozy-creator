@@ -1,13 +1,27 @@
 //! Whom a shot takes over from another shot of its plan (`ShotRef::whom`): looked for in that shot's film and cut out of it before the shot is
 //! made, so that they look the same in both (cl-1848).
-use std::{collections::BTreeMap, path::{Path, PathBuf}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use api::{calcifer::goes::{FINDER, FOUND, Still}, error::Error, machine::Priority};
+use axum::{
+    extract::{Path as RoutePath, State},
+    http::{HeaderMap, HeaderValue, header},
+    response::Response,
+};
 use serde_json::{Map, Value, json};
-use strassen_media::timeline::{Shot, ShotRef, Timeline};
+use strassen_media::timeline::{
+    Shot, ShotRef, Timeline, parse_inline_frame_mention, unwrap_single_mention,
+};
 
-use super::{CANCELED, GONE, Kind, STOPPING, Target, UNMADE, UNSENT, Walk, cannot, folder, format, vault};
-use crate::vlm;
+use super::{
+    CANCELED, Doc, GONE, Kind, STOPPING, Target, UNMADE, UNSENT, Walk, cannot, folder, format,
+    media_type, vault, video_timeline,
+};
+use crate::{api::{Api, Refusal}, vlm};
 
 /// The least of a film that's searched, in seconds: one frame may be blurred or show them from behind.
 pub(super) const LEAST_S: f64 = 1.0;
@@ -15,71 +29,156 @@ pub(super) const LEAST_S: f64 = 1.0;
 /// By a reference's place among its shot's: the picture of whom it names, its hash and its file.
 pub(super) type Cutouts = BTreeMap<usize, (String, PathBuf)>;
 
-/// Owned description of one cutout needed from an upstream shot's film (`cl-1848`).
-#[derive(Clone, Debug)]
-pub(super) struct CutoutSpec {
+/// One picture that a shot needs of another shot's film.
+pub(super) struct Wanted {
     pub at: usize,
     pub name: String,
+    /// The film they're in, and what's asked of it.
     pub film: String,
     pub look: Value,
 }
 
-impl CutoutSpec {
+impl Wanted {
     /// What their picture is kept as: another film, moment or description is another picture. It begins with its film's hash, by which it goes with that
     /// film (`copies`).
-    pub(super) fn kept_as(&self) -> String {
-        cutout_key(&self.film, &self.look)
-    }
+    fn kept_as(&self) -> String { cutout_key(&self.film, &self.look) }
 
-    pub(super) fn kept(&self, dir: &Path) -> Result<Option<(String, PathBuf)>, Error> {
-        find_cached_cutout(dir, &self.kept_as())
+    pub(super) fn kept(&self, dir: &Path) -> Result<Option<(String, PathBuf)>, Error> { find_cached_cutout(dir, &self.kept_as()) }
+
+    /// Is there once they were looked for and weren't found. It says that to a person; the next render looks again.
+    fn unfound(&self, dir: &Path) -> PathBuf {
+        dir.join(self.kept_as()).with_extension("unfound")
     }
 }
 
-/// Shared J8-safe `clips` cache directory for derived artifacts (`private_io::cache(..., "clips")`).
-pub(super) fn cutout_cache_dir(
-    folder: &folder::Folder,
-    home: &platform::paths::Home,
-) -> Result<PathBuf, Error> {
-    crate::private_io::cache(
-        crate::private_io::of_path(&folder.dir)?.as_ref(),
-        home.cache_dir().join("clips"),
-        "clips",
-    )
+/// Where the pictures cut out of the project's films are kept.
+pub(super) fn cutout_cache_dir(folder: &folder::Folder, home: &platform::paths::Home) -> Result<PathBuf, Error> {
+    crate::private_io::cache(crate::private_io::of_path(&folder.dir)?.as_ref(), home.cache_dir().join("clips"), "clips")
 }
 
-/// Filename stem `<source_64_hex>-<look_16_hex>` so `purge::forget_derived` cleans it up with its film.
-pub(super) fn cutout_key(film_sha: &str, look: &Value) -> String {
+/// What the picture that `look` asks of film `film` is kept as.
+pub(super) fn cutout_key(film: &str, look: &Value) -> String {
     let hex = |digest: &str| digest.trim_start_matches("sha256:").to_owned();
-    format!("{}-{:.16}", hex(film_sha), hex(&format::digest(look)))
+    format!("{}-{:.16}", hex(film), hex(&format::digest(look)))
 }
 
-/// Look up an already-cached cutout by stem inside `dir`.
 pub(super) fn find_cached_cutout(dir: &Path, key: &str) -> Result<Option<(String, PathBuf)>, Error> {
-    let file = ["png", "webp", "jpg"]
-        .iter()
-        .map(|ext| dir.join(key).with_extension(ext))
-        .find(|file| file.is_file());
+    let file = ["png", "webp", "jpg"].iter().map(|ext| dir.join(key).with_extension(ext)).find(|file| file.is_file());
     file.map(|file| Ok((folder::hash(&file)?, file))).transpose()
 }
 
-/// Resolve all subject/place cutouts requested by `shot.refs` against upstream shots' rendered films.
-pub(super) fn wanted_for_shot(name: &str, timeline: &Timeline, shot: &Shot) -> Result<Vec<CutoutSpec>, Error> {
+fn wanted_for(at: usize, one: &ShotRef, timeline: &Timeline, name: &str) -> Result<Option<Wanted>, Error> {
+    let (ShotRef::ShotFrame { shot_id, selector, place, .. }, Some((who, looks))) = (one, one.whom()) else { return Ok(None) };
+    let missing = || cannot(name, format!("shot {shot_id} has no film yet to take {who} over from"));
+    let up = timeline.shot(shot_id).ok_or_else(missing)?;
+    let film = up.take.as_ref().ok_or_else(missing)?;
+    let from = selector.resolve_editorial_frame(up.frames, timeline.fps).map_err(|why| cannot(name, why.to_string()))?;
     let fps = timeline.fps.as_f64();
-    let mut all = vec![];
-    for (at, one) in shot.refs.iter().enumerate() {
-        let (ShotRef::ShotFrame { shot_id, selector, place, .. }, Some((who, looks))) = (one, one.whom()) else { continue };
-        let missing = || cannot(name, format!("shot {shot_id} has no film yet to take {who} over from"));
-        let up = timeline.shot(shot_id).ok_or_else(missing)?;
-        let film = up.take.as_ref().ok_or_else(missing)?;
-        let from = selector.resolve_editorial_frame(up.frames, timeline.fps).map_err(|why| cannot(name, why.to_string()))?;
-        let second = |frame: u32| f64::from(film.content_offset_frames + frame) / fps;
-        let (began, until) = (second(0), second(up.frames));
-        let from = second(from).min(until - LEAST_S).max(began);
-        let look = json!({"looks": format!("{who}: {looks}"), "place": place, "from_s": from, "until_s": until});
-        all.push(CutoutSpec { at, name: who.to_owned(), film: film.video_sha256.clone(), look });
+    let second = |frame: u32| f64::from(film.content_offset_frames + frame) / fps;
+    let (began, until) = (second(0), second(up.frames));
+    let from = second(from).min(until - LEAST_S).max(began);
+    let look = json!({"looks": format!("{who}: {looks}"), "place": place, "from_s": from, "until_s": until});
+    Ok(Some(Wanted { at, name: who.to_owned(), film: film.video_sha256.clone(), look }))
+}
+
+/// The pictures that `shot` needs of other shots' films.
+pub(super) fn wanted_for_shot(name: &str, timeline: &Timeline, shot: &Shot) -> Result<Vec<Wanted>, Error> {
+    shot.refs.iter().enumerate().filter_map(|(at, one)| wanted_for(at, one, timeline, name).transpose()).collect()
+}
+
+/// `GET /v1/projects/{id}/assets/{name}/shots/{shot}/refs/{index}/picture`: the picture of one of a
+/// shot's references — its cached cutout when one was cut out of the source shot's film, else the
+/// referenced frame extracted into `clips/<film-64-hex>-...`. Its header `Cozy-Picture` says which:
+/// `cutout`, `frame`, or the whole frame of somebody who's `unsought` (not looked for yet) or
+/// `unfound` (looked for, and H3 gets no picture of them). Returns 404 without starting any GPU work
+/// when the source shot has no playing film yet.
+pub(super) async fn picture(
+    State(api): State<Arc<Api>>,
+    RoutePath((id, name, shot_id, index)): RoutePath<(String, String, String, usize)>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    let access = vault::admit_work(&project).await.map_err(Refusal)?;
+    let home = api.machines.hubs.home().clone();
+    let (opened, len, mime, digest, shows) = tokio::task::spawn_blocking(move || {
+        let _read = access.here();
+        let ((digest, path), shows) = resolve_ref_picture(&project.folder, &home, &name, &shot_id, index)?;
+        let missing = |e: std::io::Error| {
+            Refusal(Error::new(Kind::NotFound, "file_missing", format!("{} is missing: {e}.", path.display())))
+        };
+        let opened = folder::open_regular(&path).map_err(missing)?;
+        let len = opened.metadata().map_err(missing)?.len();
+        Ok::<_, Refusal>((opened, len, media_type(&path), digest, shows))
+    })
+    .await
+    .map_err(|e| Refusal(Error::internal("ref_picture", e.to_string())))??;
+    let hex = folder::hex_of(&digest);
+    let mut response = crate::files::send(opened, len, mime, &format!("\"{hex}\""), &headers, false)
+        .map_err(|e| Refusal(Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't read reference picture: {e}."))))?;
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response.headers_mut().insert("cozy-picture", HeaderValue::from_static(shows));
+    Ok(response)
+}
+
+fn resolve_ref_picture(
+    folder: &folder::Folder,
+    home: &platform::paths::Home,
+    name: &str,
+    shot_id: &str,
+    index: usize,
+) -> Result<((String, PathBuf), &'static str), Refusal> {
+    let (doc, lock) = (Doc::load(folder).map_err(Refusal)?, folder.lock().map_err(Refusal)?);
+    let i = doc
+        .find(name)
+        .ok_or_else(|| Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("There's no {name} in this project."))))?;
+    let missing = || Refusal(Error::new(Kind::NotFound, "ref_picture_missing", "This reference has no picture yet."));
+    let Some(raw_plan) = &doc.assets[i].video_timeline else { return Err(missing()) };
+    let Ok(mut plan) = Timeline::from_value(raw_plan) else { return Err(missing()) };
+    let stand = doc.stand(&lock);
+    let order = plan
+        .schedule()
+        .map(|schedule| schedule.order)
+        .unwrap_or_else(|_| plan.shots.iter().map(|s| s.id.clone()).collect());
+    video_timeline::shots_now(&plan, &order, &doc, &lock, &stand, i, &BTreeSet::new(), None).put_in(&mut plan);
+    let Some(shot) = plan.shot(shot_id) else { return Err(missing()) };
+    let Some(one) = shot.refs.get(index) else { return Err(missing()) };
+    let mut shows = "frame";
+    let (target_id, selector) = match one {
+        ShotRef::ShotFrame { shot_id: target_id, selector, .. } => {
+            if let Ok(Some(wanted)) = wanted_for(index, one, &plan, &doc.assets[i].name) {
+                let clips_dir = cutout_cache_dir(folder, home).map_err(Refusal)?;
+                if let Some(kept) = wanted.kept(&clips_dir).map_err(Refusal)? {
+                    return Ok((kept, "cutout"));
+                }
+                shows = if wanted.unfound(&clips_dir).is_file() { "unfound" } else { "unsought" };
+            }
+            (target_id.as_str(), *selector)
+        }
+        ShotRef::Mention { mention, .. } => {
+            let Some(inner) = unwrap_single_mention(mention) else { return Err(missing()) };
+            let Some(parsed) = parse_inline_frame_mention(inner) else { return Err(missing()) };
+            let Some(selector) = parsed.selector else { return Err(missing()) };
+            (parsed.name, selector)
+        }
+        ShotRef::Digest { .. } => return Err(missing()),
+    };
+    let Some(up) = plan.shot(target_id) else { return Err(missing()) };
+    let Some(film) = up.take.as_ref() else { return Err(missing()) };
+    let Ok(local_frame) = selector.resolve_editorial_frame(up.frames, plan.fps) else { return Err(missing()) };
+    let Some(video_path) = lock
+        .files
+        .get(&film.video_sha256)
+        .filter(|f| folder.file_exists(&f.path))
+        .and_then(|f| folder.path(&f.path))
+    else {
+        return Err(missing());
+    };
+    let file_frame = (film.content_offset_frames + local_frame) as usize;
+    match video_timeline::extract_frame_ref(folder, home, &video_path, &film.video_sha256, file_frame) {
+        Ok(kept) => Ok((kept, shows)),
+        Err(err) if err.kind == Kind::Validation => Err(missing()),
+        Err(err) => Err(Refusal(err)),
     }
-    Ok(all)
 }
 
 impl Walk {
@@ -98,7 +197,7 @@ impl Walk {
             turn = self.looking.lock() => turn,
             () = self.canceled(job) => return Err(stopped()),
         };
-        let mut films: BTreeMap<&str, Vec<&CutoutSpec>> = BTreeMap::new();
+        let mut films: BTreeMap<&str, Vec<&Wanted>> = BTreeMap::new();
         {
             let access = vault::admit_work(&self.project).await?;
             tokio::task::block_in_place(|| {
@@ -168,6 +267,9 @@ impl Walk {
                     let file = vault::resolve_path(file.ok_or_else(|| lost("it didn't arrive here".into()))?)?;
                     keep_cutout(&dir, &one.kept_as(), &file).map_err(|why| lost(why.to_string()))?;
                     cut.extend(one.kept(&dir)?.map(|kept| (one.at, kept)));
+                }
+                for one in whom.iter().filter(|one| !cut.contains_key(&one.at)) {
+                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(one.unfound(&dir), "")).map_err(|why| cannot(name, why.to_string()))?;
                 }
                 drop(taking);
                 Ok::<_, Error>(())

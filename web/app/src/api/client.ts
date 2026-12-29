@@ -860,6 +860,12 @@ export class Client {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
   }
 
+  /** Picture of one of a timeline shot's references: its cached cutout when found, else the referenced frame (cl-1848). */
+  shotRefPicture(id: string, name: string, shot: string, index: number, v?: string): string {
+    const query = v ? `?v=${encodeURIComponent(v)}` : ""
+    return `${project(id)}/assets/${encodeURIComponent(name)}/shots/${encodeURIComponent(shot)}/refs/${index}/picture${query}`
+  }
+
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */
   async seen(id: string, name: string, number: number, write: Write = {}): Promise<void> {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/seen`, { method: "POST" }, { once: write.once })
