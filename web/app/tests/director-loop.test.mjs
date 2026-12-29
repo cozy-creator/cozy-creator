@@ -48,6 +48,7 @@ const {
   candidateFilmMedia,
   describeApprovalSummary,
   describeBudgetProgress,
+  describeOtherMachine,
   formatUsdMicros,
   groupCandidateFilmsByShot,
   parseUsdInputToMicros,
@@ -187,5 +188,15 @@ describe("directorLoop view-model helpers", () => {
     const m2 = candidateFilmMedia("p1", grouped[0].films[1])
     assert.equal(m2.thumbUrl, "/v1/projects/p1/thumbs/bbbb?w=320")
     assert.equal(m2.videoUrl, "/v1/projects/p1/files/bbbb.mp4")
+  })
+
+  it("names another machine and its price only while paused, and asks for a sum where none was needed before", () => {
+    const loop = (more) => ({ status: "paused", max_usd_micros: 500_000, other_machine: { name: "sting", usd_micros_per_hour: 1_430_000, estimated_per_render_usd_micros: 30_000 }, ...more })
+    assert.deepEqual(describeOtherMachine(loop()), { name: "sting", costText: "$1.43 an hour, ~$0.03 / render", needsSum: false })
+    assert.equal(describeOtherMachine(loop({ max_usd_micros: 0 })).needsSum, true)
+    assert.deepEqual(describeOtherMachine(loop({ max_usd_micros: 0, other_machine: { name: "local" } })), { name: "local", costText: "No cost on local", needsSum: false })
+    assert.match(describeOtherMachine(loop({ other_machine: { name: "sting", usd_micros_per_hour: 1_430_000 } })).costText, /isn't known yet/)
+    assert.equal(describeOtherMachine(loop({ status: "running" })), null)
+    assert.equal(describeOtherMachine(loop({ other_machine: null })), null)
   })
 })

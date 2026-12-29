@@ -37,7 +37,7 @@ use api::{
         MachineKind, MachineState, On, Status as RunStatus,
         goes::FINDER,
         project::{
-            Called, DirectorLoopCandidateFilm, DirectorLoopResume, DirectorLoopShot,
+            Called, DirectorLoopCandidateFilm, DirectorLoopMachine, DirectorLoopResume, DirectorLoopShot,
             DirectorLoopStart, DirectorLoopStatus, DirectorLoopToggled, DirectorLoopView, Runs,
             TimelineSyncCursor,
         },
@@ -88,6 +88,10 @@ pub(super) const EXTRACT_ANCHOR_TOOL: &str = "extract_subject_anchor";
 /// Exact message shown when no ready GPU machine is available (the loop never rents).
 pub(super) const NO_READY_MACHINE_MSG: &str =
     "No ready GPU machine is available; the director loop does not rent machines.";
+
+/// Its machine went while it worked. Go on looks for one again.
+const ITS_MACHINE_IS_GONE: &str = "The loop's machine isn't ready any more. Go on looks for one that is, and starts none by itself.";
+const NONE_IS_READY: &str = "No GPU machine is ready now, and the loop doesn't rent any. Go on once one is, or Stop to end it.";
 
 /// Hard ceiling on renders allowed in any single approved loop.
 pub(super) const MAX_LOOP_RENDERS: u32 = 30;
@@ -340,6 +344,9 @@ pub(super) struct DirectorLoopState {
     /// By `name_key(shot_id)`, the film that a shot plays though the loop neither made nor accepted it last: the person's choice, which stands.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chosen_films: BTreeMap<String, String>,
+    /// Its machine isn't ready any more, and this one is: it waits for the person's click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_machine: Option<DirectorLoopMachine>,
     /// Side-by-side comparison entries surfaced when retry or budget limit is reached.
     #[serde(default)]
     pub candidate_films: Vec<DirectorLoopCandidateFilm>,
@@ -413,6 +420,7 @@ impl DirectorLoopState {
             message_undo_tag: self.message_undo_tag.clone(),
             candidate_films: self.candidate_films.clone(),
             current_shot_id: self.current_shot_id.clone(),
+            other_machine: self.other_machine.clone().filter(|_| self.status == DirectorLoopStatus::Paused),
         }
     }
 
@@ -1268,6 +1276,7 @@ pub(super) async fn execute_propose_loop(
         rendered_films_by_shot: BTreeMap::new(),
         accepted_shots: BTreeMap::new(),
         chosen_films: BTreeMap::new(),
+        other_machine: None,
         candidate_films: Vec::new(),
     };
     save_state(project, &state)?;
@@ -2722,12 +2731,19 @@ pub(super) async fn prepare_resume(
     api::calcifer::machine_set(&req.on)?;
     reject_any_rent(&req.on)?;
 
-    let quote = match kept(api, project, box_name).await? {
+    // The machine it was approved for, or the one the person names now. Is that one gone, another that's ready is offered, and nothing starts.
+    let (quote, other) = match kept(api, project, box_name).await? {
         Some((name, state)) => {
             let on = if req.on.is_empty() { &state.target_on } else { &req.on };
-            quote_ready_machine_for_box(api, project, &name, &state.allowed_shots, on).await?
+            let quote = quote_ready_machine_for_box(api, project, &name, &state.allowed_shots, on).await?;
+            let same = quote.target_machine.is_some() && (quote.target_machine == state.target_machine || price_is(&quote, req.usd_micros_per_hour) && !req.on.is_empty());
+            match quote.target_machine.is_some() {
+                _ if same => (quote, None),
+                true => (quote.clone(), Some(quote)),
+                false => (quote, Some(quote_ready_machine_for_box(api, project, &name, &state.allowed_shots, &[]).await?).filter(|other| other.target_machine.is_some())),
+            }
         }
-        None => ready_machine(api, project, &req.on)?,
+        None => (ready_machine(api, project, &req.on)?, None),
     };
 
     let _access = vault::admit_root(&project.root).await?;
@@ -2769,16 +2785,29 @@ pub(super) async fn prepare_resume(
         ));
     }
 
+    if let Some(other) = other {
+        known_price(&other)?;
+        let name = other.target_machine.clone().unwrap_or_default();
+        state.status_message = match &state.target_machine {
+            Some(was) if *was != name => format!("{was} isn't ready any more, {name} is."),
+            _ => format!("The price of {name} has changed."),
+        };
+        state.other_machine = Some(DirectorLoopMachine { name, usd_micros_per_hour: other.hourly_usd_micros, estimated_per_render_usd_micros: other.estimated_per_render_usd_micros.filter(|_| !other.is_local_machine) });
+        return waits(project, state);
+    }
     if quote.target_machine.is_none() {
-        state.status = DirectorLoopStatus::Stopped;
-        state.status_message = NO_READY_MACHINE_MSG.to_owned();
-        save_state(project, &state)?;
-        let view = state.to_view();
-        keyed::answering(axum::http::StatusCode::OK, &view);
-        crate::events::project_changed(&project.folder.dir);
-        return Ok((view, None));
+        state.other_machine = None;
+        state.status_message = NONE_IS_READY.to_owned();
+        return waits(project, state);
     }
     known_price(&quote)?;
+    if let Some(sum) = req.max_usd_micros {
+        state.max_usd_micros = sum;
+    }
+    if !quote.is_local_machine && state.max_usd_micros == 0 {
+        return Err(Error::new(Kind::Validation, "director_loop_sum_missing", format!("This loop cost nothing until now, and {} costs something. Say how much it may spend in all.", quote.target_machine.as_deref().unwrap_or_default())));
+    }
+    state.other_machine = None;
 
     let (guard, cancel_rx, pause_rx, active_run) =
         LoopActiveGuard::acquire(project, &box_id, &state.proposal_id)?;
@@ -2798,6 +2827,18 @@ pub(super) async fn prepare_resume(
         view,
         Some((box_id, live_name, state, guard, cancel_rx, pause_rx, active_run)),
     ))
+}
+
+/// Whether a machine costs what was shown for it.
+fn price_is(quote: &ReadyMachineQuote, shown: Option<u64>) -> bool { quote.is_local_machine && shown.is_none() || quote.hourly_usd_micros.is_some() && quote.hourly_usd_micros == shown }
+
+/// It stays paused, and says why.
+fn waits<T>(project: &Arc<Project>, state: DirectorLoopState) -> Result<(DirectorLoopView, Option<T>), Error> {
+    save_state(project, &state)?;
+    let view = state.to_view();
+    keyed::answering(axum::http::StatusCode::OK, &view);
+    crate::events::project_changed(&project.folder.dir);
+    Ok((view, None))
 }
 
 /// Spawn detached autonomous director loop execution on `project.spawn` (for HTTP start/resume
@@ -4102,8 +4143,8 @@ async fn run_approved_loop(
                                                 // Never dispatched anything -> refund reservation & render count, stop cleanly.
                                                 state.unasked(&args.shot_id);
                                                 state.nothing_in_flight();
-                                                state.status = DirectorLoopStatus::Stopped;
-                                                state.status_message = NO_READY_MACHINE_MSG.to_owned();
+                                                state.status = DirectorLoopStatus::Paused;
+                                                state.status_message = ITS_MACHINE_IS_GONE.to_owned();
                                                 {
                                                     let _access = vault::admit_root(&project.root).await?;
                                                     if project.require_view().is_ok() {
@@ -4612,8 +4653,8 @@ async fn run_approved_loop(
                                                 Err(err) if err.code == "director_loop_no_ready_machine" => {
                                                     state.in_flight_reserved_usd_micros = 0;
                                                     state.in_flight_run_id = None;
-                                                    state.status = DirectorLoopStatus::Stopped;
-                                                    state.status_message = NO_READY_MACHINE_MSG.to_owned();
+                                                    state.status = DirectorLoopStatus::Paused;
+                                                    state.status_message = ITS_MACHINE_IS_GONE.to_owned();
                                                     let _access = vault::admit_root(&project.root).await?;
                                                     if project.require_view().is_ok() {
                                                         let _ = save_state(&project, state);

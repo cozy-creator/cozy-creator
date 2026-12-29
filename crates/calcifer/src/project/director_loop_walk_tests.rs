@@ -386,6 +386,47 @@ fn a_shot_changed_while_it_was_paused_isnt_accepted_any_more() {
     });
 }
 
+/// The loop's machine goes while it's paused. Go on names the one that's ready and its price, and begins there only by the person's click on just that.
+#[test]
+fn go_on_offers_another_machine_and_waits_for_the_click() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let end = starts(&film, Qwen4::says(&film, [])).await;
+        assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Paused);
+        let stands = |name: &str, state| {
+            let store = film.api.calcifer.store();
+            store.put_machine(&crate::store::MachineRow { state, ..store.machine(name).unwrap().unwrap() }).unwrap();
+        };
+        let asks = async |asked: DirectorLoopResume, qwen4: Arc<Qwen4>| director_loop::spawn_resume_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await.unwrap();
+
+        stands("rental", api::calcifer::MachineState::Ended);
+        let (none, began) = asks(DirectorLoopResume::default(), Qwen4::says(&film, [])).await;
+        assert!(began.is_none() && none.status == DirectorLoopStatus::Paused && none.other_machine.is_none(), "{none:?}");
+
+        let _second = silent_machine(&film.api, "second", root.path().join("second.key")).await;
+        director_loop::costs("second", None, 2_000_000);
+        let (offered, began) = asks(DirectorLoopResume::default(), Qwen4::says(&film, [])).await;
+        let other = offered.other_machine.clone().unwrap();
+        assert!(began.is_none() && offered.status == DirectorLoopStatus::Paused, "it began by itself: {offered:?}");
+        assert_eq!((other.name.as_str(), other.usd_micros_per_hour, view(&film).await.other_machine), ("second", Some(2_000_000), Some(other.clone())));
+
+        let there = |price| DirectorLoopResume { on: vec![api::calcifer::On::Machine("second".into())], usd_micros_per_hour: Some(price), ..Default::default() };
+        let (anew, began) = asks(there(1_000_000), Qwen4::says(&film, [])).await;
+        assert!(began.is_none() && anew.other_machine == Some(other), "another price than the one that was shown is taken for agreed: {anew:?}");
+
+        let (goes, began) = asks(there(2_000_000), Qwen4::says(&film, [render(S1), watch(S1), accept(S1)])).await;
+        assert_eq!((goes.status, goes.target_machine.as_deref(), goes.max_usd_micros, goes.other_machine), (DirectorLoopStatus::Running, Some("second"), 5_000_000, None));
+        film.accepted(1).await;
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        assert_eq!(store.run_by_number(1).unwrap().unwrap().machine.as_deref(), Some("second"));
+        film.asks(Method::POST, "assets/Movie/director/stop", json!({})).await;
+        assert_eq!(ends(&film, began.unwrap()).await.status, DirectorLoopStatus::Stopped);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Qwen4's own requests this time, not a script of them: the frames it asked to watch are sent to it, though no file of the project holds them.
 #[test]
 fn what_is_watched_reaches_qwen4() {

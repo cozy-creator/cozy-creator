@@ -2891,6 +2891,22 @@ pub struct DirectorLoopView {
     pub candidate_films: Vec<DirectorLoopCandidateFilm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_shot_id: Option<String>,
+    /// It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_machine: Option<DirectorLoopMachine>,
+}
+
+/// A machine that a loop could go on on, and what it costs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopMachine {
+    pub name: String,
+    /// None: it costs nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_micros_per_hour: Option<u64>,
+    /// None: nothing here says how long a render takes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_per_render_usd_micros: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2928,8 +2944,14 @@ pub struct DirectorLoopStart {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DirectorLoopResume {
+    /// Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_micros_per_hour: Option<u64>,
+    /// The most it may cost in all from now on; none: as approved. A loop that cost nothing until now needs one on a rental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd_micros: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hub: String,
 }

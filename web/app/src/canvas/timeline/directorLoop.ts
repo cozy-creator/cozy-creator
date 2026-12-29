@@ -141,3 +141,15 @@ export function canResumeLoop(loop: DirectorLoopView): boolean {
 export function canStopLoop(loop: DirectorLoopView): boolean {
   return loop.status === "running" || loop.status === "pausing" || loop.status === "paused"
 }
+
+/** Where a paused loop could go on, its own machine being gone: what it says of that, and whether a sum has to be given first. */
+export function describeOtherMachine(loop: DirectorLoopView): { name: string; costText: string; needsSum: boolean } | null {
+  const other = loop.status === "paused" ? loop.other_machine : null
+  if (!other) return null
+  if (other.usd_micros_per_hour == null) return { name: other.name, costText: `No cost on ${other.name}`, needsSum: false }
+  const each =
+    other.estimated_per_render_usd_micros == null
+      ? "how long a render takes there isn't known yet"
+      : `~${formatUsdMicros(other.estimated_per_render_usd_micros)} / render`
+  return { name: other.name, costText: `${formatUsdMicros(other.usd_micros_per_hour)} an hour, ${each}`, needsSum: loop.max_usd_micros === 0 }
+}
