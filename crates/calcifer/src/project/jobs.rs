@@ -669,7 +669,8 @@ fn sending(going: &Going) -> Job {
         gpus: going.gpus,
         asset: going.asset.clone(),
         noun: going.noun.clone(),
-        number: Some(going.number),
+        // The film of a shot is no take of its box.
+        number: (going.number > 0).then_some(going.number),
         run: (going.run > 0).then_some(going.run),
         ..Job::default()
     }
