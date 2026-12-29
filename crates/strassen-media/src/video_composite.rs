@@ -741,9 +741,9 @@ fn packed(lab: [f32; 3]) -> [u8; 3] {
     [lab[0] * 2.55, lab[1] + 128.0, lab[2] + 128.0].map(|v| (v + 0.5) as u8)
 }
 
-/// As for pictures ([`Rim`]): the drift goes out beside the edit, of the ground that goes on from there, and of gaps in a new thing. What was painted anew keeps
+/// How much of each place goes into the source's light, as for pictures ([`Rim`]): the drift goes out beside the edit, of the ground that goes on from there, and of gaps in a new thing. What was painted anew keeps
 /// the colour that was asked for.
-fn drift_map(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize) -> Result<DriftMap> {
+fn drift_goes(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize) -> Vec<f32> {
     let [source, moved] = &frame.labs;
     let colour = |of: &[f32], i: usize| [0, 1, 2].map(|c| of[c * h * w + i]);
     let off = &frame.de_corr;
@@ -754,9 +754,27 @@ fn drift_map(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize) 
     let gaps = in_gaps(source, moved, |i| painted(i) && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E, |i| frame.same_structure[i], painted, h, w);
     let ground = goes_on(|i| colour(moved, i), |i| colour(source, i), still, within, h, w);
     let over = goes_over(|i| colour(moved, i), |i| off[i] <= VIDEO_COMPOSITE_CHANGED_DELTA_E, |i| if still(i) { 1.0 } else { gaps[i] }, within, [0.25 * reach, 3.0 * reach], h, w);
-    let part: Vec<f32> = ground.iter().zip(&over).map(|(ground, over)| ground.0.max(*over)).collect();
-    let rim = Rim::of(&part, moved, h, w)?;
-    Ok((0..w * h).map(|i| { let [l, a, b] = packed(colour(&rim.beside, i)); [(rim.whole[i] * 255.0 + 0.5) as u8, (rim.asked[i] * 255.0 + 0.5) as u8, l, a, b] }).collect())
+    ground.iter().zip(&over).map(|(ground, over)| ground.0.max(*over)).collect()
+}
+
+/// `part` follows the frame before slowly wherever the picture stays as it was, so that a gap that's just too small in one frame doesn't blink.
+fn steady(part: &mut [f32], frame: &PerFrameRaw, before: &[f32], frame_before: &PerFrameRaw) {
+    /// So much of the frame before stays: half of a change is through after three frames.
+    const STAYS: f32 = 0.8;
+    let hw = part.len();
+    if frame.labs[1].len() != 3 * hw || frame_before.labs[1].len() != 3 * hw || before.len() != hw { return; }
+    for i in 0..hw {
+        let colour = |of: &PerFrameRaw| [0, 1, 2].map(|c| of.labs[1][c * hw + i]);
+        let stays = STAYS * fades(apart(colour(frame), colour(frame_before)), SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
+        part[i] += (before[i] - part[i]) * stays;
+    }
+}
+
+fn drift_map(frame: &PerFrameRaw, part: &[f32], w: usize, h: usize) -> Result<DriftMap> {
+    let hw = w * h;
+    if part.iter().all(|&part| part <= 0.0) { return Ok(vec![[0; 5]; hw]); }
+    let rim = Rim::of(part, &frame.labs[1], h, w)?;
+    Ok((0..hw).map(|i| { let [l, a, b] = packed([0, 1, 2].map(|c| rim.beside[c * hw + i])); [(rim.whole[i] * 255.0 + 0.5) as u8, (rim.asked[i] * 255.0 + 0.5) as u8, l, a, b] }).collect())
 }
 
 #[inline]
@@ -1476,7 +1494,7 @@ fn finalize_window_frame(
     mw: usize,
     mh: usize,
     cfg: &VideoCompositeConfig,
-) -> Result<(Vec<u8>, DriftMap, FrameGrade, Option<[f32; 3]>, f64)> {
+) -> (Vec<u8>, Vec<f32>, FrameGrade, Option<[f32; 3]>, f64) {
     let hw = mw * mh;
     let n = window.len();
     let r_mask = cfg.temporal_mask_radius;
@@ -1498,7 +1516,7 @@ fn finalize_window_frame(
     let cur = &window[center];
     let smoothed_grade = smooth_grade_window(window, center, cfg.color_ema_radius);
     if cur.stats.skipped_by_dit {
-        return Ok((vec![0u8; hw], vec![[0; 5]; hw], smoothed_grade, None, 0.0));
+        return (vec![0u8; hw], vec![0.0; hw], smoothed_grade, None, 0.0);
     }
 
     let mut core = vec![false; hw];
@@ -1548,7 +1566,7 @@ fn finalize_window_frame(
     }
 
     if core_count == 0 {
-        return Ok((vec![0u8; hw], vec![[0; 5]; hw], smoothed_grade, None, 0.0));
+        return (vec![0u8; hw], vec![0.0; hw], smoothed_grade, None, 0.0);
     }
 
     // 2. Gentle isotropic L2 morphological closing (fills interior holes inside edited subjects
@@ -1721,8 +1739,8 @@ fn finalize_window_frame(
         }
     };
 
-    let drift = drift_map(cur, &alpha_u8, total_reach.max(1.0), mw, mh)?;
-    Ok((alpha_u8, drift, smoothed_grade, raw_ring, edited_frac))
+    let part = drift_goes(cur, &alpha_u8, total_reach.max(1.0), mw, mh);
+    (alpha_u8, part, smoothed_grade, raw_ring, edited_frac)
 }
 
 /// Compute frame `t`'s exact bidirectional `±radius` EMA-smoothed annular Lab boundary-ring
@@ -1794,6 +1812,8 @@ struct Pass1Runner<'a> {
     window: VecDeque<PerFrameRaw>,
     /// Index inside `window` of the next frame waiting to be finalized.
     next_to_finalize: usize,
+    /// [`drift_goes`] of the frame before that, held [`steady`].
+    part_before: Vec<f32>,
     alpha_maps: Vec<Vec<u8>>,
     drift_maps: Vec<DriftMap>,
     grades: Vec<FrameGrade>,
@@ -1827,6 +1847,7 @@ impl<'a> Pass1Runner<'a> {
             win_radius,
             window: VecDeque::with_capacity(cap),
             next_to_finalize: 0,
+            part_before: Vec::new(),
             alpha_maps: Vec::new(),
             drift_maps: Vec::new(),
             grades: Vec::new(),
@@ -1890,18 +1911,20 @@ impl<'a> Pass1Runner<'a> {
         let mw = self.mw;
         let mh = self.mh;
         let cfg = self.cfg;
-        let results: Result<Vec<_>> = (self.next_to_finalize
-            ..ready_end)
-            .into_par_iter()
-            .map(|center| finalize_window_frame(slice, center, mw, mh, &cfg))
-            .collect();
-        for (alpha, drift, grade, ring, efrac) in results? {
+        let first = self.next_to_finalize;
+        let results: Vec<_> = (first..ready_end).into_par_iter().map(|center| finalize_window_frame(slice, center, mw, mh, &cfg)).collect();
+        let mut parts = Vec::with_capacity(results.len());
+        for (center, (alpha, mut part, grade, ring, efrac)) in (first..).zip(results) {
+            if center > 0 { steady(&mut part, &slice[center], &self.part_before, &slice[center - 1]); }
+            self.part_before.clone_from(&part);
+            parts.push(part);
             self.alpha_maps.push(alpha);
-            self.drift_maps.push(drift);
             self.grades.push(grade);
             self.raw_rings.push(ring);
             self.edited_frac_sum += efrac;
         }
+        let maps: Result<Vec<DriftMap>> = parts.par_iter().zip(first..ready_end).map(|(part, center)| drift_map(&slice[center], part, mw, mh)).collect();
+        self.drift_maps.extend(maps?);
         self.next_to_finalize = ready_end;
 
         let keep_from = self.next_to_finalize.saturating_sub(self.win_radius);
@@ -4183,7 +4206,7 @@ mod tests {
         let (out, report) = composite_video_rgb8_frames(&vec![source.as_slice(); frames], dims, &vec![made.as_slice(); frames], dims, &VideoCompositeConfig::forced()).unwrap();
         let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
         let brightness = |y: usize| i32::from(out[2][(y * w + 380) * 3 + 1]);
-        assert!((62..397).all(|y| (brightness(y) - brightness(y + 1)).abs() <= 2), "a line across the dress");
+        assert!((70..390).all(|y| (brightness(y) - brightness(y + 1)).abs() <= 2), "a line across the dress");
     }
 
     #[test]

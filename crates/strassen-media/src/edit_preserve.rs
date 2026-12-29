@@ -2169,8 +2169,8 @@ const EDGE_DELTA_E: f32 = 2.0;
 /// from what's alike without an edge in the original (`was`) either, also into a shadow. A new thing of which a part happens to look like what was there has the
 /// original's edges under it. From half of it on it counts, from three quarters on in full.
 fn whole_gaps(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], alike: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<f32> {
-    /// Anything smaller stands for nothing.
-    const LEAST: usize = 25;
+    // Anything smaller stands for nothing: 5 pixels by 5 of 512.
+    let least = (5 * h.max(w) / 512).pow(2);
     let beside = |i: usize| [(i % w > 0, i.wrapping_sub(1)), (i % w + 1 < w, i + 1), (i >= w, i.wrapping_sub(w)), (i + w < h * w, i + w)].into_iter().filter(|(inside, _)| *inside).map(|(_, k)| k);
     // Everything one gets to from `area` by the steps that `goes` allows.
     let all = |mut area: Vec<usize>, seen: &mut [bool], goes: &dyn Fn(usize, usize) -> bool| -> Vec<usize> {
@@ -2192,7 +2192,7 @@ fn whole_gaps(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], a
         if seen[first] { continue; }
         seen[first] = true;
         let area = all(vec![first], &mut seen, &no_edge);
-        if area.len() < LEAST { continue; }
+        if area.len() < least { continue; }
         let its: Vec<usize> = area.iter().copied().filter(|&i| alike(i)).collect();
         its.iter().for_each(|&i| reached[i] = true);
         let gap = all(its.clone(), &mut reached, &|i, k| no_edge(i, k) && apart(was(i), was(k)) < EDGE_DELTA_E);
