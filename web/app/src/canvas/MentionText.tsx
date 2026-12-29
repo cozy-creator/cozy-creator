@@ -14,7 +14,7 @@ import { clampedSelectionPoint, dragScrollVelocity, findScrollContainer, wheelDe
 import { Thumb } from "./Media"
 import { nameKey } from "./names"
 import type { Pasted } from "./pasted"
-import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, slotFieldKey, stripRolePrefix, timecode } from "./ranges"
+import { angleOf, baseOf, degrees, formatFramePoint, FPS, framePointOf, framesIn, isEditMention, mentionRoleOf, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, slotFieldKey, stripRolePrefix, timecode } from "./ranges"
 import { chipWords, isEditPlate, mentionsIn, slotDisplayLabel, slotFieldFor, withMentions } from "./text"
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
@@ -50,30 +50,49 @@ interface HistoryState {
 const COALESCE_MS = 800
 const MAX_HISTORY = 200
 
-/** What a chip says: its name in its brackets, a range of a video as timecode, and an orbit's angle in degrees. */
-function chipSaid(store: CanvasStore, name: string, asset: string): string {
+/** Extra context-specific mention options (e.g. `<seg1:last>` timeline shot frame refs). */
+export interface ExtraMentionOption {
+  readonly value: string
+  readonly label: string
+  readonly badge?: string
+  readonly shotColor?: number
+}
+
+/** What a chip says: its name in its brackets, a range of a video as timecode, an orbit's angle, or a single-frame `<segN:t>` selector. */
+function chipSaid(store: CanvasStore, name: string, asset: string, extraByValue?: ReadonlyMap<string, ExtraMentionOption>): string {
   const toolFields = store.toolFieldsOf(asset)
   const angled = angleOf(name)
   if (angled) return `${chipWords(angled.base, toolFields)} ${degrees(angled)}`
   const range = rangeOf(name)
-  if (!range) return chipWords(name, toolFields)
-  const file = store.fileOf(name, asset)
-  const fps = file?.fps ?? FPS
-  return `${chipWords(range.base, toolFields)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file, fps), fps)}`
+  if (range) {
+    const file = store.fileOf(name, asset)
+    const fps = file?.fps ?? FPS
+    return `${chipWords(range.base, toolFields)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file, fps), fps)}`
+  }
+  const fp = framePointOf(name)
+  if (fp) {
+    const extra = extraByValue?.get(name)
+    if (extra) return extra.label
+    const baseLabel = fp.base.charAt(0).toUpperCase() + fp.base.slice(1)
+    return `${baseLabel} · ${formatFramePoint(fp.selector)}`
+  }
+  return chipWords(name, toolFields)
 }
 
 /** Why its tool can't use `name` in this text, as Calcifer found it (cl-944), or null. */
 const leftOut = (unused: Unused[], name: string): string | null => unused.find((one) => one.mention === name)?.why ?? null
 
 /** A name as a chip: one gone is struck through, saying whether it was deleted, and so is one its tool can't use here, `unused`, saying why. */
-function chip(name: string, words: string, missing: boolean, unused: string | null, deleted = false): HTMLElement {
+function chip(name: string, words: string, missing: boolean, unused: string | null, deleted = false, shotColor?: number): HTMLElement {
   const el = document.createElement("span")
   const role = mentionRoleOf(name)
-  const roleClass = role.kind === "edit" ? " edit" : role.kind === "slot" ? " slot" : ""
+  const isFramePoint = Boolean(framePointOf(name))
+  const roleClass = role.kind === "edit" ? " edit" : role.kind === "slot" ? " slot" : isFramePoint ? " frame-ref" : ""
   el.className = missing ? `chip${roleClass} missing` : unused ? `chip${roleClass} ${UNSUPPORTED}` : `chip${roleClass}`
   el.contentEditable = "false"
   el.dataset.mention = name
   if (role.kind === "slot") el.dataset.slot = role.key
+  if (shotColor !== undefined) el.style.setProperty("--chip-shot-color", `var(--shot-${shotColor})`)
   el.textContent = words
   const gone = isSelf(name) ? NO_BARE_SELF : deleted ? `${baseOf(name)} was deleted` : `${baseOf(name)} is no longer here`
   el.title = missing ? gone : (unused ?? name)
@@ -82,12 +101,28 @@ function chip(name: string, words: string, missing: boolean, unused: string | nu
 
 /** A mention's chip, as loading, typing and pasting all make it: one gone, or one its tool can't use here, struck through; none for a name this
  *  project doesn't know, which stays words. */
-function chipFor(store: CanvasStore, name: string, asset: string, missing: string[], unused: Unused[]): HTMLElement | null {
+function chipFor(
+  store: CanvasStore,
+  name: string,
+  asset: string,
+  missing: string[],
+  unused: Unused[],
+  extraByValue?: ReadonlyMap<string, ExtraMentionOption>,
+): HTMLElement | null {
+  const extra = extraByValue?.get(name)
+  const fp = framePointOf(name)
+  if (extra) {
+    return chip(name, chipSaid(store, name, asset, extraByValue), false, leftOut(unused, name), false, extra.shotColor)
+  }
+  if (fp && extraByValue && [...extraByValue.keys()].some((k) => framePointOf(k)?.base.toLowerCase() === fp.base.toLowerCase())) {
+    const match = [...extraByValue.values()].find((o) => framePointOf(o.value)?.base.toLowerCase() === fp.base.toLowerCase())
+    return chip(name, chipSaid(store, name, asset, extraByValue), false, leftOut(unused, name), false, match?.shotColor)
+  }
   const said = store.mentionOf(name, asset)
   // A deleted box's name is struck at once, as Calcifer will say it (cl-919).
   const deleted = !said && store.deletedName(name)
-  if (missing.includes(name) || said?.gone || deleted || (isSelf(name) && !said)) return chip(name, chipSaid(store, name, asset), true, null, deleted)
-  return said ? chip(name, chipSaid(store, name, asset), false, leftOut(unused, name)) : null
+  if (missing.includes(name) || said?.gone || deleted || (isSelf(name) && !said)) return chip(name, chipSaid(store, name, asset, extraByValue), true, null, deleted)
+  return said ? chip(name, chipSaid(store, name, asset, extraByValue), false, leftOut(unused, name)) : null
 }
 
 /** Text as the box shows it: each `<name>` its chip (except one opened for editing in `open`), the rest words. */
@@ -99,6 +134,7 @@ function nodesOf(
   unused: Unused[],
   literal: boolean,
   open: TextSpan | null = null,
+  extraByValue?: ReadonlyMap<string, ExtraMentionOption>,
 ): (HTMLElement | Text)[] {
   if (literal) return text ? [document.createTextNode(text)] : []
   const nodes: (HTMLElement | Text)[] = []
@@ -116,7 +152,7 @@ function nodesOf(
       pushText(part.text)
     } else {
       const normalized = normalizeAngleMention(part.text.slice(1, -1))
-      const made = chipFor(store, normalized, asset, missing, unused)
+      const made = chipFor(store, normalized, asset, missing, unused, extraByValue)
       if (made) nodes.push(made)
       else pushText(part.text)
     }
@@ -447,6 +483,8 @@ export function MentionText({
   thumbs = true,
   literal = false,
   enterSubmits = false,
+  extraOptions,
+  onChipClick,
   pasted,
   onDraft,
   onSave,
@@ -470,6 +508,10 @@ export function MentionText({
   literal?: boolean
   /** Enter submits, and Shift+Enter is a new line: a chat's message. */
   enterSubmits?: boolean
+  /** Extra context-specific autocomplete entries (e.g. `<segN:t>` timeline shot frame refs). */
+  extraOptions?: readonly ExtraMentionOption[]
+  /** Optional click handler for frame-ref chips (e.g. jump timeline playhead to `<segN:t>`). */
+  onChipClick?: (mention: string) => void
   /** What of its words was pasted now, for who keeps that: Undo and Redo hand it back with the words it was of. */
   pasted?: () => Pasted | undefined
   onDraft: (text: string, pasted?: Pasted) => void
@@ -493,6 +535,12 @@ export function MentionText({
   pastedRef.current = pasted
   const [menu, setMenu] = useState<Menu | null>(null)
   const names = useSignal(store.names)
+  const extraByValue = useMemo(() => {
+    if (!extraOptions?.length) return undefined
+    const map = new Map<string, ExtraMentionOption>()
+    for (const opt of extraOptions) map.set(opt.value, opt)
+    return map
+  }, [extraOptions])
   // What its tool can't use here, as Calcifer said it: struck through, never sent.
   const told = useElement(asset)?.asset?.unused
   const unused = useMemo(() => (told ?? []).filter((one) => one.at === place), [told, place])
@@ -583,7 +631,7 @@ export function MentionText({
       openRangeRef.current = null
       paintOpen(el, null)
     }
-    const nodes = nodesOf(store, typing ? current : value, asset, missing, unused, literal, activeOpen)
+    const nodes = nodesOf(store, typing ? current : value, asset, missing, unused, literal, activeOpen, extraByValue)
     const mark = (node: globalThis.Node) => (node instanceof HTMLElement ? `\u0000${node.className}:${node.dataset.mention}:${node.textContent}:${node.title}\u0000` : node.textContent)
     const trimmed = (said: string) => said.replace(/\s+$/, "")
     // Typed, only its chips count: the line breaks a browser keeps as it types are its own.
@@ -627,7 +675,7 @@ export function MentionText({
     }
     // What it pointed into is gone: a name dropped now goes at the end.
     caret.current = null
-  }, [value, missing, store, names, asset, place, unused, literal])
+  }, [value, missing, store, names, asset, place, unused, literal, extraByValue])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: what it says, painted again whenever it's shown anew
   useLayoutEffect(() => paint(), [paint, value, names, missing])
@@ -657,7 +705,7 @@ export function MentionText({
       setMenu(null)
       const nextOpen = snap.open ? { ...snap.open } : null
       openRangeRef.current = nextOpen
-      const nodes = nodesOf(store, snap.text, asset, missing, unused, literal, nextOpen)
+      const nodes = nodesOf(store, snap.text, asset, missing, unused, literal, nextOpen, extraByValue)
       el.replaceChildren(...nodes)
       const actualText = read(el)
       lastTextRef.current = actualText
@@ -675,7 +723,7 @@ export function MentionText({
       emit(snap.pasted)
       paint()
     },
-    [asset, emit, literal, missing, paint, store, unused],
+    [asset, emit, extraByValue, literal, missing, paint, store, unused],
   )
 
   // With nothing typed since its box was opened, Undo and Redo are the box's.
@@ -714,7 +762,7 @@ export function MentionText({
       openRangeRef.current = null
       paintOpen(el, null)
       setMenu(null)
-      const nodes = nodesOf(store, beforeText, asset, missing, unused, literal, null)
+      const nodes = nodesOf(store, beforeText, asset, missing, unused, literal, null, extraByValue)
       el.replaceChildren(...nodes)
       const afterText = read(el)
       lastTextRef.current = afterText
@@ -733,7 +781,7 @@ export function MentionText({
       paint()
       return nextCaret
     },
-    [asset, emit, literal, missing, paint, recordHistory, store, unused],
+    [asset, emit, extraByValue, literal, missing, paint, recordHistory, store, unused],
   )
 
   /** Opens a closed chip as its exact raw `<mention>` text with the caret at `innerOffset` inside the brackets. */
@@ -875,7 +923,7 @@ export function MentionText({
         paintOpen(el, null)
       }
       const prevSel = selectionOffsets(el) ?? lastSelectionRef.current
-      const made = chipFor(store, name, asset, missing, unused) ?? chip(name, chipSaid(store, name, asset), true, null)
+      const made = chipFor(store, name, asset, missing, unused, extraByValue) ?? chip(name, chipSaid(store, name, asset, extraByValue), true, null)
       const after = addSpace ? document.createTextNode(" ") : null
       if (at && el.contains(at.startContainer)) {
         at.deleteContents()
@@ -900,7 +948,7 @@ export function MentionText({
       emit()
       paint()
     },
-    [emit, paint, store, asset, missing, unused, recordHistory],
+    [emit, extraByValue, paint, store, asset, missing, unused, recordHistory],
   )
 
   /** Inserts a chip from an external drop/pick, closing any open mention cleanly first. */
@@ -1151,6 +1199,12 @@ export function MentionText({
     if (!el || event.button !== 0 || event.detail > 1 || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return
     const chipEl = !literal ? (event.target as Element).closest<HTMLElement>("[data-mention]") : null
     if (chipEl && el.contains(chipEl)) {
+      const mention = chipEl.dataset.mention ?? ""
+      if (onChipClick && framePointOf(mention)) {
+        event.preventDefault()
+        onChipClick(mention)
+        return
+      }
       event.preventDefault()
       const from = openChipFromPointer(chipEl, event.clientX, event.clientY)
       if (from) startDrag(el, from, event.clientX, event.clientY)
@@ -1192,7 +1246,7 @@ export function MentionText({
       const closed = before.match(/<([^<>\s]+)>$/)
       const closedName = closed ? normalizeAngleMention(closed[1]) : null
       if (closedName && isSelf(closedName) && !store.nameOf(closedName)) say(NO_BARE_SELF)
-      if (closed && closedName && chipFor(store, closedName, asset, missing, unused)) {
+      if (closed && closedName && chipFor(store, closedName, asset, missing, unused, extraByValue)) {
         const range = document.createRange()
         range.setStart(at, selection.anchorOffset - closed[0].length)
         range.setEnd(at, selection.anchorOffset)
@@ -1215,7 +1269,13 @@ export function MentionText({
       const role = mentionRoleOf(mention)
       if (role.kind === "slot" && !existingSlots.has(role.key)) existingSlots.set(role.key, mention)
     }
-    const options = open
+    const qLower = query.toLowerCase()
+    const matchingExtras = open && extraOptions?.length
+      ? extraOptions
+          .filter((opt) => !qLower || opt.value.toLowerCase().includes(qLower) || opt.label.toLowerCase().includes(qLower))
+          .map((opt) => opt.value)
+      : []
+    const storeOptions = open
       ? store
           .namesLike(query, asset)
           .filter((name) => {
@@ -1238,8 +1298,8 @@ export function MentionText({
             const bound = existingSlots.get(role.key)
             return !bound || roleKey(bound) === roleKey(name)
           })
-          .slice(0, 8)
       : []
+    const options = [...new Set([...matchingExtras, ...storeOptions])].slice(0, 8)
     if (!open || !options.length || (editingOpen && trailing && options.length === 1 && options[0].toLowerCase() === query.toLowerCase())) {
       setMenu(null)
       return false
@@ -1517,7 +1577,7 @@ export function MentionText({
     range.deleteContents()
     const end = document.createTextNode("")
     const pasted = document.createDocumentFragment()
-    pasted.append(...nodesOf(store, pastedText, asset, missing, unused, literal), end)
+    pasted.append(...nodesOf(store, pastedText, asset, missing, unused, literal, null, extraByValue), end)
     range.insertNode(pasted)
     freshSelection.collapse(end, 0)
     const nextText = read(el)
@@ -1575,7 +1635,8 @@ export function MentionText({
           <ul ref={menuEl} className="name-menu" style={{ left: menu.x, top: menu.y }} role="listbox">
             {menu.options.map((name, i) => {
               const role = mentionRoleOf(name)
-              const optionClass = role.kind === "edit" ? " edit-option" : role.kind === "slot" ? " slot-option" : ""
+              const extraOpt = extraByValue?.get(name)
+              const optionClass = role.kind === "edit" ? " edit-option" : role.kind === "slot" ? " slot-option" : extraOpt ? " frame-option" : ""
               const toolFields = store.toolFieldsOf(asset)
               return (
                 <li
@@ -1588,7 +1649,12 @@ export function MentionText({
                     choose(name)
                   }}
                 >
-                  {role.kind === "edit" ? (
+                  {extraOpt ? (
+                    <>
+                      {extraOpt.badge && <span className="slot-badge">{extraOpt.badge}</span>}
+                      <span>{extraOpt.label}</span>
+                    </>
+                  ) : role.kind === "edit" ? (
                     <>
                       <span className="edit-badge">Edit</span>
                       <span>{stripRolePrefix(name)}</span>

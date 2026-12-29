@@ -401,6 +401,13 @@ impl Profile {
         let (family, bits) = lane.map_or(("", 0), |(kind, _)| family(kind));
         Self { bits, family: family.into(), bytes: held.values().sum(), gpu_bytes, kinds: held.into_keys().collect() }
     }
+
+    /// Where it comes among a release's lanes, the least first: in the Hub's order for 8 bits, then none narrower, then fewer bytes.
+    pub fn place(&self) -> (usize, bool, u64) {
+        let mut order = SELECTION_ORDER.iter().filter(|row| row.bits == Some(8)).chain(&SELECTION_PLAIN[..1]).flat_map(|row| row.lanes);
+        let rank = FAMILY_SPECS.iter().find(|spec| spec.name == self.family).and_then(|spec| spec.rank).unwrap_or(&self.family);
+        (order.position(|lane| *lane == rank).unwrap_or(usize::MAX), self.bits < 8, self.bytes)
+    }
 }
 
 /// A family's weight width (16, 8, 6, 5 or 4; the table's `FAMILY_SPECS`), 0 for one it does not name.

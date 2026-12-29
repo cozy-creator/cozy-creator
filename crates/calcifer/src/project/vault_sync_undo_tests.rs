@@ -233,7 +233,7 @@ async fn a_box_that_came_back_after_its_time_keeps_what_it_makes() {
             said
         };
         let whole = async |of: &Computer| assert_eq!(ok("GET", of, "integrity", Value::Null).await, r#"{"differences":[]}"#, "round {round}");
-        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1).unwrap());
         let synced = async |order: [&Computer; 3]| {
             for of in order {
                 f.sync_open(&of.1, &of.0).await.unwrap();
@@ -281,7 +281,7 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
         let older = db::OpRow { uid: "older".into(), id: 1, at_ms: 1, by: r#"{"via": "page"}"#.into(), words: "Moved one".into(), edits: "[]".into(), changes: "[]".into(), undone: None, scope: String::new() };
         folder.act(|| folder.write_ops(vec![older], vec![])).unwrap();
         folder.update_lock(|lock| lock.set_aside("one", &id, None, BTreeSet::new())).unwrap();
-        purge::purge(&folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+        purge::purge(&folder, now_ms() + purge::window_ms() + 1).unwrap();
         drop(folder);
         let hash = format!("sha256:{}", write_media(&f.a, "png", b"a new picture"));
         let conn = db::open(&at).unwrap();
@@ -350,7 +350,7 @@ async fn the_list_of_what_was_deleted_keeps_to_what_the_other_computer_did() {
     synced([&b, &a, &b]).await;
     for of in [&a, &b] {
         for _ in 0..2 {
-            purge::purge(&of.0.folder, now_ms(), &[]).unwrap();
+            purge::purge(&of.0.folder, now_ms()).unwrap();
         }
         assert!(!names::opened(&of.1).lock.assets.values().any(|held| held.holds()));
         for step in ["redo", "undo", "undo", "redo"] {
@@ -399,7 +399,7 @@ async fn a_photo_deleted_for_good_comes_back_only_if_something_names_it() {
         ok("PATCH", &a, "assets/actor", without).await;
         ok("DELETE", &a, "assets/actor", Value::Null).await;
         assert!(serde_json::from_str::<Deleted>(&ask("GET", &a, "deleted", Value::Null).await.1).unwrap().synced);
-        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+        let ends = |of: &Computer| drop(purge::purge(&of.0.folder, now_ms() + purge::window_ms() + 1).unwrap());
         ends(&a);
         assert!(!here(&f.a) && here(&f.b), "its time is over on A");
         synced([&a, &b, &a]).await;

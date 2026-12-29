@@ -7,6 +7,9 @@
 //! start, and after a lock. Of a plain project only its own packages are there, and while a run goes its files in and out (cl-1688),
 //! which have a marker of their own. Pictures that a function of Cozy's takes out of a video have none: a piece of each is looked for.
 //!
+//! First, on a person's own computer: an encrypted project's run ends there for want of a model and a network, and says which model. Of
+//! that no log and no other file of Cozy's has a word.
+//!
 //! Not seen: a digest of what a project sent, and what the engine writes for a card. Needs FUSE, `mkfs.ext4`, `fuse2fs`, `cc`, and
 //! `qemu-storage-daemon`, which keeps the log, and a computer that doesn't swap to a disk: its rental would refuse the encrypted runs.
 use std::{
@@ -340,7 +343,54 @@ impl User<'_> {
     }
 }
 
+/// The stand-in for a card's driver, in `driver`.
+fn card(driver: &Path) -> Result<(), JourneyError> {
+    std::fs::create_dir(driver)?;
+    let [source, nvml, cuda] = ["card.c", "libnvidia-ml.so.1", "libcuda.so.1"].map(|name| driver.join(name));
+    std::fs::write(&source, include_str!("card.c"))?;
+    tool("cc", &["-shared".as_ref(), "-fPIC".as_ref(), "-o".as_ref(), nvml.as_ref(), source.as_ref()])?;
+    std::fs::copy(&nvml, &cuda)?;
+    Ok(())
+}
+
+/// An encrypted project's run on a person's own computer that has no network and not the run's model.
+fn without_a_network(config: &HarnessConfig, runner: &CozyRunner) -> Result<(), JourneyError> {
+    // A connection that's refused is told with the whole address it was for, and so is one that isn't tried again a moment later.
+    let refuses = format!("hub_url = \"http://127.0.0.1:{}\"\n", free_loopback_port()?);
+    let home = IsolatedHome::start_prepared(&config.cozy_bin, Some(&refuses), |root| card(&root.join("driver")))?;
+    let runner = runner.at(home.env());
+    let mut secret = ScratchProject::allocate("j8_own", home.env(), config.keep_on_failure)?;
+    let pass = secret.write_support_file("pass.txt", &random_hex(16))?;
+    let (at, pass) = (secret.path.to_string_lossy().into_owned(), pass.to_string_lossy().into_owned());
+    let made = runner.run_json("new, encrypted, on one's own computer", &["new", &at, "--passphrase-file", &pass, "--no-open", "--json"], home.path())?;
+    let view = PathBuf::from(made["view"].as_str().ok_or_else(|| failed(format!("no view: {made}")))?);
+    let marker = format!("e{}", random_hex(12));
+    // Without a release: the first question is for the model by its name.
+    let model = format!("model={marker}/model");
+    for prompt in ["first", "second"] {
+        let ran = runner.run_raw("a model that isn't here", &["run", "flux.3-klein/image", &format!("prompt={marker} {prompt}"), "--model", &model, "--no-enhance", "--on", "local", "--json"], &view)?;
+        let said = format!("{}{}", ran.stdout, ran.stderr);
+        if !["model_needs_connection", &format!("{marker}/model")].iter().all(|word| said.contains(word)) {
+            return Err(failed(format!("the run should say which model needs a connection: {said}")));
+        }
+    }
+    if scan_dir_for_plaintext(&view, marker.as_bytes())?.is_empty() {
+        return Err(failed("the project's own records don't have the model: the search proves nothing"));
+    }
+    let clean = |when: &str| match [".cozy", "cache", "config"].map(|dir| scan_dir_for_plaintext(&home.path().join(dir), marker.as_bytes())).into_iter().collect::<Result<Vec<_>, _>>()?.concat() {
+        // The open project itself is seen there.
+        found if found.iter().all(|file| file.starts_with(&view)) => Ok(()),
+        found => Err(failed(format!("{when}, files of this computer have a word of an encrypted project's run: {found:?}"))),
+    };
+    clean("after the run")?;
+    runner.run_json("lock", &["lock", &at, "--json"], home.path())?;
+    clean("after a lock")?;
+    secret.mark_succeeded();
+    Ok(())
+}
+
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
+    without_a_network(config, runner)?;
     let home = IsolatedHome::start_with_config(&config.cozy_bin, Some(NO_HUB))?;
     let runner = runner.at(home.env());
     let mut plain = ScratchProject::allocate("j8_plain", home.env(), config.keep_on_failure)?;
@@ -378,11 +428,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     std::fs::create_dir_all(&update)?;
     std::fs::write(update.join("manual-engine-override"), "")?;
     let driver = home.path().join("driver");
-    std::fs::create_dir(&driver)?;
-    let [source, nvml, cuda] = ["card.c", "libnvidia-ml.so.1", "libcuda.so.1"].map(|name| driver.join(name));
-    std::fs::write(&source, include_str!("card.c"))?;
-    tool("cc", &["-shared".as_ref(), "-fPIC".as_ref(), "-o".as_ref(), nvml.as_ref(), source.as_ref()])?;
-    std::fs::copy(&nvml, &cuda)?;
+    card(&driver)?;
     let mut rental = Rental { cozy: &config.cozy_bin, at: &disk.at, driver, port: free_loopback_port()?.to_string(), engine: None };
     rental.start()?;
     let cert = std::fs::read_to_string(disk.at.join("root/run/cozy/bootstrap/tls.crt"))?;

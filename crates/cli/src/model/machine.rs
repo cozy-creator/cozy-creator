@@ -74,6 +74,9 @@ pub(crate) async fn download(ctx: &Context, args: Download) -> Result<ExitCode, 
 pub(super) async fn download_to(ctx: &Context, mut ask: ModelDownload, on: Option<api::calcifer::On>) -> Result<ExitCode, Error> {
     crate::send::held(ctx, &mut ask.model, &mut ask.name, false).await?;
     let run = crate::run::job(ctx, job::MODEL_DOWNLOAD, &ask, on, None, None).await?;
+    if run.machine.as_deref() == Some("local") {
+        crate::settings::unbudgeted(ctx).await?;
+    }
     let run = crate::run::carry_out(ctx, run).await?;
     made(ctx, &run, true);
     Ok(crate::run::exit_code(&run))

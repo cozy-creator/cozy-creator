@@ -7,6 +7,7 @@ name: rc-dev
 # what a lock or a machine took minutes before still resolves. Its SHA256SUMS names every file there, the newest build of each kind first: each reader (Calcifer,
 # the e2e, `changed` below) takes the first line that fits. A push that changes nothing builds nothing, so a machine
 # restarts only for its own software.
+# Beside them lie the kernels that the kept builds name (cr-404). SHA256SUMS doesn't list those: KERNEL-PINS-<hash12>.toml does.
 # By hand: gh workflow run rc-dev.yaml -R cozy-creator/cozy-creator --ref rc/<x.y.z>
 on:
   push:
@@ -48,6 +49,7 @@ jobs:
     outputs:
       build: ${{ steps.changed.outputs.build }}
       rc_number: ${{ steps.changed.outputs.rc_number }}
+      release: ${{ steps.changed.outputs.release }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -217,6 +219,7 @@ jobs:
           {
             echo "build=$build"
             echo "rc_number=$rc_number"
+            echo "release=rc-$VER"
           } >> "$GITHUB_OUTPUT"
           if [ -n "$build" ]; then
             echo "builds: ${build} (rc_number=${rc_number}, reserved v${VER}-rc.${rc_number})" >> "$GITHUB_STEP_SUMMARY"
@@ -224,8 +227,7 @@ jobs:
             echo "builds: none (nothing in the unified cozy binary changed)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  # Build or reuse content-addressed CUDA/Metal kernel blobs (`kernel-blobs-<hash12>`)
-  # and emit verified `kernel-pins.toml` baked into `cozy` (`cr-404`).
+  # The kernels, in this RC's release before the `cozy` that names them (`cr-404`).
   kernels:
     needs: changed
     if: needs.changed.outputs.build != '' || inputs.platform_set == 'all'
@@ -237,6 +239,7 @@ jobs:
     uses: ./.github/workflows/_build-kernels.yaml
     with:
       platform_set: ${{ inputs.platform_set || 'linux-x86_64' }}
+      release: ${{ needs.changed.outputs.release }}
       sha: ${{ github.sha }}
 
   build:
@@ -255,7 +258,7 @@ jobs:
       rc_number: ${{ needs.changed.outputs.rc_number }}
 
   publish:
-    needs: [changed, build]
+    needs: [changed, kernels, build]
     concurrency:
       group: rc-dev-publish-${{ github.ref_name }}
       cancel-in-progress: false
@@ -342,6 +345,14 @@ jobs:
         with:
           pattern: '*-${{ github.sha }}'
           path: artifacts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.kernels.outputs.pins_artifact_name }}
+          path: pins
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: src
+          fetch-depth: 0
       # Prepare new unique RC binary + SHA256SUMS first, attest BOTH with Sigstore (xs-248), then
       # upload the binary + its bundle (no --clobber) and atomically swap SHA256SUMS.sigstore.jsonl
       # BEFORE SHA256SUMS so every reader (cozy update --rc, Calcifer rc.rs, pod-boot rc_autoupdate)
@@ -420,6 +431,7 @@ jobs:
               case $name in
                 SHA256SUMS | SHA256SUMS.old | SHA256SUMS.new | SHA256SUMS.sigstore.jsonl | SHA256SUMS.sigstore.jsonl.old | SHA256SUMS.sigstore.jsonl.new | *.sigstore.jsonl)
                   continue ;;
+                KERNEL-PINS-* | cuda-runtime-* | *strassen_kernels_*) continue ;;
               esac
               if ! grep -qxF "$name" <<< "$named" && ! printf '%s\n' "${files[@]}" | grep -qxF "$name"; then
                 gh release download "$tag" -R "$REPO" -p "$name" -D ../unnamed --clobber
@@ -465,6 +477,7 @@ jobs:
           set -euo pipefail
           tag="$TAG"
           [ -n "$SUMS_BUNDLE" ] && [ -f "$SUMS_BUNDLE" ] || { echo "::error::missing SHA256SUMS attestation bundle"; exit 1; }
+          src/scripts/ci/kernel-release.sh check "$tag" pins/kernel-pins.toml
           cd up
           held=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')
           # Upload unique RC binary and its per-file Sigstore bundle WITHOUT --clobber (xs-248).
@@ -532,7 +545,18 @@ jobs:
 
           kept_files=$(awk '{print $2}' SHA256SUMS)
           listed=" $(printf '%s\n' "$kept_files" | tr '\n' ' ') $(printf '%s\n' "$kept_files" | awk 'NF {print $1 ".sigstore.jsonl"}' | tr '\n' ' ') SHA256SUMS SHA256SUMS.old SHA256SUMS.new SHA256SUMS.sigstore.jsonl SHA256SUMS.sigstore.jsonl.old SHA256SUMS.sigstore.jsonl.new "
+          # Kernels stay while a kept build names them, or a commit since this one may be building with them.
+          builds=$(sed -n 's/.*+g\([0-9a-f]\{8\}\)-.*/\1/p' <<< "$kept_files" | sort -u)
+          git -C ../src fetch -q origin "$BRANCH"
+          since=$(git -C ../src rev-list "$SHA..FETCH_HEAD")
+          # shellcheck disable=SC2086  # a word each
+          kernels=$(../src/scripts/ci/kernel-release.sh hash12 ../src "$SHA" $builds $since) \
+            || { echo "::warning::which kernels the kept builds name can't be told, so all stay"; kernels=; }
           for name in $held; do
+            case $name in KERNEL-PINS-* | cuda-runtime-* | *strassen_kernels_*)
+              hash12=$(grep -oE '[0-9a-f]{12}' <<< "$name" | tail -1)
+              if [ -z "$kernels" ] || grep -qxF "$hash12" <<< "$kernels"; then continue; fi ;;
+            esac
             case $listed in *" $name "*) ;; *) gh release delete-asset "$tag" "$name" -R "$REPO" -y ;; esac
           done
           gh release edit "$tag" -R "$REPO" --notes "$BRANCH at $SHA (built: $BUILD) and the newest earlier builds (up to $KEEP of each), for dev homes (cl-922)."

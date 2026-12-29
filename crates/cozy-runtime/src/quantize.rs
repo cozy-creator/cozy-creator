@@ -1210,6 +1210,7 @@ mod tests {
                     inputs: BTreeMap::new(),
                     trees: BTreeMap::new(),
                     sources,
+                    strengths: BTreeMap::new(),
                     unbound: BTreeMap::new(),
                     weights,
                     destination: String::new(),

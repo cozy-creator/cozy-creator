@@ -482,6 +482,7 @@ pub(super) async fn caption_asset(
         stop: Vec::new(),
         priority: ::api::machine::Priority::Interactive,
         allow_rent: true,
+        downloads: Default::default(),
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
 

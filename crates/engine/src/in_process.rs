@@ -319,6 +319,7 @@ impl InProcessHost {
                 grant,
                 visible_devices,
                 gpu_memory_limit,
+                models_budget,
                 mode,
                 display_pace,
                 logs,
@@ -381,11 +382,11 @@ impl InProcessHost {
                 .map(|stuck| format!("the engine before this one ({})", stuck.line()));
             let (owner_lock, store_writer, store) =
                 crate::serve::own(&engine, &layout.store, false, holder.as_deref())?;
-            crate::reclaim::share(&store);
+            crate::reclaim::share(&store, models_budget);
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
-            let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
+            let origin = crate::origin::Machine::with(store.clone(), layout.cache.as_deref(), true)?;
             // Before the sweep: earlier executor scopes are found where this machine's go.
             if mode == ::api::config::MachineMode::Shared {
                 group_apart(&engine);
@@ -1311,6 +1312,11 @@ impl InProcessMachine {
         *crate::reclaim::WAITED_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waited_for);
     }
 
+    /// Its models may take `most` in all from now on (`machine.models_budget`).
+    pub fn models_budget(&self, most: Option<u64>) {
+        if let Ok(live) = self.live() { live.runs.service.models_budget(most); }
+    }
+
     /// Notifies the local machine that project `project`'s folder is gone.
     pub async fn project_gone(&self, project: &str) -> Result<(), InProcessError> {
         let live = self.live()?;
@@ -1374,6 +1380,21 @@ impl InProcessMachine {
                 crate::private_io::close(&descriptor, &actor).map_err(|_| {
                     Error::conflict("private_storage_busy", "private input/output handles are still in use")
                 })
+            })
+            .await
+            .map_err(InProcessError::from)
+        })
+        .await
+    }
+
+    /// `Objects::clear_project`, of the selected project.
+    pub async fn clear_private(&self, since_ms: i64, gone: Vec<String>) -> Result<bool, InProcessError> {
+        let live = self.live()?;
+        let descriptor = self.ensure_private(&live).await?.ok_or_else(|| Error::forbidden("private_storage_scope", "no private workspace was selected"))?;
+        crate::private_io::request_optional(Some(descriptor.clone()), async move {
+            blocking(&live.runs, move |runs| {
+                runs.purge_private_wasm_memo(&descriptor.project_id);
+                runs.objects.clear_project(since_ms, &gone).map_err(|error| Error::from(crate::objects::Refused::from(error)))
             })
             .await
             .map_err(InProcessError::from)
@@ -2903,6 +2924,8 @@ mod tests {
         config.machine.root = Some(dir.join("machine-root"));
         config.machine.store = Some(dir.join("tensorfs-store"));
         config.machine.visible_devices = Some(String::new());
+        // Nobody is there to say how much of this computer models may take.
+        config.machine.models_budget = Some(500_000_000_000);
         LocalBootOptions {
             home,
             config,
@@ -3233,6 +3256,17 @@ mod tests {
         drop(records);
         let next = InProcessMachine::boot_local(options()).await.unwrap();
         says("needs_access", format!(" run={}", numbers[2])).await;
+        // A LoRA is asked for by its name; nothing answers, and a moment later that isn't tried again.
+        let runs = next.live().unwrap().runs.clone();
+        let source = crate::hub::Source { origin: origin.clone(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
+        for _ in 0..2 {
+            let named = crate::published::Named { model: format!("{MARK}/lora"), ..Default::default() };
+            let asked = tokio::task::block_in_place(|| runs.publisher.resolve(&runs.service, &source, named, &Default::default(), 0, ""));
+            let (code, why) = asked.unwrap_err();
+            assert!(code == crate::published::NEEDS_CONNECTION && why.contains(MARK), "{code}: {why}");
+        }
+        says("a model needs its Hub", String::new()).await;
+        drop(runs);
         stop(next);
 
         let log = log();
@@ -3349,7 +3383,7 @@ mod tests {
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
             holds.lock().unwrap().extend([&header, &tree].map(|object| (object.sha256.clone(), object.length)));
-            crate::held_models::Pulled { model: "author/held".into(), release: "0.1.0".into(), lane: "bf16".into(), tree }.record(store).unwrap();
+            crate::held_models::Pulled { model: "author/held".into(), release: "0.1.0".into(), lane: "bf16".into(), tree }.record(store, &origin, true).unwrap();
             let card = serde_json::json!({"format": "cozy.package.interface/1", "application": "held:app", "entrypoints": [
                 {"name": "run", "accelerator": false, "models": [{"path": "run.models.model", "class": "Model", "components": ["transformer"]}]}]});
             let (generation, runtime) = ("b".repeat(32), dir.path().join("cozy-runtime"));
@@ -3381,7 +3415,7 @@ mod tests {
             {"path": "run.models.provided", "class": "Model"}, {"path": "run.models.signed_in", "class": "Model"}]}]});
         let ahead = crate::published::Request {
             run: "signed-in".into(),
-            source: Some(crate::hub::Source { origin: origin.clone(), ca_der: None, capability: crate::hub::Capability::offer(&actor_id(machine.actor), &signed).unwrap() }),
+            source: Some(crate::hub::Source { origin: origin.clone(), ca_der: None, capability: crate::hub::Capability::offer(&actor_id(machine.actor), &signed).unwrap(), local: Default::default(), known_as: String::new() }),
             package: "author/ahead".into(),
             release: String::new(),
             digest: String::new(),
@@ -3452,6 +3486,171 @@ mod tests {
         in_project.cancel("in-project").await.unwrap();
         assert!(writes());
         stop(next);
+    }
+
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn nobody_is_asked_for_what_is_here() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "in_process::tests::a_hub_that_only_counts", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    /// cr-798: with everything here, a run of a computer's owner opens no connection to the Hub, not one, whatever it's named by. What
+    /// isn't here waits for its sender's sign-in, and another's run is the Hub's to answer, after the owner's as before it.
+    #[ignore = "run by nobody_is_asked_for_what_is_here"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hub_that_only_counts() {
+        use crate::journal::State;
+        use std::sync::atomic::Ordering;
+        use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", hub.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let knocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (counted, hears) = (knocks.clone(), heard.clone());
+        std::thread::spawn(move || for socket in hub.incoming() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let (mut socket, mut said) = (socket.unwrap(), [0; 8192]);
+            let read = std::io::Read::read(&mut socket, &mut said).unwrap_or(0);
+            hears.lock().unwrap().push(String::from_utf8_lossy(&said[..read]).into_owned());
+            let _ = std::io::Write::write_all(&mut socket, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 18)).await.unwrap();
+        let machine = host.machine();
+        let guest = VerifiedActor { public_key: [9; 32], owner: false, owns_machine: false };
+        let guest = InProcessMachine { actor: guest, ..machine.clone() };
+        let runs = host.live().unwrap().runs.clone();
+        let store = runs.publisher.store();
+        let held = |name: &str| {
+            let weights = store.put_bytes(&[name.len() as u8; 4096]).unwrap();
+            let tensor = Tensor { key: "w".into(), dtype: Dtype::F32, shape: vec![32, 32], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+            let part = Component { name: "transformer".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+            let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+            let part = ComponentV2 { component: part, arch: "test.weights/1".into(), groups, tensor_groups: vec![0] };
+            let header = Header::new_v2(vec![weights], None, vec![part], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            crate::held_models::Pulled { model: name.into(), release: "0.1.1".into(), lane: "bf16".into(), tree: tree.clone() }.record(store, &origin, true).unwrap();
+            (header, tree)
+        };
+        let (header, tree) = held("author/private");
+        let card = serde_json::json!({"format": "cozy.package.interface/1", "application": "held:app", "entrypoints": [
+            {"name": "run", "accelerator": false, "models": [{"path": "run.models.model", "class": "Model", "components": ["transformer"]}]}]});
+        let (generation, runtime) = ("b".repeat(32), dir.path().join("cozy-runtime"));
+        std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let native = crate::native_executor::NativeExecutor::Strassen(runtime);
+        crate::published::publish_native_generation(runs.service.catalog.root(), &generation, "acme/held", "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        for of in [&machine, &guest] {
+            runs.service.engine.bind_installation(crate::journal::Installation {
+                actor: actor_id(of.actor), alias: "held".into(), generation: generation.clone(), package: "acme/held".into(), release: "0.1.0".into(), interface: interface.clone(), ..Default::default()
+            }).unwrap();
+        }
+        // A run of `model`, until it's past its preparation: its state then, and why it failed.
+        let run = async |of: &InProcessMachine, id: &str, model: v1::ModelChoice, signs: bool| {
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Installation("held".into())),
+                entrypoint: "run".into(),
+                models: vec![v1::ModelChoice { parameter: "model".into(), ..model }],
+                hub: Some(v1::HubAccess { origin: origin.clone(), signs, ..Default::default() }),
+                ..Default::default()
+            };
+            let sent = of.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap().0;
+            sent.into_iter().for_each(|run| drop(run.unwrap()));
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let run = runs.service.engine.get_public(Some(&actor_id(of.actor)), id).unwrap();
+                match (run.state, run.waiting_reason.as_deref()) {
+                    (State::Queued, Some(crate::journal::PREPARING)) => (),
+                    (State::Queued, Some(waits)) => return (waits.to_owned(), String::new()),
+                    (state, _) => return (format!("{state:?}").to_lowercase(), run.failure.unwrap_or_default()),
+                }
+                assert!(std::time::Instant::now() < until, "{id} is still being prepared");
+                tokio::time::sleep(Duration::from_micros(100)).await;
+            }
+        };
+        let named = |release: &str| v1::ModelChoice { model: "author/private".into(), release: release.into(), ..Default::default() };
+        let by_tree = v1::ModelChoice { model: "author/private".into(), manifest: tree.id(), ..Default::default() };
+        let by_header = v1::ModelChoice { manifest: header.id(), manifest_length: header.length, ..Default::default() };
+        let ways = [("name", named("")), ("release", named("0.1.0")), ("tree", by_tree), ("header", by_header)];
+        let refused = async |when: &str| {
+            for (way, model) in &ways {
+                let (state, why) = run(&guest, &format!("{way}-{when}"), model.clone(), false).await;
+                assert!(state == "failed" && why.contains("model_resolution_failed"), "another's run by {way}, {when}: {state} {why}");
+            }
+        };
+        refused("before").await;
+        knocks.store(0, Ordering::SeqCst);
+        for (way, model) in &ways {
+            for signs in [true, false] {
+                let (state, why) = run(&machine, &format!("{way}-{signs}"), model.clone(), signs).await;
+                assert!(!["needs_access", "canceled"].contains(&state.as_str()) && !why.contains("model_") && !why.contains("Hub"), "by {way}: {state} {why}");
+            }
+        }
+        let missing = v1::ModelChoice { model: "author/missing".into(), release: "0.1.0".into(), ..Default::default() };
+        assert_eq!(run(&machine, "missing", missing, true).await.0, "needs_access");
+        assert_eq!(knocks.load(Ordering::SeqCst), 0, "somebody asked");
+        // Many wait at once, and each is sent again the moment that shows, some canceled just before or after: one preparation takes each
+        // up, a cancel reaches it, and the Hub hears of each no more than of one that never waited.
+        let lacks = |name: String| v1::ModelChoice { model: name, release: "0.1.0".into(), ..Default::default() };
+        run(&machine, "plain", lacks("author/plain".into()), false).await;
+        let heard_of = |name: &str| heard.lock().unwrap().iter().filter(|said| said.contains(name)).count();
+        let once = heard_of("author/plain");
+        let again = futures_util::future::join_all((0..48).map(|n| {
+            let (machine, id, name) = (machine.clone(), format!("again-{n}"), format!("author/lacks-{n}x"));
+            let (run, model) = (&run, lacks(name.clone()));
+            async move {
+                assert_eq!(run(&machine, &id, model.clone(), true).await.0, "needs_access");
+                if n % 3 == 1 { machine.cancel(&id).await.unwrap(); }
+                let sent = run(&machine, &id, model.clone(), false);
+                let canceled = async { if n % 3 == 2 { machine.cancel(&id).await.unwrap(); } };
+                let ((state, _), ()) = futures_util::future::join(sent, canceled).await;
+                (n, name, state)
+            }
+        })).await;
+        assert!(once > 0);
+        for (n, name, state) in &again {
+            match n % 3 {
+                0 => assert_eq!((state.as_str(), heard_of(name)), ("failed", once), "{n}"),
+                1 => assert_eq!((state.as_str(), heard_of(name)), ("canceled", 0), "{n}"),
+                _ => assert!(["canceled", "failed"].contains(&state.as_str()) && heard_of(name) <= once, "{n}: {state}"),
+            }
+        }
+        // The step by itself, with nothing of a send in between: who takes a run up the moment it shows that it waits keeps it, and its stop.
+        tokio::task::block_in_place(|| {
+            let engine = &runs.service.engine;
+            let id = engine.get_public(Some(&actor_id(machine.actor)), "missing").unwrap().id;
+            for round in 0..500 {
+                assert!(engine.unpark(&id).unwrap());
+                let first = engine.stoppable(&id);
+                let next = std::thread::scope(|threads| {
+                    let next = threads.spawn(|| {
+                        while !engine.unpark(&id).unwrap() { std::hint::spin_loop(); }
+                        engine.stoppable(&id)
+                    });
+                    engine.park(&id).unwrap();
+                    drop(first);
+                    next.join().unwrap()
+                });
+                assert!(engine.owns_key(&engine.run_key(&id)) && engine.is_preparing(&id), "round {round}");
+                engine.park(&id).unwrap();
+                drop(next);
+            }
+        });
+        refused("after").await;
+        assert!(knocks.load(Ordering::SeqCst) > 0);
+        drop(runs);
+        stop(host);
     }
 
     /// A package whose log says that it computes, before it does `body`.
@@ -3719,6 +3918,45 @@ mod tests {
             stop(host);
             let (holds, _) = crate::execution::tests::scan_dir_for_canaries(dir.path(), &[project.project_id.as_bytes()]);
             assert!(holds.is_empty(), "{hears}: {holds:?}");
+        }
+    }
+
+    /// A project deleted a file for good: this machine has it no more, nor names it. The project's next run goes as the first did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_objects_go_once_it_deleted_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 23)).await.unwrap();
+        let (project, token, _) = project(dir.path());
+        let machine = host.machine().with_private(project.clone(), token);
+        let area = project.view_root.join(".vault-machine");
+        let picture = project.view_root.join("sent.png");
+        std::fs::write(&picture, b"a grey heron").unwrap();
+        let sha = tensorfs::sha256::hex_digest(b"a grey heron");
+        let held = || crate::execution::tests::scan_dir_for_canaries(&area, &[b"a grey heron", sha.as_bytes()]);
+        for id in ["first", "second"] {
+            machine.put_objects(vec![(format!("sha256:{sha}"), 12, picture.clone())]).await.unwrap();
+            send_own(&machine, &project, id).await;
+            trapped(&machine, id).await;
+            machine.purge_artifacts(id).await.unwrap();
+            assert!(!held().0.is_empty(), "{id}: it was sent there");
+            std::fs::create_dir_all(area.join("parts")).unwrap();
+            std::fs::write(area.join("parts/whole.json"), format!(r#"[{{"sha256":"{sha}","length":12}}]"#)).unwrap();
+
+            // A run that begins to be sent after `since` finds it here. Its use is noted only a minute after the last one.
+            let there = || held().0.iter().any(|path| path.ends_with(&sha));
+            let since = jiff::Timestamp::now().as_millisecond();
+            machine.put_objects(vec![(format!("sha256:{sha}"), 12, picture.clone())]).await.unwrap();
+            assert!(machine.clear_private(since, vec![]).await.unwrap() && there(), "{id}: that run may read it");
+            // Itself deleted, or used by none for that long.
+            let (since, gone) = if id == "first" { (since, vec![sha.clone()]) } else { (i64::MAX, vec![]) };
+            machine.clear_private(since, gone).await.unwrap();
+            let left: Vec<_> = held().0.into_iter().filter(|path| !path.to_string_lossy().contains("sqlite3")).collect();
+            assert!(left.is_empty(), "{id}: {left:?}");
+            let records = rusqlite::Connection::open(area.join("objects.sqlite3")).unwrap();
+            for table in ["objects", "object_uses", "run_objects"] {
+                let named = records.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE sha256 = ?1"), [&sha], |row| row.get::<_, i64>(0));
+                assert_eq!(named.unwrap(), 0, "{id}: {table}");
+            }
         }
     }
 

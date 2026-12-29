@@ -180,7 +180,37 @@ rewriter?: string | null,
 /**
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
-inferred_params?: { [key in string]: JsonValue }, };
+inferred_params?: { [key in string]: JsonValue },
+/**
+ * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+ */
+shot?: string | null, };
+
+/**
+ * A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
+ * may take of it; after that only where they allowed less than Cozy needs to run well. A rental never waits for it.
+ */
+export type Asks = {
+/**
+ * `Cozy keeps its models on this computer, up to 100 GB.` Or `This downloads 19 GB first (FLUX.3 Klein).`
+ */
+line: string,
+/**
+ * What is free, what the models take, and what this render downloads.
+ */
+detail: string,
+/**
+ * What it downloads: `19 GB`.
+ */
+size: string,
+/**
+ * The budget to agree to, or to change. None: there's one.
+ */
+budget?: Budget | null,
+/**
+ * `NoRoom::missed`.
+ */
+missed?: MissedRental | null, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -222,6 +252,14 @@ last_number: number,
  * Each one's hash prefix, what a box's `approved` names it by.
  */
 prefixes?: Array<VersionPrefix>,
+/**
+ * The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
+ */
+films?: Array<ShotFilm>,
+/**
+ * What a render of it makes. Only of a video whose timeline is made shot by shot.
+ */
+will_make?: WillMake | null,
 /**
  * The version that is its state.
  */
@@ -566,6 +604,19 @@ needs_cozy?: string,
 updates_cozy?: boolean, };
 
 /**
+ * What Cozy's models may take in all on a person's own computer (`machine.models_budget`), as it's offered to them.
+ */
+export type Budget = { offered_bytes: number,
+/**
+ * The disk allows no more.
+ */
+most_bytes: number,
+/**
+ * With less than this Cozy asks before each download.
+ */
+enough_bytes: number, };
+
+/**
  * Who made a change to a project: the page (`client` names its tab), the CLI, a chat box of the project (`client` is its name), or another client of the API.
  */
 export type By = {
@@ -899,6 +950,18 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
  * Content's name on the wire: `sha256:` and 64 lowercase hex characters.
  */
 export type Digest = string;
+
+export type DirectorCleared = { box_id: string, cleared: number, };
+
+export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
+
+export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
+
+export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
+
+export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null, timeline_etag: string, };
+
+export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, pasted?: Array<[number, number]>, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, undo_tag?: string | null, };
 
 /**
  * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
@@ -1835,6 +1898,10 @@ disk_room_bytes: number,
  */
 disk_leaves_bytes: number,
 /**
+ * The most that models may take there, as its person set it (`machine.models_budget`); 0: not set.
+ */
+disk_budget_bytes: number,
+/**
  * The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
  * has room.
  */
@@ -2222,7 +2289,11 @@ releases: Array<ModelRelease>,
 /**
  * Newest first; empty to anyone but the model's members.
  */
-checkpoints: Array<ModelCheckpoint>, };
+checkpoints: Array<ModelCheckpoint>,
+/**
+ * The Hub isn't answering: this is what this computer keeps of its card, without its releases.
+ */
+kept?: boolean, };
 
 /**
  * `PATCH /v1/models/{org}/{name}`: the fields its owner sets, each absent one kept. An empty or `none` family
@@ -2312,7 +2383,11 @@ total: number,
 /**
  * How many matched beyond those shown.
  */
-older: number, };
+older: number,
+/**
+ * The Hub isn't answering: these are the models that this computer keeps the cards of. There may be newer versions, and others.
+ */
+kept?: boolean, };
 
 /**
  * A retained model release whose public availability was withdrawn.
@@ -2433,6 +2508,10 @@ models?: Array<Removable>,
  * (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
  */
 rewriter?: string | null,
+/**
+ * It's what the models may take that has no room for it, not the disk: the budget that would.
+ */
+budget?: Budget | null,
 /**
  * The machine that was rented for it and never came up, until it's sent again.
  */
@@ -3096,6 +3175,10 @@ no_room?: NoRoom | null,
  */
 no_machine?: NoMachine | null,
 /**
+ * It waits for a person's word before it downloads anything to their computer.
+ */
+asks?: Asks | null,
+/**
  * It waits for rewrites: its own prompt's, or those of others it goes with.
  */
 rewriting: boolean,
@@ -3226,7 +3309,7 @@ detail?: string,
  */
 next?: Array<string>,
 /**
- * With `machine_disk_full`, of a run that began nothing: the bytes its models still take there (cl-1762).
+ * With `machine_disk_full`, of a run that began nothing, and with `download_unagreed`: the bytes its models still take there (cl-1762).
  */
 needs_bytes?: number, };
 
@@ -3813,7 +3896,16 @@ pasted?: Array<[number, number]>,
  */
 character_look?: string | null,
 /**
- * Render the selected edit by stable span ID, keeping the source outside the interval.
+ * One shot of the box's timeline alone, and before it only those whose picture it needs and that have no film. The video is put together again
+ * if nothing of it is missing.
+ */
+video_shot?: string | null,
+/**
+ * The shots its asker was told it makes (`WillMake`). If it would make another one, it's refused and nothing is sent.
+ */
+video_makes?: Array<string> | null,
+/**
+ * Legacy v1 alias for `video_shot`: render one saved span by stable ID.
  */
 video_span?: string | null,
 /**
@@ -3842,6 +3934,10 @@ agreed?: Agreed | null,
  */
 rewriter?: string | null,
 /**
+ * Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
+ */
+downloads?: boolean,
+/**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean, };
@@ -3859,14 +3955,9 @@ export type Said = { level: NoteLevel, message: string, names?: Array<string>, }
 export type Sent = { "file": Digest } | { "tree": Digest };
 
 /**
- * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+ * `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
  */
 export type Settings = {
-/**
- * Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
- * outputs or names, and nothing that says who ran it (cl-1006).
- */
-send_performance_data: boolean,
 /**
  * Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
  */
@@ -3888,6 +3979,35 @@ entries?: Array<ConfigEntry>, };
  * `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
  */
 export type ShareMachine = { tier?: PeerTier | null, ttl_secs?: number | null, };
+
+/**
+ * The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
+ */
+export type ShotFilm = { id: string,
+/**
+ * The shot's id in the plan.
+ */
+shot: string,
+/**
+ * 1, 2, 3 of its box's films.
+ */
+number: number,
+/**
+ * Its shot plays it.
+ */
+plays?: boolean,
+/**
+ * It was made for what its shot says now. The shot is made again by a render if the film it plays wasn't.
+ */
+suits?: boolean,
+/**
+ * Where in the file its shot begins, and how many of its frames are the shot's.
+ */
+offset: number, holds: number,
+/**
+ * The length its shot had as it was made: a longer one needs another film.
+ */
+frames: number, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
 
 /**
  * `DELETE /v1/account`, or a finished `SignOutEverywhere`: this computer's key is erased,
@@ -4152,6 +4272,18 @@ export type TargetFunction = { function: string, description?: string, };
  */
 export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
 
+export type TimelineSyncCursor = { last_seen_op_id: number, last_seen_undone_uids?: { [key in string]: number }, last_seen_timeline?: JsonValue | null, last_seen_etag: string, };
+
+export type ToMake = {
+/**
+ * The shots it makes, by id, in the order they're made. None: the films are there.
+ */
+shots: Array<string>,
+/**
+ * Why it can't be asked now.
+ */
+refused?: string | null, };
+
 /**
  * One tool, as `GET /v1/tools` lists it: what it makes and what its box asks for.
  */
@@ -4282,6 +4414,10 @@ prose?: boolean,
  * `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
  */
 hidden?: boolean,
+/**
+ * Opts into LLM invocation-parameter inference when left unset (`#[cozy(inferable)]`).
+ */
+inferable?: boolean,
 /**
  * A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
  */
@@ -4629,7 +4765,11 @@ held_by?: string,
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
  * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
-kept?: Array<string>, };
+kept?: Array<string>,
+/**
+ * The joined computers that have runs of it, if it isn't encrypted: deleting the project leaves those there.
+ */
+joined?: Array<string>, };
 
 /**
  * One version (a take, if it holds a video).
@@ -4855,7 +4995,24 @@ export type Warning = { code: string, message: string, };
 /**
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
-export type When = { field: string, values?: Array<JsonValue>, };
+export type When = { field: string, values?: Array<JsonValue>,
+/**
+ * Only the prompt's rewriter goes by it: a value that somebody set counts all the same.
+ */
+for_rewriter?: boolean, };
+
+/**
+ * What a render of a video's timeline makes, and pays for.
+ */
+export type WillMake = {
+/**
+ * Of the whole video.
+ */
+video: ToMake,
+/**
+ * Of one shot alone, by its id.
+ */
+shots: { [key in string]: ToMake }, };
 
 /**
  * What a call of a chat's would do once its person agrees (`Function::asks`).

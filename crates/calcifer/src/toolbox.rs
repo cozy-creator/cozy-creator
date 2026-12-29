@@ -59,8 +59,9 @@ const MOST_BROWSED: u32 = 200;
 const LISTED: u32 = 50;
 /// How many cards `browse` reads at once; each is read once, then kept.
 const READS: usize = 8;
-/// A Hub slower than this leaves callers with local facts.
-pub(crate) const HUB_LATE: Duration = Duration::from_secs(5);
+/// A Hub slower than this leaves callers with local facts. Longer than a connection is given, so that one that didn't come about is known
+/// to the next (`tensorfs::fetch::just_unreached`).
+pub(crate) const HUB_LATE: Duration = Duration::from_secs(6);
 /// Body limit for `POST /v1/packages/install` (accommodates 32 MiB `.wasm` base64-encoded + JSON metadata).
 pub(crate) const MAX_INSTALL_BODY: usize = 48 << 20;
 /// Timeout for downloading a `.wasm` artifact from TensorHub during `POST /v1/packages/install`.
@@ -193,7 +194,7 @@ async fn list_catalog(
         },
     )
     .await?;
-    let entries = api.model_tags.entries_for_hub(&hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&hub);
     Ok(Json(build_tool_catalog(&tools, &entries, kind.as_deref())))
 }
 
@@ -325,7 +326,11 @@ pub(crate) fn build_tool_catalog(
             let fields: Vec<CatalogToolField> = tool
                 .fields
                 .iter()
-                .filter(|f| !f.hidden)
+                .filter(|f| {
+                    !f.hidden
+                        || (f.inferable && f.when.is_none())
+                        || matches!(f.field.as_str(), "first_frame" | "last_frame")
+                })
                 .map(|f| CatalogToolField {
                     field: f.field.clone(),
                     ty: f.ty,
@@ -1138,7 +1143,7 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use serde_json::json;
@@ -1155,11 +1160,11 @@ mod tests {
         (root, api)
     }
 
-    fn sample_wasm() -> Vec<u8> {
+    pub(crate) fn sample_wasm() -> Vec<u8> {
         vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     }
 
-    fn sample_interface() -> Value {
+    pub(crate) fn sample_interface() -> Value {
         json!({
             "format": "cozy.package.interface/1",
             "application": "acme_filter:app",
@@ -1458,8 +1463,10 @@ mod tests {
                 triggers: vec![],
                 strength: None,
                 expert: Some(klein_expert.clone()),
+                whole: true,
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/anime-klein".into(),
                 role: Some("model".into()),
                 family: Some("flux-3-klein".into()),
@@ -1474,6 +1481,7 @@ mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/cinematic-motion".into(),
                 role: Some("model".into()),
                 family: Some("minimax-h3".into()),
@@ -1487,6 +1495,7 @@ mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
                 family: Some("flux-3-klein".into()),
@@ -1545,6 +1554,10 @@ mod tests {
         // Filtering by `kind = Some("video")` keeps video tools and video checkpoints.
         let videos = build_tool_catalog(&tools, &entries, Some("video"));
         assert!(videos.tools.iter().all(|t| t.makes == "video"));
+        let ltx = videos.tools.iter().find(|t| t.id == "ltx-2.5/generate").expect("ltx-2.5/generate");
+        assert!(ltx.fields.iter().any(|f| f.field == "duration_s"), "hidden inferable duration_s stays routable for cozy/auto");
+        let seedvr2 = videos.tools.iter().find(|t| t.id == "seedvr2/upscale").expect("seedvr2/upscale");
+        assert!(!seedvr2.fields.iter().any(|f| matches!(f.field.as_str(), "batch_size" | "temporal_overlap" | "aspect_ratio")));
         assert!(
             videos
                 .checkpoints

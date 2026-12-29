@@ -401,7 +401,7 @@ fn answers(project: &Project, of: &str) -> Result<Vec<MessageNow>, Error> {
 }
 
 /// Where a message goes. It rents nothing: what it goes on from has its machine.
-fn target(api: &Api, on: Vec<On>) -> Result<Target, Error> {
+pub(super) fn target(api: &Api, on: Vec<On>) -> Result<Target, Error> {
     api::calcifer::machine_set(&on)?;
     if on.iter().any(|on| matches!(on, On::New(_))) {
         return Err(Error::new(Kind::Usage, "message_rents", "A message in line goes to a machine that's there. Rent one first."));

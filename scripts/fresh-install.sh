@@ -35,6 +35,25 @@ cozy --version > "$OUT/2-version.txt" 2>&1; ran=$?; check "it says its version: 
 says 1-install.txt 'cozy open'; check "the installer says what comes next" $?
 cozy doctor > "$OUT/3-doctor.txt" 2>&1; check "doctor finds nothing wrong" $? "$OUT/3-doctor.txt"
 
+# Every file for a GPU that this Cozy names for this system, as anybody can fetch it, and for a published release from that release.
+cozy __cozy_runtime --print-kernel-pins > "$OUT/kernels.json" 2> "$OUT/kernels.txt"
+"$py" - "$OUT/kernels.json" "$release" >> "$OUT/kernels.txt" 2>&1 <<'PY'
+import hashlib, json, platform, sys, urllib.request
+here = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[platform.system()]
+arch = {"arm64": "aarch64", "aarch64": "aarch64"}.get(platform.machine().lower(), "x86_64")
+pins = [p for p in json.load(open(sys.argv[1]))["pins"] if (p["os"], p["arch"]) == (here, arch)]
+assert pins or (here, arch) == ("windows", "aarch64"), "it names none"
+for pin in pins:
+    assert not sys.argv[2].startswith("https://github.com/") or pin["url"].startswith(sys.argv[2] + "/"), pin["url"]
+    got = hashlib.sha256()
+    with urllib.request.urlopen(pin["url"]) as file:
+        while part := file.read(1 << 20): got.update(part)
+    assert got.hexdigest() == pin["sha256"], pin["url"]
+    print("ok", pin["url"])
+PY
+right=$?; check "the $(grep -c '^ok' "$OUT/kernels.txt") files it names for a GPU here can be fetched and are the right ones" $right "$OUT/kernels.txt"
+if [ $os = macos ]; then cozy doctor --install-gpu > "$OUT/kernels-installed.txt" 2>&1; check "it installs them" $? "$OUT/kernels-installed.txt"; fi
+
 mkdir -p "$OUT/projects"; cd "$OUT/projects" || exit 1
 cozy new first --unencrypted --no-open -y > "$OUT/4-new.txt" 2>&1; check "a project is made" $? "$OUT/4-new.txt"
 printf 'a long enough passphrase' > "$OUT/pass"

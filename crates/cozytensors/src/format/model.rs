@@ -132,6 +132,13 @@ pub struct Model {
     pub releases: Vec<Release>,
     pub checkpoints: Vec<ObjectRef>,
     pub deleted: Vec<String>,
+    /// What each Hub that it was pulled from means by its names: the checkpoint of a "release lane", or by its hash one in no release.
+    /// Under no Hub's name (empty) stands what was here before this was kept.
+    pub hubs: BTreeMap<String, BTreeMap<String, ObjectRef>>,
+    /// The strength that this LoRA's card recommended at each Hub, a decimal (1: none), as it was read with its files.
+    pub strengths: BTreeMap<String, String>,
+    /// An import's: checksums of the sources, as they were written, that it's the answer to.
+    pub asked: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -160,6 +167,12 @@ struct ModelWire {
     checkpoints: Vec<ObjectRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deleted: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hubs: BTreeMap<String, BTreeMap<String, ObjectRef>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    strengths: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asked: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,6 +214,9 @@ impl TryFrom<ModelWire> for Model {
             releases,
             checkpoints: w.checkpoints,
             deleted: w.deleted,
+            hubs: w.hubs,
+            strengths: w.strengths,
+            asked: w.asked,
         };
         if !model_name(&model.name) {
             return invalid(format!("model name {:?} is not <org>/<name>", model.name));
@@ -225,6 +241,9 @@ impl From<Model> for ModelWire {
                 .collect(),
             checkpoints: model.checkpoints,
             deleted: model.deleted,
+            hubs: model.hubs,
+            strengths: model.strengths,
+            asked: model.asked,
         }
     }
 }
@@ -285,6 +304,7 @@ impl Model {
                     releases,
                     checkpoints: wire.commits,
                     deleted: wire.deleted,
+                    ..Model::default()
                 };
                 if !model_name(&model.name) {
                     return invalid(format!("model name {:?} is not <org>/<name>", model.name));

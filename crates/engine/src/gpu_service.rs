@@ -224,6 +224,9 @@ pub(crate) struct PlanSource {
     /// The components its function reads of it, as a quote counts them (`api::interface::Slot::fetched_components`); none: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// How strongly a LoRA is applied, where the request says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f64>,
 }
 
 /// A prepared call: its entrypoint, its construction (the package's generation, App, constructed
@@ -347,6 +350,9 @@ impl Plan {
         };
         Ok(self)
     }
+    fn strengths(&self) -> BTreeMap<String, f64> {
+        self.sources.iter().filter_map(|source| Some((source.parameter.clone(), source.strength?))).collect()
+    }
     /// The request's weight precision (`PrepareRequest::bits`): the lane width of the first slot
     /// built up front, not always the one `--lane` names. The Runtime reads it nowhere.
     pub(crate) fn bits(&self) -> u32 {
@@ -411,6 +417,12 @@ impl Plan {
     pub(crate) fn read(&self) -> Vec<(String, Vec<String>)> {
         merged(&self.slots).into_iter().map(|s| (s.manifest, s.components)).collect()
     }
+}
+
+/// A LoRA's strength as asked for: the card computes with an `f32`.
+fn lora_strength(given: &str) -> io::Result<f64> {
+    let strength: Option<f64> = given.parse().ok().filter(|&s: &f64| (s as f32).is_finite() && (s == 0.0 || s as f32 != 0.0));
+    strength.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("A LoRA can't be applied at strength {given}. Choose another one.")))
 }
 
 /// The precision lane the header of checkpoint `manifest` holds (`int8`, `bf16`, …); empty when
@@ -794,6 +806,8 @@ struct ExecutorModels {
     /// Out-of-band `Command::Release` line when the worker accepts construction releases.
     line: Option<device_executor::Line>,
     constructions: BTreeMap<String, Vec<String>>,
+    /// When a call last used each (`Pool::uses`).
+    used: BTreeMap<String, u64>,
     /// Active store leases echoed in `Hello::active_leases` on worker connect/reconnect.
     hello_leases: Vec<String>,
     /// Each construction a call of its runs on, and how many.
@@ -846,7 +860,10 @@ impl Drop for PermanentGpuGuard {
         for gpu in &self.gpus {
             if let Some(count) = map.get_mut(gpu) {
                 *count = count.saturating_sub(1);
-                if *count == 0 { map.remove(gpu); }
+                if *count == 0 {
+                    map.remove(gpu);
+                    crate::reclaim::ask_reclaimable();
+                }
             }
         }
     }
@@ -857,6 +874,8 @@ impl Drop for PermanentGpuGuard {
 pub(crate) struct LoadedModels {
     pub live: std::collections::BTreeSet<String>,
     pub idle: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The order in which its constructions were last used, over all executors: the least is the longest ago.
+    pub used: BTreeMap<String, u64>,
 }
 
 /// Quiescent GPU work has handed these host bytes to the managed worker. No executor or
@@ -1435,6 +1454,8 @@ pub(crate) struct Pool {
     stopped: std::sync::atomic::AtomicBool,
     /// Every live executor's constructions and what its calls run on (`tfs-303`), by PID.
     models: Arc<Mutex<BTreeMap<u32, ExecutorModels>>>,
+    /// How often a call used any of them.
+    uses: std::sync::atomic::AtomicU64,
     /// Every live GPU executor process, with exact exit ownership.
     tenants: memory::Tenants,
     /// Each caller's warm set, in the order it sent it.
@@ -2008,6 +2029,7 @@ impl Pool {
                 deviceless: Mutex::new(Vec::new()),
                 stopped: Default::default(),
                 models,
+                uses: Default::default(),
                 tenants,
                 members: Mutex::new(BTreeMap::new()),
                 keeping: Mutex::new(()),
@@ -2289,6 +2311,7 @@ impl Pool {
     fn mark_permanent_gpus_active(&self, gpus: &[PhysicalGpuId]) -> PermanentGpuGuard {
         let mut active = self.active_permanent_gpus.lock().unwrap_or_else(|e| e.into_inner());
         for gpu in gpus { *active.entry(gpu.clone()).or_insert(0) += 1; }
+        crate::reclaim::ask_reclaimable();
         PermanentGpuGuard { active: Arc::clone(&self.active_permanent_gpus), gpus: gpus.to_vec() }
     }
 
@@ -3202,6 +3225,18 @@ impl Pool {
         });
         let _ = self.scheduler.evict_idle_workers_confirmed("the machine exits idle");
     }
+
+    /// Connect this pool's [`NodeScheduler`] to an external `cozy-arbiter/1` GPU lease arbiter
+    /// (`--gpu-arbiter-socket`, `cr-721`).
+    pub(crate) fn attach_arbiter(
+        &self,
+        config: crate::arbiter_client::ArbiterClientConfig,
+        on_park_now: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+        unused_for: Option<Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>>,
+    ) -> io::Result<Arc<crate::arbiter_client::ArbiterClient>> {
+        self.scheduler
+            .attach_arbiter(config, on_park_now, unused_for)
+    }
     /// A warm set keeps something in memory here (a member at `imported` or above that binds a
     /// model), so this computer's machine stays up for it instead of exiting idle.
     pub(crate) fn keeps_warm(&self) -> bool {
@@ -3263,10 +3298,22 @@ impl Pool {
                 let (live, idle): (Vec<_>, Vec<_>) = entry.constructions.iter().partition(|(c, _)| entry.live.contains_key(*c));
                 let live = live.into_iter().flat_map(|(_, manifests)| manifests.iter().map(header)).collect();
                 let idle = idle.into_iter().map(|(c, manifests)| (c.clone(), manifests.iter().map(header).collect())).collect();
-                (*pid, LoadedModels { live, idle })
+                (*pid, LoadedModels { live, idle, used: entry.used.clone() })
             })
             .filter(|(_, busy)| !busy.idle.is_empty())
             .collect()
+    }
+    /// Those of `executor_models` whose executors run nothing now. One in a call lets go of the models beside it only after that call, so
+    /// until then they are no room for a download.
+    pub(crate) fn idle_models(&self) -> BTreeMap<u32, LoadedModels> {
+        let running: BTreeSet<u32> = (self.scheduler.gpu_occupancy().into_iter())
+            .filter(|on| self.is_permanent_gpu_active(&on.gpu))
+            .filter_map(|on| on.worker_pid)
+            .chain(self.models.lock().unwrap().iter().filter(|(_, entry)| !entry.live.is_empty()).map(|(pid, _)| *pid))
+            .collect();
+        let mut models = self.executor_models();
+        models.retain(|pid, _| !running.contains(pid));
+        models
     }
     pub(crate) fn set_store_writer(&self, writer: crate::storage::SharedStoreWriter) {
         self.worker_leases.set_store_writer(writer);
@@ -3289,6 +3336,7 @@ impl Pool {
             if self.worker_leases.has_resident(&owner, construction) || weightless_ok {
                 if let Some(entry) = models.get_mut(&pid) {
                     entry.constructions.insert(construction.to_owned(), manifests.to_vec());
+                    entry.used.insert(construction.to_owned(), self.uses.fetch_add(1, Ordering::Relaxed));
                 }
                 if let Some(&ord) = ordinals.get(idx) {
                     resident_ordinals.push((ord as usize, pid));
@@ -3362,6 +3410,7 @@ impl Pool {
 
     fn live(&self, pid: u32, construction: &str) -> Live {
         let first = self.models.lock().unwrap().get_mut(&pid).is_some_and(|entry| {
+            entry.used.insert(construction.to_owned(), self.uses.fetch_add(1, Ordering::Relaxed));
             let count = entry.live.entry(construction.to_owned()).or_default();
             *count += 1;
             *count == 1
@@ -4455,6 +4504,7 @@ impl Pool {
                         .into_iter()
                         .filter(|c| grant.components.contains(c))
                         .collect(),
+                    strength: chosen.and_then(|c| c.strength.as_deref()).filter(|given| !given.is_empty()).map(lora_strength).transpose()?,
                 });
                 continue;
             }
@@ -5372,6 +5422,15 @@ impl Pool {
             .native_executor
             .as_ref()
             .and_then(|n| n.wasm_module());
+        let effective_gpu_limit = match (
+            self.config.gpu_memory_limit.filter(|&l| l > 0),
+            grant.external_vram_cap_bytes.filter(|&c| c > 0),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let start_template = Start {
             devices: "0".into(),
             application: held.record.application.clone(),
@@ -5382,7 +5441,7 @@ impl Pool {
                 process_bytes: -1,
                 entry_bytes: crate::memo::ENTRY_BYTES,
             }),
-            gpu_memory_limit: self.config.gpu_memory_limit,
+            gpu_memory_limit: effective_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace_refs(&gpus),
@@ -5490,6 +5549,7 @@ impl Pool {
                 .iter()
                 .map(|s| (s.parameter.clone(), s.manifest.clone()))
                 .collect(),
+            strengths: plan.strengths(),
             unbound: plan.unbound.clone(),
             weights,
             display_limit: self.display_limit(&lane_str),
@@ -5502,7 +5562,7 @@ impl Pool {
             worker_incarnation: hello.worker_incarnation,
             gpus: ordinals.clone(),
             group_generation: 0,
-            vram_budget: self.config.gpu_memory_limit,
+            vram_budget: effective_gpu_limit,
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
@@ -5719,7 +5779,7 @@ impl Pool {
                 *times = std::mem::take(&mut seen.times);
                 let (level, why) = match self.host.as_ref().is_some_and(|host| host.has_stopped()) {
                     true => ("warning", "other programs need this computer's RAM, and it goes on from there once some is free"),
-                    false => ("info", "waiting for scheduler resume"),
+                    false => ("info", self.scheduler.waits_for_lease().unwrap_or("waiting for scheduler resume")),
                 };
                 let _ = engine.append_log(id, level, &format!("paused at step {next_step}/{total_steps}; {why}"));
                 return Ok(PermanentGangStep::Paused(resume_rx));
@@ -6063,6 +6123,7 @@ impl Pool {
             self.record_gpu_grant(engine, id, g);
         }
 
+        let external_vram_cap = grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
         let res = self.run_standalone_call(
             engine,
             id,
@@ -6073,6 +6134,7 @@ impl Pool {
             start,
             degree,
             host_credit,
+            external_vram_cap,
             uses_custom_gpu,
             Some(files),
             calls,
@@ -6269,13 +6331,27 @@ impl Pool {
         start: usize,
         degree: u32,
         host_credit: u64,
+        external_vram_cap: Option<u64>,
         uses_custom_gpu: bool,
         files: Option<RunFiles>,
         calls: Option<&Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<Postprocess>> {
+        let effective_gpu_limit = match (
+            self.config.gpu_memory_limit.filter(|&l| l > 0),
+            external_vram_cap.filter(|&c| c > 0),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let load_only = files.is_none();
         worker.executor.begin_request();
         let _live = self.live(worker.executor.birth.pid, &plan.construction);
+        // What it let go of since its last call (`release_constructions`) is loaded again.
+        if let Some(entry) = self.models.lock().unwrap().get(&worker.executor.birth.pid) {
+            worker.loaded.retain(|construction, _| entry.constructions.contains_key(construction));
+        }
         let gpus = if degree > 0 {
             self.lane(start, 1)?
         } else {
@@ -6313,7 +6389,7 @@ impl Pool {
             call_interfaces: crate::calls::call_interfaces_for(held, Some(plan.entrypoint.as_str()), installed),
             constructions: constructions(plan),
             memo: worker.executor.memo_settings(),
-            gpu_memory_limit: self.config.gpu_memory_limit,
+            gpu_memory_limit: effective_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace(gpus),
@@ -6612,6 +6688,7 @@ impl Pool {
                 .iter()
                 .map(|s| (s.parameter.clone(), s.manifest.clone()))
                 .collect(),
+            strengths: plan.strengths(),
             unbound: plan.unbound.clone(),
             weights,
             display_limit: self.display_limit(&lane_str),
@@ -6624,7 +6701,7 @@ impl Pool {
             worker_incarnation: worker.executor.hello.worker_incarnation,
             gpus: if degree > 0 { vec![start as u32] } else { Vec::new() },
             group_generation: 0,
-            vram_budget: self.config.gpu_memory_limit,
+            vram_budget: effective_gpu_limit,
             host_ram_credit_bytes: Some(host_credit),
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
@@ -6831,6 +6908,7 @@ impl Pool {
                     inputs: BTreeMap::new(),
                     trees: BTreeMap::new(),
                     sources: BTreeMap::new(),
+                    strengths: BTreeMap::new(),
                     unbound: BTreeMap::new(),
                     weights: BTreeMap::new(),
                     display_limit: Vec::new(),
@@ -6899,6 +6977,7 @@ impl Pool {
             start,
             1,
             host_credit,
+            grant.external_vram_cap_bytes,
             false,
             None,
             None,
@@ -10316,7 +10395,14 @@ mod option_b_pool_tests {
         let active_guard = pool.mark_permanent_gpus_active(&g_guard.gang_gpus);
         assert_eq!(pool.evict_idle_permanent_for_grant(&g_guard, None), 0);
         assert!(released.lock().unwrap().is_empty() && lease_counts(&writer) == (1, 4096));
+        // What it holds beside a call it lets go of only after that, so no download may count on it before.
+        let worker = pool.scheduler().gpu_occupancy()[0].worker_pid.unwrap();
+        let held = ExecutorModels { line: Some(device_executor::Line::closed()), constructions: BTreeMap::from([("c-resident-dit".into(), vec![blob_a.sha256.clone()])]), ..Default::default() };
+        let was = pool.models.lock().unwrap().insert(worker, held);
+        assert!(pool.executor_models().contains_key(&worker) && !pool.idle_models().contains_key(&worker));
         drop(active_guard);
+        assert!(pool.idle_models().contains_key(&worker));
+        match was { Some(was) => pool.models.lock().unwrap().insert(worker, was), None => pool.models.lock().unwrap().remove(&worker) };
         g_guard.finish(true, "");
         wait_idle();
 

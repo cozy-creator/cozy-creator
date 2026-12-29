@@ -36,7 +36,7 @@ pub use volume::VolumeOrigin;
 
 use crate::err::{refuse, Code, Refusal, Result};
 use crate::format::{self, Header, ObjectRef, Tree};
-pub use ask::{Backoff, ATTEMPTS};
+pub use ask::{just_unreached, unreached, Backoff, ATTEMPTS};
 pub use download::{install_received, installing, starting, sustained, Fetching, Installing, Phase, Starting, Sustained, BACKGROUND, EMERGENCY, SOFTWARE};
 use ask::Weather;
 use download::{Shared, Task};

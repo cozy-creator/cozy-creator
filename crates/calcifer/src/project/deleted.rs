@@ -16,7 +16,7 @@ use axum::{
 };
 
 use super::{
-    folder::{Asset, Folder, Lock, TOMBSTONE, Version},
+    folder::{Asset, Folder, Lock, TOMBSTONE, Version, shown},
     format,
     graph::name_key,
     history::{self, Deletion, Gone},
@@ -91,7 +91,7 @@ fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
                         return None;
                     }
                     let name = written.get(&held.name).map(|held| held.name.clone())?;
-                    DeletedItem { id: shown_id(&of, 1), name, take: Some(take.number), noun: Some(noun.clone()), at_ms: of.at_ms, gone_ms: None, file: take.main().cloned(), takes: 1, words: None }
+                    DeletedItem { id: shown_id(&of, 1), name, take: Some(shown(take.number)), noun: Some(noun.clone()), at_ms: of.at_ms, gone_ms: None, file: take.main().cloned(), takes: 1, words: None }
                 }
             };
             Some(There { of, item })
@@ -169,7 +169,10 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(
         let entries = history::without(folder, &of.gone)?;
         folder.update_lock(|lock| match &of.gone {
             Gone::Box { back, .. } => lock.end(&back.name, &back.id, ended),
-            Gone::Take { .. } => lock.end_take(&is.name, is.take.unwrap_or_default(), ended),
+            Gone::Take { name, id, number, .. } => {
+                let number = set_aside(lock, name, id, *number).map_or(*number, |(_, take)| take.number);
+                lock.end_take(&is.name, number, ended);
+            }
         })?;
         Ok((entries, of.gone))
     });

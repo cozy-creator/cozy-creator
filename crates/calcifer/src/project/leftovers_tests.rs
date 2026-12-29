@@ -166,7 +166,7 @@ async fn the_films_of_a_deleted_box_go_only_once_it_is_gone_for_good() {
             ask("DELETE", &format!("deleted/{}", listed.items[0].id), Value::Null).await;
             assert_eq!((named(&first), named(&second)), (shared, false));
         }
-        purge::purge(folder, now_ms() + if now { 0 } else { purge::window_ms() + 1 }, &[]).unwrap();
+        purge::purge(folder, now_ms() + if now { 0 } else { purge::window_ms() + 1 }).unwrap();
         assert_eq!((left(), past.exists(), last.exists()), (vec![], shared, false));
         assert_eq!(draft_takes::stored(folder, &[]).unwrap().is_empty(), now, "its drafts went with it");
         server.abort();
@@ -203,6 +203,6 @@ async fn a_deleted_boxs_films_are_no_leftovers_though_no_edit_names_them() {
     folder.act(|| folder.write_ops(vec![], cut)).unwrap();
     assert!(!history::named(folder).unwrap().unwrap().has(&second));
     assert_eq!(left(), 0);
-    purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
     assert_eq!((left(), folder.lock().unwrap().files.contains_key(&first)), (0, false));
 }
