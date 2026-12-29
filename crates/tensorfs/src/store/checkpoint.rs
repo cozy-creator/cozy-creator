@@ -666,17 +666,11 @@ impl Checkpoint {
         let store = match &self.objects {
             Objects::Store(store) => Some(store),
             Objects::ReadOnly(ro) => {
-                let path = ro.blob_path(&object.sha256)?;
-                return verification_open(&path)?
-                    .ok_or_else(|| Error::Absent(object.sha256.clone()));
+                return Ok(ro.open_blob(&object.sha256)?);
             }
             Objects::ReadOnlyMemory { store, own } => match own.get(&object.sha256) {
                 Some(bytes) => return frozen_in_dir(&std::env::temp_dir(), bytes),
-                None => {
-                    let path = store.blob_path(&object.sha256)?;
-                    return verification_open(&path)?
-                        .ok_or_else(|| Error::Absent(object.sha256.clone()));
-                }
+                None => return Ok(store.open_blob(&object.sha256)?),
             },
             Objects::Folder { dir, cache } => {
                 if let Some(file) = verification_open(&dir.join(CHUNKS_DIR).join(&object.sha256))? {
@@ -690,11 +684,7 @@ impl Checkpoint {
             },
         };
         if let Some(store) = store {
-            let path = store.path(object)?;
-            if let Some(file) = verification_open(&path)? {
-                file.lock_shared().map_err(fail("lock", &path))?;
-                return Ok(file);
-            }
+            return store.open_blob(&object.sha256);
         }
         Err(Error::Absent(object.sha256.clone()))
     }

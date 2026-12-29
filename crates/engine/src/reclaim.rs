@@ -941,7 +941,7 @@ impl Brought {
         };
         let landed = &mut under.landed;
         under.coming.retain(|name, bytes| {
-            let here = store.holds(&tensorfs::format::ObjectRef { sha256: name.clone(), length: *bytes });
+            let here = store.placed(&tensorfs::format::ObjectRef { sha256: name.clone(), length: *bytes });
             *landed += if here { *bytes } else { 0 };
             !here
         });
