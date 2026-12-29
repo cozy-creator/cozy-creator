@@ -187,6 +187,12 @@ impl Home {
         self.keys().join("links")
     }
 
+    /// Directory of per-account portable volume encryption keys, loss acknowledgements, and host
+    /// identity pins (`~/.cozy/keys/volumes`).
+    pub fn volumes_dir(&self) -> PathBuf {
+        self.keys().join("volumes")
+    }
+
     /// Dedicated ML-DSA-65 link key for one paired peer machine, keyed by its pinned TLS leaf SHA-256 hex.
     pub fn link_key(&self, fingerprint: &[u8; 32]) -> PathBuf {
         let mut hex = String::with_capacity(64);

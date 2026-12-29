@@ -3452,6 +3452,8 @@ pub(crate) async fn quote(
         agreed: _,
         ssh_key,
         image,
+        volume_region,
+        acknowledge_volume_key_loss,
     } = parse::<NewMachine>(&body)?;
     let hub = crate::hub::origin(&api, Some(&hub))?.to_string();
     // The product asked for is honoured or refused, never widened to another.
@@ -3464,7 +3466,8 @@ pub(crate) async fn quote(
         agreed: None,
         ssh_key,
         image,
-        ..Shape::default()
+        volume_region,
+        acknowledge_volume_key_loss,
     };
     Ok(Json(api.machines.quote(&hub, &sku, shape).await.map_err(Refusal)?))
 }
@@ -3518,6 +3521,8 @@ pub(crate) async fn create(
             agreed,
             ssh_key,
             image,
+            volume_region,
+            acknowledge_volume_key_loss,
         } => {
             let key = headers
                 .get("idempotency-key")
@@ -3542,7 +3547,8 @@ pub(crate) async fn create(
                 agreed,
                 ssh_key,
                 image,
-                ..Shape::default()
+                volume_region,
+                acknowledge_volume_key_loss,
             };
             let rented = (api.machines.rent(key, &hub, &sku, shape).await).map_err(Refusal)?;
             let status = match rented.replay {
@@ -3614,6 +3620,26 @@ pub(crate) async fn keepalive(
     UrlPath(name): UrlPath<String>,
 ) -> Result<Json<Keepalive>, Refusal> {
     Ok(Json(api.machines.keepalive(&name).await.map_err(Refusal)?))
+}
+
+/// `POST /v1/machines/{name}/wake`: wakes a parked rental, directly proving the host over PQ-TLS
+/// and sealing this account's local portable volume key when required.
+pub(crate) async fn wake(
+    State(api): State<Arc<Api>>,
+    UrlPath(name): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Machine>, Refusal> {
+    let ask: wire::WakeMachineRequest = if body.is_empty() {
+        wire::WakeMachineRequest::default()
+    } else {
+        parse(&body)?
+    };
+    Ok(Json(
+        api.machines
+            .wake_rental(&name, ask.volume_region)
+            .await
+            .map_err(Refusal)?,
+    ))
 }
 
 pub(crate) async fn evict(

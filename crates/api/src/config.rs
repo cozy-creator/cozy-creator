@@ -528,8 +528,42 @@ impl Origin {
         home.keys().join(format!("device-{}.bearer.json", self.key_name()))
     }
 
+    /// Per-account portable regional volume key file (`~/.cozy/keys/volumes/account-<sha256>.json`,
+    /// mode 0600), keyed by `hub_origin || "\0" || account_id || "\0" || region`.
+    pub fn account_volume_key(&self, home: &Home, account_id: &str, region: &str) -> PathBuf {
+        let region = normalize_volume_region(Some(region));
+        let mut h = Sha256::new();
+        h.update(self.0.as_bytes());
+        h.update([0u8]);
+        h.update(account_id.trim().as_bytes());
+        h.update([0u8]);
+        h.update(region.as_bytes());
+        home.volumes_dir()
+            .join(format!("account-{}.json", hex::encode(h.finalize())))
+    }
+
+    /// Per-account persisted acknowledgement marker for first-use portable volume key loss
+    /// disclosure (`~/.cozy/keys/volumes/ack-<sha256>.json`, mode 0600).
+    pub fn account_volume_key_ack(&self, home: &Home, account_id: &str) -> PathBuf {
+        let mut h = Sha256::new();
+        h.update(self.0.as_bytes());
+        h.update([0u8]);
+        h.update(account_id.trim().as_bytes());
+        home.volumes_dir()
+            .join(format!("ack-{}.json", hex::encode(h.finalize())))
+    }
+
     fn key_name(&self) -> String {
         hex::encode(Sha256::digest(self.0.as_bytes()))
+    }
+}
+
+/// Normalizes an optional portable volume region identifier (trimmed lowercase, defaulting to
+/// `"default"` when absent or blank).
+pub fn normalize_volume_region(region: Option<&str>) -> String {
+    match region.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => value.to_ascii_lowercase(),
+        None => "default".to_owned(),
     }
 }
 

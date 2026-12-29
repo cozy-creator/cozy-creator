@@ -33,6 +33,12 @@ pub(crate) struct Rent {
     /// Worker container image override (e.g. `strassen-cu132-linux-x86`).
     #[arg(long, requires = "sku", value_name = "IMAGE")]
     image: Option<String>,
+    /// Region name scoping this account's local portable encrypted volume key file.
+    #[arg(long, requires = "sku", value_name = "REGION")]
+    volume_region: Option<String>,
+    /// Acknowledge that your encrypted portable volume key lives only on this computer.
+    #[arg(long, requires = "sku")]
+    acknowledge_volume_key_loss: bool,
 }
 
 pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
@@ -44,6 +50,12 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let volume_region = rent
+        .volume_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let Some(sku) = rent.sku else {
         return catalog(ctx, hub).await;
     };
@@ -51,7 +63,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let ssh_key = rent.ssh.as_ref().map(|file| ssh_key(ctx, file.as_deref())).transpose()?;
     // One key names this order: Calcifer keeps the ask under it, and a retry never orders twice.
     let key = crate::util::mint_key("rent");
-    let ask = |agreed| NewMachine::Rent {
+    let ask = |agreed, ack_loss| NewMachine::Rent {
         sku: sku.clone(),
         hub: hub.to_string(),
         gpus: rent.gpus,
@@ -60,11 +72,15 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         agreed,
         ssh_key: ssh_key.clone(),
         image: image.clone(),
+        volume_region: volume_region.clone(),
+        acknowledge_volume_key_loss: ack_loss,
     };
     let calcifer = ctx.calcifer().await?;
     // The Hub's price for exactly this order, agreed before it is placed or resumed. Calcifer
     // admits the product first: an explicit ask is honoured or refused, never widened.
-    let quote = calcifer.post("/v1/rental-quotes", &ask(None), None).await?;
+    let quote: Quote = calcifer
+        .post("/v1/rental-quotes", &ask(None, rent.acknowledge_volume_key_loss), None)
+        .await?;
     let quoted = RunQuote {
         sku: sku.clone(),
         gpus: Some(gpus),
@@ -75,12 +91,21 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         output::say(ctx, "nothing was rented");
         return Ok(ExitCode::SUCCESS);
     }
+    let acknowledge_volume_key_loss = acknowledge_loss(
+        ctx,
+        quoted.quote.volume_key_loss_disclosure.as_deref(),
+        rent.acknowledge_volume_key_loss,
+    )?;
+    if quoted.quote.volume_key_loss_disclosure.is_some() && !acknowledge_volume_key_loss {
+        output::say(ctx, "nothing was rented");
+        return Ok(ExitCode::SUCCESS);
+    }
     let agreed = Some(quoted.quote.agreed);
     // Register SIGINT/SIGTERM before POST /v1/machines so Ctrl-C while the order is in flight
     // warns the user and exits UNFOLLOWED (3) rather than silently orphaning a paid rental.
     let stop = crate::util::interrupt();
     tokio::pin!(stop);
-    let order = ask(agreed);
+    let order = ask(agreed, acknowledge_volume_key_loss);
     let post = calcifer.post::<_, Rented>("/v1/machines", &order, Some(&key));
     let rented: Rented = tokio::select! {
         answer = post => match answer {
@@ -271,6 +296,43 @@ fn read_confirm(reader: &mut impl std::io::BufRead) -> bool {
         return false;
     }
     matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+/// Reads an explicit `[y/N]` acknowledgement line; requires `"y"` or `"yes"` explicitly (blank /
+/// EOF / anything else returns `false`).
+fn read_explicit_yes(reader: &mut impl std::io::BufRead) -> bool {
+    let mut line = String::new();
+    if !matches!(reader.read_line(&mut line), Ok(1..)) {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Obtains explicit user acknowledgement of first-use portable volume key loss disclosure before
+/// creating a local encrypted volume key for the first time.
+fn acknowledge_loss(
+    ctx: &Context,
+    disclosure: Option<&str>,
+    already_flag_acked: bool,
+) -> Result<bool, Error> {
+    let Some(disclosure) = disclosure else {
+        return Ok(already_flag_acked);
+    };
+    if already_flag_acked {
+        return Ok(true);
+    }
+    if !output::can_ask(ctx) {
+        return Err(Error::new(
+            Kind::Usage,
+            "volume_key_loss_acknowledgement_required",
+            disclosure,
+        )
+        .remedy("Re-run with --acknowledge-volume-key-loss after confirming you understand this key lives only on this computer."));
+    }
+    anstream::eprintln!("\n{disclosure}");
+    anstream::eprint!("I understand and want to create a local volume key on this computer [y/N] ");
+    let _ = std::io::stderr().flush();
+    Ok(read_explicit_yes(&mut std::io::stdin().lock()))
 }
 
 /// Consistent NDJSON envelope for a ready rental, matching `rental.quote`/`rental.accepted`/`rental.unfollowed`.
@@ -579,6 +641,28 @@ mod tests {
         assert!(read_confirm(&mut std::io::Cursor::new(b"\n")));
         assert!(read_confirm(&mut std::io::Cursor::new(b"y\n")));
         assert!(read_confirm(&mut std::io::Cursor::new(b"Yes\n")));
+
+        // Explicit [y/N] loss acknowledgement MUST default to false on blank/EOF!
+        assert!(!read_explicit_yes(&mut std::io::Cursor::new(b"")));
+        assert!(!read_explicit_yes(&mut std::io::Cursor::new(b"\n")));
+        assert!(!read_explicit_yes(&mut std::io::Cursor::new(b"n\n")));
+        assert!(read_explicit_yes(&mut std::io::Cursor::new(b"y\n")));
+        assert!(read_explicit_yes(&mut std::io::Cursor::new(b"YES\n")));
+    }
+
+    #[test]
+    fn rent_cli_parses_volume_region_and_loss_ack_flags() {
+        let parsed = TestCli::try_parse_from([
+            "rent",
+            "rtx-5090",
+            "--volume-region",
+            "us-east",
+            "--acknowledge-volume-key-loss",
+        ])
+        .unwrap();
+        assert_eq!(parsed.rent.volume_region.as_deref(), Some("us-east"));
+        assert!(parsed.rent.acknowledge_volume_key_loss);
+        assert!(TestCli::try_parse_from(["rent", "--acknowledge-volume-key-loss"]).is_err());
     }
 
     #[test]

@@ -64,6 +64,7 @@ mod toolbox;
 mod took;
 mod update;
 mod vlm;
+mod volume_proof;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},

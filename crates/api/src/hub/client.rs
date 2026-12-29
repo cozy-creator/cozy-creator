@@ -945,6 +945,19 @@ impl Client {
             .await
     }
 
+    /// Wakes a parked rental, optionally carrying an opaque client-sealed portable volume key.
+    pub async fn wake_rental(
+        &self,
+        id: &str,
+        request: &RentalWakeRequest,
+    ) -> Result<Rental, Error> {
+        self.json(
+            self.at(Method::POST, "/v1/rentals/{id}/wake", &[id])
+                .json(request),
+        )
+        .await
+    }
+
     /// Tells the rental's Hub that this client's runs are live on its machine, on `boot_id`, now: a sign of the machine's life when
     /// the Hub neither hears it check in nor reaches it (cl-977).
     pub async fn vouch_rental(&self, id: &str, boot_id: &str) -> Result<(), Error> {

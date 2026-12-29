@@ -585,6 +585,40 @@ fn is_digest(text: &str) -> bool {
 }
 
 impl Hubs {
+    /// Returns this signed-in computer's stable AuthKit user identifier (`account.user_id`) at
+    /// `origin`, consulting cached [`Facts`] for the active device key before calling
+    /// `GET /v1/accounts/current`.
+    pub(crate) async fn account_user_id(&self, origin: &Origin) -> Result<String, Error> {
+        let client = self.client(origin)?;
+        let Credential::User(session) = client.credential() else {
+            return Err(Error::credential(
+                "hub_credential",
+                format!("this computer is not signed in to {origin}"),
+            ));
+        };
+        let key = session.key().public_key();
+        if let Some(user) = lock(&self.facts)
+            .get(origin)
+            .filter(|facts| facts.key == key && !facts.user.trim().is_empty())
+            .map(|facts| facts.user.clone())
+        {
+            return Ok(user);
+        }
+        let account = client
+            .get_current_account()
+            .await
+            .map_err(|e| hub_refusal(origin, e))?;
+        let user_id = account.user_id.trim();
+        if user_id.is_empty() {
+            return Err(Error::new(
+                Kind::Unavailable,
+                "account_id_unavailable",
+                format!("the Hub at {origin} did not return an account user_id"),
+            ));
+        }
+        Ok(user_id.to_owned())
+    }
+
     /// This computer's account at `origin` and where machines read it: read once per device
     /// key, so a login, logout or account switch is seen at the next run with no Hub read.
     pub(crate) async fn facts(&self, origin: &Origin) -> Result<Facts, Denied> {

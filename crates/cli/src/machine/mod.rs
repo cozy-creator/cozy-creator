@@ -88,6 +88,14 @@ enum Verb {
         /// Rental name or ID.
         name: String
     },
+    /// Wake a parked rental and attach its client-sealed portable volume if configured.
+    Wake {
+        /// Rental name or ID.
+        name: String,
+        /// Optional region name scoping this account's local portable encrypted volume key file.
+        #[arg(long, value_name = "REGION")]
+        volume_region: Option<String>,
+    },
     /// Evict idle GPU executors/daemons and pause speculative prewarm (or `--resume` prewarm).
     Evict {
         /// Machine name or rental ID.
@@ -183,6 +191,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::Rent(rent) => rent::exec(ctx, rent).await,
         Verb::End { name, force } => end::end(ctx, &name, force).await,
         Verb::Keepalive { name } => end::keepalive(ctx, &name).await,
+        Verb::Wake { name, volume_region } => wake(ctx, &name, volume_region).await,
         Verb::Evict { name, resume } => end::evict(ctx, &name, resume).await,
         Verb::Replay { name, from_seq } => end::replay(ctx, &name, from_seq).await,
         Verb::Ssh { name, command } => ssh(ctx, &name, &command).await,
@@ -454,6 +463,29 @@ async fn join(ctx: &Context, token_file: Option<PathBuf>, name: Option<String>) 
             &format!("cozy machine show {}", joined.name),
         ],
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `cozy machine wake`: wakes a parked rental through Calcifer.
+async fn wake(
+    ctx: &Context,
+    name: &str,
+    volume_region: Option<String>,
+) -> Result<ExitCode, Error> {
+    let path = format!("{}/wake", route(name)?);
+    let body = api::calcifer::WakeMachineRequest {
+        volume_region: volume_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    let woke: Machine = ctx.calcifer().await?.post(&path, &body, None).await?;
+    if ctx.json {
+        output::json(&woke);
+        return Ok(ExitCode::SUCCESS);
+    }
+    anstream::println!("{}: {}", woke.called(), list::state_cell(&woke));
     Ok(ExitCode::SUCCESS)
 }
 

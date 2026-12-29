@@ -1790,6 +1790,9 @@ pub struct Rental {
     pub datacenter: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nfs_drive: bool,
+    /// Optional portable encrypted volume identifier attached to this rental (non-secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
 }
 
 /// A machine's `Status`, as it last sent it.
@@ -2613,6 +2616,13 @@ pub struct Quote {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datacenter: Option<String>,
+    /// Whether the quoted offer supports client-sealed portable encrypted volumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portable_volume_supported: bool,
+    /// Plain-English first-use loss disclosure shown before creating this account's local
+    /// encrypted volume key for the first time; absent once acknowledged or already created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_key_loss_disclosure: Option<String>,
 }
 
 /// The most a renter agreed to pay an hour: the order's `max_usd_micros_per_hour` at the Hub.
@@ -2734,7 +2744,23 @@ pub enum NewMachine {
         /// Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<String>,
+        /// Optional region name scoping this account's local portable volume key file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume_region: Option<String>,
+        /// Explicit user acknowledgement of first-use portable volume key loss disclosure.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        acknowledge_volume_key_loss: bool,
     },
+}
+
+/// `POST /v1/machines/{name}/wake`: wakes a parked rental, directly proving the target host and
+/// sealing this account's local portable volume key when required.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct WakeMachineRequest {
+    /// Optional region name scoping this account's local portable volume key file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_region: Option<String>,
 }
 
 /// `GET /v1/machines/{name}/logs/{log}`: the logs a machine keeps.
@@ -3315,6 +3341,8 @@ mod tests {
                 agreed: None,
                 ssh_key: None,
                 image: None,
+                volume_region: None,
+                acknowledge_volume_key_loss: false,
             }
         );
         // When `image` is `None`, it is omitted on the wire.
@@ -3331,6 +3359,8 @@ mod tests {
             agreed: None,
             ssh_key: None,
             image: Some("strassen-cu132-linux-x86".into()),
+            volume_region: None,
+            acknowledge_volume_key_loss: false,
         };
         let wire_some = serde_json::to_value(&with_image).unwrap();
         assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
@@ -3394,6 +3424,7 @@ mod tests {
                 provider: None,
                 datacenter: None,
                 nfs_drive: false,
+                volume_id: None,
             });
         }
         machine

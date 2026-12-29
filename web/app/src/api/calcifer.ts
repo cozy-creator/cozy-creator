@@ -2554,7 +2554,15 @@ ssh_key?: string | null,
 /**
  * Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
  */
-image?: string | null, };
+image?: string | null,
+/**
+ * Optional region name scoping this account's local portable volume key file.
+ */
+volume_region?: string | null,
+/**
+ * Explicit user acknowledgement of first-use portable volume key loss disclosure.
+ */
+acknowledge_volume_key_loss?: boolean, };
 
 /**
  * A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
@@ -3315,7 +3323,16 @@ warnings?: Array<string>,
 /**
  * Where the quoted offer is, for an ask that named its provider or a Hub admin's.
  */
-provider?: string | null, datacenter?: string | null, };
+provider?: string | null, datacenter?: string | null,
+/**
+ * Whether the quoted offer supports client-sealed portable encrypted volumes.
+ */
+portable_volume_supported?: boolean,
+/**
+ * Plain-English first-use loss disclosure shown before creating this account's local
+ * encrypted volume key for the first time; absent once acknowledged or already created.
+ */
+volume_key_loss_disclosure?: string | null, };
 
 /**
  * A dev home's rental and the open RC's newest builds (cl-922).
@@ -3518,7 +3535,11 @@ ssh_key?: boolean,
  * Where it runs and whether its pod mounted the datacenter's NFS drive: a Hub admin's read, or
  * a renter's who named the provider (dev-only `--provider`).
  */
-provider?: string | null, datacenter?: string | null, nfs_drive?: boolean, };
+provider?: string | null, datacenter?: string | null, nfs_drive?: boolean,
+/**
+ * Optional portable encrypted volume identifier attached to this rental (non-secret).
+ */
+volume_id?: string | null, };
 
 /**
  * What a rental is expected to cost at its prices, for the expected hours plus its download.
@@ -5082,6 +5103,16 @@ export type VideoSegmentProgress = { from_frame: number, to_frame: number, statu
  * Completed means this segment's output was published, not an estimated elapsed share.
  */
 export type VideoSegmentStatus = "pending" | "in_progress" | "completed" | "unknown";
+
+/**
+ * `POST /v1/machines/{name}/wake`: wakes a parked rental, directly proving the target host and
+ * sealing this account's local portable volume key when required.
+ */
+export type WakeMachineRequest = {
+/**
+ * Optional region name scoping this account's local portable volume key file.
+ */
+volume_region?: string | null, };
 
 /**
  * One member of this controller's warm set on the machine.

@@ -853,7 +853,29 @@ pub struct RentalRequest {
     /// Optional worker container image override (e.g. `"strassen-cu132-linux-x86"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Optional portable regional volume identifier (non-secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    /// Optional opaque client-sealed ML-KEM-1024 + AES-256-GCM volume key envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_volume_key_b64: Option<String>,
+    /// Target host identifier whose verified ML-KEM-1024 key sealed `sealed_volume_key_b64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_volume_host_id: Option<String>,
 }
+
+/// Optional body for `POST /v1/rentals/{id}/wake` when waking a parked rental with a portable
+/// encrypted volume.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RentalWakeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_volume_key_b64: Option<String>,
+}
+
+pub use crate::volume_key::HostKeyProof;
 
 /// The SSH key a development rental lets root log in with.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -879,6 +901,12 @@ pub struct RentalQuote {
     /// What reading the quoted request changed: a disk clamped, a name fixed.
     #[serde(default, deserialize_with = "null_is_empty", skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Whether the quoted offer supports client-sealed portable encrypted volumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portable_volume_supported: bool,
+    /// Post-quantum host attestation endpoint metadata for direct client verification before sealing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key_proof: Option<HostKeyProof>,
 }
 
 /// The catalog: Calcifer answers it as the Hub does.
@@ -942,6 +970,10 @@ pub struct Rental {
     pub provider_cost_usd_micros: Option<i64>,
     pub provider_cost_basis: Option<String>,
     pub container_disk_gb: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key_proof: Option<HostKeyProof>,
     pub created_at: String,
     pub ended_at: Option<String>,
     pub release_cause: Option<String>,

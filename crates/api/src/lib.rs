@@ -40,6 +40,7 @@ pub mod stage;
 pub mod target;
 pub mod think;
 pub mod tls;
+pub mod volume_key;
 #[cfg(feature = "tools")]
 pub mod tools;
 pub mod tree;
