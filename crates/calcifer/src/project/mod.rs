@@ -8608,6 +8608,15 @@ impl Walk {
             if let Some(why) = self.refused_as_bound(&as_typed, &package, &maker.function, lock) {
                 return Err(Error::new(Kind::Validation, "invalid_request", why.message));
             }
+            // A checkpoint that was chosen is never left for another one: what it can't make with it is said, and nothing is sent.
+            let lacks = {
+                let walker = self.project.walker.lock().expect("walker lock");
+                let models = walker.quotables.get(&key).map(|job| job.models.as_slice()).unwrap_or_default();
+                models.iter().find(|model| !model.lacks.is_empty()).map(|model| (model.model.clone(), model.lacks.join(" and ")))
+            };
+            if let Some((model, parts)) = lacks {
+                return Err(Error::new(Kind::Validation, "model_choice_unloadable", format!("{name}: {model} has no {parts}, which this needs.")).remedy("Choose another checkpoint under Models & LoRAs, or take this one off."));
+            }
             // Two-layer memoized prompt enhancement (cl-1454 Phase 1B, cl-1629):
             // Owner decision (2026-12-25): prompt enhancement is ON by default for all image/video
             // nodes including `cozy/auto` (after routing resolves the concrete target tool),
