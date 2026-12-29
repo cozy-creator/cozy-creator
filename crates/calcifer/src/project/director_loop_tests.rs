@@ -160,7 +160,7 @@ fn three_shot_timeline() -> Value {
 }
 
 async fn create_video_box(api: &Arc<Api>, project: &Arc<Project>, name: &str, tl: Value) {
-    director_loop::costs("rental", 3_600_000);
+    director_loop::costs("rental", None, 3_600_000);
     let body = json!({
         "name": name,
         "exact": true,

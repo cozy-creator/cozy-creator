@@ -45,7 +45,7 @@ export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary
   const maxRendersText = `At most ${loop.max_renders} render${loop.max_renders === 1 ? "" : "s"} (up to ${loop.max_retries_per_shot} ${retryWord}/shot)`
   const estimatedCostText = loop.is_local_machine
     ? loop.target_machine && loop.target_machine !== "local"
-      ? `No cost on ${loop.target_machine}, a computer of your own`
+      ? `No cost on ${loop.target_machine}`
       : "No cost on this computer ($0 local GPU)"
     : !loop.target_machine
       ? "Not known: no GPU machine is ready, and this never rents one"

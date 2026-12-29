@@ -14,7 +14,8 @@ use super::{
     director_loop::{self, CalciferLoopExecutor},
     migrate_tests::build_test_api,
     plain_tests::deep,
-    timeline_kept_tests::{Film, served},
+    timeline_kept_tests::{Film, served, still_at},
+    video_timeline_tests::filmed,
     vault::locking_tests::silent_machine,
 };
 use crate::{compute_machine::BoxFuture, store::RunJournal as _};
@@ -27,11 +28,12 @@ struct Qwen4 {
     /// What it was told last.
     told: Mutex<String>,
     at: String,
+    project: Arc<super::Project>,
 }
 
 impl Qwen4 {
     fn says(film: &Film, answers: impl IntoIterator<Item = (Option<(Method, String, Value)>, DirectorModelReply)>) -> Arc<Self> {
-        Arc::new(Self { answers: Mutex::new(answers.into_iter().collect()), told: Mutex::default(), at: film.at.clone() })
+        Arc::new(Self { answers: Mutex::new(answers.into_iter().collect()), told: Mutex::default(), at: film.at.clone(), project: film.project.clone() })
     }
 
     fn was_told(&self, words: &str) -> bool { self.told.lock().unwrap().contains(words) }
@@ -42,7 +44,16 @@ impl DirectorModel for Qwen4 {
         Box::pin(async move {
             *self.told.lock().unwrap() = json!(req.messages).to_string();
             let Some((first, reply)) = self.answers.lock().unwrap().pop_front() else { return Ok(DirectorModelReply { answer_text: "Done.".into(), ..Default::default() }) };
+            // `OLDEST` and `NEWEST` are the first shot's films, as they are before anything is done.
+            let films = self.project.folder.lock().unwrap().asset("Movie").map(|held| held.films_of(S1).iter().map(|film| film.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
+            let named = |text: String| match (films.first(), films.last()) {
+                (Some(newest), Some(oldest)) => text.replace("NEWEST", newest).replace("OLDEST", oldest),
+                _ => text,
+            };
+            let mut reply = reply;
+            reply.calls.iter_mut().for_each(|call| call.arguments = named(std::mem::take(&mut call.arguments)));
             if let Some((how, what, body)) = first {
+                let what = named(what);
                 let done = reqwest::Client::new().request(how, format!("{}/{what}", self.at)).json(&body).send().await.unwrap();
                 assert!(done.status().is_success(), "{}", done.text().await.unwrap());
             }
@@ -64,7 +75,7 @@ fn after(first: (Method, &str, Value), answer: (Option<(Method, String, Value)>,
 const GOOD: &str = "The ferry leaves as it should.";
 
 async fn proposes(film: &Film, shots: &[&str]) {
-    director_loop::costs("rental", 3_600_000);
+    director_loop::costs("rental", None, 3_600_000);
     director_loop::toggle_loop(&film.api, &film.project, "Movie", true).await.unwrap();
     let (id, name, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
     let asked = json!({"shot_ids": shots, "max_renders": 6, "max_retries_per_shot": 1, "rationale": "A test."});
@@ -136,6 +147,122 @@ fn a_shot_changed_as_its_film_is_accepted_is_made_again() {
         let done = ends(&film, end).await;
         assert!(qwen4.was_told("says something else now than its accepted film"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await, film.films(S1).len()), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+fn render(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("render_shot", json!({"shot_id": shot, "reason": "It isn't yet as it should be."})) }
+fn watch(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("watch_shot", json!({"shot_id": shot})) }
+fn accept(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("accept_shot", json!({"shot_id": shot, "reason": GOOD})) }
+/// Both in one answer.
+fn and(mut one: (Option<(Method, String, Value)>, DirectorModelReply), other: (Option<(Method, String, Value)>, DirectorModelReply)) -> (Option<(Method, String, Value)>, DirectorModelReply) {
+    one.1.calls.extend(other.1.calls);
+    one
+}
+
+/// Somebody is taken over into a shot that was accepted: it has a reference that its film wasn't made with, so it's made again.
+#[test]
+fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render("s2"), watch("s2"), accept("s2"), and(accept(S1), mara), render("s2"), watch("s2"), accept("s2")]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.searched(3, Ok(Some(&still_at(root.path())))).await;
+        film.makes(4).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("Shot `s2` says something else now"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, film.films(S1).len(), film.films("s2").len()), (DirectorLoopStatus::Completed, 4, 1, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The second shot takes a picture from the first one's film. The first is made again after both were accepted, and so the second is too.
+#[test]
+fn an_accepted_shot_is_made_again_after_the_one_it_reads() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": S1, "selector": {"by": "last"}}])).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let night = calls("edit_video_timeline", json!({"summary": "At night.", "ops": [{"op": "upsert_shot", "id": S1, "prompt": "A ferry leaves the quay at night."}]}));
+        let qwen4 = Qwen4::says(&film, [
+            render(S1), watch(S1), accept(S1), render("s2"), watch("s2"), and(accept("s2"), night),
+            render(S1), watch(S1), accept(S1), render("s2"), watch("s2"), accept("s2"),
+        ]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let other = root.path().join("night.mp4");
+        filmed(&other, "smptebars=", 5);
+        film.makes_a(3, &other).await;
+        film.makes(4).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("Shot `s2` says something else now"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, film.films(S1).len(), film.films("s2").len()), (DirectorLoopStatus::Completed, 4, 2, 2), "{}", done.status_message);
+        assert!(film.shown().await.into_iter().filter(|(_, plays, _)| *plays).all(|(_, _, suits)| suits), "the person's next Render would pay one again");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A shot that was accepted is rendered once more: its new film plays, so that one is looked at too.
+#[test]
+fn a_new_film_of_an_accepted_shot_is_watched_too() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), render(S1)), accept(S1), watch(S1), accept(S1)]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("not the one you accepted") && qwen4.was_told("with watch_shot before accepting it"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, film.films(S1).len()), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The person chooses the first film while Qwen4 is about to accept the second: the first one stays.
+#[test]
+fn the_film_that_the_person_chose_stands() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let own = calls("accept_shot", json!({"shot_id": S1, "film_id": "NEWEST", "reason": GOOD}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render(S1), watch(S1), after((Method::POST, "assets/Movie/films/OLDEST", json!({})), own), accept(S1)]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("that choice stands"), "{}", qwen4.told.lock().unwrap());
+        let made: Vec<String> = film.project.folder.lock().unwrap().asset("Movie").unwrap().films.iter().map(|film| film.id.clone()).collect();
+        assert_eq!((done.status, film.runs().await, film.films(S1)[0].as_str()), (DirectorLoopStatus::Completed, 2, made[0].as_str()), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The person changes an accepted shot while the loop is paused: Go on doesn't count it as accepted.
+#[test]
+fn a_shot_changed_while_it_was_paused_isnt_accepted_any_more() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1), accept(S1)])).await;
+        film.makes(1).await;
+        assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Paused);
+        film.changes(|plan| plan["shots"][0]["prompt"] = json!("A ferry leaves the quay at night.")).await;
+        let qwen4 = Qwen4::says(&film, []);
+        let (asked, told) = (DirectorLoopResume::default(), qwen4.clone());
+        let end = director_loop::spawn_resume_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
+        assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Paused);
+        assert!(told.was_told("Remaining unaccepted shots: s1, s2"), "{}", told.told.lock().unwrap());
         film.api.down().await.unwrap();
     });
 }

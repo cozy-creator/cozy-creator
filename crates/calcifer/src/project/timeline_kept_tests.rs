@@ -103,7 +103,7 @@ impl Film {
     /// Its machine has made run `number`'s film.
     pub(super) async fn makes(&self, number: u64) { self.makes_a(number, &self.clip).await }
 
-    async fn makes_a(&self, number: u64, clip: &std::path::Path) {
+    pub(super) async fn makes_a(&self, number: u64, clip: &std::path::Path) {
         self.accepted(number).await;
         let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
         let run = store.run_by_number(number).unwrap().unwrap();
@@ -729,7 +729,7 @@ impl Film {
     }
 
     /// Its machine has searched for run `number`: with `picture`, it's of the first it was asked for; with none, nobody is in the film. Err: it failed.
-    async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
+    pub(super) async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
         let run = self.run(number).await;
         let outcome = match picture {
             Err(()) => json!({"status": "failed"}),
@@ -758,7 +758,7 @@ fn with_mara(plan: &mut Value) {
     plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": "s1", "selector": {"by": "seconds", "at_s": 1.0}, "label": "Mara", "subject": MARA}]);
 }
 
-fn still_at(root: &std::path::Path) -> PathBuf {
+pub(super) fn still_at(root: &std::path::Path) -> PathBuf {
     let still = root.join("still.png");
     let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]).arg(&still).status().unwrap();
     assert!(made.success());
