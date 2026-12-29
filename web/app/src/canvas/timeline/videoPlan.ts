@@ -24,7 +24,7 @@ export type FrameSelector =
 
 export type ShotRef =
   | { kind: "mention"; mention: string; label?: string | null; role?: ShotRefRole | null; voice_owner?: string | null }
-  | { kind: "shot_frame"; shot_id: string; selector: FrameSelector; label?: string | null; subject?: string | null }
+  | { kind: "shot_frame"; shot_id: string; selector: FrameSelector; label?: string | null; subject?: string | null; place?: boolean }
   | { kind: "digest"; sha256: string; media: RefMediaKind; take_id?: string | null; label?: string | null }
 
 export interface ShotKeyframe {
@@ -991,6 +991,142 @@ export function removeShotRef(plan: VideoPlanV2, shotId: string, index: number):
     ...plan,
     shots: plan.shots.map((s) => (s.id === shot.id ? { ...s, refs: next.length ? next : undefined } : s)),
   }
+}
+
+/** Normalize a `FrameSelector` against `maxFrames` so it stays strictly within `[0, maxFrames - 1]`. */
+function normalizeSelectorForShot(selector: FrameSelector, maxFrames: number, fps: number): FrameSelector {
+  if (selector.by === "last") return { by: "last" }
+  const last = Math.max(0, maxFrames - 1)
+  if (selector.by === "frame") {
+    const safe = Number.isFinite(selector.frame) ? selector.frame : 0
+    return { by: "frame", frame: Math.max(0, Math.min(last, Math.round(safe))) }
+  }
+  const safe = Number.isFinite(selector.at_s) ? Math.max(0, selector.at_s) : 0
+  const maxS = maxKeyframeSeconds(maxFrames, fps)
+  const rounded = Math.round(safe * 1000) / 1000
+  return { by: "seconds", at_s: Math.min(maxS, rounded) }
+}
+
+/** Where `ref` stands among `shotId`'s references now; -1 once it was changed or taken out. A place noted earlier may be another one's by now. */
+export function shotRefIndex(plan: VideoPlanV2, shotId: string, ref: ShotRef): number {
+  const same = canonicalPlanJson(ref)
+  return (shotById(plan, shotId)?.refs ?? []).findIndex((other) => canonicalPlanJson(other) === same)
+}
+
+/** Update the frame/timestamp selector on `shot.refs[index]` (either `ShotFrame` or inline `<shot:t>` `Mention`), preserving `label`/`subject`/`place`. */
+export function updateShotRefSelector(
+  plan: VideoPlanV2,
+  shotId: string,
+  index: number,
+  selector: FrameSelector,
+): VideoPlanV2 {
+  const shot = shotById(plan, shotId)
+  if (!shot?.refs || index < 0 || index >= shot.refs.length) return plan
+  const current = shot.refs[index]!
+  const fps = rateOf(plan)
+  let updated: ShotRef
+  if (current.kind === "shot_frame") {
+    const target = shotById(plan, current.shot_id)
+    const nextSelector = target ? normalizeSelectorForShot(selector, target.frames, fps) : selector
+    updated = { ...current, selector: nextSelector }
+  } else if (current.kind === "mention") {
+    const parsed = parseShotFrameRef(plan, current.mention)
+    if (!parsed) return plan
+    const trimmed = current.mention.trim()
+    const bracketed = trimmed.startsWith("<") && trimmed.endsWith(">")
+    const inner = bracketed ? trimmed.slice(1, -1) : trimmed
+    const prefix = rolePrefixOf(inner)
+    const nextSelector = normalizeSelectorForShot(selector, parsed.shot.frames, fps)
+    const token = `${prefix}${framePointToken(parsed.shot.id, nextSelector)}`
+    updated = { ...current, mention: bracketed ? `<${token}>` : token }
+  } else {
+    return plan
+  }
+  const nextRefs = shot.refs.map((r, i) => (i === index ? updated : r))
+  return {
+    ...plan,
+    shots: plan.shots.map((s) => (s.id === shot.id ? { ...s, refs: nextRefs } : s)),
+  }
+}
+
+/**
+ * Replace `shot.refs[index]` with a picture mention of the user's own (an existing project image/character box or newly uploaded image).
+ * When replacing a continuity cutout (`subject` + `label`), also rewrites matching `<Label>` mentions in `shot.prompt` so no dangling
+ * missing mention is left behind — all in one undoable edit.
+ */
+export function replaceShotRefWithPicture(
+  plan: VideoPlanV2,
+  shotId: string,
+  index: number,
+  pictureMention: string,
+): VideoPlanV2 {
+  const shot = shotById(plan, shotId)
+  if (!shot?.refs || index < 0 || index >= shot.refs.length) return plan
+  const trimmed = pictureMention.trim()
+  if (!trimmed) return plan
+  const bare = trimmed.startsWith("<") && trimmed.endsWith(">") ? trimmed.slice(1, -1).trim() : trimmed
+  if (!bare) return plan
+  const normalized = `<${bare}>`
+  const previous = shot.refs[index]!
+  const replacement: ShotRef = { kind: "mention", mention: normalized }
+
+  const nextRefs: ShotRef[] = []
+  const replacementKey = canonicalPlanJson(replacement)
+  for (let i = 0; i < shot.refs.length; i++) {
+    if (i === index) {
+      if (!nextRefs.some((r) => canonicalPlanJson(r) === replacementKey)) nextRefs.push(replacement)
+      continue
+    }
+    const other = shot.refs[i]!
+    if (canonicalPlanJson(other) === replacementKey) continue
+    nextRefs.push(other)
+  }
+
+  let nextPrompt = shot.prompt
+  if (previous.kind === "shot_frame" && previous.subject?.trim() && previous.label?.trim()) {
+    const oldKey = shotNameKey(previous.label)
+    const stillOwned = nextRefs.some(
+      (r) =>
+        r.kind === "shot_frame" &&
+        Boolean(r.subject?.trim()) &&
+        Boolean(r.label?.trim()) &&
+        shotNameKey(r.label!) === oldKey,
+    )
+    if (!stillOwned) {
+      nextPrompt = shot.prompt.replace(/<([^<>\n]+)>/g, (full, inner: string) =>
+        shotNameKey(inner) === oldKey ? normalized : full,
+      )
+    }
+  }
+
+  return {
+    ...plan,
+    shots: plan.shots.map((s) => (s.id === shot.id ? { ...s, prompt: nextPrompt, refs: nextRefs } : s)),
+  }
+}
+
+/** Opaque 8-hex version tag for a shot-reference picture URL; returns `null` when the source shot has no playable film.
+ *  Hashed via FNV-1a so private `subject`/`label` descriptions never appear in URL query strings. */
+export function shotRefPictureVersion(
+  ref: ShotRef,
+  sourceFilm: ShotFilm | undefined,
+  shotFilms: readonly ShotFilm[] | undefined,
+  shotStatus?: ShotBuildStatus,
+): string | null {
+  if (!isPlayableShotFilm(sourceFilm)) return null
+  const refSig =
+    ref.kind === "shot_frame"
+      ? `${ref.shot_id}|${framePointToken(ref.shot_id, ref.selector)}|${ref.label ?? ""}|${ref.subject ?? ""}|${ref.place ? "1" : "0"}`
+      : ref.kind === "mention"
+        ? ref.mention
+        : ref.sha256
+  const ownFilms = (shotFilms ?? []).map((f) => `${f.id}:${f.plays ? 1 : 0}:${f.suits ? 1 : 0}`).join(",")
+  const raw = `${sourceFilm.id}|${sourceFilm.main.sha256}|${refSig}|${ownFilms}|${shotStatus ?? ""}`
+  let hash = 0x811c9dc5
+  for (let i = 0; i < raw.length; i++) {
+    hash = Math.imul(hash ^ raw.charCodeAt(i), 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, "0")
 }
 
 /** Return every adjoining seam on V1 between clips of distinct `shot_id`s where `next.in === 0`. */

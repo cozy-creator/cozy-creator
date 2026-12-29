@@ -947,6 +947,7 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                         "id": "s2",
                         "frames": 120,
                         "prompt": "Shot 2.",
+                        "generate_audio": false,
                         "continue_from": { "shot_id": "s1", "carried_frames": 22 }
                     }
                 ],
@@ -1005,6 +1006,8 @@ fn pickup_handoff_carry_match_and_pinned_canvas_keyframe_resolution() {
                 audio_ref.get("began_s").is_none(),
                 "pre-sliced per-shot WAV on continue_from must NOT set began_s: {audio_ref}"
             );
+            // A shot without a sound of its own hears the song under it.
+            assert_eq!((&inp2.fields["generate_audio"], &inp2.fields["hear_source_audio"]), (&json!(false), &json!(true)));
             let (_, wav_path) = inp2
                 .extra_clips
                 .iter()

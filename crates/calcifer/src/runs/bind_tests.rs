@@ -1081,3 +1081,52 @@ async fn cl1453_fail_fast_rejects_num_images_batch_size_and_incompatible_field_s
     assert_eq!(h3_ok.payload["prompt"]["references"][1]["use_audio"], json!(true));
     assert_eq!(h3_ok.payload["prompt"]["references"][2]["voice_owner"], json!("Picture 1"));
 }
+
+/// `cozy run minimax-h3/edit --lora vfx_edit=…` asks for that kind of edit: it goes out so, and the rewriter isn't asked for it.
+#[tokio::test]
+async fn a_lora_given_for_one_kind_of_edit_asks_for_that_kind() {
+    let interface = api::builtins::find("minimax-h3").unwrap().interface();
+    let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let digest = api::ids::Digest::of(b"a clip");
+    let clip = crate::artifacts::ResolvedArtifact {
+        digest,
+        length: 2048,
+        media_type: "video/mp4".into(),
+        project_id: None,
+        machine: None,
+        run_id: None,
+        sent_id: None,
+        output: None,
+        lease_id: None,
+        local_path: None,
+    };
+    for (lora, asked, kind) in [
+        (Some("style_transfer=author/look@1.0,0.7"), None, Some("style_transfer")),
+        (Some("style_transfer=author/look@1.0,0.7"), Some("edit=vfx_edit"), Some("vfx_edit")),
+        (Some("style_transfer=author/look@1.0,0"), None, Some("style_transfer")),
+        (Some("style_transfer=author/look@1.0"), Some("model.vfx_edit=author/glow@1.0"), None),
+        (None, None, None),
+    ] {
+        let terms = Terms {
+            input: None,
+            inputs: std::iter::once("prompt=Make it red.").chain(asked).map(str::to_owned).collect(),
+            input_text: None,
+            assets: vec![FileTerm { name: Some("plate".into()), file: api::ids::artifact_handle(&digest) }],
+            fidelities: vec![],
+            loras: lora.into_iter().map(str::to_owned).collect(),
+            key: "key".into(),
+            paths: BTreeMap::new(),
+            digests: None,
+            clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+            project: None,
+            artifacts: ArtifactResolver::Mock(vec![clip.clone()]),
+        };
+        let bound = bind("_/minimax-h3/edit", None, "", &interface, edit, &terms).await.unwrap();
+        let left = api::param_inference::collect_inferable_params(edit, &bound.payload, &bound.explicit_fields);
+        assert_eq!(left.iter().any(|field| field.name == "edit"), kind.is_none(), "{lora:?} {asked:?}");
+        if let Some(kind) = kind {
+            assert_eq!(bound.payload["edit"], kind);
+        }
+    }
+}

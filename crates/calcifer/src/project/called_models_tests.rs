@@ -1073,6 +1073,150 @@ fn a_long_shot_waits_for_room_for_what_divides_it() {
     });
 }
 
+/// Two boxes of 30 s, `Cat` and `Dog`, which H3 makes in three segments each, rendered together on one rental that takes what it's sent. `cut`: their
+/// words are divided on their timelines, else Qwen4 is asked.
+async fn two_long_shots(root: &std::path::Path, cut: bool) -> (Arc<Api>, Arc<Project>, Arc<crate::compute_machine::tests::Told>) {
+    let (api, project) = room_for_10(root).await;
+    free(&api, 300);
+    let told = crate::runs::tests::up(&api, root, "rental");
+    for name in ["Cat", "Dog"] {
+        let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": format!("{name}: a walk of half a minute."), "duration_s": 30}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        if !cut { continue }
+        let segments: Vec<Value> = [0, 243, 481, 720].windows(2).enumerate().map(|(n, at)| json!({"start": at[0], "end": at[1], "prompt": format!("{name} part {}", n + 1), "ends": "It stands"})).collect();
+        let shot = json!({"id": "a", "start": 0, "end": 720, "cut": true, "prompt": format!("{name}: a walk of half a minute."), "same": {"look": "Anime"}, "segments": segments});
+        let timeline = json!({"fields": {"video_timeline": {"version": 1, "frames": 720, "fps": {"num": 24, "den": 1}, "generate": [shot]}}});
+        assets::patch(State(api.clone()), Path((project.id.clone(), name.into())), Ok(Bytes::from(timeline.to_string()))).await.map(drop).unwrap_or_else(|refused| panic!("{:?}", refused.0));
+    }
+    renders(&api, &project, json!({"names": ["Cat", "Dog"], "on": ["rental"]})).await;
+    (api, project, told)
+}
+
+/// Which segment of which shot `told`'s machine was asked for, in their order, and the id each went under. One that's asked for once more under its
+/// id is the same run to a machine: until it's recorded here that the machine took a run, the next admission takes it along. Words that are no
+/// segment's stand as they are.
+fn segments_sent(told: &crate::compute_machine::tests::Told) -> Vec<(String, String)> {
+    let asked = told.asked.lock().unwrap();
+    let words = asked.iter().filter_map(|run| {
+        let sent: Value = serde_json::from_str(run.spec.payload.as_ref()?.get()).unwrap();
+        sent.get("duration_s")?;
+        Some((sent["prompt"]["text"].as_str().or(sent["prompt"].as_str())?.to_owned(), run.id.clone()))
+    });
+    let named = |text: String| ["Cat", "Dog"].iter().flat_map(|name| (1..4).map(move |n| format!("{name} part {n}"))).find(|part| {
+        text.contains(part.as_str())
+    }).unwrap_or(text);
+    let mut sent: Vec<(String, String)> = vec![];
+    for one in words.map(|(text, id)| (named(text), id)) {
+        if !sent.contains(&one) { sent.push(one); }
+    }
+    sent
+}
+
+/// The words of `name`'s shot are divided, once Qwen4 was asked on the machine.
+async fn divides(api: &Arc<Api>, project: &Project, name: &str) {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let asked = async { loop {
+        let runs = store.runs(&RunFilter { limit: 99, ..Default::default() }).unwrap().0;
+        let of = |run: &crate::store::RunRow| run.target.ends_with("/divide") && run.state == crate::store::State::Accepted && run.spec.payload.as_ref().unwrap().get().contains(name);
+        if let Some(run) = runs.into_iter().find(of) { break run }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    } };
+    let run = comes(project, &format!("the question to divide {name}"), asked).await;
+    let segments: Vec<Value> = (1..4).map(|n| json!({"happens": format!("{name} part {n}."), "ends": "It stands.", "in_picture": [], "place_in_picture": true})).collect();
+    let same = json!({"look": "Anime", "people": [], "place": "", "light": "", "camera": "", "sound": "", "music": ""});
+    api.calcifer.ended_here(&run.id, Ok(json!({"same": same, "segments": segments, "warnings": []})));
+}
+
+/// The machine has made what it was sent as `id`. Not before it's recorded that it took it, with nothing on its way there: from then on, no request
+/// may ask for that again (`Told::again`).
+async fn made(api: &Arc<Api>, project: &Project, told: &crate::compute_machine::tests::Told, id: &str) {
+    use sha2::Digest as _;
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let taken = || store.run(id.split('~').next().unwrap()).unwrap().filter(|run| run.state == crate::store::State::Accepted && run.sent_id().as_str() == id);
+    let run = comes(project, &format!("the word that {id} was taken"), async { loop {
+        if let Some(run) = taken() { break run }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    } }).await;
+    let (.., sending) = api.calcifer.machine("rental").unwrap();
+    let _none_goes = sending.lock().await;
+    let goes = api.calcifer.prompt(&run).unwrap().goes.unwrap();
+    let film = Bytes::from(format!("the film of {id}"));
+    let video = v1::Product { output: "video".into(), digest: format!("sha256:{}", hex::encode(sha2::Sha256::digest(&film))), rev: 1, length: film.len() as u64, media_type: "video/mp4".into(), ..Default::default() };
+    let result = json!({"video": {"num_frames": goes.ends()[goes.made.len()]}});
+    told.made.lock().unwrap().insert((id.to_owned(), "video".into()), film);
+    told.ends.lock().unwrap().insert(id.to_owned(), v1::Outcome { status: "succeeded".into(), result: v1::Json::parse(&result.to_string()).ok(), outputs: vec![video], ..Default::default() });
+}
+
+async fn sent_so_far(project: &Project, told: &crate::compute_machine::tests::Told, count: usize) -> Vec<(String, String)> {
+    comes(project, &format!("segment {count}"), async { while segments_sent(told).len() < count { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+    segments_sent(told)
+}
+
+/// Both shots are made to their ends: each segment in its order, and none was asked for again once it was made.
+async fn to_their_ends(api: &Arc<Api>, project: &Project, told: &crate::compute_machine::tests::Told) {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let mut done = std::collections::BTreeSet::new();
+    let ends = async { loop {
+        for (_, id) in segments_sent(told) {
+            if !told.ends.lock().unwrap().contains_key(&id) && done.insert(id.clone()) { made(api, project, told, &id).await; }
+        }
+        let shots: Vec<_> = store.runs(&RunFilter { limit: 99, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("minimax-h3")).collect();
+        if shots.iter().all(|run| run.state == crate::store::State::Settled) { break shots.into_iter().map(|run| run.status).collect::<Vec<_>>() }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    } };
+    let ended = comes(project, "their ends", ends).await;
+    assert!(ended.len() == 2 && ended.iter().all(|status| *status == Some(api::calcifer::Status::Completed)), "{ended:?}");
+    assert!(told.again.lock().unwrap().is_empty(), "{:?}", told.again.lock().unwrap());
+    let sent = segments_sent(told);
+    for name in ["Cat", "Dog"] {
+        let of: Vec<&str> = sent.iter().map(|(words, _)| words.as_str()).filter(|words| words.starts_with(name)).collect();
+        assert_eq!(of, [1, 2, 3].map(|n| format!("{name} part {n}")), "{sent:?}");
+    }
+}
+
+/// Runs that go to a machine together are sent in one admission. A long shot whose words Qwen4 still divides isn't among them: it would be
+/// sent as its first segment with all of its words. It goes by itself once they're divided.
+#[test]
+fn a_long_shot_is_sent_once_its_words_are_divided() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, told) = two_long_shots(root.path(), false).await;
+        divides(&api, &project, "Cat").await;
+        let sent = sent_so_far(&project, &told, 1).await;
+        assert_eq!(sent.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 1"]);
+        divides(&api, &project, "Dog").await;
+        let sent = sent_so_far(&project, &told, 2).await;
+        assert_eq!(sent.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 1", "Dog part 1"]);
+        to_their_ends(&api, &project, &told).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// A long shot whose first segment is made waits for that film to come here before its next is written. Another run of its batch that's
+/// sent meanwhile doesn't take the old segment along again.
+#[test]
+fn a_segment_that_is_made_isnt_sent_again_with_another_run() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, told) = two_long_shots(root.path(), true).await;
+        let sent = sent_so_far(&project, &told, 2).await;
+        let id = |name: &str| sent.iter().find(|(words, _)| words.starts_with(name)).unwrap_or_else(|| panic!("{sent:?}")).1.clone();
+        let (cat, dog) = (id("Cat"), id("Dog"));
+        told.slow.send_modify(|slow| drop(slow.insert((dog.clone(), "video".into()))));
+        made(&api, &project, &told, &dog).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let waits = || store.run(&dog).unwrap().is_some_and(|run| run.state == crate::store::State::Queued);
+        comes(&project, "the wait for its film", async { while !waits() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        made(&api, &project, &told, &cat).await;
+        let sent = sent_so_far(&project, &told, 3).await;
+        assert_eq!(sent[2..].iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 2"], "{sent:?}");
+        assert!(waits() && told.again.lock().unwrap().is_empty(), "{:?}", told.again.lock().unwrap());
+        told.slow.send_modify(|slow| slow.clear());
+        to_their_ends(&api, &project, &told).await;
+        api.down().await.unwrap();
+    });
+}
+
 const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
 
 /// A project and a rental with room for 10 GB. H3 needs 6 GB there, P-H3-Image as well, and Qwen4 37.
@@ -1202,8 +1346,13 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}/v1/projects/{}/runs/submit", listen.local_addr().unwrap(), project.id);
         tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        let asks = std::sync::Mutex::new(None);
         let run = |on: Value, prompt: &str| {
-            let body = json!({"target": "minimax-h3/edit", "on": on, "rewriter": "qwen4", "input": {"plate": plate, "prompt": prompt}});
+            // LoRAs for two kinds of edit, neither of which the rewriter chooses.
+            let lora = |slot: &str| json!({"lora": [{"ref": edit.models.iter().find(|own| own.param == slot).unwrap().default, "strength": 0.5}]});
+            let models = json!({"style_transfer": lora("style_transfer"), "motion_transfer": lora("motion_transfer")});
+            let body = json!({"target": "minimax-h3/edit", "on": on, "rewriter": "qwen4", "input": {"plate": plate, "prompt": prompt, "models": models}});
+            asks.lock().unwrap().replace(body.clone());
             let asked = reqwest::Client::new().post(&at).header("idempotency-key", on.to_string()).json(&body).send();
             async move { asked.await.unwrap().json::<Value>().await.unwrap() }
         };
@@ -1218,18 +1367,30 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
             let refused = comes(&project, &format!("a refusal on {on}"), run(on.clone(), "Replace the person with a clown")).await;
             assert_eq!((refused["error"]["code"].as_str(), store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.is_empty()), (Some(code), true), "{refused}");
         }
-        let said = comes(&project, "its answer, before its rewrite", run(json!(["rental"]), "Replace the person with a clown")).await;
+        let said = comes(&project, "its answer, before its rewrite", run(json!(["rental"]), "Turn it into a watercolour")).await;
         assert_eq!((said["run"]["status"].as_str(), said["preparing"].as_bool().unwrap_or_default()), (Some("queued"), false), "{said}");
         let id = said["run"]["id"].as_str().unwrap().to_owned();
         let rewrite = comes(&project, "its rewrite", rewrite_on("rental")).await;
         let edit = || store.run(&id).unwrap().unwrap();
         assert_eq!(api.calcifer.record(&edit()).unwrap().waiting.as_deref(), Some("waiting for Qwen4 to rewrite your prompt"));
-        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "She is a clown.", "params": {"edit": "character_swap"}})));
+        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "A watercolour.", "params": {"edit": "style_transfer"}})));
         comes(&project, "its kind", async { loop {
             let sent: Value = serde_json::from_str(edit().spec.payload.unwrap().get()).unwrap();
-            if sent["edit"] == "character_swap" { break }
+            if sent["edit"] == "style_transfer" { break }
             tokio::time::sleep(Duration::from_millis(20)).await;
         } }).await;
+        let told: Vec<String> = store.events_after(&id, 0).unwrap().into_iter().map(|event| serde_json::to_string(&event).unwrap()).filter(|event| event.contains("isn't used")).collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        for (told, slot) in told.iter().zip(["style_transfer", "motion_transfer"]) {
+            assert!(told.contains("warning") && told.contains(&format!("What you chose for {slot} isn't used, as edit is style_transfer.")), "{told}");
+        }
+        // How long it takes is asked before anybody chose its kind: nothing is said of what goes unused, unless the kind is set.
+        for (kind, says) in [(Value::Null, 0), (json!("style_transfer"), 2)] {
+            let mut ask = asks.lock().unwrap().clone().unwrap();
+            (ask["project"], ask["input"]["edit"]) = (json!(project.id), kind);
+            let estimate = crate::runs::estimate_asked(&api, "how long", &serde_json::from_value(ask).unwrap(), serde_json::from_value(json!({})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0)).0;
+            assert_eq!(estimate.notes.iter().filter(|note| note.message.contains("isn't used")).count(), says, "{:?}", estimate.notes);
+        }
         // This computer's machine finds more to download for the rewrite than could be foreseen: the run ends with how to agree to it.
         each_weighs(1 << 20);
         let said = comes(&project, "its answer here", run(json!(["local"]), "Replace the person with a knight")).await;

@@ -1134,7 +1134,6 @@ mod tests {
                     gpu_memory_limit: None,
                     shared: false,
                     display_limit: vec![],
-                    display_pace: None,
                     wasm_module: None,
                     wasm_sha256: None,
                 }),

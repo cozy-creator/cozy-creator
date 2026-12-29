@@ -3,11 +3,12 @@
 //! `cozy run --input` and in a project's render blocks. The one binder for `cozy run` and Calcifer.
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
     error::{Error, Kind},
-    interface::Slot,
+    interface::{Callable, Field, Slot},
     machine::ModelChoice,
     model_ref::{self, ModelRef},
 };
@@ -56,6 +57,11 @@ impl<'a> Choices<'a> {
     pub fn new(target: &'a str, callable: &'a str, own: &'a [Slot], calls: Vec<&'a Slot>) -> Self {
         let target = if target.is_empty() { callable } else { target };
         Self { target, callable, own, calls, chosen: BTreeMap::new(), dropped: vec![], replaced: vec![] }
+    }
+
+    /// The slots chosen for, by name.
+    pub fn slots_chosen(&self) -> impl Iterator<Item = &str> {
+        self.chosen.keys().map(String::as_str)
     }
 
     pub fn into_choices(self) -> Vec<Choice> {
@@ -347,6 +353,45 @@ fn lora_slot(slot: &Slot) -> bool {
     slot.weights && slot.class == "Model"
 }
 
+/// A model chosen for a slot that one value of a setting is for, as its rule says and no more: `request.edit == "vfx_edit"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OnlyFor {
+    pub slot: String,
+    pub setting: String,
+    pub value: Value,
+    /// What the setting is where nobody sets it.
+    pub default: Option<Value>,
+}
+
+impl OnlyFor {
+    /// Said where a call with `payload` doesn't use it.
+    pub fn unused(&self, payload: &Map<String, Value>) -> Option<String> {
+        let is = payload.get(&self.setting).filter(|is| !is.is_null()).or(self.default.as_ref())?;
+        let shown = is.as_str().map_or_else(|| is.to_string(), str::to_owned);
+        (*is != self.value).then(|| format!("What you chose for {} isn't used, as {} is {shown}.", self.slot, self.setting))
+    }
+}
+
+/// Those of `chosen`, `callable`'s slots by name or path, that are for one value of a setting.
+pub fn only_for<'a>(callable: &Callable, chosen: impl IntoIterator<Item = &'a str>) -> Vec<OnlyFor> {
+    let of = |slot: &str| {
+        let slot = callable.models.iter().find(|own| own.param == model_ref::slot_leaf(slot))?;
+        let (setting, value) = slot.needs.as_deref()?.strip_prefix("request.")?.split_once(" == ")?;
+        Some(OnlyFor { slot: slot.param.clone(), setting: setting.to_owned(), value: serde_json::from_str(value).ok()?, default: callable.field(setting)?.default.clone() })
+    };
+    chosen.into_iter().filter_map(of).collect()
+}
+
+/// The settings that a choice of models names by itself, of those that `set` leaves to a rewriter: who gives a LoRA for `vfx_edit` asks for
+/// that kind of edit. Choices for different kinds name none.
+pub fn named<'a>(callable: &Callable, chosen: impl IntoIterator<Item = &'a str>, set: &Map<String, Value>) -> Map<String, Value> {
+    let set = crate::param_inference::collect_explicit_fields(set);
+    let free = |name: &str| callable.field(name).is_some_and(Field::is_inferable) && !crate::param_inference::is_param_locked(callable, name, &set);
+    let chosen = only_for(callable, chosen);
+    let alone = |one: &OnlyFor| chosen.iter().all(|other| other.setting != one.setting || other.value == one.value);
+    chosen.iter().filter(|one| free(&one.setting) && alone(one)).map(|one| (one.setting.clone(), one.value.clone())).collect()
+}
+
 /// Whether a slot holds a LoRA, by a word of its name (`turbo_lora`) or its class (`FunAccLoRA`; not `Flora`).
 pub fn holds_lora(name: &str, class: &str) -> bool {
     let word = |text: &str| matches!(text.to_ascii_lowercase().as_str(), "lora" | "loras");
@@ -447,6 +492,7 @@ fn usage(code: &str, message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn wire_preserves_explicit_component_selector_on_model_choice() {
@@ -497,5 +543,25 @@ mod tests {
         let mut choices = Choices::new("", "edit", &own, vec![]);
         choices.lora(Some("vfx_edit"), "author/other@2.0", "0.7", "vfx_edit=author/other@2.0,0.7").unwrap();
         assert!(!choices.replaced.concat().contains("strength"), "{:?}", choices.replaced);
+    }
+
+    /// A LoRA given for one kind of H3's edit names that kind, so nobody chooses another; and one that isn't used is said.
+    #[test]
+    fn a_choice_for_one_kind_of_edit_names_the_kind() {
+        let interface = crate::builtins::find("minimax-h3").unwrap().interface();
+        let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+        let set = |set: Value| set.as_object().unwrap().clone();
+        let named = |chosen: &[&'static str], fields: Value| Value::Object(super::named(edit, chosen.iter().copied(), &set(fields)));
+        for kind in ["character_swap", "style_transfer", "vfx_edit", "motion_transfer"] {
+            assert_eq!(named(&[kind], json!({"prompt": "Make it red."})), json!({"edit": kind}));
+            assert!(super::only_for(edit, [kind])[0].unused(&set(json!({"edit": kind}))).is_none());
+        }
+        assert_eq!(named(&["edit.models.style_transfer", "base_model"], json!({"edit": null})), json!({"edit": "style_transfer"}), "a slot by its path, beside another");
+        assert_eq!(named(&["style_transfer"], json!({"edit": "vfx_edit"})), json!({}), "what's set counts");
+        assert_eq!(named(&["style_transfer", "vfx_edit"], json!({})), json!({}), "two kinds name none");
+        assert_eq!(named(&["base_model", "turbo_lora"], json!({})), json!({}));
+        let unused = |fields: Value| super::only_for(edit, ["style_transfer", "base_model"]).iter().filter_map(|choice| choice.unused(&set(fields.clone()))).collect::<Vec<_>>();
+        assert_eq!(unused(json!({"edit": "character_swap"})), ["What you chose for style_transfer isn't used, as edit is character_swap."]);
+        assert_eq!(unused(json!({})), ["What you chose for style_transfer isn't used, as edit is vfx_edit."], "its default");
     }
 }

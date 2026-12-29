@@ -65,6 +65,9 @@ export interface ShotInspectorProps {
   readonly onClearContinueFrom?: (shotId: string) => void
   readonly onAddRef: (ref: ShotRef) => void
   readonly onRemoveRef: (index: number) => void
+  readonly onUpdateRefSelector: (ref: ShotRef, selector: FrameSelector) => void
+  readonly onSwapRefWithPicture: (ref: ShotRef, pictureMention: string) => void
+  readonly refSaving?: boolean
   readonly onPinKeyframeImage: (imageMention: string, atS: number) => void
   readonly onUpdateKeyframeTime: (index: number, atS: number) => void
   readonly onRemoveKeyframe: (index: number) => void
@@ -142,6 +145,9 @@ export function ShotInspector({
   onClearContinueFrom,
   onAddRef,
   onRemoveRef,
+  onUpdateRefSelector,
+  onSwapRefWithPicture,
+  refSaving = false,
   onPinKeyframeImage,
   onUpdateKeyframeTime,
   onRemoveKeyframe,
@@ -740,10 +746,15 @@ export function ShotInspector({
       <ReferenceTray
         plan={plan}
         shot={shot}
+        films={films}
+        shotStatus={status}
+        refSaving={refSaving}
         assetName={assetName}
         store={store}
         onAddRef={onAddRef}
         onRemoveRef={onRemoveRef}
+        onUpdateRefSelector={onUpdateRefSelector}
+        onSwapRefWithPicture={onSwapRefWithPicture}
         onJumpToShotFrame={onJumpToShotFrame}
       />
 

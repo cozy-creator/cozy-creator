@@ -997,7 +997,6 @@ mod tests {
             gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
             shared: false,
             display_limit: vec![],
-            display_pace: None,
             wasm_module: None,
             wasm_sha256: None,
         }));
@@ -1287,7 +1286,6 @@ mod tests {
                     gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
                     shared: false,
                     display_limit: vec![],
-                    display_pace: None,
                     wasm_module: None,
                     wasm_sha256: None,
                 }),
