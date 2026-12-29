@@ -51,7 +51,7 @@ async fn a_file_that_comes_after_undo_ended_goes_too() {
         assert_eq!(deleted(), 1);
 
         let late = now_ms() + purge::window_ms() + 1;
-        purge::purge(folder, late, &[]).unwrap();
+        purge::purge(folder, late).unwrap();
         assert_eq!(deleted(), 1, "its file is on its way");
         let landing = root.path().join("landing.png");
         std::fs::write(&landing, "a boat").unwrap();
@@ -60,7 +60,7 @@ async fn a_file_that_comes_after_undo_ended_goes_too() {
         let file = file.unwrap();
         walk.arrived(&run, coming).unwrap();
         assert!(file.exists());
-        purge::purge(folder, late, &[]).unwrap();
+        purge::purge(folder, late).unwrap();
         assert!(!file.exists(), "listed first: {listed_first}");
     }
 }
@@ -108,20 +108,20 @@ async fn a_deleted_box_waits_only_for_a_render_that_uses_it() {
     let here = || files.iter().map(|file| file.exists()).collect::<Vec<_>>();
     let holds = |name: &str| folder.lock().unwrap().deleted_box(name, "").is_some_and(|held| held.holds());
     let late = now_ms() + purge::window_ms() + 1;
-    let next = purge::purge(folder, late, &[]).unwrap();
+    let next = purge::purge(folder, late).unwrap();
     assert_eq!(here(), [true, true, true, true, false]);
     assert_eq!(boxes.map(|(name, ..)| holds(name)), [true, true, true, true, false, false]);
     // Looked at again, but not at once.
     assert!(next.is_some_and(|next| next > late), "{next:?}");
     folder.update_walk(|walk| walk.walk.runs.clear()).unwrap();
-    purge::purge(folder, late, &[]).unwrap();
+    purge::purge(folder, late).unwrap();
     assert_eq!(here(), [true, true, true, false, false]);
     // What it was asked with can't be read: it may be any box.
     folder.update_walk(|walk| walk.walk.asks[0].digest = "gone".into()).unwrap();
-    purge::purge(folder, late, &[]).unwrap();
+    purge::purge(folder, late).unwrap();
     assert_eq!(here(), [true, true, true, false, false]);
     folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
-    assert_eq!(purge::purge(folder, late, &[]).unwrap(), None);
+    assert_eq!(purge::purge(folder, late).unwrap(), None);
     assert_eq!(here(), [false; 5]);
 }
 
@@ -179,7 +179,7 @@ async fn a_photo_taken_out_earlier_goes_as_its_boxs_time_ends() {
         drop(project);
         let ends = |api: &Arc<Api>| {
             let project = api.projects.open(api, &dir).unwrap();
-            purge::purge(&project.folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+            purge::purge(&project.folder, now_ms() + purge::window_ms() + 1).unwrap();
         };
         assert!(there(&api), "Undo can still bring it back");
         match &vault {
@@ -217,7 +217,7 @@ async fn a_box_that_came_back_after_its_time_keeps_its_photo() {
         let looks = json!([{"id": "default", "name": "Default", "prompt": "", "takes": []}]);
         let with = json!({"character": {"raws": ["<Gone.1>"], "rawPins": [{"sha256": sha256}], "looks": looks}});
         let without = json!({"fields": {"character": {"raws": [], "rawPins": [], "looks": looks}}});
-        let ends = || drop(purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap());
+        let ends = || drop(purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap());
         // An older edit keeps the row of what's over.
         let moved = json!({"cards": {"Slogan": {"x": 40.0, "y": 60.0}}});
         asked(&api, id, vec![("PATCH", "canvas".to_owned(), moved), ("DELETE", "assets/Performer".to_owned(), Value::Null)]).await;
@@ -265,7 +265,7 @@ async fn a_take_of_a_box_deleted_twice_has_the_time_of_the_second() {
             let row = lock.assets.values_mut().find(|held| held.id == boxed.id).unwrap();
             row.deleted_ms = Some(long_ago);
         }).unwrap();
-        purge::purge(folder, now_ms(), &[]).unwrap();
+        purge::purge(folder, now_ms()).unwrap();
         folder.update_lock(|lock| {
             let row = lock.assets.values_mut().find(|held| held.id == boxed.id).unwrap();
             assert!(!row.holds());
@@ -297,12 +297,12 @@ async fn a_take_of_a_box_deleted_twice_has_the_time_of_the_second() {
         let file = super::landed(&project.root, &made, &landing).unwrap().0.unwrap();
         walk.arrived(&run, coming).unwrap();
 
-        purge::purge(folder, now_ms(), &[]).unwrap();
+        purge::purge(folder, now_ms()).unwrap();
         assert!(file.exists(), "it has just been deleted, numbered: {numbered}");
         let lock = folder.lock().unwrap();
         let held = lock.deleted_box("Boat", &boxed.id).unwrap();
         assert!(held.versions.len() == 1 && held.deleted_ms.unwrap() > long_ago + purge::window_ms(), "numbered: {numbered}");
-        purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+        purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
         assert!(!file.exists(), "its time is over, numbered: {numbered}");
     }
 }
