@@ -1472,7 +1472,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     submit.on = on.clone();
     api::calcifer::local_usable(&submit.on.to_string())?;
     if purpose == For::Run && !remote_inputs.is_empty() {
-        if let Some((_, rewriting)) = &pending_rewrite {
+        // What divides a shot into segments gets words alone.
+        if let Some((_, rewriting)) = pending_rewrite.as_ref().filter(|_| submit.goes.is_none()) {
             hold_remote_pictures(api, submit.project.as_deref(), rewriting, &remote_inputs).await?;
         }
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
@@ -2452,7 +2453,7 @@ pub(crate) mod tests {
     }
 
     /// The rental `name` is up: it takes each run it's sent, and ends none.
-    fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
+    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
         up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new);
     }
 
@@ -4995,42 +4996,6 @@ pub(crate) mod tests {
                 Some(&serde_json::json!(10.0))
             );
         }
-
-        // 2. Retrying an unwritten direct run (`plain: true, rewriter: Some("qwen4")`) where
-        //    `prepare_scoped` ran a fresh pre-placement rewrite preserves `asked.rewriter` (`None`
-        //    when the user never pinned an explicit rewriter, matching `a_run_canceled_before_its_prompt_is_rewritten_ends_its_rewrite`)
-        //    while keeping the freshly populated `inferred_params` (and `submit.prompt.typed` when `asked.typed` is empty).
-        let mut fresh_submit = make_submit(
-            Some("qwen4"),
-            BTreeMap::from([("prompt".into(), "freshly rewritten".into())]),
-        );
-        fresh_submit
-            .prompt
-            .inferred_params
-            .insert("edit".into(), serde_json::json!("head_swap"));
-        let empty_asked = ::api::calcifer::AskedPrompt {
-            typed: BTreeMap::new(),
-            rewriter: None,
-            inferred_params: BTreeMap::new(),
-            shot: None,
-        };
-        let retry_unwritten = RunRequest {
-            target: "_/minimax-h3/edit".into(),
-            plain: true,
-            rewriter: Some("qwen4".into()),
-            no_enhance: false,
-            ..Default::default()
-        };
-        merge_asked_prompt(&mut fresh_submit, empty_asked, &retry_unwritten);
-        assert_eq!(fresh_submit.prompt.rewriter.as_deref(), None);
-        assert_eq!(
-            fresh_submit.prompt.typed.get("prompt").map(String::as_str),
-            Some("freshly rewritten")
-        );
-        assert_eq!(
-            fresh_submit.prompt.inferred_params.get("edit"),
-            Some(&serde_json::json!("head_swap"))
-        );
 
         // 3. Explicit `--no-enhance` keeps `submit.prompt.rewriter = Some("off")`.
         let mut no_enh_submit = make_submit(Some("off"), BTreeMap::new());

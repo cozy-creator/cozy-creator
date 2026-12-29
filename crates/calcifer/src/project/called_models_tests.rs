@@ -865,6 +865,7 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = room_for_10(root.path()).await;
         free(&api, 300);
+        crate::runs::tests::up(&api, root.path(), "rental");
         let interface = api::builtins::find("minimax-h3").unwrap().interface();
         let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
         for slot in edit.models.iter().chain(interface.call_slots(edit)).filter_map(|slot| slot.default.as_deref()) {

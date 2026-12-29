@@ -262,13 +262,18 @@ struct Rewrite {
 }
 
 impl Rewrite {
-    /// What its run says, with the rewrite's own run in `stage`.
-    fn said(&self, stage: &str) -> String {
+    /// What its run says until the rewrite's own run is somewhere.
+    fn waits(&self) -> String {
+        format!("waiting for {} to rewrite your prompt", self.by)
+    }
+
+    /// What its run says with the rewrite's own run in `stage`; none for a stage that tells nothing of it.
+    fn said(&self, stage: &str) -> Option<String> {
         let by = &self.by;
         match stage.rsplit(" / ").next().unwrap_or_default() {
-            "answering" | "thinking" => format!("{by} is rewriting your prompt"),
-            stage if stage.starts_with("loading ") => format!("loading {by} to rewrite your prompt"),
-            _ => format!("waiting for {by} to rewrite your prompt"),
+            "answering" | "thinking" => Some(format!("{by} is rewriting your prompt")),
+            stage if stage.starts_with("loading ") => Some(format!("loading {by} to rewrite your prompt")),
+            _ => None,
         }
     }
 }
@@ -2453,39 +2458,31 @@ impl Calcifer {
     }
 
     /// Each run whose prompt is being rewritten says where that is, by the very run that rewrites it: what of `downloads`, its machine's, that
-    /// one waits for, else its stage. None: a run entered a stage, and those that still download stay as they are.
+    /// one waits for, else its stage. None: a run entered a stage, and only one that tells something is said.
     fn rewrites_said(&self, downloads: Option<(&str, &[&v1::Operation])>) {
         let rewrites = self.api().map(|api| api.enhancer.runs()).unwrap_or_default();
-        let mut said = vec![];
-        {
-            let mut live = lock(&self.live);
-            let waiting = live.iter().filter(|(_, live)| live.waits_for == WaitKind::Rewriting);
-            let now: Vec<(RunId, String)> = waiting.filter_map(|(id, waits)| {
-                let rewrite = waits.rewriting.as_ref()?;
-                let run = rewrites.get(&rewrite.key);
-                let progress = run.and_then(|run| live.get(run)).and_then(|run| run.progress.as_ref());
-                let ops: Vec<&v1::Operation> = match downloads {
-                    Some((machine, _)) if machine != rewrite.machine => return None,
-                    Some((_, downloads)) => downloads.iter().copied().filter(|op| op.runs.iter().any(|by| run.is_some_and(|run| store::calcifer_id(by) == run.as_str()))).collect(),
-                    None if progress.is_none_or(|progress| !progress.waiting_on.is_empty()) => return None,
-                    None => vec![],
-                };
-                let reason = match fetched(ops.iter().copied()) {
-                    Some((done, total)) => {
-                        let names: Vec<&str> = ops.iter().map(|op| op.subject.rsplit('/').next().unwrap_or(&op.subject)).collect();
-                        format!("downloading {} to rewrite your prompt: {} of {}", names.join(" and "), bytes(done as f64), bytes(total as f64))
-                    }
-                    None => rewrite.said(progress.map_or("", |progress| &progress.stage)),
-                };
-                (waits.waiting.as_ref() != Some(&reason)).then(|| (id.clone(), reason))
-            }).collect();
-            for (id, reason) in now {
-                if let Some(live) = live.get_mut(&id) { live.waiting = Some(reason.clone()); }
-                said.push((id, Event::Waiting { reason, gpus: None }));
-            }
-        }
-        for event in said {
-            let _ = self.events.send(event);
+        let mut live = lock(&self.live);
+        let waiting = live.iter().filter(|(_, live)| live.waits_for == WaitKind::Rewriting);
+        let said: Vec<(RunId, String)> = waiting.filter_map(|(id, waits)| {
+            let rewrite = waits.rewriting.as_ref().filter(|rewrite| downloads.is_none_or(|(machine, _)| machine == rewrite.machine))?;
+            let run = rewrites.get(&rewrite.key);
+            let its = |op: &&v1::Operation| op.runs.iter().any(|by| run.is_some_and(|run| store::calcifer_id(by) == run.as_str()));
+            let ops: Vec<&v1::Operation> = downloads.into_iter().flat_map(|(_, downloads)| downloads).copied().filter(its).collect();
+            let reason = match fetched(ops.iter().copied()) {
+                Some((done, total)) => {
+                    let names: Vec<&str> = ops.iter().map(|op| op.subject.rsplit('/').next().unwrap_or(&op.subject)).collect();
+                    format!("downloading {} to rewrite your prompt: {} of {}", names.join(" and "), bytes(done as f64), bytes(total as f64))
+                }
+                None => {
+                    let progress = run.and_then(|run| live.get(run)).and_then(|run| run.progress.as_ref());
+                    progress.and_then(|progress| rewrite.said(&progress.stage)).or_else(|| downloads.map(|_| rewrite.waits()))?
+                }
+            };
+            (waits.waiting.as_ref() != Some(&reason)).then(|| (id.clone(), reason))
+        }).collect();
+        for (id, reason) in said {
+            if let Some(live) = live.get_mut(&id) { live.waiting = Some(reason.clone()); }
+            let _ = self.events.send((id, Event::Waiting { reason, gpus: None }));
         }
     }
 
@@ -3153,7 +3150,7 @@ impl Calcifer {
             return Ok(true);
         };
         let rewrite = Rewrite { machine: machine.to_owned(), key: unwritten.rewriting.key(&run.owner), by: unwritten.rewriting.reads() };
-        let said = rewrite.said("");
+        let said = rewrite.waits();
         lock(&self.live).entry(id.clone()).or_default().rewriting = Some(rewrite);
         self.waits(id, said, WaitKind::Rewriting, None);
         let project = Some(run.owner.clone()).filter(|owner| !owner.is_empty());
