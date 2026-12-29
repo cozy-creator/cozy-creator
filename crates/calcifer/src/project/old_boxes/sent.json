@@ -4650,5 +4650,163 @@
       "asked": {},
       "later parts": null
     }
+  ],
+  "qwen_image_edit_of_nothing": [
+    {
+      "target": "_/prompt-enhancer/enhance",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/prompt-enhancer",
+            "release": ""
+          }
+        },
+        "entrypoint": "enhance",
+        "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            }
+          ],
+          "images": [
+            "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "aspect_ratio",
+              "type": "aspect_ratio",
+              "min_ratio": 0.0625,
+              "max_ratio": 16.0
+            },
+            {
+              "name": "megapixels",
+              "type": "float",
+              "min": 0.0,
+              "min_exclusive": true,
+              "max": 16.0,
+              "default": 4
+            },
+            {
+              "name": "keep_size",
+              "type": "bool",
+              "default": false,
+              "keeps": {
+                "megapixels": 16.0,
+                "side": 4096,
+                "ratio": 16.0
+              }
+            }
+          ],
+          "mode": "qwen4",
+          "prompt": "at night, with <Performer>",
+          "prompt_form": "words",
+          "ref_limits": {
+            "max_images": 10,
+            "max_total": 10
+          },
+          "target_model": "qwen-image-2/image"
+        },
+        "inputs": [
+          {
+            "field": "available_assets.0.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": "",
+        "project_scope": "project-2b15239354165d876157590c79ea945f"
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "rewriter": "off"
+      },
+      "later parts": null
+    },
+    {
+      "target": "_/qwen-image-2/image",
+      "kind": "call",
+      "machine": "rental",
+      "pinned": true,
+      "spec": {
+        "kind": "call",
+        "source": {
+          "release": {
+            "package": "_/qwen-image-2",
+            "release": ""
+          }
+        },
+        "entrypoint": "image",
+        "payload": {
+          "prompt": {
+            "text": "Rewritten: at night, with <image1>",
+            "references": [
+              {
+                "key": "Performer",
+                "type": "image",
+                "file": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+                "description": "",
+                "role": "reference"
+              }
+            ]
+          },
+          "aspect_ratio": "9:16",
+          "seed": 7
+        },
+        "inputs": [
+          {
+            "field": "prompt.references.0.file",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
+          }
+        ],
+        "models": [],
+        "attention_kernel": "",
+        "weights_destination": "",
+        "owner": "",
+        "gpus": 0,
+        "lane": ""
+      },
+      "staged": [
+        "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+      ],
+      "warnings": [],
+      "asked": {
+        "typed": {
+          "aspect_ratio": "",
+          "prompt": "at night, with <image1>"
+        },
+        "inferred_params": {
+          "aspect_ratio": "9:16"
+        }
+      },
+      "later parts": null
+    }
   ]
 }
