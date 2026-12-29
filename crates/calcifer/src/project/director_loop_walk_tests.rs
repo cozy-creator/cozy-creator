@@ -166,6 +166,7 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.")).await;
         proposes(&film, &[S1, "s2"]).await;
         let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
         let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render("s2"), watch("s2"), accept("s2"), and(accept(S1), mara), render("s2"), watch("s2"), accept("s2")]);
@@ -173,10 +174,30 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
         film.makes(1).await;
         film.makes(2).await;
         film.searched(3, Ok(Some(&still_at(root.path())))).await;
+        let words = film.sent(4).await["prompt"]["text"].as_str().unwrap().to_owned();
+        assert!(words.starts_with("<Mara> feeds the gulls"), "H3 looks at no picture whose name isn't in brackets: {words}");
         film.makes(4).await;
         let done = ends(&film, end).await;
         assert!(qwen4.was_told("Shot `s2` says something else now"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await, film.films(S1).len(), film.films("s2").len()), (DirectorLoopStatus::Completed, 4, 1, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A shot that doesn't say the name gets nobody taken over into it, and nobody is looked for: H3 wouldn't look at the picture.
+#[test]
+fn nobody_is_looked_for_whom_the_shot_never_names() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), mara)]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("never says `Mara`"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Paused, 1), "somebody was looked for, and paid: {}", done.status_message);
         film.api.down().await.unwrap();
     });
 }
@@ -240,7 +261,7 @@ fn the_film_that_the_person_chose_stands() {
         film.makes(1).await;
         film.makes(2).await;
         let done = ends(&film, end).await;
-        assert!(qwen4.was_told("that choice stands"), "{}", qwen4.told.lock().unwrap());
+        assert!(qwen4.was_told("and that one stands"), "{}", qwen4.told.lock().unwrap());
         let made: Vec<String> = film.project.folder.lock().unwrap().asset("Movie").unwrap().films.iter().map(|film| film.id.clone()).collect();
         assert_eq!((done.status, film.runs().await, film.films(S1)[0].as_str()), (DirectorLoopStatus::Completed, 2, made[0].as_str()), "{}", done.status_message);
         film.api.down().await.unwrap();

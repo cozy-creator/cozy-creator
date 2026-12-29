@@ -716,7 +716,7 @@ impl Film {
     }
 
     /// What run `number` was sent.
-    async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
+    pub(super) async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
 
     /// Its machine downloads nothing for run `number` without a word: it would be `bytes`.
     async fn would_download(&self, number: u64, bytes: u64) {
@@ -763,6 +763,16 @@ pub(super) fn still_at(root: &std::path::Path) -> PathBuf {
     let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]).arg(&still).status().unwrap();
     assert!(made.success());
     still
+}
+
+/// Where a name is said, that H3 is to see somebody by: as a word of its own, and not in what's spoken.
+#[test]
+fn a_plain_name_is_found_where_it_means_somebody() {
+    let said = |text: &str| super::video_timeline::said_plainly(text, "Mara").map(|at| text[at].to_owned());
+    assert_eq!(said("[Shot 1] [0:00] MARA's coat is wet."), Some("MARA".into()));
+    assert_eq!(said("Marathon runners, and Tamara."), None);
+    assert_eq!(said("He calls: <d>[English] Mara!</d> Nobody comes."), None);
+    assert_eq!(said("Über die Brücke geht Mara"), Some("Mara".into()));
 }
 
 /// Whom a shot takes over is looked for in the film of the shot they were in, shown to H3 by their name, and not looked for again while neither changed.

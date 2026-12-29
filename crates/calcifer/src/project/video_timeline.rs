@@ -658,6 +658,19 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
     now
 }
 
+/// Where `text` first says `name` as a word of its own, in any case, outside what's spoken (`<d>…</d>`).
+pub(super) fn said_plainly(text: &str, name: &str) -> Option<std::ops::Range<usize>> {
+    let (long, wanted) = (name.chars().count(), name.to_lowercase());
+    let mut spoken = false;
+    text.char_indices().find_map(|(at, _)| {
+        let rest = &text[at..];
+        spoken = (spoken || rest.starts_with("<d>")) && !rest.starts_with("</d>");
+        let end = at + rest.char_indices().nth(long).map_or(rest.len(), |(end, _)| end);
+        let alone = |next: Option<char>| next.is_none_or(|next| !next.is_alphanumeric());
+        (!spoken && long > 0 && text[at..end].to_lowercase() == wanted && alone(text[..at].chars().next_back()) && alone(text[end..].chars().next())).then_some(at..end)
+    })
+}
+
 /// The sound that H3 hears as it makes `shot`: where in the shot each piece begins, and where it ends by itself.
 fn sound_along(timeline: &Timeline, shot: &Shot) -> Vec<Along> {
     let Some((origin, _)) = shot_audio_origin(timeline, shot) else { return vec![] };
@@ -1147,7 +1160,15 @@ pub(super) fn prepare_shot_inputs(
     }
 
     // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
-    let expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    let mut expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    // H3 only looks at a picture whose name stands in angle brackets. Whoever is taken over is meant by their plain name too.
+    for (name, _) in whom.values().filter(|(_, key)| key.is_some()) {
+        if !extract_bracketed_mentions(&expanded_prompt).iter().any(|inner| name_key(inner) == name_key(name))
+            && let Some(said) = said_plainly(&expanded_prompt, name)
+        {
+            expanded_prompt.replace_range(said, &format!("<{name}>"));
+        }
+    }
     let mut rewritten_prompt = String::with_capacity(expanded_prompt.len());
     let mut rest = expanded_prompt.as_str();
     let mut inline_seen: BTreeMap<(String, String), String> = BTreeMap::new();

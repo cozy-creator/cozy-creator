@@ -218,7 +218,7 @@ Follow these strict rules:\n\
 3. After EVERY `render_shot`, immediately call `watch_shot` on that rendered film to inspect its actual keyframes and audio diagnostics before judging.\n\
 4. If the watched film has defects and retries remain, refine the shot prompt/refs via `edit_video_timeline` (never overwriting user-locked continuity fields or manual notes) and call `render_shot` again with a concrete plain-English `reason` diagnosing what was wrong in the watched film.\n\
 5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates. Accepting ends that shot: a film whose shot you still want to change isn't accepted, it's a try. Change the shot and render it again.\n\
-6. If you want to carry a character or background from an already-rendered shot into a downstream shot, use `extract_subject_anchor`.\n\
+6. If you want to carry a character or background from an already-rendered shot into a downstream shot, use `extract_subject_anchor`, before you render that one. Its prompt has to say what they do there, by the same name as `label`.\n\
 7. If the loop pauses, reaches its retry/render/USD budget, or stops, halt immediately and present the rendered takes clearly so the user can decide.";
 
 /// Active in-memory runner handle per `(project, box_id)`.
@@ -4293,7 +4293,7 @@ async fn run_approved_loop(
                                         "status": "another_film_chosen",
                                         "shot_id": args.shot_id,
                                         "film_id": chosen,
-                                        "message": format!("Film `{chosen}` was chosen for shot `{}` meanwhile, and that choice stands. Accept that one, or say what's wrong with it as you render again.", args.shot_id),
+                                        "message": format!("Shot `{}` plays film `{chosen}` now, and that one stands. Accept it, or say what's wrong with it as you render again.", args.shot_id),
                                     })
                                     .to_string(),
                                     "Another film was chosen meanwhile",
@@ -4897,7 +4897,7 @@ async fn fallen_out(project: &Project, box_id: &str, box_name: &str, state: &mut
             Some(film) if film != latest => {
                 state.made(&shot_id, &film);
                 state.chosen_films.insert(key, film.clone());
-                told.push(format!("Shot `{shot_id}` plays film `{film}` now, which was chosen meanwhile. That choice stands: watch it if you haven't, then accept it, or say what's wrong with it as you render again."));
+                told.push(format!("Shot `{shot_id}` plays film `{film}` now, not the one you looked at last. That one stands: watch it if you haven't, then accept it, or say what's wrong with it as you render again."));
             }
             Some(film) if accepted.as_ref().is_some_and(|accepted| *accepted != film) => {
                 told.push(format!("Shot `{shot_id}` plays its new film `{film}` now, not the one you accepted: watch it, then accept it or say what's wrong."));
@@ -4933,6 +4933,11 @@ fn with_cutout(mut tl: Timeline, from_shot_id: &str, at_s: f64, label: &str, sub
     tl.schedule().map_err(|cycle| {
         Error::new(Kind::Validation, "timeline_cycle", format!("With `{label}` from `{from_shot_id}`, these shots would wait for each other: {}.", cycle.cycle_shots.join(" -> ")))
     })?;
+    // H3 looks for them in the shot's words.
+    let silent = |id: &&String| tl.shot(id).is_some_and(|shot| video_timeline::said_plainly(&shot.prompt, label).is_none());
+    if let Some(silent) = target_shot_ids.iter().find(silent) {
+        return Err(Error::new(Kind::Validation, "whom_unsaid", format!("Shot `{silent}` never says `{label}`, so H3 wouldn't know where they are in it. Say in its prompt what they do there, by that name, with edit_video_timeline. Then take them over.")));
+    }
     Ok(tl)
 }
 
