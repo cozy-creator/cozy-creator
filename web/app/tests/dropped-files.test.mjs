@@ -358,6 +358,27 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.equal(typed(), undefined)
   })
 
+  it("opens a failed take's words again, but never over newer ones", async () => {
+    const take = (number, more) => ({ number, id: `t${number}`, prefix: "aa", main: { ...hero, field: "image", output: "image", path: "x" }, ...more })
+    open({ ...card("shot", "a cat"), prefixes: [take(1), { number: 2, id: "t2", prefix: "", with: "acme/trace", failure: { kind: "internal", code: "x", message: "No" } }], versions: 2 })
+    const slot = { field: "image", type: "slot", accept: "image", required: true }, words = { field: "prompt", type: "prompt", required: true }
+    const tool = (fields, field) => ({ id: "acme/trace", package: "acme", function: "trace", label: "Trace", makes: "image", fields, workflows: [{ function: "trace", makes: "image", keyword: "Trace", field, kinds: ["image"], on_take: true }] })
+    const opened = async (fields) => {
+      client.asset = async () => ({ versions: [{ number: 2, fields }] })
+      await store.askAnew("shot", store.get("shot").asset.prefixes[1], { x: 0, y: 0 })
+      return store.asking.get().get(store.askingOf("shot", 1, "acme/trace"))?.fields
+    }
+    store.tools.set(new Map([["acme/trace", tool([slot, words], "image")]]))
+    assert.deepEqual(await opened({ image: "<self.1>", prompt: "in ink", seed: 7 }), { prompt: "in ink" })
+    assert.equal(store.acting.get().number, 1)
+    store.setAsking(store.askingOf("shot", 1, "acme/trace"), "shot", { prompt: "in charcoal" })
+    assert.deepEqual(await opened({ image: "<self.1>", prompt: "in ink" }), { prompt: "in charcoal" })
+    // One that has the take in its words.
+    store.setAsking(store.askingOf("shot", 1, "acme/trace"), "shot")
+    store.tools.set(new Map([["acme/trace", tool([words], "prompt")]]))
+    assert.deepEqual(await opened({ prompt: "<self.1> in ink" }), { prompt: "in ink" })
+  })
+
   it("brings back what a cancel ended, each as it was asked, whichever window asked for it", async () => {
     const again = { tool: "minimax-h3/retake", fields: { video: "<self.1>" } }
     const undone = async (...takes) => {
