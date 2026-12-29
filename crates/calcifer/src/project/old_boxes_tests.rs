@@ -224,6 +224,31 @@ fn differs(at: &str, was: &Value, now: &Value, said: &mut BTreeMap<String, (Valu
     }
 }
 
+/// Also the line that a long shot was divided from (cl-1914): it's the first part's name. That no machine gets it is `old_boxes_go_as_they_did`'s.
+#[test]
+fn every_word_typed_in_an_old_timeline_is_in_what_its_read_as() {
+    // The film's hash is put in as the project is made; here any will do.
+    let boxes: Value = serde_json::from_str(&BOXES.replace("\"FILM\"", &format!("\"sha256:{}\"", "0".repeat(64)))).unwrap();
+    let mut names = BTreeMap::new();
+    for (case, held) in boxes["nodes"].as_object().unwrap() {
+        let old = &held["video_timeline"];
+        if old["version"] != 1 { continue }
+        let now = super::video_timeline::served(old);
+        assert_eq!(now["version"], 2, "{case} isn't read: {now}");
+        // Left out where there's none.
+        let shots = now["shots"].as_array().map_or(&[][..], Vec::as_slice);
+        let there = |words: &str| shots.iter().flat_map(|shot| [&shot["prompt"], &shot["label"]]).filter_map(Value::as_str).any(|said| said.contains(words.trim()));
+        for span in old["generate"].as_array().unwrap() {
+            for words in [&span["prompt"]].into_iter().chain(span["segments"].as_array().into_iter().flatten().map(|part| &part["prompt"])).filter_map(Value::as_str) {
+                assert!(there(words), "{case}: {words:?} is gone: {now}");
+            }
+        }
+        names.extend(shots.iter().filter_map(|shot| Some((case.as_str(), shot["label"].as_str()?.to_owned()))));
+    }
+    let divided = [("divided_elsewhere", "A trawler comes in."), ("long_divided", "<Performer> mends a net, then rows out for half a minute.")];
+    assert_eq!(names, divided.map(|(case, line)| (case, line.to_owned())).into(), "only a divided shot gets a name");
+}
+
 #[test]
 fn old_boxes_go_as_they_did() {
     assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "an edit's part of its film is cut with ffmpeg");
