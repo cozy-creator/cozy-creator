@@ -179,7 +179,7 @@ use api::{
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
         Asks, Downloads, MissedRental, NO_BUDGET, NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
-        TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
+        TakeNow, Unused, VersionPrefix, Warning as ProjectWarning, With,
     },
 };
 use serde::Deserialize;
@@ -2970,6 +2970,10 @@ fn known_packages(api: &Arc<Api>, doc: &Doc, dir: &FsPath) -> HeardOf {
 /// What asset `i`'s text mentions that its tool can't use, as its binder finds it: none until its package is heard of.
 fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     let Reading { doc, lock, stand, known, .. } = *reading;
+    // Its words can't be made at all, which is said by itself (`box_runs`).
+    if doc.assets[i].refused.is_some() {
+        return vec![];
+    }
     let target = doc.target(i);
     let Some((heard, callable)) = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none()).and_then(|heard| Some((heard, heard.callable.as_ref()?))) else {
         return vec![];
@@ -3345,6 +3349,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         let lines = project.walker.lock().expect("walker lock").held_back(id).into_iter().map(|(job, line)| format!("{}: {line}", job.asset)).collect::<Vec<_>>();
         Some(lines.join(" ")).filter(|why| !why.is_empty())
     };
+    let withs: HashMap<&str, &With> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.with.as_ref()?))).collect();
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
     let upscales: HashMap<&str, &str> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.upscales()?))).collect();
     let times: HashMap<&str, i64> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter_map(|take| Some((take.key.as_str(), take.created_at_ms?))).collect();
@@ -3372,6 +3377,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 asked: asked.map(chat::shown),
                 after,
                 character_look,
+                with: pending.and_then(|pending| pending.take.as_ref()?.with.clone()).or_else(|| withs.get(id).map(|with| (*with).clone())),
                 why: held(id),
                 summing: sums.of(id),
                 summary: pending.and_then(|pending| chat::summary(&pending.version)),

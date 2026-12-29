@@ -14,7 +14,7 @@ import "./ToolPanel.css"
 /** A kind of box to drag out, or to click or press to place, holding the model the project's last such box has. */
 function KindRow({ entry, place }: { entry: PaletteEntry; place(): void }) {
   const none = !entry.models.length
-  const title = none ? `Nothing here makes ${entry.makes === "text" ? "text" : `${entry.makes}s`} yet: see More tools` : `A new ${entry.label} box`
+  const title = none ? `Nothing here makes ${entry.makes === "text" ? "text" : `${entry.makes}s`} yet: see More models` : `A new ${entry.label} box`
   return (
     <li
       className="tool"
@@ -88,7 +88,7 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
         </div>
         <div className="tool-panel-footer">
           <Link className="tool-install-link" to={`${to("packages")}?tab=browse`}>
-            More tools
+            More models
           </Link>
         </div>
       </div>

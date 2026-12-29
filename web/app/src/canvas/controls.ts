@@ -76,7 +76,9 @@ function asked(model: Tool, asset: Asset, tools: Map<string, Tool>): ToolField[]
   const runs = !model.function && asset.runs?.tool ? tools.get(asset.runs.tool) : undefined
   if (!runs) return model.fields
   const from = new Set(runs.workflows?.map((flow) => flow.field))
-  const fields = runs.fields.filter((field) => field.type === "prompt" || !from.has(field.field))
+  // What comes with the word stands for what the function would do by itself.
+  const sets = runs.workflows?.find((flow) => flow.keyword === asset.runs?.keyword)?.sets ?? {}
+  const fields = runs.fields.filter((field) => field.type === "prompt" || !from.has(field.field)).map((field) => (field.field in sets ? { ...field, default: sets[field.field] as ToolField["default"] } : field))
   const words = mainText(model.fields)
   return words && !fields.some((field) => field.field === words.field) ? [words, ...fields] : fields
 }

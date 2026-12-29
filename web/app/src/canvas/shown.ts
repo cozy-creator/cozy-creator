@@ -1,5 +1,5 @@
 import { playsOf } from "./versions"
-import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/calcifer"
+import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix, With } from "../api/calcifer"
 import { characterOf } from "./character/model"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
@@ -295,6 +295,8 @@ export interface Taking {
   createdAt?: number
   /** Destination Character Look id, when rendering a Character take. */
   characterLook?: string
+  /** What makes it in place of its box's own tool and fields. */
+  with?: With
 }
 
 export function takingOf(node: NodeRecord): Taking[] {
@@ -314,6 +316,7 @@ export function takingOf(node: NodeRecord): Taking[] {
         number: take.number ?? undefined,
         ...(createdAt != null ? { createdAt } : {}),
         ...(take.character_look ? { characterLook: take.character_look } : {}),
+        ...(take.with ? { with: take.with } : {}),
       }
     })
   const known = new Set(listed.map((take) => take.id))
@@ -326,6 +329,7 @@ export function takingOf(node: NodeRecord): Taking[] {
         queued: true,
         ...(take.createdAt != null ? { createdAt: take.createdAt } : {}),
         ...(take.characterLook ? { characterLook: take.characterLook } : {}),
+        ...(take.with ? { with: take.with } : {}),
       })),
   ]
 }

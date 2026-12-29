@@ -132,7 +132,8 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
     const text = (name, more) => sampleTool({ id: `acme/${name}`, function: name, label: name, package_title: "My VLM", makes: "text", ...more })
     const chat = text("Chat", { fields: [{ field: "prompt", type: "prompt", label: "Prompt" }, { field: "messages", type: "json", label: "Messages", role: "chat_history" }] })
     const haiku = text("Haiku")
-    assert.deepEqual(paletteEntries([haiku, chat]).find(({ key }) => key === "chat").models.map(({ id }) => id), ["acme/Chat", "acme/Haiku"])
+    const models = (tools) => paletteEntries(tools).find(({ key }) => key === "chat").models.map(({ id }) => id)
+    assert.deepEqual([models([haiku, chat]), models([haiku])], [["acme/Chat"], ["acme/Haiku"]], "after a box of another text tool Chat is a chat all the same")
     assert.deepEqual(modelSwitcherOptions({ kind: "text", tool: chat.id }, [chat, haiku]).map(({ label }) => label).sort(), ["My VLM", "My VLM · Haiku"])
   })
 
@@ -147,6 +148,19 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
     const other = { ...cutout, id: "acme/cut", package: "acme", router_priority: 3 }
     assert.deepEqual(takeActions("image", [cutout, other]).map(({ tool }) => tool.id), ["acme/cut"])
     assert.deepEqual(takeActions("image", [other, cutout], "birefnet").map(({ tool }) => tool.id), ["birefnet/remove"])
+  })
+
+  it("gives an upscaler that no word asks for a button of its own", () => {
+    const large = sampleTool({ id: "acme/large/more", package: "acme/large", function: "more", label: "More", package_title: "Acme Large", role: "upscale", fields: [file("image")] })
+    assert.deepEqual(takeActions("image", [large, upscale]).map(({ label, same }) => [label, same]), [["Acme Large · More", true], ["Upscale", true]])
+  })
+
+  it("lets a video from its first picture be a model and a button, and a package that needs a picture be a button as a model too", () => {
+    const moves = sampleTool({ id: "acme/move/go", package: "acme/move", function: "go", label: "Go", package_title: "Acme Move", makes: "video", fields: [file("image")] })
+    assert.equal(toolFitsNode(moves, { kind: "video" }), true)
+    assert.deepEqual(takeActions("image", [moves]).map(({ label, same }) => [label, same]), [["Acme Move · Go", false]])
+    const cut = { ...model("acme/cut", "image"), package_title: "Acme Cut", fields: [file("image")] }
+    assert.deepEqual([takeActions("image", [cut]).length, toolFitsNode(cut, { kind: "image" })], [1, true])
   })
 
   it("gives the tool exactly the take looked at, before any words", () => {

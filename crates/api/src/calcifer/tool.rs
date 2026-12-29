@@ -2091,7 +2091,7 @@ mod tests {
         });
         let iface = Interface::parse(&doc).expect("valid interface");
         let tools = tools_of("acme/order-test", "1.0.0", &iface, "Order Test");
-        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["acme/order-test/render", "acme/order-test"]);
         assert_eq!(tools[0].router_priority, 0);
         let te = tools[0].models.iter().find(|m| m.slot == "text_encoder").unwrap();
         let dit = tools[0].models.iter().find(|m| m.slot == "model").unwrap();

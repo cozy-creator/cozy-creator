@@ -4392,6 +4392,10 @@ after?: string | null,
  */
 character_look?: string | null,
 /**
+ * What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+ */
+with?: With | null,
+/**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
 why?: string | null,

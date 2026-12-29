@@ -414,6 +414,9 @@ pub struct TakeNow {
     /// A Character's: the destination Look id (`"default"` or a named Look's id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// What makes it in place of its box's own tool and fields (`Runs::with`): asked again by it, if its cancel is undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
     /// Queued, and none of the machines it may go to can run it, or what it waits for: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,

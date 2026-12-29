@@ -58,6 +58,8 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     await page.keyboard.press("Enter")
     const panel = page.getByRole("dialog", { name: "Remove background: lamp v1" })
     await expect(panel).toBeVisible()
+    await expect(panel.getByRole("combobox", { name: "Background" }).locator("option:checked")).toHaveText("Transparent")
+    await expect(panel.getByRole("button", { name: /^Reset/ })).toHaveCount(0)
     await shots.snap(page, "remove_background")
     const asked = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
     await panel.getByRole("button", { name: "Render" }).click()
@@ -171,6 +173,26 @@ test("UI-9: in Focus a part of a clip is picked on the clip and made anew", asyn
     expect(said(scratch, "harbour")).not.toContain("lantern")
     await shots.snap(page, "asked")
     health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("UI-9: the time beside Render names a length only where the prompt still chooses one", async ({ page }) => {
+  const scratch = createScratchProject("ui9_time")
+  try {
+    const box = (name: string, words: string) => `${name}:\n  kind: video\n  minimax-h3:\n    prompt: ${JSON.stringify(words)}\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "harbour", "video", "testsrc2=size=640x360:rate=24") + box("quay", "A quay at noon.") + box("rain", "<Edit:harbour> in the rain"))
+    // Nothing is timed on a runner: the time is given, the words beside it are the page's.
+    await page.route("**/fit", async (route) => {
+      const { names } = route.request().postDataJSON() as { names: string[] }
+      await route.fulfill({ json: { tools: [], estimates: names.map((name) => ({ name, machine: "local", card: "", run_ms: 120_000, basis: "measured" })) } })
+    })
+    for (const [name, says] of [["quay", /^about 2 min for \d+ s$/], ["rain", /^about 2 min$/]] as const) {
+      await page.goto(`${scratch.url}/nodes/${name}`)
+      await expect(page.locator(".focus-viewport .render-time")).toHaveText(says)
+    }
   } finally {
     await page.close()
     scratch.cleanup()

@@ -73,6 +73,8 @@ export interface OptimisticTake {
   readonly ackSeq: MutationSeq | null
   readonly characterLook?: string
   readonly createdAt?: number
+  /** Another tool than its box's makes it. */
+  readonly with?: With
 }
 
 /** In-flight/draft write payload carried inside `writing` (and preserved across concurrent `creating`/`renaming`). */

@@ -63,6 +63,10 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     assert.ok(onTimeline(box({}, {}, { newTimeline: true })))
   })
 
+  it("a box that names H3's function has one as well", () => {
+    for (const tool of ["minimax-h3", "minimax-h3/generate", "_/minimax-h3/generate"]) assert.ok(makesShots(box({}, { tool }).asset), tool)
+  })
+
   it("a new one that gets another model isn't on it any more", () => {
     assert.ok(!onTimeline(box({}, { tool: "_/ltx-2.5/generate" }, { newTimeline: true })))
   })
@@ -71,7 +75,7 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     for (const one of [box({ prompt: "Fog" }), box({ seed: 12345 }), box({ duration_s: 9 }), box({ aspect_ratio: "9:16" }), box({ first_frame: "<Pier>" }), box({ keyframes: [{ image: "<Pier>", at_s: 1 }] }), box({}, { prefixes: [{ number: 1 }] }), box({}, { sha256: "sha256:aa" }), box({}, { making: ["take"] })]) {
       assert.ok(!isNewVideo(one) && !onTimeline(one), JSON.stringify(one.asset))
     }
-    for (const tool of ["_/ltx-2.5", "_/minimax-h3/generate", "_/minimax-h3/edit", "_/minimax-h3/upscale", "_/minimax-h3/retake", "cozy/auto", "cozy/edit", "alice/minimax-h3/generate", null]) {
+    for (const tool of ["_/ltx-2.5", "_/minimax-h3/edit", "_/minimax-h3/upscale", "_/minimax-h3/retake", "cozy/auto", "cozy/edit", "alice/minimax-h3/generate", null]) {
       const other = box({}, { tool })
       assert.ok(!makesShots(other.asset) && !isNewVideo(other) && !onTimeline(other), String(tool))
     }

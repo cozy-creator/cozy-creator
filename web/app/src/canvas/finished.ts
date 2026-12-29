@@ -1,5 +1,6 @@
 import type { Tool, ToolField } from "../api/calcifer"
-import { shownOf, toolName } from "./shown"
+import { isAutoTool, lookupTool } from "./autoRoute"
+import { madeHere, shownOf, toolName } from "./shown"
 import type { NodeRecord } from "./state"
 
 /** What can be done with a finished picture, clip or sound: one button, whatever tool does it (cl-1912). */
@@ -26,15 +27,16 @@ export interface Acting {
 
 const MEDIA = ["image", "video", "audio"]
 
-/** A tool that can't begin without a file: it works on something finished. */
-const needsFile = (fields: ToolField[]): ToolField | undefined => fields.find((field) => field.type === "slot" && field.required && MEDIA.includes(field.accept ?? ""))
+/** The file that `tool` can't begin without, of `kind`. */
+const needs = (tool: Tool, kind: string): ToolField | undefined => tool.fields.find((field) => field.type === "slot" && field.required && field.accept === kind)
 
 /** An upscale stands beside its take, as another run of it: no take of its own. */
 export const upscales = (tool: Tool): boolean => tool.role === "upscale"
 
-/** Whether `tool` only works on something finished: it's a button there, no model of a box. */
+/** Whether `tool` only works on something finished: it's a button there, no model of a box. One that makes something else of a file, a video from its first
+ *  picture, is both. */
 export const finishes = (tool: Tool): boolean =>
-  Boolean(tool.function) && (tool.workflows?.length ? tool.workflows.some((flow) => flow.on_take) : Boolean(needsFile(tool.fields)))
+  Boolean(tool.function) && (tool.workflows?.length ? tool.workflows.some((flow) => flow.on_take) : MEDIA.includes(tool.makes) && Boolean(needs(tool, tool.makes)))
 
 /** The best of several tools that do the same: the box's own model's, else the best ranked, else the first listed. */
 const better = (own: string | undefined) => (a: Tool, b: Tool) =>
@@ -44,10 +46,11 @@ const better = (own: string | undefined) => (a: Tool, b: Tool) =>
 export function takeActions(kind: string, tools: Iterable<Tool>, own?: string): TakeAction[] {
   const found = new Map<string, TakeAction[]>()
   for (const tool of tools) {
-    if (!finishes(tool)) continue
-    const flow = tool.workflows?.find((held) => held.on_take)
-    const field = flow ? (flow.kinds.includes(kind) ? flow.field : undefined) : tool.fields.find((held) => held.type === "slot" && held.required && held.accept === kind)?.field
-    if (!field || (!flow && tool.hidden_in_palette)) continue
+    const flow = tool.function ? tool.workflows?.find((held) => held.on_take) : undefined
+    // One that no word asks for goes by what it can't begin without, a package listed as a model too.
+    if (!flow && (tool.hidden_in_palette || madeHere(tool.id) || isAutoTool(tool.id))) continue
+    const field = flow ? (flow.kinds.includes(kind) ? flow.field : undefined) : needs(tool, kind)?.field
+    if (!field) continue
     const label = flow ? tool.label : toolName(tool)
     const key = flow ? flow.keyword.toLowerCase() : tool.id
     found.set(key, [...(found.get(key) ?? []), { label, does: flow?.does || tool.description || label, tool, field, same: tool.makes === kind, sets: flow?.sets ?? {} }])
@@ -57,16 +60,16 @@ export function takeActions(kind: string, tools: Iterable<Tool>, own?: string): 
   return best.sort((a, b) => Number(b.same) - Number(a.same) || a.label.localeCompare(b.label))
 }
 
-const known = new WeakMap<ReadonlyMap<string, Tool>, Map<string, TakeAction[]>>()
+const known = new WeakMap<Map<string, Tool>, Map<string, TakeAction[]>>()
 
 /** The buttons on the finished take that `view` shows, or on its take `number`: none while it shows something unfinished. */
-export function actionsOn(view: NodeRecord, tools: ReadonlyMap<string, Tool>, number?: number): TakeAction[] {
+export function actionsOn(view: NodeRecord, tools: Map<string, Tool>, number?: number): TakeAction[] {
   const { asset } = view
   if (!asset || asset.kind === "text") return []
   const shown = number === undefined ? shownOf(view, Boolean(asset.fields?.character)) : asset.prefixes?.find((take) => take.number === number && !take.failure)?.main
   if (!shown) return []
   const kind = asset.fields?.character ? "character" : asset.kind
-  const own = asset.tool ? (tools.get(asset.tool)?.package ?? asset.tool) : undefined
+  const own = asset.tool ? (lookupTool(tools, asset.tool, asset.kind)?.package ?? asset.tool) : undefined
   const kept = known.get(tools) ?? new Map<string, TakeAction[]>()
   known.set(tools, kept)
   const key = `${kind} ${own ?? ""}`
