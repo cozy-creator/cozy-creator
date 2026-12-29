@@ -306,3 +306,20 @@ async fn a_take_of_a_box_deleted_twice_has_the_time_of_the_second() {
         assert!(!file.exists(), "its time is over, numbered: {numbered}");
     }
 }
+
+/// A box is deleted for good while its project is just being looked at, which takes as long as the machine's start: it's due at once, not at the next look.
+#[test]
+fn a_deletion_during_a_look_is_due_at_once() {
+    let due = |id: &str| purge::DUE.lock().unwrap().get(id).copied();
+    for (id, next) in [("looked-at-again", Some(600_000)), ("looked-at-once", None)] {
+        purge::due(id, 1_000);
+        purge::begun(id);
+        purge::deleted(id, 2_000);
+        purge::settled(id, next);
+        assert_eq!(due(id), Some(2_000));
+        purge::begun(id);
+        purge::settled(id, next);
+        assert_eq!(due(id), next);
+        purge::begun(id);
+    }
+}

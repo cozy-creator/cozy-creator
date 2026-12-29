@@ -4813,12 +4813,16 @@ fn deleted_why(name: &str) -> String {
 /// it still waits for (`Walk::send`), and a run it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None
 /// of it is asked again, a restart too. Answers what left and the runs canceled.
 fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
+    // The renders with something to make, from before any of it ends: the walk may finish one in between.
+    let had: Vec<Ask> = project.folder.walk_now()?.walk.asks.iter().filter(|ask| !ask.takes.is_empty()).cloned().collect();
     let (waiting, going, stopped) = {
         let mut walker = project.walker.lock().expect("walker lock");
         let (dropped, going) = walker.graph.cancel(wanted);
         let rows = |ids: &[usize]| ids.iter().map(|&id| walker.graph.jobs[id].clone()).collect::<Vec<walker::Job>>();
         (rows(&dropped), rows(&going), going.iter().map(|&id| walker.graph.jobs[id].key.clone()).collect::<Vec<_>>())
     };
+    #[cfg(test)]
+    while api.calcifer.unsaved.try_lock().is_err() { std::thread::sleep(std::time::Duration::from_millis(5)); }
     // In the walk's own write, so a send can't come between: one being sent that has no run yet sends nothing, its run being made is
     // the sender's to cancel, and what has a run is canceled here.
     let (mut dropped, mut running, mut orders) = (waiting, vec![], vec![]);
@@ -4833,14 +4837,14 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
             dropped.push(job);
         }
         let owed: Vec<String> = dropped.iter().map(|job| name_key(&job.asset)).collect();
-        let had: BTreeSet<String> = walk.walk.asks.iter().filter(|ask| !ask.takes.is_empty()).map(|ask| ask.id.clone()).collect();
         let gone: Vec<String> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| wanted(&take.asset, &take.key)).map(|take| take.key.clone()).collect();
         gone.iter().for_each(|key| walk.leaves(key, Left::Canceled));
         for ask in &mut walk.walk.asks {
-            let had = had.contains(&ask.id);
             ask.sent.extend(owed.iter().cloned());
-            // A render on `new` with nothing left to make stops its order (cl-1066).
-            if had && ask.takes.is_empty() && ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)]) {
+        }
+        // A render on `new` with nothing left to make stops its order (cl-1066).
+        for ask in had.iter().filter(|ask| ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)])) {
+            if walk.walk.asks.iter().find(|now| now.id == ask.id).is_none_or(|now| now.takes.is_empty()) {
                 orders.push(order_key(&project.id, &ask.id));
             }
         }
@@ -6185,11 +6189,19 @@ impl Walk {
                 self.project.walker.lock().expect("walker lock").readings.remove(digest);
                 self.folder().drop_snapshot(digest);
             }
-            // What of it nobody ended can't be made any more, and says so.
-            let left: Vec<String> = asks.iter().filter(|ask| ask.id == id).flat_map(|ask| &ask.takes).map(|take| take.key.clone()).collect();
+            // What of it nobody ended can't be made any more, and says so. What was canceled a moment ago needn't: whoever did says it (`stop_jobs`).
+            let left: Vec<(String, bool)> = {
+                let walker = self.project.walker.lock().expect("walker lock");
+                asks.iter().filter(|ask| ask.id == id).flat_map(|ask| &ask.takes).map(|take| (take.key.clone(), walker.graph.canceled(&take.key))).collect()
+            };
             let boxes = self.folder().reading_boxes(written::Written::names)?;
             self.folder().update_lock(|lock| {
-                for key in &left { lock.fails(key, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))); }
+                for (key, canceled) in &left {
+                    match canceled {
+                        true => lock.leaves(key, Left::Canceled),
+                        false => _ = lock.fails(key, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))),
+                    }
+                }
                 lock.finishes(id);
             })
         })?;
@@ -8212,7 +8224,19 @@ impl Walk {
                     || take_rewriter.is_some();
                 divide = long;
                 if eligible && !long {
-                    let cached_ep = if is_auto {
+                    let pickup_adds_inferable = pickup.is_some()
+                        && callable.request.fields.iter().any(|f| {
+                            f.is_inferable()
+                                && f.when().is_some_and(|w| w.field == "pickup")
+                                && !::api::param_inference::is_param_locked(
+                                    &callable,
+                                    &f.name,
+                                    &explicit_fields,
+                                )
+                        });
+                    let cached_ep = if pickup_adds_inferable {
+                        None
+                    } else if is_auto {
                         asset
                             .enhanced
                             .get(&model_key)
@@ -8252,6 +8276,8 @@ impl Walk {
                         };
                         if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
+                            let prompt_inputs =
+                                crate::enhance::prompt_inputs_with_pickup(&fields, pickup.is_some());
                             let prompt = || crate::enhance::PromptFor {
                                 package: &package.name,
                                 entrypoint: &maker.function,
@@ -8260,7 +8286,7 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
-                                explicit_inputs: &fields,
+                                explicit_inputs: prompt_inputs.as_ref(),
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode.clone(),
                             };
@@ -8289,13 +8315,15 @@ impl Walk {
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
-                                    let _ = vlm_routes::persist_enhanced_prompt(
-                                        self.folder(),
-                                        &name,
-                                        &model_key,
-                                        standing.basis.as_deref(),
-                                        ep.clone(),
-                                    );
+                                    if !pickup_adds_inferable {
+                                        let _ = vlm_routes::persist_enhanced_prompt(
+                                            self.folder(),
+                                            &name,
+                                            &model_key,
+                                            standing.basis.as_deref(),
+                                            ep.clone(),
+                                        );
+                                    }
                                     active_enhanced = Some(ep);
                                 }
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
@@ -9266,8 +9294,11 @@ impl Walk {
                 None => None,
             },
         };
+        // Written down before it leaves the walk: whoever follows it finds it in one or the other.
+        let ended = |why: &str| keep_job(self.folder(), self.project.jobs.ended(Job { id: key.clone(), asset: name.clone(), state: JobState::Done, noun: "version".into(), why: Some(why.into()), ..Job::default() }));
         let Some((assembly, prepared_assembly)) = whole else {
             self.say(Told::Said { message: format!("{name}: the shot is made. The video is put together once all of its shots are."), name: Some(name.clone()) });
+            ended("the shot is made");
             return self.folder().update_walk(|walk| walk.leaves(&key, Left::Made));
         };
         let mut shot_media = BTreeMap::new();
@@ -9306,6 +9337,7 @@ impl Walk {
         // The same films in the same order are the video there is.
         if latest_lock.asset(&name).and_then(folder::Asset::latest_succeeded).is_some_and(|take| take.inputs == inputs_key) {
             self.say(Told::Said { message: format!("{name}: nothing has changed since its last take, so there's nothing to make."), name: Some(name.clone()) });
+            ended("nothing to do");
             return self.folder().update_walk(|walk| walk.leaves(&key, Left::Stands));
         }
 
