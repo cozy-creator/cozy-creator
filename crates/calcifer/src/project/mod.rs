@@ -4626,7 +4626,10 @@ async fn retry(
             let fields = v.fields.as_ref()?;
             fields.get("video_shot").or_else(|| fields.get("video_span"))?.as_str()
         }).map(str::to_owned);
-        if video_shot.is_some() {
+        // A shot's failure is its box's, with no take: of an old plan over a source, whose box would be rendered by its own fields instead.
+        let written = project.folder.written().map_err(Refusal)?;
+        let shot_of_old = version.is_none() && written.get(&held.name).and_then(|held| held.get(format::VIDEO_TIMELINE)).is_some_and(video_timeline::old_over_a_source);
+        if video_shot.is_some() || shot_of_old {
             return Err(Refusal(Error::new(Kind::Validation, "video_shot", "Review the current timeline and render the shot again. The saved timeline may have moved.")));
         }
         // Its own: another take of its box may have failed since, with another.
