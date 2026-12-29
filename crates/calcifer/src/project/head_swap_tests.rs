@@ -178,17 +178,15 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
         let model = super::model::of(&api, &project).await.unwrap();
         let will = model.row(&project, model.doc.find("Movie").unwrap()).will_make.unwrap();
         assert_eq!((will.video.refused.as_deref(), will.shots["s1"].refused.as_deref(), &will.shots["s2"].refused), (Some(says.as_str()), Some(says.as_str()), &None));
-        let before = runs(&api, &project).await.len();
         assert_eq!(refused(&api, &project, "Movie").await, says);
-        assert_eq!(runs(&api, &project).await.len(), before, "a shot was sent");
+        assert!(!runs(&api, &project).await.iter().any(|run| payload(run).to_string().contains("In the rain, by")), "a shot was sent");
         plan["shots"][0]["edit_mode"] = json!("character_swap");
         patched(&api, &project, "Movie", json!({"video_timeline": plan})).await;
-        let before: BTreeSet<u64> = runs(&api, &project).await.iter().map(|run| run.number).collect();
         edits(&api, &project, "Movie").await;
         let both = async {
             loop {
-                let new: Vec<_> = runs(&api, &project).await.into_iter().filter(|run| !before.contains(&run.number)).collect();
-                if new.len() == 2 { return new }
+                let shots: Vec<_> = runs(&api, &project).await.into_iter().filter(|run| payload(run).to_string().contains("In the rain, by")).collect();
+                if shots.len() == 2 { return shots }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
