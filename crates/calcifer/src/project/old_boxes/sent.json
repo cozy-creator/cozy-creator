@@ -15,11 +15,27 @@
         },
         "entrypoint": "enhance",
         "payload": {
-          "duration_s": 5.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
           ],
           "media": [
             {
@@ -142,10 +158,20 @@
         "entrypoint": "enhance",
         "payload": {
           "duration_s": 8.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
           ],
           "media": [
             {
@@ -662,10 +688,20 @@
         "entrypoint": "enhance",
         "payload": {
           "duration_s": 5.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
           ],
           "media": [
             {
@@ -789,8 +825,18 @@
         "entrypoint": "enhance",
         "payload": {
           "duration_s": 10.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
           "mode": "qwen4",
           "prompt": "Fog rolls over the quay.",
           "target_model": "minimax-h3/generate"
@@ -919,11 +965,21 @@
         "entrypoint": "enhance",
         "payload": {
           "duration_s": 5.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
           "images": [
             "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
           ],
           "media": [
             {
@@ -1071,8 +1127,18 @@
         "entrypoint": "enhance",
         "payload": {
           "duration_s": 5.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
+          ],
           "mode": "qwen4",
           "prompt": "Gulls circle a trawler.",
           "target_model": "minimax-h3/generate"
@@ -2438,10 +2504,20 @@
         "entrypoint": "enhance",
         "payload": {
           "edit_mode": "character_swap",
-          "generate_audio": false,
-          "hear_source_audio": true,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": true
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": false
+            }
           ],
           "media": [
             {
@@ -2589,10 +2665,20 @@
         "entrypoint": "enhance",
         "payload": {
           "edit_mode": "character_swap",
-          "generate_audio": false,
-          "hear_source_audio": true,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": true
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": false
+            }
           ],
           "media": [
             {
@@ -2839,11 +2925,27 @@
         },
         "entrypoint": "enhance",
         "payload": {
-          "duration_s": 5.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
           ],
           "media": [
             {
@@ -2965,11 +3067,27 @@
         },
         "entrypoint": "enhance",
         "payload": {
-          "duration_s": 5.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            }
           ],
           "media": [
             {
@@ -3310,11 +3428,37 @@
         },
         "entrypoint": "enhance",
         "payload": {
-          "duration_s": 5.0,
-          "generate_audio": true,
-          "hear_source_audio": false,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
+          ],
+          "inferable_params": [
+            {
+              "name": "duration_s",
+              "type": "float",
+              "min": 5.0,
+              "max": 15.0,
+              "default": 5.0
+            },
+            {
+              "name": "hear_source_audio",
+              "type": "bool",
+              "default": false
+            },
+            {
+              "name": "generate_audio",
+              "type": "bool",
+              "default": true
+            },
+            {
+              "name": "carried_frames",
+              "type": "choice",
+              "choices": [
+                22,
+                39,
+                56
+              ],
+              "default": 22
+            }
           ],
           "media": [
             {
