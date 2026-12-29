@@ -543,6 +543,19 @@ fn settings(node_fields: &Map<String, Value>, shot: &Shot, hears: bool, is_edit:
     ].into_iter().filter_map(|(field, value)| Some((field.to_owned(), value?))).collect()
 }
 
+/// What asset `i` would say if it were its timeline's `shot` alone: the function that makes it, its words, length and settings.
+pub(super) fn alone(doc: &Doc, i: usize, shot: &str) -> Option<Map<String, Value>> {
+    let timeline = Timeline::from_value(doc.assets[i].video_timeline.as_ref()?).ok()?;
+    let shot = timeline.shot(shot)?;
+    let is_edit = edit_plate(&timeline, shot).is_some();
+    let mut fields = settings(&doc.inputs_of(i), shot, !sound_along(&timeline, shot).is_empty(), is_edit);
+    fields.insert("tool".to_owned(), json!(if is_edit { "_/minimax-h3/edit" } else { "_/minimax-h3/generate" }));
+    fields.insert("prompt".to_owned(), json!(shot.prompt));
+    fields.insert("duration_s".to_owned(), json!(f64::from(shot.frames) / timeline.fps.as_f64()));
+    fields.insert(VIDEO_TIMELINE.to_owned(), Value::Null);
+    Some(fields)
+}
+
 fn take_of(film: &Version) -> Option<ShotTake> {
     let of = film.of_shot.as_ref()?;
     let latents = film.files.get("latents").cloned();
@@ -643,6 +656,40 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
         now.says.insert(shot.id.clone(), says);
     }
     now
+}
+
+/// How a shot's words name somebody.
+#[derive(Debug, PartialEq)]
+pub(super) enum Said {
+    /// As a mention: `<Mara>`.
+    Mentioned,
+    /// As words of their own, first here.
+    Plainly(std::ops::Range<usize>),
+    Never,
+}
+
+/// How `text` names `name`, in any case. What's spoken (`<d>…</d>`) names nobody, nor does another mention that holds the name.
+pub(super) fn says(text: &str, name: &str) -> Said {
+    if extract_bracketed_mentions(text).iter().any(|inner| name_key(inner) == name_key(name)) {
+        return Said::Mentioned;
+    }
+    let (long, wanted) = (name.chars().count(), name.to_lowercase());
+    let alone = |next: Option<char>| next.is_none_or(|next| !next.is_alphanumeric());
+    let (mut at, mut spoken) = (0, false);
+    while let Some(first) = text[at..].chars().next() {
+        let rest = &text[at..];
+        if first == '<' && let Some(end) = rest[1..].find(['<', '>', '\n']).filter(|end| rest[1 + end..].starts_with('>')) {
+            spoken = match &rest[1..1 + end] { "d" => true, "/d" => false, _ => spoken };
+            at += end + 2;
+            continue;
+        }
+        let end = at + rest.char_indices().nth(long).map_or(rest.len(), |(end, _)| end);
+        if !spoken && long > 0 && text[at..end].to_lowercase() == wanted && alone(text[..at].chars().next_back()) && alone(text[end..].chars().next()) {
+            return Said::Plainly(at..end);
+        }
+        at += first.len_utf8();
+    }
+    Said::Never
 }
 
 /// The sound that H3 hears as it makes `shot`: where in the shot each piece begins, and where it ends by itself.
@@ -1123,7 +1170,8 @@ pub(super) fn prepare_shot_inputs(
     for (at, one) in shot.refs.iter().enumerate() {
         let (ShotRef::ShotFrame { place, .. }, Some((name, looks))) = (one, one.whom()) else { continue };
         let key = cutouts.get(&at).map(|(file, path)| {
-            let taken = doc.find(name).is_some() || timeline.shot(name).is_some();
+            // The binder has a box or a shot of that name, or can't read it: "Mara Lind" is two words.
+            let taken = doc.find(name).is_some() || timeline.shot(name).is_some() || !super::graph::is_name(name);
             let key = if taken { alloc_inline_name("tlwho") } else { name.to_owned() };
             extra_clips.push((file.clone(), path.clone()));
             let kind = if *place { "background" } else { "character" };
@@ -1134,7 +1182,15 @@ pub(super) fn prepare_shot_inputs(
     }
 
     // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
-    let expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    let mut expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    // H3 only looks at a picture whose name stands in angle brackets. Whoever is taken over is meant by their plain name too, the longer name first.
+    let mut seen: Vec<&str> = whom.values().filter(|(_, key)| key.is_some()).map(|(name, _)| *name).collect();
+    seen.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in seen {
+        if let Said::Plainly(said) = says(&expanded_prompt, name) {
+            expanded_prompt.replace_range(said, &format!("<{name}>"));
+        }
+    }
     let mut rewritten_prompt = String::with_capacity(expanded_prompt.len());
     let mut rest = expanded_prompt.as_str();
     let mut inline_seen: BTreeMap<(String, String), String> = BTreeMap::new();

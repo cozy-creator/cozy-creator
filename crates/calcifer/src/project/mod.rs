@@ -24,6 +24,7 @@ mod crdt;
 mod crop;
 mod cutouts;
 mod director_chat;
+mod director_loop;
 mod director_sync;
 mod timeline_diff;
 mod timeline_edit;
@@ -59,11 +60,15 @@ mod picture_size_tests;
 #[cfg(test)]
 mod timeline_kept_tests;
 #[cfg(test)]
+mod director_loop_walk_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod director_tests;
 #[cfg(test)]
 mod old_boxes_tests;
+#[cfg(test)]
+mod director_loop_tests;
 #[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
@@ -327,6 +332,8 @@ pub(crate) struct Project {
     working: Mutex<HashMap<String, bool>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
+    /// Video node `box_id`s with an active Autonomous Director Loop in flight (`cl-1848`).
+    director_loop_active: Mutex<HashMap<String, director_loop::ActiveDirectorLoop>>,
     /// What such a turn waits for its person's word on, by the same id.
     director_asks: Mutex<HashMap<String, director_chat::Asking>>,
     /// The summaries of its chats under way (`chat_fit`).
@@ -448,6 +455,10 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
         .route("/v1/projects/{id}/assets/{name}/director", get(director_chat::read).post(director_chat::send).delete(director_chat::clear))
         .route("/v1/projects/{id}/assets/{name}/director/stop", post(director_chat::stop))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/start", post(director_chat::loop_start))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/pause", post(director_chat::loop_pause))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/resume", post(director_chat::loop_resume))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/toggle", post(director_chat::loop_toggle))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
@@ -765,6 +776,7 @@ impl Projects {
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
                     director_active: Mutex::default(),
+                    director_loop_active: Mutex::default(),
                     director_asks: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
@@ -1217,6 +1229,18 @@ impl Holding {
         match api::digests::named_for(&path).filter(|saved| *saved != digest) {
             Some(saved) => Err(check_files::damaged(field, &path, &saved)),
             None => Ok(Some((path, digest))),
+        }
+    }
+
+    /// The frame of one of this project's films that the director loop had cut out to look at, by its hash, for `field`.
+    pub(crate) async fn watched_frame(&self, field: &str, written: &str, home: &platform::paths::Home, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Ok(expected) = written.parse::<api::ids::Digest>() else { return Ok(None) };
+        let _access = vault::admit_root(&self.dir).await?;
+        let folder = Folder::at(&vault::resolve_path(&self.dir)?);
+        let Some(path) = director_loop::watched_frame(&folder, home, &folder.lock()?, written) else { return Ok(None) };
+        match api::digests::of(memo, &path)? {
+            digest if digest == expected => Ok(Some((path, digest))),
+            _ => Err(check_files::damaged(field, &path, &expected)),
         }
     }
 
@@ -1937,6 +1961,7 @@ impl Project {
         for cancel in active {
             let _ = cancel.send(true);
         }
+        // A director loop isn't told: as stopped by its person it would cancel the shot that's being made, which goes on once Cozy is back.
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.stopped = true;
         std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);
@@ -5699,6 +5724,19 @@ impl Asking {
             // A timeline that can't be rendered yet leaves its box as it is.
             let _ = video_timeline::shoot(api, held);
         }
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let stand = doc.stand(&lock);
+        Some(Self { doc, lock, stand })
+    }
+
+    /// `folder` as it stands, but for box `name`, which is its timeline's `shot` alone as H3 gets it, without its references. None: there's none such.
+    fn of_shot(folder: &Folder, name: &str, shot: &str) -> Option<Self> {
+        let lock = folder.lock().ok()?;
+        let mut written = folder.written().ok()?;
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let alone = video_timeline::alone(&doc, doc.find(name)?, shot)?;
+        let at = written.find(name)?;
+        alone.into_iter().for_each(|(field, value)| written.boxes[at].set(&field, value));
         let doc = Doc::of(folder, &written, &lock).ok()?;
         let stand = doc.stand(&lock);
         Some(Self { doc, lock, stand })
