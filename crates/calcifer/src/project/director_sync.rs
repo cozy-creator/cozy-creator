@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use api::{calcifer::project::TimelineSyncCursor, error::Error};
 use serde_json::{Value, json};
-use strassen_media::timeline::{Timeline, name_key};
+use strassen_media::timeline::{ShotEditMode, Timeline, name_key};
 
 use super::{
     folder::Folder,
@@ -154,7 +154,7 @@ fn timeline_context_json(
                     "continue_from": s.continue_from,
                     "refs": s.refs.iter().map(as_asked).collect::<Vec<_>>(),
                     "keyframes": s.keyframes,
-                    "edit_mode": s.edit_mode,
+                    "edit_mode": s.edit_mode.filter(|kind| *kind != ShotEditMode::HeadSwap),
                     "hear_source_audio": s.hear_source_audio,
                     "generate_audio": s.generate_audio,
                     "has_take": rendered_shots.contains(&name_key(&s.id)),

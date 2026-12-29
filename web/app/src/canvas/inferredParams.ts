@@ -20,7 +20,6 @@ const PARAM_ORDER: Readonly<Record<string, number>> = {
 
 const EDIT_MODE_LABELS: Readonly<Record<string, string>> = {
   character_swap: "Character swap",
-  head_swap: "Head swap",
   motion_transfer: "Motion transfer",
   style_transfer: "Style transfer",
   vfx_edit: "VFX edit",
@@ -177,9 +176,11 @@ export function collectHiddenInferableOverrides(
     }
     const label = formatParamLabel(field.field, value, field)
     if (!label) continue
+    // Saved while its tool had it: it isn't used any more (cl-1901).
+    const gone = field.type === "choice" && typeof value === "string" && field.options?.length && !field.options.includes(value)
     overrides.push({
       key: field.field,
-      label,
+      label: gone ? `${label} (no longer available)` : label,
       title: `${field.label}: ${String(value)}`,
     })
   }

@@ -74,6 +74,7 @@ pub enum ClipAudioMode {
 #[serde(rename_all = "snake_case")]
 pub enum ShotEditMode {
     CharacterSwap,
+    /// Only read: a plan saved while there was one still opens, and its films are still its shots'. No shot is made with it (cl-1901).
     HeadSwap,
     MotionTransfer,
     StyleTransfer,

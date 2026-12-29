@@ -112,11 +112,17 @@ fn sentence(refused: &str) -> &str {
     refused.trim_start_matches("media config error: ")
 }
 
+/// The project that `saved` holds, in `root`.
+pub(super) fn unpacked(saved: &[u8], root: &FsPath) -> std::path::PathBuf {
+    let dir = root.join("project");
+    zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap().extract(&dir).unwrap();
+    dir
+}
+
 /// Everything a machine is asked when the box of `case` is rendered with `ask`: whole requests, Qwen4's first. `back`: its timeline is saved back first.
 async fn sent(case: String, mut ask: Value, back: bool) -> Value {
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("project");
-    zip::ZipArchive::new(std::io::Cursor::new(SAVED)).unwrap().extract(&dir).unwrap();
+    let dir = unpacked(SAVED, root.path());
     let mut held = vec![];
     files_under(&dir, &mut held);
     let own: Vec<String> = held.iter().map(|file| sha256(&std::fs::read(file).unwrap())).collect();

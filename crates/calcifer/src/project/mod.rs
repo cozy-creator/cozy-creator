@@ -65,6 +65,8 @@ mod director_tests;
 #[cfg(test)]
 mod old_boxes_tests;
 #[cfg(test)]
+mod head_swap_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -8464,7 +8466,7 @@ impl Walk {
             let mut _rewriting = None;
             // Longer than its model makes in one go: its words are divided over them as it's sent, not rewritten.
             let (long, mut divide) = (crate::runs::goes::count(&callable, &fields) > 1, false);
-            let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
+            let explicit_fields = ::api::param_inference::set_in_box(&callable, &fields);
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
                 && callable.allows_prompt_enhancement()
@@ -8503,13 +8505,13 @@ impl Walk {
                                     && !ep.is_empty()
                                     && format::basis_holds(ep.basis.as_deref(), standing.basis.as_deref())
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                    && ::api::param_inference::still_fits(&callable, &ep.inferred_params, &fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
                                 ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                    && ::api::param_inference::still_fits(&callable, &ep.inferred_params, &fields)
                             })
                     };
                     if let Some(ep) = cached_ep {

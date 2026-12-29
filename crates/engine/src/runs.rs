@@ -5254,7 +5254,7 @@ mod model_need_tests {
         let dir = tempfile::tempdir().unwrap();
         let runs = local_package(dir.path(), "_/minimax-h3");
         let shared = [("base_model", "base"), ("text_encoder", "other"), ("turbo_lora", "other")].map(|(slot, model)| local_choice(slot, model, &[]));
-        let kinds = ["character_swap", "head_swap", "style_transfer", "vfx_edit", "motion_transfer"];
+        let kinds = ["character_swap", "style_transfer", "vfx_edit", "motion_transfer"];
         let installation = runs.service.engine.installation("actor", "held").unwrap().unwrap();
         let interface: Value = serde_json::from_slice(&installation.interface).unwrap();
         let ahead = |input: Value, models: &[stored::ModelChoice]| {
@@ -5289,7 +5289,7 @@ mod model_need_tests {
         // What's chosen for the other kinds of edit, a strength included, has no part in this one.
         let beside = |strength: Option<&str>, others: &str| {
             let slot = |slot: &str, strength: Option<&str>| stored::ModelChoice { strength: strength.map(Into::into), ..local_choice(slot, "other", &[]) };
-            let others = ["character_swap", "head_swap", "style_transfer", "motion_transfer"].map(|kind| slot(kind, Some(others)));
+            let others = ["character_swap", "style_transfer", "motion_transfer"].map(|kind| slot(kind, Some(others)));
             [&shared[..], &others, &[slot("vfx_edit", strength)]].concat()
         };
         let ask = |strength: Option<&str>| prepared(&runs, "edit", json!({"edit": "vfx_edit"}), &beside(strength, "0.3"));

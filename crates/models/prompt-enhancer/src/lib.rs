@@ -1125,10 +1125,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ask = |settings: &str, prompt: &str| {
             let request = json!({
-                "prompt": "Head swap with <r1>.", "target_model": "minimax-h3/edit", "seed": 41,
+                "prompt": "Swap him with <r1>.", "target_model": "minimax-h3/edit", "seed": 41,
                 "media": [{"slot": 1, "role": "edit", "kind": "video", "label": "", "asset": "sha256:1111"}],
                 "inferable_params": [
-                    {"name": "edit", "type": "choice", "choices": ["head_swap", "vfx_edit"], "default": "vfx_edit"},
+                    {"name": "edit", "type": "choice", "choices": ["character_swap", "vfx_edit"], "default": "vfx_edit"},
                     {"name": "hear_source_audio", "type": "bool", "default": true},
                     {"name": "generate_audio", "type": "bool", "default": false}
                 ],
@@ -1139,21 +1139,21 @@ mod tests {
             let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
             (made.map(|made| serde_json::from_value::<EnhanceOutput>(made).unwrap()), calls)
         };
-        let shot = "summary:\n[video editing] A head swap.\n\ndetailed_description:\n[Shot 1] He sings on.";
-        for settings in [r#"{"edit": "head_swap", "generate_audio": "loud", "steps": 4}"#, "```json\n{\"edit\": \"head_swap\"}\n```", "<think>his head</think>It's {\"edit\": \"head_swap\"}"] {
+        let shot = "summary:\n[video editing] A character swap.\n\ndetailed_description:\n[Shot 1] He sings on.";
+        for settings in [r#"{"edit": "character_swap", "generate_audio": "loud", "steps": 4}"#, "```json\n{\"edit\": \"character_swap\"}\n```", "<think>all of him</think>It's {\"edit\": \"character_swap\"}"] {
             let (made, calls) = ask(settings, shot);
             let made = made.unwrap();
-            assert_eq!((made.prompt.as_str(), made.params), (shot, BTreeMap::from([("edit".to_owned(), json!("head_swap"))])), "{settings}");
+            assert_eq!((made.prompt.as_str(), made.params), (shot, BTreeMap::from([("edit".to_owned(), json!("character_swap"))])), "{settings}");
             assert_eq!(calls.len(), 2);
             let (first, second) = (&calls[0].payload["payload"], &calls[1].payload["payload"]);
-            assert!(first["system"].as_str().unwrap().contains("- edit (choice, choices: head_swap | vfx_edit") && !first["prompt"].as_str().unwrap().contains("edit_mode"));
+            assert!(first["system"].as_str().unwrap().contains("- edit (choice, choices: character_swap | vfx_edit") && !first["prompt"].as_str().unwrap().contains("edit_mode"));
             let (system, asked) = (second["system"].as_str().unwrap(), serde_json::from_str::<Value>(second["prompt"].as_str().unwrap()).unwrap());
             assert!(!system.contains("the settings alone") && first["system"].as_str().unwrap().starts_with(system.trim_end()));
-            assert_eq!((&asked["edit_mode"], &asked["hear_source_audio"], &asked["generate_audio"]), (&json!("head_swap"), &json!(true), &json!(false)));
+            assert_eq!((&asked["edit_mode"], &asked["hear_source_audio"], &asked["generate_audio"]), (&json!("character_swap"), &json!(true), &json!(false)));
         }
         // Nothing to choose, or no answer to it, twice: as the tool does by itself.
-        for (settings, asked) in [("{}", 2), ("I'd say a head swap.", 3)] {
-            let (made, calls) = ask(settings, if asked == 2 { shot } else { "I'd say a head swap." });
+        for (settings, asked) in [("{}", 2), ("I'd say a character swap.", 3)] {
+            let (made, calls) = ask(settings, if asked == 2 { shot } else { "I'd say a character swap." });
             assert_eq!(calls[1..].iter().filter(|call| call.payload["payload"]["system"].as_str().unwrap().contains("the settings alone")).count(), asked - 2, "{settings}");
             assert!(made.map_or(true, |made| made.params.is_empty()), "{settings}");
         }

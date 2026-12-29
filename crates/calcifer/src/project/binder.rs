@@ -510,7 +510,7 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
                 return Err(Error::new(Kind::Usage, "tool_input_missing", format!("{} needs a source video to edit.", call.name))
                     .remedy("Use <Edit:Video1> in the prompt, replacing Video1 with your video’s name."));
             }
-            // As the box asks it: "choose its Edit (Character swap, Head swap or Style transfer)", never its wire name.
+            // As the box asks it: "choose its Edit (Character swap, Motion transfer or Style transfer)", never its wire name.
             let (step, label, options) = api::calcifer::tool::asked(field);
             let options = options.map(|options| format!(" ({options})")).unwrap_or_default();
             let said = format!("{} can't render until you {step} its {label}{options}.", call.name);
@@ -580,6 +580,22 @@ impl<'a> Binder<'a> {
         self.call.fields.get(&field.name).map(Cow::Borrowed)
     }
 
+    /// Whether a box saved `value` for `field` and its tool no longer has that choice. A run asked for it now, and is refused.
+    fn gone(&self, field: &Field, value: &Value) -> bool {
+        self.call.own.is_some() && api::param_inference::gone_choice(field, value)
+    }
+
+    /// Says that the choice `was`, saved for `field`, is gone, and what `inferred` or the default put in its place.
+    fn says_gone(&mut self, field: &Field, was: &Value, inferred: Option<&Value>) {
+        let (label, was) = (api::calcifer::tool::asked(field).1, api::calcifer::tool::option_word(field, was));
+        let instead = match (inferred, &field.default) {
+            (Some(chosen), _) => format!(" The prompt rewriter chose {}.", api::calcifer::tool::option_word(field, chosen)),
+            (None, Some(default)) => format!(" Nothing else was chosen, so Cozy used {}.", api::calcifer::tool::option_word(field, default)),
+            (None, None) => String::new(),
+        };
+        self.warn(format!("{}'s {label} was {was}, which {} no longer has.{instead}", self.call.name, self.call.title));
+    }
+
     /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`
     /// ONLY when `field` declares `extra.inferable` and the user did NOT explicitly set the field
     /// (or any alias of it) to a non-null value (`xs-291`).
@@ -619,7 +635,7 @@ impl<'a> Binder<'a> {
                 return None;
             }
         }
-        if self.call.fields.get(&field.name).is_some_and(|v| !v.is_null()) {
+        if self.call.fields.get(&field.name).is_some_and(|v| !v.is_null() && !self.gone(field, v)) {
             return None;
         }
         if field
@@ -877,7 +893,17 @@ impl<'a> Binder<'a> {
                 }
                 continue;
             }
-            let (value, applied_inferred) = match self.effective_value(field) {
+            let saved = self.effective_value(field);
+            if let Some(was) = saved.as_deref().filter(|was| self.gone(field, was)) {
+                let inferred = self.inferred_top_level_value(field);
+                self.says_gone(field, was, inferred.as_ref());
+                if let Some(chosen) = inferred {
+                    self.bound.inferred_params.insert(field.name.clone(), chosen.clone());
+                    self.bound.payload.insert(at.to_owned(), chosen);
+                }
+                continue;
+            }
+            let (value, applied_inferred) = match saved {
                 Some(v) if !v.is_null() => (v, None),
                 other => match self.inferred_top_level_value(field) {
                     Some(inferred) => (Cow::Owned(inferred.clone()), Some(inferred)),
@@ -6099,7 +6125,7 @@ mod tests {
         // Built-in MiniMax-H3 `edit` applies hidden inferable `edit` and audio flags, while rejecting non-inferable
         // `composite` / `turbo` / `quality` and honoring explicit `edit`. It's as long as its clip, whatever a rewriter says.
         let h3_edit_inferred = json!({
-            "edit": "head_swap",
+            "edit": "motion_transfer",
             "duration_s": 9.0,
             "hear_source_audio": false,
             "generate_audio": true,
@@ -6109,10 +6135,10 @@ mod tests {
         });
         let h3_edit_unset = bound(
             h3_edit,
-            json!({"prompt": "swap the head, synthesize new sound", "plate": "<clip>"}),
+            json!({"prompt": "move like the clip, synthesize new sound", "plate": "<clip>"}),
             h3_edit_inferred.clone(),
         );
-        assert_eq!(h3_edit_unset.payload["edit"], json!("head_swap"));
+        assert_eq!(h3_edit_unset.payload["edit"], json!("motion_transfer"));
         assert_eq!(h3_edit_unset.payload["hear_source_audio"], json!(false));
         assert_eq!(h3_edit_unset.payload["generate_audio"], json!(true));
         for non_inferable in ["composite", "turbo", "quality", "duration_s"] {
@@ -6121,7 +6147,7 @@ mod tests {
         assert_eq!(
             h3_edit_unset.inferred_params,
             BTreeMap::from([
-                ("edit".into(), json!("head_swap")),
+                ("edit".into(), json!("motion_transfer")),
                 ("hear_source_audio".into(), json!(false)),
                 ("generate_audio".into(), json!(true)),
             ])
@@ -6136,7 +6162,7 @@ mod tests {
         assert!(!h3_edit_locked.payload.contains_key("duration_s"), "an interval of a video is sent with these fields too");
 
         // Non-inferable models (e.g. `qwen-image-2/image`) apply nothing from inferred_params.
-        let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
+        let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "motion_transfer", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
         let qwen_model = api::builtins::find("qwen-image-2").unwrap().interface();
         let qwen_callable = qwen_model.callables.iter().find(|c| c.name == "image").unwrap();
         let qwen_sent = bound(qwen_callable, json!({"prompt": "wide sunset"}), every.clone());

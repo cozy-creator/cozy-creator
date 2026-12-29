@@ -1025,7 +1025,7 @@ pub(crate) fn compile_project_prompt(
     let mut raw_call = *call;
     raw_call.enhanced = None;
     let bound = binder::bind(&raw_call)?;
-    let explicit_fields = collect_explicit_fields(call.fields);
+    let explicit_fields = ::api::param_inference::set_in_box(call.callable, call.fields);
     // A trimmed plate isn't cut yet, so its clip and range say which it is.
     let plate = file_at(&bound.payload, "plate").and_then(|file| match file.strip_prefix(binder::CUT) {
         Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),

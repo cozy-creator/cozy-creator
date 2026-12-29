@@ -459,6 +459,9 @@ mod tests {
         assert!(h3_edit_default.hear_source_audio);
         assert!(!h3_edit_default.generate_audio);
         assert_eq!(h3_edit_default.edit, models::minimax_h3::H3EditMode::VfxEdit);
+        // A run recorded before the head swap was taken out is refused in words (cl-1901).
+        let refused = models::minimax_h3::EditInput::from_wire_value(json!({"plate": "sha256:plate0", "prompt": "His face.", "edit": "head_swap"})).unwrap_err();
+        assert!(refused.to_string().contains("`edit` value \"head_swap\" is not one of the allowed choices"), "{refused}");
         assert_eq!(h3_edit_default.quality, models::minimax_h3::H3Quality::Standard);
         assert_eq!(h3_edit_default.composite, models::minimax_h3::VideoCompositeMode::Off);
 

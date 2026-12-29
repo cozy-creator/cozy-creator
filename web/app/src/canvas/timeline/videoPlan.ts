@@ -11,6 +11,7 @@ export interface TimelineRate {
 export type VideoTrack = "V1" | "V2"
 export type CarriedFrames = 22 | 39 | 56
 export type ClipAudioMode = "use_shot" | "mute" | "replace" | "mix"
+/** `head_swap` is only read, in plans saved while there was one (cl-1901). */
 export type ShotEditMode = "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit"
 export type ShotRefRole = "reference" | "voice" | "style" | "motion"
 export type RefMediaKind = "image" | "video" | "audio"

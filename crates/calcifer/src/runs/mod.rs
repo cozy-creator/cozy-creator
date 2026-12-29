@@ -5142,7 +5142,7 @@ pub(crate) mod tests {
         };
 
         let inferred = BTreeMap::from([
-            ("edit".to_owned(), serde_json::json!("head_swap")),
+            ("edit".to_owned(), serde_json::json!("character_swap")),
             ("duration_s".to_owned(), serde_json::json!(12.0)),
             ("generate_audio".to_owned(), serde_json::json!(true)),
         ]);
@@ -5158,7 +5158,7 @@ pub(crate) mod tests {
             typed.get("prompt").map(String::as_str),
             Some("Swap the person's head with <hero>")
         );
-        assert_eq!(applied.get("edit"), Some(&serde_json::json!("head_swap")));
+        assert_eq!(applied.get("edit"), Some(&serde_json::json!("character_swap")));
         assert_eq!(applied.get("generate_audio"), Some(&serde_json::json!(true)));
         assert!(
             !applied.contains_key("duration_s"),
@@ -5167,19 +5167,19 @@ pub(crate) mod tests {
 
         let updated_val: serde_json::Value = serde_json::from_str(updated_json.get()).unwrap();
         assert_eq!(updated_val["duration_s"], serde_json::json!(8.0));
-        assert_eq!(updated_val["edit"], serde_json::json!("head_swap"));
+        assert_eq!(updated_val["edit"], serde_json::json!("character_swap"));
 
         let after = ::needs::answers(edit_entry, &updated_val);
-        assert!(after.needed.contains("head_swap"), "expected head_swap needed: {after:?}");
+        assert!(after.needed.contains("character_swap"), "expected character_swap needed: {after:?}");
         assert!(after.unneeded.contains("vfx_edit"), "expected vfx_edit unneeded: {after:?}");
         let wants = ::needs::wants(&h3_doc, &[], "edit", &after);
         assert!(
-            wants.needed.iter().any(|p| p == "edit.models.head_swap"),
-            "Engine `needs::wants` must select edit.models.head_swap on updated payload: {wants:?}"
+            wants.needed.iter().any(|p| p == "edit.models.character_swap"),
+            "Engine `needs::wants` must select edit.models.character_swap on updated payload: {wants:?}"
         );
         assert!(
             !wants.needed.iter().any(|p| p == "edit.models.vfx_edit"),
-            "Engine `needs::wants` must not select default edit.models.vfx_edit after head_swap inference: {wants:?}"
+            "Engine `needs::wants` must not select default edit.models.vfx_edit after character_swap inference: {wants:?}"
         );
     }
 

@@ -9,7 +9,7 @@
 //! - `crates/calcifer/src/router.rs` (`cozy/auto` structured parameter sanitization and JSON
 //!   unwrapping).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -227,6 +227,19 @@ pub fn collect_explicit_fields(raw_inputs: &Map<String, Value>) -> BTreeSet<Stri
     raw_inputs.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.clone()).collect()
 }
 
+/// Whether `value`, saved for `field`, is a choice that its tool no longer has and a rewriter may make: nobody has chosen, then (cl-1901).
+pub fn gone_choice(field: &Field, value: &Value) -> bool {
+    let Type::Literal(members) = field.ty.plain() else { return false };
+    field.is_inferable() && value.is_string() && members.iter().all(Value::is_string) && !members.contains(value)
+}
+
+/// As `collect_explicit_fields`, of what a box saved: a choice its tool no longer has isn't set.
+pub fn set_in_box(callable: &Callable, saved: &Map<String, Value>) -> BTreeSet<String> {
+    let mut set = collect_explicit_fields(saved);
+    set.retain(|name| !callable.field(name).is_some_and(|field| gone_choice(field, &saved[name])));
+    set
+}
+
 /// Returns `true` when `param_key` (its name or a declared alias) is explicitly locked in
 /// `explicit_fields`.
 pub fn is_param_locked(
@@ -243,12 +256,14 @@ pub fn is_param_locked(
     false
 }
 
-/// Whether a rewrite that chose `names` may still be sent: each is a rewriter's to choose, and nobody has set it since. Else its words
-/// may fit settings that don't go out.
-pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a String>, explicit_fields: &BTreeSet<String>) -> bool {
-    names.into_iter().all(|name| {
-        callable.field(name).is_some_and(Field::is_inferable) && !is_param_locked(callable, name, explicit_fields)
-    })
+/// Whether a rewrite that chose `chosen` may still be sent for a box with `saved`: each is a rewriter's to choose, the tool still has it, and nobody
+/// has set it since. Nor was the rewrite made for a choice that's gone. Else its words may fit settings that don't go out.
+pub fn still_fits(callable: &Callable, chosen: &BTreeMap<String, Value>, saved: &Map<String, Value>) -> bool {
+    let set = set_in_box(callable, saved);
+    let gone = |name: &str, value: &Value| callable.field(name).is_some_and(|field| gone_choice(field, value));
+    chosen.iter().all(|(name, value)| {
+        callable.field(name).is_some_and(Field::is_inferable) && !gone(name, value) && !is_param_locked(callable, name, &set)
+    }) && saved.iter().all(|(name, value)| chosen.contains_key(name) || !gone(name, value))
 }
 
 fn peer_field_value<'a>(
@@ -691,7 +706,6 @@ mod tests {
             ty: "choice".into(),
             choices: vec![
                 json!("character_swap"),
-                json!("head_swap"),
                 json!("motion_transfer"),
                 json!("style_transfer"),
                 json!("vfx_edit"),
@@ -851,12 +865,18 @@ mod tests {
         );
 
         // A rewrite is sent while all it chose may still be chosen.
-        let fits = |callable: &Callable, names: &[&str], set: Value| {
-            still_fits(callable, &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), &collect_explicit_fields(set.as_object().unwrap()))
-        };
-        assert!(fits(&generate, &["duration_s"], json!({})) && fits(&generate, &[], json!({"duration_s": 5.0})));
-        assert!(!fits(&generate, &["duration_s"], json!({"duration": 5.0})));
-        assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
+        let fits = |callable: &Callable, chosen: Value, saved: Value| still_fits(callable, &serde_json::from_value(chosen).unwrap(), saved.as_object().unwrap());
+        assert!(fits(&generate, json!({"duration_s": 9.0}), json!({})) && fits(&generate, json!({}), json!({"duration_s": 5.0})));
+        assert!(!fits(&generate, json!({"duration_s": 9.0}), json!({"duration": 5.0})));
+        assert!(!fits(&generate, json!({"turbo": true}), json!({})), "not a rewriter's to choose");
+
+        // A kind of edit that's gone, saved by a person or a rewriter, was never chosen.
+        let saved = json!({"plate": "sha256:bb", "prompt": "swap the person", "edit": "head_swap"});
+        assert!(!set_in_box(&edit, saved.as_object().unwrap()).contains("edit"));
+        assert!(!fits(&edit, json!({"edit": "head_swap"}), json!({})), "a rewriter's own");
+        assert!(!fits(&edit, json!({}), saved.clone()), "a rewrite for that kind");
+        assert!(fits(&edit, json!({"edit": "character_swap"}), saved), "made since");
+        assert!(set_in_box(&edit, json!({"edit": "vfx_edit"}).as_object().unwrap()).contains("edit"));
     }
 
     /// What the page shows is what's sent: it draws a visible unset field's default, and a shape's ratio beside "Auto" (xs-291).

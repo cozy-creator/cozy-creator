@@ -1469,12 +1469,7 @@ fn evaluate_shot(
         PromptFormat::Concise => edit_instruction.clone(),
     };
 
-    let edit_mode = if !visible.is_empty()
-        && visible.iter().all(|(r, _)| r.slot.scope == Scope::FaceOnly)
-        && brief.global_edit.is_none()
-    {
-        ShotEditMode::HeadSwap
-    } else if visible.is_empty() && brief.global_edit.is_some() {
+    let edit_mode = if visible.is_empty() && brief.global_edit.is_some() {
         ShotEditMode::VfxEdit
     } else {
         ShotEditMode::CharacterSwap

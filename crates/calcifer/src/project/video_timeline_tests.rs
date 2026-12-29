@@ -1697,7 +1697,7 @@ fn upgraded_v1_character_swap_preserves_box_edit_mode() {
             "upgraded v1 edit must preserve box's `edit: character_swap`: {payload}"
         );
 
-        // Changing the box's `edit` mode from `character_swap` to `head_swap` invalidates the shot digest.
+        // Changing the box's `edit` mode from `character_swap` to `style_transfer` invalidates the shot digest.
         let lock = project.folder.lock().unwrap();
         let stand = doc.stand(&lock);
         let tl = super::video_timeline::parse(&served).unwrap().unwrap();
@@ -1715,7 +1715,7 @@ fn upgraded_v1_character_swap_preserves_box_edit_mode() {
         assets::patch(
             State(api.clone()),
             Path((project.id.clone(), "Swap".to_owned())),
-            Ok(Bytes::from(json!({"fields": {"edit": "head_swap"}}).to_string())),
+            Ok(Bytes::from(json!({"fields": {"edit": "style_transfer"}}).to_string())),
         )
         .await
         .unwrap();
@@ -1723,7 +1723,7 @@ fn upgraded_v1_character_swap_preserves_box_edit_mode() {
         let lock2 = project.folder.lock().unwrap();
         let stand2 = doc2.stand(&lock2);
         let idx2 = doc2.find("Swap").unwrap();
-        let says_head = super::video_timeline::shots_now(
+        let says_style = super::video_timeline::shots_now(
             &tl,
             &order,
             &doc2,
@@ -1733,7 +1733,7 @@ fn upgraded_v1_character_swap_preserves_box_edit_mode() {
             &Default::default(), None,
         );
         assert_ne!(
-            says_char.says["swap_1"].inputs, says_head.says["swap_1"].inputs,
+            says_char.says["swap_1"].inputs, says_style.says["swap_1"].inputs,
             "changing box `edit` mode must invalidate film digest when shot `edit_mode` is None"
         );
         api.down().await.unwrap();

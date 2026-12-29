@@ -33,6 +33,9 @@ pub struct Adapter {
     pub strength: String,
 }
 
+/// Model slots that a function had once, by its name: what was saved for one is left out and said, and no project stops rendering over it.
+const GONE_SLOTS: &[(&str, &str)] = &[("edit", "head_swap")];
+
 /// The choices for one function: its own slots and those of the calls it makes.
 pub struct Choices<'a> {
     /// How refusals name it (`org/pkg/fn`).
@@ -91,6 +94,10 @@ impl<'a> Choices<'a> {
             let Value::Object(entry) = entry else {
                 return Err(malformed());
             };
+            if GONE_SLOTS.contains(&(self.callable, slot.as_str())) && self.own(&slot).is_none() {
+                self.dropped.push(format!("models.{slot}"));
+                continue;
+            }
             if let Some(reference) = entry.get("ref").and_then(Value::as_str) {
                 for path in self.slots(&slot)? {
                     if let Some((key, was)) = named.get(&path).filter(|(_, was)| was != reference) {
@@ -481,6 +488,12 @@ mod tests {
         assert_eq!(wired(&[("vfx_edit", "author/third@1.0")]), ("author/third".into(), Some(String::new())), "its card's");
         assert_eq!(wired(&[("lora", "0.7"), ("vfx_edit", "author/third@1.0")]), ("author/third".into(), Some(String::new())));
         assert_eq!(wired(&[("source", "author/any@1.0")]), ("author/any".into(), None), "any checkpoint");
+        // What was saved for a slot that's gone goes unused, and is said; asked for now, it's refused.
+        let mut choices = Choices::new("", "edit", &own, vec![]);
+        let saved = serde_json::json!({"models": {"head_swap": {"ref": "author/head@1.0"}, "vfx_edit": {"ref": "author/vfx@2.0"}}});
+        choices.take(&mut saved.as_object().unwrap().clone()).unwrap();
+        assert_eq!((choices.dropped.clone(), choices.into_choices().len()), (vec!["models.head_swap".to_owned()], 1));
+        assert_eq!(Choices::new("", "edit", &own, vec![]).choose("head_swap", "author/head@1.0".into()).unwrap_err().code, "model_slot_unknown");
         let mut choices = Choices::new("", "edit", &own, vec![]);
         choices.lora(Some("vfx_edit"), "author/other@2.0", "0.7", "vfx_edit=author/other@2.0,0.7").unwrap();
         assert!(!choices.replaced.concat().contains("strength"), "{:?}", choices.replaced);

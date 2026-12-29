@@ -1572,7 +1572,7 @@ mod tests {
     fn promote_native_parent_merges_gpu_children_when_parent_declares_optional_slots_and_cycles() {
         use crate::published::promote_native_parent_entrypoint_models;
 
-        // 1. Real embedded `_/minimax-h3` builtin: `edit` is `accelerator: false` with 5 parent
+        // 1. Real embedded `_/minimax-h3` builtin: `edit` is `accelerator: false` with 4 parent
         //    LoRA `weights: true` slots and `calls: [fl2va_segment(needs="false"), ref2va_segment(needs="true")]`.
         let h3_builtin =
             api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
@@ -1583,7 +1583,6 @@ mod tests {
         let edit_models = api::interface::models(h3_edit);
         for parent_slot in [
             "character_swap",
-            "head_swap",
             "style_transfer",
             "vfx_edit",
             "motion_transfer",

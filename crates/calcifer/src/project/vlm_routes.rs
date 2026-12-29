@@ -682,12 +682,12 @@ pub(super) async fn enhance_asset(
         let effective_mode =
             crate::enhance::effective_enhancer_mode(&mode, &package, Some(&iface), &entrypoint);
         let fields = doc.inputs_of(i);
-        let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
+        let explicit_fields = ::api::param_inference::set_in_box(callable, &fields);
 
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
             && existing.rewriter.as_deref() == Some(effective_mode.as_str())
-            && ::api::param_inference::still_fits(callable, existing.inferred_params.keys(), &explicit_fields)
+            && ::api::param_inference::still_fits(callable, &existing.inferred_params, &fields)
         {
             let mut reply = json!({
                 "status": "cached",
