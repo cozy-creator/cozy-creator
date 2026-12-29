@@ -387,9 +387,49 @@
   height: 15px;
   flex: none;
 }
+.focus-warning-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.focus-warning-tooltip {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 220px;
+  max-width: min(440px, 70vw);
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--ood) 55%, var(--line));
+  border-radius: var(--round);
+  background: var(--float);
+  color: var(--ink);
+  font: 500 13px / 1.4 var(--sans);
+  text-shadow: none;
+  box-shadow: 0 8px 24px var(--shadow);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 120ms ease, visibility 120ms ease;
+}
+.focus-warning-tooltip p {
+  margin: 0;
+}
+.focus-warning-tooltip p + p {
+  margin-top: 4px;
+}
+.focus-warning-wrap:hover .focus-warning-tooltip,
+.focus-warning-wrap:focus-within .focus-warning-tooltip {
+  opacity: 1;
+  visibility: visible;
+}
 body:has(.focus-viewport) .tools,
 body:has(.focus-viewport) .zoom {
   display: none;
+}
+/* Once Focus has settled, never let the Pixi canvas cards shine through behind it (including after external deletes). */
+body:has(.focus-viewport:not([data-entering])) .canvas-root {
+  visibility: hidden;
 }
 .focus-viewport .focus-card > .here-side {
   grid-column: 2;
@@ -635,6 +675,10 @@ button.focus-ref-card:focus-visible {
 }
 .focus-ref-badge.state.unused {
   background: color-mix(in srgb, var(--ood) 18%, var(--well));
+  color: var(--ood);
+}
+.focus-ref-badge.state.skipped {
+  background: color-mix(in srgb, var(--ood) 14%, var(--well));
   color: var(--ood);
 }
 .focus-card .here-all .slide,

@@ -149,6 +149,8 @@ impl Take<'_> {
         if let Some(tool) = &version.tool { take.insert("tool".to_owned(), json!(tool)); }
         if let Some(routed) = &version.routed { take.insert("routed".to_owned(), json!(routed)); }
         if !version.inferred_params.is_empty() { take.insert("inferred_params".to_owned(), json!(version.inferred_params)); }
+        if !version.selected_references.is_empty() { take.insert("selected_references".to_owned(), json!(version.selected_references)); }
+        if !version.omitted_references.is_empty() { take.insert("omitted_references".to_owned(), json!(version.omitted_references)); }
         if let Some(seed) = version.seed { take.insert("seed".to_owned(), json!(seed)); }
         if let Some(seams) = version.seams.as_deref().filter(|seams| !seams.is_empty()) { take.insert("seams".to_owned(), json!(seams)); }
         if let Some(shot) = version.shot.as_ref().filter(|_| full) { take.insert("shot".to_owned(), json!(shot)); }
@@ -157,7 +159,11 @@ impl Take<'_> {
         if let Some(failure) = &version.failure {
             take.insert("error".to_owned(), json!(failure));
             if full {
-                take.insert("fields".to_owned(), json!(version.fields));
+                let fields = version.fields.clone().map(|mut f| {
+                    super::video_timeline::upgrade_fields_map(&mut f);
+                    f
+                });
+                take.insert("fields".to_owned(), json!(fields));
                 if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
                 if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
             }
@@ -181,7 +187,11 @@ impl Take<'_> {
         }
         if full {
             // A stored authoring snapshot is different from a resolved executor request.
-            take.insert("fields".to_owned(), json!(version.fields));
+            let fields = version.fields.clone().map(|mut f| {
+                super::video_timeline::upgrade_fields_map(&mut f);
+                f
+            });
+            take.insert("fields".to_owned(), json!(fields));
             take.insert("outputs".to_owned(), json!(version.files));
             if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
             if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
@@ -251,7 +261,7 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
     if let Some(plan) = &view.video_timeline {
-        node.insert(VIDEO_TIMELINE.to_owned(), plan.clone());
+        node.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(plan));
     }
     if let Some(asset_type) = &view.asset_type {
         node.insert(ASSET_TYPE.to_owned(), json!(asset_type));

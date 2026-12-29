@@ -17,7 +17,7 @@ use api::names::shown;
 use api::{
     calcifer::{
         Adjustment, EtaBasis, Event, Heard, Machine, MachineState, NoteLevel, On, OutputItem, Progress, Run, RunQuote,
-        RunRequest, Stalled, Status, Submitted,
+        RunRequest, Stalled, Status, Submitted, project::NO_BUDGET,
     },
     error::{Error, Kind},
 };
@@ -47,7 +47,12 @@ pub(crate) async fn submit_request(ctx: &Context, ask: &mut RunRequest, key: &st
         Some(project) => crate::calcifer_client::path(&["v1", "projects", project, "runs", "submit"]),
         None => "/v1/runs".into(),
     };
-    let submitted: Submitted = calcifer.post(&route, &*ask, Some(key)).await?;
+    let submitted: Submitted = loop {
+        match calcifer.post(&route, &*ask, Some(key)).await {
+            Err(unset) if unset.code == NO_BUDGET && output::can_ask(ctx) => crate::settings::budget(&calcifer, unset).await?,
+            submitted => break submitted?,
+        }
+    };
     for note in &submitted.notes {
         match note.level {
             NoteLevel::Info => output::say(ctx, &note.message),
@@ -534,6 +539,21 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
         }
         record = record.field("routed", summary);
     }
+    if let Some(prompt) = run.request.as_ref().map(|r| &r.prompt)
+        && (!prompt.selected_references.is_empty() || !prompt.omitted_references.is_empty())
+    {
+        let used = if prompt.selected_references.is_empty() {
+            "none".to_owned()
+        } else {
+            prompt.selected_references.join(", ")
+        };
+        let summary = if prompt.omitted_references.is_empty() {
+            used
+        } else {
+            format!("{used} (skipped: {})", prompt.omitted_references.join(", "))
+        };
+        record = record.field("refs", summary);
+    }
     if let Some(gpu) = &run.gpu {
         record = record.field("gpu", gpu);
     }
@@ -838,6 +858,12 @@ impl View {
                     self.line(&format!("  {}  {}", item_name(item), checkpoint(reference)));
                 }
             }
+            // Surface concise enhancer reference-selection notes (e.g. `Refs: ... (skipped: ...)`).
+            Event::Log { level, text, .. } if level == "info" && text.contains("Refs:") => {
+                if self.warned.insert(text.clone()) {
+                    self.line(&format!("  {text}"));
+                }
+            }
             // A stage the run entered shows in its progress line as it goes.
             Event::Log { level, text, .. } if !matches!(level.as_str(), "info" | "debug" | "stage") => {
                 if self.warned.insert(text.clone()) {
@@ -1091,7 +1117,7 @@ impl View {
 
 /// `text` less how far its download is: off a terminal that's said as it begins, not at each step.
 fn begins(text: &str) -> &str {
-    let counted = text.find(", downloading ").and_then(|at| text[at..].find(": ").map(|end| at + end));
+    let counted = text.strip_prefix("downloading ").and_then(|_| text.find(": "));
     counted.map_or(text, |end| &text[..end])
 }
 
@@ -1185,9 +1211,9 @@ mod tests {
 
     #[test]
     fn a_wait_is_the_same_while_its_download_goes_on() {
-        let at = |bytes: &str| format!("waiting for its prompt to be rewritten, downloading qwen4: {bytes} of 40GB");
+        let at = |bytes: &str| format!("downloading qwen4 to rewrite your prompt: {bytes} of 40GB");
         assert_eq!(super::begins(&at("1GB")), super::begins(&at("12GB")));
-        assert_ne!(super::begins("waiting for its prompt to be rewritten"), super::begins(&at("1GB")));
+        assert_ne!(super::begins("waiting for Qwen4 to rewrite your prompt"), super::begins(&at("1GB")));
         assert_eq!(super::begins("queued: 2nd in line"), "queued: 2nd in line");
     }
 

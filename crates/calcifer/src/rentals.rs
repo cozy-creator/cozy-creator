@@ -45,6 +45,8 @@ pub(crate) struct Hubs {
     listing_now: std::sync::atomic::AtomicBool,
     /// This computer's account at each Hub and where machines read it, for runs' access.
     pub(crate) facts: Mutex<HashMap<config::Origin, crate::access::Facts>>,
+    /// What the Hubs last said of each model.
+    pub(crate) model_tags: crate::hub::ModelTags,
 }
 
 /// A boot its Hub keeps no history for: about this long from its attempt's start to serving (cl-915).
@@ -86,6 +88,7 @@ impl Hubs {
             listings: Mutex::default(),
             listing_now: std::sync::atomic::AtomicBool::new(false),
             facts: Mutex::default(),
+            model_tags: crate::hub::ModelTags::load(&home.cache_dir()),
         }
     }
 

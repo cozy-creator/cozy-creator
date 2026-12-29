@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use super::{Doc, binder, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
-    enhance::{EnhanceOutcome, Place, PromptFor, compile_project_prompt},
+    enhance::{EnhanceOutcome, Place, PromptFor, compile_project_bundle},
     router::RouteMention,
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
@@ -482,6 +482,7 @@ pub(super) async fn caption_asset(
         stop: Vec::new(),
         priority: ::api::machine::Priority::Interactive,
         allow_rent: true,
+        downloads: Default::default(),
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
 
@@ -536,6 +537,30 @@ struct EnhanceAssetRequest {
     /// The machines it may use. None named: Calcifer picks.
     #[serde(default)]
     on: Vec<::api::calcifer::On>,
+    /// Optional semantic reference IDs explicitly pinned via UI "Include" (`locked_include: true`, `cl-1851`).
+    /// - `None` (omitted): preserve existing saved pins on this box/model.
+    /// - `Some(ids)` (including `Some([])`): replace saved pins with `ids`, enabling toggle-off / unpinning.
+    #[serde(default)]
+    pinned_references: Option<Vec<String>>,
+}
+
+fn resolve_effective_pinned_references(
+    existing: &[String],
+    requested: Option<&[String]>,
+) -> Vec<String> {
+    let Some(requested) = requested else {
+        return existing.to_vec();
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in requested {
+        let trimmed = raw.trim();
+        let key = trimmed.to_ascii_lowercase();
+        if !trimmed.is_empty() && seen.insert(key) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 pub(super) fn resolve_tool_interface(
@@ -688,7 +713,19 @@ pub(super) async fn enhance_asset(
         let fields = doc.inputs_of(i);
         let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
 
+        let existing_pinned: Vec<String> = asset
+            .enhanced
+            .get(&model_key)
+            .map(|ep| ep.pinned_references.clone())
+            .unwrap_or_default();
+        let effective_pinned = resolve_effective_pinned_references(
+            &existing_pinned,
+            asked.pinned_references.as_deref(),
+        );
+        let pins_changed = effective_pinned != existing_pinned;
+
         if !asked.force
+            && !pins_changed
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
             && existing.rewriter.as_deref() == Some(effective_mode.as_str())
             && ::api::param_inference::still_fits(callable, existing.inferred_params.keys(), &explicit_fields)
@@ -704,6 +741,15 @@ pub(super) async fn enhance_asset(
             });
             if !existing.inferred_params.is_empty() {
                 reply["inferred_params"] = json!(existing.inferred_params);
+            }
+            if !existing.selected_references.is_empty() {
+                reply["selected_references"] = json!(existing.selected_references);
+            }
+            if !existing.omitted_references.is_empty() {
+                reply["omitted_references"] = json!(existing.omitted_references);
+            }
+            if !existing.pinned_references.is_empty() {
+                reply["pinned_references"] = json!(existing.pinned_references);
             }
             return Ok(Json(reply));
         }
@@ -731,7 +777,9 @@ pub(super) async fn enhance_asset(
             inline: &[],
             enhanced: None,
         };
-        let Some(canonical) = compile_project_prompt(&call).map_err(Refusal)? else {
+        let Some((bundle, canonical)) =
+            compile_project_bundle(&call, &effective_pinned).map_err(Refusal)?
+        else {
             return Ok(Json(json!({ "status": "skipped", "note": "Write a prompt first." })));
         };
 
@@ -745,7 +793,10 @@ pub(super) async fn enhance_asset(
             iface,
             model_key,
             current_basis,
+            bundle,
             canonical,
+            effective_pinned,
+            pins_changed,
             made,
             fields,
             explicit_fields,
@@ -760,7 +811,10 @@ pub(super) async fn enhance_asset(
         iface,
         model_key,
         current_basis,
+        bundle,
         canonical,
+        effective_pinned,
+        pins_changed,
         made,
         fields,
         explicit_fields,
@@ -782,6 +836,8 @@ pub(super) async fn enhance_asset(
         interface: Some(&iface),
         made: &made,
         canonical: &canonical,
+        bundle: Some(&bundle),
+        pinned_references: &effective_pinned,
         explicit_inputs: &fields,
         explicit_fields: Some(&explicit_fields),
         mode,
@@ -888,7 +944,7 @@ pub(super) async fn enhance_asset(
             _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
                 return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
             }
-            outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, false, false)) => {
+            outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, pins_changed, false)) => {
                 outcome.map_err(Refusal)?
             }
         };
@@ -922,7 +978,7 @@ pub(super) async fn enhance_asset(
             }),
             ..Default::default()
         };
-        let outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, asked.force, false))
+        let outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, asked.force || pins_changed, false))
             .await
             .map_err(Refusal)?;
         (outcome, None)
@@ -966,6 +1022,15 @@ pub(super) async fn enhance_asset(
             });
             if !res.params.is_empty() {
                 reply["inferred_params"] = json!(res.params);
+            }
+            if !res.selected_references.is_empty() {
+                reply["selected_references"] = json!(res.selected_references);
+            }
+            if !res.omitted_references.is_empty() {
+                reply["omitted_references"] = json!(res.omitted_references);
+            }
+            if !res.pinned_references.is_empty() {
+                reply["pinned_references"] = json!(res.pinned_references);
             }
             Ok(Json(reply))
         }
@@ -1071,7 +1136,7 @@ mod tests {
                 name: "Shot", tool: EDIT, package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[],
                 doc: &doc, own: Some(3), lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
             };
-            let sent = compile_project_prompt(&call).unwrap().unwrap();
+            let (_, sent) = compile_project_bundle(&call, &[]).unwrap().unwrap();
             let key = sent.cache_key(EDIT, &EnhancerMode::Qwen4, "same");
             (stand[3].basis.clone().unwrap(), key, serde_json::to_value(&sent).unwrap())
         };
@@ -1580,7 +1645,14 @@ mod tests {
             inline: &[],
             enhanced: None,
         };
-        let compiled = compile_project_prompt(&call).unwrap().unwrap();
+        let (bundle, compiled) = compile_project_bundle(&call, &[]).unwrap().unwrap();
+        assert_eq!(
+            bundle.human_prompt,
+            "<Edit:Photo> swap person-1 with <Ref1> and person-2 with <Ref2>"
+        );
+        assert_eq!(bundle.available_assets.len(), 3);
+        assert_eq!(bundle.available_assets[0].id, "Photo");
+        assert!(bundle.available_assets[0].locked_edit);
         assert_eq!(
             compiled.prompt,
             "<Picture 1> swap person-1 with <Picture 2> and person-2 with <Picture 3>"
@@ -1632,11 +1704,39 @@ mod tests {
             inline: &[],
             enhanced: None,
         };
-        let compiled_qwen = compile_project_prompt(&qwen_call).unwrap().unwrap();
+        let (bundle_qwen, compiled_qwen) = compile_project_bundle(&qwen_call, &[]).unwrap().unwrap();
+        assert_eq!(bundle_qwen.human_prompt, "Swap <Ref1> and <Ref2> into <Edit:Photo>");
+        assert_eq!(bundle_qwen.available_assets[0].id, "Photo");
+        assert!(bundle_qwen.available_assets[0].locked_edit);
         assert_eq!(compiled_qwen.prompt, "Swap <image2> and <image3> into <image1>");
         assert_eq!(compiled_qwen.media[0].slot, 1);
         assert_eq!(compiled_qwen.media[0].role, "edit");
         assert_eq!(compiled_qwen.media[0].label, "<image1>");
         assert_eq!(compiled_qwen.media[0].asset, photo_sha);
+    }
+
+    #[test]
+    fn resolve_effective_pinned_references_preserves_on_none_and_supports_unpin_toggle_off() {
+        let existing = vec!["ashlyn.face".to_owned(), "beach".to_owned()];
+        // Omitted (`None`, e.g. speculative enhance or Refresh) keeps existing pins untouched.
+        assert_eq!(
+            resolve_effective_pinned_references(&existing, None),
+            existing
+        );
+        // Explicit subset removes toggled-off pin.
+        assert_eq!(
+            resolve_effective_pinned_references(&existing, Some(&["beach".to_owned()])),
+            vec!["beach".to_owned()]
+        );
+        // Explicit empty array clears all pins (toggle-off on last pinned reference).
+        assert!(resolve_effective_pinned_references(&existing, Some(&[])).is_empty());
+        // Deduplicates case-insensitively and trims whitespace.
+        assert_eq!(
+            resolve_effective_pinned_references(
+                &[],
+                Some(&[" ashlyn.face ".to_owned(), "ASHLYN.FACE".to_owned(), "".to_owned()])
+            ),
+            vec!["ashlyn.face".to_owned()]
+        );
     }
 }

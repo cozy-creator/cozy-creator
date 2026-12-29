@@ -264,7 +264,7 @@ jobs:
             case "$BUILD_PROFILE" in
               release)
                 PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
-                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                scripts/ci/kernel-release.sh pins "$PINS_FILE" linux-x86_64
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 cargo build --locked --bin cozy-journeys
                 COZY_BIN="$PWD/target/release/cozy"
@@ -272,7 +272,7 @@ jobs:
                 ;;
               rc-dev)
                 PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
-                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                scripts/ci/kernel-release.sh pins "$PINS_FILE" linux-x86_64
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 cargo build --locked --bin cozy-journeys
                 COZY_BIN="$PWD/target/rc-dev/cozy"
@@ -398,13 +398,13 @@ jobs:
             case "$BUILD_PROFILE" in
               release)
                 PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
-                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                scripts/ci/kernel-release.sh pins "$PINS_FILE" linux-x86_64
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 COZY_BIN="$PWD/target/release/cozy"
                 ;;
               rc-dev)
                 PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
-                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                scripts/ci/kernel-release.sh pins "$PINS_FILE" linux-x86_64
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 COZY_BIN="$PWD/target/rc-dev/cozy"
                 ;;
@@ -581,7 +581,7 @@ jobs:
             pnpm --dir web/app install --frozen-lockfile
             pnpm --dir web/app build
             PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
-            scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+            scripts/ci/kernel-release.sh pins "$PINS_FILE" linux-x86_64
             case "$BUILD_PROFILE" in
               release)
                 COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64

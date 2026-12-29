@@ -793,6 +793,29 @@ pub fn waits_on(why: &str) -> &str {
     if on_a_run { "waiting for a run" } else { why }
 }
 
+/// How much of models may be downloaded to a person's own computer, as they agreed (cl-1762). One yes counts once: whatever is sent with the
+/// same `word` shares it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Allowed {
+    /// `u64::MAX`: any that their budget has room for.
+    pub bytes: u64,
+    /// Empty: the run has it alone.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub word: String,
+}
+
+impl Allowed {
+    /// Whatever their budget has room for.
+    pub fn any() -> Self {
+        Self { bytes: u64::MAX, word: String::new() }
+    }
+
+    fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// What a run runs and how: its kind, source, function, payload, inputs, models, Hub and GPUs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -808,6 +831,10 @@ pub struct RunSpec {
     pub inputs: Vec<InputFile>,
     pub models: Vec<ModelChoice>,
     pub attention_kernel: String,
+    /// On a person's own computer: what of models they agreed to download for it and what it calls. Where they have to be asked, a run that
+    /// would bring more ends with `download_unagreed` (cl-1762).
+    #[serde(skip_serializing_if = "Allowed::is_none")]
+    pub downloads: Allowed,
     /// Dev-only: the Runtime's attention capture spec (JSON); empty: none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attention_capture: String,
@@ -992,6 +1019,9 @@ pub struct ModelChoice {
     /// `prunaai/p-h3-image@0.2.1:prompt_upsampler` overriding a generic `model` slot).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// Where the slot's model is itself a LoRA: how strongly it's applied, as [`Adapter::strength`]. None for any other model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<String>,
 }
 
 /// An adapter (a LoRA) on one component of a slot's model, at `strength`: a Hub model or a provider source.
@@ -1030,6 +1060,13 @@ pub struct HubAccess {
     /// jwt-bearer grant). Empty for runs that read only public releases.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub capability: String,
+    /// What its sender calls this Hub, whatever address it's read at: what's kept of its models goes by that. Only to this computer's own
+    /// machine; empty: its origin.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// It carries no capability, and its sender sends one if a model isn't on the machine: the run waits for it, `needs_access`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub signs: bool,
 }
 
 impl std::fmt::Debug for HubAccess {
@@ -1416,7 +1453,7 @@ pub struct Reason {
     /// The exact commands to run next, when a refusal leaves one; at most two.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
-    /// With `machine_disk_full`, of a run that began nothing: the bytes its models still take there (cl-1762).
+    /// With `machine_disk_full`, of a run that began nothing, and with `download_unagreed`: the bytes its models still take there (cl-1762).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub needs_bytes: u64,
 }
@@ -2376,6 +2413,9 @@ pub struct Checkpoint {
     /// Its closure's bytes, and of them those held.
     pub bytes: u64,
     pub held_bytes: u64,
+    /// Of those held, the ones that may go for a download (`Disk::reclaimable_bytes` has them): no room for a call that reads this one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub going_bytes: u64,
     /// Of those not held, the ones its machine's NFS drive holds (cl-1282).
     #[serde(skip_serializing_if = "is_zero")]
     pub drive_bytes: u64,
@@ -2562,9 +2602,22 @@ pub struct Disk {
     /// executor has open (cl-1175); on a person's own computer, where no model goes for another unasked, only what nothing keeps
     /// (cl-1762). 0 from an older machine.
     pub reclaimable_bytes: u64,
+    /// The most its models may take in all, as the person whose computer it is set it (`machine.models_budget`); 0: not set. What it
+    /// allows is in `reserve_bytes`: what's still free once they take that much.
+    pub budget_bytes: u64,
 }
 
 impl Disk {
+    /// Its budget, where that's what keeps models out before the disk does.
+    pub fn tight_budget(&self) -> Option<u64> {
+        Some(self.budget_bytes).filter(|most| *most > 0 && self.reserve_bytes > crate::room::KEPT_FREE)
+    }
+
+    /// What a download leaves free here, whatever its budget allows.
+    pub fn leaves(&self) -> u64 {
+        if self.tight_budget().is_some() { crate::room::KEPT_FREE } else { self.reserve_bytes }
+    }
+
     /// The bytes a download may take here (cl-1175): free past the reserve, with what the store could free.
     pub fn room(&self) -> u64 {
         (self.free_bytes + self.reclaimable_bytes).saturating_sub(self.reserve_bytes)
@@ -2579,7 +2632,8 @@ impl Disk {
     /// of the disk. None: it has room, or doesn't say.
     pub fn short_of(&self, biggest: u64) -> Option<u64> {
         let needs = biggest.max(self.total_bytes / 10);
-        (self.total_bytes > 0 && self.room() < needs).then_some(needs)
+        let room = (self.free_bytes + self.reclaimable_bytes).saturating_sub(self.leaves());
+        (self.total_bytes > 0 && room < needs).then_some(needs)
     }
 }
 

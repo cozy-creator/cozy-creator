@@ -76,7 +76,6 @@ pub(crate) struct Api {
     /// What this computer last read of each package's releases.
     pub(crate) releases: crate::runs::target::Releases,
     /// Cached Hub model discovery tags kept across restarts (`kept-model-tags.json`).
-    pub(crate) model_tags: crate::hub::ModelTags,
     /// Memoized two-layer prompt enhancer service (`cl-1454`).
     pub(crate) enhancer: crate::enhance::EnhancerService,
     /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
@@ -157,7 +156,6 @@ impl Api {
         token: &str,
     ) -> Arc<Self> {
         let packages_dir = machines.hubs.home().packages();
-        let model_tags = crate::hub::ModelTags::load(&machines.hubs.home().cache_dir());
         let api = Arc::new(Self {
             browser_address: std::sync::OnceLock::new(),
             development_web: std::sync::OnceLock::new(),
@@ -165,7 +163,6 @@ impl Api {
             machines,
             projects: Default::default(),
             releases: Default::default(),
-            model_tags,
             enhancer: Default::default(),
             packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
             codes: Default::default(),
@@ -323,7 +320,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
         .route("/v1/sidecars/provision", post(provision_sidecars))
-        .route("/v1/settings", get(crate::reports::show).put(crate::reports::change).patch(crate::reports::patch))
+        .route("/v1/settings", get(crate::settings::show).patch(crate::settings::patch))
         .route("/v1/appearance", get(appearance).put(set_appearance))
         .route("/v1/activity", get(activity))
         .route("/v1/machines", get(machines::list).post(machines::create))

@@ -227,6 +227,7 @@ impl Endpoint {
                 return Ok(Resolved { release, lane: lane.unwrap_or(tree.lane), checkpoint: commit, header, reasons: vec![] });
             }
         };
+        check_hubs_name(name)?;
         let mut url = format!("{}?", repo_url(base, &format!("v1/models/{}/resolve", name.to_ascii_lowercase())));
         let mut query = |key: &str, value: &str| url.push_str(&format!("{key}={}&", query_escape(value)));
         release.into_iter().for_each(|r| query("release", r));
@@ -274,6 +275,7 @@ impl Endpoint {
                 return record.map_err(crate::store::Error::refusal);
             }
         };
+        check_hubs_name(name)?;
         let (url, body) = checkpoint_commit_request(base, name, commit);
         let payload = hex_digest(&body);
         let make = move || Ok(Payload::Bytes(body.clone()));
@@ -726,6 +728,9 @@ impl Endpoint {
 
     /// One grant of `want`, every page; None from a Hub without the route.
     async fn ask_grant(&self, base: &str, want: &Wanted) -> Result<Option<Granted>> {
+        if let Wanted::Model { name, .. } = want {
+            check_hubs_name(name)?;
+        }
         let (url, asked, mut body, mut pages) = (format!("{base}/v1/models/grants"), std::time::Instant::now(), grant::body(want, None), vec![]);
         loop {
             let bytes = Bytes::from(serde_json::to_vec(&body).expect("JSON"));
@@ -991,6 +996,15 @@ fn check_model_name(name: &str) -> Result<()> {
     match model_name(name) {
         true => Ok(()),
         false => refuse(Code::KEY_GRAMMAR, format!("{name:?} is not <org>/<name>")),
+    }
+}
+
+/// A name that a person gave on this computer (`local/…`) is in no other place, so none is asked about it.
+fn check_hubs_name(name: &str) -> Result<()> {
+    check_model_name(name)?;
+    match name.split_once('/').is_some_and(|(org, _)| org.eq_ignore_ascii_case("local")) {
+        true => refuse(Code::REF_NOT_FOUND, format!("{name} is only on the computer it was made on")),
+        false => Ok(()),
     }
 }
 

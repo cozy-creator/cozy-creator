@@ -115,7 +115,7 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
             let empty = Map::new();
             let prompt = PromptFor {
                 package: builtin.package, entrypoint: "edit", model_target: "minimax-h3/edit", callable, interface: Some(&interface),
-                made: &empty, canonical: &canonical, explicit_inputs: &empty, explicit_fields: None, mode: EnhancerMode::Qwen4,
+                made: &empty, canonical: &canonical, bundle: None, pinned_references: &[], explicit_inputs: &empty, explicit_fields: None, mode: EnhancerMode::Qwen4,
             };
             let place = Place { project: Some(id), on: vec![On::Machine("rental".into())], ..Place::default() };
             format!("{:?}", asking.enhancer.enhance(&asking, prompt, place, false, true).await)
@@ -210,7 +210,7 @@ fn a_rewriter_is_only_sent_what_it_declares() {
             let empty = Map::new();
             let prompt = PromptFor {
                 package: builtin.package, entrypoint: "generate", model_target: "minimax-h3/generate", callable, interface: Some(&interface),
-                made: &empty, canonical: &canonical, explicit_inputs: &empty, explicit_fields: None, mode: EnhancerMode::Custom("acme/own/rewrite".into()),
+                made: &empty, canonical: &canonical, bundle: None, pinned_references: &[], explicit_inputs: &empty, explicit_fields: None, mode: EnhancerMode::Custom("acme/own/rewrite".into()),
             };
             let place = Place { project: Some(id), on: vec![On::Machine("rental".into())], ..Place::default() };
             format!("{:?}", asking.enhancer.enhance(&asking, prompt, place, true, true).await)

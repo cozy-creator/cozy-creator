@@ -370,7 +370,9 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
         }
         Prepared::Run { mut submit, mut notes, offers, unwritten } => {
             submit.spec.priority = ask.priority;
-            submit.prompt = asked.clone().unwrap_or(submit.prompt);
+            if let Some(asked) = asked.clone() {
+                merge_asked_prompt(&mut submit, asked, &ask);
+            }
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= placed || as_new.is_some();
             if let Some(auto) = auto_note {
@@ -393,7 +395,9 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
                     }
                     let Prepared::Run { mut submit, unwritten, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
                     submit.spec.priority = ask.priority;
-                    submit.prompt = asked.unwrap_or(submit.prompt);
+                    if let Some(asked) = asked {
+                        merge_asked_prompt(&mut submit, asked, &ask);
+                    }
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused)?
                 }
@@ -979,14 +983,18 @@ pub(crate) fn asked(row: &crate::store::RunRow, prompt: &Prompt) -> Option<api::
     };
     // A run sent before the weight was named `strength` (xs-282) kept it as `scale`: what it was asked stays what it says.
     let models = row.spec.models.iter().map(|choice| {
-        let lora: Vec<_> = (choice.adapters.iter())
+        let mut lora: Vec<_> = (choice.adapters.iter())
             .map(|a| serde_json::json!({"ref": reference(&a.source, &a.model, &a.manifest, &a.release), "strength": a.retired_scale.as_deref().unwrap_or(&a.strength).parse::<f64>().unwrap_or(1.0)}))
             .collect();
         let mut chosen = serde_json::json!({});
+        // A LoRA slot's own model is asked for as its LoRA, or its strength would be lost.
+        if let Some(strength) = &choice.strength {
+            lora.push(serde_json::json!({"ref": reference(&choice.source, &choice.model, &choice.manifest, &choice.release), "strength": strength.parse::<f64>().unwrap_or(1.0)}));
+        }
         if !lora.is_empty() {
             chosen["lora"] = lora.into();
         }
-        if !choice.model.is_empty() || !choice.source.is_empty() {
+        if choice.strength.is_none() && (!choice.model.is_empty() || !choice.source.is_empty()) {
             chosen["ref"] = reference(&choice.source, &choice.model, &choice.manifest, &choice.release).into();
         }
         (choice.parameter.clone(), chosen)
@@ -1028,37 +1036,264 @@ pub(crate) struct Unwritten {
     pub(crate) rewriting: crate::enhance::Rewriting,
     /// The field of the run's payload the prompt is in.
     field: String,
+    /// Target package name for resolving the callable/prompt_spec on Stage 3 binding (`cl-1851`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    package: String,
+    /// Target entrypoint name (`cl-1851`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    entrypoint: String,
     /// User-explicit fields captured before derived seeds/normalization/defaults so inferred
     /// parameters can never override user-set values (`xs-291`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     explicit_fields: std::collections::BTreeSet<String>,
+    /// Normalized entrypoint manifest persisted for non-builtin (e.g. third-party `.wasm`)
+    /// packages so Stage 3 binding applies identically without `api::builtins::find` (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    callable_doc: Option<serde_json::Value>,
+}
+
+/// Output of applying an enhanced [`crate::enhance::EnhancedResult`] onto a queued run (`cl-1851`).
+pub(crate) struct AppliedPlan {
+    pub(crate) payload: v1::Json,
+    pub(crate) inputs: Option<Vec<v1::InputFile>>,
+    pub(crate) typed: std::collections::BTreeMap<String, String>,
+    pub(crate) applied_params: std::collections::BTreeMap<String, serde_json::Value>,
+    pub(crate) selected_references: Vec<String>,
+    pub(crate) omitted_references: Vec<String>,
+}
+
+/// Said where a rewrite came that its run can't take, as it has none of the references its tool needs.
+pub(crate) const UNFIT: &str = "The rewrite doesn't fit its run, so the prompt goes as you wrote it.";
+
+impl AppliedPlan {
+    /// What its run says of the rewrite `made`.
+    pub(crate) fn said(&self, made: &crate::enhance::EnhancedResult) -> String {
+        let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
+        if !self.applied_params.is_empty() {
+            let summary: Vec<String> = self.applied_params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            said = format!("{said} Inferred params: {}.", summary.join(", "));
+        }
+        if !self.selected_references.is_empty() || !self.omitted_references.is_empty() {
+            let used = if self.selected_references.is_empty() { "none".to_owned() } else { self.selected_references.join(", ") };
+            said = format!("{said} Refs: {used}");
+            if !self.omitted_references.is_empty() {
+                said = format!("{said} (skipped: {})", self.omitted_references.join(", "));
+            }
+            said.push('.');
+        }
+        said
+    }
+
+    /// Kept in `asked`, the run's record of its prompt: the payload it's sent with, and its files where they changed.
+    pub(crate) fn told_in(self, asked: &mut api::calcifer::AskedPrompt) -> (v1::Json, Option<Vec<v1::InputFile>>) {
+        asked.typed = self.typed;
+        asked.inferred_params = self.applied_params;
+        asked.selected_references = self.selected_references;
+        asked.omitted_references = self.omitted_references;
+        (self.payload, self.inputs)
+    }
 }
 
 impl Unwritten {
-    /// What `run` is sent with once its prompt is `words` and its inferred parameters are
-    /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
-    pub(crate) fn payload(
+    /// Applies `made` onto `run` through the Stage 3 deterministic binder when a semantic
+    /// `PromptBundle` is present (pruning omitted references, expanding semantic tags to native
+    /// model labels, filtering `spec.inputs`, and enforcing `xs-291` user-locked params).
+    pub(crate) fn apply_plan(
         &self,
         run: &crate::store::RunRow,
-        words: &str,
-        inferred_params: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> Option<(
-        v1::Json,
-        std::collections::BTreeMap<String, String>,
-        std::collections::BTreeMap<String, serde_json::Value>,
-    )> {
-        let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
+        made: &crate::enhance::EnhancedResult,
+    ) -> Option<AppliedPlan> {
+        self.apply_plan_spec(&run.spec, made)
+    }
+
+    fn apply_plan_spec(
+        &self,
+        spec: &v1::RunSpec,
+        made: &crate::enhance::EnhancedResult,
+    ) -> Option<AppliedPlan> {
+        let typed: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
-        if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words) {
+
+        if let Some(bundle) = self.rewriting.bundle.as_ref() {
+            let callable: ::api::interface::Callable = ::api::builtins::find(&self.package)
+                .and_then(|builtin| {
+                    builtin
+                        .interface()
+                        .callables
+                        .into_iter()
+                        .find(|c| c.name == self.entrypoint)
+                })
+                .or_else(|| {
+                    self.callable_doc
+                        .as_ref()
+                        .and_then(|raw| ::api::interface::normalized_function(raw).ok())
+                        .and_then(|norm| serde_json::from_value(norm.into_owned()).ok())
+                })
+                .unwrap_or_else(|| {
+                    serde_json::from_value(serde_json::json!({ "name": self.entrypoint }))
+                        .expect("minimal callable deserializes")
+                });
+            let prompt_spec = callable
+                .request
+                .fields
+                .iter()
+                .find(|f| f.name == self.field)
+                .and_then(|f| match f.ty.plain() {
+                    ::api::interface::Type::Prompt(spec) => Some(spec),
+                    _ => None,
+                });
+            let has_selection =
+                !made.selected_references.is_empty() || !made.omitted_references.is_empty();
+            let plan_refs = has_selection.then(|| {
+                made.selected_references
+                    .iter()
+                    .map(|id| ::api::invocation_plan::SelectedRef::new(id.clone()))
+                    .collect()
+            });
+            let form = match ::api::builtins::find(&self.package) {
+                Some(_) => crate::project::binder::prompt_form_for_package(&self.package),
+                None => match bundle.prompt_form {
+                    ::api::invocation_plan::PromptFormKind::Json => {
+                        ::api::invocation_plan::PromptForm::Json { keys: &[], with_media: &[] }
+                    }
+                    ::api::invocation_plan::PromptFormKind::H3Sections => {
+                        ::api::invocation_plan::PromptForm::H3Sections
+                    }
+                    ::api::invocation_plan::PromptFormKind::Words => {
+                        ::api::invocation_plan::PromptForm::Words
+                    }
+                },
+            };
+            let plan = ::api::invocation_plan::InvocationPlan {
+                references: plan_refs,
+                params: made.params.clone(),
+                prompt: ::api::invocation_plan::PromptBody::from_wire_str(&made.prompt, form),
+            };
+            let bound = ::needs::bind_invocation_plan(
+                bundle,
+                plan,
+                &callable,
+                prompt_spec,
+                &typed,
+                true,
+            );
+            // Never apply a rewrite that dropped below the tool's required reference minimum
+            // (e.g. `minimax-h3/edit` character_swap / head_swap / motion_transfer — explicit or
+            // inferred by Qwen-4 — or `orbit`).
+            let min_refs =
+                ::api::invocation_plan::effective_min_references(bundle, &bound.applied_params)
+                    .or_else(|| {
+                        ::api::invocation_plan::effective_min_references(bundle, &made.params)
+                    });
+            let inferred_requires_ref = bundle.edit_mode.is_none()
+                && bound
+                    .applied_params
+                    .get("edit")
+                    .or_else(|| made.params.get("edit"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| ::api::invocation_plan::edit_mode_requires_reference(Some(m)));
+            if let Some(min) = min_refs
+                && (bundle.selectable_asset_ids().len() >= min || inferred_requires_ref)
+                && bound.references.len() < min
+            {
+                return None;
+            }
+            if !crate::enhance::apply_enhanced_prompt_to_payload(
+                &self.field,
+                &mut sent,
+                &bound.prompt_text,
+            ) {
+                return None;
+            }
+            if let Some(serde_json::Value::Object(obj)) = sent.get_mut(&self.field)
+                && (obj.contains_key("references")
+                    || bundle.available_assets.iter().any(|a| a.is_selectable_reference()))
+            {
+                obj.insert(
+                    "references".into(),
+                    serde_json::Value::Array(bound.references.clone()),
+                );
+            }
+            let mut applied_params = std::collections::BTreeMap::new();
+            for (k, v) in bound.applied_params {
+                if !self.explicit_fields.contains(&k) {
+                    sent.insert(k.clone(), v.clone());
+                    applied_params.insert(k, v);
+                }
+            }
+            let ref_prefix = format!("{}.references.", self.field);
+            let existing_ref_digests: Vec<&str> = {
+                let mut existing: Vec<&v1::InputFile> = spec
+                    .inputs
+                    .iter()
+                    .filter(|i| i.field.starts_with(&ref_prefix))
+                    .collect();
+                existing.sort_by_key(|i| i.order);
+                existing.into_iter().map(|i| i.digest.as_str()).collect()
+            };
+            let next_ref_digests: Vec<&str> = bound
+                .references
+                .iter()
+                .filter_map(|r| r.get("file").and_then(serde_json::Value::as_str))
+                .collect();
+            let inputs = if !existing_ref_digests.is_empty()
+                && (!bound.omitted_ids.is_empty() || existing_ref_digests != next_ref_digests)
+            {
+                let by_digest: std::collections::HashMap<&str, &v1::InputFile> = spec
+                    .inputs
+                    .iter()
+                    .map(|i| (i.digest.as_str(), i))
+                    .collect();
+                let mut next_inputs: Vec<v1::InputFile> = spec
+                    .inputs
+                    .iter()
+                    .filter(|i| !i.field.starts_with(&ref_prefix))
+                    .cloned()
+                    .collect();
+                for (idx, r) in bound.references.iter().enumerate() {
+                    let Some(digest) = r.get("file").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(template) = by_digest.get(digest) {
+                        let mut item = (*template).clone();
+                        item.field = format!("{ref_prefix}{idx}.file");
+                        item.order = idx as u32;
+                        next_inputs.push(item);
+                    }
+                }
+                Some(next_inputs)
+            } else {
+                None
+            };
+            return Some(AppliedPlan {
+                payload: bind::json_object(&sent),
+                inputs,
+                typed: crate::enhance::typed_words(&typed, &sent),
+                applied_params,
+                selected_references: bound.selected_ids,
+                omitted_references: bound.omitted_ids,
+            });
+        }
+
+        if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, &made.prompt) {
             return None;
         }
-        let applied = crate::enhance::apply_inferred_params_to_payload(
+        let applied_params = crate::enhance::apply_inferred_params_to_payload(
+            None,
             &mut sent,
-            inferred_params,
+            &made.params,
             &self.rewriting.inferable_params,
             &self.explicit_fields,
         );
-        Some((bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent), applied))
+        Some(AppliedPlan {
+            payload: bind::json_object(&sent),
+            inputs: None,
+            typed: crate::enhance::typed_words(&typed, &sent),
+            applied_params,
+            selected_references: made.selected_references.clone(),
+            omitted_references: made.omitted_references.clone(),
+        })
     }
 
     /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have
@@ -1090,6 +1325,61 @@ impl Unwritten {
         })
         .await;
     }
+}
+
+/// Preserves the prior run's prompt metadata when retrying a direct run via `request_again`.
+/// Always keeps `asked.rewriter` intact unless `ask.no_enhance` explicitly opts out (matching
+/// pre-`cl-1844` `submit.prompt = asked` semantics even when `project/mod.rs` supplies a
+/// deferred `ask.rewriter = Some("qwen4")` for a run canceled before its rewrite).
+fn merge_asked_prompt(
+    submit: &mut SubmitRun,
+    asked: api::calcifer::AskedPrompt,
+    ask: &RunRequest,
+) {
+    if !asked.typed.is_empty() {
+        submit.prompt.typed = asked.typed;
+    }
+    if !ask.no_enhance {
+        submit.prompt.rewriter = asked.rewriter;
+    }
+    submit.prompt.inferred_params = asked.inferred_params;
+    submit.prompt.selected_references = asked.selected_references;
+    submit.prompt.omitted_references = asked.omitted_references;
+}
+
+/// The pictures that a rewriter reads of `remote`, files that lie on a machine: they are brought here, where `Unwritten::hold_pictures` finds them.
+async fn hold_remote_pictures(api: &Arc<Api>, project: Option<&str>, rewriting: &crate::enhance::Rewriting, remote: &[(String, crate::artifacts::ResolvedArtifact)]) -> Result<(), Error> {
+    let read = rewriting.input.get("images").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
+    for digest in read {
+        let Some((_, picture)) = remote.iter().find(|(_, picture)| picture.digest.to_string() == digest) else { continue };
+        let path = api.calcifer.fetch_remote_artifact(api, picture, project).await?;
+        let (api, project) = (api.clone(), project.map(str::to_owned));
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path).map_err(|e| Error::internal("remote_picture", e.to_string()))?;
+            match project.as_deref() {
+                Some(project) => files::hold_in(&api, project, &bytes),
+                None => files::hold(&bytes),
+            }
+        })
+        .await
+        .map_err(|e| Error::internal("remote_picture", e.to_string()))??;
+    }
+    Ok(())
+}
+
+/// Expands `explicit_fields` so any declared alias lock also locks its canonical field name when
+/// persisted into `Unwritten` without a live `Callable`.
+fn canonicalize_explicit_fields(
+    callable: &Callable,
+    explicit_fields: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    let mut locked = explicit_fields.clone();
+    for field in &callable.request.fields {
+        if ::api::param_inference::is_param_locked(callable, &field.name, explicit_fields) {
+            locked.insert(field.name.clone());
+        }
+    }
+    locked
 }
 
 enum Prepared {
@@ -1259,7 +1549,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             on: on.clone(),
         }
     };
-    let (mut submit, mut notes, remote_inputs, explicit_fields) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    let (mut submit, mut notes, remote_inputs, explicit_fields, raw_prompt_text) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
     if let (Some(_), Some(named)) = (&ended, ask.project.as_deref()) {
         api.projects.store(api, named).await?.machines_ended_said();
     }
@@ -1289,6 +1579,73 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         submit.goes = Some(Box::new(goes));
     }
     let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
+    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
+    // a warm set, a quantization or a plain call that names no rewriter.
+    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
+        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
+            true => Some(direct_enhancer_mode.to_string()),
+            false => ask.plain.then(|| "off".into()),
+        };
+    }
+    let bound_for_rewrite = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
+    let media_kinds: std::collections::HashMap<&str, &str> = submit
+        .spec
+        .inputs
+        .iter()
+        .filter_map(|inp| {
+            let kind = inp.media_type.split('/').next()?;
+            matches!(kind, "image" | "video" | "audio").then_some((inp.digest.as_str(), kind))
+        })
+        .collect();
+    let pending_rewrite = if purpose == For::Run
+        && ask.warm.is_none()
+        && !ask.recipes
+        && (!ask.plain || ask.rewriter.is_some())
+        && !interface.runs_recipes(callable)
+        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
+        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
+        && let Some(bound_payload) = bound_for_rewrite.as_ref()
+        && let Some((bundle, canonical)) = crate::enhance::compile_bound_bundle(
+            package,
+            callable,
+            bound_payload,
+            raw_prompt_text.as_deref(),
+            &explicit_fields,
+            &media_kinds,
+        )
+    {
+        let prompt = crate::enhance::PromptFor {
+            package,
+            entrypoint: &callable.name,
+            model_target: &named,
+            callable,
+            interface: Some(interface),
+            made: &direct_run_made_models(&submit.spec.models),
+            canonical: &canonical,
+            bundle: Some(&bundle),
+            pinned_references: &[],
+            explicit_inputs: bound_payload,
+            explicit_fields: Some(&explicit_fields),
+            mode: direct_enhancer_mode,
+        };
+        prompt.rewriting().map(|rewriting| Unwritten {
+            rewriting,
+            field: field.to_owned(),
+            package: package.to_owned(),
+            entrypoint: callable.name.clone(),
+            explicit_fields: canonicalize_explicit_fields(callable, &explicit_fields),
+            callable_doc: ::api::builtins::find(package)
+                .is_none()
+                .then(|| {
+                    ::api::interface::entrypoint(card_doc, &callable.name)
+                        .and_then(|entry| ::api::interface::normalized_function(entry).ok())
+                        .map(|norm| norm.into_owned())
+                })
+                .flatten(),
+        })
+    } else {
+        None
+    };
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
@@ -1406,49 +1763,32 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     submit.on = on.clone();
     api::calcifer::local_usable(&submit.on.to_string())?;
     if purpose == For::Run && !remote_inputs.is_empty() {
+        // What divides a shot into segments gets words alone.
+        if let Some(pending) = pending_rewrite.as_ref().filter(|_| submit.goes.is_none()) {
+            hold_remote_pictures(api, submit.project.as_deref(), &pending.rewriting, &remote_inputs).await?;
+        }
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
     }
-    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
-    // a warm set, a quantization or a plain call that names no rewriter.
-    let bound = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
     let mut unwritten = None;
-    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
-        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
-            true => Some(direct_enhancer_mode.to_string()),
-            false => ask.plain.then(|| "off".into()),
-        };
-    }
-    if purpose == For::Run
-        && ask.warm.is_none()
-        && !ask.recipes
-        && (!ask.plain || ask.rewriter.is_some())
-        && !interface.runs_recipes(callable)
-        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
-        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
-        && let Some(bound_payload) = bound.as_ref()
-        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload)
-    {
-        let prompt = crate::enhance::PromptFor {
-            package,
-            entrypoint: &callable.name,
-            model_target: &named,
-            callable,
-            interface: Some(interface),
-            made: &direct_run_made_models(&submit.spec.models),
-            canonical: &canonical,
-            explicit_inputs: bound_payload,
-            explicit_fields: Some(&explicit_fields),
-            mode: direct_enhancer_mode,
-        };
-        if let Some(rewriting) = prompt.rewriting() {
-            match submit.goes.as_mut() {
-                Some(goes) => goes.divide = true,
-                None => {
-                    notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-                    unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
-                }
+    if let Some(pending) = pending_rewrite {
+        match submit.goes.as_mut() {
+            Some(goes) => goes.divide = true,
+            None => {
+                notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", pending.rewriting.label) });
+                unwritten = Some(pending);
             }
         }
+    }
+    // A person is asked here how much Cozy's models may take of their own computer, before anything is sent (cl-1762). Its machine refuses what
+    // this counts too little of (`RunSpec::downloads`). Within a budget a run goes on, and says what comes; what Calcifer asks for by itself has
+    // its render's word. One that goes to another machine has none, should it come here later.
+    if key.starts_with(crate::vlm::OWN_KEY) {
+        submit.spec.downloads.clone_from(&ask.downloads);
+    } else if ask.warm.is_some() {
+        submit.spec.downloads = v1::Allowed::any();
+    } else if purpose == For::Run && submit.on.is_local() {
+        notes.extend(told_first(api, &hub, &submit, &resolved, &callable.name, unwritten.as_ref().map(|unwritten| &unwritten.rewriting)).await?);
+        submit.spec.downloads = if api.machines.models_budget().is_some() { v1::Allowed::any() } else { Default::default() };
     }
     if let Some(goes) = &submit.goes {
         let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
@@ -1501,6 +1841,18 @@ pub(crate) fn resolve_direct_run_enhancer_mode(
         });
     }
     Ok(global)
+}
+
+/// What `submit` of `function` downloads to this computer, with what rewrites its prompt, where its person is told of it (cl-1762); an error
+/// while nobody has said how much Cozy's models may take here.
+async fn told_first(api: &Arc<Api>, hub: &str, submit: &SubmitRun, resolved: &Resolved, function: &str, rewriting: Option<&crate::enhance::Rewriting>) -> Result<Option<Note>, Error> {
+    if !matches!(resolved, Resolved::Release { .. }) {
+        return Ok(None);
+    }
+    let request: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
+    let dir = submit.out.as_deref().unwrap_or(Path::new("."));
+    let said = Box::pin(crate::project::downloads_here(api, hub, dir, &resolved.package(), function, request.as_ref(), &submit.spec.models, rewriting)).await?;
+    Ok(said.map(|message| Note { level: NoteLevel::Info, message }))
 }
 
 /// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
@@ -1609,7 +1961,7 @@ async fn call(
     ask: &RunRequest,
     key: &str,
     hub: &str,
-) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>, std::collections::BTreeSet<String>), Error> {
+) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>, std::collections::BTreeSet<String>, Option<String>), Error> {
     if let Some(gpus) = ask.gpus {
         api::calcifer::gpu_count(&gpus.to_string()).map_err(|why| Error::new(Kind::Usage, "gpus_invalid", why))?;
         validate_provisioning_gpus(&code.on, Some(gpus), ask.warm.is_some())?;
@@ -1701,8 +2053,11 @@ async fn call(
         .as_ref()
         .map(|b| b.explicit_fields.clone())
         .unwrap_or_default();
+    let raw_prompt_text = bound
+        .as_ref()
+        .and_then(|b| b.raw_prompt_text.clone());
     submission.inputs.extend(code.files.iter().cloned());
-    Ok((submission, notes, remote_inputs, explicit_fields))
+    Ok((submission, notes, remote_inputs, explicit_fields, raw_prompt_text))
 }
 
 /// Resolves remote artifact inputs after placement picks `submit.on`:
@@ -1878,6 +2233,7 @@ pub(crate) async fn prefetch_upcoming(
                     source: Some(v1::Source::Release(v1::Release::of(&package, &card.release, card.digest().unwrap_or_default()))),
                     entrypoint,
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -1901,6 +2257,7 @@ pub(crate) async fn prefetch_upcoming(
                         ..Default::default()
                     }],
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -2411,7 +2768,7 @@ pub(crate) mod tests {
     }
 
     /// The rental `name` is up: it takes each run it's sent, and ends none.
-    fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
+    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
         up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new);
     }
 
@@ -2537,13 +2894,22 @@ pub(crate) mod tests {
                 let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
-                assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
+                assert_eq!(waits(&run, "waiting for Qwen4 to rewrite your prompt").await["status"], "queued");
                 // What its rewriter downloads is said there, and no longer once it's here; another run's download isn't.
                 let download = |runs: &str, done: u64| ::api::machine::Operation { id: format!("download {runs}"), kind: "download".into(), subject: "openuncensored/qwen4".into(),
                     bytes_done: done, bytes_total: 40_000_000_000, runs: vec![runs.to_owned()], ..Default::default() };
                 let both = [download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)];
-                hears(&run, Some(&both), "waiting for its prompt to be rewritten, downloading qwen4: 12GB of 40GB").await;
-                hears(&run, Some(&both[1..]), "waiting for its prompt to be rewritten").await;
+                hears(&run, Some(&both), "downloading qwen4 to rewrite your prompt: 12GB of 40GB").await;
+                hears(&run, Some(&both[1..]), "waiting for Qwen4 to rewrite your prompt").await;
+                // Then where the rewriter's own run is, as it says so itself. `--json` has each as an event.
+                let mut heard = api.calcifer.subscribe();
+                let stages = [("loading qwen4 (23.3GB) on GPU 0", "loading Qwen4 to rewrite your prompt"), ("answering", "Qwen4 is rewriting your prompt")];
+                for (stage, said) in stages {
+                    api.calcifer.progress(&rewrite.id, api::calcifer::Progress { stage: stage.into(), ..Default::default() });
+                    waits(&run, said).await;
+                }
+                let events = std::iter::from_fn(|| heard.try_recv().ok()).filter(|(id, _)| id.as_str() == run).map(|(_, event)| serde_json::to_value(event).unwrap());
+                assert_eq!(events.filter(|event| event["type"] == "run.waiting").map(|event| event["reason"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), stages.map(|(_, said)| said));
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
@@ -2596,7 +2962,7 @@ pub(crate) mod tests {
                 root = rewrite.project_root;
             }
             let says = || renders.iter().map(|id| crate::lock(&api.calcifer.live)[id].waiting.clone().unwrap_or_default()).collect::<Vec<_>>();
-            let own = ["one: 2GB of 10GB", "two: 4GB of 20GB"].map(|which| format!("waiting for its prompt to be rewritten, downloading {which}"));
+            let own = [("one", "2GB of 10GB"), ("two", "4GB of 20GB")].map(|(model, bytes)| format!("downloading {model} to rewrite your prompt: {bytes}"));
             for _ in 0..500 {
                 api.calcifer.observe_downloads("rental", &downloads);
                 if says() == own { break; }
@@ -2748,7 +3114,7 @@ pub(crate) mod tests {
                         let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
                         let question = crate::vlm::ChatRequest {
                             system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
-                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, cancel: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, downloads: Default::default(), cancel: None,
                         };
                         return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
                     }
@@ -2887,13 +3253,15 @@ pub(crate) mod tests {
             let (by_box, by_run) = (json!(WORDS), with_pictures(WORDS, ["Mara", "Stage"], None));
             for (tool, words) in [
                 ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("ideogram-4-6/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("minimax-h3/generate", "<Mara> takes the seat of the woman in <Stage>. Nobody but <Mara> wears a hat."),
                 ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
                 ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
                 ("p-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
             ] {
                 let rewriter = sent(tool, &by_box, false).await;
                 assert_eq!(sent(tool, &by_run, false).await, rewriter, "{tool}, its rewriter");
-                assert_eq!(rewriter["prompt"], words);
+                assert_eq!(rewriter["prompt"], WORDS);
                 let model = read(&sent(tool, &by_box, true).await);
                 assert_eq!(read(&sent(tool, &by_run, true).await), model, "{tool}, itself");
                 assert_eq!(model.0, words);
@@ -3468,6 +3836,216 @@ pub(crate) mod tests {
             let inside = traces(&view, &dir, &texts);
             assert!(["a still", "film 2"].iter().all(|text| inside.iter().any(|(found, _)| found == text)), "the search finds nothing: {inside:?}");
             shot.api.down().await.unwrap();
+        });
+    }
+
+    /// What a box shows of a model comes from its card as it was read once. The Hub is asked for one that wasn't, and never for what Cozy's own
+    /// tools read by default.
+    #[test]
+    fn a_box_and_the_tools_ask_nothing_that_is_known_here() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (hears, is_gone) = (heard.clone(), gone.clone());
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let path = request.uri().path().to_owned();
+                hears.lock().unwrap().push(path.clone());
+                match path.as_str() {
+                    _ if is_gone.load(std::sync::atomic::Ordering::SeqCst) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "/v1/models/acme/lora" => axum::Json(serde_json::json!({"model": {"org": "acme", "name": "lora", "created_at": "2026-12-01T00:00:00Z", "kind": "lora",
+                        "family": "flux-3-klein", "triggers": ["ohwx"], "strength": 0.8, "tags": ["style"]}, "releases": [], "checkpoints": []})).into_response(),
+                    "/v1/models" => axum::Json(serde_json::json!({"models": [{"org": "black-forest-labs", "name": "flux-3-klein", "kind": "base", "family": "flux-3-klein",
+                        "expert": {"summary": "All-round"}}], "search": {"total": 1}})).into_response(),
+                    _ => (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}}))).into_response(),
+                }
+            });
+            use axum::response::IntoResponse as _;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = calcifer_in(dir.path(), api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap());
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().route("/v1/tools", axum::routing::get(crate::toolbox::list)).with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let get = async |path: &str| reqwest::get(format!("{base}/{path}")).await.unwrap().json::<serde_json::Value>().await.unwrap();
+
+            let tools = get("tools").await;
+            let slots = tools["tools"].as_array().unwrap().iter().flat_map(|tool| tool["models"].as_array().into_iter().flatten().chain(tool.get("model")));
+            let unknown: Vec<_> = slots.filter(|slot| slot["default"].is_string() && slot["kind"].is_null()).map(|slot| slot["default"].clone()).collect();
+            assert!(unknown.is_empty(), "add these to `OURS`: {unknown:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
+
+            for _ in 0..3 {
+                let card = get("models/acme/lora?kept=true").await;
+                assert_eq!((&card["triggers"], &card["strength"], &card["family"]), (&serde_json::json!(["ohwx"]), &0.8.into(), &"flux-3-klein".into()), "{card}");
+            }
+            // One of a person's own has no card, and the page is told so without an error.
+            assert_eq!(get("models/local/hers?kept=true").await["model"], "local/hers");
+            assert_eq!(*heard.lock().unwrap(), ["/v1/models/acme/lora"]);
+
+            // That one card isn't all that Auto chooses by: it reads the catalog beside its first choice, and never again.
+            let reads = || heard.lock().unwrap().iter().filter(|path| *path == "/v1/models").count();
+            for _ in 0..3 {
+                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
+                crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                assert_eq!(reads(), 1);
+            }
+
+            // With the Hub gone, the lists show what was seen of it, and say so.
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let all = get("models?q=klein&family=flux-3-klein").await;
+            assert_eq!((&all["kept"], &all["total"], &all["models"][0]["model"]), (&true.into(), &1.into(), &"black-forest-labs/flux-3-klein".into()), "{all}");
+            let loras = get("models?role=lora&tag=style").await;
+            assert_eq!((&loras["total"], &loras["models"][0]["triggers"]), (&1.into(), &serde_json::json!(["ohwx"])), "{loras}");
+            let card = get("models/acme/lora").await;
+            assert_eq!((&card["kept"], &card["strength"], &card["releases"]), (&true.into(), &0.8.into(), &serde_json::json!([])), "{card}");
+            // By this the picker knows that it goes with its box's model.
+            assert_eq!((&card["kind"], &card["family"]), (&"lora".into(), &"flux-3-klein".into()), "{card}");
+            for unseen in ["models/acme/unseen", "models/acme/lora?release=1.0.0"] {
+                assert!(get(unseen).await["error"].is_object(), "{unseen}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Auto's choice comes before its render, and doesn't wait for a Hub that takes the question and says nothing: by what an earlier version kept
+    /// of its models it goes on at once, and with nothing kept only the first one waits.
+    #[test]
+    fn auto_waits_for_no_silent_hub() {
+        use ::api::machine as v1;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// A question the Hub has open, until who asked gives up.
+        struct Open(std::sync::Arc<AtomicUsize>);
+        impl Drop for Open {
+            fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
+        }
+        deep(async {
+            for kept in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (open, most) = <(std::sync::Arc<AtomicUsize>, std::sync::Arc<AtomicUsize>)>::default();
+                let asked = most.clone();
+                let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                    let _open = (request.uri().path() == "/v1/models").then(|| {
+                        most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                        Open(open.clone())
+                    });
+                    std::future::pending::<()>().await;
+                });
+                let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+                tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+                if kept {
+                    let cache = platform::paths::Home::under(&dir.path().join("home")).cache_dir();
+                    std::fs::create_dir_all(&cache).unwrap();
+                    let klein = serde_json::json!({(format!("{origin} black-forest-labs/flux-3-klein")): {"model": "black-forest-labs/flux-3-klein", "role": "model", "family": "flux-3-klein"}});
+                    std::fs::write(cache.join("kept-model-catalog.json"), klein.to_string()).unwrap();
+                }
+                let (api, _, id) = film_of(calcifer_in(dir.path(), origin.clone()), dir.path()).await;
+                assert_eq!(api.machines.hubs.model_tags.entries_for_hub(origin.as_str()).len(), usize::from(kept));
+                // This computer, the only machine, with a card and Qwen4.
+                api.machines.local_up().await.unwrap();
+                while api.machines.live_frame("local").is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let (qwen4, release) = crate::vlm::default_qwen4_checkpoint().split_once('@').unwrap();
+                let held = v1::Checkpoint { tree: format!("sha256:{}", "a".repeat(64)), manifest: format!("sha256:{}", "b".repeat(64)), role: "model".into(), release: release.into(),
+                    bytes: 20 << 30, held_bytes: 20 << 30, complete: Some(true), ..Default::default() };
+                api.machines.stream_test_frame("local", v1::StatusFrame {
+                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), ..Default::default() },
+                    gpus: vec![v1::Gpu { name: "NVIDIA GeForce RTX 5090".into(), memory_bytes: 32 << 30, ..Default::default() }],
+                    serving_gpus: 1, queue: Some(vec![]), files_memory_bytes: Some(64 << 30), swap: Some(v1::Swap::Off),
+                    models: vec![v1::Model { model: qwen4.into(), checkpoints: vec![held], ..Default::default() }],
+                    ..Default::default()
+                });
+                let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+                for n in 1..=3 {
+                    let ask = serde_json::from_value::<RunRequest>(serde_json::json!({"target": "auto", "project": id, "terms": ["prompt=a cat"]})).unwrap();
+                    let (key, began) = (format!("auto-{n}"), std::time::Instant::now());
+                    super::request(&api, &key, ask).await.unwrap();
+                    assert!(store.recorded(&super::auto_route_run_key(&key)).unwrap().is_some(), "its routing wasn't sent");
+                    let waited = began.elapsed() > std::time::Duration::from_secs(4);
+                    assert_eq!(waited, !kept && n == 1, "kept {kept}, choice {n}: {:?}", began.elapsed());
+                }
+                assert_eq!(asked.load(SeqCst), 1, "its catalog is read once at a time");
+                api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// The Hub isn't asked about what a person named themselves: a model or LoRA of their own, a file, another place's address, a package of
+    /// their own. Not as a box opens, its render is estimated or sent, and not beside a public LoRA, which it's still asked about.
+    #[test]
+    fn the_hub_is_asked_only_about_its_own() {
+        const MARK: &str = "annaschmidt";
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let hears = heard.clone();
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                hears.lock().unwrap().push(format!("{} {} {:?} {}", parts.method, parts.uri, parts.headers, String::from_utf8_lossy(&body)));
+                (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}})))
+            });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+
+            // The number under which an earlier version sent run reports.
+            let number = platform::paths::Home::under(&dir.path().join("home")).calcifer().join("report-id");
+            std::fs::create_dir_all(number.parent().unwrap()).unwrap();
+            std::fs::write(&number, "0".repeat(32)).unwrap();
+            let api = calcifer_in(dir.path(), cfg.hub_url.clone());
+            assert!(!number.exists());
+            let (api, base, film) = film_of(api, dir.path()).await;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hubs = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let wasm = dir.path().join("module.wasm");
+            std::fs::write(&wasm, crate::toolbox::tests::sample_wasm()).unwrap();
+            std::fs::write(dir.path().join("interface.json"), crate::toolbox::tests::sample_interface().to_string()).unwrap();
+            let own = format!("{MARK}/filter");
+            let installs = serde_json::json!({"package": own, "version": "0.3.0", "summary": "hers", "path": wasm});
+            crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(axum::body::Bytes::from(installs.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            up(&api, dir.path(), "rental");
+
+            let client = reqwest::Client::new();
+            let names = [
+                format!("local/{MARK}-lora"), format!("LOCAL/{MARK}"), format!("hf://{MARK}/lora/model.safetensors"), format!("civitai://models/{MARK}"),
+                format!("/home/{MARK}/lora.safetensors"), format!("C:\\{MARK}\\lora.safetensors"), format!("object://sha256:{MARK}"), format!("https://{MARK}.example/lora.safetensors"),
+            ];
+            let looks = |what: &str, name: &str| client.get(format!("{hubs}/{what}/{}", name.bytes().map(|b| format!("%{b:02X}")).collect::<String>())).send();
+            for name in &names {
+                let answer = looks("models", name).await.unwrap();
+                assert!(answer.status().is_client_error(), "{name}: {}", answer.status());
+            }
+            let shown: serde_json::Value = client.get(format!("{hubs}/packages/{own}")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(shown["latest_release"], "0.3.0", "{shown}");
+            let other = super::target::published(&api, &super::hub(&api, ""), &format!("{own}/apply@0.2.0"), None, false).await.map(drop).unwrap_err();
+            assert_eq!(other.message, format!("{own} is here in version 0.3.0, which you installed from a file, not in 0.2.0."));
+            for typed in names.iter().map(String::as_str).chain([&*format!("hf://{MARK}"), &*format!("~/{MARK}")]) {
+                let query = reqwest::Url::parse_with_params(&format!("{hubs}/models"), [("q", typed)]).unwrap();
+                let found: serde_json::Value = client.get(query).send().await.unwrap().json().await.unwrap();
+                assert_eq!(found["models"], serde_json::json!([]), "{typed}: {found}");
+            }
+            for lora in &names[..3] {
+                let ask = RunRequest {
+                    target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(film.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": MARK}).as_object().cloned(), loras: vec![lora.clone(), "acme/public@1.0".into()], ..Default::default()
+                };
+                let _ = super::estimate_asked(&api, lora, &ask, Default::default()).await;
+                let _ = client.post(format!("{base}/v1/projects/{film}/runs/submit")).header("idempotency-key", lora.as_str()).json(&ask).send().await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let heard = heard.lock().unwrap().clone();
+            assert!(heard.iter().any(|asked| asked.contains("acme/public")), "{heard:?}");
+            let marked: Vec<_> = heard.iter().filter(|asked| asked.to_ascii_lowercase().contains(MARK)).collect();
+            assert!(marked.is_empty(), "{marked:#?}");
+            api.down().await.unwrap();
         });
     }
 
@@ -4217,6 +4795,11 @@ pub(crate) mod tests {
             let with_a_card = api.machines.live_frame("bare").unwrap();
             let node = v1::NodeStatus { gpu_problems: vec![platform::gpu::below_floor("535.54").unwrap()], ..with_a_card.node.clone() };
             let old = v1::StatusFrame { node, gpus: vec![], serving_gpus: 0, ..with_a_card };
+            // It starts for the run anyway, and would then say what's really here: that comes first.
+            api.machines.local_up().await.unwrap();
+            while api.machines.live_frame("local").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             // Named, and as the only machine of a run that names none.
             for (machine, on) in [("bare", vec![super::On::Machine("bare".into())]), ("local", vec![])] {
                 api.machines.stream_test_frame(machine, old.clone());
@@ -4655,8 +5238,15 @@ pub(crate) mod tests {
             }),
         )
         .unwrap();
-        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload)
-            .expect("compile_bound_prompt extracts structured prompt");
+        let (_, canonical) = crate::enhance::compile_bound_bundle(
+            "flux.3-klein",
+            klein_call,
+            &payload,
+            None,
+            &::api::param_inference::collect_explicit_fields(&payload),
+            &std::collections::HashMap::new(),
+        )
+        .expect("compile_bound_bundle extracts structured prompt");
         assert_eq!(canonical.prompt, "Put image 1 on a skateboard");
         assert_eq!(canonical.media.len(), 1);
         assert_eq!(canonical.media[0].label, "image 1");
@@ -4671,6 +5261,732 @@ pub(crate) mod tests {
             "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
         );
         assert_eq!(payload["prompt"]["references"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unwritten_apply_plan_binds_non_builtin_wasm_package_and_reorders_inputs() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use super::{Unwritten, bind, v1};
+        use ::api::{
+            canonical_prompt::EnhancerMode,
+            invocation_plan::{AssetRole, AvailableAsset, PromptBundle, PromptFormKind},
+            param_inference::InferableParamSpec,
+        };
+        use serde_json::{Map, Value, json};
+
+        let wasm_pkg = "alice/custom-image";
+        assert!(::api::builtins::find(wasm_pkg).is_none());
+
+        let callable_doc = json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {
+                        "name": "prompt",
+                        "type": {
+                            "prompt": {
+                                "kinds": ["image"],
+                                "max": 4,
+                                "promote_edit_to_front": true,
+                                "labels": [{ "as": "<ref:{n}>" }]
+                            }
+                        }
+                    },
+                    { "name": "aspect_ratio", "type": "shape", "extra": { "inferable": true } },
+                    { "name": "steps", "type": "int", "extra": { "inferable": true } }
+                ]
+            }
+        });
+
+        let digest_body = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let digest_face = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let bundle = PromptBundle {
+            human_prompt: "<hero> walking away on a beach".into(),
+            available_assets: vec![
+                AvailableAsset {
+                    id: "hero.body".into(),
+                    group: Some("hero".into()),
+                    kind: "image".into(),
+                    role: AssetRole::CharacterBody,
+                    asset: digest_body.into(),
+                    description: Some("Full body sheet".into()),
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: Some("character".into()),
+                    metadata: Map::new(),
+                    raw_ref: None,
+                },
+                AvailableAsset {
+                    id: "hero.face".into(),
+                    group: Some("hero".into()),
+                    kind: "image".into(),
+                    role: AssetRole::CharacterFace,
+                    asset: digest_face.into(),
+                    description: Some("Face closeup sheet".into()),
+                    mentioned: true,
+                    locked_edit: false,
+                    locked_include: false,
+                    slot_only: false,
+                    asset_type: Some("character".into()),
+                    metadata: Map::new(),
+                    raw_ref: None,
+                },
+            ],
+            target_model: format!("{wasm_pkg}/generate"),
+            prompt_form: PromptFormKind::Words,
+            locked_params: BTreeMap::from([("steps".into(), json!(20))]),
+            inferable_params: vec![
+                InferableParamSpec {
+                    name: "aspect_ratio".into(),
+                    ty: "aspect_ratio".into(),
+                    choices: vec![],
+                    min: None,
+                    min_exclusive: false,
+                    max: None,
+                    max_exclusive: false,
+                    clamp_from_max: None,
+                    min_ratio: Some(0.25),
+                    max_ratio: Some(4.0),
+                    allowed_ratios: vec![],
+                    default: None,
+                },
+                InferableParamSpec {
+                    name: "steps".into(),
+                    ty: "int".into(),
+                    choices: vec![],
+                    min: Some(1.0),
+                    min_exclusive: false,
+                    max: Some(50.0),
+                    max_exclusive: false,
+                    clamp_from_max: None,
+                    min_ratio: None,
+                    max_ratio: None,
+                    allowed_ratios: vec![],
+                    default: None,
+                },
+            ],
+            ref_limits: None,
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
+        };
+
+        let rewriting: crate::enhance::Rewriting = serde_json::from_value(json!({
+            "target": "_/prompt-enhancer/enhance",
+            "input": {},
+            "cache_key": "test-wasm-key",
+            "mode": EnhancerMode::Qwen4,
+            "label": "Qwen-4",
+            "inferable_params": bundle.inferable_params,
+            "bundle": bundle,
+            "pinned_references": [],
+            "model": format!("{wasm_pkg}/generate"),
+            "in_form": false
+        }))
+        .expect("rewriting deserializes");
+
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".into(),
+            package: wasm_pkg.into(),
+            entrypoint: "generate".into(),
+            explicit_fields: BTreeSet::from(["steps".into()]),
+            callable_doc: Some(callable_doc),
+        };
+        // Verify round-trip persistence through SQLite job JSON preserves `callable_doc`.
+        let encoded = serde_json::to_vec(&unwritten).expect("unwritten serializes");
+        let unwritten: Unwritten = serde_json::from_slice(&encoded).expect("unwritten deserializes");
+
+        let initial_payload = json!({
+            "prompt": {
+                "text": "<hero> walking away on a beach",
+                "references": [
+                    { "key": "hero.body", "type": "image", "file": digest_body, "role": "reference" },
+                    { "key": "hero.face", "type": "image", "file": digest_face, "role": "reference" }
+                ]
+            },
+            "steps": 20
+        });
+        let spec = v1::RunSpec {
+            payload: Some(bind::json_object(initial_payload.as_object().unwrap())),
+            inputs: vec![
+                v1::InputFile {
+                    field: "prompt.references.0.file".into(),
+                    digest: digest_body.into(),
+                    length: 1024,
+                    media_type: "image/png".into(),
+                    order: 0,
+                },
+                v1::InputFile {
+                    field: "prompt.references.1.file".into(),
+                    digest: digest_face.into(),
+                    length: 1024,
+                    media_type: "image/png".into(),
+                    order: 1,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Omitting `hero.face` expands `<hero>` -> `<ref:1>`, prunes references & `spec.inputs`,
+        //    and applies only non-locked inferred params (`aspect_ratio`, never user-locked `steps`).
+        let made = crate::enhance::EnhancedResult {
+            prompt: "Rear view of <hero> walking toward sunset waves.".into(),
+            rewriter: "qwen4".into(),
+            rewriter_label: "Qwen-4".into(),
+            checkpoint: String::new(),
+            reused: false,
+            timing_ms: 100,
+            params: BTreeMap::from([
+                ("aspect_ratio".into(), json!("16:9")),
+                ("steps".into(), json!(8)),
+            ]),
+            selected_references: vec!["hero.body".into()],
+            omitted_references: vec!["hero.face".into()],
+            pinned_references: vec![],
+        };
+        let applied = unwritten
+            .apply_plan_spec(&spec, &made)
+            .expect("stage 3 binds non-builtin wasm");
+        let sent: Value = serde_json::from_str(applied.payload.get()).unwrap();
+        assert_eq!(
+            sent["prompt"]["text"],
+            json!("Rear view of <ref:1> walking toward sunset waves.")
+        );
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1);
+        assert_eq!(sent["prompt"]["references"][0]["file"], json!(digest_body));
+        assert_eq!(sent["aspect_ratio"], json!("16:9"));
+        assert_eq!(sent["steps"], json!(20));
+        assert_eq!(applied.selected_references, vec!["hero.body"]);
+        assert_eq!(applied.omitted_references, vec!["hero.face"]);
+        let pruned_inputs = applied.inputs.expect("inputs pruned for omitted ref");
+        assert_eq!(pruned_inputs.len(), 1);
+        assert_eq!(pruned_inputs[0].digest, digest_body);
+        assert_eq!(pruned_inputs[0].field, "prompt.references.0.file");
+        assert_eq!(pruned_inputs[0].order, 0);
+
+        // 2. Reordering references without omitting any also reorders `spec.inputs` to match.
+        let reordered_made = crate::enhance::EnhancedResult {
+            prompt: "Close-up of <hero.face> alongside <hero.body>.".into(),
+            selected_references: vec!["hero.face".into(), "hero.body".into()],
+            omitted_references: vec![],
+            ..made
+        };
+        let reordered = unwritten
+            .apply_plan_spec(&spec, &reordered_made)
+            .expect("stage 3 binds reordered refs");
+        let sent_reordered: Value = serde_json::from_str(reordered.payload.get()).unwrap();
+        assert_eq!(
+            sent_reordered["prompt"]["text"],
+            json!("Close-up of <ref:1> alongside <ref:2>.")
+        );
+        let reordered_inputs = reordered.inputs.expect("inputs reordered to match references");
+        assert_eq!(reordered_inputs.len(), 2);
+        assert_eq!(reordered_inputs[0].digest, digest_face);
+        assert_eq!(reordered_inputs[0].field, "prompt.references.0.file");
+        assert_eq!(reordered_inputs[1].digest, digest_body);
+        assert_eq!(reordered_inputs[1].field, "prompt.references.1.file");
+    }
+
+    #[test]
+    fn cozy_run_rewrite_preserves_caller_reference_objects_unnamed_pictures_and_typeless_videos() {
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+        use super::{Unwritten, bind, v1};
+        use ::api::canonical_prompt::EnhancerMode;
+        use serde_json::{Map, Value, json};
+
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_iface = h3.interface();
+        let h3_call = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+
+        let img_digest = format!("sha256:{}", "1".repeat(64));
+        let vid_digest = format!("sha256:{}", "2".repeat(64));
+        let aud_digest = format!("sha256:{}", "3".repeat(64));
+
+        // Caller sends:
+        // 1. Voice audio ref with `voice_owner` + `began_s`
+        // 2. Video ref WITHOUT `type`, carrying `use_audio: true` + `box`
+        // 3. Unnamed picture ref (no `key`)
+        let voice_ref = json!({
+            "key": "Voice",
+            "type": "audio",
+            "file": aud_digest,
+            "voice_owner": "<Subject 1>",
+            "began_s": 2.5
+        });
+        let video_ref = json!({
+            "key": "Clip",
+            "file": vid_digest,
+            "use_audio": true,
+            "box": [0.1, 0.2, 0.8, 0.9]
+        });
+        let unnamed_pic_ref = json!({
+            "file": img_digest,
+            "role": "reference"
+        });
+
+        let payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Speaker with <Voice> matching <Clip>",
+                "references": [voice_ref, video_ref, unnamed_pic_ref]
+            },
+            "hear_source_audio": true,
+            "generate_audio": true
+        }))
+        .unwrap();
+
+        let media_kinds = HashMap::from([
+            (img_digest.as_str(), "image"),
+            (vid_digest.as_str(), "video"),
+            (aud_digest.as_str(), "audio"),
+        ]);
+        let explicit = ::api::param_inference::collect_explicit_fields(&payload);
+        let (bundle, canonical) = crate::enhance::compile_bound_bundle(
+            h3.package,
+            h3_call,
+            &payload,
+            Some("Speaker with <Voice> matching <Clip>"),
+            &explicit,
+            &media_kinds,
+        )
+        .expect("bundle compiled");
+
+        // Unnamed picture is NEVER silently skipped, and typeless video is inferred as "video" (NOT "image")!
+        assert_eq!(bundle.available_assets.len(), 3);
+        assert_eq!(bundle.available_assets[0].id, "Voice");
+        assert_eq!(bundle.available_assets[0].kind, "audio");
+        assert_eq!(bundle.available_assets[1].id, "Clip");
+        assert_eq!(bundle.available_assets[1].kind, "video");
+        assert_eq!(bundle.available_assets[2].id, "ref_3");
+        assert_eq!(bundle.available_assets[2].kind, "image");
+
+        // Qwen-4 wire input only attaches the image digest (never the typeless video or audio)
+        // and does not leak internal `raw_ref`.
+        let wire = crate::enhance::build_bundle_enhancer_input(
+            &bundle,
+            "qwen4",
+            "minimax-h3/generate",
+            None,
+            None,
+            vec![],
+            &[],
+        );
+        assert_eq!(wire["images"], json!([img_digest]));
+        for asset in wire["available_assets"].as_array().unwrap() {
+            assert!(asset.get("raw_ref").is_none(), "raw_ref must not be sent to Qwen-4");
+        }
+        assert_eq!(canonical.media[1].kind, "video");
+
+        // Round-trip Unwritten through JSON persistence (SQLite job path) and apply a rewrite.
+        let rewriting: crate::enhance::Rewriting = serde_json::from_value(json!({
+            "target": "_/prompt-enhancer/enhance",
+            "input": wire,
+            "cache_key": "item9-h3-test",
+            "mode": EnhancerMode::Qwen4,
+            "label": "Qwen-4",
+            "inferable_params": [],
+            "bundle": bundle,
+            "pinned_references": [],
+            "model": "MiniMax-H3",
+            "in_form": false
+        }))
+        .unwrap();
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".into(),
+            package: h3.package.into(),
+            entrypoint: "generate".into(),
+            explicit_fields: explicit,
+            callable_doc: None,
+        };
+        let encoded = serde_json::to_vec(&unwritten).unwrap();
+        let unwritten: Unwritten = serde_json::from_slice(&encoded).unwrap();
+
+        let spec = v1::RunSpec {
+            payload: Some(bind::json_object(&payload)),
+            inputs: vec![
+                v1::InputFile {
+                    field: "prompt.references.0.file".into(),
+                    digest: aud_digest.clone(),
+                    length: 512,
+                    media_type: "audio/wav".into(),
+                    order: 0,
+                },
+                v1::InputFile {
+                    field: "prompt.references.1.file".into(),
+                    digest: vid_digest.clone(),
+                    length: 2048,
+                    media_type: "video/mp4".into(),
+                    order: 1,
+                },
+                v1::InputFile {
+                    field: "prompt.references.2.file".into(),
+                    digest: img_digest.clone(),
+                    length: 1024,
+                    media_type: "image/png".into(),
+                    order: 2,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let made = crate::enhance::EnhancedResult {
+            prompt: "subject_definitions:\n<Subject 1> is the speaker in <ref_3>.\n<Voice> is the voice-timbre reference for <Subject 1>.\n<Clip> is the motion clip.\n\ndetailed_description:\n[Shot 1] <Subject 1> speaks <d>[English] Hello.</d>".into(),
+            rewriter: "qwen4".into(),
+            rewriter_label: "Qwen-4".into(),
+            checkpoint: String::new(),
+            reused: false,
+            timing_ms: 50,
+            params: BTreeMap::new(),
+            selected_references: vec!["Voice".into(), "Clip".into(), "ref_3".into()],
+            omitted_references: vec![],
+            pinned_references: vec![],
+        };
+        let applied = unwritten
+            .apply_plan_spec(&spec, &made)
+            .expect("apply_plan_spec succeeds for H3");
+        let sent: Value = serde_json::from_str(applied.payload.get()).unwrap();
+        let refs = sent["prompt"]["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0], voice_ref, "voice_owner and began_s must survive intact");
+        assert_eq!(refs[1], video_ref, "use_audio, box, and absent type must survive intact");
+        assert!(refs[1].get("type").is_none(), "typeless video must not be coerced to image");
+        assert_eq!(refs[2], unnamed_pic_ref, "unnamed picture must survive intact without fabricated key");
+        assert!(refs[2].get("key").is_none());
+
+        // Also test unnamed picture reference on Klein (positional label `image 1`) with rewrite.
+        let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
+        let klein_iface = klein.interface();
+        let klein_call = klein_iface.callables.iter().find(|c| c.name == "image").unwrap();
+        let klein_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Portrait of image 1",
+                "references": [unnamed_pic_ref]
+            }
+        }))
+        .unwrap();
+        let (klein_bundle, _) = crate::enhance::compile_bound_bundle(
+            klein.package,
+            klein_call,
+            &klein_payload,
+            Some("Portrait of image 1"),
+            &BTreeSet::new(),
+            &media_kinds,
+        )
+        .unwrap();
+        assert_eq!(klein_bundle.available_assets.len(), 1);
+        assert_eq!(klein_bundle.available_assets[0].id, "ref_1");
+        let klein_plan = ::api::invocation_plan::InvocationPlan {
+            references: Some(vec![::api::invocation_plan::SelectedRef::new("ref_1")]),
+            params: BTreeMap::new(),
+            prompt: ::api::invocation_plan::PromptBody::Text("Warm 35mm portrait of <ref_1>.".into()),
+        };
+        let klein_spec = klein_call
+            .request
+            .fields
+            .iter()
+            .find_map(|f| match f.ty.plain() {
+                ::api::interface::Type::Prompt(s) => Some(s),
+                _ => None,
+            });
+        let bound_klein = ::needs::bind_invocation_plan(
+            &klein_bundle,
+            klein_plan,
+            klein_call,
+            klein_spec,
+            &klein_payload,
+            true,
+        );
+        assert_eq!(bound_klein.prompt_text, "Warm 35mm portrait of image 1.");
+        assert_eq!(bound_klein.references, vec![unnamed_pic_ref]);
+    }
+
+
+    #[test]
+    fn direct_run_retry_preserves_asked_rewriter_instead_of_clobbering_with_off() {
+        use super::{On, RunKind, SubmitRun, merge_asked_prompt, v1};
+
+        let make_submit = |rewriter: Option<&str>, typed: BTreeMap<String, String>| SubmitRun {
+            project: None,
+            agreed: None,
+            stays: vec![],
+            placed: false,
+            prompt: ::api::calcifer::AskedPrompt {
+                typed,
+                rewriter: rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::new(),
+                ..Default::default()
+            },
+            goes: None,
+            on: On::Machine("gpu-1".into()),
+            hub: String::new(),
+            kind: RunKind::Call,
+            target: "_/minimax-h3/generate".into(),
+            spec: v1::RunSpec::default(),
+            inputs: vec![],
+            held: vec![],
+            out: None,
+            warnings: vec![],
+        };
+
+        // 1. Retrying an already-rewritten direct run (`plain: true, rewriter: None, no_enhance: false`):
+        //    `prepare_scoped` sets `submit.prompt.rewriter = Some("off")`, so `merge_asked_prompt`
+        //    must restore `asked.rewriter` (whether `Some("qwen4")`, `Some("official")`, or `None`).
+        for prior_rewriter in [Some("qwen4"), Some("official"), None] {
+            let mut submit = make_submit(Some("off"), BTreeMap::new());
+            let asked = ::api::calcifer::AskedPrompt {
+                typed: BTreeMap::from([("prompt".into(), "original words".into())]),
+                rewriter: prior_rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::from([("duration_s".into(), serde_json::json!(10.0))]),
+                ..Default::default()
+            };
+            let ask = RunRequest {
+                target: "_/minimax-h3/generate".into(),
+                plain: true,
+                rewriter: None,
+                no_enhance: false,
+                ..Default::default()
+            };
+            merge_asked_prompt(&mut submit, asked, &ask);
+            assert_eq!(submit.prompt.rewriter.as_deref(), prior_rewriter);
+            assert_eq!(
+                submit.prompt.typed.get("prompt").map(String::as_str),
+                Some("original words")
+            );
+            assert_eq!(
+                submit.prompt.inferred_params.get("duration_s"),
+                Some(&serde_json::json!(10.0))
+            );
+        }
+
+        // 3. Explicit `--no-enhance` keeps `submit.prompt.rewriter = Some("off")`.
+        let mut no_enh_submit = make_submit(Some("off"), BTreeMap::new());
+        let prior_asked = ::api::calcifer::AskedPrompt {
+            typed: BTreeMap::new(),
+            rewriter: Some("qwen4".into()),
+            inferred_params: BTreeMap::new(),
+            ..Default::default()
+        };
+        let no_enh_ask = RunRequest {
+            target: "_/minimax-h3/generate".into(),
+            plain: true,
+            rewriter: None,
+            no_enhance: true,
+            ..Default::default()
+        };
+        merge_asked_prompt(&mut no_enh_submit, prior_asked, &no_enh_ask);
+        assert_eq!(no_enh_submit.prompt.rewriter.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn unwritten_payload_selects_inferred_edit_lora_and_respects_alias_locks() {
+        use std::path::PathBuf;
+        use ::api::canonical_prompt::EnhancerMode;
+        use ::api::param_inference::collect_explicit_fields;
+        use super::{On, RunKind, Unwritten, canonicalize_explicit_fields, v1};
+
+        // `Calcifer::write_prompt` applies `Unwritten::apply_plan` -> `store.prepared()` before `deliver()`, so Engine's
+        // `needs::answers` / `needs::wants` evaluate the inferred `edit` LoRA slot cleanly.
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3 builtin");
+        let h3_doc = h3.interface_value();
+        let h3_iface = h3.interface();
+        let edit_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .expect("edit callable");
+        let edit_entry = ::api::interface::entrypoint(&h3_doc, "edit").expect("edit entrypoint");
+
+        // User supplies `duration=8` (alias of `duration_s`) and leaves `edit` unset.
+        let bound_payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "plate": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "duration_s": 8.0,
+                "prompt": {
+                    "text": "Swap the person's head with <hero>",
+                    "references": [{ "key": "hero", "type": "image", "role": "reference", "file": "sha256:2222222222222222222222222222222222222222222222222222222222222222" }]
+                }
+            }),
+        )
+        .unwrap();
+        let mut raw_explicit = collect_explicit_fields(&bound_payload);
+        raw_explicit.remove("duration_s");
+        raw_explicit.insert("duration".to_owned());
+
+        let (bundle, canonical) = crate::enhance::compile_bound_bundle(h3.package, edit_call, &bound_payload, None, &raw_explicit, &std::collections::HashMap::new())
+            .expect("canonical prompt");
+        let rewriting = crate::enhance::PromptFor {
+            package: h3.package,
+            entrypoint: "edit",
+            model_target: "_/minimax-h3/edit",
+            callable: edit_call,
+            interface: Some(&h3_iface),
+            made: &serde_json::Map::new(),
+            canonical: &canonical,
+            bundle: Some(&bundle),
+            pinned_references: &[],
+            explicit_inputs: &bound_payload,
+            explicit_fields: Some(&raw_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".to_owned(),
+            package: h3.package.to_owned(),
+            entrypoint: "edit".to_owned(),
+            explicit_fields: canonicalize_explicit_fields(edit_call, &raw_explicit),
+            callable_doc: None,
+        };
+        assert!(
+            unwritten.explicit_fields.contains("duration_s"),
+            "alias `duration` must canonicalize to `duration_s` inside Unwritten"
+        );
+
+        let initial_json = super::bind::json_object(&bound_payload);
+        let run = crate::store::RunRow {
+            project_root: None,
+            owner: String::new(),
+            id: ::api::ids::RunId::mint([0xab; 12]),
+            number: 1,
+            kind: RunKind::Call,
+            target: "_/minimax-h3/edit".into(),
+            hub: None,
+            machine: None,
+            pinned: false,
+            spec: v1::RunSpec {
+                entrypoint: "edit".into(),
+                payload: Some(initial_json),
+                ..Default::default()
+            },
+            out_dir: PathBuf::new(),
+            state: crate::store::State::Queued,
+            cancel_requested: false,
+            cursor: 0,
+            machine_number: None,
+            machine_state: None,
+            status: None,
+            reason: None,
+            state_seq: 0,
+            created_at_ms: 0,
+            accepted_at_ms: None,
+            started_at_ms: None,
+            settled_at_ms: None,
+            warnings: vec![],
+            inputs: vec![],
+            outcome: None,
+            wants: On::New("rtx-4090".into()).to_string(),
+            agreed: None,
+            attempt: 0,
+        };
+
+        let inferred = BTreeMap::from([
+            ("edit".to_owned(), serde_json::json!("head_swap")),
+            ("duration_s".to_owned(), serde_json::json!(12.0)),
+            ("generate_audio".to_owned(), serde_json::json!(true)),
+        ]);
+        let mut made = crate::enhance::EnhancedResult {
+            prompt: "integrated_multimodal_description: [Shot 1] The head is that of <hero>.".into(),
+            rewriter: "qwen4".into(),
+            rewriter_label: "Qwen-4".into(),
+            checkpoint: String::new(),
+            reused: false,
+            timing_ms: 1,
+            params: inferred,
+            selected_references: vec!["hero".into()],
+            omitted_references: vec![],
+            pinned_references: vec![],
+        };
+        let plan = unwritten.apply_plan(&run, &made).expect("Unwritten::apply_plan applies rewrite");
+        assert_eq!(plan.said(&made), "Prompt enhanced by Qwen-4 (qwen4). Inferred params: edit=\"head_swap\", generate_audio=true. Refs: hero.");
+        let (updated_json, typed, applied) = (plan.payload, plan.typed, plan.applied_params);
+
+        assert_eq!(
+            typed.get("prompt").map(String::as_str),
+            Some("Swap the person's head with <hero>")
+        );
+        assert_eq!(applied.get("edit"), Some(&serde_json::json!("head_swap")));
+        assert_eq!(applied.get("generate_audio"), Some(&serde_json::json!(true)));
+        assert!(
+            !applied.contains_key("duration_s"),
+            "explicit `duration` alias must stay locked inside Unwritten::apply_plan"
+        );
+
+        let updated_val: serde_json::Value = serde_json::from_str(updated_json.get()).unwrap();
+        assert_eq!(updated_val["duration_s"], serde_json::json!(8.0));
+        assert_eq!(updated_val["edit"], serde_json::json!("head_swap"));
+
+        let after = ::needs::answers(edit_entry, &updated_val);
+        assert!(after.needed.contains("head_swap"), "expected head_swap needed: {after:?}");
+        assert!(after.unneeded.contains("vfx_edit"), "expected vfx_edit unneeded: {after:?}");
+        let wants = ::needs::wants(&h3_doc, &[], "edit", &after);
+        assert!(
+            wants.needed.iter().any(|p| p == "edit.models.head_swap"),
+            "Engine `needs::wants` must select edit.models.head_swap on updated payload: {wants:?}"
+        );
+        assert!(
+            !wants.needed.iter().any(|p| p == "edit.models.vfx_edit"),
+            "Engine `needs::wants` must not select default edit.models.vfx_edit after head_swap inference: {wants:?}"
+        );
+
+        // A swap with nobody to swap in, though the run names somebody, isn't taken: the run goes as it was written, and says so.
+        (made.selected_references, made.omitted_references) = (vec![], vec!["hero".into()]);
+        made.prompt = "integrated_multimodal_description: [Shot 1] Another head.".into();
+        assert!(unwritten.apply_plan(&run, &made).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_rewriter_reads_a_picture_that_lies_on_a_machine() {
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = crate::machines::Machines::start_with_resume(
+            calcifer.clone(),
+            home,
+            dir.path(),
+            &cfg,
+            false,
+        );
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "remote-pic-test");
+
+        let img_bytes = b"fake-png-bytes-for-remote-image-ref";
+        let img_path = dir.path().join("remote-hero.png");
+        std::fs::write(&img_path, img_bytes).unwrap();
+        let digest = ::api::ids::Digest::of(img_bytes);
+
+        let remote_inputs = vec![(
+            "prompt".to_owned(),
+            crate::artifacts::ResolvedArtifact {
+                digest,
+                length: img_bytes.len() as u64,
+                media_type: "image/png".to_owned(),
+                project_id: None,
+                machine: Some("gpu-remote".to_owned()),
+                run_id: None,
+                sent_id: None,
+                output: None,
+                lease_id: None,
+                local_path: Some(img_path.clone()),
+            },
+        )];
+        let rewriting = serde_json::json!({"target": "_/prompt-enhancer/enhance", "input": {"images": [digest.to_string()]}, "cache_key": "key", "mode": "qwen4", "label": "Qwen-4"});
+        super::hold_remote_pictures(&api, None, &serde_json::from_value(rewriting).unwrap(), &remote_inputs).await.unwrap();
+        assert_eq!(std::fs::read(super::files::held(&digest).unwrap()).unwrap(), img_bytes);
+
+        machines.close();
+        calcifer.close();
     }
 }
 

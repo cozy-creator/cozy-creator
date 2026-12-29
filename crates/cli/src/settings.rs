@@ -34,6 +34,33 @@ enum Command {
     Unset { key: String },
 }
 
+/// Asks the person how much Cozy's models may take of this computer, as `unset` says it (`NO_BUDGET`), and keeps that. Refused: `unset`.
+pub(crate) async fn budget(calcifer: &crate::calcifer_client::Client, unset: Error) -> Result<(), Error> {
+    let offered = unset.next.first().and_then(|command| command.split(' ').next_back()).unwrap_or_default().to_owned();
+    anstream::eprintln!("{}", unset.message);
+    anstream::eprint!("Up to {offered}? [Y/n, or another figure like 150GB] ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let _ = io::stdin().lock().read_line(&mut line);
+    let value = match line.trim() {
+        _ if !line.ends_with('\n') => return Err(unset),
+        said if ["", "y", "yes"].contains(&said.to_ascii_lowercase().as_str()) => offered,
+        said if said.starts_with(|c: char| c.is_ascii_digit()) => if said.ends_with(|c: char| c.is_ascii_digit()) { format!("{said}GB") } else { said.to_owned() },
+        _ => return Err(unset),
+    };
+    let set = ConfigSetRequest { key: "machine.models_budget".into(), value: Some(value) };
+    calcifer.patch::<_, ConfigSetResponse>(&path(&["v1", "settings"]), &set).await.map(drop)
+}
+
+/// Says, before a model that a person names comes to this computer, how far models may fill it, if they never set that.
+pub(crate) async fn unbudgeted(ctx: &Context) -> Result<(), Error> {
+    let settings: Settings = ctx.calcifer().await?.get(&path(&["v1", "settings"])).await?;
+    if settings.entries.iter().any(|entry| entry.key == "machine.models_budget" && entry.value.is_empty()) {
+        output::say(ctx, "Cozy's models may fill this computer until 50 GB are free. To set a limit: `cozy config set machine.models_budget 100GB`.");
+    }
+    Ok(())
+}
+
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let client = ctx.calcifer().await?;
     let at = path(&["v1", "settings"]);
@@ -208,7 +235,7 @@ mod tests {
             let parsed = ConfigCli::try_parse_from(["config", alias]).unwrap();
             assert!(matches!(parsed.args.command, Some(Command::List)));
         }
-        let parsed = ConfigCli::try_parse_from(["config", "get", "send_performance_data"]).unwrap();
+        let parsed = ConfigCli::try_parse_from(["config", "get", "prompt_enhancer"]).unwrap();
         assert!(matches!(parsed.args.command, Some(Command::Get { .. })));
 
         let parsed_set = ConfigCli::try_parse_from(["config", "set", "dev", "true"]).unwrap();
@@ -228,7 +255,7 @@ mod tests {
 
     #[test]
     fn shorthand_and_dotted_keys_resolve_canonically() {
-        assert_eq!(resolve_key_for_cli("send_performance_data").unwrap().key, "calcifer.send_performance_data");
+        assert_eq!(resolve_key_for_cli("prompt_enhancer").unwrap().key, "calcifer.prompt_enhancer");
         assert_eq!(resolve_key_for_cli("use_ssh").unwrap().key, "calcifer.use_ssh");
         assert_eq!(resolve_key_for_cli("dev").unwrap().key, "dev");
         assert_eq!(resolve_key_for_cli("machine.gpu_memory_limit").unwrap().key, "machine.gpu_memory_limit");

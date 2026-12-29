@@ -1553,15 +1553,44 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` if that changed
-    /// (cl-1578). `job`: what it goes on keeping.
-    fn prepared(&self, id: &str, payload: Option<v1::Json>, job: Option<Vec<u8>>, level: &str, text: &str) -> Result<Vec<Event>> {
+    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` and `spec_inputs`
+    /// if those changed (cl-1578, cl-1851). `job`: what it goes on keeping.
+    fn prepared(
+        &self,
+        id: &str,
+        payload: Option<v1::Json>,
+        spec_inputs: Option<Vec<v1::InputFile>>,
+        job: Option<Vec<u8>>,
+        level: &str,
+        text: &str,
+    ) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(mut row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
             row.spec.payload = payload.or(row.spec.payload);
+            let removed: std::collections::HashSet<String> = match &spec_inputs {
+                Some(next) => {
+                    let kept: std::collections::HashSet<&str> = next.iter().map(|i| i.digest.as_str()).collect();
+                    row.spec
+                        .inputs
+                        .iter()
+                        .filter(|i| !kept.contains(i.digest.as_str()))
+                        .map(|i| i.digest.clone())
+                        .collect()
+                }
+                None => std::collections::HashSet::new(),
+            };
+            if let Some(inputs) = spec_inputs {
+                row.spec.inputs = inputs;
+            }
             let spec = seal_run(tx, id, &run_context(id, "spec"), &serde_json::to_vec(&row.spec).expect("serializes"))?;
             let job = job.map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
-            tx.execute("UPDATE runs SET spec = ?2, job = ?3 WHERE id = ?1", params![id, spec, job])?;
+            if removed.is_empty() {
+                tx.execute("UPDATE runs SET spec = ?2, job = ?3 WHERE id = ?1", params![id, spec, job])?;
+            } else {
+                row.inputs.retain(|(d, _)| !removed.contains(&d.to_string()));
+                let inputs = seal_run_text(tx, id, &run_context(id, "inputs"), &serde_json::to_string(&row.inputs).expect("serializes"))?;
+                tx.execute("UPDATE runs SET spec = ?2, job = ?3, inputs = ?4 WHERE id = ?1", params![id, spec, job, inputs])?;
+            }
             Ok(vec![note_in(tx, id, level, text)?])
         })
     }
@@ -2393,6 +2422,10 @@ impl Store {
             writer.execute_batch("ALTER TABLE machine_owed ADD COLUMN project TEXT NOT NULL DEFAULT ''")?;
         }
         if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
+        // An earlier Cozy kept where projects that are gone had been.
+        if writer.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects_gone')", [], |row| row.get(0))? {
+            writer.execute_batch("BEGIN IMMEDIATE; DROP TABLE projects_gone; UPDATE erasures SET made = made + 1; COMMIT")?;
+        }
         due_once(&mut writer)?;
         writer.execute_batch(MACHINE_LOGS)?;
         // The store step's parts, in the closed health log: a slow start names its slow part (cl-1010).
@@ -3059,6 +3092,42 @@ fn export_settled(tx: &Transaction, run: &str, name: &str, index: u32, rev: u64,
     }])
 }
 
+
+/// Whether a run's files are on their way to or from this computer's machine: inputs of one that's being sent, or an output that's still to land.
+pub(crate) fn moving_here(conn: &Connection) -> Result<bool> {
+    let moving = format!("SELECT EXISTS(SELECT 1 FROM runs WHERE machine IS 'local' AND state IN ('queued', 'sent'))
+        OR EXISTS(SELECT 1 FROM outputs JOIN runs ON runs.id = outputs.run WHERE runs.machine IS 'local' AND {OWED})");
+    Ok(conn.query_row(&moving, [], |row| row.get(0))?)
+}
+
+/// The inputs that runs had staged and that go with `gone`, files deleted for good: those files, and what only runs read all of whose outputs are among them,
+/// such as a crop. None that an unsettled run names; whether one names any.
+pub(crate) fn staged_for_gone(conn: &Connection, gone: &std::collections::BTreeSet<Digest>) -> Result<(std::collections::BTreeSet<Digest>, bool)> {
+    let mut made: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut statement = conn.prepare("SELECT run, digest FROM outputs WHERE done")?;
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+        let (run, digest) = row?;
+        made.entry(run).or_default().push(digest);
+    }
+    let (mut goes, mut stays, mut reads) = (gone.clone(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let mut statement = conn.prepare("SELECT id, inputs, state <> 'settled' FROM runs")?;
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)))? {
+        let (id, inputs, going) = row?;
+        let inputs: Vec<(Digest, u64)> = serde_json::from_str(&open_text(&run_context(&id, "inputs"), &inputs)?).map_err(|_| corrupt("a run's inputs"))?;
+        let inputs = inputs.into_iter().map(|(digest, _)| digest);
+        let deleted = || made.get(&id).is_some_and(|made| made.iter().all(|digest| digest.parse().is_ok_and(|digest| gone.contains(&digest))));
+        match going {
+            true => reads.extend(inputs),
+            false if deleted() => goes.extend(inputs),
+            false => stays.extend(inputs),
+        }
+    }
+    goes.retain(|digest| gone.contains(digest) || !stays.contains(digest));
+    let all = goes.len();
+    goes.retain(|digest| !reads.contains(digest));
+    let waits = goes.len() < all;
+    Ok((goes, waits))
+}
 
 /// An output owed to this computer: its newest revision neither landed nor given up, no checkpoint, and none that stays on another
 /// machine. A local run's latents land in its project like any output (cl-1046): an ordinary file of its take, there as long as the

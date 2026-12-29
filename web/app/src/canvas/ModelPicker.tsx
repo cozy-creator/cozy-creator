@@ -399,6 +399,7 @@ function Slot({ name, slot, incompatibleModels, showNsfw, legacy }: { name: stri
     : asks && isPending ? { text: "Loading choices…" }
     : asks && error ? { text: tab === "models" ? "Couldn't load models." : "Couldn't load LoRAs.", warn: true }
     : slot.family && !kind ? { text: "Model compatibility is not available yet." }
+    : data?.kept ? { text: "The Hub isn't answering. These are the ones this computer has seen." }
     : null
   const empty = status ? null
     : tab === "models" ? (slot.default || selected || malformed || others.length ? null : slot.family ? "No compatible models found." : "No other models fit this slot.")

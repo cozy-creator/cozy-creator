@@ -190,10 +190,27 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 Some(kind) => wrote.kind = Some(kind.to_owned()),
                 None => told.error(path, format!("kind is image, video, audio, text or edit, not {value}")),
             },
-            VIDEO_TIMELINE => match super::video_timeline::parse(value) {
-                Ok(_) => wrote.video_timeline = Some(value.clone()),
-                Err(why) => told.error(path, why.into_message()),
-            },
+            VIDEO_TIMELINE => {
+                let issues = super::video_timeline::validate_issues(value);
+                if issues.is_empty() {
+                    wrote.video_timeline = Some(value.clone());
+                } else {
+                    for issue in issues {
+                        let field_path = if issue.path.is_empty() {
+                            path.clone()
+                        } else {
+                            format!("{path}.{}", issue.path)
+                        };
+                        told.errors.push(node::Said {
+                            path: field_path,
+                            message: issue.message,
+                            code: issue.code.to_owned(),
+                            remedy: issue.remedy.unwrap_or_default(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             ASSET_TYPE => match value {
                 Value::Null => wrote.asset_type = FieldPresence::Null,
                 value => match format::asset_type(Some(value)) {
@@ -2040,11 +2057,11 @@ impl Worked {
         if !self.kept.is_empty() {
             super::measure_soon(api, project);
         }
-        let approving = self.wrote().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
         let Self { mut answer, planned, .. } = self;
         answer.applied = true;
-        if approving {
-            answer.warnings.extend(super::settle(api, project).await.into_iter().map(|said| Said::new("", said)));
+        let approved: Vec<&str> = planned.iter().filter(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. }))).map(|planned| planned.name.as_str()).collect();
+        if !approved.is_empty() {
+            answer.warnings.extend(super::settle(api, project, &approved).await.into_iter().map(|said| Said::new("", said)));
         }
         super::chat_work::go_on(api, project);
         let names: Vec<String> = answer.nodes.iter().map(|node| node.name.clone()).collect();
@@ -2383,6 +2400,19 @@ mod tests {
         .unwrap());
         assert!(ok.is_some());
         assert!(told.warnings.iter().any(|w| w.message.contains("did you mean <first-frame:studio>?")));
+    }
+
+    /// A value in a file counts though it's the tool's own, where the prompt's rewriter would choose another; one nobody wrote stays unset, and
+    /// a node that's read and applied again sets nothing (cl-1844).
+    #[test]
+    fn a_files_value_counts_where_the_rewriter_would_choose() {
+        let tool = api::builtins::tool_of("minimax-h3/generate").unwrap();
+        let empty = nodes::block(&Map::new(), Some(&tool));
+        assert_eq!((&empty["duration_s"], &empty["generate_audio"], &empty["quality"]), (&Value::Null, &Value::Null, &json!("standard")));
+        assert!(writes(&Map::new(), &empty, &empty, &tool).is_empty());
+        let mut asked = empty.clone();
+        asked.extend([("duration_s".to_owned(), json!(5.0)), ("generate_audio".to_owned(), json!(true)), ("quality".to_owned(), json!("standard"))]);
+        assert_eq!(Value::Object(writes(&Map::new(), &empty, &asked, &tool)), json!({"duration_s": 5.0, "generate_audio": true}));
     }
 
     #[test]

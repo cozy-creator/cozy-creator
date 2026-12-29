@@ -455,6 +455,8 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     },
     negativePrompt: "blurry, watermark",
     seed: "42",
+    selectedReferences: [],
+    omittedReferences: [],
     routed: {
       tool: "_/qwen-image-2/image",
       checkpoint: null,
@@ -669,5 +671,64 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     assert.match(detailsHtml, />Audio off</)
     assert.match(detailsHtml, />Source audio</)
     assert.doesNotMatch(detailsHtml, /<input|<select/)
+  })
+
+  it("extracts and renders selected/omitted reference provenance on takes (cl-1851)", () => {
+    const details = extractTakeDetails(
+      {
+        number: 41,
+        state: "done",
+        origin: "generated",
+        tool: "_/qwen-image-2/image@0.4.0",
+        selected_references: ["ashlyn.body"],
+        omitted_references: ["ashlyn.face"],
+        fields: {
+          prompt: "Rear view of <Ashlyn> walking on a beach",
+        },
+      },
+      TOOLS,
+    )
+    assert.ok(details)
+    assert.deepEqual(details.selectedReferences, ["ashlyn.body"])
+    assert.deepEqual(details.omittedReferences, ["ashlyn.face"])
+
+    // Fallback to matched active fields.enhanced entry when top-level take fields are absent.
+    const fallback = extractTakeDetails(
+      {
+        number: 42,
+        state: "done",
+        origin: "generated",
+        tool: "_/qwen-image-2/image@0.4.0",
+        fields: {
+          prompt: "Solo ocean wave without <Ashlyn>",
+          enhanced: {
+            "qwen-image-2/image": {
+              prompt: "Turquoise ocean wave crashing at sunset.",
+              active: true,
+              rewriter: "qwen4",
+              selected_references: [],
+              omitted_references: ["ashlyn.body", "ashlyn.face"],
+            },
+          },
+        },
+      },
+      TOOLS,
+    )
+    assert.deepEqual(fallback?.selectedReferences, [])
+    assert.deepEqual(fallback?.omittedReferences, ["ashlyn.body", "ashlyn.face"])
+
+    const detailsOpen = reduceTakeDetailsUiState(createTakeDetailsUiState("shot:41"), {
+      type: "toggle",
+      panel: "details",
+      scope: "shot:41",
+    })
+    const html = renderView(detailsOpen, details)
+    assert.match(html, /data-detail-row="references"/)
+    assert.match(html, /Used: ashlyn\.body/)
+    assert.match(html, /Skipped: ashlyn\.face/)
+
+    const noneUsedHtml = renderView(detailsOpen, fallback)
+    assert.match(noneUsedHtml, /Used: none/)
+    assert.match(noneUsedHtml, /Skipped: ashlyn\.body, ashlyn\.face/)
   })
 })

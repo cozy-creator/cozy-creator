@@ -57,7 +57,7 @@ export function stripRelease(raw: string): string {
   return (at >= 0 ? trimmed.slice(0, at) : trimmed).trim()
 }
 
-function canonicalToolId(raw: string): string {
+export function canonicalToolId(raw: string): string {
   let plain = stripRelease(raw)
   if (plain.startsWith("_/")) plain = plain.slice(2)
   else if (plain.startsWith("local/")) plain = plain.slice(6)
@@ -117,6 +117,8 @@ function fallbackAutoFields(makes: "image" | "video" | "audio"): ToolField[] {
         type: "number",
         label: "Duration",
         auto: true,
+        hidden: true,
+        inferable: true,
         min: 1,
         max: 20,
         step: 1,
@@ -130,6 +132,8 @@ function fallbackAutoFields(makes: "image" | "video" | "audio"): ToolField[] {
       type: "number",
       label: "Duration",
       auto: true,
+      hidden: true,
+      inferable: true,
       min: 1,
       max: 120,
       step: 1,
@@ -338,4 +342,133 @@ export function buildPinSetupPatch(
   }
 
   return { tool, fields }
+}
+
+export interface EnhancedEntry {
+  prompt?: string | null
+  negative_prompt?: string | null
+  active?: boolean
+  basis?: string | null
+  rewriter?: string | null
+  rewriter_label?: string | null
+  checkpoint?: string | null
+  reused?: boolean | null
+  timing_ms?: number | null
+  inferred_params?: Record<string, unknown> | null
+  selected_references?: string[]
+  omitted_references?: string[]
+  pinned_references?: string[]
+}
+
+function modelRefOfEntry(entry: unknown): string | null {
+  if (typeof entry === "string") {
+    const trimmed = entry.trim()
+    return trimmed ? trimmed : null
+  }
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const ref = (entry as Record<string, unknown>).ref
+    if (typeof ref === "string") {
+      const trimmed = ref.trim()
+      return trimmed ? trimmed : null
+    }
+  }
+  return null
+}
+
+function primaryModelRefOfMap(models: unknown): string | null {
+  const direct = modelRefOfEntry(models)
+  if (direct) return direct
+  if (!models || typeof models !== "object" || Array.isArray(models)) return null
+  const entries = Object.entries(models as Record<string, unknown>)
+    .map(([slot, entry]) => ({ slot, ref: modelRefOfEntry(entry) }))
+    .filter((item): item is { slot: string; ref: string } => item.ref !== null)
+    .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
+  for (const preferred of PRIMARY_MODEL_SLOTS) {
+    const found = entries.find((item) => slotLeaf(item.slot).toLowerCase() === preferred)
+    if (found) return found.ref
+  }
+  return entries.find((item) => !isAuxiliaryModelSlot(item.slot))?.ref ?? null
+}
+
+function stripKeyPrefix(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
+  if (trimmed.startsWith("local/")) return trimmed.slice(6).trim()
+  return trimmed
+}
+
+/** Deterministic per-model key matching Rust `crates/calcifer/src/project/format.rs::model_key`. */
+export function activeEnhancedModelKey(tool: string | null | undefined, models: unknown): string | null {
+  if (!tool) return null
+  const plain = stripKeyPrefix(stripRelease(tool))
+  if (!plain) return null
+  const rawModel = primaryModelRefOfMap(models)
+  if (rawModel) {
+    const slug = stripRelease(rawModel)
+    if (slug) return `${plain}@${slug}`
+  }
+  return plain
+}
+
+/** Matches `api::canonical_prompt::is_valid_custom_target` (`<org>/<pkg>/<fn>[@rel]`). */
+export function isCustomEnhancerTarget(raw: string): boolean {
+  if (!raw || raw.length > 256 || raw.includes("..")) return false
+  const at = raw.indexOf("@")
+  const base = at >= 0 ? raw.slice(0, at) : raw
+  const rel = at >= 0 ? raw.slice(at + 1) : null
+  if (rel !== null && !/^[A-Za-z0-9._+-]+$/.test(rel)) return false
+  const parts = base.split("/")
+  return (
+    parts.length === 3 &&
+    parts.every((seg) => seg.length > 0 && !/^\.+$/.test(seg) && /^[A-Za-z0-9._-]+$/.test(seg))
+  )
+}
+
+/** Effective enhancer mode for a box, matching Rust `EnhancerMode::parse_lenient` and falling back to Settings'. */
+export function resolveEnhancerMode(ownRewriter: unknown, settingRewriter: string): string {
+  const own = String(ownRewriter ?? "").trim()
+  const ownLower = own.toLowerCase()
+  if (/^(off|raw|none)$/.test(ownLower)) return "off"
+  if (/^(native|official)$/.test(ownLower)) return "official"
+  if (/^(qwen-?4|auto|default|(_\/)?prompt-enhancer\/enhance)$/.test(ownLower)) return "qwen4"
+  if (isCustomEnhancerTarget(own)) return own
+  return settingRewriter || "qwen4"
+}
+
+export function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
+  return raw as Record<string, EnhancedEntry>
+}
+
+export function lookupEnhancedForModelKey(
+  enhancedMap: Record<string, EnhancedEntry>,
+  modelKey: string | null,
+): EnhancedEntry | undefined {
+  if (!modelKey) return undefined
+  if (Object.prototype.hasOwnProperty.call(enhancedMap, modelKey)) {
+    return enhancedMap[modelKey]
+  }
+  const match = Object.entries(enhancedMap).find(([k]) => stripKeyPrefix(k) === modelKey)
+  return match?.[1]
+}
+
+/**
+ * Selects ONLY the active model's enhanced entry (never leaking an entry written for a different
+ * model such as `minimax-h3-image` after switching the card to `qwen-image-2`, `cl-1740`).
+ */
+export function selectActiveEnhancedEntry(
+  enhancedMap: Record<string, EnhancedEntry>,
+  modelKey: string | null,
+  basis: string | null | undefined,
+  enhancerMode: string,
+): EnhancedEntry | undefined {
+  if (!modelKey || !basis || enhancerMode === "off") return undefined
+  const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
+  if (!held || held.active !== true) return undefined
+  if (held.rewriter !== enhancerMode) return undefined
+  // One saved without a length and sound stands for any (`basis_holds`, cr-675).
+  const plus = basis.indexOf("+")
+  const legacyBasis = plus > 0 ? basis.slice(0, plus) : null
+  if (!held.basis || (held.basis !== basis && held.basis !== legacyBasis)) return undefined
+  return held
 }

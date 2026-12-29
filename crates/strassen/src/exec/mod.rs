@@ -34,6 +34,7 @@ pub mod schedule_opt;
 pub mod signs;
 pub mod tensor_store;
 pub mod ulysses;
+pub mod waiting;
 
 pub use adapter_cache::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, DEFAULT_BAKED_WEIGHT_CACHE_BYTES,

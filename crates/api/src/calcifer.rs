@@ -231,6 +231,9 @@ pub struct RunRequest {
     /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
     #[serde(skip)]
     pub plain: bool,
+    /// The same, of what Calcifer asks for by itself: `machine::RunSpec::downloads` of the render it's for.
+    #[serde(skip)]
+    pub downloads: crate::machine::Allowed,
     /// Calcifer's own to say: nobody pressed anything for it. It goes only to a machine that can run it and has its model, as nobody's told
     /// of a download.
     #[serde(skip)]
@@ -731,11 +734,25 @@ pub struct AskedPrompt {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, serde_json::Value>,
+    /// Semantic reference IDs selected for the model invocation (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_references: Vec<String>,
+    /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
 }
 
 impl AskedPrompt {
     pub fn is_empty(&self) -> bool {
-        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty()
+        self.typed.is_empty()
+            && self.rewriter.is_none()
+            && self.inferred_params.is_empty()
+            && self.selected_references.is_empty()
+            && self.omitted_references.is_empty()
+            && self.shot.is_none()
     }
 }
 
@@ -1814,6 +1831,9 @@ pub struct MachineStatus {
     /// What a download leaves free there (`machine::Disk::reserve_bytes`): 50 GB on a person's own computer (cl-1762).
     #[serde(default)]
     pub disk_leaves_bytes: u64,
+    /// The most that models may take there, as its person set it (`machine.models_budget`); 0: not set.
+    #[serde(default)]
+    pub disk_budget_bytes: u64,
     /// The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
     /// has room.
     #[serde(default)]
@@ -3046,13 +3066,10 @@ pub struct ConfigSetResponse {
     pub applied_live: bool,
 }
 
-/// `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+/// `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Settings {
-    /// Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
-    /// outputs or names, and nothing that says who ran it (cl-1006).
-    pub send_performance_data: bool,
     /// Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
     #[serde(default)]
     pub dev: bool,

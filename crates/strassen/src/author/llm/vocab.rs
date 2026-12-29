@@ -603,6 +603,15 @@ impl Grammar {
     pub fn json_schema(text: impl Into<String>) -> Self {
         Self::JsonSchema(Schema { text: text.into(), read: OnceLock::new() })
     }
+
+    /// Validate this grammar eagerly (for JSON schemas, checks the full `JsonSchema::parse`
+    /// grammar subset before generation).
+    pub fn validate(&self) -> AuthorResult<()> {
+        match self {
+            Self::JsonSchema(schema) => schema.read().map(|_| ()),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A JSON schema as it was written. The first answer held to it reads it, once for all.

@@ -454,7 +454,7 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     let placed = crate::placement::verify_project_machine(&api.calcifer.store, &open.id, &root, "local").unwrap();
     let sending = run(&going);
     std::fs::rename(&root, &away).unwrap();
-    let sent = api.calcifer.deliver(&sending, "local", &link, &placed, vec![]).await;
+    let sent = api.calcifer.deliver(&sending, "local", &link, &placed, vec![], None).await;
     std::fs::rename(&away, &root).unwrap();
     assert!(matches!(&sent, Err(crate::Stop::Waiting(_))), "{:?}", sent.err());
 
@@ -626,7 +626,7 @@ async fn a_run_whose_folder_was_moved_is_sent_again() {
     };
     let id = asked(&api, &root).await;
     let rewritten = v1::Json::parse(r#"{"prompt":"as it was rewritten"}"#).unwrap();
-    store.prepared(id.as_str(), Some(rewritten.clone()), None, "info", "Prompt enhanced.").unwrap();
+    store.prepared(id.as_str(), Some(rewritten.clone()), None, None, "info", "Prompt enhanced.").unwrap();
     let again = |(state, attempt, run): (State, u32, ::api::calcifer::Run), number: u32| {
         assert_eq!((state, attempt, run.machine.as_deref()), (State::Queued, number, Some("local")));
         assert_eq!(run.retry.unwrap().to_string(), format!("attempt {number} of 3: its project's folder was moved while it ran"));
@@ -785,7 +785,7 @@ async fn a_file_that_nobody_claims_is_not_fetched_again() {
             assert_eq!(kept(&at).len(), usize::from(when == "listed"));
             if deleted {
                 folder.update_lock(|lock| drop(lock.bury("shot"))).unwrap();
-                purge::purge(&folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+                purge::purge(&folder, now_ms() + purge::window_ms() + 1).unwrap();
             } else {
                 folder.update_walk(|walk| {
                     walk.walk.runs.remove(&number);

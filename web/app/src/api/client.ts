@@ -20,6 +20,11 @@ import type {
   Code,
   Copied,
   Copies,
+  DirectorCleared,
+  DirectorSend,
+  DirectorSendReply,
+  DirectorStopped,
+  DirectorThread,
   Draft,
   Drafts,
   Ended,
@@ -122,6 +127,8 @@ export interface EnhanceAssetRequest {
   mode?: string
   speculative?: boolean
   force?: boolean
+  /** Semantic reference IDs explicitly pinned by the user (`locked_include: true`, `cl-1851`). */
+  pinned_references?: string[]
 }
 
 /** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
@@ -135,6 +142,9 @@ export interface EnhanceAssetResponse {
   timing_ms?: number
   note?: string
   inferred_params?: Record<string, JsonValue>
+  selected_references?: string[]
+  omitted_references?: string[]
+  pinned_references?: string[]
 }
 
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
@@ -164,9 +174,11 @@ export interface NodeTakeSnapshot {
   run_id?: string
   tool?: string
   routed?: AutoRouteProvenance | null
-  inferred_params?: Record<string, JsonValue> | null
   seed?: number
   fields?: Record<string, JsonValue> | null
+  inferred_params?: Record<string, JsonValue> | null
+  selected_references?: string[]
+  omitted_references?: string[]
   error?: ErrorBody | null
   execution_ms?: number
   warnings?: string[]
@@ -411,12 +423,14 @@ export class Client {
     throw failure
   }
 
-  private write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
+  write<T>(method: string, path: string, body: unknown, key?: string, options?: Options): Promise<T> {
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     const text = JSON.stringify(body)
     const asked = keyOf(method, path, text, key, options?.action)
     if (asked) headers["Idempotency-Key"] = asked
-    return this.json(path, { method, headers, body: text }, options)
+    return this.send(path, { method, headers, body: text }, options).then((res) =>
+      res.status === 204 ? (undefined as T) : (res.json() as Promise<T>),
+    )
   }
 
   status(): Promise<CalciferStatus> {
@@ -427,8 +441,10 @@ export class Client {
     return this.json("/v1/settings", { signal })
   }
 
-  changeSettings(settings: Settings): Promise<Settings> {
-    return this.write("PUT", "/v1/settings", settings)
+  /** Changes one of this computer's settings and answers all: the others stay as they are, whatever this page read before. */
+  async changeSetting(key: string, value: string): Promise<Settings> {
+    await this.write("PATCH", "/v1/settings", { key, value })
+    return this.settings()
   }
 
   /** How the page looks everywhere (cl-1097); none: never set here. */
@@ -694,14 +710,14 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -728,6 +744,26 @@ export class Client {
   /** Changes a message in line, or sends it. */
   changeMessage(id: string, name: string, take: string, change: MessageChange, write: WriteInTurn): Promise<MessageNow[]> {
     return this.write("PATCH", `${project(id)}/assets/${encodeURIComponent(name)}/messages/${take}`, change, undefined, write)
+  }
+
+  /** Reads the focused video node's Qwen-4 Director Chat thread (cl-1846). */
+  directorThread(id: string, name: string): Promise<DirectorThread> {
+    return this.json(`${project(id)}/assets/${encodeURIComponent(name)}/director`)
+  }
+
+  /** Sends one user message to the focused video node's Qwen-4 Director Chat (cl-1846). */
+  sendDirectorMessage(id: string, name: string, body: DirectorSend, write: Write = {}): Promise<DirectorSendReply> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director`, body, undefined, write)
+  }
+
+  /** Stops any active Qwen-4 Director Chat turn on the focused video node (cl-1846). */
+  stopDirector(id: string, name: string, write: Write = {}): Promise<DirectorStopped> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/stop`, {}, undefined, write)
+  }
+
+  /** Clears the focused video node's Director Chat thread (cl-1846). */
+  clearDirectorThread(id: string, name: string, write: Write = {}): Promise<DirectorCleared> {
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/director`, undefined, undefined, write)
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */
@@ -793,6 +829,16 @@ export class Client {
   /** One take or version off its box. Its number is kept, and its file until `reclaim`. */
   discardVersion(id: string, name: string, number: number, write: Write = {}): Promise<VersionMoved> {
     return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}`, {}, undefined, write)
+  }
+
+  /** Plays `film` for its timeline shot from now on until the shot changes or gets a newer film (cl-1845). */
+  chooseShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
+  }
+
+  /** Discards one timeline shot film (undoable via project history, cl-1845). */
+  discardShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
+    return this.write("DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, {}, undefined, write)
   }
 
   /** This version was looked at: it leaves the box's `unseen` in its project-owned activity journal (cl-928). No key: saying it twice is saying it once. */
@@ -930,6 +976,11 @@ export class Client {
   /** Asset `name`'s renders that wait for room for their prompt's rewriter go with the prompt as it was written (cl-1762). */
   async asWritten(id: string, name: string, once?: AbortSignal): Promise<void> {
     await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
+  }
+
+  /** Asset `name`'s renders that wait for a person's word may download to this computer; with `budget`, the models there may take that much. */
+  async agreeToDownloads(id: string, name: string, budget?: number, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/downloads`, { method: "POST", body: JSON.stringify({ budget_bytes: budget }), headers: { "Content-Type": "application/json" } }, { once })
   }
 
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */
@@ -1138,6 +1189,11 @@ export class Client {
 
   model(name: string, signal?: AbortSignal): Promise<ModelDetail> {
     return this.json(model(name), { signal })
+  }
+
+  /** What a box shows of a model: its triggers, strength, tags and family, as this computer keeps them; without its releases. */
+  keptModel(name: string, signal?: AbortSignal): Promise<ModelDetail> {
+    return this.json(`${model(name)}?kept=true`, { signal })
   }
 
   /** The families a model's weights can verify as, for its owner to pick from. */
