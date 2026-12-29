@@ -759,7 +759,7 @@ async fn sent(project: &Project, take: &str) -> folder::Pending {
 }
 
 /// The rewrite `run` ends on its machine with `end`.
-fn rewrite_ends(api: &Arc<Api>, store: &super::ProjectStore, run: &RunRow, end: Result<Value, Error>) {
+pub(super) fn rewrite_ends(api: &Arc<Api>, store: &super::ProjectStore, run: &RunRow, end: Result<Value, Error>) {
     store.place(run.id.as_str(), "rental").unwrap();
     store.mark_sent(run.id.as_str(), "rental").unwrap();
     let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };

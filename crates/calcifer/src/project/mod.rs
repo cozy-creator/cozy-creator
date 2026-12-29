@@ -56,6 +56,8 @@ mod timeline_kept_tests;
 #[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
+mod old_boxes_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
