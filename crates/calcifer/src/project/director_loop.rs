@@ -4470,6 +4470,12 @@ async fn run_approved_loop(
                                         .map_err(|why| Error::new(Kind::Validation, "timeline_invalid", why.to_string()))?;
                                     let from = (f64::from(offset_frames + frame) / fps).min(until - cutouts::LEAST_S).max(began);
                                     with_cutout(timeline.clone(), &src_shot.id, at_s, &args.label, &args.subject, args.place, &args.target_shot_ids)?;
+                                    // H3 looks for them in the shot's words.
+                                    let doc = Doc::load(&project.folder)?;
+                                    let silent = args.target_shot_ids.iter().filter_map(|id| timeline.shot(id)).find(|shot| video_timeline::says(&doc.expand_text_mentions(&shot.prompt, &[]), &args.label) == video_timeline::Said::Never);
+                                    if let Some(silent) = silent {
+                                        return Err(Error::new(Kind::Validation, "whom_unsaid", format!("Shot `{}` never says `{}`, so H3 wouldn't know where they are in it. Say in its prompt what they do there, by that name, with edit_video_timeline. Then take them over.", silent.id, args.label)));
+                                    }
                                     let look = json!({
                                         "looks": format!("{}: {}", args.label, args.subject),
                                         "place": args.place,
@@ -4933,11 +4939,6 @@ fn with_cutout(mut tl: Timeline, from_shot_id: &str, at_s: f64, label: &str, sub
     tl.schedule().map_err(|cycle| {
         Error::new(Kind::Validation, "timeline_cycle", format!("With `{label}` from `{from_shot_id}`, these shots would wait for each other: {}.", cycle.cycle_shots.join(" -> ")))
     })?;
-    // H3 looks for them in the shot's words.
-    let silent = |id: &&String| tl.shot(id).is_some_and(|shot| video_timeline::said_plainly(&shot.prompt, label).is_none());
-    if let Some(silent) = target_shot_ids.iter().find(silent) {
-        return Err(Error::new(Kind::Validation, "whom_unsaid", format!("Shot `{silent}` never says `{label}`, so H3 wouldn't know where they are in it. Say in its prompt what they do there, by that name, with edit_video_timeline. Then take them over.")));
-    }
     Ok(tl)
 }
 

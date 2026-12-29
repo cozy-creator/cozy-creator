@@ -658,17 +658,38 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
     now
 }
 
-/// Where `text` first says `name` as a word of its own, in any case, outside what's spoken (`<d>…</d>`).
-pub(super) fn said_plainly(text: &str, name: &str) -> Option<std::ops::Range<usize>> {
+/// How a shot's words name somebody.
+#[derive(Debug, PartialEq)]
+pub(super) enum Said {
+    /// As a mention: `<Mara>`.
+    Mentioned,
+    /// As words of their own, first here.
+    Plainly(std::ops::Range<usize>),
+    Never,
+}
+
+/// How `text` names `name`, in any case. What's spoken (`<d>…</d>`) names nobody, nor does another mention that holds the name.
+pub(super) fn says(text: &str, name: &str) -> Said {
+    if extract_bracketed_mentions(text).iter().any(|inner| name_key(inner) == name_key(name)) {
+        return Said::Mentioned;
+    }
     let (long, wanted) = (name.chars().count(), name.to_lowercase());
-    let mut spoken = false;
-    text.char_indices().find_map(|(at, _)| {
+    let alone = |next: Option<char>| next.is_none_or(|next| !next.is_alphanumeric());
+    let (mut at, mut spoken) = (0, false);
+    while let Some(first) = text[at..].chars().next() {
         let rest = &text[at..];
-        spoken = (spoken || rest.starts_with("<d>")) && !rest.starts_with("</d>");
+        if first == '<' && let Some(end) = rest[1..].find(['<', '>', '\n']).filter(|end| rest[1 + end..].starts_with('>')) {
+            spoken = match &rest[1..1 + end] { "d" => true, "/d" => false, _ => spoken };
+            at += end + 2;
+            continue;
+        }
         let end = at + rest.char_indices().nth(long).map_or(rest.len(), |(end, _)| end);
-        let alone = |next: Option<char>| next.is_none_or(|next| !next.is_alphanumeric());
-        (!spoken && long > 0 && text[at..end].to_lowercase() == wanted && alone(text[..at].chars().next_back()) && alone(text[end..].chars().next())).then_some(at..end)
-    })
+        if !spoken && long > 0 && text[at..end].to_lowercase() == wanted && alone(text[..at].chars().next_back()) && alone(text[end..].chars().next()) {
+            return Said::Plainly(at..end);
+        }
+        at += first.len_utf8();
+    }
+    Said::Never
 }
 
 /// The sound that H3 hears as it makes `shot`: where in the shot each piece begins, and where it ends by itself.
@@ -1161,11 +1182,11 @@ pub(super) fn prepare_shot_inputs(
 
     // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
     let mut expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
-    // H3 only looks at a picture whose name stands in angle brackets. Whoever is taken over is meant by their plain name too.
-    for (name, _) in whom.values().filter(|(_, key)| key.is_some()) {
-        if !extract_bracketed_mentions(&expanded_prompt).iter().any(|inner| name_key(inner) == name_key(name))
-            && let Some(said) = said_plainly(&expanded_prompt, name)
-        {
+    // H3 only looks at a picture whose name stands in angle brackets. Whoever is taken over is meant by their plain name too, the longer name first.
+    let mut seen: Vec<&str> = whom.values().filter(|(_, key)| key.is_some()).map(|(name, _)| *name).collect();
+    seen.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in seen {
+        if let Said::Plainly(said) = says(&expanded_prompt, name) {
             expanded_prompt.replace_range(said, &format!("<{name}>"));
         }
     }

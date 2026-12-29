@@ -166,7 +166,7 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
-        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.")).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("<Mara> feeds the gulls over the bay.")).await;
         proposes(&film, &[S1, "s2"]).await;
         let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
         let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render("s2"), watch("s2"), accept("s2"), and(accept(S1), mara), render("s2"), watch("s2"), accept("s2")]);
@@ -180,6 +180,30 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
         let done = ends(&film, end).await;
         assert!(qwen4.was_told("Shot `s2` says something else now"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await, film.films(S1).len(), film.films("s2").len()), (DirectorLoopStatus::Completed, 4, 1, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Two are taken over, and one's name holds the other's: each is shown to H3 where they're named, and a mention that holds a name stays whole.
+#[test]
+fn each_who_is_taken_over_is_named_to_h3() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara Lind walks in as Mara waves.")).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let takes = |name: &str| calls("extract_subject_anchor", json!({"shot_id": S1, "label": name, "subject": format!("{name}, a woman in a coat"), "target_shot_ids": ["s2"]}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(takes("Mara"), takes("Mara Lind")), render("s2"), watch("s2"), and(accept(S1), accept("s2"))]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        let still = still_at(root.path());
+        film.searched(2, Ok(Some(&still))).await;
+        film.searched(3, Ok(Some(&still))).await;
+        let words = film.sent(4).await["prompt"]["text"].as_str().unwrap().to_owned();
+        assert!(words.starts_with("<Mara Lind> walks in as <Mara> waves."), "{words}");
+        film.makes(4).await;
+        let done = ends(&film, end).await;
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 4), "{}: {}", done.status_message, qwen4.told.lock().unwrap());
         film.api.down().await.unwrap();
     });
 }

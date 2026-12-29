@@ -765,14 +765,19 @@ pub(super) fn still_at(root: &std::path::Path) -> PathBuf {
     still
 }
 
-/// Where a name is said, that H3 is to see somebody by: as a word of its own, and not in what's spoken.
+/// How a shot's words name somebody whom H3 is to see: as a mention or as words of their own, not in what's spoken, and not within another mention.
 #[test]
-fn a_plain_name_is_found_where_it_means_somebody() {
-    let said = |text: &str| super::video_timeline::said_plainly(text, "Mara").map(|at| text[at].to_owned());
-    assert_eq!(said("[Shot 1] [0:00] MARA's coat is wet."), Some("MARA".into()));
-    assert_eq!(said("Marathon runners, and Tamara."), None);
-    assert_eq!(said("He calls: <d>[English] Mara!</d> Nobody comes."), None);
-    assert_eq!(said("Über die Brücke geht Mara"), Some("Mara".into()));
+fn a_shots_words_name_somebody() {
+    use super::video_timeline::{Said, says};
+    let plainly = |text: &str, before: &str| assert_eq!(says(text, "Mara"), Said::Plainly(before.len()..before.len() + 4), "{text}");
+    plainly("[Shot 1] [0:00] MARA's coat is wet.", "[Shot 1] [0:00] ");
+    plainly("Über die Brücke geht Mara", "Über die Brücke geht ");
+    plainly("<Mara Portrait> hangs on the wall as Mara comes in.", "<Mara Portrait> hangs on the wall as ");
+    plainly("As in <mara:1.2s>, Mara sits. <d>[English] Mara!</d>", "As in <mara:1.2s>, ");
+    for never in ["Marathon runners, and Tamara.", "He calls: <d>[English] Mara!</d> Nobody comes.", "<Mara Portrait> hangs on the wall."] {
+        assert_eq!(says(never, "Mara"), Said::Never, "{never}");
+    }
+    assert_eq!(says("Rain. <mara> runs, and Mara falls.", "Mara"), Said::Mentioned);
 }
 
 /// Whom a shot takes over is looked for in the film of the shot they were in, shown to H3 by their name, and not looked for again while neither changed.
