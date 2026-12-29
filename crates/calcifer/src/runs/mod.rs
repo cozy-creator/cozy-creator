@@ -2482,16 +2482,18 @@ pub(crate) mod tests {
     }
 
     /// The rental `name` is up: it takes each run it's sent, and ends none.
-    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
-        up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new);
+    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) -> std::sync::Arc<crate::compute_machine::tests::Told> {
+        up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new)
     }
 
-    fn up_with(api: &crate::api::Api, row: crate::store::MachineRow, machine: fn(&str) -> crate::compute_machine::tests::FakeMachine) {
+    fn up_with(api: &crate::api::Api, row: crate::store::MachineRow, machine: fn(&str) -> crate::compute_machine::tests::FakeMachine) -> std::sync::Arc<crate::compute_machine::tests::Told> {
         let address = format!("in-process://{}", row.name);
         let machine = machine(&address);
+        let told = machine.told.clone();
         let endpoint = crate::store::Endpoint { worker_id: row.name.clone(), address, addresses: vec![], pin: [0; 32] };
         let row = crate::store::MachineRow { endpoint: Some(endpoint), state: ::api::calcifer::MachineState::Ready, ..row };
         api.calcifer.put_machine_with_link(&row, crate::link::Link::from_machine(std::sync::Arc::new(machine))).unwrap();
+        told
     }
 
     /// Waits until a run of project `id` is `wanted`.

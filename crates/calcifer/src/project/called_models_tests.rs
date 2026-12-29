@@ -1073,6 +1073,138 @@ fn a_long_shot_waits_for_room_for_what_divides_it() {
     });
 }
 
+/// Two boxes of 30 s, `Cat` and `Dog`, which H3 makes in three segments each, rendered together on one rental that takes what it's sent. `cut`: their
+/// words are divided on their timelines, else Qwen4 is asked.
+async fn two_long_shots(root: &std::path::Path, cut: bool) -> (Arc<Api>, Arc<Project>, Arc<crate::compute_machine::tests::Told>) {
+    let (api, project) = room_for_10(root).await;
+    free(&api, 300);
+    let told = crate::runs::tests::up(&api, root, "rental");
+    for name in ["Cat", "Dog"] {
+        let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": format!("{name}: a walk of half a minute."), "duration_s": 30}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        if !cut { continue }
+        let segments: Vec<Value> = [0, 243, 481, 720].windows(2).enumerate().map(|(n, at)| json!({"start": at[0], "end": at[1], "prompt": format!("{name} part {}", n + 1), "ends": "It stands"})).collect();
+        let shot = json!({"id": "a", "start": 0, "end": 720, "cut": true, "prompt": format!("{name}: a walk of half a minute."), "same": {"look": "Anime"}, "segments": segments});
+        let timeline = json!({"fields": {"video_timeline": {"version": 1, "frames": 720, "fps": {"num": 24, "den": 1}, "generate": [shot]}}});
+        assets::patch(State(api.clone()), Path((project.id.clone(), name.into())), Ok(Bytes::from(timeline.to_string()))).await.map(drop).unwrap_or_else(|refused| panic!("{:?}", refused.0));
+    }
+    renders(&api, &project, json!({"names": ["Cat", "Dog"], "on": ["rental"]})).await;
+    (api, project, told)
+}
+
+/// Which segment of which shot each request of H3's was that `told`'s machine got, in their order, and the id it went under. Words that are no
+/// segment's stand as they are.
+fn segments_sent(told: &crate::compute_machine::tests::Told) -> Vec<(String, String)> {
+    let asked = told.asked.lock().unwrap();
+    let words = asked.iter().filter_map(|run| {
+        let sent: Value = serde_json::from_str(run.spec.payload.as_ref()?.get()).unwrap();
+        sent.get("duration_s")?;
+        Some((sent["prompt"]["text"].as_str().or(sent["prompt"].as_str())?.to_owned(), run.id.clone()))
+    });
+    let named = |text: String| ["Cat", "Dog"].iter().flat_map(|name| (1..4).map(move |n| format!("{name} part {n}"))).find(|part| {
+        // The one before is told too, as the picture begins with its end.
+        text.contains(part.as_str())
+    }).unwrap_or(text);
+    words.map(|(text, id)| (named(text), id)).collect()
+}
+
+/// The words of `name`'s shot are divided, once Qwen4 was asked on the machine.
+async fn divides(api: &Arc<Api>, project: &Project, name: &str) {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let asked = async { loop {
+        let runs = store.runs(&RunFilter { limit: 99, ..Default::default() }).unwrap().0;
+        let of = |run: &crate::store::RunRow| run.target.ends_with("/divide") && run.state == crate::store::State::Accepted && run.spec.payload.as_ref().unwrap().get().contains(name);
+        if let Some(run) = runs.into_iter().find(of) { break run }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    } };
+    let run = comes(project, &format!("the question to divide {name}"), asked).await;
+    let segments: Vec<Value> = (1..4).map(|n| json!({"happens": format!("{name} part {n}."), "ends": "It stands.", "in_picture": [], "place_in_picture": true})).collect();
+    let same = json!({"look": "Anime", "people": [], "place": "", "light": "", "camera": "", "sound": "", "music": ""});
+    api.calcifer.ended_here(&run.id, Ok(json!({"same": same, "segments": segments, "warnings": []})));
+}
+
+/// The machine has made what it was sent as `id`.
+async fn made(api: &Arc<Api>, project: &Project, told: &crate::compute_machine::tests::Told, id: &str) {
+    use sha2::Digest as _;
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let run = store.run(id.split('~').next().unwrap()).unwrap().unwrap();
+    let goes = api.calcifer.prompt(&run).unwrap().goes.unwrap();
+    let film = Bytes::from(format!("the film of {id}"));
+    let video = v1::Product { output: "video".into(), digest: format!("sha256:{}", hex::encode(sha2::Sha256::digest(&film))), rev: 1, length: film.len() as u64, media_type: "video/mp4".into(), ..Default::default() };
+    let result = json!({"video": {"num_frames": goes.ends()[goes.made.len()]}});
+    told.made.lock().unwrap().insert((id.to_owned(), "video".into()), film);
+    told.ends.lock().unwrap().insert(id.to_owned(), v1::Outcome { status: "succeeded".into(), result: v1::Json::parse(&result.to_string()).ok(), outputs: vec![video], ..Default::default() });
+}
+
+async fn sent_so_far(project: &Project, told: &crate::compute_machine::tests::Told, count: usize) -> Vec<(String, String)> {
+    comes(project, &format!("request {count}"), async { while segments_sent(told).len() < count { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+    segments_sent(told)
+}
+
+/// Both shots are made to their ends, and each segment was sent once, in its order.
+async fn to_their_ends(api: &Arc<Api>, project: &Project, told: &crate::compute_machine::tests::Told) {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let mut done = std::collections::BTreeSet::new();
+    let ends = async { loop {
+        for (_, id) in segments_sent(told) {
+            if !told.ends.lock().unwrap().contains_key(&id) && done.insert(id.clone()) { made(api, project, told, &id).await; }
+        }
+        let shots: Vec<_> = store.runs(&RunFilter { limit: 99, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("minimax-h3")).collect();
+        if shots.iter().all(|run| run.state == crate::store::State::Settled) { break shots.into_iter().map(|run| run.status).collect::<Vec<_>>() }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    } };
+    let ended = comes(project, "their ends", ends).await;
+    assert!(ended.len() == 2 && ended.iter().all(|status| *status == Some(api::calcifer::Status::Completed)), "{ended:?}");
+    let sent = segments_sent(told);
+    for name in ["Cat", "Dog"] {
+        let of: Vec<&str> = sent.iter().map(|(words, _)| words.as_str()).filter(|words| words.starts_with(name)).collect();
+        assert_eq!(of, [1, 2, 3].map(|n| format!("{name} part {n}")), "{sent:?}");
+    }
+}
+
+/// Runs that go to a machine together are sent in one admission. A long shot whose words Qwen4 still divides isn't among them: it would be
+/// sent as its first segment with all of its words. It goes by itself once they're divided.
+#[test]
+fn a_long_shot_is_sent_once_its_words_are_divided() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, told) = two_long_shots(root.path(), false).await;
+        divides(&api, &project, "Cat").await;
+        let sent = sent_so_far(&project, &told, 1).await;
+        assert_eq!(sent.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 1"]);
+        divides(&api, &project, "Dog").await;
+        let sent = sent_so_far(&project, &told, 2).await;
+        assert_eq!(sent.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 1", "Dog part 1"]);
+        to_their_ends(&api, &project, &told).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// A long shot whose first segment is made waits for that film to come here before its next is written. Another run of its batch that's
+/// sent meanwhile doesn't take the old segment along again.
+#[test]
+fn a_segment_that_is_made_isnt_sent_again_with_another_run() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, told) = two_long_shots(root.path(), true).await;
+        let sent = sent_so_far(&project, &told, 2).await;
+        let id = |name: &str| sent.iter().find(|(words, _)| words.starts_with(name)).unwrap_or_else(|| panic!("{sent:?}")).1.clone();
+        let (cat, dog) = (id("Cat"), id("Dog"));
+        told.slow.send_modify(|slow| drop(slow.insert((dog.clone(), "video".into()))));
+        made(&api, &project, &told, &dog).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let waits = || store.run(&dog).unwrap().is_some_and(|run| run.state == crate::store::State::Queued);
+        comes(&project, "the wait for its film", async { while !waits() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        made(&api, &project, &told, &cat).await;
+        let sent = sent_so_far(&project, &told, 3).await;
+        assert_eq!(sent[2..].iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 2"], "{sent:?}");
+        assert!(waits());
+        told.slow.send_modify(|slow| slow.clear());
+        to_their_ends(&api, &project, &told).await;
+        api.down().await.unwrap();
+    });
+}
+
 const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
 
 /// A project and a rental with room for 10 GB. H3 needs 6 GB there, P-H3-Image as well, and Qwen4 37.
