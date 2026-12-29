@@ -145,9 +145,10 @@ impl Film {
         self.project.jobs.board().jobs.iter().filter(|job| job.asset == "Movie").map(|job| (job.state, job.why.clone().or(job.error.as_ref().map(|error| error.message.clone())).unwrap_or_default())).collect()
     }
 
-    /// Every render asked is done.
+    /// Every render asked is done, and the board says so too: an ending is written there first, beside the job that's still in the walk.
     async fn is_over(&self) {
-        let over = async { while !self.project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        let open = || !self.project.folder.walk_now().unwrap().walk.asks.is_empty() || self.project.jobs.board().jobs.iter().any(|job| matches!(job.state, JobState::Waiting | JobState::Running));
+        let over = async { while open() { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), over).await.unwrap_or_else(|_| panic!("it isn't over: {:?}", self.project.jobs.board().ended));
     }
 
@@ -866,6 +867,8 @@ fn a_shot_is_made_without_whom_nobody_finds() {
         assert!(sent["prompt"].to_string().contains("Mara walks back") && !sent["prompt"].to_string().contains("<Mara>"), "{sent}");
         film.makes(3).await;
         film.lands(1).await;
+        let picture = reqwest::get(format!("{}/assets/Movie/shots/s2/refs/0/picture", film.at)).await.unwrap();
+        assert_eq!((picture.status(), shows(&picture)), (reqwest::StatusCode::OK, "unfound"), "a frame that H3 never got is told as one");
         assert!(film.warnings().iter().any(|said| said.starts_with("No picture of Mara was found in the shot they were in")), "{:?}", film.warnings());
         film.api.down().await.unwrap();
     });
@@ -1030,6 +1033,173 @@ fn both_shots_are_told_how_many_frames_go_on() {
         film.lands(1).await;
         assert_eq!(film.takes(), [1, 1]);
         film.api.down().await.unwrap();
+    });
+}
+
+/// What a reference's picture is, by the route's own word.
+fn shows(answer: &reqwest::Response) -> &str { answer.headers().get("cozy-picture").and_then(|shows| shows.to_str().ok()).unwrap_or_default() }
+
+/// A shot reference's picture route serves the cached cutout once cut out, else the referenced frame from the source shot's playing film (cached
+/// under `clips/<film-64-hex>-...`), and returns 404 without starting any GPU work when no film exists yet.
+#[test]
+fn a_shot_references_picture_shows_its_cutout_or_frame_and_follows_its_second() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let still = still_at(root.path());
+        let cutout_bytes = std::fs::read(&still).unwrap();
+        let http = reqwest::Client::new();
+        let pic_url = |shot: &str, idx: usize| format!("{}/assets/Movie/shots/{shot}/refs/{idx}/picture", film.at);
+
+        film.changes(|plan| {
+            with_mara(plan);
+            plan["shots"][1]["refs"].as_array_mut().unwrap().push(json!({
+                "kind": "shot_frame", "shot_id": "s1", "selector": {"by": "last"}
+            }));
+        }).await;
+
+        // Before the source shot has a film, every valid/invalid picture ask returns 404 without starting any run.
+        for (shot, idx) in [("s2", 0), ("s2", 1), ("s2", 9), ("unknown", 0)] {
+            let res = http.get(pic_url(shot, idx)).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{shot}[{idx}]");
+        }
+        assert_eq!(film.runs().await, 0, "fetching reference pictures must never start GPU work");
+
+        // Render s1; while s2's cutout search (run 2) has not settled yet, the route extracts and serves s1's frame on demand.
+        film.renders().await;
+        film.makes(1).await;
+        let _ = film.run(2).await;
+
+        let res0 = http.get(pic_url("s2", 0)).send().await.unwrap();
+        assert_eq!(res0.status(), reqwest::StatusCode::OK);
+        assert_eq!(res0.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+        assert_eq!(res0.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(shows(&res0), "unsought", "the whole frame, as nobody has been cut out yet");
+        let etag0 = res0.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).unwrap().to_owned();
+        let frame_1s = res0.bytes().await.unwrap();
+        assert!(frame_1s.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG bytes");
+
+        // Conditional request with matching ETag answers 304 Not Modified.
+        let not_mod = http.get(pic_url("s2", 0)).header(reqwest::header::IF_NONE_MATCH, &etag0).send().await.unwrap();
+        assert_eq!(not_mod.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        // Plain frame ref (refs[1], `last`) serves a different frame from the same film.
+        let res1 = http.get(pic_url("s2", 1)).send().await.unwrap();
+        assert_eq!(res1.status(), reqwest::StatusCode::OK);
+        assert_eq!(shows(&res1), "frame");
+        let frame_last = res1.bytes().await.unwrap();
+        assert!(frame_last.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(frame_1s, frame_last, "1.0s and last frame should differ");
+
+        // Once the cutout is cached by #6461, the route serves the exact cutout PNG (and matches shot ID by canonical name_key).
+        film.searched(2, Ok(Some(&still))).await;
+        film.makes(3).await;
+        film.lands(1).await;
+        film.is_over().await;
+
+        let res_cutout = http.get(pic_url("S2", 0)).send().await.unwrap();
+        assert_eq!(res_cutout.status(), reqwest::StatusCode::OK);
+        assert_eq!(res_cutout.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(shows(&res_cutout), "cutout");
+        assert_eq!(res_cutout.bytes().await.unwrap().as_ref(), cutout_bytes.as_slice());
+
+        // Picking another second (3.0s) immediately serves that second's frame under `clips/<film-64-hex>-...`.
+        film.changes(|plan| plan["shots"][1]["refs"][0]["selector"] = json!({"by": "seconds", "at_s": 3.0})).await;
+        let res_3s = http.get(pic_url("s2", 0)).send().await.unwrap();
+        assert_eq!(res_3s.status(), reqwest::StatusCode::OK);
+        let frame_3s = res_3s.bytes().await.unwrap();
+        assert!(frame_3s.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(frame_3s.as_ref(), cutout_bytes.as_slice());
+        assert_ne!(frame_3s, frame_1s);
+
+        // Every cached cutout and extracted frame sits under `clips/<film-64-hex>-...` so deleting the film purges them all.
+        let of = super::folder::hash(&film.clip).unwrap();
+        let clips_dir = film.project.folder.dir.join(crate::private_io::OWN).join("clips");
+        let names: Vec<String> = std::fs::read_dir(&clips_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.len() >= 4, "expected cutout + 3 extracted frames in clips/: {names:?}");
+        assert!(names.iter().all(|name| crate::runs::clip::is_of(name, &of)), "unexpected non-film clip files: {names:?}");
+
+        film.api.down().await.unwrap();
+    });
+}
+
+/// For an encrypted project, the reference picture route keeps extracted frames and cutouts strictly inside the encrypted project folder, sets
+/// `private, no-store`, and refuses access once the project is locked.
+#[test]
+fn a_shot_references_picture_stays_in_an_encrypted_project_and_stops_when_locked() {
+    use super::vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, make_api, open_test_vault};
+    if without_ffmpeg() { return }
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let (temp, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = platform::durable::canonical(temp.path()).unwrap();
+        let api = make_api(&root);
+        let vault = open_test_vault(&api, &root, "refpic", "one");
+        clocks_off(&vault.root);
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let film = Film::within(api, project, own.path()).await;
+        let still = still_at(own.path());
+        let cutout_bytes = std::fs::read(&still).unwrap();
+        let http = reqwest::Client::new();
+        let url = format!("{}/assets/Movie/shots/s2/refs/0/picture", film.at);
+
+        let leaked = |needle: &[u8], inside_dir: &std::path::Path| -> (Vec<PathBuf>, bool) {
+            let (mut dirs, mut outside, mut inside) = (vec![root.clone()], vec![], false);
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                    if entry.is_dir() { dirs.push(entry); continue }
+                    let held = std::fs::read(&entry).unwrap_or_default();
+                    if !held.windows(needle.len()).any(|part| part == needle) { continue }
+                    if entry.starts_with(inside_dir) { inside = true } else { outside.push(entry) }
+                }
+            }
+            (outside, inside)
+        };
+
+        film.changes(with_mara).await;
+        assert_eq!(http.get(&url).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+
+        film.renders().await;
+        film.makes(1).await;
+        let _ = film.run(2).await;
+
+        let res_frame = http.get(&url).send().await.unwrap();
+        assert_eq!(res_frame.status(), reqwest::StatusCode::OK);
+        assert_eq!(res_frame.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        let frame_bytes = res_frame.bytes().await.unwrap();
+        assert!(frame_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let frame_part = &frame_bytes[frame_bytes.len() / 2..][..frame_bytes.len().min(64).min(frame_bytes.len() - frame_bytes.len() / 2)];
+        assert_eq!(leaked(frame_part, &film.project.folder.dir), (vec![], true), "extracted frame must stay inside encrypted view");
+
+        film.searched(2, Ok(Some(&still))).await;
+        film.makes(3).await;
+        film.lands(1).await;
+        film.is_over().await;
+
+        let res_cutout = http.get(&url).send().await.unwrap();
+        assert_eq!(res_cutout.status(), reqwest::StatusCode::OK);
+        assert_eq!(res_cutout.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(res_cutout.bytes().await.unwrap().as_ref(), cutout_bytes.as_slice());
+        assert_eq!(leaked(&cutout_bytes, &film.project.folder.dir), (vec![], true), "cutout must stay inside encrypted view");
+
+        // Lock the vault and confirm the picture route refuses access cleanly without leaking bytes.
+        let Film { api, at, project, .. } = film;
+        drop(project);
+        let locked = http.post(format!("{at}/vault")).json(&json!({"action": "lock"})).send().await.unwrap();
+        assert!(locked.status().is_success(), "lock failed: {} {}", locked.status(), locked.text().await.unwrap());
+
+        let denied = http.get(&url).send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(denied.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        let denied_body = denied.text().await.unwrap();
+        assert!(denied_body.contains("project_locked"), "{denied_body}");
+
+        api.down().await.unwrap();
     });
 }
 
