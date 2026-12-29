@@ -1281,6 +1281,15 @@ impl Engine {
         Stoppable { engine: self.clone(), key, stop }
     }
 
+    /// Run `id`'s preparation ends, as its cancel is asked for: writing the cancel down can wait for a disk that this very download keeps busy
+    /// (cl-1906). One past its point of no return goes on.
+    pub(crate) fn stops_preparing(&self, id: &str) {
+        let key = self.run_key(id);
+        let stop = self.preparations.lock().unwrap().get(&key).filter(|preparation| !preparation.committed).map(|preparation| preparation.stop.clone());
+        // With no lock held, as in `cancel`.
+        if let Some(stop) = stop { stop.cancel(); }
+    }
+
     /// The machine stops: each preparation ends, and one that registers later at once. One past its point of no return ends too, as
     /// the next start asks its Hub to finalize the same again.
     pub(crate) fn stop_preparations(&self) {

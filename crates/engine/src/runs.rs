@@ -1317,6 +1317,8 @@ impl Runs {
                 // What the machine's stop may have cut short counts for nothing. A removal reads no Hub, and removes nothing a second time.
                 _ if stoppable.interrupted() && !removes => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
+                // Stopped before its cancel is written down (`Engine::stops_preparing`), it ends as that has it.
+                Err(Refused { code: crate::published::CANCELED, .. }) if stoppable.stop.is_cancelled() => this.service.engine.end_preparation(&run, Outcome::Canceled).map(drop),
                 Err(Refused { code: crate::published::NEEDS_SIGN_IN, .. }) => this.service.engine.park(&run).or_else(|error| {
                     let why = format!("This run lacks a model, and the machine couldn't write down that it waits for it ({}). Run it again.", crate::private_io::kind(&error));
                     this.service.engine.end_preparation(&run, Outcome::Failed(Failure::machine("preparation_failed", why))).map(drop)

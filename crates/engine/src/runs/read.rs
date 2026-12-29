@@ -270,7 +270,7 @@ impl Runs {
     pub(crate) fn cancel(&self, actor: VerifiedActor, id: &str) -> Result<v1::RunState, Error> {
         match self.service.engine.get_public(reader(actor).as_deref(), id) {
             Ok(record) if !scope_allows(&record) => return Err(Error::forbidden("private_storage_scope", "the run belongs to another project storage scope")),
-            Ok(_) => {},
+            Ok(record) => self.service.engine.stops_preparing(&record.id),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {},
             Err(error) => return Err(problem(error)),
         }
