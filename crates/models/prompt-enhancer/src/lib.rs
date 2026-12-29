@@ -3051,7 +3051,7 @@ N/A";
         std::fs::create_dir(&spool).unwrap();
         let words = "Mach die Haustür in <Clip> blau";
         let setting = |name: &str, default: bool| json!({"name": name, "type": "bool", "default": default});
-        let clip = |role: &str, slot: bool| json!({"id": if slot { "plate" } else { "Clip" }, "kind": "video", "role": role, "mentioned": true, "locked_edit": slot, "locked_include": slot, "slot_only": slot});
+        let clip = |role: &str, slot: bool| json!({"id": if slot { "plate" } else { "Clip" }, "kind": "video", "role": role, "asset": "sha256:0123", "mentioned": true, "locked_edit": slot, "locked_include": slot, "slot_only": slot});
         let film = json!({"prompt": words, "target_model": "minimax-h3/generate", "prompt_form": "h3_sections", "available_assets": [clip("reference", false)],
             "inferable_params": [{"name": "duration_s", "type": "float", "min": 5.0, "max": 15.0, "default": 5.0}, setting("generate_audio", true)]});
         let edit = json!({"prompt": "Mach die Haustür in <edit:Clip> blau", "target_model": "minimax-h3/edit", "prompt_form": "h3_sections", "edit_mode": "vfx_edit",
