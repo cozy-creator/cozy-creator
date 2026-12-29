@@ -2151,7 +2151,6 @@ impl Calcifer {
             .and_then(|r| r.liveness.as_ref())?;
         report.is_stalled().then(|| Stalled {
             since_ms: report.since_ms,
-            usd_micros_per_hour: self.machines().and_then(|machines| machines.hourly(&machine)),
             machine,
         })
     }
@@ -2174,7 +2173,7 @@ impl Calcifer {
         self.opened_ms.store(store::now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Says once, on its record, that a run stopped moving: where, and what that costs. The run
+    /// Says once, on its record, that a run stopped moving, and where. The run
     /// goes on: only its owner ends it. False when no run is unsettled, Calcifer's own or an open project's, so none can stall.
     pub(crate) fn notice_stalled(&self) -> bool {
         let Ok(unsettled) = self.each_store(|store| store.unsettled()).map(|lists| lists.into_iter().flatten().collect::<Vec<_>>()) else { return true };
@@ -2186,16 +2185,15 @@ impl Calcifer {
             if run.warnings.iter().any(|warning| warning.code == "no_progress") {
                 continue;
             }
-            let rate = stalled.usd_micros_per_hour.map_or(String::new(), |micros| format!(", which costs {}/h", ::api::calcifer::usd_an_hour(micros)));
             let minutes = (store::now_ms() - stalled.since_ms) / 60_000;
             let warning = Warning {
                 code: "no_progress".into(),
                 message: format!(
-                    "Run {} hasn't made progress for {minutes}m on {}{rate}. It keeps running until you cancel it.",
+                    "Run {} hasn't made progress for {minutes}m on {}. It keeps running until you cancel it.",
                     run.name, stalled.machine
                 ),
             };
-            warn!(run = %id, "no progress for {minutes}m on {}{rate}", stalled.machine);
+            warn!(run = %id, "no progress for {minutes}m on {}", stalled.machine);
             if let Err(e) = self.warn(&id, &warning) {
                 warn!(run = %id, "{e}");
             }

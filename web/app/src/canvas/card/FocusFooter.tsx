@@ -1,5 +1,4 @@
 import { useRef } from "react"
-import { usdAnHour } from "../../panels/format"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -158,8 +157,7 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
     const since = took(Math.max(0, Date.now() - stalled.since_ms))
     return (
       <div className="status bad">
-        Stalled {since} on {stalled.machine}
-        {stalled.usd_micros_per_hour != null && ` · ${usdAnHour(stalled.usd_micros_per_hour)}/h`}{" "}
+        Stalled {since} on {stalled.machine}{" "}
         <Act
           label="Cancel"
           onClick={() => {

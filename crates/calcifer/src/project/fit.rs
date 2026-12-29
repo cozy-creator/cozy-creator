@@ -225,7 +225,7 @@ async fn timed(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec<On
 }
 
 /// What a rented card takes (`compared`) when the machine of `on`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower,
-/// or has no GPU for a job that loads a model on one: its time there, and both times and its cost a render in a line. None: a project's
+/// or has no GPU for a job that loads a model on one: its time there, and in a line both times and what that card costs an hour. None: a project's
 /// own code, or no measured card qualifies.
 async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement::Offer, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is timed by its source's benchmarks; a project's own code
@@ -245,7 +245,7 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement:
     let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
     let (offer, away) = compared(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &offers, here)?;
-    let there = format!("a rented {}, {} and {} a render", offer.card, about(away / 1e3), per_render(offer.usd_micros_per_hour, away));
+    let there = format!("a rented {} at {}/h, {} a render", offer.card, ::api::calcifer::usd_an_hour(offer.usd_micros_per_hour), about(away / 1e3));
     let line = match (cpu, on.machine.is_local()) {
         (true, _) => format!("{}. On {there}.", placement::no_gpu_why(on)),
         (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
@@ -339,12 +339,8 @@ fn gb(bytes: u64) -> String {
     format!("{} GB", (bytes as f64 / (1u64 << 30) as f64).round().max(1.0))
 }
 
-/// `ms` on `machine` and what that costs, if it costs: `about 22 min on rensuke, about $0.57`.
-pub(crate) fn takes(api: &Api, machine: &On, ms: i64) -> String {
-    let price = match machine { On::Machine(name) => api.machines.hourly(name), _ => None };
-    let price = price.filter(|hourly| *hourly > 0).map(|hourly| format!(", {}", per_render(hourly, ms as f64))).unwrap_or_default();
-    format!("{} on {machine}{price}", about(ms as f64 / 1e3))
-}
+/// `about 22 min on rensuke`.
+pub(crate) fn takes(machine: &On, ms: i64) -> String { format!("{} on {machine}", about(ms as f64 / 1e3)) }
 
 fn about(seconds: f64) -> String {
     match seconds {
@@ -530,14 +526,6 @@ fn compared(references: &References, function: &str, size: &JobSize, runs: api::
         .filter(|(_, ms)| here_ms.is_none_or(|here| here > SLOWER * ms && here - ms > LONGER_S * 1e3))
         .min_by(|a, b| cost(a).total_cmp(&cost(b)).then(a.1.total_cmp(&b.1)))
         .map(|(offer, ms)| (offer.clone(), ms))
-}
-
-/// A render's cost at `usd_micros_per_hour` for `ms`, as a person reads it: `about $0.08`, `under $0.01`.
-fn per_render(usd_micros_per_hour: i64, ms: f64) -> String {
-    match usd_micros_per_hour as f64 * ms / 3.6e6 / 1e6 {
-        usd if usd < 0.01 => "under $0.01".into(),
-        usd => format!("about ${usd:.2}"),
-    }
 }
 
 /// The repository (`org/name`) a slot's choice names, as a machine names what it downloads; empty for any other choice.

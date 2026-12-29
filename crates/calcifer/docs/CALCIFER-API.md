@@ -377,8 +377,8 @@ The machine owns its GPU width (cl-816): a lone job runs wide, several queued jo
 
 ### A run that stopped moving
 
-A running run with no progress for 10 minutes carries `stalled {since_ms, machine, usd_micros_per_hour?}` until it
-moves, and its record gets one `no_progress` warning naming the machine and its price. Nothing ends it: only its owner does.
+A running run with no progress for 10 minutes carries `stalled {since_ms, machine}` until it
+moves, and its record gets one `no_progress` warning naming the machine. Nothing ends it: only its owner does.
 
 ### A run that is slow (cl-913)
 
@@ -752,7 +752,7 @@ read settles and on `approve`, reading each asset's state, else its newest versi
   nothing says, `basis` `none`). `faster` says what a rented card takes, when the machine runs it more than 3× slower and a minute
   longer than one would, or has no GPU for a function that loads a model on one (cl-1024): of the cards the Hub rents
   (one GPU of each), only those its benchmarks (its release's, or its source's) measured, never a scaled guess, the cheapest a render
-  (price × time), the faster of those as cheap; its time there, and both times and its cost a render in a `line`. It informs: no card
+  (price × time), the faster of those as cheap; its time there, and both times and its price an hour in a `line`. It informs: no card
   is named as the one to rent (cl-1548). A time where nothing of it ran
   (here and in `tools`) is what's typical on that card: this computer's runs on it, else its release's benchmark of that card (`basis`
   `reference`), else an estimate (`scaled`, th-377): another card's benchmark times how the two compare, the median of their time ratio

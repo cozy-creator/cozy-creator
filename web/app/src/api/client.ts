@@ -783,7 +783,7 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/pause`, {}, undefined, write)
   }
 
-  /** Resumes a paused autonomous director loop ("Go on"), preserving counters and USD cap (cl-1848). */
+  /** Resumes a paused autonomous director loop ("Go on"), preserving its counters (cl-1848). */
   resumeDirectorLoop(id: string, name: string, body: DirectorLoopResume = {}, write: Write = {}): Promise<DirectorLoopView> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/resume`, body, undefined, write)
   }
