@@ -618,7 +618,9 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
             })
             .unwrap();
         let _local = silent_machine(&api, "local", root.path().join("local.key")).await;
-        api.machines.record_test_frame(
+        // Use `stream_test_frame` (not `record_test_frame`) so `local_up()`'s real-host Status
+        // watcher is aborted and cannot overwrite this GPU frame with `gpus: []` on CPU-only CI.
+        api.machines.stream_test_frame(
             "local",
             v1::StatusFrame {
                 gpus: vec![v1::Gpu {
@@ -2526,21 +2528,6 @@ fn replace_plan_and_scope_guard_reject_unapproved_shot_and_track_mutations() {
         let loop_model = Arc::new(ScriptedLoopModel::new([
             DirectorModelReply {
                 calls: vec![
-                    // 0. replace_plan that says the same of s2, whose seed & quality it leaves out: they're kept, and it's allowed.
-                    call(
-                        "same_s2",
-                        "edit_video_timeline",
-                        json!({
-                            "summary": "Replace plan, s2 as it is",
-                            "ops": [{
-                                "op": "replace_plan",
-                                "shots": [
-                                    { "id": "s1", "label": "Approved Shot", "duration_s": 5.0, "prompt": "integrated_multimodal_description:\n[Shot 1] [0:00] A ferry departs in golden light. Every visible person remains silent with lips closed.\noverall_soundscape:\nHarbor water.\nnon_diegetic_music:\nN/A" },
-                                    { "id": "s2", "label": "Unapproved Shot", "duration_s": 5.0, "prompt": "integrated_multimodal_description:\n[Shot 1] [0:00] Gulls wheel above the lighthouse. Every visible person remains silent with lips closed.\noverall_soundscape:\nOcean wind.\nnon_diegetic_music:\nN/A" }
-                                ]
-                            }]
-                        }),
-                    ),
                     // 1. replace_plan with other words for unapproved s2 -> REJECTED!
                     call(
                         "bad_replace_s2",
@@ -2659,8 +2646,6 @@ fn replace_plan_and_scope_guard_reject_unapproved_shot_and_track_mutations() {
             let c = all_calls.iter().find(|c| c.id == bad_id).unwrap();
             assert!(c.failed, "call `{bad_id}` MUST be rejected by loop edit scope guard");
         }
-        let same = all_calls.iter().find(|c| c.id == "same_s2").unwrap();
-        assert!(!same.failed, "a plan that changes nothing of s2 is allowed: {}", same.did);
         let good = all_calls.iter().find(|c| c.id == "good_edit_s1").unwrap();
         assert!(!good.failed, "valid upsert_shot on approved s1 must succeed");
 

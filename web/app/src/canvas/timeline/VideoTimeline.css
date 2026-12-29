@@ -1800,6 +1800,7 @@
 }
 
 .director-loop-slot {
+  flex: 0 0 auto;
   padding: 8px 14px;
   border-bottom: 1px solid var(--line);
   background: var(--well);
