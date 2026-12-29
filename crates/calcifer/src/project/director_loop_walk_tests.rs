@@ -199,8 +199,10 @@ fn each_who_is_taken_over_is_named_to_h3() {
         let still = still_at(root.path());
         film.searched(2, Ok(Some(&still))).await;
         film.searched(3, Ok(Some(&still))).await;
-        let words = film.sent(4).await["prompt"]["text"].as_str().unwrap().to_owned();
-        assert!(words.starts_with("<Mara Lind> walks in as <Mara> waves."), "{words}");
+        let sent = film.sent(4).await["prompt"].clone();
+        let key = |of: &str| sent["references"].as_array().unwrap().iter().find(|one| one["description"].as_str().unwrap().starts_with(of)).unwrap()["key"].as_str().unwrap().to_owned();
+        let (lind, mara) = (key("Mara Lind,"), key("Mara,"));
+        assert!(lind != mara && sent["text"].as_str().unwrap().starts_with(&format!("<{lind}> walks in as <{mara}> waves.")), "{sent}");
         film.makes(4).await;
         let done = ends(&film, end).await;
         assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 4), "{}: {}", done.status_message, qwen4.told.lock().unwrap());

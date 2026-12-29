@@ -1170,7 +1170,8 @@ pub(super) fn prepare_shot_inputs(
     for (at, one) in shot.refs.iter().enumerate() {
         let (ShotRef::ShotFrame { place, .. }, Some((name, looks))) = (one, one.whom()) else { continue };
         let key = cutouts.get(&at).map(|(file, path)| {
-            let taken = doc.find(name).is_some() || timeline.shot(name).is_some();
+            // The binder has a box or a shot of that name, or can't read it: "Mara Lind" is two words.
+            let taken = doc.find(name).is_some() || timeline.shot(name).is_some() || !super::graph::is_name(name);
             let key = if taken { alloc_inline_name("tlwho") } else { name.to_owned() };
             extra_clips.push((file.clone(), path.clone()));
             let kind = if *place { "background" } else { "character" };

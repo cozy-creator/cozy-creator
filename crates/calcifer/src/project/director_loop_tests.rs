@@ -1737,7 +1737,9 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
         let still = root.path().join("source_still.png");
         make_clip_mp4(&clip);
         make_still_png(&still);
-        create_video_box(&api, &project, canary_box, three_shot_timeline()).await;
+        let mut plan = three_shot_timeline();
+        plan["shots"][1]["prompt"] = json!(plan["shots"][1]["prompt"].as_str().unwrap().replace("Gulls circle", "Mara watches as gulls circle"));
+        create_video_box(&api, &project, canary_box, plan).await;
         director_loop::toggle_loop(&api, &project, canary_box, true).await.unwrap();
 
         let global_cache = api.machines.hubs.home().cache_dir().to_path_buf();
