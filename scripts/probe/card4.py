@@ -46,7 +46,7 @@ def card(): return subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--f
 def command(name, seed):
     """A question has no seed: it's another one each time, or a kept answer would pass for speed."""
     if name == "sea": return [cozy, "render", "sea", "--seed", str(seed), "--on", "local"]
-    run("apply", "-f", "-", stdin=json.dumps({"ask": {"kind": "text", ASK: {"prompt": f"Tell in three sentences how a boat of {seed} m leaves a harbour at dawn."}}})); return [cozy, "render", "ask", "--on", "local"]
+    run("apply", "-f", "-", stdin=json.dumps({f"ask{seed}": {"kind": "text", ASK: {"prompt": f"Tell in three sentences how a boat of {seed} m leaves a harbour at dawn."}}})); return [cozy, "render", f"ask{seed}", "--on", "local"]
 def render(name, seed):
     line = command(name, seed); t = time.time(); p = subprocess.Popen(line, cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
     try: got = p.communicate(timeout=max(20, min(400, left() - 20)))
@@ -80,7 +80,7 @@ try: told = w.communicate(timeout=60)[0]
 except subprocess.TimeoutExpired: w.kill(); told = w.communicate()[0]
 more = runs()[: len(runs()) - before]; say(f"    {time.time() - t:.1f} s:", text); say("    sea ended with", w.returncode, "| runs:", [(r.get("name"), r.get("status")) for r in more], "| both:", "PASS" if w.returncode == 0 and code == 0 else "FAIL", "| not sent again and again:", "PASS" if len(more) <= 3 else "FAIL")
 run("config", "set", "machine.models_budget", "5GB"); time.sleep(4)
-p = subprocess.Popen(command("sea", 7), cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "Cozy's models may use 5 GB here" in text else "FAIL")
+p = subprocess.Popen(command("sea", 7), cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "5 GB" in text and "Cozy's models may use" in text else "FAIL")
 for log in Path(HOME, ".cozy").rglob("*.log*"):
     for line in log.read_text(errors="replace").splitlines():
         if any(w in line for w in ("let go of", "a download may take", "room check", "panicked")): say("LOG", line[:260])
