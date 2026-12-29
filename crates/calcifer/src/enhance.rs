@@ -1056,10 +1056,10 @@ pub(crate) fn compile_project_prompt(
 }
 
 /// What Qwen4 may rewrite instead of `whole`, which `call` compiled to. None: its model isn't known to go better so (`face_alone`), it edits no
-/// picture or gives it another frame, which may show more of a person than Qwen4 sees, or no Character's body sheet goes with it.
+/// picture or gives it another frame or shape, which may show more of a person than Qwen4 sees, or no Character's body sheet goes with it.
 pub(crate) fn compile_faces(call: &binder::Call<'_>, whole: &CanonicalPrompt) -> Option<Faces> {
     whole.media.iter().find(|one| one.role == "edit").filter(|one| one.kind == "image")?;
-    let framed = call.fields.get(binder::EDIT_FRAME_FIELD).is_some_and(|frame| !frame.is_null());
+    let framed = [binder::EDIT_FRAME_FIELD, "aspect_ratio"].iter().any(|at| call.fields.get(*at).is_some_and(|set| !set.is_null()));
     let able = ::api::guides::for_tool(call.package, None, None).is_some_and(|guide| guide.capabilities.iter().any(|can| can == "face_alone"));
     if framed || !able {
         return None;

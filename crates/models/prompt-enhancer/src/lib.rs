@@ -408,7 +408,7 @@ async fn answer_of(req: &mut Request<'_>, op: LlmAskChildOp, env: ChildCallEnvel
 }
 
 /// Whether an edit needs more of a person than their face (xs-294). `ASKED` is the request as it was typed.
-const FACE_OR_BOTH: &str = "The picture is about to be edited: \"ASKED\"\nA name in angle brackets stands for this picture or for a person of whom there are two sheets: close portraits, and the whole figure in their clothes. Does the edit need only the portraits, or both sheets?\nAnswer `face` if it only gives somebody another face or head, or if the picture shows whoever is replaced no further down than the waist and the request doesn't speak of the person's own clothes. Answer `both` in every other case, and if you aren't sure. One word.";
+const FACE_OR_BOTH: &str = "The picture is about to be edited: \"ASKED\"\nA name in angle brackets stands for this picture or for a person of whom there are two sheets: close portraits, and the whole figure in their clothes. Does the edit need only the portraits, or both sheets?\nAnswer `face` only if the edit does nothing but give somebody another face or head, or if all of this is true: the picture shows whoever is replaced no further down than the waist, the request doesn't ask to see more of them than the picture shows, and it doesn't speak of the person's own clothes or body. Answer `both` in every other case, and if you aren't sure. One word.";
 
 /// `EnhanceInput::faces`: the request as it was typed, and what a rewriter is told if only faces go with it.
 #[derive(Deserialize)]
