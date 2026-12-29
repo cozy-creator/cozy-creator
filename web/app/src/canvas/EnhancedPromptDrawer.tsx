@@ -59,8 +59,9 @@ export function EnhancedPromptDrawer({
   const models = JSON.stringify(rawModels)
   const toolObj = lookupTool(tools, tool, view.asset?.kind)
   const inferredChips = useMemo(
-    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields),
-    [entry?.inferred_params, toolObj?.fields],
+    // What was set by hand since counts instead of it.
+    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields).filter((chip) => store.valueOf(name, chip.key) == null),
+    [entry?.inferred_params, toolObj?.fields, store, name, view.asset?.fields],
   )
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)

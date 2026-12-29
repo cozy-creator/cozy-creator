@@ -187,6 +187,10 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       )?.prompt,
       "An earlier build's video rewrite without length/sound suffix.",
     )
+    // One written before the megapixels were set by hand stands. One written since hasn't read them, so back on Auto it doesn't (cl-1806).
+    const [unset, sized] = ["991ae6150633f56e+", "991ae6150633f56e++sized"]
+    const stands = (basis, now) => Boolean(selectActiveEnhancedEntry({ "qwen-image-2/image": { ...enhancedMap["minimax-h3/generate"], basis } }, "qwen-image-2/image", now, "qwen4"))
+    assert.deepEqual([stands(unset, sized), stands(sized, sized), stands(sized, unset)], [true, true, false])
     // Cross-model isolation still holds even when the legacy prefix matches another model's entry:
     assert.equal(
       selectActiveEnhancedEntry(
