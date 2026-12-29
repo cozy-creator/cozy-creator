@@ -327,6 +327,12 @@ impl Fetcher {
         &self.shared.client
     }
 
+    /// `told` runs when a fetch that everyone had left is over on the disk: what of it was here by then lands all the same, the rest stays
+    /// for the next. Set once.
+    pub fn on_late(&self, told: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.late.set(Box::new(told));
+    }
+
     pub fn stats(&self) -> Stats {
         let counters = &self.shared.stats;
         Stats {
