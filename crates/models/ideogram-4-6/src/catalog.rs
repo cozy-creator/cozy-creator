@@ -19,7 +19,7 @@ pub struct GenerateInput {
     pub prompt: PromptInput,
     #[cozy(inferable)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, le = 16.0, inferable, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, inferable, extra_json = "{\"max\":16}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]

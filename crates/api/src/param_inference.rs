@@ -848,6 +848,13 @@ mod tests {
             assert_eq!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})), ["megapixels"]);
         }
 
+        // What the words ask for is held to the most a model makes. A call that names more isn't refused.
+        for (package, most) in [("flux.3-klein", 4.0), ("ideogram-4-6", 16.0)] {
+            let generate = marked(package, "generate", &[]);
+            let spec = collect_inferable_params(&generate, &Map::new(), &BTreeSet::new()).into_iter().find(|spec| spec.name == "megapixels").unwrap();
+            assert_eq!((spec.max, generate.field("megapixels").unwrap().constraints.le), (Some(most), None), "{package}");
+        }
+
         // Built-in MiniMax-H3 `generate` marks hidden inferable params, gating `carried_frames` on `pickup`.
         let generate = marked("minimax-h3", "generate", &["aspect_ratio"]);
         assert_eq!(
@@ -900,7 +907,8 @@ mod tests {
     }
 
     /// What the page shows is what's sent: it draws a visible unset field's default, and a shape's ratio beside "Auto" (xs-291).
-    /// Hidden fields (`field.is_hidden()`) are not drawn in the Focus UI and may safely be inferred when unset (`cl-1844`).
+    /// Hidden fields (`field.is_hidden()`) are not drawn in the Focus UI and may safely be inferred when unset (`cl-1844`). Of an image model's shape and
+    /// megapixels it draws what was read from the words, and "Auto" until then (`cl-1806`).
     #[test]
     fn no_built_in_field_that_the_page_shows_a_value_for_is_inferred() {
         for package in crate::builtins::all() {
@@ -912,7 +920,8 @@ mod tests {
                 for raw in [json!({}), unset] {
                     for name in offered(callable, raw) {
                         let field = callable.field(&name).unwrap_or_else(|| panic!("{}/{}: {name} is no field of its own", package.package, callable.name));
-                        let shown = !field.is_hidden() && (field.default.is_some() || matches!(field.ty.plain(), Type::Shape));
+                        let read = callable.field(KEEP_SIZE).is_some() && ["aspect_ratio", "megapixels"].contains(&name.as_str());
+                        let shown = !field.is_hidden() && !read && (field.default.is_some() || matches!(field.ty.plain(), Type::Shape));
                         assert!(!shown, "{}/{}: the page shows a value for {name} while it's unset", package.package, callable.name);
                     }
                 }
