@@ -302,6 +302,37 @@ pub(crate) struct OfShot {
     pub asked: String,
 }
 
+/// A version that is an upscale of one take of its box (cl-1912): the same picture or clip, larger. It lies among `Asset::films`, is on no list
+/// of takes, and goes where its take goes. Which of them stands for its take is on the take (`Version::picks`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UpscaleOf {
+    /// The take's id.
+    pub take: String,
+    /// `2K`, and the how manieth of that size it is: a person tells them apart by both. Given once its file is measured, and never again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub size: String,
+    #[serde(default)]
+    pub nth: u32,
+}
+
+/// What a take says of its upscales, in its `metadata`: whose `id` is picked, and the highest `nth` it ever gave of each size.
+pub(crate) const UPSCALE: &str = "upscale";
+const UPSCALES_GIVEN: &str = "upscales_given";
+
+/// What a take's `metadata` says as `UPSCALE` with `id` picked.
+pub(crate) fn picking(id: &str) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([("id".to_owned(), id.into())])
+}
+
+/// What a person calls a picture or video of this size.
+fn size_called(width: u64, height: u64) -> String {
+    match width.max(height) {
+        long @ 2900.. => format!("{}K", (long + 512) / 1024),
+        2000.. => "2K".into(),
+        _ => format!("{}p", width.min(height)),
+    }
+}
+
 /// What a shot says, but for how long it is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MadeFor {
@@ -378,6 +409,9 @@ pub(crate) struct Version {
     /// It's the film of a shot of its box's timeline, no take of the box itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of_shot: Option<OfShot>,
+    /// It's an upscale of a take of its box, no take itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_of: Option<UpscaleOf>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -433,6 +467,26 @@ pub(crate) struct Version {
 }
 
 impl Version {
+    /// The film of a shot, or an upscale: what its box made, and no take of the box.
+    pub(crate) fn is_beside(&self) -> bool {
+        self.of_shot.is_some() || self.upscale_of.is_some()
+    }
+
+    /// In a copy, whose versions have other `ids`: the take it's an upscale of, and the upscale it picks.
+    pub(crate) fn beside_as(&mut self, ids: &BTreeMap<String, String>) {
+        if let Some(of) = &mut self.upscale_of && let Some(id) = ids.get(&of.take) {
+            of.take.clone_from(id);
+        }
+        if let Some(id) = self.picks().and_then(|id| ids.get(id)).cloned() {
+            self.metadata.insert(UPSCALE.into(), picking(&id));
+        }
+    }
+
+    /// The id of the upscale picked to stand for this take.
+    pub(crate) fn picks(&self) -> Option<&str> {
+        self.metadata.get(UPSCALE)?.get("id")?.as_str()
+    }
+
     /// Whether this version records a failed run rather than a landed output.
     pub(crate) fn is_failed(&self) -> bool {
         self.failure.is_some()
@@ -570,7 +624,8 @@ pub(crate) struct Asset {
     /// Versions set aside: off the list, on record until `reclaim`, each number still given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<Version>,
-    /// The films of its timeline's shots, also of shots its plan no longer has. Kept with its versions, and on none of their lists.
+    /// The films of its timeline's shots, also of shots its plan no longer has, and its takes' upscales. Kept with its versions, and on none
+    /// of their lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub films: Vec<Version>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -697,7 +752,7 @@ impl Asset {
 
     /// Its versions and those discarded: what the box itself had made.
     pub(crate) fn own_takes(&self) -> impl Iterator<Item = &Version> {
-        self.versions.iter().chain(self.discarded.iter().filter(|take| take.of_shot.is_none()))
+        self.versions.iter().chain(self.discarded.iter().filter(|take| !take.is_beside()))
     }
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
@@ -733,6 +788,11 @@ impl Asset {
         }
     }
 
+    /// A take's upscale with this `id`, listed or set aside.
+    pub(crate) fn upscale(&self, id: &str) -> Option<&Version> {
+        self.films.iter().chain(&self.discarded).find(|version| version.id == id && version.upscale_of.is_some())
+    }
+
     /// The version with this `id`.
     pub(crate) fn by_id(&self, id: &str) -> Option<&Version> {
         self.versions.iter().find(|version| version.id == id)
@@ -743,7 +803,7 @@ impl Asset {
         if version.id.is_empty() {
             version.id = self.version(version.number).filter(|held| !held.id.is_empty()).map_or_else(super::new_key, |held| held.id.clone());
         }
-        if version.of_shot.is_some() {
+        if version.is_beside() {
             self.films.retain(|held| held.number != version.number);
             self.films.push(version);
             return self.films.sort_by_key(|film| film.number);
@@ -762,6 +822,7 @@ impl Asset {
         let named = |number: &u32| read.is_some_and(|read| read.contains(number));
         self.discarded.retain(|version| named(&version.number));
         self.unread.retain(|version| !version.discarded || named(&version.number));
+        self.drop_upscales();
         self.keep_texts(texts);
     }
 
@@ -773,6 +834,74 @@ impl Asset {
         self.unread.retain(|version| read.contains(&version.number));
         self.films.clear();
         self.keep_texts(texts);
+    }
+
+    /// The upscales of takes that are gone for good, gone with them.
+    fn drop_upscales(&mut self) -> Vec<Version> {
+        let takes: BTreeSet<String> = self.own_takes().map(|take| take.id.clone()).collect();
+        let alone = |version: &mut Version| version.upscale_of.as_ref().is_some_and(|of| !takes.contains(&of.take));
+        self.films.extract_if(.., alone).chain(self.discarded.extract_if(.., alone)).collect()
+    }
+
+    /// The upscale that stands for `take`: the one picked, while it's there. None: the original does.
+    pub(crate) fn picked(&self, take: &Version) -> Option<&Version> {
+        let id = take.picks()?;
+        self.films.iter().find(|film| film.id == id && film.upscale_of.as_ref().is_some_and(|of| of.take == take.id))
+    }
+
+    /// Every upscale on record by its id, with its size and which of that size it is, as measured in `files`. In the order they were asked for;
+    /// two computers can each have made the first, and then both say the same of which is the second.
+    fn named_upscales(&self, files: &BTreeMap<String, File>) -> Vec<(String, UpscaleOf)> {
+        let upscales = self.films.iter().chain(&self.discarded).filter_map(|version| Some((version, version.upscale_of.clone()?)));
+        let mut all: Vec<_> = upscales
+            .map(|(version, mut of)| {
+                if of.size.is_empty() && let Some(file) = version.main().and_then(|main| files.get(main)).filter(|file| file.width > 0) {
+                    of.size = size_called(file.width, file.height);
+                }
+                (version, of)
+            })
+            .filter(|(_, of)| !of.size.is_empty())
+            .collect();
+        all.sort_by_key(|(version, of)| (of.take.clone(), of.size.clone(), of.nth.wrapping_sub(1), version.created_at_ms, version.id.clone()));
+        let mut last: Option<(String, String, u32)> = None;
+        let mut named = vec![];
+        for (version, mut of) in all {
+            let before = last.as_ref().filter(|(take, size, _)| *take == of.take && *size == of.size).map_or(0, |(_, _, nth)| *nth);
+            if of.nth == 0 {
+                of.nth = before.max(self.given(&of)) + 1;
+            }
+            of.nth = of.nth.max(before + 1);
+            last = Some((of.take.clone(), of.size.clone(), of.nth));
+            named.push((version.id.clone(), of));
+        }
+        named
+    }
+
+    /// The highest that was ever given of this take and size.
+    fn given(&self, of: &UpscaleOf) -> u32 {
+        let take = self.own_takes().find(|take| take.id == of.take);
+        take.and_then(|take| take.metadata.get(UPSCALES_GIVEN)?.get(&of.size)?.as_u64()).and_then(|nth| u32::try_from(nth).ok()).unwrap_or(0)
+    }
+
+    fn name_upscales(&mut self, files: &BTreeMap<String, File>) {
+        for (id, of) in self.named_upscales(files) {
+            if self.given(&of) < of.nth && let Some(take) = self.versions.iter_mut().chain(&mut self.discarded).find(|take| take.id == of.take) {
+                take.metadata.entry(UPSCALES_GIVEN.into()).or_default().insert(of.size.clone(), of.nth.into());
+            }
+            if let Some(version) = self.films.iter_mut().chain(&mut self.discarded).find(|version| version.id == id) {
+                version.upscale_of = Some(of);
+            }
+        }
+    }
+
+    /// `take`'s upscales that are listed, each with its size and which of that size it is, in the order they were made. One not measured yet has
+    /// neither.
+    pub(crate) fn upscales(&self, take: &Version, files: &BTreeMap<String, File>) -> Vec<(&Version, UpscaleOf)> {
+        let named: BTreeMap<String, UpscaleOf> = self.named_upscales(files).into_iter().collect();
+        let of = |film: &Version| film.upscale_of.clone().filter(|of| of.take == take.id);
+        let mut all: Vec<_> = self.films.iter().filter_map(|film| Some((film, named.get(&film.id).cloned().filter(|of| of.take == take.id).or_else(|| of(film))?))).collect();
+        all.sort_by_key(|(film, _)| (film.created_at_ms, film.id.clone()));
+        all
     }
 
     /// Version `number` off the list and on record.
@@ -792,7 +921,7 @@ impl Asset {
     pub(crate) fn undiscard(&mut self, number: u32) {
         if let Some(at) = self.discarded.iter().position(|version| version.number == number) {
             let version = self.discarded.remove(at);
-            if version.of_shot.is_some() { return self.films.push(version) }
+            if version.is_beside() { return self.films.push(version) }
             self.versions.push(version);
             self.versions.sort_by_key(|version| version.number);
         }
@@ -1075,6 +1204,13 @@ fn mended(was: &Value) -> Option<Pending> {
     Pending::deserialize(&read).ok()
 }
 
+impl Take {
+    /// The id of the take that it's to be an upscale of.
+    pub(crate) fn upscales(&self) -> Option<&str> {
+        self.with.as_ref()?.of.as_deref()
+    }
+}
+
 impl Pending {
     /// The job it is of, under the key `key` it is sent with.
     pub(crate) fn job_of<'a>(&'a self, key: &'a str) -> &'a str {
@@ -1268,7 +1404,7 @@ impl Lock {
             others.any(|(number, id)| number == version.number && *id != version.id)
         });
         match version.number == 0 || taken && !version.id.is_empty() {
-            true if version.of_shot.is_some() => self.asset(name).map_or(FILMS, Asset::last_film) + 1,
+            true if version.is_beside() => self.asset(name).map_or(FILMS, Asset::last_film) + 1,
             true => self.number(name, kind),
             false => version.number,
         }
@@ -1446,7 +1582,7 @@ impl Lock {
         // Listed already, as Cozy stopped before the walk had noted it: the same take, by the number it got.
         let listed = held.on_record().find(|other| other.id == version.id).map(|other| other.number);
         let taken = held.on_record().any(|other| other.number == version.number);
-        let film = version.of_shot.is_some();
+        let film = version.is_beside();
         let next = || if film { held.last_film() + 1 } else { held.last_number() + 1 };
         let number = listed.unwrap_or_else(|| if version.number == 0 || taken { next() } else { version.number });
         if !film { held.numbered = held.numbered.max(number); }
@@ -1533,7 +1669,15 @@ impl Lock {
         let row = self.free_row("");
         let mut gone = Asset { deleted_ms: Some(ended), ..Asset::default() };
         gone.list(take);
+        gone.films.extend(self.asset_mut(name, "").drop_upscales());
         self.assets.insert(row, gone);
+    }
+
+    /// What's been measured since gives the upscales their size and number. Run with every change, as a file is measured before or after its
+    /// version is listed (`update_lock`).
+    pub(crate) fn name_upscales(&mut self) {
+        let files = &self.files;
+        self.assets.values_mut().filter(|held| held.films.iter().any(|film| film.upscale_of.is_some())).for_each(|held| held.name_upscales(files));
     }
 
     /// A free key for a row set aside of what went by `key`.
@@ -3271,6 +3415,7 @@ impl Folder {
             let moved = self.writing_bare_lock(|lock| {
                 (lock.pending, lock.walk) = (walk.pending.clone(), walk.walk.clone());
                 change(lock);
+                lock.name_upscales();
                 let owed = (std::mem::take(&mut lock.pending), std::mem::take(&mut lock.walk));
                 Ok(owed)
             })?;

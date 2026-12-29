@@ -2120,6 +2120,47 @@ async fn takes_this_cozy_cant_read_come_with_a_sync_and_stay() {
     }
 }
 
+/// Two computers upscale the same take to the same size, and one picks its own (cl-1912). Both upscales are on both computers, called alike there, the
+/// picked one is picked, and the box has no take more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upscales_of_one_take_made_on_two_computers_come_together() {
+    let upscale = |dir: &FsPath, media: &'static [u8], at: i64| {
+        let id = crate::project::new_key();
+        let (made, sha256) = (id.clone(), format!("sha256:{}", write_media(dir, "png", media)));
+        edit(dir, move |lock, _| {
+            let take = lock.asset("one").unwrap().versions[0].id.clone();
+            let of = folder::UpscaleOf { take, size: "2K".into(), nth: 1 };
+            let mut version = folder::Version { id: made, files: BTreeMap::from([("image".to_owned(), sha256)]), upscale_of: Some(of), created_at_ms: Some(at), ..Default::default() };
+            version.number = lock.number_for("one", "image", &version);
+            lock.asset_mut("one", "image").list(version);
+            lock.name_upscales();
+        });
+        id
+    };
+    let f = Fixture::new().await;
+    import(&f.a, MEDIA);
+    f.replicas().await;
+    let (later, first) = (upscale(&f.a, b"upscale A", 20), upscale(&f.b, b"upscale B", 10));
+    let picked = later.clone();
+    edit(&f.a, move |lock, _| crate::project::assets::set_metadata(lock, "one", 1, folder::UPSCALE, folder::picking(&picked)));
+    import(&f.b, b"take of B");
+    for dir in [&f.a, &f.b, &f.a, &f.b] { f.sync(dir).await; }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    for dir in [&f.a, &f.b, &c] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let asset = stored.lock.asset("one").unwrap();
+        let take = &asset.versions[0];
+        let called: Vec<_> = asset.upscales(take, &stored.lock.files).into_iter().map(|(upscale, of)| (upscale.id.clone(), of.size, of.nth)).collect();
+        assert_eq!(called, [(first.clone(), "2K".to_owned(), 1), (later.clone(), "2K".to_owned(), 2)], "in {}", dir.display());
+        assert_eq!(asset.picked(take).map(|upscale| &upscale.id), Some(&later), "in {}", dir.display());
+        assert_eq!(asset.versions.iter().map(|take| take.number).collect::<Vec<_>>(), [1, 2], "the box's own takes");
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+}
+
 /// Two computers each have a film made of a shot, and each chooses another of an older one (cl-1845). Both films and both choices are on both computers, a
 /// shot plays the same film there, and the box's own takes keep their numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

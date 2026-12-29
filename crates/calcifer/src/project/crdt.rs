@@ -2362,6 +2362,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "seams": version.seams,
         "shot": version.shot,
         "of_shot": version.of_shot,
+        "upscale_of": version.upscale_of,
         "run_id": version.run_id,
         "execution_ms": version.execution_ms,
         "tool": version.tool,
@@ -2536,6 +2537,9 @@ fn known_version(
     }
     if version.of_shot.is_some() {
         map.insert("of_shot".into(), encoded(&version.of_shot));
+    }
+    if version.upscale_of.is_some() {
+        map.insert("upscale_of".into(), encoded(&version.upscale_of));
     }
     map.insert("run_id".into(), encoded(&version.run_id));
     map.insert("execution_ms".into(), json!(version.execution_ms));
@@ -3110,7 +3114,7 @@ fn project_asset_numbers(
                 .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?,
         );
         prev = assigned;
-        // The films of a box's shots count on their own.
+        // The films of a box's shots and its takes' upscales count on their own.
         if assigned <= folder::FILMS { own = assigned; }
         if entry.purged {
             continue;
@@ -3122,7 +3126,7 @@ fn project_asset_numbers(
         };
         take.number = assigned;
         take.original_number = (claimed != assigned).then_some(claimed);
-        let full_text = take.text.take().filter(|_| take.of_shot.is_none());
+        let full_text = take.text.take().filter(|_| !take.is_beside());
         take.text = full_text.clone().filter(|t| Some(t) != last_text.as_ref());
         last_text = full_text.or(last_text);
         if entry.discarded {
@@ -3167,7 +3171,7 @@ fn project_assets_from_doc(
         let entries: Vec<RawVersionDoc> = raw.versions.into_values().collect();
         let (versions, discarded, numbered, unread) = project_asset_numbers(entries, &local_runs)?;
 
-        let (films, versions) = versions.into_iter().partition(|version| version.of_shot.is_some());
+        let (films, versions) = versions.into_iter().partition(|version| version.is_beside());
         let mut asset = Asset {
             id: asset_id.clone(),
             name: raw.name,

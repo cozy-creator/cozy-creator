@@ -4402,7 +4402,11 @@ summing?: SumNow | null,
 /**
  * A chat's: the summary it goes on from in place of older messages.
  */
-summary?: SummaryNow | null, };
+summary?: SummaryNow | null,
+/**
+ * An upscale's: the id of its take.
+ */
+upscale_of?: string | null, };
 
 /**
  * `GET /v1/targets?target=`: what a run of `target` calls, resolved as `POST /v1/runs` resolves it.
@@ -4892,6 +4896,27 @@ export type Updating = { machine: Machine, run?: Run | null,
 target: string, };
 
 /**
+ * A take's picture or clip, larger (cl-1912): `2K`, the second of that size. No take, and it has no number among them.
+ */
+export type Upscale = { id: string,
+/**
+ * `2K`, `1080p`. Empty until its file is measured.
+ */
+size?: string,
+/**
+ * 1, 2, 3 of that size, and never given again.
+ */
+nth: number,
+/**
+ * It stands for its take.
+ */
+picked?: boolean,
+/**
+ * The tool that made it.
+ */
+with?: string | null, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
+
+/**
  * POST /v1/projects/{id}/vault. Credentials are deliberately not Debug; neither the request nor its response is cached in history.
  */
 export type VaultAsk = { action: string, passphrase?: string | null, recovery_secret?: string | null, idle_timeout_s?: number | null, max_duration_s?: number | null, };
@@ -5129,6 +5154,15 @@ face?: MainFile | null,
  */
 with?: string | null,
 /**
+ * Its upscales, in the order they were made. The one that's `picked` is what plays, what's downloaded and what a timeline shows; with none
+ * it's this take's own file, `main`.
+ */
+upscales?: Array<Upscale>,
+/**
+ * Those on their way, which are among no box's `takes`.
+ */
+upscaling?: Array<TakeNow>,
+/**
  * What its run said of it, a line each.
  */
 said?: Array<string>,
@@ -5224,7 +5258,11 @@ shots: { [key in string]: ToMake }, };
 /**
  * What one take of a box is made with in place of the box's own tool and fields (cl-1912).
  */
-export type With = { tool: string, fields: Record<string, unknown>, };
+export type With = { tool: string, fields: Record<string, unknown>,
+/**
+ * The id of the take this is an upscale of. It lands beside that take (`VersionPrefix.upscales`), and not as a take of its own.
+ */
+of?: string | null, };
 
 /**
  * What a call of a chat's would do once its person agrees (`Function::asks`).

@@ -14,7 +14,7 @@ const TYPED: &str = "The lantern on the third bollard goes out.";
 const REWRITTEN: &str = "A lantern gutters on its bollard and goes dark; the harbour hushes.";
 
 /// `film`'s box has a finished clip, which is picked, beside the timeline it's made with.
-fn has_a_clip(film: &Film) {
+pub(super) fn has_a_clip(film: &Film) {
     let clip = film.project.folder.keep(&film.clip).unwrap();
     film.project.folder.update_lock(|lock| {
         lock.asset_mut("Movie", "video").versions.push(Version { id: "take-1".into(), number: 1, files: Files::from([("video".into(), clip.clone())]), ..Default::default() });
@@ -30,7 +30,7 @@ fn retake() -> Value {
 }
 
 /// The next run of `target` after run `after` that its machine has.
-async fn next(film: &Film, target: &str, after: u64) -> RunRow {
+pub(super) async fn next(film: &Film, target: &str, after: u64) -> RunRow {
     let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
     let runs = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0;
     let found = async {
@@ -45,7 +45,7 @@ async fn next(film: &Film, target: &str, after: u64) -> RunRow {
     })
 }
 
-fn sent(run: &RunRow) -> Value { serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap() }
+pub(super) fn sent(run: &RunRow) -> Value { serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap() }
 
 /// A take of the box made with other words, which are rewritten before it's sent.
 async fn rewritten(film: &Film) -> RunRow {

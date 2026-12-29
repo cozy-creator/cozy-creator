@@ -288,6 +288,7 @@ pub(super) async fn copy(
                         ids.insert(old, id);
                     }
                 }
+                for version in versions.iter_mut().chain(&mut films) { version.beside_as(&ids); }
                 for turn in versions.iter_mut().filter_map(|version| version.turn.as_mut()) {
                     for named in turn.after.iter_mut().chain(turn.summed.iter_mut().chain(&mut turn.ahead).filter_map(|summed| summed.from.as_mut())) {
                         if let Some(id) = ids.get(named) {

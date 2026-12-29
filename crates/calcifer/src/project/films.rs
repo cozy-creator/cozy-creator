@@ -14,12 +14,12 @@ const NOUN: &str = "film";
 fn found(project: &Project, name: &str, film: &str) -> Result<(Doc, folder::Lock, usize, Version), Error> {
     let (doc, lock) = (Doc::load(&project.folder)?, project.folder.lock()?);
     let i = doc.find(name).ok_or_else(|| Error::new(Kind::NotFound, "asset_unknown", format!("There's no {name} in this project.")))?;
-    let held = lock.asset(&doc.assets[i].name).into_iter().flat_map(|held: &Asset| &held.films).find(|held| held.id == film).cloned();
+    let held = lock.asset(&doc.assets[i].name).into_iter().flat_map(|held: &Asset| &held.films).find(|held| held.id == film && held.of_shot.is_some()).cloned();
     let held = held.ok_or_else(|| Error::new(Kind::NotFound, "film_unknown", format!("{name} has no such film any more.")))?;
     Ok((doc, lock, i, held))
 }
 
-fn changed(project: &Project, name: &str) {
+pub(super) fn changed(project: &Project, name: &str) {
     project.walker.lock().expect("walker lock").readings.values_mut().for_each(|reading| reading.moved(name));
     project.asked.notify_one();
     crate::events::project_settled(&project.folder.dir);

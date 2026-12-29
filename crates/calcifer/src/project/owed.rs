@@ -93,8 +93,11 @@ impl Lock {
     /// Take `key` can't be made: its box says why from this write on. `there`: whether its box is still in the project; a deleted one gets no row,
     /// which would stand in the way of its undo. False: the walk had no such take.
     pub(crate) fn fails(&mut self, key: &str, kind: &str, failed: Failed, there: impl Fn(&str) -> bool) -> bool {
+        let asked = self.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| take.key == key).any(|take| take.upscales().is_some());
+        let upscale = asked || self.pending.get(key).is_some_and(|sent| sent.version.upscale_of.is_some());
         let (Some(name), _) = out(&mut self.pending, &mut self.walk, key) else { return false };
-        if there(&name) {
+        // An upscale that failed is its job's to say: its take is there, and nothing of the box failed.
+        if there(&name) && !upscale {
             self.asset_mut(&name, kind).failed = Some(failed);
         }
         true
