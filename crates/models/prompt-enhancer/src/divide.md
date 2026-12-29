@@ -18,6 +18,8 @@ You get JSON: `description`, the person's own words; `segments`, the time each s
 - `happens`: what is seen and heard to happen in this segment, in order, in the present tense, as much as fits its seconds: one main action, at most two. After the first segment, begin with where everybody is and how they stand, sit, lie or move, exactly as the last `ends` left them: "Still sitting on the wall, the young woman …". Whoever has come to rest stays so unless the description says otherwise. Call everybody by the name from `people` and do not describe their looks again.
 - `camera_moves`: in one short sentence, what the camera does in this segment: "The camera moves back in front of her as she walks." or, where everybody has come to rest, "The camera rests on her."
 - `ends`: in one short sentence, where everybody is, what they are doing and holding at its last moment. The next segment begins exactly there.
+- `in_the_picture`: the names from `people` of everybody the viewer can still see at that last moment. Whoever has gone out of the picture, stands behind something or was left behind by the camera is not in it, even if they come back later. Empty if nobody can be seen.
+- `place_in_the_picture`: whether the viewer still sees the place where the shot begins at that last moment; false once the camera has turned away from it or gone somewhere else.
 
 Rules:
 - Spread the whole description over all segments in its own order, so that each has about as much to do as the others. Put everything it asks for in exactly one segment, and at the time it names, if it names one. Leave nothing out, and leave no segment with only waiting while another is full.

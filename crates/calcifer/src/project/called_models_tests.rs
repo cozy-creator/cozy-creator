@@ -5,8 +5,8 @@ use api::{calcifer::On, canonical_prompt::EnhancerMode, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 
-use crate::{api::Api, enhance::PromptFor, store::RunJournal as _};
-use super::{Project, assets, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
+use crate::{api::Api, enhance::PromptFor, store::{RunFilter, RunJournal as _}};
+use super::{Project, assets, chat_fit_tests, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
 
 const QWEN4: &str = "openuncensored/qwen4-35b-a3b-uncensored";
 const GB: u64 = 1_000_000_000;
@@ -38,7 +38,7 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
         let host = Host::new(&api);
         let package = host.foreseen(hub, "prompt-enhancer/enhance", root.path(), &[]).await.unwrap();
         let reads = async |function: &str, request: Value| {
-            let models = fit::checkpoints(&api, hub, &package, function, &Map::new(), Some(&request)).await;
+            let models = fit::checkpoints(&api, hub, &package, function, &Map::new(), Some(&request), None).await;
             models.into_iter().map(|model| (model.model, model.bytes / GB, model.components)).collect::<Vec<_>>()
         };
         let qwen4 = vec![(QWEN4.to_owned(), 37, vec![])];
@@ -59,7 +59,7 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
 
         // P-H3-Image's own rewriter is a part of its checkpoint: a machine that holds just that part has nothing to fetch.
         let part = |missing: u64| v1::ReadComponent { name: "prompt_upsampler".into(), bytes: 9 * GB, missing, ..Default::default() };
-        let mut upsampler = fit::checkpoints(&api, hub, &package, "enhance", &Map::new(), Some(&official)).await;
+        let mut upsampler = fit::checkpoints(&api, hub, &package, "enhance", &Map::new(), Some(&official), None).await;
         upsampler[0].bytes = 9 * GB;
         let fetch = |components: Vec<v1::ReadComponent>| {
             let held = v1::Checkpoint { tree: upsampler[0].checkpoint.clone(), role: "model".into(), bytes: 90 * GB, held_bytes: 9 * GB, components, ..Default::default() };
@@ -71,6 +71,98 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
         };
         assert_eq!(fetch(vec![part(0)]), (0, None));
         assert_eq!(fetch(vec![part(9 * GB)]).1.as_deref(), Some("machine_disk_full"));
+        api.down().await.unwrap();
+    });
+}
+
+/// Once a machine has run a function that calls others, the next is quoted that run's time without its calls' waits (cl-1822). One of a
+/// `.wasm` package has no `measurements`.
+#[test]
+fn a_run_of_calls_times_the_next_without_its_waits() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let dir = root.path().join("film");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::made_new(&api, &dir, "Film", false).unwrap();
+        let film = api.projects.open(&api, &dir).unwrap().id.clone();
+        let hub = "https://hub.test";
+        fit::weighs(hub, crate::vlm::default_qwen4_checkpoint(), 37 * GB);
+        rental(&api, "card", 1, Some(1 << 40));
+        let store = api.projects.store(&api, &film).await.unwrap();
+        let ran = |byte: u8, target: &str, input: Value, measurements: Option<Value>| {
+            let (id, key) = (crate::RunId::mint([byte; 12]), format!("k-{byte}"));
+            let payload = v1::Json::parse(&input.to_string()).unwrap();
+            store.submit(&key, &key, crate::store::NewRun {
+                project: Some(film.clone()), id: id.clone(), kind: api::calcifer::Kind::Call, target: target.into(), hub: None, machine: None, pinned: false,
+                spec: v1::RunSpec { payload: Some(payload), ..Default::default() }, out_dir: super::landing(&dir), warnings: vec![], inputs: vec![], wants: None,
+                agreed: None, stays: vec![], batch: String::new(), job: None, task: crate::store::Task::None,
+            }).unwrap();
+            store.place(id.as_str(), "card").unwrap();
+            assert!(store.mark_sent(id.as_str(), "card").unwrap());
+            store.accept(id.as_str(), "card", &v1::RunState { id: id.to_string(), number: u64::from(byte), state: "running".into(), started_at_ms: 1, ..Default::default() }).unwrap();
+            let measurements = measurements.map(|own| v1::Json::parse(&own.to_string()).unwrap());
+            let outcome = v1::Outcome { status: "succeeded".into(), execution_ms: 53_888, waited_ms: 39_888, gpu: "NVIDIA H100".into(), measurements, ..Default::default() };
+            store.settle(id.as_str(), &outcome, 1).unwrap();
+        };
+        ran(1, "_/prompt-enhancer/enhance@0.30.0", json!({"prompt": "a boat"}), Some(json!({"execution": null, "attribution": {"stages": {"Writing": {"started_unix_ms": 1, "ended_unix_ms": 53_000, "total_ms": 53_000}}}})));
+        ran(2, "journeys/ends/tell@0.1.0", json!({"prompt": "a boat"}), None);
+        ran(3, "journeys/ends/draw@0.1.0", json!({"prompt": "a boat", "steps": 4}), None);
+        let ask = api::calcifer::RunRequest {
+            target: "prompt-enhancer/enhance".into(), on: vec![On::Machine("card".into())], project: Some(film.clone()), hub: hub.into(),
+            input: json!({"prompt": "a train"}).as_object().cloned(), ..Default::default()
+        };
+        let said = crate::runs::estimate_asked(&api, "next", &ask, Default::default()).await.map_err(|refused| refused.0.into_message()).unwrap().0;
+        let quoted = &said.machines[0];
+        let takes = quoted.finish_ms.unwrap() - quoted.start_ms.unwrap();
+        assert!((13_990..=14_010).contains(&takes) && quoted.basis == v1::Basis::Measured, "{quoted:?}");
+        let scope = crate::private_io::of_path(&dir).unwrap();
+        let takes = async |steps: u32| {
+            let input = json!({"prompt": "a train", "steps": steps}).as_object().unwrap().clone();
+            crate::private_io::context(scope.clone(), async { api.calcifer.away_ms("journeys/ends/draw", &input) }).await
+        };
+        // Nothing of it scales with its steps, so its 4 say nothing of 40.
+        assert_eq!((takes(4).await, takes(40).await), (vec![("NVIDIA H100".to_owned(), 14_000.0)], vec![]));
+        let (runs, own) = crate::private_io::context(scope.clone(), async { api.calcifer.prior_runs("journeys/ends/tell@0.1.0", "card") }).await;
+        assert_eq!((runs.iter().map(|run| run.ms).collect::<Vec<_>>(), own), (vec![14_000.0], 1));
+        drop(store);
+        api.down().await.unwrap();
+    });
+}
+
+/// While a run only waits for a download its machine says anew what that has left, and the run, which says nothing itself, shows it with
+/// its own 14 s after it (cl-1832).
+#[test]
+fn a_waiting_runs_time_left_follows_its_download() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        rental(&api, "card", 1, Some(1 << 40));
+        let says = |eta_s: Option<i64>| {
+            let mut frame = api.machines.live_frame("card").unwrap();
+            frame.activity = vec![v1::Operation { id: "download qwen4".into(), eta_s, ..Default::default() }];
+            api.machines.stream_test_frame("card", frame);
+        };
+        let calcifer = &api.calcifer;
+        let (id, now) = (crate::RunId::mint([1; 12]), crate::store::now_ms() as f64);
+        let mut clock = crate::eta::Clock::new(None);
+        clock.quoted(crate::eta::Quoted { start_at: Some(now), finish_at: Some(now + 14_000.0), basis: v1::Basis::Measured, size: Default::default() });
+        clock.started(now);
+        crate::lock(&calcifer.live).entry(id.clone()).or_default().clock = Some(clock);
+        let progress = api::calcifer::Progress { stage: "waiting for qwen4 to download".into(), waiting_on: vec!["download qwen4".into()], at_ms: now as i64, ..Default::default() };
+        let left_s = || {
+            let live = crate::lock(&calcifer.live);
+            (live[&id].clock.as_ref().unwrap().estimate(crate::store::now_ms() as f64).map(|estimate| (estimate.left_ms / 1e3).round()), live[&id].progress.as_ref().unwrap().eta_s)
+        };
+        says(None);
+        calcifer.progress_waiting(&id, progress, None);
+        assert_eq!(left_s(), (None, None));
+        for (eta_s, left) in [(180, 194.0), (175, 189.0), (240, 254.0)] {
+            says(Some(eta_s));
+            calcifer.tick(&id, "card");
+            let (own, shown) = left_s();
+            assert!(own.is_some_and(|own| (own - left).abs() <= 1.0) && shown.is_some_and(|shown| shown > 180), "{own:?}, {shown:?} at {eta_s}");
+        }
         api.down().await.unwrap();
     });
 }
@@ -116,6 +208,34 @@ fn a_render_waits_for_room_for_its_rewriter() {
     });
 }
 
+/// cr-760: what its package won't make on any machine ends with the package's words. It waits neither for room, which there isn't, nor for
+/// another machine, and nothing is sent.
+#[test]
+fn a_render_that_its_package_wont_make_ends_with_its_words() {
+    deep(async {
+        crate::runs::tests::ltx_makes_no_20_seconds();
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        fit::weighs(&api.machines.hubs.default_origin(), "lightricks/ltx-2.5@0.2.0", 38 * GB);
+        let made = json!({"name": "Long", "exact": true, "tool": "ltx-2.5/generate", "fields": {"prompt": "Rain on a tin roof.", "resolution": "1080p", "duration_s": 20}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Long"], "on": []})).await;
+        let ends = async {
+            loop {
+                if let Some(error) = project.jobs.board().ended.and_then(|ended| ended.error) { break error.message.clone() }
+                assert_eq!(held(&project), [""; 0], "it waits");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let said = soon(ends).await;
+        assert!(said.contains("up to 12 seconds"), "{said}");
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        assert!(store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.is_empty(), "something was sent");
+        api.down().await.unwrap();
+    });
+}
+
 /// Told to go with its prompt as it was written, it goes with no more room than before, and its record says so. The next render of its box
 /// asks for a rewrite again.
 #[test]
@@ -134,6 +254,324 @@ fn a_render_that_waits_for_its_rewriter_can_go_as_written() {
     });
 }
 
+/// This computer runs and is like the rental, with `free` GB free and `take` GB of models. Until what it answers is dropped.
+pub(super) fn here(api: &Api, free: u64, take: u64) -> platform::lock::Held {
+    let lock = api.machines.local.births().ancestors().nth(2).unwrap().join("machine/agent.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let runs = platform::lock::LockFile::new(lock).claim().unwrap().expect("no machine runs here yet");
+    // As Cozy starts it notes beside everything else that no machine runs here: that comes first, or this one would be taken for stopped.
+    while api.calcifer.maintenance_store().machine("local").unwrap().is_none() { std::thread::sleep(Duration::from_millis(5)); }
+    rental(api, "local", 2, Some(1 << 40));
+    let mut frame = api.machines.frame("local").unwrap();
+    frame.node.worker_id = "local's".into();
+    frame.disk = Some(v1::Disk { total_bytes: 1000 * GB, free_bytes: free * GB, reserve_bytes: 50 * GB, models_bytes: take * GB, ..Default::default() });
+    api.machines.stream_test_frame("local", frame);
+    api.calcifer.machine_changed();
+    runs
+}
+
+/// Where each job stands, for a test that waited in vain.
+fn stands(project: &Project) -> String {
+    let walker = project.walker.lock().unwrap();
+    let jobs = walker.graph.jobs.iter().map(|job| {
+        let key = &job.key;
+        let on = |offer: Option<&crate::placement::Offer>| offer.map(|offer| offer.machine.to_string());
+        format!("{} {:?}: placed {:?}, sent {:?}, held {:?}, unquoted {:?}, unplanned {:?}, quoted {}, quoting {}, waiting {}", job.asset, job.state, on(walker.placed.get(key).map(|placed| &placed.soonest)),
+            on(walker.sent.get(key)), walker.unable.get(key).map(super::HeldBack::line), walker.unquoted.get(key).map(|unquoted| &unquoted.why), walker.unplanned.get(key),
+            walker.quotables.contains_key(key), walker.quoting.contains(key), walker.waiting.contains(key))
+    });
+    format!("{}\nsilent {:?}\nerrors {:?}", jobs.collect::<Vec<_>>().join("\n"), walker.silent, project.jobs.board().errors)
+}
+
+async fn comes<T>(project: &Project, what: &str, come: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), come).await.unwrap_or_else(|_| panic!("{what} didn't come\n{}", stands(project)))
+}
+
+/// What the box `name` asks its person before it downloads anything here, once it does.
+async fn asks(project: &Project, name: &str) -> (String, Option<u64>) {
+    let asked = async {
+        loop {
+            assert!(project.folder.walk_now().unwrap().pending.values().all(|pending| pending.asset != name || pending.run == 0), "{name} was sent");
+            let walk = project.folder.walk_now().unwrap();
+            let asks = super::queue(project, &walk).into_iter().find(|row| row.name == name).and_then(|row| row.asks);
+            if let Some(asks) = asks {
+                return (format!("{} {}", asks.line, asks.detail), asks.budget.map(|budget| budget.offered_bytes / GB));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    comes(project, &format!("{name}'s question"), asked).await
+}
+
+/// `name`'s renders don't wait for a word any more. One that was sent may be over at once: nothing takes it here.
+async fn goes(project: &Project, name: &str) {
+    let placed = |walker: &super::Walker| walker.graph.jobs.iter().filter(|job| job.asset == name).all(|job| job.state != super::walker::State::Waiting || walker.placed.contains_key(&job.key));
+    comes(project, &format!("{name}'s place"), async { while !placed(&project.walker.lock().unwrap()) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+}
+
+async fn agrees(api: &Arc<Api>, project: &Project, name: &str, said: Value) {
+    super::downloads(State(api.clone()), Path((project.id.clone(), name.into())), Ok(Bytes::from(said.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+}
+
+/// Before the first large download a person hears once how much Cozy's models may take of their computer, Qwen4 counted that rewrites the
+/// prompt, and every box that waits goes on when they agree. The same box on a rental asks nothing (cl-1762).
+#[test]
+fn a_person_agrees_once_to_what_models_take_of_their_computer() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        for (name, tool) in [("Shot", "minimax-h3/generate"), ("Boat", "p-h3-image/generate"), ("Away", "minimax-h3/generate")] {
+            makes(&api, &project, name, tool).await;
+        }
+        let _runs = here(&api, 300, 80);
+        renders(&api, &project, json!({"names": ["Shot"], "on": ["local"]})).await;
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["local"], "no_enhance": true})).await;
+        assert_eq!(asks(&project, "Shot").await, ("Cozy keeps its models on this computer, up to 130 GB. They take 80 GB of that now. 300 GB is free, and 50 GB of \
+            that always stays free. This downloads 43 GB first (Qwen4, MiniMax H3).".into(), Some(130)));
+        let (boat, offered) = asks(&project, "Boat").await;
+        assert!(boat.contains("up to 100 GB.") && boat.contains("This downloads 6 GB first (") && !boat.contains("Qwen4") && offered == Some(100), "{boat}");
+        renders(&api, &project, json!({"names": ["Away"], "on": ["rental"], "no_enhance": true})).await;
+        goes(&project, "Away").await;
+        // What a terminal asks ends with what sets it, as nobody is there to agree.
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["local"], "no_enhance": true, "downloads": true})).await;
+        let ended = |project: &Project| project.folder.lock().unwrap().asset("Boat").and_then(|held| held.failed.as_ref()).is_some_and(|failed| failed.error.message.contains("To agree: `cozy config set machine.models_budget 100GB`"));
+        comes(&project, "its end", async { while !ended(&project) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        agrees(&api, &project, "Shot", json!({"budget_bytes": 130 * GB})).await;
+        goes(&project, "Shot").await;
+        goes(&project, "Boat").await;
+        assert_eq!(api.machines.models_budget(), Some(130 * GB));
+        api.down().await.unwrap();
+    });
+}
+
+/// Models may take 60 GB of this computer, which has 26 of them.
+async fn little(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, platform::lock::Held) {
+    let (api, project) = room_for_10(root).await;
+    for (name, tool) in [("Shot", "minimax-h3/generate"), ("Again", "minimax-h3/generate"), ("Boat", "p-h3-image/generate")] {
+        makes(&api, &project, name, tool).await;
+    }
+    let small = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some("60GB".into()) };
+    let _ = crate::settings::patch(State(api.clone()), axum::Json(small)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+    let runs = here(&api, 300, 26);
+    (api, project, runs)
+}
+
+/// With less than Cozy needs to run well it asks before each download, but not again for a model that comes already. A render that finds no
+/// room on its rental and goes to this computer instead asks too.
+#[test]
+fn within_a_small_budget_each_download_is_asked_for() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _runs) = little(root.path()).await;
+        free(&api, 10);
+        renders(&api, &project, json!({"names": ["Shot"], "on": ["rental", "local"], "no_enhance": true})).await;
+        assert_eq!(asks(&project, "Shot").await, ("This downloads 6 GB first (MiniMax H3). Cozy's models take 26 GB of the 60 GB they may use here.".into(), None));
+        renders(&api, &project, json!({"names": ["Again"], "on": ["local"], "no_enhance": true})).await;
+        assert!(asks(&project, "Again").await.0.starts_with("This downloads 6 GB first (MiniMax H3)."));
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["local"], "no_enhance": true})).await;
+        assert!(asks(&project, "Boat").await.0.starts_with("This downloads 6 GB first (P-H3-Image)."));
+        agrees(&api, &project, "Shot", json!({})).await;
+        goes(&project, "Shot").await;
+        goes(&project, "Again").await;
+        assert!(asks(&project, "Boat").await.0.starts_with("This downloads 6 GB first (P-H3-Image)."));
+        api.down().await.unwrap();
+    });
+}
+
+/// What's here is known here: the Hub isn't asked how large it is, nor waited for, and only a model that's missing is asked about.
+#[test]
+fn the_hub_is_asked_only_about_models_that_are_not_here() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listen.local_addr().unwrap());
+        let api = super::migrate_tests::build_test_api_with(root.path(), &hub, None);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counts = asked.clone();
+        // It knows of nothing.
+        tokio::spawn(async move {
+            while let Ok((mut asks, _)) = listen.accept().await {
+                counts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut asks, b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+            }
+        });
+        let _runs = here(&api, 300, 80);
+        let read = super::Host::new(&api).foreseen(&hub, "flux.3-klein/image", root.path(), &[]).await.unwrap_or_else(|_| panic!("it's built in"));
+        let interface = read.interface();
+        let image = interface.callables.iter().find(|callable| callable.name == "image").unwrap();
+        let slots = image.models.iter().chain(interface.call_slots(image)).filter_map(|slot| slot.default.clone());
+        let written: Vec<String> = slots.chain([crate::vlm::default_qwen4_checkpoint().to_owned()]).collect();
+        let holds = |written: &[String]| {
+            let mut frame = api.machines.frame("local").unwrap();
+            let held = v1::Checkpoint { complete: Some(true), bytes: 5 * GB, held_bytes: 5 * GB, ..Default::default() };
+            frame.models = written.iter().map(|written| v1::Model { model: written.split('@').next().unwrap().into(), checkpoints: vec![held.clone()], ..Default::default() }).collect();
+            api.machines.stream_test_frame("local", frame);
+        };
+        let request = json!({"prompt": "A boat leaves."});
+        let rewriting = crate::enhance::rewriting_ahead(&read.name, "image", &interface, &serde_json::Map::new(), false, api::canonical_prompt::EnhancerMode::Qwen4).unwrap();
+        let said = async || super::downloads_here(&api, &hub, root.path(), &read, "image", Some(&request), &[], Some(&rewriting)).await;
+        holds(&written);
+        assert_eq!(said().await.map_err(|refused| refused.message.clone()), Ok(None));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "the Hub was asked");
+        let reads = async || {
+            let frame = api.machines.frame("local").unwrap();
+            fit::checkpoints(&api, &hub, &read, "image", &serde_json::Map::new(), Some(&request), Some(&frame)).await;
+            asked.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(reads().await, 0, "the Hub was asked");
+        holds(&[]);
+        assert!(reads().await > 0, "nobody asked for the models that are missing");
+        api.down().await.unwrap();
+    });
+}
+
+/// The plan foresaw too little, and this computer's machine refuses the run: its box asks for what the machine said, nothing is sent before
+/// that's agreed to, and one word is enough. What a terminal asked for ends instead, and its box says why.
+#[test]
+fn what_a_machine_would_download_unagreed_is_asked_for() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _runs) = little(root.path()).await;
+        // It takes a call and says nothing, so what's sent there waits until the test ends it.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = api.machines.named("local").unwrap().unwrap();
+        let endpoint = local.endpoint.clone().map(|endpoint| crate::store::Endpoint { address: silent.local_addr().unwrap().to_string(), ..endpoint });
+        api.calcifer.maintenance_store().put_machine(&crate::store::MachineRow { endpoint, ..local }).unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = async |after: u64| {
+            let newest = || store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.into_iter().next().filter(|run| run.number > after);
+            comes(&project, "its run", async { while newest().is_none() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
+            let run = newest().unwrap();
+            assert_eq!(run.state, crate::store::State::Queued, "{:?}", run.reason);
+            run
+        };
+        let refuses = |run: &crate::store::RunRow| {
+            store.place(run.id.as_str(), "local").unwrap();
+            store.mark_sent(run.id.as_str(), "local").unwrap();
+            store.accept(run.id.as_str(), "local", &v1::RunState { id: run.id.to_string(), number: run.number, state: "preparing".into(), ..Default::default() }).unwrap();
+            let reason = v1::Reason { code: crate::vlm::UNAGREED.into(), message: "This downloads 9 GB first.".into(), needs_bytes: 9 * GB, ..Default::default() };
+            let refused = v1::Outcome { status: "failed".into(), reason: Some(reason), ..Default::default() };
+            api.calcifer.publish(&run.id, store.settle(run.id.as_str(), &refused, 1).unwrap());
+        };
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["local"], "no_enhance": true})).await;
+        asks(&project, "Boat").await;
+        agrees(&api, &project, "Boat", json!({})).await;
+        let first = sent(0).await;
+        assert_eq!(first.spec.downloads.bytes, 6 * GB);
+        refuses(&first);
+        // Owed again, with the machine's figure.
+        let asked = || project.walker.lock().unwrap().asked.values().any(|held| held.asks.bytes == 9 * GB) && project.folder.walk_now().unwrap().pending.is_empty();
+        comes(&project, "its question", async { while !asked() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        let said = asks(&project, "Boat").await.0;
+        assert!(said.starts_with("This downloads 9 GB first (P-H3-Image)."), "{said}");
+        agrees(&api, &project, "Boat", json!({})).await;
+        let second = sent(first.number).await;
+        assert_eq!(second.spec.downloads.bytes, 9 * GB);
+        assert_ne!(second.spec.downloads.word, first.spec.downloads.word, "it is another yes");
+
+        renders(&api, &project, json!({"names": ["Shot"], "on": ["local"], "no_enhance": true, "downloads": true})).await;
+        let third = sent(second.number).await;
+        refuses(&third);
+        let ended = |name: &str| project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone()).is_some_and(|failed| failed.error.message.contains("This downloads 9 GB first.") && !failed.error.message.contains("raw prompt"));
+        comes(&project, "its end", async { while !ended("Shot") { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // So does one whose prompt's rewrite would.
+        renders(&api, &project, json!({"names": ["Again"], "on": ["local"], "downloads": true})).await;
+        let rewrite = sent(third.number).await;
+        assert!(!rewrite.target.contains("minimax-h3"), "{}", rewrite.target);
+        refuses(&rewrite);
+        comes(&project, "the end of the other", async { while !ended("Again") { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        drop(silent);
+        api.down().await.unwrap();
+    });
+}
+
+/// A yes to the model that rewrites a prompt, or that Auto chooses with, is none to the model of the render it's for. Once more has to be
+/// asked for on the way, what was agreed to before is used up.
+#[test]
+fn a_yes_holds_for_what_it_was_given_for() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _runs) = little(root.path()).await;
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["local"], "no_enhance": true})).await;
+        asks(&project, "Boat").await;
+        let walk = super::Walk::new(&api, &project);
+        let key = project.walker.lock().unwrap().graph.jobs.iter().find(|job| job.asset == "Boat").unwrap().key.clone();
+        let may = || [true, false].map(|on_its_way| walk.may_download(&key, on_its_way).bytes / GB);
+        walk.waits_for_word(&key, "Boat", 37 * GB, &[], true).unwrap();
+        assert_eq!(may(), [0, 0]);
+        agrees(&api, &project, "Boat", json!({})).await;
+        assert_eq!(may(), [37, 0]);
+        // The walk clears what was answered, and would clear a question that comes meanwhile with it.
+        let cleared = async { while !project.walker.lock().unwrap().asked.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        comes(&project, "its next turn", cleared).await;
+        walk.waits_for_word(&key, "Boat", 50 * GB, &[], false).unwrap();
+        agrees(&api, &project, "Boat", json!({})).await;
+        assert_eq!(may(), [37, 50]);
+        walk.waits_for_word(&key, "Boat", 40 * GB, &[], true).unwrap();
+        assert_eq!(may(), [0, 0]);
+        api.down().await.unwrap();
+    });
+}
+
+/// A terminal goes on within a small budget, and says before the first byte what it downloads.
+#[test]
+fn a_terminal_says_what_it_downloads_within_a_small_budget() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _runs) = little(root.path()).await;
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["local"], "no_enhance": true, "downloads": true})).await;
+        let said = |project: &Project| project.jobs.board().said.iter().any(|said| said.message.starts_with("Boat: This downloads 6 GB first (P-H3-Image)."));
+        comes(&project, "what it downloads", async { while !said(&project) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        goes(&project, "Boat").await;
+        api.down().await.unwrap();
+    });
+}
+
+/// The rental has room for its model only if its own text encoder went, which the run holds there. It waits, and isn't sent, refused and
+/// sent again without end. Once another model can go it's sent.
+#[test]
+fn a_model_that_a_render_reads_makes_no_room_for_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        let interface = api::builtins::find("flux-3-klein").unwrap().interface();
+        let image = interface.callables.iter().find(|callable| callable.name == "image").unwrap();
+        let slots = || image.models.iter().chain(interface.call_slots(image));
+        for slot in slots() {
+            let size = match slot.param.as_str() { "model" => 11, "text_encoder" => 5, _ => continue };
+            fit::weighs(&api.machines.hubs.default_origin(), slot.default.as_deref().unwrap_or_default(), size * GB);
+        }
+        let reads = slots().find(|slot| slot.param == "text_encoder").unwrap().default.clone().unwrap();
+        // 13 GB of room with the 5 GB of `goes` that can go.
+        let holds = |goes: &str| {
+            let mut frame = api.machines.frame("rental").unwrap();
+            let model = |written: &str| {
+                let going_bytes = if written == goes { 5 * GB } else { 0 };
+                let held = v1::Checkpoint { tree: format!("sha256:{written}"), manifest: format!("sha256:of {written}"), role: "model".into(), bytes: 5 * GB, held_bytes: 5 * GB, going_bytes, ..Default::default() };
+                v1::Model { model: written.split('@').next().unwrap().into(), checkpoints: vec![held], ..Default::default() }
+            };
+            frame.models = [reads.as_str(), "org/another@1.0.0"].map(model).into();
+            frame.disk = Some(v1::Disk { total_bytes: 500 * GB, free_bytes: 58 * GB, reserve_bytes: 50 * GB, reclaimable_bytes: 5 * GB, ..Default::default() });
+            api.machines.stream_test_frame("rental", frame);
+            api.calcifer.machine_changed();
+        };
+        holds(&reads);
+        makes(&api, &project, "Still", "flux.3-klein/image").await;
+        renders(&api, &project, json!({"names": ["Still"], "on": ["rental"], "no_enhance": true})).await;
+        let waits = async {
+            while held(&project).is_empty() {
+                assert!(project.folder.walk_now().unwrap().pending.values().all(|pending| pending.run == 0), "it was sent");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        comes(&project, "its wait for room", waits).await;
+        assert_eq!(held(&project), ["This needs 11 GB of models, and rental has room for 8 GB."]);
+        holds("org/another@1.0.0");
+        comes(&project, "its run", plain_tests::first_run(&api, &project)).await;
+        api.down().await.unwrap();
+    });
+}
+
 /// It goes as soon as Settings say that nothing rewrites prompts.
 #[test]
 fn a_render_that_waits_for_its_rewriter_goes_once_settings_turn_it_off() {
@@ -141,7 +579,7 @@ fn a_render_that_waits_for_its_rewriter_goes_once_settings_turn_it_off() {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = waits_for_its_rewriter(root.path()).await;
         let off = api::calcifer::ConfigSetRequest { key: "calcifer.prompt_enhancer".into(), value: Some("off".into()) };
-        let _ = crate::reports::patch(State(api.clone()), axum::Json(off)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let _ = crate::settings::patch(State(api.clone()), axum::Json(off)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
         let (target, _) = soon(plain_tests::first_run(&api, &project)).await;
         assert!(target.contains("minimax-h3"), "{target}");
         api.down().await.unwrap();
@@ -232,11 +670,22 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             // A run's own driver can put it back before the machine's end gets to it.
             let taken = if n == 2 { store.requeue_machine(name, "it ended", &|_| None).unwrap() } else { vec![] };
             assert_eq!(taken.is_empty(), n != 2);
+            let back = taken.first().map(|(run, _)| run.clone());
             ends(name, taken).await;
+            // Nobody has noted yet where it was to go, and its machine isn't on it any more.
+            if let Some(back) = back.map(|run| api.calcifer.run_now(&run).unwrap()) {
+                assert!(api.machines.never_came(&back).is_some(), "which rental it was is forgotten");
+                assert_eq!(back.placed, None, "no plan sent it there");
+            }
             drop(unnoted);
             until("it waits as before", &|| missed("Shot").is_some()).await;
             assert_eq!(missed("Shot").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
             assert_eq!(held(&project), waits);
+            if n == 3 {
+                let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+                let sent = rows.iter().find(|row| row.target.contains(target)).unwrap();
+                assert_eq!(api.calcifer.run_now(&sent.id).unwrap().placed.map(|placed| placed.machine).as_deref(), Some(name), "its plan's choice, written after it came back");
+            }
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
         // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
@@ -248,14 +697,219 @@ fn a_render_whose_rental_never_came_waits_as_before() {
         drop(unnoted);
         let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
         until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
-        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and nothing measured says \
-            this runs without one: render it on a new rental.");
+        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and this needs one: \
+            render it on a new rental.");
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(missed("Shot").is_none());
         looks.abort();
         api.down().await.unwrap();
     });
+}
+
+/// Cozy is closed, and the rental that a render was sent to ends. Once the project is open again the render comes back, its box says why, and
+/// it's sent once there's room (cl-1830): whether the queue is looked at before its walk goes on, or after (cl-1799).
+#[test]
+fn a_render_whose_rental_ended_while_cozy_was_closed_comes_back() {
+    deep(async {
+        for looked_at_first in [false, true] { comes_back_after_a_restart(looked_at_first).await; }
+    });
+}
+
+async fn comes_back_after_a_restart(looked_at_first: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = room_for_10(root.path()).await;
+    makes(&api, &project, "Boat", "p-h3-image/generate").await;
+    project.folder.set_machines(&["full".into()]).unwrap();
+    rental(&api, "gone", 2, Some(1 << 40));
+    renders(&api, &project, json!({"names": ["Boat"], "on": ["gone"], "no_enhance": true})).await;
+    let sent = async { while !project.folder.walk_now().unwrap().pending.values().any(|sent| sent.run > 0) { tokio::time::sleep(Duration::from_millis(20)).await } };
+    tokio::time::timeout(Duration::from_secs(60), sent).await.expect("it isn't sent");
+    let dir = project.folder.dir.clone();
+    api.down().await.unwrap();
+    drop((api, project));
+
+    let api = build_test_api(root.path());
+    // One that Cozy didn't know as it started, or it would be asked how it is.
+    rental(&api, "full", 3, Some(1 << 40));
+    free_on(&api, "full", 52);
+    // Nobody ever reached it: it has an address here only so that the render was sent.
+    let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+    assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = 'gone'", []).unwrap(), 1);
+    api.calcifer.machine_ended("gone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
+    let mut heard = api.calcifer.subscribe();
+    let project = api.projects.open(&api, &dir).unwrap();
+    let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+    api.calcifer.attach_project(&store).unwrap();
+    if !looked_at_first { super::take_up(&api, &store).unwrap(); }
+    let looks = tokio::spawn(api.machines.clone().place_runs());
+    if looked_at_first {
+        let left = async { while !matches!(heard.recv().await.unwrap().1, api::calcifer::Event::Waiting { reason, .. } if reason.contains("it on a new rental")) {} };
+        tokio::time::timeout(Duration::from_secs(60), left).await.expect("nobody looked");
+        // And again for each event the loop still had: none is left to make it look.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        super::take_up(&api, &store).unwrap();
+    }
+    let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat")
+        .and_then(|row| row.no_machine.map(|held| held.line).or_else(|| Some(row.no_room?.missed?.line)));
+    let back = async { while line().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+    if tokio::time::timeout(Duration::from_secs(60), back).await.is_err() {
+        let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+        let rows: Vec<_> = rows.into_iter().map(|run| (run.target, run.machine, run.state, run.reason)).collect();
+        panic!("it isn't back ({looked_at_first}): {rows:?}, {:?}", super::queue(&project, &project.folder.walk_now().unwrap()))
+    }
+    assert!(line().unwrap().starts_with("The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider."), "{:?}", line());
+    free_on(&api, "full", 60);
+    let goes_on = async { while !store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.iter().any(|run| run.machine.as_deref() == Some("full")) { tokio::time::sleep(Duration::from_millis(20)).await } };
+    tokio::time::timeout(Duration::from_secs(60), goes_on).await.expect("it isn't sent again");
+    looks.abort();
+    api.down().await.unwrap();
+}
+
+/// A panic in a project's walk ends that walk, and not the project (cl-1830): it's said, and the next render goes, with what the walk owed.
+#[test]
+fn a_walk_that_panics_ends_and_its_project_goes_on() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 52);
+        for name in ["Boat", "Buoy"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+
+        breaks_its_walk(&api, &project).await;
+        free(&api, 60);
+        renders(&api, &project, json!({"names": ["Buoy"], "on": [], "no_enhance": true})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = || store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.len();
+        tokio::time::timeout(Duration::from_secs(60), async { while sent() < 2 { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("the two aren't sent");
+        api.down().await.unwrap();
+    });
+}
+
+/// Boat's render waits, Ship is deleted, and Boat is called Ship (cl-1833): it's made with its own words, not the deleted box's, also if Cozy is
+/// restarted meanwhile.
+#[test]
+fn a_render_keeps_its_words_as_its_box_takes_a_deleted_ones_name() {
+    for restarted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().to_owned();
+        deep(async move {
+            let (api, project) = room_for_10(&at).await;
+            free(&api, 52);
+            for (name, prompt) in [("Boat", "A rowing boat on a lake."), ("Ship", "A steamer at sea.")] {
+                let made = json!({"name": name, "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": prompt}});
+                let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+            }
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+            soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            assets::deleted(&api, &project, &project.id, "Ship").map_err(|refused| refused.0).unwrap();
+            super::rename_now(&project, &project.id, super::Rename { from: "Boat".into(), to: "Ship".into() }).map_err(|refused| refused.0).unwrap();
+            if restarted {
+                // It would be waited for: nobody answers there.
+                api.calcifer.machine_ended("rental", "its provider stopped it").unwrap();
+            } else {
+                free(&api, 60);
+                is_the_rowing_boat(&api, &project).await;
+            }
+            chat_fit_tests::exits(&api).await;
+        });
+        if !restarted { continue }
+        // A Cozy of its own, as the first one's process has ended.
+        let at = root.path().to_owned();
+        deep(async move {
+            let api = build_test_api(&at);
+            let project = api.projects.open(&api, &at.join("project")).unwrap();
+            // One that Cozy didn't know as it started, or it would be asked how it is.
+            rental(&api, "roomy", 6, Some(1 << 40));
+            free_on(&api, "roomy", 60);
+            project.folder.set_machines(&["roomy".into()]).unwrap();
+            let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+            api.calcifer.attach_project(&store).unwrap();
+            super::take_up(&api, &store).unwrap();
+            is_the_rowing_boat(&api, &project).await;
+            api.down().await.unwrap();
+        });
+    }
+}
+
+/// Cozy exits while a render waits for room (cl-1833): its walk goes no further, though there's room before the process has ended, and the render
+/// is still owed.
+#[test]
+fn a_walk_stops_as_cozy_exits() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 52);
+        makes(&api, &project, "Boat", "p-h3-image/generate").await;
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        chat_fit_tests::exits(&api).await;
+        free(&api, 60);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let walk = project.folder.walk_now().unwrap();
+        assert!(walk.pending.is_empty() && walk.walk.asks.iter().map(|ask| ask.takes.len()).sum::<usize>() == 1, "{:?}, {:?}", walk.pending.keys(), walk.walk.asks);
+    });
+}
+
+/// `project`'s render is made, with Boat's words.
+async fn is_the_rowing_boat(api: &Arc<Api>, project: &Project) {
+    let sent = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(api, project)).await;
+    let (_, payload) = sent.unwrap_or_else(|_| {
+        let walk = project.folder.walk_now().unwrap();
+        panic!("it isn't made; {:?}; {:?}", super::queue(project, &walk), walk.walk.asks)
+    });
+    assert!(payload.to_string().contains("rowing boat"), "{payload}");
+}
+
+/// A walk ended with an error, and a box whose render it still owed is renamed before the next Render (cl-1833): it's made all the same. One left
+/// under a name its words don't have, as Cozy did until then, says so.
+#[test]
+fn a_render_owed_while_no_walk_goes_follows_its_boxs_name() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 52);
+        for name in ["Boat", "Buoy"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        breaks_its_walk(&api, &project).await;
+        super::rename_now(&project, &project.id, super::Rename { from: "Boat".into(), to: "Skiff".into() }).map_err(|refused| refused.0).unwrap();
+
+        makes(&api, &project, "Raft", "p-h3-image/generate").await;
+        project.folder.update_walk(|walk| {
+            let takes = &mut walk.walk.asks[0].takes;
+            takes.push(super::folder::Take { key: super::new_key(), asset: "Raft".into(), ..takes[0].clone() });
+        }).unwrap();
+
+        free(&api, 60);
+        renders(&api, &project, json!({"names": ["Buoy"], "on": [], "no_enhance": true})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = || store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.len();
+        tokio::time::timeout(Duration::from_secs(60), async { while sent() < 2 { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("only one is made");
+        let lock = project.folder.lock().unwrap();
+        assert_eq!(lock.asset("Raft").and_then(|held| held.failed.as_ref()).map(|failed| failed.error.code.as_str()), Some("render_placeless"));
+        api.down().await.unwrap();
+    });
+}
+
+/// `project`'s walk, which owes something, ends with an error: a job whose place isn't there makes it panic (cl-1830).
+async fn breaks_its_walk(api: &Arc<Api>, project: &Project) {
+    let ask = project.folder.walk_now().unwrap().walk.asks[0].id.clone();
+    {
+        let mut walker = project.walker.lock().unwrap();
+        let id = walker.graph.adopt(&ask, "of a box that isn't there", "Boat", Some(1_000), &Default::default(), false);
+        assert!(walker.graph.put_back(id));
+    }
+    api.calcifer.machine_changed();
+    let ended = || project.jobs.board().ended.and_then(|ended| ended.error);
+    tokio::time::timeout(Duration::from_secs(60), async { while ended().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("it goes on as if nothing were");
+    assert_eq!(ended().unwrap().code, "walk_panicked");
+    assert!(!*project.walking.lock().unwrap() && project.walker.lock().is_ok());
 }
 
 /// A prompt's rewrite that is lost again and again isn't asked without end (cl-1799). Its machine stays, and only its engine starts anew each
@@ -314,6 +968,69 @@ fn a_rewrite_that_is_lost_each_time_is_not_asked_without_end() {
     });
 }
 
+/// Twice no usable answer (cl-1819): Ideogram reads its prompt in a form of its own, so nothing is sent to it and the box says why, until its
+/// person has the words sent as they are. Klein reads plain words, and goes on with theirs.
+#[test]
+fn a_prompt_that_isnt_in_its_models_form_isnt_sent() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        rental(&api, "stays", 5, Some(1 << 40));
+        project.folder.set_machines(&["stays".into()]).unwrap();
+        for (name, tool) in [("Poster", "ideogram-4-6/generate"), ("Moth", "flux.3-klein/image")] { makes(&api, &project, name, tool).await; }
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let runs = |target: &str| {
+            let (rows, ..) = store.runs(&crate::store::RunFilter { limit: 20, ..Default::default() }).unwrap();
+            rows.into_iter().filter(|run| run.target.contains(target)).collect::<Vec<_>>()
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), waited).await.unwrap_or_else(|_| panic!("never: {what}; {:?}", project.jobs.board()));
+        };
+        let why = "Qwen-4 gave no usable answer, twice: it only repeats the request.";
+        for (at, name) in ["Poster", "Moth"].into_iter().enumerate() {
+            renders(&api, &project, json!({"names": [name], "on": []})).await;
+            until("its prompt is to be rewritten", &|| runs("prompt-enhancer/enhance").len() == at + 1).await;
+            let asked = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
+            if name == "Poster" {
+                // Its box gets the name of one that's gone while its prompt is rewritten (cl-1833).
+                makes(&api, &project, "Banner", "flux.3-klein/image").await;
+                super::assets::deleted(&api, &project, &project.id, "Banner").map_err(|refused| refused.0).unwrap();
+                let walking = project.walking.lock().unwrap();
+                super::renamed_under(&project, &project.id, super::Rename { from: "Poster".into(), to: "Banner".into() }, *walking).map_err(|refused| refused.0).unwrap();
+            }
+            api.calcifer.fail(&asked.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
+            match name {
+                "Poster" => until("the render ends", &|| project.folder.lock().unwrap().asset("Banner").is_some_and(|held| held.failed.is_some())).await,
+                _ => until("it goes as it was typed", &|| runs("flux.3-klein").len() == 1).await,
+            }
+        }
+        let error = project.folder.lock().unwrap().asset("Banner").unwrap().failed.clone().unwrap().error;
+        assert_eq!((&*error.code, &*error.message, error.remedy.as_deref()), ("prompt_unwritten", "The prompt couldn't be rewritten for Ideogram 4.6.", Some(why)));
+        assert!(runs("ideogram").is_empty());
+        let boxed = project.folder.node_snapshot().unwrap();
+        assert!(!format!("{:?}", boxed.written.get("Banner")).contains("rewriter_label"), "nothing is kept as its rewrite");
+
+        // Retry: by the same seed it'd get the same answer again.
+        let seed = |run: &crate::store::RunRow| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["seed"].as_u64();
+        assert_eq!(runs("prompt-enhancer/enhance").iter().map(seed).collect::<Vec<_>>(), [None, None]);
+        // The board begins anew with each walk: the first failure may be on it still, or not.
+        let failed = || project.jobs.board().jobs.into_iter().filter(|job| job.asset == "Banner" && job.error.is_some()).map(|job| job.id).collect::<Vec<_>>();
+        let before = failed();
+        renders(&api, &project, json!({"names": ["Banner"], "on": []})).await;
+        until("it's asked again", &|| runs("prompt-enhancer/enhance").len() == 3).await;
+        let again = runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled).unwrap();
+        assert!(seed(&again).is_some_and(|seed| seed > 1), "{:?}", seed(&again));
+        api.calcifer.fail(&again.id, v1::Reason { code: "request_refused".into(), message: why.into(), ..Default::default() }).unwrap();
+        until("that render ends", &|| failed().iter().any(|id| !before.contains(id))).await;
+
+        renders(&api, &project, json!({"names": ["Banner"], "on": [], "no_enhance": true})).await;
+        until("the typed words are sent", &|| runs("ideogram").len() == 1).await;
+        assert_eq!(runs("prompt-enhancer/enhance").len(), 3);
+        api.down().await.unwrap();
+    });
+}
+
 /// A shot longer than H3 makes in one go needs Qwen4 as well, on its own machine, to divide its words. It waits for room for both together,
 /// says so, and can't go with its words as they are. One whose words are divided on its timeline needs no Qwen4, and goes meanwhile.
 #[test]
@@ -346,7 +1063,7 @@ fn a_long_shot_waits_for_room_for_what_divides_it() {
         renders(&api, &project, json!({"names": ["Cut"], "on": ["rental"]})).await;
         soon(plain_tests::first_run(&api, &project)).await;
         let store = api.projects.store(&api, &project.id).await.unwrap();
-        let divides = |number: u64| store.run_by_number(number).unwrap().map(|run| api.calcifer.prompt(&run).unwrap().goes.unwrap().divide);
+        let divides = |number: u64| store.run_by_number(number).unwrap().map(|run| api.calcifer.prompt(&run).unwrap().goes.is_some_and(|g| g.divide));
         assert_eq!((divides(1), held(&project).len()), (Some(false), 1));
 
         free(&api, 93);
@@ -359,7 +1076,7 @@ fn a_long_shot_waits_for_room_for_what_divides_it() {
 const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
 
 /// A project and a rental with room for 10 GB. H3 needs 6 GB there, P-H3-Image as well, and Qwen4 37.
-async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+pub(super) async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
     let (api, project, _) = plain_tests::stage(root).await;
     rental(&api, "rental", 1, Some(1 << 40));
     let hub = api.machines.hubs.default_origin();
@@ -394,29 +1111,33 @@ async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Projec
 }
 
 /// Why each box that waits for room does.
-fn held(project: &Project) -> Vec<String> {
+pub(super) fn held(project: &Project) -> Vec<String> {
     project.walker.lock().unwrap().unable.values().map(|held| crate::placement::no_room_why(&held.offer).0).collect()
 }
 
 /// The rental has `free` GB of its disk free, and 50 of them stay free.
-fn free(api: &Api, free: u64) {
-    let mut frame = api.machines.frame("rental").unwrap();
-    frame.node.worker_id = "rental's".into();
+pub(super) fn free(api: &Api, free: u64) {
+    free_on(api, "rental", free);
+}
+
+fn free_on(api: &Api, name: &str, free: u64) {
+    let mut frame = api.machines.frame(name).unwrap();
+    frame.node.worker_id = format!("{name}'s");
     frame.disk = Some(v1::Disk { total_bytes: 500 * GB, free_bytes: free * GB, reserve_bytes: 50 * GB, ..Default::default() });
-    api.machines.stream_test_frame("rental", frame);
+    api.machines.stream_test_frame(name, frame);
     api.calcifer.machine_changed();
 }
 
-async fn makes(api: &Arc<Api>, project: &Project, name: &str, tool: &str) {
+pub(super) async fn makes(api: &Arc<Api>, project: &Project, name: &str, tool: &str) {
     let made = json!({"name": name, "exact": true, "tool": tool, "fields": {"prompt": "A lit street at night."}});
     let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
 }
 
-async fn renders(api: &Arc<Api>, project: &Project, ask: Value) {
+pub(super) async fn renders(api: &Arc<Api>, project: &Project, ask: Value) {
     super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
 }
 
-async fn soon<T>(what: impl Future<Output = T>) -> T {
+pub(super) async fn soon<T>(what: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(300), what).await.expect("it still waits")
 }
 
@@ -451,5 +1172,78 @@ fn a_render_that_comes_after_the_plan_waits_for_the_next() {
             tokio::time::timeout(std::time::Duration::from_secs(300), waits).await.unwrap_or_else(|_| panic!("{name} never waited"));
         }
         api.down().await.unwrap();
+    });
+}
+
+/// `cozy run minimax-h3/edit` is there at once, and waits for its prompt's rewrite as any run does; the kind of edit that this chooses decides
+/// which adapter its machine reads. With nothing set a person hears first what it downloads to their computer; on a rental nothing asks.
+#[test]
+fn an_edits_run_is_there_while_its_kind_is_chosen() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 300);
+        crate::runs::tests::up(&api, root.path(), "rental");
+        let _runs = here(&api, 300, 0);
+        // It takes each run, and is as free as before.
+        let frame = api.machines.frame("local").unwrap();
+        crate::runs::tests::up(&api, root.path(), "local");
+        api.machines.stream_test_frame("local", frame);
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+        let each_weighs = |bytes| {
+            for slot in edit.models.iter().chain(interface.call_slots(edit)).filter_map(|slot| slot.default.as_deref()).chain([crate::vlm::default_qwen4_checkpoint()]) {
+                fit::weighs(&api.machines.hubs.default_origin(), slot, bytes);
+            }
+        };
+        each_weighs(6 * GB);
+        let plate = super::files_room_tests::made(&project, "Clip", "video", &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(vec![0; 1 << 20])), 1 << 20, true);
+        let routes = super::routes(&api).with_state(api.clone());
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/projects/{}/runs/submit", listen.local_addr().unwrap(), project.id);
+        tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        let run = |on: Value, prompt: &str| {
+            let body = json!({"target": "minimax-h3/edit", "on": on, "rewriter": "qwen4", "input": {"plate": plate, "prompt": prompt}});
+            let asked = reqwest::Client::new().post(&at).header("idempotency-key", on.to_string()).json(&body).send();
+            async move { asked.await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let that = |target: &str, on: &str| store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().find(|run| run.target.contains(target) && run.machine.as_deref() == Some(on));
+        // Its machine has it: before that no end of it counts.
+        let rewrite_on = async |on: &str| loop {
+            if let Some(rewrite) = that("prompt-enhancer", on).filter(|run| run.state == crate::store::State::Accepted) { break rewrite }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        for (on, code) in [(json!(["local"]), "models_budget_unset"), (json!(["local", "new:rtx-4090"]), "on_set")] {
+            let refused = comes(&project, &format!("a refusal on {on}"), run(on.clone(), "Replace the person with a clown")).await;
+            assert_eq!((refused["error"]["code"].as_str(), store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.is_empty()), (Some(code), true), "{refused}");
+        }
+        let said = comes(&project, "its answer, before its rewrite", run(json!(["rental"]), "Replace the person with a clown")).await;
+        assert_eq!((said["run"]["status"].as_str(), said["preparing"].as_bool().unwrap_or_default()), (Some("queued"), false), "{said}");
+        let id = said["run"]["id"].as_str().unwrap().to_owned();
+        let rewrite = comes(&project, "its rewrite", rewrite_on("rental")).await;
+        let edit = || store.run(&id).unwrap().unwrap();
+        assert_eq!(api.calcifer.record(&edit()).unwrap().waiting.as_deref(), Some("waiting for Qwen4 to rewrite your prompt"));
+        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "She is a clown.", "params": {"edit": "character_swap"}})));
+        comes(&project, "its kind", async { loop {
+            let sent: Value = serde_json::from_str(edit().spec.payload.unwrap().get()).unwrap();
+            if sent["edit"] == "character_swap" { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } }).await;
+        // This computer's machine finds more to download for the rewrite than could be foreseen: the run ends with how to agree to it.
+        each_weighs(1 << 20);
+        let said = comes(&project, "its answer here", run(json!(["local"]), "Replace the person with a knight")).await;
+        let id = said["run"]["id"].as_str().unwrap_or_else(|| panic!("{said}")).to_owned();
+        let rewrite = comes(&project, "its rewrite here", rewrite_on("local")).await;
+        let how = "This downloads 37 GB first. To agree: `cozy config set machine.models_budget 100GB`, and run it again.";
+        api.calcifer.ended_here(&rewrite.id, Err(api::error::Error::new(api::error::Kind::Conflict, crate::vlm::UNAGREED, how)));
+        let ended = comes(&project, "its refusal", async { loop {
+            let run = store.run(&id).unwrap().unwrap();
+            if run.state == crate::store::State::Settled { break run }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } }).await;
+        let reason = api.calcifer.record(&ended).unwrap().reason.unwrap();
+        assert_eq!((&*reason.code, &*reason.message), (crate::vlm::UNAGREED, how));
+        comes(&project, "its end", api.down()).await.unwrap();
     });
 }

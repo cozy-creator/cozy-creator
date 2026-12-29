@@ -131,7 +131,7 @@ pub(super) fn export_h3_av_context_sidecar(
     {
         return Ok((None, None));
     }
-    let carried_in = if post_meta.carried_frames > 0 {
+    let carried_in = if post_meta.carried_frames > 0 || post_meta.carried_audio {
         Carry::new(post_meta.carried_frames, post_meta.carried_audio).map_err(|e| {
             AuthorError::InvalidOp {
                 op: "Carry::new".into(),
@@ -144,7 +144,7 @@ pub(super) fn export_h3_av_context_sidecar(
     let carry_audio = eff_req.successor_carry_audio && !denoise_out.target_audio_f32.is_empty();
     let successor = Carry::new(eff_req.successor_carry_frames, carry_audio)
         .map_err(|e| invalid_op("Carry::new", e))?;
-    let delivered_frames = effective_num_frames.saturating_sub(carried_in.frames);
+    let delivered_frames = effective_num_frames.saturating_sub(carried_in.head_frames());
     let Ok(cont_plan) =
         ContinuationPlan::new(delivered_frames, carried_in, successor, Carry::NONE, 0)
     else {

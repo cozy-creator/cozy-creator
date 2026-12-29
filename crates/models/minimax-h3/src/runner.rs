@@ -10,11 +10,12 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionBackend, AttentionPolicy};
-use strassen::author::{
-    BiasMode, CheckpointWeightStore, ProbeWeightResolver, derive_manifest_from_graphs,
-};
+use strassen::author::{BiasMode, CheckpointWeightStore};
+#[cfg(test)]
+use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::exec::WeightEncoding;
 use strassen::exec::ulysses::{UlyssesRankConfig, UlyssesRowShardPlan};
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
 pub use strassen_model::canonical_f32_bits;
@@ -22,9 +23,11 @@ pub use strassen_model::canonical_f32_bits;
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::plates::H3AdalnCurveStack;
 use crate::ref2va::Ref2VaPackedPlan;
+#[cfg(test)]
+use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, MinimaxH3Modulation};
 use crate::{
-    H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
-    MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
+    H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error, Result, build_h3_rope_tables,
+    timestep_sinusoidal_f32,
 };
 
 #[inline]
@@ -67,6 +70,7 @@ pub fn detect_outlier_key_blocks(
         store,
         slot,
         "transformer_blocks",
+        "attn",
         num_layers,
         &["norm_k"],
         false,
@@ -243,11 +247,9 @@ impl H3DitBlockSpec {
 
         if use_sol {
             Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau)
-        } else if matches!(self.attn_policy.backend, AttentionBackend::Int8Mma)
-            || matches!(
-                self.attn_policy.dense_step_backend,
-                AttentionBackend::Int8Mma
-            )
+        } else if self.attn_policy.backend == AttentionBackend::Int8Mma
+            || (self.attn_policy.backend.is_sparse()
+                && self.attn_policy.dense_step_backend == AttentionBackend::Int8Mma)
         {
             Approx::Int8Dense
         } else {
@@ -680,6 +682,10 @@ pub enum H3StaticRun {
 /// Pure stateless `Ops<'g>` pre-step-0 projection of all static conditioning modalities
 /// (`context_embedder + token_refiner` for text, `proj_in` for condition video, `audio_proj_in`
 /// for condition audio) packed into one rank-local `[local_static_len, H]` tensor (`act_dtype`).
+///
+/// A clip's rows are made in 32 bits, `at_a_time` of them at once. A product rounds by how many rows it has, so fewer than all are
+/// only for where all don't fit (cr-732).
+#[allow(clippy::too_many_arguments)]
 pub fn forward_h3_project_static_rows<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
@@ -688,70 +694,38 @@ pub fn forward_h3_project_static_rows<'g>(
     text_embeds: Option<Value<'g>>,
     cond_video_f32: Option<Value<'g>>,
     cond_audio_f32: Option<Value<'g>>,
+    at_a_time: usize,
 ) -> AuthorResult<Value<'g>> {
     let h = cfg.hidden_size as usize;
+    let missing = |what: &str| AuthorError::InvalidOp { op: "h3_project_static".into(), detail: format!("missing {what}") };
+    let project = |name: &str, rows: Value<'g>| ops.cast_if_needed(ops.linear_bias_auto_cast(name, rows, h)?, act_dtype);
     let refined_text = match text_embeds {
-        Some(t) => Some(ops.cast_if_needed(
-            forward_h3_token_refiner(ops, cfg, t)?,
-            act_dtype,
-        )?),
+        Some(t) => Some(ops.cast_if_needed(forward_h3_token_refiner(ops, cfg, t)?, act_dtype)?),
         None => None,
     };
-    let cond_v_h = match cond_video_f32 {
-        Some(cv) => Some(ops.cast_if_needed(
-            ops.linear_bias_auto_cast("proj_in", cv, h)?,
-            act_dtype,
-        )?),
-        None => None,
+    let few = match cond_video_f32 {
+        Some(clip) => ops.shape(clip)?[0] > at_a_time,
+        None => false,
     };
-    let cond_a_h = match cond_audio_f32 {
-        Some(ca) => Some(ops.cast_if_needed(
-            ops.linear_bias_auto_cast("audio_proj_in", ca, h)?,
-            act_dtype,
-        )?),
-        None => None,
-    };
-
+    let cond_v_h = cond_video_f32.filter(|_| !few).map(|rows| project("proj_in", rows)).transpose()?;
+    let cond_a_h = cond_audio_f32.map(|rows| project("audio_proj_in", rows)).transpose()?;
     let mut parts = Vec::with_capacity(runs.len());
     for &run in runs {
         let (src, offset, len) = match run {
-            H3StaticRun::Text { offset, len } => (
-                refined_text.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_project_static".into(),
-                    detail: "missing text_embeds for H3StaticRun::Text".into(),
-                })?,
-                offset,
-                len,
-            ),
-            H3StaticRun::CondVideo { offset, len } => (
-                cond_v_h.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_project_static".into(),
-                    detail: "missing cond_video for H3StaticRun::CondVideo".into(),
-                })?,
-                offset,
-                len,
-            ),
-            H3StaticRun::CondAudio { offset, len } => (
-                cond_a_h.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_project_static".into(),
-                    detail: "missing cond_audio for H3StaticRun::CondAudio".into(),
-                })?,
-                offset,
-                len,
-            ),
+            H3StaticRun::Text { offset, len } => (refined_text.ok_or_else(|| missing("text_embeds"))?, offset, len),
+            H3StaticRun::CondVideo { offset, len } if few => {
+                let clip = cond_video_f32.ok_or_else(|| missing("cond_video"))?;
+                for first in (0..len).step_by(at_a_time) {
+                    parts.push(project("proj_in", slice_rows_if_needed(ops, clip, offset + first, at_a_time.min(len - first))?)?);
+                }
+                continue;
+            }
+            H3StaticRun::CondVideo { offset, len } => (cond_v_h.ok_or_else(|| missing("cond_video"))?, offset, len),
+            H3StaticRun::CondAudio { offset, len } => (cond_a_h.ok_or_else(|| missing("cond_audio"))?, offset, len),
         };
-        let total = ops.shape(src)?[0];
-        parts.push(if offset == 0 && len == total {
-            src
-        } else {
-            ops.slice(src, 0, offset, len)?
-        });
+        parts.push(slice_rows_if_needed(ops, src, offset, len)?);
     }
-    if parts.len() == 1 {
-        Ok(parts[0])
-    } else {
-        ops.concat(&parts, 0)
-    }
+    if parts.len() == 1 { Ok(parts[0]) } else { ops.concat(&parts, 0) }
 }
 
 /// The bytes of a step's modulation: 6 rows in BF16 for each block and each stretch of tokens.
@@ -1515,25 +1489,19 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
             None
         };
         let static_runs = stage.static_runs.clone();
+        let given = [("text", &text_dev_opt), ("clip", &cond_v_dev), ("sound", &cond_a_dev)];
+        let inputs: Vec<_> = given.iter().filter_map(|&(name, tensor)| Some((name, tensor.as_ref()?.desc().clone()))).collect();
+        let there = given.map(|(_, tensor)| tensor.is_some());
+        let at_once = req.fits(&inputs, |ops, values| {
+            let mut values = values.iter().copied();
+            let [text, clip, sound] = there.map(|there| there.then(|| values.next()).flatten());
+            Ok(vec![forward_h3_project_static_rows(ops, cfg, &static_runs, DType::Bf16, text, clip, sound, usize::MAX)?])
+        })?;
+        let at_a_time = if at_once { usize::MAX } else { 8192 };
         Some(
-            req.compute(
-                &(
-                    text_dev_opt.as_ref(),
-                    cond_v_dev.as_ref(),
-                    cond_a_dev.as_ref(),
-                ),
-                |ops, (td, cvd, cad)| {
-                    forward_h3_project_static_rows(
-                        ops,
-                        cfg,
-                        &static_runs,
-                        DType::Bf16,
-                        td,
-                        cvd,
-                        cad,
-                    )
-                },
-            )
+            req.compute(&(text_dev_opt.as_ref(), cond_v_dev.as_ref(), cond_a_dev.as_ref()), |ops, (text, clip, sound)| {
+                forward_h3_project_static_rows(ops, cfg, &static_runs, DType::Bf16, text, clip, sound, at_a_time)
+            })
             .await?,
         )
     } else {
@@ -2164,6 +2132,7 @@ impl H3AdalnSource {
 
 /// Derive the exact single-source-of-truth [`WeightManifest`] for `MiniMaxH3Transformer3DModel`
 /// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears).
+#[cfg(test)]
 pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManifest> {
     let probe = ProbeWeightResolver;
     let h = cfg.hidden_size as usize;
@@ -2345,7 +2314,7 @@ mod tests {
                 };
                 let out_dev = r
                     .compute(&t_dev.as_ref(), |ops, td| {
-                        forward_h3_project_static_rows(ops, c, sr, DType::Bf16, td, None, None)
+                        forward_h3_project_static_rows(ops, c, sr, DType::Bf16, td, None, None, usize::MAX)
                     })
                     .await?;
                 r.readback(&out_dev).await

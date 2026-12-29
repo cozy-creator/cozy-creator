@@ -170,9 +170,14 @@ export function TakeDetailsView({
       (originalOpen ||
         (hasMeasured ? measuredOverflow!.overflows : isLongOriginalPrompt(originalPrompt))),
   )
+  const inferredParams = details?.inferredParams ?? []
   const hasDetailsBody = Boolean(
     details &&
-      (details.model || details.loras.length > 0 || details.seed !== null || details.negativePrompt),
+      (details.model ||
+        details.loras.length > 0 ||
+        details.seed !== null ||
+        details.negativePrompt ||
+        inferredParams.length > 0),
   )
 
   const expandedToggleButton = enhancedPrompt ? (
@@ -326,7 +331,18 @@ export function TakeDetailsView({
                   Loading expanded prompt…
                 </p>
               ) : enhancedPrompt ? (
-                <p className="take-details-prompt is-enhanced">{enhancedPrompt.text}</p>
+                <>
+                  {inferredParams.length > 0 && (
+                    <div className="inferred-params-chips" role="list" aria-label="Inferred parameters" data-inferred-params="true">
+                      {inferredParams.map((chip) => (
+                        <span key={chip.key} role="listitem" className="inferred-param-chip" data-inferred-param={chip.key} title={chip.title}>
+                          {chip.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <p className="take-details-prompt is-enhanced">{enhancedPrompt.text}</p>
+                </>
               ) : (
                 <p className="take-details-empty" role="status">
                   No expanded prompt recorded for this take.
@@ -393,7 +409,7 @@ export function TakeDetailsView({
                 </p>
               ) : (
                 <>
-                  {(details.model || details.loras.length > 0 || details.seed !== null) && (
+                  {(details.model || details.loras.length > 0 || details.seed !== null || inferredParams.length > 0) && (
                     <dl className="take-details-meta">
                       {details.model && (
                         <div className="take-details-row" data-detail-row="model">
@@ -449,6 +465,21 @@ export function TakeDetailsView({
                           <dt>Seed</dt>
                           <dd>
                             <code className="take-details-seed">{details.seed}</code>
+                          </dd>
+                        </div>
+                      )}
+
+                      {inferredParams.length > 0 && (
+                        <div className="take-details-row" data-detail-row="inferred-params">
+                          <dt>Auto</dt>
+                          <dd>
+                            <div className="inferred-params-chips" role="list" aria-label="Inferred parameters" data-inferred-params="true">
+                              {inferredParams.map((chip) => (
+                                <span key={chip.key} role="listitem" className="inferred-param-chip" data-inferred-param={chip.key} title={chip.title}>
+                                  {chip.label}
+                                </span>
+                              ))}
+                            </div>
                           </dd>
                         </div>
                       )}

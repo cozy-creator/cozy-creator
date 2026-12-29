@@ -19,6 +19,8 @@ use crate::types::{CallSpec, MediaInput, MediaOr, ModelRequest, PromptInput};
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_in_video",
+    "character/frames",
     "character/look",
     "character/prepare",
     "flux.3-klein/generate",
@@ -29,6 +31,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "ideogram-4-6/generate",
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
+    "ltx-2.5/generate",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -80,6 +83,8 @@ pub mod targets {
     pub mod character {
         pub const PACKAGE: &str = "character";
         pub const CROP: &str = "character/crop";
+        pub const FIND_IN_VIDEO: &str = "character/find_in_video";
+        pub const FRAMES: &str = "character/frames";
         pub const LOOK: &str = "character/look";
         pub const PREPARE: &str = "character/prepare";
     }
@@ -98,6 +103,11 @@ pub mod targets {
         pub const GENERATE: &str = "ideogram-4-6/generate";
         pub const IMAGE: &str = "ideogram-4-6/image";
         pub const QUANTIZE: &str = "ideogram-4-6/quantize";
+    }
+    /// Canonical endpoint targets for `_/ltx-2.5`.
+    pub mod ltx_2_5 {
+        pub const PACKAGE: &str = "ltx-2.5";
+        pub const GENERATE: &str = "ltx-2.5/generate";
     }
     /// Canonical endpoint targets for `_/minimax-h3`.
     pub mod minimax_h3 {
@@ -205,10 +215,45 @@ pub struct CharacterCropRequest {
     pub y: i64,
     pub width: i64,
     pub height: i64,
+    /// Its longer side, scaled to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<i64>,
 }
 
 impl ModelRequest for CharacterCropRequest {
     const TARGET: &'static str = "character/crop";
+}
+
+/// Structured field payload for `CharacterFindInVideoLookForItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterFindInVideoLookForItem {
+    pub looks: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<bool>,
+    pub from_s: f64,
+    pub until_s: f64,
+}
+
+/// Request payload for `character/find_in_video`: Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterFindInVideoRequest {
+    pub video: MediaInput,
+    pub look_for: Vec<CharacterFindInVideoLookForItem>,
+}
+
+impl ModelRequest for CharacterFindInVideoRequest {
+    const TARGET: &'static str = "character/find_in_video";
+}
+
+/// Request payload for `character/frames`: The pictures that a video shows at some of its seconds, in order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterFramesRequest {
+    pub video: MediaInput,
+    pub at_s: Vec<f64>,
+}
+
+impl ModelRequest for CharacterFramesRequest {
+    const TARGET: &'static str = "character/frames";
 }
 
 /// Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit.
@@ -485,6 +530,25 @@ impl ModelRequest for Ideogram46QuantizeRequest {
     const TARGET: &'static str = "ideogram-4-6/quantize";
 }
 
+/// Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ltx25GenerateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for Ltx25GenerateRequest {
+    const TARGET: &'static str = "ltx-2.5/generate";
+}
+
 /// Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3EditRequest {
@@ -541,6 +605,13 @@ impl ModelRequest for MinimaxH3Fl2vaSegmentRequest {
     const TARGET: &'static str = "minimax-h3/fl2va_segment";
 }
 
+/// Structured field payload for `MinimaxH3GenerateKeyframesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MinimaxH3GenerateKeyframesItem {
+    pub image: MediaInput,
+    pub at_s: f64,
+}
+
 /// Structured field payload for `MinimaxH3GeneratePickupTake`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3GeneratePickupTake {
@@ -557,7 +628,7 @@ pub struct MinimaxH3GeneratePickup {
     pub out_frame: i64,
 }
 
-/// Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.
+/// Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -570,6 +641,8 @@ pub struct MinimaxH3GenerateRequest {
     pub first_frame: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_frame: Option<MediaInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyframes: Option<Vec<MinimaxH3GenerateKeyframesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1901,6 +1974,11 @@ impl<'a> CozyModels<'a> {
         Ideogram46Models { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/ltx-2.5`.
+    pub fn ltx_2_5(&self) -> Ltx25Models<'a> {
+        Ltx25Models { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/minimax-h3`.
     pub fn minimax_h3(&self) -> MinimaxH3Models<'a> {
         MinimaxH3Models { ctx: self.ctx }
@@ -1989,6 +2067,24 @@ impl<'a> CharacterModels<'a> {
 
     /// Build a [`CallSpec`] for `character/crop` (for `CozyCtx::join_all` or memoized calls).
     pub fn crop_spec(&self, req: &CharacterCropRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/find_in_video`.
+    pub async fn find_in_video(&self, req: CharacterFindInVideoRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/find_in_video` (for `CozyCtx::join_all` or memoized calls).
+    pub fn find_in_video_spec(&self, req: &CharacterFindInVideoRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/frames`.
+    pub async fn frames(&self, req: CharacterFramesRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/frames` (for `CozyCtx::join_all` or memoized calls).
+    pub fn frames_spec(&self, req: &CharacterFramesRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
     /// Invoke `character/look`.
@@ -2097,6 +2193,24 @@ impl<'a> Ideogram46Models<'a> {
 
     /// Build a [`CallSpec`] for `ideogram-4-6/quantize` (for `CozyCtx::join_all` or memoized calls).
     pub fn quantize_spec(&self, req: &Ideogram46QuantizeRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/ltx-2.5`.
+#[derive(Clone, Copy)]
+pub struct Ltx25Models<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> Ltx25Models<'a> {
+    /// Invoke `ltx-2.5/generate`.
+    pub async fn generate(&self, req: Ltx25GenerateRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `ltx-2.5/generate` (for `CozyCtx::join_all` or memoized calls).
+    pub fn generate_spec(&self, req: &Ltx25GenerateRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

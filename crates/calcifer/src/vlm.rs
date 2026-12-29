@@ -28,15 +28,6 @@ use crate::{api::Api, store::RunJournal};
 /// Cozy's own VLM callable: chat, captions, routing and the Qwen-4 prompt enhancer.
 pub(crate) const QWEN4_ASK: &str = "qwen4/ask";
 
-/// How many pictures one ask of `target` (`qwen4/ask`, `qwen3.5/ask`) takes, as its built-in card declares (`images.max_length`).
-pub(crate) fn picture_limit(target: &str) -> Option<usize> {
-    let (package, function) = target.split_once('/')?;
-    let card = ::api::builtins::find(package)?.interface();
-    let ask = card.callables.into_iter().find(|callable| callable.name == function)?;
-    let images = ask.request.fields.into_iter().find(|field| field.name == "images")?;
-    images.constraints.max_length.and_then(|max| usize::try_from(max).ok())
-}
-
 /// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool,
 /// derived from the built-in `qwen4` package manifest's `ask` model slot default.
 pub(crate) fn default_qwen4_checkpoint() -> &'static str {
@@ -104,6 +95,8 @@ pub(crate) struct ChatRequest {
     /// Whether this call is allowed to rent a new GPU (`On::New`). Always `false` for speculative
     /// background drafting (`cl-1426`).
     pub(crate) allow_rent: bool,
+    /// `RunRequest::downloads`.
+    pub(crate) downloads: ::api::machine::Allowed,
     /// Optional cancellation signal; when `true`, the request aborts promptly.
     pub(crate) cancel: Option<watch::Receiver<bool>>,
 }
@@ -205,35 +198,6 @@ impl VlmBackend {
             loras: Vec::new(),
         })
     }
-
-    /// Overrides the target callable, model checkpoint, and optional LoRA terms for a native
-    /// rewriter run while preserving unified Calcifer placement and vault isolation.
-    pub(crate) fn with_override(
-        self,
-        target: impl Into<String>,
-        checkpoint: impl Into<String>,
-        loras: Vec<String>,
-    ) -> Self {
-        match self {
-            Self::CalciferRun {
-                api,
-                project_id,
-                on,
-                hub,
-                agreed,
-                ..
-            } => Self::CalciferRun {
-                api,
-                project_id,
-                on,
-                hub,
-                agreed,
-                target: target.into(),
-                checkpoint: checkpoint.into(),
-                loras,
-            },
-        }
-    }
 }
 
 pub(crate) use ::api::think::strip_think_blocks;
@@ -251,15 +215,6 @@ pub(crate) struct ChatCompletion {
 /// Asks the VLM and returns its whole answer, its thinking stripped.
 pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Result<String, Error> {
     ask(backend, req).await?.answer().await
-}
-
-/// Asks the VLM and returns both raw text and `finish_reason` so callers can reject truncated
-/// (`finish_reason == "length"`) or unclosed-`<think>` completions cleanly.
-pub(crate) async fn complete_chat_detailed(
-    backend: &VlmBackend,
-    req: ChatRequest,
-) -> Result<ChatCompletion, Error> {
-    ask(backend, req).await?.complete().await
 }
 
 async fn ask(backend: &VlmBackend, req: ChatRequest) -> Result<Asked, Error> {
@@ -341,6 +296,8 @@ async fn wait_canceled(cancel: Option<&mut watch::Receiver<bool>>) {
 
 /// The code of what a stop of Calcifer cut off: it didn't fail, and what asked for it asks again after the start.
 pub(crate) const STOPPING: &str = "calcifer_stopping";
+/// A function's own no to what it was asked (`strassen::AuthorError::REFUSED`).
+pub(crate) const REFUSED: &str = "request_refused";
 /// A rewrite made ahead isn't sent now: it's left for the Render.
 pub(crate) const DEFERRED: &str = "speculative_deferred";
 
@@ -378,8 +335,8 @@ struct Asked {
 }
 
 impl Asked {
-    /// Awaits terminal completion and returns the settled run's JSON result document.
-    async fn result_value(mut self) -> Result<Value, Error> {
+    /// Awaits its run's end; an error if it failed.
+    async fn ended(mut self) -> Result<Run, Error> {
         let project = self.run.project_id.clone();
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
@@ -413,21 +370,26 @@ impl Asked {
                 unsent.metadata = missed.and_then(|missed| serde_json::to_value(missed).ok());
                 return Err(unsent);
             }
-            let said = self.run.reason.map(|reason| reason.message);
-            return Err(Error::new(
-                Kind::Unavailable,
-                "vlm_run_failed",
-                said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
-            ));
+            if let Some(reason) = self.run.reason.as_ref().filter(|reason| reason.code == UNAGREED && self.run.machine.as_deref() == Some("local")) {
+                let mut unagreed = Error::new(Kind::Conflict, UNAGREED, reason.message.clone());
+                unagreed.metadata = Some(serde_json::json!({"needs_bytes": reason.needs_bytes}));
+                return Err(unagreed);
+            }
+            let (code, said) = match self.run.reason {
+                Some(reason) if reason.code == REFUSED => (REFUSED, reason.message),
+                Some(reason) => ("vlm_run_failed", reason.message),
+                None => ("vlm_run_failed", "VLM run failed on machine.".to_owned()),
+            };
+            return Err(Error::new(Kind::Unavailable, code, said));
         }
-        Ok(self.run.result.unwrap_or(Value::Null))
+        Ok(self.run)
     }
 
     /// Completed raw response text + `finish_reason` from the settled run result.
     async fn complete(self) -> Result<ChatCompletion, Error> {
-        let result = self.result_value().await?;
-        let raw_text = extract_qwen_result_text(Some(&result)).unwrap_or_default();
-        let finish_reason = extract_qwen_finish_reason(Some(&result));
+        let result = self.ended().await?.result;
+        let raw_text = extract_qwen_result_text(result.as_ref()).unwrap_or_default();
+        let finish_reason = extract_qwen_finish_reason(result.as_ref());
         Ok(ChatCompletion {
             raw_text,
             finish_reason,
@@ -709,7 +671,28 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn } = place;
+    Ok(run_call(api, place, target, input).await?.result.unwrap_or(Value::Null))
+}
+
+/// `run_json_call`, answered by its run, which has files too.
+pub(crate) async fn run_call(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+) -> Result<Run, Error> {
+    run_call_with_agreed(api, place, target, input, None).await
+}
+
+/// `run_call` with an optional explicit rental `agreed` ceiling (used by node-scoped Director Chat).
+pub(crate) async fn run_call_with_agreed(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+    agreed: Option<&Agreed>,
+) -> Result<Run, Error> {
+    let crate::enhance::Place { project, on, placed, hub, downloads, priority, cancel, in_line, turn, began } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -723,7 +706,7 @@ pub(crate) async fn run_json_call(
             &on,
             placed,
             &hub,
-            None,
+            agreed,
             target,
             input,
             Vec::new(),
@@ -731,12 +714,16 @@ pub(crate) async fn run_json_call(
             true,
             priority,
             priority > ::api::machine::Priority::Batch,
+            downloads,
             cancel,
             in_line,
             turn,
         )
         .await?;
-        asked.result_value().await
+        if let Some(began) = began {
+            began(&asked.run.id);
+        }
+        asked.ended().await
     }
     .await;
     // A stop cancels it too (`vlm_routes::project_cancel_signal`), whichever is heard first.
@@ -776,7 +763,7 @@ async fn ask_calcifer_run(
                 None => crate::runs::files::hold(&bytes),
             })
             .await
-            .map_err(|e| Error::new(Kind::Internal, "vlm_stage_task", e.to_string()))??;
+            .map_err(|e| crate::project::unfinished(&e, "vlm_stage_task"))??;
             image_digests.push(digest.to_string());
         }
     }
@@ -796,12 +783,25 @@ async fn ask_calcifer_run(
         req.plain,
         req.priority,
         req.allow_rent,
+        req.downloads,
         req.cancel,
         None,
         None,
     )
     .await
 }
+
+/// The code of a run that a person's own computer doesn't download something large for, as they haven't agreed to it
+/// (`machine::RunSpec::downloads`).
+pub(crate) const UNAGREED: &str = "download_unagreed";
+
+/// How many bytes that would have been, where that's why a run ended.
+pub(crate) fn unagreed(why: &Error) -> Option<u64> {
+    (why.code == UNAGREED).then(|| why.metadata.as_ref().and_then(|told| told["needs_bytes"].as_u64()).unwrap_or(0))
+}
+
+/// What the key of each run begins with that Calcifer asks for by itself.
+pub(crate) const OWN_KEY: &str = "vlm-";
 
 #[allow(clippy::too_many_arguments)]
 async fn submit_internal_run(
@@ -818,6 +818,7 @@ async fn submit_internal_run(
     plain: bool,
     priority: ::api::machine::Priority,
     allow_rent: bool,
+    downloads: ::api::machine::Allowed,
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
     turn: Option<crate::enhance::Turn>,
@@ -860,6 +861,7 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
+        downloads,
         ahead: priority == ::api::machine::Priority::Batch,
         // `Batch` went to an idle machine (above) and isn't sent as that: a render can come to wait for this very run
         // (`EnhancerService::in_flight`), and nothing raises the priority of a run once sent.
@@ -885,7 +887,7 @@ async fn submit_internal_run(
         let mut tail = api.calcifer.subscribe();
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
-        let key = format!("vlm-{}", hex::encode(nonce));
+        let key = format!("{OWN_KEY}{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
         let submitting = async move {
@@ -900,7 +902,7 @@ async fn submit_internal_run(
             Ok::<_, Error>((submitted, guard))
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
-        let (submitted, guard) = submitting.await.map_err(|e| Error::internal("vlm_submit", e.to_string()))??;
+        let (submitted, guard) = submitting.await.map_err(|e| crate::project::unfinished(&e, "vlm_submit"))??;
         // It's in line, or can't be before its machine is ready.
         drop(in_line.take());
         match prepare_state.on_submitted(submitted.preparing) {
@@ -1380,6 +1382,7 @@ mod tests {
             stop: Vec::new(),
             priority: ::api::machine::Priority::Interactive,
             allow_rent: true,
+            downloads: Default::default(),
             cancel: None,
         };
 

@@ -3,7 +3,7 @@
 //! soon as it answers. It forgets a run once all that the run made has arrived here, and latents that it kept are fetched for that.
 //! A rental isn't asked, as it keeps every run encrypted.
 use std::{
-    collections::{BTreeMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashSet, hash_map::Entry},
     sync::{Arc, Mutex},
 };
 
@@ -13,7 +13,7 @@ use crate::{
     link::LinkError,
     machines::Machines,
     project::{RunOwner, vault},
-    store::{KEPT, OWED, Result, RunJournal, Sent},
+    store::{KEPT, MachineRow, OWED, Result, RunJournal, Sent},
 };
 
 /// Outputs that couldn't be fetched, by run, name and index: not tried again until the project is next opened.
@@ -68,6 +68,15 @@ pub(crate) fn note(journal: &impl RunJournal, joined: &[String], name_now: impl 
         }
         Ok(())
     })
+}
+
+/// The computers, joined now or before, that have runs of an ordinary project. Deleting the project leaves those there.
+pub(crate) fn computers(journal: &impl RunJournal, now: impl Fn(&str) -> Option<MachineRow>) -> Result<BTreeSet<String>> {
+    let ran: Vec<String> = journal.journal_read(|conn| {
+        let mut statement = conn.prepare("SELECT machine FROM runs WHERE machine IS NOT NULL UNION SELECT machine FROM run_came_from")?;
+        Ok(statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    })?;
+    Ok(ran.iter().filter_map(|name| now(name)).filter(|row| row.trust.is_peer()).map(|row| row.name).collect())
 }
 
 /// Whether joined computers still have any.
@@ -185,6 +194,8 @@ impl Machines {
                     () = owner.closes() => Next::Never,
                 };
                 if next == Next::Now { continue; }
+                // A lock that found a file it was fetching open tries again.
+                vault::work_ended(owner.root());
                 drop(owner);
                 if next == Next::Later { pause.wait(&never, None).await; }
                 let mut forgetting = crate::lock(&me.forgetting);

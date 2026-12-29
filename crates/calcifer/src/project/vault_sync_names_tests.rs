@@ -122,7 +122,7 @@ fn take(key: &str, name: &str) -> Take {
 /// Take `key` of `hero` asked, and the walk that is to make it going.
 fn queue(project: &Project, key: &str) {
     let (digest, snapshot) = project.folder.written().unwrap().snapshot();
-    let ask = Ask { id: id_of('d', 1), digest: digest.clone(), takes: vec![take(key, "hero")], ..Default::default() };
+    let ask = Ask { id: id_of('d', 1), digest: digest.clone(), takes: vec![take(key, "hero")].into(), ..Default::default() };
     project.folder.act(|| {
         project.folder.keep_snapshot(&digest, &snapshot)?;
         project.folder.update_walk(|walk| walk.walk.asks.push(ask.clone()))
@@ -134,9 +134,10 @@ fn queue(project: &Project, key: &str) {
 /// Its run is going: what it makes lands as take `key` of `name`.
 fn send(project: &Project, key: &str, name: &str) {
     let version = Version { id: key.to_owned(), number: 1, inputs: "inputs".into(), fields: Some(serde_json::Map::from_iter([("prompt".to_owned(), json!(format!("<{name}>")))])), ..Default::default() };
+    let box_id = project.folder.written().unwrap().get(name).unwrap().id.clone();
     let pending = Pending {
         kind: "image".into(), job: String::new(), ask: String::new(), asset: name.to_owned(), version, run: 42,
-        words: Some("text".into()), target: Target::default(), take: Some(Box::new(take(key, name))), stopped: false,
+        words: Some("text".into()), target: Target::default(), take: Some(Box::new(take(key, name))), stopped: false, box_id,
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.to_owned(), pending))).unwrap();
 }
@@ -441,7 +442,9 @@ async fn a_take_on_its_way_follows_a_rename_that_arrives() {
         settled(&f, &[&b, &f.a]).await;
         let held = takes(&f.a);
         let landed: Vec<_> = held.iter().filter(|(_, takes)| takes.contains(&key)).map(|(id, _)| id.clone()).collect();
-        assert_eq!(landed, if what.starts_with("deleted") { vec![] } else { vec![one.clone()] }, "{what}");
+        // A deleted box's row, set aside, has it too, and goes with it.
+        assert_eq!(landed, [one.clone()], "{what}");
+        assert_eq!(opened(&f.a).lock.assets.values().find(|held| held.id == one).unwrap().deleted_ms.is_some(), what.starts_with("deleted"), "{what}");
         assert!(held.get(&new).is_none_or(Vec::is_empty) && held.get(&other).is_none_or(Vec::is_empty), "{what}");
     }
 }

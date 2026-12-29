@@ -30,6 +30,8 @@ pub(crate) enum Kind {
     Install,
     /// A model removed to make room for another (cl-1762).
     Remove,
+    /// Old results, logs and what was compiled or built, cleared by themselves (cl-1761).
+    Clear,
 }
 
 impl Kind {
@@ -38,6 +40,7 @@ impl Kind {
             Kind::Download => "download",
             Kind::Install => "install",
             Kind::Remove => "remove",
+            Kind::Clear => "clear",
         }
     }
 }
@@ -228,7 +231,7 @@ impl Objects {
     }
 }
 
-/// Something that took a moment, so that nobody could see it going (`removed`).
+/// Something that took a moment, so that nobody could see it going (`removed`, `cleared`).
 struct Finished {
     kind: Kind,
     subject: String,
@@ -236,7 +239,8 @@ struct Finished {
     lane: String,
     bytes: u64,
     /// How long nothing had used it.
-    idle_ms: i64,
+    idle_ms: Option<i64>,
+    /// Whom it was for; empty: nobody.
     run: String,
     at_ms: i64,
 }
@@ -257,8 +261,31 @@ pub(crate) fn removed(gone: &tensorfs::store::Evicted, run: &str) {
         release: release.to_owned(),
         lane: lane.to_owned(),
         bytes: gone.bytes,
-        idle_ms: gone.idle.as_millis() as i64,
+        idle_ms: Some(gone.idle.as_millis() as i64),
         run: run.to_owned(),
+        at_ms: crate::machine::lifecycle::now_ms(),
+    });
+    finished.truncate(FINISHED_KEPT);
+    drop(finished);
+    status_changed();
+}
+
+/// A sweep of what nobody needs any more freed `bytes` in `took`: said if that's much or took long, the last one alone, as they come again
+/// and again.
+pub(crate) fn cleared(bytes: u64, took: Duration) {
+    if bytes < 100_000_000 && took < Duration::from_secs(2) {
+        return;
+    }
+    let mut finished = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    finished.retain(|one| one.kind != Kind::Clear);
+    finished.push_front(Finished {
+        kind: Kind::Clear,
+        subject: String::new(),
+        release: String::new(),
+        lane: String::new(),
+        bytes,
+        idle_ms: None,
+        run: String::new(),
         at_ms: crate::machine::lifecycle::now_ms(),
     });
     finished.truncate(FINISHED_KEPT);
@@ -279,9 +306,9 @@ pub(crate) fn finished(names: bool) -> Vec<v1::Operation> {
         bytes_total: one.bytes,
         started_at_unix_ms: one.at_ms,
         ended_at_unix_ms: one.at_ms,
-        used_ms: one.at_ms - one.idle_ms,
-        runs: names.then(|| one.run.clone()).into_iter().collect(),
-        unnamed: u32::from(!names),
+        used_ms: one.idle_ms.map_or(0, |idle| one.at_ms - idle),
+        runs: Some(one.run.clone()).filter(|run| names && !run.is_empty()).into_iter().collect(),
+        unnamed: u32::from(!names && !one.run.is_empty()),
         ..Default::default()
     };
     finished.iter().map(row).collect()
@@ -597,7 +624,7 @@ pub(crate) fn ahead_of(run: &str, reads: impl Fn(&str) -> crate::others::Read) -
     };
     // A download is the machine's, said to every reader (cl-1205); an install is its project's.
     let what = match (kind, others.read) {
-        (Kind::Download | Kind::Remove, _) | (Kind::Install, Read::Project) => format!("{subject}'s {}", kind.word()),
+        (Kind::Download | Kind::Remove | Kind::Clear, _) | (Kind::Install, Read::Project) => format!("{subject}'s {}", kind.word()),
         (Kind::Install, Read::Id) => "an install".to_owned(),
         (Kind::Install, Read::No) => return Some(format!("another project's install to finish{left}")),
     };
@@ -758,5 +785,16 @@ mod tests {
             assert_eq!(op.done, 0);
             assert_eq!(op.total, 0);
         }
+    }
+    /// Only the last clearing is said, and only a large or a slow one; it was for nobody.
+    #[test]
+    fn a_clearing_is_said_once_it_is_large_or_slow() {
+        let said = || finished(true).into_iter().filter(|one| one.kind == "clear").map(|one| (one.bytes_done, one.runs.len(), one.unnamed, one.used_ms)).collect::<Vec<_>>();
+        cleared(99_000_000, Duration::from_millis(100));
+        assert!(said().is_empty());
+        cleared(300_000_000, Duration::from_millis(100));
+        cleared(5_000_000, Duration::from_secs(3));
+        assert_eq!(said(), [(5_000_000, 0, 0, 0)]);
+        assert!(finished(false).iter().filter(|one| one.kind == "clear").all(|one| one.unnamed == 0));
     }
 }

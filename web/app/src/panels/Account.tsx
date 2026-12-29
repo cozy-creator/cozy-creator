@@ -246,7 +246,9 @@ export function Account() {
           />
           {who.buy_credits && (
             <Section title="Buy credit">
-              <Copyable text={who.buy_credits} />
+              <a className="more" href={who.buy_credits} target="_blank" rel="noreferrer noopener">
+                Buy credit on the Hub's page
+              </a>
             </Section>
           )}
           <Orgs who={who} />

@@ -33,8 +33,8 @@ fn why(cmds: &[Command], id: u64) -> Option<&str> {
 fn pairs() -> PairwiseTopology { PairwiseTopology::NvLinkIslands { islands: vec![vec![gpu(0), gpu(1)], vec![gpu(2), gpu(3)]] } }
 
 /// GPUs of which other programs hold `other`. Their workers keep `cached` for the next run and `pinned` for a parked parent, and
-/// have a CUDA `context` once they ran something. `tells`: the driver lists those.
-struct Machine { c: Core, at: u64, topology: PairwiseTopology, totals: Vec<u64>, other: Vec<u64>, cached: Vec<u64>, pinned: Vec<u64>, context: Vec<bool>, tells: bool }
+/// have a CUDA `context` once they ran something. `tells`: the driver lists those. `limit`: Cozy may hold only so much of each.
+struct Machine { c: Core, at: u64, topology: PairwiseTopology, limit: Option<u64>, totals: Vec<u64>, other: Vec<u64>, cached: Vec<u64>, pinned: Vec<u64>, context: Vec<bool>, tells: bool }
 impl Machine {
     fn new(totals: &[u64], other: &[u64]) -> Self {
         let topology = match totals.len() { 1 => PairwiseTopology::SingleGpu, _ => PairwiseTopology::PcieOnly };
@@ -42,13 +42,18 @@ impl Machine {
     }
     fn on(topology: PairwiseTopology, totals: &[u64], other: &[u64], context: bool, tells: bool) -> Self {
         let none = vec![0; totals.len()];
-        let mut machine = Self { c: Core::new(), at: 0, topology, totals: totals.to_vec(), other: other.to_vec(), cached: none.clone(), pinned: none, context: vec![context; totals.len()], tells };
+        let mut machine = Self { c: Core::new(), at: 0, topology, limit: None, totals: totals.to_vec(), other: other.to_vec(), cached: none.clone(), pinned: none, context: vec![context; totals.len()], tells };
         machine.boot();
         machine
     }
+    fn limited(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self.boot();
+        self
+    }
     fn boot(&mut self) {
         self.c = Core::new();
-        let gpus = self.totals.iter().enumerate().map(|(n, total)| GpuDeviceInfo { gpu: gpu(n), ordinal: n as u32, total_vram_bytes: *total }).collect();
+        let gpus = self.totals.iter().enumerate().map(|(n, total)| GpuDeviceInfo { gpu: gpu(n), ordinal: n as u32, total_vram_bytes: self.limit.unwrap_or(*total).min(*total) }).collect();
         self.apply(Event::BootTopology { gpus, topology: self.topology.clone(), host_budget_limit_bytes: 1024 * GIB });
         for n in 0..self.totals.len() { self.apply(Event::WorkerRegistered { gpu: gpu(n), worker_incarnation: 1, step_yield: true, nccl_version: 1 }); }
         self.read();
@@ -66,10 +71,13 @@ impl Machine {
         let mut cmds = vec![];
         for n in 0..self.totals.len() {
             let r = &self.c.gpus[&gpu(n)];
-            let others = (self.tells && self.context[n]).then_some(self.other[n]).or((!r.worker_reported).then_some(self.used(n)));
-            if matches!(r.state, GpuState::Busy { .. }) || (r.nvml_free, r.others) == (Some(self.free(n)), others) { continue }
+            let read = platform::gpu::Reading { total: self.totals[n], free: self.free(n), used: self.used(n), display: false, processes: None };
+            let ours = (self.tells && self.context[n]).then_some(self.used(n) - self.other[n]);
+            let FreeMemory { free, used, others, .. } = FreeMemory::of(std::time::Instant::now(), &read, ours, self.limit);
+            let others = others.or((!r.worker_reported).then_some(used));
+            if matches!(r.state, GpuState::Busy { .. }) || (r.nvml_free, r.others) == (Some(free), others) { continue }
             let worker_incarnation = r.incarnation;
-            cmds.extend(self.apply(Event::NvmlFreeUpdated { gpu: gpu(n), worker_incarnation, nvml_free_bytes: Some(self.free(n)), others_bytes: others, clear_reclaimable: false }));
+            cmds.extend(self.apply(Event::NvmlFreeUpdated { gpu: gpu(n), worker_incarnation, nvml_free_bytes: Some(free), others_bytes: others, clear_reclaimable: false }));
         }
         cmds
     }
@@ -216,6 +224,26 @@ fn a_gpu_is_not_set_aside_for_a_job_the_busy_one_has_no_memory_for() {
     assert!(matches!(m.c.gpu_state(&gpu(0)), Some(GpuState::Busy { .. })));
     m.submit(JobSpec { needs_vram_bytes: Some(20 * GIB), ..job(2, 2) });
     assert!(sent(&m.submit(job(3, 1)), 3));
+}
+
+/// cr-740: under a limit on what Cozy may hold, a job never waits for another program to give back what the limit wouldn't let it
+/// have. What its worker holds itself counts toward the limit.
+#[test]
+fn a_job_does_not_wait_for_what_the_limit_keeps_from_it() {
+    let (limit, most) = (5632 * MIB, 5632 * MIB - CONTEXT);
+    for other in [0, 18 * GIB, 19 * GIB] {
+        for (needs, fits) in [(most, true), (most + MIB, false)] {
+            let mut m = Machine::new(&[24 * GIB], &[other]).limited(limit);
+            m.reports(0);
+            let mut cmds = m.submit(JobSpec { needs_vram_bytes: Some(needs), ..job(1, 1) });
+            cmds.extend(m.second());
+            assert_eq!(why(&cmds, 1).is_none(), fits, "{other} bytes of others, {cmds:?}");
+            // The last MiB of 24 GiB are with the other program: that wait has an end.
+            assert_eq!(sent(&cmds, 1), fits && other < 19 * GIB, "{other} bytes of others, {cmds:?}");
+            m.other[0] = 0;
+            assert_eq!(sent(&cmds, 1) || sent(&m.second(), 1), fits);
+        }
+    }
 }
 
 /// What a card can have free is what the driver tells, not its size.

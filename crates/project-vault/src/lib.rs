@@ -57,7 +57,7 @@ pub enum Error {
     Unsupported,
     #[error("passphrase must not be empty")]
     EmptyPassphrase,
-    #[error("the passphrase or recovery secret did not unlock this project")]
+    #[error("That passphrase or recovery secret doesn't open this project.")]
     Unlock,
     #[error("recovery secret has an invalid format or checksum")]
     Recovery,

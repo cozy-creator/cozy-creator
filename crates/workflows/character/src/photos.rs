@@ -365,6 +365,7 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
             y: rect.y,
             width: rect.width,
             height: rect.height,
+            side: None,
         };
         self.req.spawn(CROP, region).await
     }

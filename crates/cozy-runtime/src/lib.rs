@@ -40,13 +40,14 @@ pub use cli::{
 };
 pub use plugin_host::{PluginHost, PluginHostError, PluginRegistry};
 
-/// Idempotently register all built-in native LLM [`strassen_model::LlmArchSpec`]s (`qwen-lm`)
+/// Idempotently register all built-in native LLM [`strassen_model::LlmArchSpec`]s (`qwen-lm`, `gemma-lm`)
 /// and checkpoint prompt asset loaders (`minimax-h3`) into `strassen-model`'s process-wide
 /// [`strassen_model::LlmArchRegistry`] (`cr-470`).
 pub fn ensure_builtin_llm_architectures_registered() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         qwen_lm::register_global_architectures();
+        gemma_lm::register_global_architectures();
         minimax_h3::register_global_llm_prompt_loaders();
     });
 }
@@ -56,6 +57,105 @@ pub fn ensure_builtin_llm_architectures_registered() {
 /// (`Request::spawn`) against the single generated schema hash (`GEMINI-NEXT-11` §4 #6).
 pub fn builtin_schema_hashes() -> Vec<(String, String, String)> {
     describe::schema_hashes(&plugin_host::PluginRegistry::default_builtin())
+}
+
+/// Why the built-in `package` refuses a request, asked as its worker asks it, without weights and without the request's files. What
+/// only the worker knows, the model's variant and its blocks, is left out: it chooses defaults, and no package refuses by it. One that
+/// panics says nothing: its worker says it.
+pub fn refuses(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value) -> Option<String> {
+    static HOST: std::sync::OnceLock<plugin_host::PluginHost> = std::sync::OnceLock::new();
+    let interface = api::builtins::find(package)?.interface_value();
+    let ask = || {
+        let host = HOST.get_or_init(plugin_host::PluginHost::default_builtin);
+        if function == api::interface::RECIPES || !host.registry().contains(package) {
+            return None;
+        }
+        let mut request = request.clone();
+        server::ExecutorSession::apply_attention_kernel_pin(&mut request, attention_kernel);
+        let output_schema = server::ExecutorSession::resolve_output_schema_for(Some(&interface), function);
+        let meta = host_binding::PrepareMeta {
+            application: api::interface::application(&interface).unwrap_or_default(),
+            variant_name: "",
+            block_count: 0,
+            residency_mode: None,
+            output_schema: Some(&output_schema),
+            encode_only: false,
+        };
+        host.prepare_request(package, function, &request, &meta).err()
+    };
+    unless_it_panics(ask)
+}
+
+thread_local!(static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// What `ask` says; nothing if it panics, on this thread or on one it waits for. A panic names its place.
+fn unless_it_panics(ask: impl FnOnce() -> Option<String>) -> Option<String> {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let others = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| match ASKING.get() {
+            true => tracing::warn!("a package panicked as it was asked about a request, at {}", panic.location().map(ToString::to_string).unwrap_or_default()),
+            false => others(panic),
+        }));
+    });
+    ASKING.set(true);
+    let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+    ASKING.set(false);
+    said.ok().flatten()
+}
+
+#[cfg(test)]
+mod asked_first {
+    use serde_json::{Value, json};
+
+    use super::{host_binding::PrepareMeta, plugin_host::PluginHost, refuses, server::ExecutorSession, unless_it_panics};
+
+    #[test]
+    fn ltx_says_before_a_download_what_its_worker_says() {
+        let of = |seconds: f64, resolution: &str| refuses("ltx-2.5", "generate", "", &json!({"prompt": "Rain on a tin roof.", "duration_s": seconds, "resolution": resolution}));
+        let why = of(20.0, "1080p").expect("20 s at 1080p aren't offered");
+        assert_eq!(why, "invalid model input: LTX 2.5 makes videos of up to 12 seconds at 1080p, and of up to 20 at 720p and 540p");
+        assert_eq!([of(12.0, "1080p"), of(20.0, "720p")], [None, None]);
+        assert_eq!(refuses("acme/widget", "generate", "", &json!({})), None, "nobody asks a package that isn't built in");
+    }
+
+    /// The worker also knows the model's variant and blocks. Whatever they are, a package refuses the same requests in the same words.
+    #[test]
+    fn every_built_in_refuses_the_same_with_and_without_what_only_its_worker_knows() {
+        let host = PluginHost::default_builtin();
+        let requests = [
+            json!({}), json!({"prompt": "A heron by a pond."}), json!({"prompt": "A heron by a pond.", "steps": 500}), json!({"prompt": "A heron by a pond.", "guidance": 99.0}),
+            json!({"prompt": "A heron by a pond.", "duration_s": 500.0}), json!({"prompt": "A heron by a pond.", "resolution": "9p"}), json!({"nonsense": 1}),
+        ];
+        let mut asked = 0;
+        for builtin in api::builtins::all() {
+            let interface = builtin.interface_value();
+            for function in builtin.spec.entrypoints.iter().map(|function| function.name).filter(|name| *name != api::interface::RECIPES) {
+                if !host.registry().contains(builtin.package) {
+                    continue;
+                }
+                let output = ExecutorSession::resolve_output_schema_for(Some(&interface), function);
+                for request in &requests {
+                    let early = refuses(builtin.package, function, "", request);
+                    for (variant_name, block_count) in [(builtin.package, 0), ("distilled", 48), ("base", 36), ("ref2va-turbo", 50)] {
+                        let application = api::interface::application(&interface).unwrap_or_default();
+                        let meta = PrepareMeta { application, variant_name, block_count, residency_mode: Some(Value::from("resident")), output_schema: Some(&output), encode_only: false };
+                        let late = host.prepare_request(builtin.package, function, request, &meta).err();
+                        assert_eq!(early, late, "{}/{function} as {variant_name}: {request}", builtin.package);
+                    }
+                    asked += 1;
+                }
+            }
+        }
+        assert!(asked > 100, "{asked}");
+    }
+
+    #[test]
+    fn a_package_that_panics_says_nothing_and_can_be_asked_again() {
+        assert_eq!(unless_it_panics(|| panic!("on this thread")), None);
+        assert_eq!(unless_it_panics(|| std::thread::scope(|threads| threads.spawn(|| -> Option<String> { panic!("on another") }).join().unwrap())), None);
+        assert_eq!(unless_it_panics(|| Some("no".into())), Some("no".into()));
+    }
 }
 
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and

@@ -1,66 +1,18 @@
 //! Shared image sizing and placement. Keep model-specific presets in the plugin.
 use cozy_plugin_spec::{AspectRatio, EditFrame as CatalogEditFrame};
-use strassen_media::aspect::{
-    AspectGridSpec, BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair,
-};
+use strassen_media::aspect::{BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS};
 use strassen_media::edit_frame::{
-    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, PreparedEditFrame,
-    aspect_ratio_mismatches, crop_edit_frame_overlap_rgba8, outpaint_paste_allowed,
-    prepare_edit_frame, prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_options,
-    resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
+    crop_edit_frame_overlap_rgba8, prepare_edit_frame_rgba8_with_fill,
+    prepare_edit_frame_with_options, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
-    SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    Kept, NEXT_TO_NOTHING, SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 use strassen_media::fit::SizeRule;
 use strassen_media::image::composite_rgba8_over_white;
 
 use crate::{ModelError, Result};
-
-#[derive(Debug, Clone, Copy)]
-pub struct CanvasSizeSpec {
-    pub bounds: AspectGridSpec,
-    pub default_megapixels: f64,
-}
-
-impl CanvasSizeSpec {
-    /// Explicit aspect wins over inherited source aspect, then square.
-    /// Enforce the model's pixel ceiling *after* snapping onto its grid.
-    pub fn resolve(
-        &self,
-        aspect: Option<&str>,
-        megapixels: Option<f64>,
-        inherited: Option<(u32, u32)>,
-    ) -> Result<(u32, u32)> {
-        let (x, y) = match (aspect, inherited) {
-            (Some(a), _) => parse_aspect_pair(a)?,
-            (None, Some((w, h))) => (f64::from(w), f64::from(h)),
-            _ => (1.0, 1.0),
-        };
-        let b = self.bounds;
-        b.validate()?;
-        if !b.min_side.is_multiple_of(b.grid)
-            || !b.max_side.is_multiple_of(b.grid)
-            || b.max_megapixels * BINARY_MEGAPIXEL < f64::from(b.min_side).powi(2)
-            || b.max_megapixels * BINARY_MEGAPIXEL * b.max_aspect.max(1.0 / b.min_aspect)
-                > f64::from(u32::MAX - b.grid).powi(2)
-        {
-            return Err(ModelError::InvalidInput(
-                "invalid canvas grid or area".into(),
-            ));
-        }
-        let (mut w, mut h) = b.fit_canvas(x, y, megapixels.unwrap_or(self.default_megapixels))?;
-        let pixels = (b.max_megapixels * BINARY_MEGAPIXEL) as u64;
-        while u64::from(w) * u64::from(h) > pixels {
-            if w >= h {
-                w -= b.grid;
-            } else {
-                h -= b.grid;
-            }
-        }
-        Ok((w, h))
-    }
-}
 
 pub fn validate_megapixels(mp: Option<f64>) -> Result<()> {
     if let Some(mp) = mp
@@ -161,21 +113,6 @@ pub fn validated_edit_frame(frame: Option<EditFrame>) -> Result<Option<EditFrame
         .transpose()
 }
 
-pub fn apply_primary_edit_frame_rgb(
-    rgb: &[u8],
-    source: (u32, u32),
-    target: (u32, u32),
-    explicit: Option<EditFrame>,
-) -> Result<PreparedEditFrame> {
-    let (w, h) = source;
-    let (tw, th) = target;
-    if [w, h, tw, th].contains(&0) {
-        return Err(ModelError::InvalidInput("empty edit canvas".into()));
-    }
-    let frame = resolve_effective_edit_frame(explicit, w, h, tw, th);
-    prepare_edit_frame(rgb, w, h, &frame, tw, th).map_err(ModelError::InvalidInput)
-}
-
 /// Declarative canvas grid, side bounds, binary-megapixel ceiling, and spatial patch stride for
 /// typed image-diffusion packages (`flux-3-klein`, `qwen-image-2`, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +138,7 @@ pub struct ResolvedBaseCanvas {
 
 /// Count 2D spatial patch tokens for `(width, height)` at stride `patch_px`.
 #[inline]
-pub fn patch_token_count(width: u32, height: u32, patch_px: u32) -> u32 {
+pub(crate) fn patch_token_count(width: u32, height: u32, patch_px: u32) -> u32 {
     let stride = patch_px.max(1);
     u64::from(width.div_ceil(stride))
         .saturating_mul(u64::from(height.div_ceil(stride)))
@@ -291,7 +228,7 @@ impl ImageCanvasSpec {
 }
 
 /// Validate an optional [`EditFrame`] inside a `strassen::prelude` author fn.
-pub fn author_edit_frame(
+pub(crate) fn author_edit_frame(
     frame: Option<EditFrame>,
     op: &str,
 ) -> strassen::prelude::Result<Option<EditFrame>> {
@@ -319,100 +256,41 @@ pub fn active_primary_edit_frame(
     (!ef.is_identity() || aspect_ratio_mismatches(src_dims.0, src_dims.1, canvas_dims.0, canvas_dims.1)).then_some(ef)
 }
 
-/// Prepared primary RGB8 edit reference with optional outpaint mask and unstretched edit source.
-pub struct ConditionedEditFrameRgb {
-    pub cond_rgb: Vec<u8>,
-    pub outpaint_mask: Option<Vec<u8>>,
-    pub overlap_rect: (u32, u32, u32, u32),
-    pub edit_source: Option<SourceImage>,
+/// An extension whose added part wasn't painted is made at most this often, each time from another seed.
+pub const EXTENSION_TRIES: u64 = 2;
+
+/// Whether an extended picture is handed over (cr-637). If a side that was added, where `mask` is 255, is still what `canvas` had there, it's
+/// made anew; the `last` try is handed over all the same, and the person is told.
+pub fn keep_extension(
+    req: &mut strassen::prelude::Request<'_>, rgb: &[u8], canvas: &SourceImage, mask: &[u8], last: bool, model_label: &str,
+) -> strassen::prelude::Result<bool> {
+    let painted = strassen_media::painted::added_part_painted(rgb, canvas, mask)
+        .map_err(|e| author_op_err(format!("{model_label}::keep_extension"), e))?;
+    if !painted {
+        tracing::info!(model = model_label, last, "the model left an added side as it was given");
+        if last {
+            req.warn("edit_frame", "An added side stayed empty or has only stripes: try another seed, or say what should be there.");
+        }
+    }
+    Ok(painted || last)
 }
 
 /// Prepared primary RGBA8 edit reference for dual VLM (`RGB8`) + VAE (`RGBA8`) conditioning.
-pub struct ConditionedEditFrameRgba {
-    pub vlm_rgb: Vec<u8>,
-    pub vae_rgba: Vec<u8>,
-    pub outpaint_mask: Option<Vec<u8>>,
-    pub overlap_rect: (u32, u32, u32, u32),
-    pub edit_source: Option<SourceImage>,
+pub(crate) struct ConditionedEditFrameRgba {
+    pub(crate) vlm_rgb: Vec<u8>,
+    pub(crate) vae_rgba: Vec<u8>,
+    pub(crate) outpaint_mask: Option<Vec<u8>>,
+    pub(crate) overlap_rect: (u32, u32, u32, u32),
+    pub(crate) edit_source: Option<SourceImage>,
 }
 
 fn author_op_err(op: String, detail: impl ToString) -> strassen::prelude::AuthorError {
     strassen::prelude::AuthorError::InvalidOp { op, detail: detail.to_string() }
 }
 
-/// Prepare a primary RGB8 edit reference with zero-stretch [`prepare_edit_frame`] semantics.
-pub fn prepare_conditioned_edit_frame_rgb(
-    rgb: &[u8],
-    src_dims: (u32, u32),
-    canvas_dims: (u32, u32),
-    cond_dims: (u32, u32),
-    frame: &EditFrame,
-    allow_edit_source: bool,
-    op_prefix: &str,
-) -> strassen::prelude::Result<ConditionedEditFrameRgb> {
-    prepare_conditioned_edit_frame_rgb_with_fill(
-        rgb, src_dims, canvas_dims, cond_dims, frame, allow_edit_source, OutpaintFill::EdgeSmear,
-        op_prefix,
-    )
-}
-
-/// Prepare a primary RGB8 edit reference with configurable [`OutpaintFill`].
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_conditioned_edit_frame_rgb_with_fill(
-    rgb: &[u8],
-    src_dims: (u32, u32),
-    canvas_dims: (u32, u32),
-    cond_dims: (u32, u32),
-    frame: &EditFrame,
-    allow_edit_source: bool,
-    fill: OutpaintFill,
-    op_prefix: &str,
-) -> strassen::prelude::Result<ConditionedEditFrameRgb> {
-    let ((sw, sh), (cw, ch)) = (src_dims, canvas_dims);
-    let ef_err = |d: String| author_op_err(format!("{op_prefix}::edit_frame"), d);
-    let full = prepare_edit_frame_with_options(
-        rgb, sw, sh, frame, cw, ch, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
-    )
-    .map_err(ef_err)?;
-    let outpaint_mask = full.mask_gray;
-    let overlap_rect = full.overlap_rect;
-    let edit_source = if allow_edit_source && outpaint_paste_allowed(outpaint_mask.as_deref(), frame, sw, sh, cw, ch) {
-        Some(SourceImage::rgb8(cw as usize, ch as usize, full.rgb.clone())
-            .map_err(|e| author_op_err(format!("{op_prefix}::edit_source"), e))?)
-    } else {
-        None
-    };
-    let cond_rgb = if cond_dims == canvas_dims {
-        full.rgb
-    } else {
-        prepare_edit_frame_with_options(
-            rgb, sw, sh, frame, cond_dims.0, cond_dims.1, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
-        )
-        .map_err(ef_err)?
-        .rgb
-    };
-    Ok(ConditionedEditFrameRgb { cond_rgb, outpaint_mask, overlap_rect, edit_source })
-}
-
-/// Prepare a primary RGBA8 edit reference for dual VLM (`RGB8` over white) + RGBA VAE conditioning.
-pub fn prepare_conditioned_edit_frame_rgba(
-    rgba: &[u8],
-    src_dims: (u32, u32),
-    canvas_dims: (u32, u32),
-    cond_dims: (u32, u32),
-    frame: &EditFrame,
-    allow_edit_source: bool,
-    op_prefix: &str,
-) -> strassen::prelude::Result<ConditionedEditFrameRgba> {
-    prepare_conditioned_edit_frame_rgba_with_fill(
-        rgba, src_dims, canvas_dims, cond_dims, frame, allow_edit_source, OutpaintFill::EdgeSmear,
-        op_prefix,
-    )
-}
-
 /// Prepare a primary RGBA8 edit reference for dual VLM + RGBA VAE conditioning with configurable [`OutpaintFill`].
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_conditioned_edit_frame_rgba_with_fill(
+pub(crate) fn prepare_conditioned_edit_frame_rgba_with_fill(
     rgba: &[u8],
     src_dims: (u32, u32),
     canvas_dims: (u32, u32),
@@ -459,7 +337,7 @@ pub fn prepare_conditioned_edit_frame_rgba_with_fill(
 /// `_/qwen-image-2`, and `_/flux.3-klein`.
 ///
 /// Explicitly excludes:
-/// - `upscale` requests (own semantics; `KEEP_MAX_UPSCALE = 1.25×` also skips),
+/// - `upscale` requests (own semantics),
 /// - Workflow (1) Pure Outpainting (`interior_preserve == true`), which keeps its `outpaint_mask`
 ///   path untouched,
 /// - Workflow (2) Edit + Canvas Expansion (`edit_frame.has_outpaint()`), owned by `cr-664`/`cr-665`,
@@ -485,7 +363,7 @@ pub fn should_apply_in_place_edit_snapback(
 /// - Preserves full native 16 MP resolution (never uses the 2048 px / 1 MP conditioning downscale).
 /// - Preserves source RGBA8 alpha so transparent cutouts auto-bypass safely on all 4 models.
 /// - Applies exact full-resolution unresized crop when `edit_frame` is a pure crop.
-pub async fn load_full_res_edit_snapback_source(
+pub(crate) async fn load_full_res_edit_snapback_source(
     req: &mut strassen::prelude::Request<'_>,
     primary_ref_artifact_id: &str,
     edit_frame: Option<EditFrame>,
@@ -507,13 +385,22 @@ pub async fn load_full_res_edit_snapback_source(
         .map_err(|e| author_op_err(op.to_owned(), e))
 }
 
+/// A finished picture without any change looks like a fault (cr-771). A crop may have been all that was asked for.
+fn say_if_idle(req: &mut strassen::prelude::Request<'_>, kept: &Kept, edit_frame: Option<EditFrame>) {
+    if kept.skipped.as_deref() == Some(NEXT_TO_NOTHING) && edit_frame.is_none_or(|frame| frame.is_identity()) {
+        req.warn("prompt", "The picture looks almost the same as before. If you wanted more, turn on \"Enhanced prompt\" if it's off, or try other words or another seed.");
+    }
+}
+
 /// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGB8 output and log
 /// alignment, keep-fraction, and bypass telemetry.
-pub fn apply_in_place_edit_snapback_rgb8(
+pub(crate) fn apply_in_place_edit_snapback_rgb8(
+    req: &mut strassen::prelude::Request<'_>,
     source: &SourceImage,
     output_rgb: Vec<u8>,
     width: u32,
     height: u32,
+    edit_frame: Option<EditFrame>,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
@@ -534,16 +421,19 @@ pub fn apply_in_place_edit_snapback_rgb8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
+    say_if_idle(req, &kept, edit_frame);
     Ok(snapped)
 }
 
 /// Run automatic drift-less localized edit snapback (`cr-667`) on decoded RGBA8 output and log
 /// alignment, keep-fraction, and bypass telemetry.
-pub fn apply_in_place_edit_snapback_rgba8(
+pub(crate) fn apply_in_place_edit_snapback_rgba8(
+    req: &mut strassen::prelude::Request<'_>,
     source: &SourceImage,
     output_rgba: Vec<u8>,
     width: u32,
     height: u32,
+    edit_frame: Option<EditFrame>,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
@@ -564,6 +454,7 @@ pub fn apply_in_place_edit_snapback_rgba8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
+    say_if_idle(req, &kept, edit_frame);
     Ok(snapped)
 }
 
@@ -581,7 +472,7 @@ pub struct InPlaceEditSnapback<'a> {
 /// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
 /// snapback (`cr-667`) to decoded RGB8 pixels when eligible, returning `output_rgb` untouched
 /// otherwise.
-pub async fn maybe_apply_in_place_edit_snapback_rgb8(
+pub(crate) async fn maybe_apply_in_place_edit_snapback_rgb8(
     req: &mut strassen::prelude::Request<'_>,
     output_rgb: Vec<u8>,
     width: u32,
@@ -602,13 +493,13 @@ pub async fn maybe_apply_in_place_edit_snapback_rgb8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgb8(&src, output_rgb, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgb8(req, &src, output_rgb, width, height, snapback.edit_frame, snapback.model_label)
 }
 
 /// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
 /// snapback (`cr-667`) to decoded RGBA8 pixels when eligible, returning `output_rgba` untouched
 /// otherwise.
-pub async fn maybe_apply_in_place_edit_snapback_rgba8(
+pub(crate) async fn maybe_apply_in_place_edit_snapback_rgba8(
     req: &mut strassen::prelude::Request<'_>,
     output_rgba: Vec<u8>,
     width: u32,
@@ -629,7 +520,7 @@ pub async fn maybe_apply_in_place_edit_snapback_rgba8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgba8(&src, output_rgba, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgba8(req, &src, output_rgba, width, height, snapback.edit_frame, snapback.model_label)
 }
 
 #[cfg(test)]
@@ -651,40 +542,6 @@ mod tests {
         assert_eq!(warnings[0]["requested"], "333x256");
         assert!(apply(Some(0)).is_err());
         assert!(validated_edit_frame(Some(EditFrame::rect(0., 0., 0., 1.))).is_err());
-    }
-
-    #[test]
-    fn inherited_and_explicit_aspects_obey_post_snap_limit() {
-        let spec = CanvasSizeSpec {
-            bounds: AspectGridSpec {
-                grid: 64,
-                min_side: 64,
-                max_side: 4096,
-                min_megapixels: 0.25,
-                max_megapixels: 1.,
-                min_aspect: 0.25,
-                max_aspect: 4.,
-            },
-            default_megapixels: 1.,
-        };
-        assert_eq!(spec.resolve(None, None, None).unwrap(), (1024, 1024));
-        let source = Some((100, 200));
-        let (w, h) = spec.resolve(None, None, source).unwrap();
-        assert!(w < h);
-        let (w, h) = spec.resolve(Some("16:9"), Some(4.), source).unwrap();
-        assert!(w > h && w * h <= 1 << 20 && w % 64 == 0 && h % 64 == 0);
-        assert!(spec.resolve(None, Some(f64::NAN), None).is_err());
-    }
-
-    #[test]
-    fn implicit_outpaint_preserves_source_and_returns_mask() {
-        let rgb = vec![120; 32 * 32 * 3];
-        let identity = apply_primary_edit_frame_rgb(&rgb, (32, 32), (32, 32), None).unwrap();
-        assert_eq!(identity.rgb, rgb);
-        let out = apply_primary_edit_frame_rgb(&rgb, (32, 32), (64, 32), None).unwrap();
-        assert_eq!(out.overlap_rect, (16, 0, 32, 32));
-        let mask = out.mask_gray.unwrap();
-        assert_eq!((mask[0], mask[16 * 64 + 32]), (255, 0));
     }
 
     #[test]
@@ -731,17 +588,42 @@ mod tests {
         assert!(active_primary_edit_frame(0, false, true, Some(EditFrame::identity()), (64, 64), (64, 64)).is_none());
         assert!(active_primary_edit_frame(0, false, true, Some(EditFrame::identity()), (64, 64), (128, 64)).is_some());
 
-        let rgb = vec![120u8; 64 * 64 * 3];
-        let framed_rgb = prepare_conditioned_edit_frame_rgb(&rgb, (64, 64), (128, 64), (64, 32), &ef, true, "test").unwrap();
-        assert_eq!(framed_rgb.cond_rgb.len(), 64 * 32 * 3);
-        let mask = framed_rgb.outpaint_mask.as_deref().unwrap();
-        assert_eq!((mask[32 * 128 + 4], mask[32 * 128 + 64]), (255, 0));
-        assert!(framed_rgb.edit_source.is_some());
-
         let rgba = vec![180u8; 64 * 64 * 4];
-        let framed_rgba = prepare_conditioned_edit_frame_rgba(&rgba, (64, 64), (128, 64), (128, 64), &ef, false, "test").unwrap();
+        let framed_rgba = prepare_conditioned_edit_frame_rgba_with_fill(
+            &rgba, (64, 64), (128, 64), (128, 64), &ef, false, OutpaintFill::EdgeSmear, "test",
+        )
+        .unwrap();
         assert_eq!((framed_rgba.vlm_rgb.len(), framed_rgba.vae_rgba.len()), (128 * 64 * 3, 128 * 64 * 4));
-        assert!(framed_rgba.outpaint_mask.is_some() && framed_rgba.edit_source.is_none());
+        let mask = framed_rgba.outpaint_mask.as_deref().unwrap();
+        assert_eq!((mask[32 * 128 + 4], mask[32 * 128 + 64]), (255, 0));
+        assert!(framed_rgba.edit_source.is_none());
+
+        let framed_with_src = prepare_conditioned_edit_frame_rgba_with_fill(
+            &rgba, (64, 64), (128, 64), (64, 32), &ef, true, OutpaintFill::White, "test",
+        )
+        .unwrap();
+        assert_eq!((framed_with_src.vlm_rgb.len(), framed_with_src.vae_rgba.len()), (64 * 32 * 3, 64 * 32 * 4));
+        assert!(framed_with_src.edit_source.is_some());
+    }
+
+    #[test]
+    fn an_edit_that_changed_nothing_says_so_once() {
+        use strassen::author::facade::{SessionRequestHost, with_request};
+        use strassen::author::{AuthorSession, OperationId, RequestSpec};
+        let (w, h) = (256u32, 192u32);
+        let budget = strassen::exec::HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 0.1 };
+        let scene: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, if i / 16 % 2 == i / (16 * w) % 2 { 60 } else { 180 }]).collect();
+        let source = SourceImage::rgb8(w as usize, h as usize, scene.clone()).unwrap();
+        let brighter: Vec<u8> = scene.iter().map(|v| v.saturating_add(12)).collect();
+        let crop = Some(EditFrame::rect(0.1, 0.1, 0.8, 0.8));
+        for (made, frame, says) in [(scene.clone(), None, true), (brighter, None, false), (scene, crop, false)] {
+            let mut session = AuthorSession::new(strassen::engine::Engine::cpu(strassen::SmArch::Sm120), RequestSpec::new(1, OperationId::new("test", "idle"), budget.clone()));
+            let mut host = SessionRequestHost::new(&mut session);
+            let out = with_request(&mut host, |req| apply_in_place_edit_snapback_rgb8(req, &source, made.clone(), w, h, frame, "test")).unwrap();
+            assert_eq!(out, made);
+            let warned = host.take_warnings();
+            assert_eq!(warned.iter().filter(|w| w["reason"].as_str().is_some_and(|r| r.starts_with("The picture looks almost the same as before."))).count(), usize::from(says), "{warned:?}");
+        }
     }
 
     #[test]

@@ -10,7 +10,10 @@ use crate::api::{Api,Refusal};
 pub(super) type Unseen=BTreeMap<String,BTreeSet<u32>>;
 
 pub(super) fn id_of(held:&Boxed)->String {
-    if held.id.is_empty() {format!("name:{}",name_key(&held.name))} else {held.id.clone()}
+    key_of(&held.id,&held.name)
+}
+pub(super) fn key_of(id:&str,name:&str)->String {
+    if id.is_empty() {format!("name:{}",name_key(name))} else {id.to_owned()}
 }
 fn unavailable()->Error {Error::new(Kind::Unavailable,"project_unseen","Cozy couldn't read or save which versions you haven't looked at yet.")}
 

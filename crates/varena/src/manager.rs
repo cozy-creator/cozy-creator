@@ -704,6 +704,13 @@ fn global_managers() -> &'static Mutex<BTreeMap<i32, Arc<GpuMemoryManager>>> {
     MANAGERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Idle models let go of their RAM for `bytes`, on each GPU the one used longest ago first, until that is `enough`.
+pub(crate) fn idle_models_give_ram(bytes: usize, enough: &mut dyn FnMut() -> bool) {
+    let managers: Vec<_> = global_managers().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let mut idle = managers.iter().flat_map(|gpu| gpu.hooks.snapshot(HookPriority::WarmCache));
+    idle.any(|hook| hook.reclaim_ram(&|| crate::live_host_shortage(bytes as u64)) && enough());
+}
+
 /// Single authoritative GPU memory manager for one physical GPU.
 pub struct GpuMemoryManager {
     backend: Arc<dyn VmmBackend>,
@@ -1954,6 +1961,17 @@ impl GpuMemoryManager {
     /// What the hooks of other owners than `owner_id` would give back.
     pub fn idle_bytes_beside(&self, owner_id: Option<u64>) -> usize {
         self.hooks.reclaimable_bytes_beside(owner_id)
+    }
+
+    /// What idle models that the current [run](Self::run_begins) has no part in would give back. It's as good as free for that run.
+    pub fn idle_bytes_beside_run(&self) -> usize {
+        self.hooks.reclaimable_bytes_beside_run()
+    }
+
+    /// A run begins with the models of `owners`: when memory lacks, all others that are idle give theirs first, the one used longest ago
+    /// before the rest.
+    pub fn run_begins(&self, owners: &[u64]) {
+        self.hooks.run_begins(owners);
     }
 
     /// Create a scoped [`OwnerHandle`] for creating and demoting one model's `WeightRegion`s.

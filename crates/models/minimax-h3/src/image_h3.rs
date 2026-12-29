@@ -4,14 +4,18 @@
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use strassen::adapter::AttentionPolicy;
+#[cfg(test)]
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::prelude::*;
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;
 use crate::ref2va::{GaussianRng, frame_position_grid};
+#[cfg(test)]
 use crate::runner::{
     H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec, forward_h3_adaln_block_proj,
     forward_h3_adaln_time_embed, forward_h3_ref2va_dit_velocities, forward_h3_token_refiner,
@@ -810,27 +814,6 @@ pub fn draw_h3_image_rng<R: GaussianRng>(
     Ok(H3ImageRngDraws { posterior_noise, target_noise, reference_noise })
 }
 
-/// Per-reference log record emitted when border-connected pure-white studio margin pruning
-/// (`cr-677`) activates on a non-edit reference image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WhiteMarginRefPruneLog {
-    pub ref_idx: usize,
-    pub kept_tokens: usize,
-    pub total_tokens: usize,
-    pub dropped_tokens: usize,
-}
-
-impl WhiteMarginRefPruneLog {
-    #[inline]
-    pub fn dropped_pct(self) -> f64 {
-        if self.total_tokens == 0 {
-            0.0
-        } else {
-            (self.dropped_tokens as f64 / self.total_tokens as f64) * 100.0
-        }
-    }
-}
-
 /// Packed condition + target patch rows together with optional spatial reference compression
 /// metadata produced by [`pack_h3_image_condition_and_target_latents_with_prune`] and
 /// [`pack_h3_image_condition_and_target_latents_with_pruning`].
@@ -841,7 +824,8 @@ pub struct PackedH3ImageLatents {
     pub cond_row_count: usize,
     pub ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
     pub spatial_stats: SpatialRefPruneStats,
-    pub white_margin_pruned: Vec<WhiteMarginRefPruneLog>,
+    /// The references whose white margins are left out, with what stays of them.
+    pub margins_cut: Vec<(usize, KeptTokens)>,
 }
 
 /// Mix reference conditioning latents with Gaussian `noise_aug` and patchify condition + target
@@ -900,18 +884,15 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
         target_latent_w,
         noise_aug,
         prune_cfg,
-        None,
+        false,
         rgb_guides,
         protect_first_ref,
     )
 }
 
 /// Mix reference conditioning latents with Gaussian `noise_aug`, patchify, and apply:
-/// 1. Targeted post-VAE border-connected pure-white studio-margin pruning (`white_margin_cfg`,
-///    `cr-677`) on non-edit references (`!(idx == 0 && protect_first_ref)`) that trigger the
-///    pure-white sheet detector (`>= 25%` border-connected flat white), keeping 100% of
-///    foreground + interior white + 1-token safety halo at exact 1×1 integer RoPE coords with
-///    `border_anchor_stride = 0`;
+/// 1. [`cut_white_margins`] (`cut_margins`, `cr-677`) on non-edit references
+///    (`!(idx == 0 && protect_first_ref)`);
 /// 2. Optional general [`SpatialRefPruneConfig`] compression (`prune_cfg`, `cr-612`) on
 ///    remaining non-lone secondary references that did not activate white-margin pruning.
 ///
@@ -926,7 +907,7 @@ pub fn pack_h3_image_condition_and_target_latents_with_pruning(
     target_latent_w: u32,
     noise_aug: f32,
     prune_cfg: Option<&SpatialRefPruneConfig>,
-    white_margin_cfg: Option<&WhiteMarginPruneConfig>,
+    cut_margins: bool,
     rgb_guides: Option<&[SpatialRgbGuide]>,
     protect_first_ref: bool,
 ) -> Result<PackedH3ImageLatents> {
@@ -947,7 +928,7 @@ pub fn pack_h3_image_condition_and_target_latents_with_pruning(
     let (mut cond_rows, mut ref_row_count) = (Vec::new(), 0usize);
     let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(references.len());
     let mut stats = SpatialRefPruneStats::default();
-    let mut white_margin_pruned: Vec<WhiteMarginRefPruneLog> = Vec::new();
+    let mut margins_cut = Vec::new();
     let mut any_compressed = false;
     let protect_first_general = protect_first_ref || references.len() == 1;
 
@@ -967,32 +948,30 @@ pub fn pack_h3_image_condition_and_target_latents_with_pruning(
         let (gh, gw) = ((rh / 2) as usize, (rw / 2) as usize);
         let orig_tokens = gh * gw;
 
-        // 1. Targeted border-connected white-margin pruning on non-edit character references.
-        if let Some(wm_cfg) = white_margin_cfg
+        // 1. The white around a character sheet, not of a picture that's edited.
+        if cut_margins
             && !(idx == 0 && protect_first_ref)
-            && let Some(guide) = rgb_guides.map(|gs| &gs[idx])
+            && let Some(guides) = rgb_guides
         {
-            let wm_res = prune_white_margin_tokens_guide(guide, wm_cfg)
-                .map_err(|e| MinimaxH3Error::Geometry(format!("h3 white_margin_prune ref {idx}: {e}")))?;
-            if wm_res.activated {
-                let filtered_mixed = wm_res
-                    .filter_patch_rows(&mixed_patched, patch_dim)
-                    .map_err(|e| MinimaxH3Error::Geometry(format!("h3 white_margin_prune ref {idx}: {e}")))?;
+            let kept = cut_white_margins(&guides[idx])?;
+            if kept.of() != orig_tokens {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "the pixels of reference {idx} are {} tokens, its latents {orig_tokens}",
+                    kept.of()
+                )));
+            }
+            if !kept.is_all() {
                 stats.refs_compressed += 1;
-                stats.tokens_before = stats.tokens_before.saturating_add(wm_res.total_tokens);
-                stats.tokens_after = stats.tokens_after.saturating_add(wm_res.kept_tokens);
-                stats.full_res_tokens = stats.full_res_tokens.saturating_add(wm_res.kept_tokens);
+                stats.tokens_before = stats.tokens_before.saturating_add(kept.of());
+                stats.tokens_after = stats.tokens_after.saturating_add(kept.len());
+                stats.full_res_tokens = stats.full_res_tokens.saturating_add(kept.len());
                 stats.dropped_uniform_tokens =
-                    stats.dropped_uniform_tokens.saturating_add(wm_res.dropped_tokens);
-                white_margin_pruned.push(WhiteMarginRefPruneLog {
-                    ref_idx: idx,
-                    kept_tokens: wm_res.kept_tokens,
-                    total_tokens: wm_res.total_tokens,
-                    dropped_tokens: wm_res.dropped_tokens,
-                });
-                ref_row_count += wm_res.kept_tokens;
-                cond_rows.extend_from_slice(&filtered_mixed);
-                coords_per_ref.push(Some(wm_res.kept_coords_yx));
+                    stats.dropped_uniform_tokens.saturating_add(kept.of() - kept.len());
+                ref_row_count += kept.len();
+                cond_rows.extend(kept.rows(&mixed_patched, patch_dim)?);
+                let place = |&token: &u32| ((token as usize / gw) as f32, (token as usize % gw) as f32);
+                coords_per_ref.push(Some(kept.indices().iter().map(place).collect()));
+                margins_cut.push((idx, kept));
                 any_compressed = true;
                 continue;
             }
@@ -1073,7 +1052,7 @@ pub fn pack_h3_image_condition_and_target_latents_with_pruning(
         cond_row_count: ref_row_count,
         ref_compressed_coords: any_compressed.then_some(coords_per_ref),
         spatial_stats: stats,
-        white_margin_pruned,
+        margins_cut,
     })
 }
 
@@ -1149,6 +1128,7 @@ pub async fn encode_h3_image_reference_rgb8(
 /// Derive the single-source-of-truth [`WeightManifest`] for `MiniMaxH3ImageTransformer2DModel`
 /// purely from `Ops::record` using the shared [`forward_h3_ref2va_dit_velocities`] forward pass
 /// (with `fold_norm_weights: false` so `norm1.weight`/`norm2.weight` stay in the derived manifest).
+#[cfg(test)]
 pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<WeightManifest> {
     config.validate()?;
     let probe = ProbeWeightResolver;

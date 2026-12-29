@@ -16,7 +16,7 @@ function holds(when: When, value: unknown): boolean {
 export function whenOff(field: ToolField, peers: ToolField[], valueOf: (field: string) => unknown): string | null {
   const when = field.when
   const peer = when ? peers.find((one) => one.field === when.field) : undefined
-  if (!when || !peer || holds(when, valueOf(when.field) ?? peer.default ?? null)) return null
+  if (!when || when.for_rewriter || !peer || holds(when, valueOf(when.field) ?? peer.default ?? null)) return null
   const values = when.values ?? []
   if (!values.length) return `Only with ${peer.label} ${peer.type === "toggle" ? "on" : "set"}`
   if (values.length === 1 && typeof values[0] === "boolean") return `Only with ${peer.label} ${values[0] ? "on" : "off"}`

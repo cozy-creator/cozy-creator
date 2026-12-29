@@ -209,6 +209,7 @@ pub struct AppBinding<'a> {
     pub invoke_unbound: &'a BTreeMap<String, (String, String)>,
     pub store_root: Option<&'a Path>,
     pub invoke_sources: &'a BTreeMap<String, String>,
+    pub invoke_strengths: &'a BTreeMap<String, f64>,
     pub invoke_store: Option<&'a Path>,
     pub object_fetcher: Option<Arc<dyn ObjectFetcher>>,
 }
@@ -580,7 +581,7 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
-    /// A typed output record with top-level image fields and ordinary JSON metadata.
+    /// A typed output record with top-level image fields, lists of them too (`frames[2]`), and ordinary JSON metadata.
     NamedImages {
         images: Vec<(String, strassen_model::EmittedImage)>,
         document: Value,
@@ -749,6 +750,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };
@@ -792,6 +794,7 @@ mod tests {
                 invoke_unbound: &empty_unbound,
                 store_root: None,
                 invoke_sources: &empty_sources,
+                invoke_strengths: &BTreeMap::new(),
                 invoke_store: None,
                 object_fetcher: None,
             };
@@ -880,6 +883,7 @@ mod tests {
 
         let empty_sources = BTreeMap::new();
         let empty_unbound = BTreeMap::new();
+        let empty_strengths = BTreeMap::new();
         let make_binding = |slots: Vec<(&'static str, Arc<Checkpoint>)>,
                             unbound: BTreeSet<String>| AppBinding {
             family: "minimax-h3-image",
@@ -894,6 +898,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &empty_strengths,
             invoke_store: None,
             object_fetcher: None,
         };

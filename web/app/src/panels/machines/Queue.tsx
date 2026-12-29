@@ -12,7 +12,7 @@ import { Bar, Section, useNow } from "../common"
 import { ago, diskBytes, ordinal, shown } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, onlyBrings, operationName, operationWords, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf, withFiles } from "./activity"
-import { fetchAgain, stillGone } from "./removals"
+import { cleared, fetchAgain, stillGone } from "./removals"
 import { Stop } from "./Stop"
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
@@ -177,22 +177,26 @@ function SpeculativeQueueRow({ item }: { item: SpeculativePreload }) {
   )
 }
 
-/** A model Cozy removed to make room for another (cl-1762): over before anybody could see it going. */
+/** A model Cozy removed to make room for another (cl-1762), or the caches it cleared (cl-1761): over before anybody could see it going. */
 function RemovedRow({ machine, operation }: { machine: string; operation: Operation }) {
   const { client } = useConnection()
+  const model = operation.kind === "remove"
   return (
     <li className="qrow" data-queue={operation.kind} data-operation={operation.id}>
       <span className="mark">
         <Icon name="trash" />
       </span>
       <b title={shown(operation.subject)}>{operationName(operation)}</b>
-      <span className="kind">{KINDS.remove.word}</span>
+      <span className="kind">{KINDS[operation.kind].word}</span>
       <span className="said">
-        {diskBytes(operation.bytes_done)} freed {ago(Date.now() - (operation.ended_at_ms ?? operation.started_at_ms))} · for {waitersWords(operation)}
+        {diskBytes(operation.bytes_done)} freed {ago(Date.now() - (operation.ended_at_ms ?? operation.started_at_ms))}
+        {model && ` · for ${waitersWords(operation)}`}
       </span>
-      <button type="button" className="tb" onClick={() => void fetchAgain(client, machine, operation)}>
-        Download again
-      </button>
+      {model && (
+        <button type="button" className="tb" onClick={() => void fetchAgain(client, machine, operation)}>
+          Download again
+        </button>
+      )}
     </li>
   )
 }
@@ -210,7 +214,7 @@ export function Queue({ machine: listed, status }: { machine: Machine; status?: 
   const activeProject = readable ? project : null
   const boxes = new Map((open?.assets ?? []).flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)))
   const activity = activeActivity(machine, activeProject)
-  const gone = stillGone(status)
+  const gone = [...stillGone(status), ...cleared(status)]
   const operations = [...activity].sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
   const runs = (status?.runs ?? []).filter(({ run }) => !run || !onlyBrings(run, waitsOnOf(activity, run))).sort(order)
   const others = [...(status?.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))

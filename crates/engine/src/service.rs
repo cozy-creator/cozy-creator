@@ -39,6 +39,13 @@ pub(crate) struct Call {
     pub application: String,
 }
 
+/// One GPU run tracked in `Service::submitted_gpu_jobs`: its scheduler submission and whether its
+/// cancellation has already been forwarded to `NodeScheduler` (`cl-1599`).
+struct TrackedGpuJob {
+    sent: crate::gpu_service::Submitted,
+    cancel_forwarded: bool,
+}
+
 pub(crate) struct Service {
     pub engine: Arc<Engine>,
     pub catalog: Catalog,
@@ -59,7 +66,7 @@ pub(crate) struct Service {
     /// previous incarnation's followers.
     started_ticks: u64,
     /// GPU runs already submitted to `Engine::NodeScheduler` (keyed by scope-qualified `RunKey`).
-    submitted_gpu_jobs: Mutex<HashMap<RunKey, crate::gpu_service::Submitted>>,
+    submitted_gpu_jobs: Mutex<HashMap<RunKey, TrackedGpuJob>>,
     /// Each run left waiting by a dispatch pass: since when, and what for, as this machine's log said it (cl-1086).
     waits: Mutex<HashMap<RunKey, (std::time::Instant, String)>>,
     /// Join handle for the `machine-dispatch` thread so `force_stop` waits for it to exit before
@@ -481,6 +488,20 @@ impl Service {
     pub(crate) fn keeps_warm(&self) -> bool {
         self.pool().is_some_and(|pool| pool.keeps_warm())
     }
+    /// [`Self::stop`] for a machine that nobody uses. A thread may work for a project just then, as one that the lease's return woke:
+    /// it's waited for. A job, or a thread that doesn't move any more, ends that.
+    pub(crate) fn stop_unused(&self) -> io::Result<bool> {
+        loop {
+            let projects = self.engine.projects();
+            let left = crate::private_io::wait_out(&projects, || !crate::private_io::working(&projects) || !self.idle().unwrap_or(false));
+            if self.stop()? {
+                return Ok(true);
+            }
+            if !left.is_empty() || !self.idle()? {
+                return Ok(false);
+            }
+        }
+    }
     pub(crate) fn stop(&self) -> io::Result<bool> {
         let mut stopped = self.stopped.lock().unwrap();
         // Whoever still waits for a project's folder keeps the store open, so the next start would find it taken.
@@ -500,7 +521,7 @@ impl Service {
     }
     #[cfg(test)]
     pub(crate) fn job(&self, run: &RunKey) -> Option<crate::scheduler::JobId> {
-        self.submitted_gpu_jobs.lock().unwrap().get(run).map(|sent| sent.job)
+        self.submitted_gpu_jobs.lock().unwrap().get(run).map(|entry| entry.sent.job)
     }
     /// Stops the dispatch loop and executor pool unconditionally (used during in-process
     /// host shutdown). Always wakes waiters and joins `machine-dispatch` even if `pool.stop()`
@@ -647,7 +668,7 @@ impl Service {
     /// may let go (`reclaim::frees`).
     fn letting(&self) -> (BTreeSet<u32>, BTreeMap<u32, crate::gpu_service::LoadedModels>) {
         let idle = self.pool().map(|pool| pool.idle_executors().into_iter().flat_map(|(pids, _)| pids).collect()).unwrap_or_default();
-        (idle, self.pool().map(|pool| pool.executor_models()).unwrap_or_default())
+        (idle, self.pool().map(|pool| pool.idle_models()).unwrap_or_default())
     }
     /// Deletes projects' own packages that nothing here names any more. One that can't be deleted is the sweep's (`reclaim`).
     fn clear_unnamed_packages(&self) {
@@ -718,7 +739,8 @@ impl Service {
     /// (`free_executor_holds`), so the store's eviction can take those models. True when any did.
     pub(crate) fn reclaim_for(&self, incoming: u64) -> bool {
         self.sweep(incoming, false);
-        let Some(store) = self.store() else {
+        // On a disk that models share none goes for a file, and for another model the room was made before it was wanted (`room_for`).
+        let Some(store) = self.store().filter(|store| store.models_leave() == 0) else {
             return false;
         };
         !self.free_executor_holds(&store, incoming).is_empty()
@@ -726,16 +748,17 @@ impl Service {
 
     /// Room on the disk for the `missing` bytes of run `run`'s weights, before any is wanted: the
     /// machine's garbage, then the least recently used models no queued or running job holds,
-    /// those executors hold open too (an idle one ended, a busy one's idle construction let go
-    /// first), never one in use. What it evicted is the
+    /// those idle executors hold open too (let go of first, or their process ended), never one in use. What it evicted is the
     /// run's warning. Refused, with the sizes and what would hold it, only when even all of that
     /// would not fit; a disk it cannot measure is said and not judged. On a person's own computer only what nobody chose and
-    /// old models go (`Store::make_room_for_model`), and else it's refused with what the person can do (cl-1762). `cut`: what of it the disk
-    /// has already, by downloads of these that were cut. They go on where they were, unless they have to make room with the rest.
-    pub(crate) fn room_for(&self, run: &str, missing: u64, cut: u64) -> Result<(), String> {
+    /// old models go (`Store::make_room_for_model`), and else it's refused with what the person can do (cl-1762). Downloads of these
+    /// that were cut go on where they were, unless they have to make room with the rest.
+    pub(crate) fn room_for(&self, run: &str, coming: crate::reclaim::Coming) -> Result<(), String> {
+        let (missing, cut) = (coming.bytes(), coming.cut);
         let Some(store) = self.store().filter(|_| missing > 0) else {
             return Ok(());
         };
+        crate::reclaim::agreed(&store, &self.engine, run, &coming)?;
         let size = crate::reclaim::size;
         let warn = |text: String| {
             if let Err(error) = self.engine.append_warning(run, &text) {
@@ -773,13 +796,18 @@ impl Service {
                 let each: Vec<String> = made.evicted.iter()
                     .map(|e| format!("{} ({}, unused for {})", e.name, ::api::room::bytes(e.bytes), crate::reclaim::unused(e.idle)))
                     .collect();
-                warn(format!("The disk was {} short for this render's models, so Cozy removed {}{how}.", ::api::room::bytes(short), each.join(", ")));
+                let lacked = match store.budget().filter(|_| store.models_leave() > ::api::room::KEPT_FREE) {
+                    Some(budget) => format!("This render's models needed {} more than the {} that models may use here", ::api::room::bytes(short), ::api::room::bytes(budget)),
+                    None => format!("The disk was {} short for this render's models", ::api::room::bytes(short)),
+                };
+                warn(format!("{lacked}, so Cozy removed {}{how}.", each.join(", ")));
             }
             Ok(_) => {}
             Err(error) => warn(format!("Cozy couldn't make room on the disk for this render's models ({}): {error}", size(missing))),
         };
         if store.models_leave() > 0 {
             let short = missing.saturating_sub(free().unwrap_or(missing));
+            self.free_executor_holds(&store, missing);
             made(store.make_room_for_model(missing), short, "");
             return match free().unwrap_or(0) {
                 free if free >= missing => Ok(()),
@@ -802,7 +830,7 @@ impl Service {
         let (idle, loaded) = self.letting();
         let released = crate::reclaim::every_idle(&loaded);
         let letting = crate::reclaim::Letting { ended: &idle, loaded: &loaded, released: &released };
-        let evictable = crate::reclaim::room_freed(&room, &letting);
+        let evictable = crate::reclaim::room_freed(&store, &room, &letting);
         // A disk below its reserve lacks that too, as the store judges each admit.
         let (now, below) = crate::reclaim::measure(store.root()).map_or((0, 0), |disk| (disk.free(), disk.reserve().saturating_sub(disk.available)));
         let short = missing + below - now.min(missing);
@@ -846,21 +874,18 @@ impl Service {
     }
 
     /// Executors let go of models, while those only they hold open would give the disk what it lacks for `incoming` more bytes
-    /// and its reserve, as the store judges an admit (0: one of unknown length, or none): each executor, idle or busy, lets go
-    /// of constructions none of its calls runs on (tfs-303: one that ran disk-1 and runs disk-5 kept both, and a run was refused
-    /// disk-1's room), its process kept; then idle executors end, least recently used first, for what that doesn't free; never
+    /// and its reserve, as the store judges an admit (0: one of unknown length, or none): each executor that runs nothing
+    /// (`Pool::idle_models`) lets go of what it has loaded (tfs-303), its process kept; then idle executors end, least recently used first, for what that doesn't free; never
     /// a model a queued or running job also holds. Waits, as long as `RELEASE_WAIT`, for what they let go to leave the store's
     /// holds. The models they held, by name.
     fn free_executor_holds(&self, store: &crate::storage::Store, incoming: u64) -> Vec<String> {
-        // Where models share the disk (`Store::share_disk`) none of them goes for it, so nothing is won.
-        let Some(pool) = self.pool().filter(|_| store.models_leave() == 0) else {
-            return vec![];
-        };
+        let Some(pool) = self.pool() else { return vec![] };
         let idle = pool.idle_executors();
-        let busy = pool.executor_models();
+        let loaded = pool.idle_models();
+        let leaves = store.models_leave();
         // Below its reserve the disk lacks room for any write (kamitsure, 11-16: its idle LTX stayed while outputs went).
-        let need = crate::reclaim::measure(store.root()).map_or(0, |disk| (disk.reserve() + incoming.max(1)).saturating_sub(disk.available));
-        if (idle.is_empty() && busy.is_empty()) || need == 0 {
+        let need = crate::reclaim::measure(store.root()).map_or(0, |disk| (disk.reserve().max(leaves) + incoming.max(1)).saturating_sub(disk.available));
+        if (idle.is_empty() && loaded.is_empty()) || need == 0 {
             return vec![];
         }
         let room = match store.room() {
@@ -871,40 +896,44 @@ impl Service {
             }
         };
         type Released = BTreeSet<(u32, String)>;
-        let freed = |ended: &BTreeSet<u32>, released: &Released| crate::reclaim::room_freed(&room, &crate::reclaim::Letting { ended, loaded: &busy, released });
+        let freed = |ended: &BTreeSet<u32>, released: &Released| crate::reclaim::room_freed(store, &room, &crate::reclaim::Letting { ended, loaded: &loaded, released });
+        // Where models share the disk (`Store::share_disk`) few of them go for another, and none is let go for nothing.
+        let every: BTreeSet<u32> = idle.iter().flat_map(|(pids, _)| pids.iter().copied()).collect();
+        if leaves > 0 && freed(&every, &crate::reclaim::every_idle(&loaded)) < need {
+            return vec![];
+        }
         let (mut ended, mut released, mut names) = (BTreeSet::new(), Released::new(), vec![]);
         let mut can = freed(&ended, &released);
-        // First each executor, idle or busy, lets go of constructions none of its calls runs on: its process stays warm and
-        // keeps what the disk doesn't need (Paul: keep weights resident while there's room).
-        for (pid, models) in &busy {
-            for construction in models.idle.keys() {
-                if can >= need {
-                    break;
-                }
-                let mut with = released.clone();
-                with.insert((*pid, construction.clone()));
-                let more = freed(&ended, &with);
-                if more > can {
-                    (released, can) = (with, more);
-                }
+        // First executors that run nothing let go of what they have loaded, what was used longest ago first: their processes stay warm and
+        // keep what the disk doesn't need (Paul: keep weights resident while there's room).
+        let oldest = oldest_first(&loaded);
+        for pair in &oldest {
+            if can >= need {
+                break;
             }
-            // A model two idle constructions read goes only with both; then each that frees nothing more stays.
-            if can < need {
-                let mut with = released.clone();
-                with.extend(models.idle.keys().map(|c| (*pid, c.clone())));
-                let more = freed(&ended, &with);
-                if more > can {
-                    for construction in models.idle.keys() {
-                        let pair = (*pid, construction.clone());
-                        with.remove(&pair);
-                        if freed(&ended, &with) < more {
-                            with.insert(pair);
-                        }
-                    }
-                    (released, can) = (with, more);
-                }
+            let mut with = released.clone();
+            with.insert(pair.clone());
+            let more = freed(&ended, &with);
+            if more > can {
+                (released, can) = (with, more);
             }
         }
+        // A model two of them read goes only with both; then each that frees nothing more stays, the one used last first.
+        if can < need {
+            let mut with = crate::reclaim::every_idle(&loaded);
+            let more = freed(&ended, &with);
+            if more > can {
+                for pair in oldest.iter().rev() {
+                    with.remove(pair);
+                    if freed(&ended, &with) < more.min(need) {
+                        with.insert(pair.clone());
+                    }
+                }
+                can = freed(&ended, &with);
+                released = with;
+            }
+        }
+
         // Then an idle executor ends, for what letting go doesn't free: one whose Runtime takes no `release`, or what it holds
         // for no construction.
         for (pids, _) in idle {
@@ -927,7 +956,7 @@ impl Service {
         }
         released.retain(|(pid, _)| !ended.contains(pid));
         let mut waits: Vec<(u32, BTreeSet<String>)> = vec![];
-        for (pid, models) in &busy {
+        for (pid, models) in &loaded {
             let which: Vec<String> = released.iter().filter(|(of, _)| of == pid).map(|(_, c)| c.clone()).collect();
             if which.is_empty() || !pool.release_constructions(*pid, &which, "the disk is short") {
                 continue;
@@ -939,11 +968,11 @@ impl Service {
         if !names.is_empty() {
             tracing::warn!("the disk is short of {}: executors let go of {}", crate::reclaim::size(need), names.join(", "));
         } else {
-            let busy: Vec<String> = busy.iter().map(|(pid, models)| format!("{pid}: {} idle", models.idle.len())).collect();
+            let loaded: Vec<String> = loaded.iter().map(|(pid, models)| format!("{pid}: {} idle", models.idle.len())).collect();
             tracing::info!("the disk is short of {}: no executor let go of a model ({} free without one; executors {})",
-                crate::reclaim::size(need), crate::reclaim::size(can), busy.join(", "));
+                crate::reclaim::size(need), crate::reclaim::size(can), loaded.join(", "));
         }
-        // What a busy executor let go leaves the store's holds once it closes them. Polled: the Runtime's `release` gets no reply (cl-1308).
+        // What an executor let go leaves the store's holds once it closes them. Polled: the Runtime's `release` gets no reply (cl-1308).
         let deadline = std::time::Instant::now() + RELEASE_WAIT;
         while !waits.is_empty() && std::time::Instant::now() < deadline {
             let Ok(room) = store.room() else { break };
@@ -976,6 +1005,12 @@ impl Service {
 
     fn store(&self) -> Option<Arc<crate::storage::Store>> {
         self.publisher.lock().unwrap().as_ref().map(|publisher| publisher.store().clone())
+    }
+    pub(crate) fn models_budget(&self, most: Option<u64>) {
+        if let Some(store) = self.store() {
+            store.set_budget(most);
+            crate::reclaim::ask();
+        }
     }
     /// A sweep as though `incoming` more bytes were taken; `all` caches, or the garbage alone.
     fn sweep(&self, incoming: u64, all: bool) -> crate::reclaim::Swept {
@@ -1014,10 +1049,12 @@ impl Service {
             }
             Ok(swept)
         };
+        let began = std::time::Instant::now();
         match sweep() {
             Ok(swept) => {
                 if !swept.is_empty() {
                     tracing::info!("reclaimed {swept}");
+                    crate::activity::cleared(swept.bytes(), began.elapsed());
                     crate::reclaim::environments_changed();
                 }
                 swept
@@ -1042,22 +1079,29 @@ impl Service {
         };
         // The first error of this pass, which goes on past it: a run that can't be written holds up no other.
         let mut failed: Option<io::Error> = None;
-        // Forward cancellations, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
+        // Forward cancellations once, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
         // its claim wasn't written, so it goes again once the journal takes writes.
         {
-            let tracked: Vec<(RunKey, crate::gpu_service::Submitted)> =
-                self.submitted_gpu_jobs.lock().unwrap().iter().map(|(key, sent)| (key.clone(), sent.clone())).collect();
+            let tracked: Vec<(RunKey, crate::gpu_service::Submitted, bool)> = self
+                .submitted_gpu_jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.sent.clone(), entry.cancel_forwarded))
+                .collect();
             let mut to_remove = Vec::new();
-            for (key, sent) in tracked {
+            let mut canceled = Vec::new();
+            for (key, sent, cancel_forwarded) in tracked {
                 // Before its record is read: a claim is written before the run leaves the queue.
                 let left = sent.left();
                 // An ended one's record may be only in its project's folder, which isn't asked here.
                 let ended = self.engine.state_in_scope(&key).is_ok_and(|state| state.terminal());
                 match if ended { Err(io::ErrorKind::NotFound.into()) } else { self.engine.get_in_scope(&key) } {
                     Ok(rec) => {
-                        // Each word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel.
-                        if rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
+                        // Forward each cancel once: every word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel (cl-1599).
+                        if !cancel_forwarded && rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
                             pool.scheduler().cancel_job(sent.job, "canceled");
+                            canceled.push(key.clone());
                         }
                         if rec.state.terminal() {
                             to_remove.push(key);
@@ -1069,15 +1113,22 @@ impl Service {
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        // Erased with its project: nothing is loaded for it any more.
-                        pool.scheduler().cancel_job(sent.job, "canceled");
+                        // Erased with its project, or ended (including canceled while queued): cancel once if not already forwarded.
+                        if !cancel_forwarded {
+                            pool.scheduler().cancel_job(sent.job, "canceled");
+                        }
                         to_remove.push(key);
                     }
                     Err(_) => {}
                 }
             }
-            if !to_remove.is_empty() {
+            if !canceled.is_empty() || !to_remove.is_empty() {
                 let mut map = self.submitted_gpu_jobs.lock().unwrap();
+                for key in canceled {
+                    if let Some(entry) = map.get_mut(&key) {
+                        entry.cancel_forwarded = true;
+                    }
+                }
                 for key in to_remove {
                     map.remove(&key);
                 }
@@ -1234,7 +1285,7 @@ impl Service {
                         && cpu_active()? <= self.parallelism
                     {
                         if let Some(sent) = self.submit_gpu(&pool, &record, calls.clone())? {
-                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), sent);
+                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), TrackedGpuJob { sent, cancel_forwarded: false });
                             self.went(&key, &record);
                             // Still track as waiting in case NodeScheduler queued it behind active work.
                             left_waiting.push((key.clone(), record.clone()));
@@ -1278,9 +1329,10 @@ impl Service {
                         others.extend(holders.iter().map(|(scope, holder)| (scope, holder)));
                         self.cpu_wait(&scope, &record, &others)
                     } else if invocation.degree > 0 {
-                        let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
+                        let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|entry| entry.sent.job);
                         match sent {
                             Some(job) if self.engine.files_in_memory() && short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
+                            _ if pool.scheduler().waits_for_lease().is_some() => pool.scheduler().waits_for_lease().unwrap_or_default().to_owned(),
                             Some(job) if pool.scheduler().waits_for_ram(job) => "waiting for free RAM".to_owned(),
                             _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| {
                                 others.extend(on_gpus.iter().map(|(scope, holder, _)| (scope, holder)));
@@ -1597,6 +1649,14 @@ const WAITS_FOR_ROOM: &str = "waiting for memory for its files";
 /// The most `free_executor_holds` waits for what busy executors let go to leave the store's holds.
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// What the executors `loaded` hold for no call, what was used longest ago first.
+fn oldest_first(loaded: &BTreeMap<u32, crate::gpu_service::LoadedModels>) -> Vec<(u32, String)> {
+    let each = |(pid, models): (&u32, &crate::gpu_service::LoadedModels)| models.idle.keys().map(|c| (models.used.get(c).copied().unwrap_or(0), (*pid, c.clone()))).collect::<Vec<_>>();
+    let mut all: Vec<_> = loaded.iter().flat_map(each).collect();
+    all.sort();
+    all.into_iter().map(|(_, pair)| pair).collect()
+}
+
 /// Does `act` for each of `all`, also after one fails; the last error.
 fn each<T>(all: impl IntoIterator<Item = T>, act: impl Fn(T) -> io::Result<()>) -> io::Result<()> {
     all.into_iter().filter_map(|one| act(one).err()).last().map_or(Ok(()), Err)
@@ -1622,9 +1682,86 @@ mod tests {
         let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store.clone()).unwrap();
         *service.publisher.lock().unwrap() = Some(crate::published::Publisher::new(crate::origin::Machine::new(store, None).unwrap()));
         crate::reclaim::measured(crate::reclaim::Usage { reclaimable: OLD, ..Default::default() });
-        let why = service.room_for("run", 2_000_000_000, 0).unwrap_err();
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), downloads: api::machine::Allowed::any(), ..Default::default() };
+        let run = crate::journal::Accepting { id: "run", digest: "run", invocation, objects: &[], spec: b"{}" };
+        let run = service.engine.accept_runs("u", vec![run], false).unwrap().remove(0).unwrap().0.id;
+        let why = service.room_for(&run, crate::reclaim::Coming { objects: [("model".to_owned(), 2_000_000_000)].into(), cut: 0 }).unwrap_err();
         assert!(why.starts_with("machine_disk_full: This needs 2 GB of models, and this computer has no more room."), "{why}");
         assert_ne!(crate::reclaim::usage().unwrap().reclaimable, OLD);
+    }
+
+    /// Threads that work for a project just now are waited for, one of a project opened meanwhile too (cr-721).
+    #[test]
+    fn an_unused_service_stops_once_its_threads_are_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store).unwrap();
+        service.engine.opened("unused-a");
+        let (engine, (begun, begins)) = (service.engine.clone(), std::sync::mpsc::channel());
+        let busy = std::thread::spawn(move || {
+            let first = crate::private_io::at_work("unused-a");
+            begun.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            engine.opened("unused-b");
+            drop(first);
+            let _second = crate::private_io::at_work("unused-b");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        begins.recv().unwrap();
+        assert!(!service.stop().unwrap(), "a thread is at work");
+        assert!(service.stop_unused().unwrap());
+        busy.join().unwrap();
+    }
+
+    /// Whoever sent a run, nothing large comes to a person's own computer that they haven't agreed to, until they allow Cozy's models what they
+    /// need. What it calls has its word (cl-1762).
+    #[test]
+    fn nothing_large_comes_without_its_persons_word() {
+        const GB: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store.clone()).unwrap();
+        let accepts = |id: &str, root: &str, downloads: u64| {
+            let downloads = api::machine::Allowed { bytes: downloads, word: if downloads > 0 { "a yes".into() } else { String::new() } };
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), parent: root.into(), root: root.into(), downloads, ..Default::default() };
+            let run = crate::journal::Accepting { id, digest: id, invocation, objects: &[], spec: b"{}" };
+            service.engine.accept_runs("u", vec![run], false).unwrap().remove(0).unwrap().0.id
+        };
+        let (plain, agreed) = (accepts("plain", "", 0), accepts("agreed", "", 26 * GB));
+        let (called, beside) = (accepts("called", &agreed, 0), accepts("beside", "", 26 * GB));
+        let (plain, agreed, called, beside) = (plain.as_str(), agreed.as_str(), called.as_str(), beside.as_str());
+        let of = |run: &str, model: &str, bytes: u64| {
+            let coming = crate::reclaim::Coming { objects: [(model.to_owned(), bytes)].into(), cut: 0 };
+            crate::reclaim::agreed(&store, &service.engine, run, &coming).map_err(|why| crate::access::code_of(&why).0)
+        };
+        let may = |run: &str, bytes: u64| of(run, "model", bytes);
+        assert_eq!(may(plain, 500 * GB), Ok(()), "a rental's disk is there for them");
+        store.share_disk(1, std::time::Duration::MAX, |_| false);
+        for within in [None, Some(60 * GB)] {
+            store.set_budget(within);
+            assert_eq!([of(plain, "small", GB / 2), may(plain, 5 * GB)], [Ok(()), Err(crate::reclaim::UNAGREED)]);
+            // All that comes for it and what it calls, together, each model once.
+            let asked = [may(agreed, 28 * GB), may(agreed, 16 * GB), may(called, 16 * GB), of(called, "own", 10 * GB), of(called, "third", 2 * GB), may(beside, 16 * GB), of(beside, "third", 2 * GB)];
+            // And what has the same yes shares it.
+            assert_eq!(asked, [Err(crate::reclaim::UNAGREED), Ok(()), Ok(()), Ok(()), Err(crate::reclaim::UNAGREED), Ok(()), Err(crate::reclaim::UNAGREED)]);
+            assert!(service.engine.get(agreed).unwrap().needs.is_some_and(|account| account.needs == 28 * GB), "the run that called it says so");
+            *service.engine.brought.lock().unwrap() = Default::default();
+        }
+        assert!(service.engine.get(plain).unwrap().needs.is_some_and(|account| account.unagreed && account.needs == 5 * GB + GB / 2));
+        store.set_budget(Some(100 * GB));
+        assert_eq!(may(plain, 500 * GB), Ok(()));
+    }
+
+    /// The model unused longest makes room first, whatever its name and on whichever GPU it's loaded.
+    #[test]
+    fn executors_let_go_of_what_was_used_longest_ago_first() {
+        let holds = |each: &[(&str, u64)]| crate::gpu_service::LoadedModels {
+            live: Default::default(),
+            idle: each.iter().map(|(name, _)| ((*name).to_owned(), Default::default())).collect(),
+            used: each.iter().map(|(name, at)| ((*name).to_owned(), *at)).collect(),
+        };
+        let loaded = BTreeMap::from([(1, holds(&[("a", 7), ("z", 2)])), (2, holds(&[("m", 5)]))]);
+        assert_eq!(oldest_first(&loaded).iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(), ["z", "m", "a"]);
     }
 
     /// A rental's runs are all projects', so its log says nothing of what one waits for, or that it goes.

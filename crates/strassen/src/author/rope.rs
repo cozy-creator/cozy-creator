@@ -343,6 +343,30 @@ impl NdRope {
         )
     }
 
+    pub fn tables_3d_frames(
+        frames: &[f32],
+        h: usize,
+        w: usize,
+        axes: [RopeAxisSpec; 3],
+        layout: RopeLayout,
+    ) -> AuthorResult<NdRopeTables> {
+        let cap = frames
+            .len()
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(w))
+            .ok_or_else(|| err_shape("tables_3d_frames", "overflow"))?;
+        let mut coords = Vec::with_capacity(cap);
+        for &f in frames {
+            for y in 0..h {
+                let yf = y as f32;
+                for x in 0..w {
+                    coords.push([f, yf, x as f32]);
+                }
+            }
+        }
+        Self::tables(&axes, &coords, layout)
+    }
+
     pub fn tables_3d_video(
         t: usize,
         h: usize,
@@ -350,19 +374,8 @@ impl NdRope {
         axes: [RopeAxisSpec; 3],
         layout: RopeLayout,
     ) -> AuthorResult<NdRopeTables> {
-        let cap = t
-            .checked_mul(h)
-            .and_then(|v| v.checked_mul(w))
-            .ok_or_else(|| err_shape("tables_3d_video", "overflow"))?;
-        let mut coords = Vec::with_capacity(cap);
-        for f in 0..t {
-            for y in 0..h {
-                for x in 0..w {
-                    coords.push([f as f32, y as f32, x as f32]);
-                }
-            }
-        }
-        Self::tables(&axes, &coords, layout)
+        let frames: Vec<f32> = (0..t).map(|f| f as f32).collect();
+        Self::tables_3d_frames(&frames, h, w, axes, layout)
     }
 }
 
@@ -390,6 +403,17 @@ mod tests {
             RopeAxisSpec::new(4, 10_000.0),
         ];
         let video = NdRope::tables_3d_video(2, 2, 3, axes, RopeLayout::Interleaved).unwrap();
+        let by_frames =
+            NdRope::tables_3d_frames(&[0.0, 1.0], 2, 3, axes, RopeLayout::Interleaved).unwrap();
+        assert_eq!(video, by_frames);
+        let signed =
+            NdRope::tables_3d_frames(&[-1.0, 0.0, 3.0], 2, 2, axes, RopeLayout::Interleaved)
+                .unwrap();
+        assert_eq!(signed.seq_len, 12);
+        assert_eq!(
+            signed.slice_tokens(4, 4).unwrap(),
+            NdRope::tables_3d_frames(&[0.0], 2, 2, axes, RopeLayout::Interleaved).unwrap()
+        );
         let frame1 = video.slice_tokens(6, 6).unwrap();
         assert_eq!(frame1.cos_f32, video.cos_f32[36..72]);
         assert_eq!(frame1.sin_f32, video.sin_f32[36..72]);

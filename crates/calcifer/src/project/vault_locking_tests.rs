@@ -79,7 +79,7 @@ impl MountHandle for FakeMount {
 }
 
 pub(crate) struct TestVault {
-    pub(in crate::project) id: String,
+    pub(crate) id: String,
     pub(crate) root: PathBuf,
     passphrase: String,
     mount: FakeMount,
@@ -405,6 +405,51 @@ async fn unlock_preempts_lock_lapsed_without_waiting_for_lock_force() {
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
 }
 
+/// What Cozy itself has open for a moment as the view is to be unmounted, its database read by a page, say, is never taken for another program's:
+/// neither while it's open nor as it closes. The lock goes on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_goes_on_past_what_cozy_reads_for_a_moment() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    for n in 0..10u64 {
+        let vault = open_test_vault(&api, temp.path(), &format!("read-{n}"), "secret-passphrase-read");
+        let (database, busy) = (vault.mount.view.join(db::DB), vault.mount.busy_unmount.clone());
+        busy.store(true, Ordering::Release);
+        let reads = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(1_200);
+            while Instant::now() < until {
+                let open = fs::File::open(&database).unwrap();
+                std::thread::sleep(Duration::from_millis(7 + 3 * n));
+                drop(open);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            busy.store(false, Ordering::Release);
+        });
+        let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+        reads.join().unwrap();
+        assert_eq!(changed.unwrap_or_else(|refused| panic!("try {n}: {}", refused.message)).vault.state, "locked");
+    }
+}
+
+/// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_goes_on_once_nobody_has_a_file_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "let-go", "secret-passphrase-let-go");
+    clocks_off(&vault.root);
+    vault.mount.busy_unmount.store(true, Ordering::Release);
+    let busy = vault.mount.busy_unmount.clone();
+    let letting_go = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); busy.store(false, Ordering::Release); });
+    let locked = operated(&api, &vault, "lock", None);
+    letting_go.join().unwrap();
+    assert_eq!(locked.unwrap().vault.state, "locked");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -457,7 +502,7 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
 /// A machine called `name`, which takes a run and says nothing more of it; and what it's told.
 pub(in crate::project) async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
     use api::calcifer::{MachineKind, MachineState};
-    if name == "local" { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
+    if name == "local" && !api.machines.local_runs() { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
     let address = format!("in-process://{name}");
     let machine = crate::compute_machine::tests::FakeMachine::serving(&address);
     let told = machine.told.clone();
@@ -492,9 +537,13 @@ pub(crate) fn kept_open_by(api: &Arc<Api>, vault: &TestVault) -> Option<&'static
 
 /// `vault` locked as a person does it, whatever goes on there, and opened again.
 pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
+    locks(api, vault);
+    opened_again(api, vault);
+}
+
+pub(crate) fn locks(api: &Arc<Api>, vault: &TestVault) {
     let locked = tokio::task::block_in_place(|| operated(api, vault, "lock", None).and_then(|changed| once_locked(&vault.root, changed)));
     assert_eq!(locked.unwrap().vault.state, "locked");
-    opened_again(api, vault);
 }
 
 /// `vault` locked as the longest it may be open is over, whatever goes on there, and opened again.
@@ -508,7 +557,7 @@ pub(crate) async fn lapsed_and_opened(api: &Arc<Api>, vault: &TestVault) {
     opened_again(api, vault);
 }
 
-fn opened_again(api: &Arc<Api>, vault: &TestVault) {
+pub(crate) fn opened_again(api: &Arc<Api>, vault: &TestVault) {
     let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
     let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
     hold(api, &vault.root, &vault.mount.view, keybag, secret);
@@ -529,7 +578,7 @@ async fn a_lock_forgets_how_the_projects_prompts_were_rewritten() {
     let vault = open_test_vault(&api, temp.path(), "film", "one");
     let reused = async |project: &str| {
         let rewrites = || async { Ok(EnhancerPackageReply { prompt: "a boat at sea".into(), ..Default::default() }) };
-        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_| rewrites()).await.unwrap() {
+        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_, _| rewrites()).await.unwrap() {
             EnhanceOutcome::Enhanced(done) => done.reused,
             _ => panic!("not rewritten"),
         }
@@ -578,7 +627,7 @@ async fn a_render_being_sent_as_its_project_locks_says_so() {
     super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
     mark_closing(&mut entered(&held(&vault.root).unwrap()));
     let mut first = None;
-    super::super::Walk::new(&api, &project).failed_of("shot", "image", None, None, locked(&vault.root), &mut first);
+    super::super::Walk::new(&api, &project).failed_of(None, "shot", "image", None, None, locked(&vault.root), &mut first);
     let ended: Vec<_> = project.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state, job.why)).collect();
     assert_eq!(ended, [("shot".into(), ::api::calcifer::project::JobState::Canceled, Some("shot: the project was locked".into()))]);
     assert!(first.is_none() && project.folder.lock().unwrap().asset("shot").is_none_or(|held| held.failed.is_none()));
@@ -664,7 +713,7 @@ async fn a_lock_waits_for_no_disk() {
         let state_db = |sql: &str| rusqlite::Connection::open(temp.path().join("cozy-home/.cozy/calcifer/state.db")).unwrap().execute_batch(sql).unwrap();
         rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute("INSERT INTO asked (digest, text) VALUES (?1, ?2)", (&digest, asked)).unwrap();
         let take = super::super::folder::Take { key: "waits".into(), asset: "Shot".into(), number: 1, ..Default::default() };
-        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take], ..Default::default() };
+        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take].into(), ..Default::default() };
         project.folder.act(|| project.folder.update_walk(|walk| walk.walk.asks.push(waits))).unwrap();
         let rents = super::super::copied_tests::asked_of(&api, &vault.root, None);
         project_db(&format!("UPDATE runs SET wants = 'new:rtx-5090' WHERE id = '{rents}'"));
@@ -831,6 +880,38 @@ async fn a_lock_takes_no_file_from_another_program() {
     assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
     assert!(vault.mount.forced_end.load(Ordering::Acquire));
     super::super::copied_tests::off(&api).await;
+}
+
+/// What Cozy itself still has open in a project is never the program to close: the lock waits for it, and says what it is if it stays. A program
+/// that only works in the view's folder is named.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_never_names_cozy_as_the_program_to_close() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "its-own-file", "one");
+    clocks_off(&vault.root);
+    let files = platform::durable::canonical(&vault.mount.view).unwrap().join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("open.png"), "open").unwrap();
+    let open = fs::File::open(files.join("open.png")).unwrap();
+    vault.mount.busy_unmount.store(true, Ordering::Release);
+
+    let now = operated(&api, &vault, "lock", None).unwrap().vault;
+    assert_eq!((now.state.as_str(), now.holding.as_str(), now.held_by.as_str()), ("locking", "view", ""));
+    assert_eq!(now.next, ["wait: Cozy ends what it still does in the project, then it locks"]);
+    assert_eq!(used_by(&vault.root).unwrap(), "Cozy itself still works on the project: a take's file. It ends that, and then the project locks by itself.");
+    drop(open);
+    // No child of this process.
+    let other = std::process::Command::new("sh").args(["-c", "cd \"$0\"; sleep 60 > /dev/null 2>&1 & echo $!"]).arg(&vault.mount.view).output().unwrap();
+    let other = String::from_utf8(other.stdout).unwrap().trim().to_owned();
+    let busy = operated(&api, &vault, "lock", None).err().unwrap();
+    assert!(busy.code == "project_busy" && busy.message.contains(&format!("sleep ({other})")), "{busy:?}");
+    assert!(std::process::Command::new("kill").arg(&other).status().unwrap().success());
+    while fs::read_link(format!("/proc/{other}/cwd")).is_ok() { std::thread::sleep(Duration::from_millis(5)); }
+    vault.mount.busy_unmount.store(false, Ordering::Release);
+    assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
 }
 
 /// A project whose database can't be read opens nowhere. It locks all the same (cl-1535).
@@ -1745,6 +1826,25 @@ async fn a_forced_lock_is_locking_until_its_view_is_gone() {
     assert_eq!(status(&vault.root).state, "locked");
 }
 
+/// A project that's let go of stops what goes on for it (cl-1833).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_let_go_of_stops_its_walk() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for other in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = make_api(temp.path());
+        let vault = open_test_vault(&api, temp.path(), "let-go", "secret-passphrase-let-go");
+        clocks_off(&vault.root);
+        let open = tokio::task::block_in_place(|| api.projects.open(&api, &vault.root)).unwrap();
+        let goes_on = open.spawn(std::future::pending());
+        let (at, root) = (api.clone(), vault.root.clone());
+        if other { fs::rename(&vault.root, temp.path().join("elsewhere")).unwrap(); }
+        tokio::task::spawn_blocking(move || if other { assert!(end_if_gone(&at, &root)) } else { force_close(&at, &root, "a test") }).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), goes_on).await;
+        assert!(ended.is_ok_and(|ended| ended.is_err_and(|error| error.is_cancelled())), "{other}");
+    }
+}
+
 /// Which program holds a project is said where the lock was asked for, and in its status.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2427,6 +2527,29 @@ impl Desk {
     }
 }
 
+/// Before an ordinary project is deleted, its settings can name the joined computers that have runs of it, left ones too: those stay there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_names_the_joined_computers_with_its_runs() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let named = async || {
+        let answer = super::read(axum::extract::State(api.clone()), axum::extract::Path(project.id.clone())).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<VaultStatus>(&body).unwrap().joined
+    };
+    let (desk, other) = (Desk::start("desk").await, Desk::start("other").await);
+    for one in [&desk, &other] { one.join(&api, one.server.address(), temp.path()).await; }
+    assert_eq!(named().await, Vec::<String>::new());
+    desk.made(&api, &project.root, None, "");
+    assert_eq!(named().await, ["desk"]);
+    let ended = crate::store::MachineRow { state: api::calcifer::MachineState::Ended, ..api.calcifer.store().machine("desk").unwrap().unwrap() };
+    api.calcifer.store().put_machine(&ended).unwrap();
+    assert_eq!(named().await, ["desk"], "left since");
+    api.machines.close();
+}
+
 /// The way to `machine`, silent for good once `most` bytes came from there: every connection stays open.
 async fn silent_after(machine: &str, most: i64) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2809,7 +2932,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     // One this computer sent before, and the first since Calcifer's start.
     let (_, run) = (warm(1, "draw"), warm(2, "paint"));
     api.calcifer.known_warm(&run, "rental-warm", &link).await.unwrap();
-    let sent = api.calcifer.sent_spec(&run, "rental-warm").await.unwrap();
+    let sent = api.calcifer.sent_spec(&run, "rental-warm", None).await.unwrap();
     assert_eq!(sent.set.unwrap().items, [item("draw"), item("paint")]);
     api.machines.close();
 }
@@ -3480,4 +3603,30 @@ async fn the_folder_of_an_ended_view_stays_closed_until_the_computer_restarts() 
     }
     ON_TABLE.lock().unwrap().remove(&mounted.join("view"));
     remove_outsides(&views);
+}
+
+/// A newer cozy is tried on a copy of the store: once a project is locked, that copy is gone, and it's tried on another.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_ends_the_trial_of_a_newer_cozy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "tried", "secret-pass-tried");
+    clocks_off(&vault.root);
+    let home = api.machines.home.clone();
+    let program = temp.path().join("newer cozy");
+    fs::write(&program, "#!/bin/sh\ntouch \"$4/runs\"\nexec sleep 600\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let copies = || fs::read_dir(home.root()).unwrap().map(|file| file.unwrap().path()).filter(|path| path.join("runs").exists()).count();
+    let trial = { let (api, home) = (api.clone(), home.clone()); std::thread::spawn(move || crate::cozy::try_out(api.calcifer.store(), &home, &program).unwrap()) };
+    for _ in 0..1500 {
+        if copies() > 0 { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(copies(), 1);
+    assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
+    assert_eq!(copies(), 0, "its copy outlived the lock");
+    assert_eq!(trial.join().unwrap(), None);
 }

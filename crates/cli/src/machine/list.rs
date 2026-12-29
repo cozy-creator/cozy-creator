@@ -116,6 +116,9 @@ fn human(ctx: &Context, list: &MachineList, out: &mut impl Write) -> io::Result<
     if let Some(note) = super::local_note() {
         writeln!(out, "{note}")?;
     }
+    for note in live().filter_map(unconfirmed) {
+        writeln!(out, "{note}")?;
+    }
     for note in live().filter_map(closing) {
         writeln!(out, "{note}")?;
     }
@@ -448,8 +451,8 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
     if let Some(note) = end_failed(m) {
         record = record.note(note);
     }
-    if let Some(why) = m.end_unconfirmed.as_deref().filter(|_| m.state == MachineState::Ending) {
-        record = record.note(format!("{} is not confirmed gone: {why}", m.called()));
+    if let Some(note) = unconfirmed(m) {
+        record = record.note(note);
     }
     record
 }
@@ -584,7 +587,7 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
         fields.push(("commit".into(), status.node.commit.clone()));
     }
     if status.gpus.is_empty() {
-        fields.push(("gpus".into(), "none: runs use the CPU".into()));
+        fields.push(("gpus".into(), "none that Cozy can use".into()));
     }
     for gpu in &status.gpus {
         let mut cell = format!("{} · {} GiB", gpu.name, gpu.memory_bytes >> 30);
@@ -637,7 +640,10 @@ pub(crate) fn status_fields(status: &MachineStatus) -> Vec<(String, String)> {
                     !(strassen && matches!(*kind, "package environments" | "Runtime"))
                 })
                 .chain([("other", other)])
-                .map(|(kind, bytes)| format!("{kind} {}", crate::output::bytes(bytes)))
+                .map(|(kind, bytes)| match status.disk_budget_bytes {
+                    most if most > 0 && kind == "models" => format!("{kind} {} of the {} they may take", crate::output::bytes(bytes), ::api::room::bytes(most)),
+                    _ => format!("{kind} {}", crate::output::bytes(bytes)),
+                })
                 .collect();
             fields.push(("disk use".into(), parts.join(" · ")));
         }
@@ -848,6 +854,15 @@ fn end_failed(m: &Machine) -> Option<String> {
     Some(format!("{} was not shut down{billing}: {why}. `cozy machine end {}` asks again.", m.called(), m.handle()))
 }
 
+/// A rental whose end is asked and that its Hub hasn't confirmed gone (cl-1889): it still bills.
+pub(crate) fn unconfirmed(m: &Machine) -> Option<String> {
+    if m.kind != MachineKind::Rental || m.state != MachineState::Ending {
+        return None;
+    }
+    let why = m.end_unconfirmed.as_deref().map(|why| format!(" {why}")).unwrap_or_default();
+    Some(format!("Shutting down {}. It bills until {} confirms that it's gone.{why}", m.called(), m.hub))
+}
+
 /// Why nothing runs on it, and what becomes of it (cl-977).
 pub(crate) fn broken(m: &Machine) -> Option<String> {
     let broken = m.broken.as_ref().filter(|_| m.state != MachineState::Ended)?;
@@ -938,6 +953,24 @@ mod tests {
             let mut full_device = &mut [][..];
             assert_eq!(print(&ctx, &list, &mut full_device).unwrap_err().code, "stdout_write");
         }
+    }
+
+    /// Who asked for a rental's end reads that it still bills until the Hub confirms it, in the list and on the machine (cl-1889).
+    #[test]
+    fn an_ending_rental_says_that_it_still_bills() {
+        let (ctx, mut list) = (test_ctx(), listing());
+        let said = "Shutting down test-machine. It bills until https://tensorhub.com confirms that it's gone.";
+        let printed = |list: &MachineList| {
+            let mut bytes = Vec::new();
+            print(&ctx, list, &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(!printed(&list).contains(said));
+        list.machines[0].state = MachineState::Ending;
+        assert!(printed(&list).contains(said), "{}", printed(&list));
+        assert_eq!(unconfirmed(&list.machines[0]).as_deref(), Some(said));
+        list.machines[0].kind = MachineKind::Local;
+        assert_eq!(unconfirmed(&list.machines[0]), None);
     }
 
     #[test]

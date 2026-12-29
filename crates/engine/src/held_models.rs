@@ -33,23 +33,41 @@ pub(crate) struct Pulled {
 }
 
 impl Pulled {
-    /// Names the pull in the store: `model`'s ref, a cache TensorFS may expire. The tree
-    /// must be here. One the ref already names writes nothing. A `local/` name is its owner's to give, never a pull's.
-    pub(crate) fn record(&self, store: &Store) -> io::Result<()> {
+    /// Names the pull in the store: `model`'s ref, a cache TensorFS may expire. The tree must be here. One the ref already names writes
+    /// nothing. A `local/` name is its owner's to give, never a pull's. What `hub` means by the name is kept apart from what another does
+    /// (`names`). The model's own list shows one of them, and has the others by hash; `owner`: the machine's owner pulls it, who may
+    /// replace one from before that was kept.
+    pub(crate) fn record(&self, store: &Store, hub: &str, owner: bool) -> io::Result<()> {
+        let hub = hub_key(hub);
+        let at = name_of(&self.release, &self.lane, &self.tree);
+        let listed = |model: &Model| entries(model).any(|(.., tree)| *tree == self.tree);
         let held = store.get_ref(&self.model).map_err(storage::io_error)?;
-        if held.as_ref().is_some_and(|model| entries(model).any(|(release, _, tree)| release == self.release && *tree == self.tree)) {
-            return Ok(());
-        }
         if storage::is_local(&self.model) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} names a model of this machine's own, not one of a Hub's", self.model)));
+            return match held.as_ref().is_some_and(listed) {
+                true => Ok(()),
+                false => Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} names a model of this machine's own, not one of a Hub's", self.model))),
+            };
+        }
+        if held.as_ref().is_some_and(|model| listed(model) && model.hubs.get(&hub).and_then(|names| names.get(&at)) == Some(&self.tree)) {
+            return Ok(());
         }
         store
             .update_ref(&self.model, |old| {
                 let mut model = old.unwrap_or_else(|| Model::new(&self.model));
-                match self.release.is_empty() {
-                    true => model.add_checkpoint(self.tree.clone()),
-                    false => model.set_lane(&self.release, &self.lane, self.tree.clone()),
+                if model.hubs.is_empty() {
+                    let before = entries(&model).map(|(release, lane, tree)| (name_of(release, lane.unwrap_or_default(), tree), tree.clone())).collect::<BTreeMap<_, _>>();
+                    if !before.is_empty() { model.hubs.insert(String::new(), before); }
                 }
+                let shown = model.releases.iter().find(|held| held.version == self.release).and_then(|held| held.lanes.get(&self.lane)).cloned();
+                let replaces = |shown: &ObjectRef| {
+                    let named = |hub: &str| model.hubs.get(hub).is_some_and(|names| names.get(&at) == Some(shown));
+                    *shown == self.tree || named(&hub) || (owner && named(""))
+                };
+                match !self.release.is_empty() && shown.as_ref().is_none_or(replaces) {
+                    true => model.set_lane(&self.release, &self.lane, self.tree.clone()),
+                    false => model.add_checkpoint(self.tree.clone()),
+                }
+                model.hubs.entry(hub.clone()).or_default().insert(at.clone(), self.tree.clone());
                 Some(model)
             })
             .map(drop)
@@ -100,6 +118,51 @@ impl Pulled {
         }
         Ok(fallback)
     }
+}
+
+/// A Hub as a model's record names it.
+pub(crate) fn hub_key(hub: &str) -> String {
+    crate::hub::origin_key(hub).unwrap_or_else(|| hub.trim_end_matches('/').to_owned())
+}
+
+/// What `Model::hubs` has a checkpoint under.
+fn name_of(release: &str, lane: &str, tree: &ObjectRef) -> String {
+    if release.is_empty() { tree.sha256.clone() } else { format!("{release} {lane}") }
+}
+
+/// What `hub`'s names of `model` mean here, and those from before that was kept: the release (empty: none), its lane there, the checkpoint.
+pub(crate) fn names(model: &Model, hub: &str) -> Vec<(String, Option<String>, ObjectRef)> {
+    let before = model.hubs.is_empty().then(|| entries(model).map(|(release, lane, tree)| (release.to_owned(), lane.map(str::to_owned), tree.clone())));
+    let given = [hub_key(hub), String::new()].into_iter().filter_map(|hub| model.hubs.get(&hub)).flatten().map(|(at, tree)| match at.split_once(' ') {
+        Some((release, lane)) => (release.to_owned(), Some(lane.to_owned()), tree.clone()),
+        None => (String::new(), None, tree.clone()),
+    });
+    before.into_iter().flatten().chain(given).collect()
+}
+
+/// The strength that `hub`'s card recommended for the LoRA `model` as it was downloaded (1: none). It's kept with the model, for every
+/// project.
+pub(crate) fn strength(store: &Store, hub: &str, model: &str) -> Option<f64> {
+    store.get_ref(model).ok()??.strengths.get(&hub_key(hub))?.parse().ok()
+}
+
+pub(crate) fn keep_strength(store: &Store, hub: &str, model: &str, strength: f64) -> io::Result<()> {
+    store.update_ref(model, |held| held.map(|mut held| { held.strengths.insert(hub_key(hub), strength.to_string()); held })).map(drop).map_err(storage::io_error)
+}
+
+/// The local model that an import `asked` for (a checksum) was made into.
+pub(crate) fn asked_for(store: &Store, asked: &str) -> io::Result<Option<String>> {
+    let held = store.refs_best_effort().map_err(storage::io_error)?;
+    Ok(held.into_iter().find(|model| model.asked.iter().any(|held| held == asked)).map(|model| model.name))
+}
+
+/// `model` is what `asked` means from now on, and no other: a revision moves on.
+pub(crate) fn keep_asked(store: &Store, model: &str, asked: &str) -> io::Result<()> {
+    if let Some(before) = asked_for(store, asked)? {
+        if before == model { return Ok(()); }
+        store.update_ref(&before, |held| held.map(|held| Model { asked: held.asked.into_iter().filter(|held| held != asked).collect(), ..held })).map_err(storage::io_error)?;
+    }
+    store.update_ref(model, |held| held.map(|mut held| { held.asked.push(asked.to_owned()); held })).map(drop).map_err(storage::io_error)
 }
 
 /// Each checkpoint `model` records: (its release, empty for none; its lane there; the checkpoint).
@@ -182,13 +245,24 @@ pub(crate) fn listing(store: &Store, drive: Option<&Arc<Machine>>) -> Listing {
             return last_used(root, was, listing.clone());
         }
     }
-    let listing = list(store, &ro, &now, drive).unwrap_or_else(|error| {
+    let listing = list(Some(store), &ro, &now, drive).unwrap_or_else(|error| {
         tracing::warn!("held models unreadable: {error}");
         Listing::default()
     });
     let shown = last_used(root, &now, listing.clone());
     *last = Some((root.into(), now, stamp, listing));
     shown
+}
+
+/// The models in the store at `root`, only read, for a computer whose machine doesn't run: which parts of a partial one are here isn't
+/// said (cl-1857).
+pub fn held_models(root: &Path) -> Vec<v1::Model> {
+    let read = || -> io::Result<Listing> {
+        let ro = ReadOnlyStore::open(root).map_err(storage::io_error)?;
+        let seen = seen(&ro)?;
+        Ok(last_used(root, &seen, list(None, &ro, &seen, None)?))
+    };
+    read().map_or_else(|error| { tracing::warn!("held models unreadable: {error}"); vec![] }, |listing| listing.models)
 }
 
 fn ro_holds(ro: &ReadOnlyStore, obj: &ObjectRef) -> bool {
@@ -216,7 +290,7 @@ fn seen(ro: &ReadOnlyStore) -> std::io::Result<Seen> {
     Ok(seen)
 }
 
-fn list(store: &Store, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
+fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
     let mut closures: BTreeMap<&str, Vec<ObjectRef>> = BTreeMap::new();
     let mut holders: HashMap<ObjectRef, usize> = HashMap::new();
     let mut models: Vec<v1::Model> = vec![];
@@ -230,7 +304,7 @@ fn list(store: &Store, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machi
         let (complete, held_bytes) = (absent.is_empty(), held.iter().map(|o| o.length).sum());
         let near = |absent: &[ObjectRef]| drive.filter(|_| !absent.is_empty()).map_or(0, |drive| drive.near(absent));
         let drive_bytes = near(&absent);
-        let components = parsed.as_ref().filter(|_| !complete).map_or(vec![], |parsed| {
+        let components = store.zip(parsed.as_ref()).filter(|_| !complete).map_or(vec![], |(store, parsed)| {
             let files = storage::repo_files_of_id(store, &tree.id(), header);
             parsed.components().iter().map(|component| {
                 let chunks = storage::chunks_with_tables(store, &header.sha256, parsed, files.as_ref(), std::slice::from_ref(&component.name)).objects;
@@ -258,6 +332,8 @@ fn list(store: &Store, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machi
             tree: tree.id(),
             bytes,
             held_bytes,
+            // As last measured, once it's told (`reclaim::going`).
+            going_bytes: 0,
             drive_bytes,
             components,
         });
@@ -364,11 +440,11 @@ mod tests {
         let theirs = store.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
         let pulled = |model: &str, tree: &ObjectRef| Pulled { model: model.into(), release: String::new(), lane: String::new(), tree: tree.clone() };
         for name in ["local/mine", "Local/mine"] {
-            assert!(pulled(name, &theirs).record(&store).is_err(), "{name}");
+            assert!(pulled(name, &theirs).record(&store, "https://hub.example", true).is_err(), "{name}");
         }
         assert_eq!(storage::local(&store, "local/mine").unwrap().unwrap().tree, mine);
         // One naming what the owner already holds there changes nothing.
-        pulled("local/mine", &mine).record(&store).unwrap();
-        pulled("author/model", &theirs).record(&store).unwrap();
+        pulled("local/mine", &mine).record(&store, "https://hub.example", true).unwrap();
+        pulled("author/model", &theirs).record(&store, "https://hub.example", true).unwrap();
     }
 }

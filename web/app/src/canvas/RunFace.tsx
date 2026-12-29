@@ -7,7 +7,7 @@ import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, type Installing, useInstalling, useRewriter, useWaitsOn, waitingWords } from "../panels/machines/activity"
-import { cards } from "../panels/machines/words"
+import { rentingWords } from "../panels/machines/words"
 import { ordinal } from "../panels/format"
 import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
@@ -169,10 +169,12 @@ export function faceSettles(slot: string, project?: string | null): number | nul
 function faceNow(seen: Seen): Face {
   const { view, run, machine, on, installing, installingOn, rewriter, waits, ahead, preparing } = seen
   const rented = machine?.kind === "rental" && machine.state === "booting"
-  const card = machine?.rental?.accelerator || (machine?.rental?.sku && cards(machine.rental.sku))
   // Its box names a run that this page hasn't read yet: nothing is known of its machine.
   const unread = !run && !!view.asset?.making?.length
-  const where = run?.machine ? (rented ? (machine.placeholder ?? (card ? `${run.machine} (renting ${card})` : run.machine)) : run.machine) : unread ? "" : "Choosing a machine"
+  const sku = machine?.rental?.sku
+  // The sentence it began with, once it has a name too.
+  const coming = rented && (machine.placeholder ?? (sku && `${rentingWords(sku, machine.rental?.gpus)} · ${run?.machine}`))
+  const where = run?.machine ? coming || run.machine : unread ? "" : "Choosing a machine"
   const face = (phase: string, state: string, on = where, count?: string): Face => ({ phase, machine: on, state, ...(count ? { count } : {}) })
   // Waiting on its machine's install or download it says so, with nothing of how far that is: each is its machine's, shown once there,
   // where its words lead (cl-1205, cl-1218; Paul: "the 3 jobs that are like 'waiting for download...'"). Which package or models, its
@@ -191,6 +193,8 @@ function faceNow(seen: Seen): Face {
     }
     // Its machines lack a GPU or memory for it (cl-1279, cl-1585): it waits for a machine that can run it.
     if (view.ui.noMachine) return face("queued", "Needs", "Waiting for a machine", view.ui.noMachine.needs)
+    if (view.ui.asks) return face("queued", "Asks before it downloads", "", view.ui.asks.size)
+    if (view.ui.fetching) return face("download", `Downloading ${view.ui.fetching}`, "")
     // Its rewriter's model is another than the box's own, and may be 35 GB: named, with its size, where any other wait says "Waiting for download".
     if (view.ui.rewriting && rewriter) {
       const { machine: at, operation } = rewriter

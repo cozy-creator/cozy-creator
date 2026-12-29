@@ -278,6 +278,8 @@ pub enum WeightEncoding {
     Int8,
     Fp8,
     NvFp4,
+    /// `w4a8.convrot`: stored in 4 bits, unpacked for its layer's step and multiplied as `Int8`.
+    W4a8,
     GgmlQ8_0,
     GgmlQ4_0,
     GgmlQ4_1,
@@ -297,6 +299,7 @@ impl WeightEncoding {
         Self::Int8,
         Self::Fp8,
         Self::NvFp4,
+        Self::W4a8,
         Self::GgmlQ8_0,
         Self::GgmlQ4_0,
         Self::GgmlQ4_1,
@@ -317,6 +320,7 @@ impl WeightEncoding {
             Self::Int8 => "int8",
             Self::Fp8 => "fp8",
             Self::NvFp4 => "nvfp4",
+            Self::W4a8 => "w4a8",
             Self::GgmlQ8_0 => "ggml_q8_0",
             Self::GgmlQ4_0 => "ggml_q4_0",
             Self::GgmlQ4_1 => "ggml_q4_1",
@@ -336,6 +340,7 @@ impl WeightEncoding {
             Self::Int8 => WeightFidelity::Int8,
             Self::Fp8 => WeightFidelity::Fp8,
             Self::NvFp4 => WeightFidelity::NvFp4,
+            Self::W4a8 => WeightFidelity::W4a8,
             Self::GgmlQ8_0 => WeightFidelity::GgmlQ8_0,
             Self::GgmlQ4_0 => WeightFidelity::GgmlQ4_0,
             Self::GgmlQ4_1 => WeightFidelity::GgmlQ4_1,
@@ -344,6 +349,15 @@ impl WeightEncoding {
             Self::GgmlQ4K => WeightFidelity::GgmlQ4K,
             Self::GgmlQ5K => WeightFidelity::GgmlQ5K,
             Self::GgmlQ6K => WeightFidelity::GgmlQ6K,
+        }
+    }
+
+    /// What the matrix product reads: `Int8` for `W4a8`, else the encoding itself.
+    #[inline]
+    pub const fn computed(self) -> Self {
+        match self {
+            Self::W4a8 => Self::Int8,
+            other => other,
         }
     }
 
@@ -365,7 +379,7 @@ impl WeightEncoding {
             Self::GgmlQ4K => GgmlQuant::Q4K,
             Self::GgmlQ5K => GgmlQuant::Q5K,
             Self::GgmlQ6K => GgmlQuant::Q6K,
-            Self::Bf16 | Self::F16 | Self::F32 | Self::Int8 | Self::Fp8 | Self::NvFp4 => return None,
+            Self::Bf16 | Self::F16 | Self::F32 | Self::Int8 | Self::Fp8 | Self::NvFp4 | Self::W4a8 => return None,
         })
     }
 
@@ -377,26 +391,25 @@ impl WeightEncoding {
 
     /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
     /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
-    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, E4M3 `scale`
-    /// `[n, k/16]` and F32 `scale_2`. `None` for other encodings or a shape that is not `[n, k]`.
+    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, an E4M3 `scale` per 16
+    /// values in cuBLASLt's order ([`nvfp4_scale_at`]) and F32 `scale_2`; `W4a8` is `weight` `[n, k/2]`, E4M3 `group_scale` `[n, k/16]`, F32 `scale` per row
+    /// and the 16 levels of `codebook`. `None` for other encodings or a shape that is not `[n, k]`.
     pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
         let &[n, k] = shape else { return None };
         let (n, k) = (n as u64, k as u64);
-        let sizes = match self {
-            Self::Int8 | Self::Fp8 => [("weight", n.checked_mul(k)), ("scale", n.checked_mul(4))],
-            Self::NvFp4 => [
-                ("weight", n.checked_mul(k.div_ceil(2))),
-                ("scale", n.checked_mul(k.div_ceil(16))),
-            ],
+        let (codes, groups, rows) = (n.checked_mul(k.div_ceil(2)), n.checked_mul(k.div_ceil(16)), n.checked_mul(4));
+        let sizes: &[(&'static str, Option<u64>)] = match self {
+            Self::Int8 | Self::Fp8 => &[("weight", n.checked_mul(k)), ("scale", rows)],
+            Self::NvFp4 => &[("weight", codes), ("scale", nvfp4_scale_bytes(n, k)), ("scale_2", Some(4))],
+            Self::W4a8 => &[("weight", codes), ("group_scale", groups), ("scale", rows), ("codebook", Some(64))],
             _ => return None,
         };
-        let tail = (self == Self::NvFp4).then_some(("scale_2", Some(4)));
         let mut layout = QuantLayout {
-            parts: [QuantPart::default(); 3],
+            parts: [QuantPart::default(); 4],
             count: 0,
             bytes: 0,
         };
-        for (role, bytes) in sizes.into_iter().chain(tail) {
+        for &(role, bytes) in sizes {
             let offset = layout.bytes.checked_next_multiple_of(QUANT_PART_ALIGN)?;
             let bytes = bytes?;
             layout.parts[layout.count] = QuantPart {
@@ -419,13 +432,101 @@ impl WeightEncoding {
         match self {
             Self::F32 => numel.checked_mul(4),
             Self::Bf16 | Self::F16 => numel.checked_mul(2),
-            Self::Int8 | Self::Fp8 | Self::NvFp4 => self.quant_layout(shape).map(|l| l.bytes),
+            Self::Int8 | Self::Fp8 | Self::NvFp4 | Self::W4a8 => self.quant_layout(shape).map(|l| l.bytes),
             _ => {
                 let quant = self.ggml()?;
                 numel.div_ceil(quant.block_size()).checked_mul(quant.struct_bytes())
             }
         }
     }
+}
+
+/// Where cuBLASLt reads the scale of block `blk` (16 values) of `row`, of a matrix with `num_blocks` in a row: tiles of 128 rows and 4
+/// blocks. As `nvfp4_scales.cuh` has it for the kernels.
+pub fn nvfp4_scale_at(row: usize, blk: usize, num_blocks: usize) -> usize {
+    let tile = row / 128 * num_blocks.div_ceil(4) + blk / 4;
+    (tile * 32 + row % 32) * 16 + row % 128 / 32 * 4 + blk % 4
+}
+
+/// Bytes of the scales of `[n, k]` in that order: whole tiles.
+pub(crate) fn nvfp4_scale_bytes(n: u64, k: u64) -> Option<u64> {
+    n.checked_next_multiple_of(128)?.checked_mul(k.div_ceil(16).checked_next_multiple_of(4)?)
+}
+
+/// The scales of an NVFP4 weight `[n, k]` in cuBLASLt's order, from a file that has them row by row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nvfp4ScaleOrder {
+    rows: usize,
+    num_blocks: usize,
+}
+
+impl Nvfp4ScaleOrder {
+    pub(crate) fn new(n: usize, k: usize) -> Self {
+        Self { rows: n, num_blocks: k.div_ceil(16) }
+    }
+
+    /// Bytes in the file.
+    pub(crate) fn file_bytes(self) -> usize {
+        self.rows * self.num_blocks
+    }
+
+    /// Writes the bytes from `at` on. `read` gives those of the file from an offset on; it is asked for the rows of 128 at a time.
+    pub(crate) fn write<E>(self, at: usize, mut out: &mut [u8], mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>) -> Result<(), E> {
+        let (blocks, group) = (self.num_blocks, self.num_blocks.div_ceil(4) * 512);
+        let (mut rows, mut part) = (vec![0u8; 128 * blocks], Vec::new());
+        let mut at = at;
+        while !out.is_empty() {
+            let (nth, skip) = (at / group, at % group);
+            let have = (128 * blocks).min(self.file_bytes().saturating_sub(nth * 128 * blocks));
+            read(nth * 128 * blocks, &mut rows[..have])?;
+            let now = (group - skip).min(out.len());
+            let (to, rest) = std::mem::take(&mut out).split_at_mut(now);
+            if now == group {
+                self.order(&rows[..have], to);
+            } else {
+                part.resize(group, 0);
+                self.order(&rows[..have], &mut part);
+                to.copy_from_slice(&part[skip..skip + now]);
+            }
+            (at, out) = (at + now, rest);
+        }
+        Ok(())
+    }
+
+    /// Up to 128 rows of the file, as `nvfp4_scale_at` has them.
+    fn order(self, rows: &[u8], out: &mut [u8]) {
+        let blocks = self.num_blocks;
+        if rows.len() < 128 * blocks || !blocks.is_multiple_of(4) {
+            out.fill(0);
+            for (row, scales) in rows.chunks_exact(blocks).enumerate() {
+                for (blk, scale) in scales.iter().enumerate() {
+                    out[nvfp4_scale_at(row, blk, blocks)] = *scale;
+                }
+            }
+            return;
+        }
+        // Tile by tile, four scales at once: five times as fast as row by row. A streamed weight comes by in every step.
+        for (nth, tile) in out.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            for (row, line) in tile.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                for (quarter, four) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let at = (quarter * 32 + row) * blocks + nth * 4;
+                    four.copy_from_slice(&rows[at..at + 4]);
+                }
+            }
+        }
+    }
+}
+
+/// A file's scales, row by row, in cuBLASLt's order.
+pub fn nvfp4_scales_in_order(rows: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<(), String> {
+    let order = Nvfp4ScaleOrder::new(n, k);
+    if n == 0 || k == 0 || order.file_bytes() != rows.len() || nvfp4_scale_bytes(n as u64, k as u64) != Some(out.len() as u64) {
+        return Err(format!("{} scales into {} bytes for an NVFP4 weight of [{n}, {k}]", rows.len(), out.len()));
+    }
+    order.write(0, out, |at, to| {
+        to.copy_from_slice(&rows[at..at + to.len()]);
+        Ok(())
+    })
 }
 
 /// Alignment of every part, and of the total, in a quantized weight's device buffer.
@@ -447,7 +548,7 @@ pub struct QuantPart {
 /// Packed device layout of a quantized linear weight ([`WeightEncoding::quant_layout`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuantLayout {
-    parts: [QuantPart; 3],
+    parts: [QuantPart; 4],
     count: usize,
     /// Buffer length, a multiple of [`QUANT_PART_ALIGN`].
     pub bytes: u64,
@@ -647,6 +748,7 @@ pub enum WeightFidelity {
     Fp8,
     Int8,
     NvFp4,
+    W4a8,
     GgmlQ8_0,
     GgmlQ4_0,
     GgmlQ4_1,
@@ -665,6 +767,7 @@ impl WeightFidelity {
             Self::Fp8 => WeightFidelityMask::FP8,
             Self::Int8 => WeightFidelityMask::INT8,
             Self::NvFp4 => WeightFidelityMask::NVFP4,
+            Self::W4a8 => WeightFidelityMask::W4A8,
             Self::GgmlQ8_0 => WeightFidelityMask::GGML_Q8_0,
             Self::GgmlQ4_0 => WeightFidelityMask::GGML_Q4_0,
             Self::GgmlQ4_1 => WeightFidelityMask::GGML_Q4_1,
@@ -694,7 +797,8 @@ impl WeightFidelityMask {
     pub const GGML_Q6K: Self = Self(1 << 9);
     pub const GGML_Q4_0: Self = Self(1 << 10);
     pub const GGML_Q4_1: Self = Self(1 << 11);
-    pub const ANY: Self = Self(0x0FFF);
+    pub const W4A8: Self = Self(1 << 12);
+    pub const ANY: Self = Self(0x1FFF);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -979,13 +1083,13 @@ impl PrecisionReq {
             WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
                 OperandQuantMask::FULL
             }
-            WeightEncoding::Int8 => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
+            WeightEncoding::Int8 | WeightEncoding::W4a8 => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
             WeightEncoding::Fp8 => OperandQuantMask::FULL.union(OperandQuantMask::FP8),
             WeightEncoding::NvFp4 => OperandQuantMask::FULL.union(OperandQuantMask::NVFP4),
             _ => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
         };
         let allowed_accumulation = match encoding {
-            WeightEncoding::Int8 => AccumulationMask::F32_OR_I32,
+            WeightEncoding::Int8 | WeightEncoding::W4a8 => AccumulationMask::F32_OR_I32,
             ggml if ggml.is_ggml() => AccumulationMask::F32_OR_I32,
             _ => AccumulationMask::F32,
         };
@@ -1428,6 +1532,8 @@ pub enum OpTag {
     Slice,
     SliceAt,
     WriteSlice,
+    ToRam,
+    FromRam,
     Concat,
     Pad,
     UpsampleNearest2x,
@@ -1500,6 +1606,8 @@ impl OpTag {
         Self::Slice,
         Self::SliceAt,
         Self::WriteSlice,
+        Self::ToRam,
+        Self::FromRam,
         Self::Concat,
         Self::Pad,
         Self::UpsampleNearest2x,
@@ -1572,6 +1680,8 @@ impl OpTag {
             Self::Slice => "slice",
             Self::SliceAt => "slice_at",
             Self::WriteSlice => "write_slice",
+            Self::ToRam => "to_ram",
+            Self::FromRam => "from_ram",
             Self::Concat => "concat",
             Self::Pad => "pad",
             Self::UpsampleNearest2x => "upsample_nearest_2x",
@@ -1843,6 +1953,16 @@ pub enum OpKind {
     /// Contiguous slice along `axis` starting at a runtime-bound `i64` scalar `inputs[1]` (`A5`).
     SliceAt {
         axis: usize,
+        len: usize,
+    },
+    /// Copies a value of the step to page-locked RAM. Its output is that copy: it lies there and nowhere else, neither on the
+    /// card nor in a file, and only [`Self::FromRam`] reads it.
+    ToRam,
+    /// The rows `start..start + len` along `axis` of what [`Self::ToRam`] left in RAM. In front of the axis all lengths are 1, so
+    /// they're one piece.
+    FromRam {
+        axis: usize,
+        start: usize,
         len: usize,
     },
     /// Update a sub-region of `inputs[0]` (`base`) with `inputs[1]` (`update`) at `(axis, start)`
@@ -2207,6 +2327,8 @@ impl OpKind {
             Self::Slice { .. } => OpTag::Slice,
             Self::SliceAt { .. } => OpTag::SliceAt,
             Self::WriteSlice { .. } => OpTag::WriteSlice,
+            Self::ToRam => OpTag::ToRam,
+            Self::FromRam { .. } => OpTag::FromRam,
             Self::Concat { .. } => OpTag::Concat,
             Self::Pad { .. } => OpTag::Pad,
             Self::UpsampleNearest2x => OpTag::UpsampleNearest2x,
@@ -2304,6 +2426,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2338,6 +2462,20 @@ impl OpKind {
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
+    }
+
+    /// The matrix that a [`WeightEncoding::W4a8`] step unpacks before it multiplies, and its bytes as `Int8`. They are the
+    /// end of the step's workspace.
+    pub fn unpacks(&self) -> Option<(&WeightRef, [usize; 2], u64)> {
+        let (Self::Linear { weight, in_features, out_features, .. }
+        | Self::SwiGluLinear { weight, in_features, out_features, .. }
+        | Self::ModulateLinear { weight, in_features, out_features, .. }) = self
+        else {
+            return None;
+        };
+        let shape = [weight.rows_in_all(*out_features), *in_features];
+        (weight.encoding == WeightEncoding::W4a8).then_some(())?;
+        Some((weight, shape, WeightEncoding::Int8.device_bytes(&shape)?))
     }
 
     /// All weight tensors referenced by this op.
@@ -2475,6 +2613,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2564,6 +2704,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -3163,6 +3305,12 @@ impl CanonicalHasher {
                 }
             }
             OpKind::Slice { axis, start, len } => {
+                self.write_usize(*axis);
+                self.write_usize(*start);
+                self.write_usize(*len);
+            }
+            OpKind::ToRam => {}
+            OpKind::FromRam { axis, start, len } => {
                 self.write_usize(*axis);
                 self.write_usize(*start);
                 self.write_usize(*len);
@@ -3772,9 +3920,15 @@ impl OpGraph {
         Ok(cloned)
     }
 
+    /// Whether `val` is what [`OpKind::ToRam`] left in RAM.
+    pub fn in_ram(&self, val: ValId) -> bool {
+        let maker = self.values.get(val.index()).and_then(|value| value.producer).and_then(|maker| self.nodes.get(maker.index()));
+        maker.is_some_and(|maker| matches!(maker.op, OpKind::ToRam))
+    }
+
     /// Whether a plan for `target` gives `val` no room.
     pub fn has_no_room(&self, val: ValId, target: ExecTarget) -> bool {
-        self.in_place.contains(&val) || (target != ExecTarget::CpuRef && self.unwritten.contains(&val))
+        self.in_place.contains(&val) || self.in_ram(val) || (target != ExecTarget::CpuRef && self.unwritten.contains(&val))
     }
 
     /// This graph with `inputs` read and written in place.

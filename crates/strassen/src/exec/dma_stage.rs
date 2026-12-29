@@ -66,6 +66,10 @@ pub(crate) struct DmaUploadOutcome {
     pub(crate) stage_bytes: u64,
 }
 
+/// Writes the bytes from an offset on.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) type Maker = dyn Fn(usize, &mut [u8]) -> Result<(), ExecError> + Send + Sync;
+
 /// Where queued bytes come from.
 #[derive(Clone)]
 #[cfg(any(feature = "cuda", test))]
@@ -73,7 +77,7 @@ pub(crate) enum UploadSource {
     File(Arc<File>, u64),
     Bytes(Arc<dyn AsRef<[u8]> + Send + Sync>, usize),
     /// Made by the reader, right in pinned memory: writes the bytes from the given offset on.
-    Made(Arc<dyn Fn(usize, &mut [u8]) + Send + Sync>, usize),
+    Made(Arc<Maker>, usize),
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -106,10 +110,7 @@ impl UploadSource {
                 buf.copy_from_slice(part);
                 Ok(())
             }
-            Self::Made(make, at) => {
-                make(*at, buf);
-                Ok(())
-            }
+            Self::Made(make, at) => make(*at, buf),
         }
     }
 }

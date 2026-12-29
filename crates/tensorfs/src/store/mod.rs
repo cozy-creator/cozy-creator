@@ -219,6 +219,10 @@ pub(crate) struct ActiveOps {
 pub(crate) struct Models {
     /// How they share a disk that isn't there for them (`share_disk`).
     sharing: OnceLock<Sharing>,
+    /// The most they may take in all there (`set_budget`); 0: no limit.
+    budget: AtomicU64,
+    /// The disk's free bytes as last measured, and with them what the models take: together they stay the same as models come and go.
+    measured: Mutex<Option<(u64, u64)>>,
     /// One at a time asks for its room and takes it, so two never count the same free bytes.
     door: Mutex<()>,
 }
@@ -557,9 +561,57 @@ impl Store {
         let _ = self.models.sharing.set(Sharing { leaves, old, stays });
     }
 
-    /// What a model fetched here leaves free (`share_disk`); 0: no more than any write.
+    /// This store's models may take `most` in all of a disk they share; none: no limit. It moves how much they leave free (`models_leave`),
+    /// so what refuses one, and what makes way for it, is the same.
+    pub fn set_budget(&self, most: Option<u64>) {
+        self.models.budget.store(most.map_or(0, |most| most.max(1)), Ordering::Release);
+    }
+
+    /// `set_budget`'s.
+    pub fn budget(&self) -> Option<u64> {
+        Some(self.models.budget.load(Ordering::Acquire)).filter(|most| *most > 0)
+    }
+
+    /// What a model fetched here leaves free (`share_disk`), and more where its `budget` allows less; 0: no more than any write.
     pub fn models_leave(&self) -> u64 {
-        self.models.sharing.get().map_or(0, |sharing| sharing.leaves)
+        self.models.sharing.get().map_or(0, |sharing| sharing.leaves.max(self.past_budget()))
+    }
+
+    /// What's free once this store's models have taken all of their budget. 0: they have none.
+    fn past_budget(&self) -> u64 {
+        const MOVED: u64 = 1 << 30;
+        let Some(budget) = self.budget() else { return 0 };
+        let free = || retention::room_on(&self.root).map(|(free, _)| free);
+        let Ok(mut now) = free() else { return 0 };
+        // What a model takes the disk has no longer free: together they move only by what others write. So it's measured again only once
+        // the disk has moved, not for each object that comes.
+        let mut measured = self.models.measured.lock().unwrap_or_else(PoisonError::into_inner);
+        let together = match *measured {
+            Some((then, together)) if then.abs_diff(now) < MOVED => together,
+            _ => {
+                // A file that takes its room while the others are counted would count twice: counted again, unless the disk never rests.
+                let mut takes = self.takes_now();
+                for _ in 0..3 {
+                    let Ok(after) = free() else { return 0 };
+                    if after.abs_diff(now) < 1 << 20 {
+                        break;
+                    }
+                    (now, takes) = (after, self.takes_now());
+                }
+                let together = now.saturating_add(takes);
+                *measured = Some((now, together));
+                together
+            }
+        };
+        together.saturating_sub(budget)
+    }
+
+    /// The disk this store's objects, downloads under way and derived pages take.
+    fn takes_now(&self) -> u64 {
+        let on_disk = |path: &PathBuf| fs::symlink_metadata(path).map_or(0, |metadata| durable::allocated(&metadata));
+        let under = |path: PathBuf| retention::list(&path).unwrap_or_default();
+        let blobs = under(self.root.join("blobs")).into_iter().flat_map(under).flat_map(under);
+        blobs.chain(under(self.root.join("tmp"))).map(|path| on_disk(&path)).sum::<u64>() + crate::derived::usage_on(&self.root)
     }
 
     /// Whether what's called `names` (`org/name@release lane`; none: a run's files), last used at `used`, goes by itself for a model to come.
@@ -573,7 +625,9 @@ impl Store {
         match room_for {
             gc::For::Person => true,
             gc::For::Model => {
-                let old = !names.is_empty() && used.elapsed().is_ok_and(|unused| unused >= sharing.old);
+                // Within a budget the longest unused goes, however lately that was.
+                let old = self.budget().is_some() || used.elapsed().is_ok_and(|unused| unused >= sharing.old);
+                let old = old && !names.is_empty();
                 (guess || old) && !names.iter().any(|name| (sharing.stays)(name.split('@').next().unwrap_or_default()))
             }
             gc::For::Files => names.is_empty(),
@@ -765,16 +819,16 @@ impl Store {
     /// kill included ([`Partial`]). A second concurrent in-process request for the same digest
     /// falls back to an isolated temp file that leaves nothing behind on drop.
     pub fn partial(&self, object: &ObjectRef) -> Result<Partial> {
-        self.partial_leaving(object, None)
+        self.partial_for(object, false)
     }
 
     /// `partial` for an object of a model, which leaves free what this store's models do (`models_leave`).
     pub fn partial_of_model(&self, object: &ObjectRef) -> Result<Partial> {
-        self.partial_leaving(object, Some(self.models_leave()))
+        self.partial_for(object, true)
     }
 
-    /// `leaves`: it's a model's, and leaves that much free.
-    fn partial_leaving(&self, object: &ObjectRef, leaves: Option<u64>) -> Result<Partial> {
+    /// `model`: it's a model's, and leaves free what those do.
+    fn partial_for(&self, object: &ObjectRef, model: bool) -> Result<Partial> {
         self.path(object)?;
         let claimed = {
             let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
@@ -825,8 +879,8 @@ impl Store {
         };
         let incoming = object.length - held.iter().map(|(a, b)| b - a).sum::<u64>();
         // Asked and taken in one step. What a cut download took is its own still.
-        let (model, leaves) = (leaves.is_some(), leaves.unwrap_or(0));
-        let door = (leaves > 0).then(|| self.models.door.lock().unwrap_or_else(PoisonError::into_inner));
+        let door = (model && self.models.sharing.get().is_some()).then(|| self.models.door.lock().unwrap_or_else(PoisonError::into_inner));
+        let leaves = if model { self.models_leave() } else { 0 };
         let has = file.metadata().map_or(0, |metadata| durable::allocated(&metadata));
         let taken = self.leaves(object.length.saturating_sub(has).min(incoming), leaves)
             .and_then(|()| self.take_room(&file, &temp, object.length, incoming, model))

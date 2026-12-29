@@ -107,6 +107,8 @@ struct RunArgs {
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
     /// Skip automatic prompt enhancement and send the prompt verbatim.
+    ///
+    /// MiniMax-H3-Image and P-H3-Image want a full description that also names what is to stay. Without one, a person can vanish from an edit.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
 }
@@ -294,7 +296,7 @@ async fn retry(ctx: &Context, run: &str) -> Result<ExitCode, Error> {
             }
             api::calcifer::project::Retried::Run(submitted) => {
                 let run = follow(ctx, submitted.run).await?;
-                paste(ctx, &run);
+                say_saved(ctx, &run);
                 return Ok(exit_code(&run));
             }
         }
@@ -478,7 +480,7 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
             if let Some(dir) = &args.output {
                 downloaded(ctx, &run, dir).await?;
             }
-            paste(ctx, &run);
+            say_saved(ctx, &run);
             Ok(exit_code(&run))
         }
     }
@@ -494,21 +496,27 @@ pub(crate) async fn downloaded(ctx: &Context, run: &Run, dir: &Path) -> Result<(
     Ok(())
 }
 
-/// One line per file a run left in its project, to paste into a box: `image: 65b436d4f9a3`.
-pub(crate) fn paste(ctx: &Context, run: &Run) {
-    if ctx.json || run.project.is_none() {
-        return;
+/// One line per file a run left in its project: where it is from here, `Saved: files/65b436….webp`.
+pub(crate) fn say_saved(ctx: &Context, run: &Run) {
+    let Some(project) = run.project.as_ref().filter(|_| !ctx.json) else { return };
+    let landed: Vec<_> = follow::for_people(run).into_iter().filter(|output| output.url.is_some() && output.sha256.is_some()).collect();
+    let here = std::env::current_dir().unwrap_or_default();
+    for file in landed.iter().filter_map(|output| output.file.as_ref()) {
+        match from_here(&here, file) {
+            Some(path) => println!("Saved: {}", path.display()),
+            None => println!("Saved in project {project}: {file}"),
+        }
     }
-    for output in follow::for_people(run) {
-        let Some(sha256) = output.url.as_ref().and(output.sha256.as_ref()) else { continue };
-        let field = match output.media_type.split('/').next() {
-            Some(kind @ ("image" | "video" | "audio")) => kind,
-            _ => output.name.as_str(),
-        };
-        let hex = sha256.to_string();
-        let hex = hex.trim_start_matches("sha256:");
-        println!("{field}: {}", &hex[..hex.len().min(12)]);
+    if landed.iter().any(|output| output.file.is_none()) {
+        println!("Saved in this project: see it with `cozy open`");
     }
+}
+
+/// `file`, a path in a project's folder, from `here`, that folder or one below it. None: it isn't there.
+fn from_here(here: &Path, file: &str) -> Option<PathBuf> {
+    let file: PathBuf = file.split('/').collect();
+    let up = here.ancestors().position(|folder| folder.join(&file).is_file())?;
+    Some(std::iter::repeat_n(PathBuf::from(".."), up).collect::<PathBuf>().join(file))
 }
 
 /// The package (a `cozy.package/1` folder or `.wasm` module) and function `raw` names when it is local code here (`./dir[/fn]`, `./pkg.wasm[/fn]`): it goes
@@ -865,7 +873,7 @@ async fn term_paths(paths: &mut Paths<'_, '_>, term: &str, cwd: &Path) -> Result
 fn read_input(ctx: &Context, file: &Path, cwd: &Path) -> Result<(Map<String, Value>, PathBuf), Error> {
     let path = api::target::spelled(&file.to_string_lossy(), cwd, &ctx.user_home);
     let what = format!("--input {}", file.display());
-    let text = std::fs::read_to_string(&path).map_err(|e| {
+    let text = std::fs::File::open(&path).and_then(|mut file| crate::util::read_text(&mut file)).map_err(|e| {
         Error::new(Kind::NotFound, "input_unreadable", format!("Cannot read {what}: {e}"))
     })?;
     let yaml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
@@ -1017,6 +1025,18 @@ fn print_functions(ctx: &Context, target: &Target) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn a_saved_file_is_named_from_where_the_person_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let below = dir.path().join("notes").join("old");
+        std::fs::create_dir_all(&below).unwrap();
+        std::fs::create_dir_all(dir.path().join("files")).unwrap();
+        assert_eq!(from_here(dir.path(), "files/a.webp"), None);
+        std::fs::write(dir.path().join("files").join("a.webp"), "a picture").unwrap();
+        assert_eq!(from_here(dir.path(), "files/a.webp"), Some(Path::new("files").join("a.webp")));
+        assert_eq!(from_here(&below, "files/a.webp"), Some(Path::new("..").join("..").join("files").join("a.webp")));
+    }
 
     /// cl-1585: a file of an encrypted project goes into no plain project's run, whichever way it's named; into one of its own it does.
     #[tokio::test]

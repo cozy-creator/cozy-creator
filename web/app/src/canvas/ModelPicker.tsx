@@ -338,7 +338,7 @@ export function withTriggers(store: ReturnType<typeof useCanvasStore>, name: str
 /** LoRA `model` put on box `name` at once, by `put`; its first trigger goes after the box's prompt once its card is read, in the same step (cl-968, cl-1287). */
 export function addLora(store: ReturnType<typeof useCanvasStore>, name: string, model: string, put: (edit: string) => void) {
   const id = store.idOf(name)
-  const edit = store.newStep(`Added a LoRA to ${name}`, [name])
+  const edit = store.newStep(`Added a LoRA to ${name}`, [name], undefined, store.nodeScopeFor(name), id)
   put(edit)
   void store.modelDetail(model).then((detail) => {
     const now = id ? store.nameOfId(id) : name
@@ -399,6 +399,7 @@ function Slot({ name, slot, incompatibleModels, showNsfw, legacy }: { name: stri
     : asks && isPending ? { text: "Loading choices…" }
     : asks && error ? { text: tab === "models" ? "Couldn't load models." : "Couldn't load LoRAs.", warn: true }
     : slot.family && !kind ? { text: "Model compatibility is not available yet." }
+    : data?.kept ? { text: "The Hub isn't answering. These are the ones this computer has seen." }
     : null
   const empty = status ? null
     : tab === "models" ? (slot.default || selected || malformed || others.length ? null : slot.family ? "No compatible models found." : "No other models fit this slot.")

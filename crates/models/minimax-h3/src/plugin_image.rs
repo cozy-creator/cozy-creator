@@ -25,7 +25,8 @@ use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_sta
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
-use strassen_model::geometry::{catalog_edit_frame, validated_edit_frame};
+use strassen_model::geometry::{EXTENSION_TRIES, catalog_edit_frame, validated_edit_frame};
+use strassen_model::step_checkpoint::resumed_try;
 use strassen_model::{
     BoundaryWirePolicy, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     TextEncodeRequest, TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
@@ -48,14 +49,14 @@ use crate::plugin_image_shared::{
     H3ImageSampleOutcome, H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
     apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_prepare_hints,
     decode_and_finish_h3_image, encode_qwen3_vl_prompt, finish_h3_image_paused,
-    h3_image_package_with_vae_slots, invalid_op, log_white_margin_prune, mount_h3_image_dit_trunk,
+    h3_image_package_with_vae_slots, invalid_op, log_cut_white_margins, mount_h3_image_dit_trunk,
     open_staged_references, push_text_tag_segments, resolve_adaln_source,
     resolve_image_attn_and_seed, sample_h3_image_dit, unpack_h3_image_resume_checkpoint,
     unpatchify_h3_target_rows, validate_even_latent_grid,
 };
-use crate::ref2va::DeterministicNormalRng;
+use crate::ref2va::{DeterministicNormalRng, cuts_white_margins};
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
-use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
+use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig, PICTURE_TOKENS_AT_ONCE};
 use crate::{MinimaxH3Modulation, patchify_video_latents};
 
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
@@ -179,14 +180,9 @@ pub fn estimate_h3_image_vae_decode_bytes(
     target_width: u32,
     target_height: u32,
 ) -> u64 {
-    let ratio = (dec_cfg.patch_size_s as u64).max(1);
-    let tile_px = (dec_cfg.tile_size.max(dec_cfg.patch_size_s.max(1)) as u64)
-        .min(u64::from(target_width.max(target_height).max(1)));
-    let tile_lat = tile_px.div_ceil(ratio).max(1);
-    let tokens_per_tile = tile_lat * tile_lat + dec_cfg.num_register_tokens as u64;
     let hidden = (dec_cfg.num_attention_heads as u64) * (dec_cfg.attention_head_dim as u64);
     let ffn = hidden * (dec_cfg.ffn_mult.max(1) as u64);
-    let vit_act = (dec_cfg.tile_batch_size.max(1) as u64) * tokens_per_tile * (hidden * 6 + ffn * 2) * 2;
+    let vit_act = (PICTURE_TOKENS_AT_ONCE as u64) * (hidden * 6 + ffn * 2) * 2;
     let output_bytes = u64::from(target_width) * u64::from(target_height) * (dec_cfg.out_channels.max(3) as u64) * 8;
     vit_act.saturating_add(output_bytes).saturating_add(64 * 1024 * 1024).saturating_mul(2)
 }
@@ -278,7 +274,17 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         norm.references.clear();
         Ok(ResolvedH3ImageLayout { req: norm, references: staged.resolved })
     })?;
+    let (mut attempt, mut resume) = resumed_try(req)?;
+    loop {
+        if let Some(image) = paint(req, &layout, attempt, resume.take()).await? {
+            return Ok(image);
+        }
+        attempt += 1;
+    }
+}
 
+/// The picture, or `None` if it's to be made once more, as an extension's added sides weren't painted (cr-637). Each try has a seed of its own.
+async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u64, resume: Option<Vec<u8>>) -> AuthorResult<Option<Image>> {
     let meta = req
         .host_resource::<H3ImageSessionMeta>(H3_IMAGE_META_RESOURCE_KEY)
         .ok_or_else(|| invalid_op("minimax_h3_image::generate", "missing mounted H3ImageSessionMeta"))?;
@@ -287,7 +293,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let vae_grid = ratio * 2;
     let norm = &layout.req;
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
+        req, meta.dit_lane, norm.seed.wrapping_add(attempt), MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
 
     let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
@@ -295,7 +301,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
-    let white_margin_cfg = WhiteMarginPruneConfig::for_profile(profile);
+    let cut_margins = cuts_white_margins(profile);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
     // H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
@@ -315,7 +321,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         edit_source: raw_edit_source,
         outpaint_paste: prepared_outpaint_paste,
         sample_input,
-    } = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+    } = if let Some(resume_bytes) = resume {
         let can_inherit_canvas = vae_grid == H3_IMAGE_GRID
             && !layout.references.is_empty()
             && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
@@ -468,7 +474,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
-        let need_rgb_guides = prune_cfg.is_some() || white_margin_cfg.is_some();
+        let need_rgb_guides = prune_cfg.is_some() || cut_margins;
         let ref_rgb_guides = build_rgb8_spatial_guides(
             need_rgb_guides,
             &ref_vae_resized,
@@ -488,12 +494,12 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             target_lat_w,
             H3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            white_margin_cfg.as_ref(),
+            cut_margins,
             need_rgb_guides.then_some(ref_rgb_guides.as_slice()),
             norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_pruning", e))?;
-        log_white_margin_prune(&packed_latents.white_margin_pruned);
+        packed_latents.margins_cut.iter().for_each(|(ref_idx, kept)| log_cut_white_margins(*ref_idx, kept));
         log_spatial_prune_stats(
             "minimax-h3-image", prune_cfg.is_some(), &packed_latents.spatial_stats, !ref_rgb_guides.is_empty(),
         );
@@ -625,6 +631,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
             req,
             H3ImageCheckpointKind::MinimaxH3Image,
+            attempt,
             paused,
             H3ImageResumeMeta {
                 first_step: 0,
@@ -666,6 +673,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             output_tap_name: TAP_H3_IMAGE_OUTPUT,
             output_format: norm.output_format,
             outpaint_paste,
+            last_try: attempt + 1 >= EXTENSION_TRIES,
             snapback: InPlaceEditSnapback {
                 has_edit_target: norm.has_edit_target,
                 upscale: false,
@@ -785,15 +793,15 @@ fn h3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
         ) {
             Ok(ResolvedH3ImageVae { encoder, decoder_checkpoint, decoder_component }) => {
                 WarmSessionKeySpec::new()
-                    .with_primary_sha(primary_ck.id().sha256.clone())
-                    .with_vae_tag(decoder_checkpoint.id().sha256.clone())
-                    .with_flag("vae_encoder", encoder.as_ref().map_or("none", |(ck, _)| ck.id().sha256.as_str()))
+                    .with_primary_sha(primary_ck.base_sha256())
+                    .with_vae_tag(decoder_checkpoint.base_sha256())
+                    .with_flag("vae_encoder", encoder.as_ref().map_or("none", |(ck, _)| ck.base_sha256()))
                     .with_flag("vae_encoder_comp", encoder.as_ref().map_or("none", |(_, n)| n.as_str()))
                     .with_flag("vae_decoder_comp", decoder_component)
             }
             Err(_) => WarmSessionKeySpec::new()
-                .with_primary_sha(primary_ck.id().sha256.clone())
-                .with_vae_tag(primary_ck.id().sha256.clone())
+                .with_primary_sha(primary_ck.base_sha256())
+                .with_vae_tag(primary_ck.base_sha256())
                 .with_flag("vae_decoder_comp", "missing"),
         }
     })

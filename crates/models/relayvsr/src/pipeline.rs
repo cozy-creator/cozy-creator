@@ -10,6 +10,7 @@ use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::aspect::{ResolutionTier, fit_video_canvas};
 use strassen_media::image::RgbImage;
+use strassen_model::media_err;
 
 use crate::config::{FRAME_STRIDE, RelayVsrConfig, WAN_LQ_UNSHUFFLE_FACTOR};
 use crate::flash_vsr::{
@@ -215,8 +216,7 @@ where
         .for_each(|(y, dst_row)| {
             fill_row(y, &mut dst_row[left * 3..(left + fit_w) * 3]);
         });
-    RgbImage::new(canvas.0, canvas.1, rgb)
-        .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
+    RgbImage::new(canvas.0, canvas.1, rgb).map_err(media_err)
 }
 
 /// Edge-replicate pad an [`RgbImage`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into a
@@ -342,7 +342,7 @@ pub async fn finish_frame_to_rgb8<'r>(
             let fitted_f32 = strassen_media::resize::resize_area_chw_f32(
                 &crop_f32, 3, crop_h, crop_w, fit_h, fit_w,
             )
-            .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
+            .map_err(media_err)?;
 
             let plane = fit_h * fit_w;
             let r_plane = &fitted_f32[0..plane];
@@ -366,7 +366,7 @@ pub async fn finish_frame_to_rgb8<'r>(
     }
 }
 
-/// One streaming decode window `[start_idx ..= end_idx]` scheduled across a video.
+/// One streaming decode window `[start_idx ..= end_idx]` of the frames that [`Source`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamWindow {
     pub(crate) start_idx: usize,
@@ -390,28 +390,57 @@ impl StreamWindow {
     }
 }
 
-/// Schedule streaming overlap-by-1 windows (`stride = window_size - 1`) across `num_frames`.
-pub(crate) fn plan_stream_windows(num_frames: usize, window_size: usize) -> Vec<StreamWindow> {
-    if num_frames == 0 {
-        return Vec::new();
+/// The video's frames, read as the windows get to them: no more than one window of them is ever there.
+pub(crate) struct Source<N> {
+    /// The next frame, or `None` after the last.
+    read: N,
+    /// Those of the current window. Its last one is the first of the next.
+    pub(crate) frames: Vec<RgbImage>,
+    window_size: usize,
+    begun: bool,
+}
+
+impl<N: FnMut() -> AuthorResult<Option<RgbImage>>> Source<N> {
+    pub(crate) fn new(read: N, window_size: usize) -> Self {
+        Self { read, frames: Vec::with_capacity(window_size), window_size, begun: false }
     }
-    let stride = window_size - 1;
-    let mut windows = Vec::with_capacity(num_frames.saturating_sub(1).div_ceil(stride).max(1));
-    let mut start_idx = 0usize;
-    loop {
-        let end_idx = (start_idx + stride).min(num_frames - 1);
-        windows.push(StreamWindow {
-            start_idx,
-            end_idx,
-            is_first: start_idx == 0,
-            is_full: end_idx - start_idx == stride,
-        });
-        if end_idx + 1 >= num_frames {
-            break;
+
+    /// The next frame joins the window. All have the first one's size.
+    pub(crate) fn read(&mut self) -> AuthorResult<bool> {
+        let Some(frame) = (self.read)()? else { return Ok(false) };
+        let (w, h) = self.frames.first().map_or((frame.width, frame.height), |first| (first.width, first.height));
+        if (frame.width, frame.height) != (w, h) || frame.data.len() != w * h * 3 {
+            return Err(AuthorError::InvalidShape {
+                op: "upscale_rgb_frames_streaming".into(),
+                detail: format!(
+                    "a frame of ({}, {}) / len {} doesn't match the first one's ({w}, {h})",
+                    frame.width,
+                    frame.height,
+                    frame.data.len()
+                ),
+            });
         }
-        start_idx = end_idx;
+        self.frames.push(frame);
+        Ok(true)
     }
-    windows
+
+    /// The next window (`stride = window_size - 1`), or `None` once every frame had its turn.
+    pub(crate) fn next_window(&mut self) -> AuthorResult<Option<StreamWindow>> {
+        let is_first = !std::mem::replace(&mut self.begun, true);
+        if !is_first {
+            self.frames.drain(..self.frames.len() - 1);
+        }
+        while self.frames.len() < self.window_size && self.read()? {}
+        if self.frames.is_empty() || !is_first && self.frames.len() == 1 {
+            return Ok(None);
+        }
+        Ok(Some(StreamWindow {
+            start_idx: 0,
+            end_idx: self.frames.len() - 1,
+            is_first,
+            is_full: self.frames.len() == self.window_size,
+        }))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -508,39 +537,28 @@ where
 }
 
 /// Streaming end-to-end RelayVSR video super-resolution (`WanVSR` -> `FlashVSR`), invoking
-/// `on_frame` inline for each finished `canvas`-sized [`RgbImage`] as soon as it is decoded.
-pub async fn upscale_rgb_frames_streaming<F>(
+/// `on_frame` inline for each finished `canvas`-sized [`RgbImage`] as soon as it is decoded. `next_frame` gives the source's
+/// frames in order and `None` after the last; `expected_frames`, how many there should be, is only for the progress.
+pub async fn upscale_rgb_frames_streaming<N, F>(
     req: &mut Request<'_>,
     cfg: &RelayVsrConfig,
-    frames: &[RgbImage],
+    next_frame: N,
+    expected_frames: usize,
     options: &UpscaleOptions,
     dtype: DType,
     mut on_frame: F,
 ) -> AuthorResult<(usize, Vec<String>)>
 where
+    N: FnMut() -> AuthorResult<Option<RgbImage>>,
     F: FnMut(RgbImage) -> AuthorResult<()>,
 {
     cfg.validate().map_err(AuthorError::Strassen)?;
     options.validate().map_err(AuthorError::Strassen)?;
-    if frames.is_empty() {
+    let mut source = Source::new(next_frame, options.window_size);
+    if !source.read()? {
         return Ok((0, Vec::new()));
     }
-    let src_w = frames[0].width;
-    let src_h = frames[0].height;
-    let expected_rgb = src_w * src_h * 3;
-    for (idx, f) in frames.iter().enumerate() {
-        if f.width != src_w || f.height != src_h || f.data.len() != expected_rgb {
-            return Err(AuthorError::InvalidShape {
-                op: "upscale_rgb_frames_streaming".into(),
-                detail: format!(
-                    "frame {idx} size ({}, {}) / len {} mismatches first frame ({src_w}, {src_h})",
-                    f.width,
-                    f.height,
-                    f.data.len()
-                ),
-            });
-        }
-    }
+    let (src_w, src_h) = (source.frames[0].width, source.frames[0].height);
 
     let (fitted, canvas) = fit_video_canvas(
         src_w,
@@ -548,11 +566,12 @@ where
         options.resolution,
         options.aspect_ratio,
     )
-    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
+    .map_err(media_err)?;
     if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {
-        for f in frames {
+        while let Some(frame) = source.frames.pop() {
             req.check_cancelled()?;
-            on_frame(f.clone())?;
+            on_frame(frame)?;
+            source.read()?;
         }
         return Ok((
             0,
@@ -594,7 +613,7 @@ where
     );
 
     let static_state = wan_precompute_static_prompt(req, &cfg.wan, 1, dtype).await?;
-    let mut ring = WanKvRing::new(cfg.wan.ring_keyframes, storage_mode)?;
+    let mut ring = WanKvRing::new(req, &cfg.wan, storage_mode)?;
     let mut flash_rope_cache = FlashRopeCache::new();
     let mut rng = DeterministicNoiseRng::new(options.seed);
     let mut keyframes_generated = 0usize;
@@ -603,7 +622,7 @@ where
         req,
         cfg,
         &static_state,
-        &frames[0],
+        &source.frames[0],
         dtype,
         &mut ring,
         &mut flash_rope_cache,
@@ -612,16 +631,16 @@ where
     .await?;
     keyframes_generated += 1;
 
-    let windows = plan_stream_windows(frames.len(), options.window_size);
-    let total_windows = windows.len();
-    for (window_idx, window) in windows.into_iter().enumerate() {
+    let total_windows = expected_frames.saturating_sub(1).div_ceil(options.window_size - 1).max(1);
+    let mut window_idx = 0usize;
+    while let Some(window) = source.next_window()? {
         req.check_cancelled()?;
         let end_cond = if window.needs_end_keyframe() {
             let cond = make_keyframe_condition(
                 req,
                 cfg,
                 &static_state,
-                &frames[window.end_idx],
+                &source.frames[window.end_idx],
                 dtype,
                 &mut ring,
                 &mut flash_rope_cache,
@@ -637,7 +656,7 @@ where
         decode_window(
             req,
             cfg,
-            frames,
+            &source.frames,
             window,
             &start_cond,
             &end_cond,
@@ -651,9 +670,13 @@ where
         .await?;
 
         if window.is_full {
-            let _ = req.maybe_yield(window_idx, total_windows)?;
+            let _ = req.maybe_yield(window_idx, total_windows.max(window_idx + 1))?;
         }
         start_cond = end_cond;
+        window_idx += 1;
+    }
+    if let Some(cache) = &ring.in_ram {
+        tracing::info!(in_ram = cache.stats()?.host_layers, on_card = ring.on_card.len(), of = cache.num_layers(), "the earlier key frames' layers");
     }
 
     Ok((keyframes_generated, Vec::new()))
@@ -668,8 +691,9 @@ pub async fn upscale_rgb_frames(
     dtype: DType,
 ) -> AuthorResult<UpscaleResult> {
     let mut finished = Vec::with_capacity(frames.len());
+    let mut rest = frames.iter().cloned();
     let (keyframes_generated, warnings) =
-        upscale_rgb_frames_streaming(req, cfg, frames, options, dtype, |rgb| {
+        upscale_rgb_frames_streaming(req, cfg, || Ok(rest.next()), frames.len(), options, dtype, |rgb| {
             finished.push(rgb);
             Ok(())
         })

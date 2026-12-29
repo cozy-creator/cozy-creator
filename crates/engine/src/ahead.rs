@@ -318,6 +318,16 @@ pub(crate) fn guess(id: &str) -> bool {
     id.starts_with(PREPARE)
 }
 
+/// The code and words of a guess that stops where it would download a model.
+pub(crate) const COMES_WITH_RENDER: &str = "comes_with_render";
+pub(crate) const COMES_WITH_RENDER_SAID: &str = "Its models download with its render.";
+
+/// Whether `caller` may only read models that are here: a guess on a person's own computer, whose disk fills only with what that person
+/// asked for (cl-1762); and where they're asked first, what is made ready for a render too, as its yes comes with the render.
+pub(crate) fn only_held(store: &crate::storage::Store, caller: &str) -> bool {
+    guess(caller) && store.models_leave() > 0 || hidden(caller) && crate::reclaim::asks_first(store)
+}
+
 /// A list put, answered at once (cl-1123: 44082666492's took 1.27 s, most of an edit's way to its first byte): what it names and drops
 /// is noted now, and its items are admitted behind the answer (`admit`), `planning` in Status until they are.
 pub(crate) fn put(
@@ -420,6 +430,8 @@ fn unlisted(runs: &Runs, actor: &str) {
         named
     });
     lock(&PLANNING).retain(|id, _| named.contains(id));
+    // The models it was made ready with may go for others now.
+    crate::reclaim::ask_reclaimable();
 }
 
 /// The items kept only while their caller follows this machine go once it doesn't: off their lists, and what prepares one stops.
@@ -682,7 +694,8 @@ pub(crate) fn needs(store: &crate::storage::Store, caller: &str, needed: &crate:
 
 /// The list items' runs `states` as their caller's Status says them. A prepare item whose run succeeded, was ended for a run's room
 /// (`make_way`) or failed for want of room on the disk, but lacks some of what it needs here now, is `evicted` (cl-1104): no longer
-/// ready, and sent again under a new key its machine fetches it anew. `waiting` says why not yet: a run here goes first (`busy`), or
+/// ready, and sent again under a new key its machine fetches it anew. So is one that would have to download on a person's own computer,
+/// which waits for its render (`only_held`). `waiting` says why not yet: a run here goes first (`busy`), or
 /// what it lacks doesn't fit on the disk past its reserve, as a guess never makes room. Empty: it may come again now. One that failed
 /// keeps its `reason`, and its caller counts each try.
 pub(crate) fn standing(store: &crate::storage::Store, busy: bool, mut states: Vec<v1::RunState>) -> Vec<v1::RunState> {
@@ -691,12 +704,24 @@ pub(crate) fn standing(store: &crate::storage::Store, busy: bool, mut states: Ve
     let free = || crate::reclaim::for_models(store).map_or(u64::MAX, |disk| disk.free());
     let lost = |state: &v1::RunState| match state.state.as_str() {
         "succeeded" | "canceled" => true,
-        "failed" => state.reason.as_ref().is_some_and(|reason| reason.code == "machine_disk_full"),
+        "failed" => state.reason.as_ref().is_some_and(|reason| [COMES_WITH_RENDER, "machine_disk_full"].contains(&reason.code.as_str())),
         _ => false,
     };
-    for state in states.iter_mut().filter(|state| guess(&state.id) && lost(state)) {
-        let Some(reads) = needs.get(&state.id) else { continue };
-        let missing: u64 = reads.iter().map(|read| crate::access::missing(store, read)).sum();
+    for state in states.iter_mut().filter(|state| (guess(&state.id) || only_held(store, &state.id)) && lost(state)) {
+        let missing = needs.get(&state.id).map(|reads| reads.iter().map(|read| crate::access::missing(store, read)).sum::<u64>());
+        if only_held(store, &state.id) {
+            let refused = state.reason.as_ref().is_some_and(|reason| reason.code == COMES_WITH_RENDER);
+            state.waiting = match missing {
+                Some(0) if refused => String::new(),
+                Some(0) => continue,
+                // What its plan reads first isn't among its needs yet: a LoRA, or a model of a provider's.
+                None if !refused => continue,
+                _ => v1::ITS_RENDER.to_owned(),
+            };
+            (state.state, state.reason) = ("evicted".to_owned(), None);
+            continue;
+        }
+        let Some(missing) = missing else { continue };
         if missing == 0 {
             continue;
         }

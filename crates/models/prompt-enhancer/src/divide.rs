@@ -14,6 +14,8 @@ const PLACE: &str = "place_where_it_begins";
 /// to rest, and the video model would have them get up again.
 const CAMERA: &str = "camera_position";
 const MOVES: &str = "camera_moves";
+/// As `in_picture` and `place_in_picture`.
+const SEEN: (&str, &str) = ("in_the_picture", "place_in_the_picture");
 
 /// Longest text of one field, so that a reply ends.
 const MOST: u32 = 1200;
@@ -37,6 +39,10 @@ pub struct Segment {
     pub happens: String,
     /// The moment it ends on, where the next one begins.
     pub ends: String,
+    /// Whom the picture shows at that moment, by their names in `people`, and whether it shows the place. Who isn't in it and comes back
+    /// later has to be shown to the video model.
+    pub in_picture: Vec<String>,
+    pub place_in_picture: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
@@ -100,7 +106,10 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
             (PLACE, text(1)), ("light", text(1)), (CAMERA, text(1)), ("sound", text(1)), ("music", text(0)),
         ])),
         ("segments", json!({
-            "type": "array", "minItems": count, "maxItems": count, "items": record(&[("happens", text(1)), (MOVES, text(1)), ("ends", text(1))]),
+            "type": "array", "minItems": count, "maxItems": count, "items": record(&[
+                ("happens", text(1)), (MOVES, text(1)), ("ends", text(1)),
+                (SEEN.0, json!({"type": "array", "maxItems": 12, "items": {"type": "string", "minLength": 1, "maxLength": 80}})), (SEEN.1, json!({"type": "boolean"})),
+            ]),
         })),
     ]);
     // Without the brackets, which the language model tends to drop: `named` puts them back.
@@ -135,6 +144,9 @@ pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String
         }
     }
     for segment in said.get_mut("segments").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        for (asked, field) in [(SEEN.0, "in_picture"), (SEEN.1, "place_in_picture")] {
+            segment.remove(asked).and_then(|seen| segment.insert(field.into(), seen));
+        }
         if let (Some(Value::String(moves)), Some(Value::String(happens))) = (segment.remove(MOVES), segment.get_mut("happens")) {
             let said = happens.trim_end();
             // A tag may stand behind the sentence's end.
@@ -332,7 +344,7 @@ mod tests {
     use super::*;
 
     fn reply(people: &[&str], happens: &[&str]) -> String {
-        let segments: Vec<_> = happens.iter().map(|happens| json!({"happens": happens, MOVES: "It rests on Amy.", "ends": "Amy bows."})).collect();
+        let segments: Vec<_> = happens.iter().map(|happens| json!({"happens": happens, MOVES: "It rests on Amy.", "ends": "Amy bows.", SEEN.0: ["Amy"], SEEN.1: false})).collect();
         json!({
             "same": {"look": "anime", "people": people, PLACE: "a stage in the snow", "light": "a spotlight", CAMERA: "beside Amy", "sound": "rain", "music": ""},
             "segments": segments,
@@ -370,6 +382,7 @@ mod tests {
         assert_eq!(divided.segments[1].happens, "Amyl and <Amy>'s Cars. <Edit:Audio1> It rests on <Amy>.");
         assert_eq!((divided.same.camera.as_str(), divided.segments[0].ends.as_str()), ("beside <Amy>", "<Amy> bows."));
         assert_eq!(divided.same.place, "a stage in the snow");
+        assert_eq!((divided.segments[1].in_picture.as_slice(), divided.segments[1].place_in_picture), (&["Amy".to_owned()][..], false));
         // Not shown in a picture: her voice, say. What Qwen4 writes about her stays.
         assert_eq!(divided.same.people, ["<Car>", "<Red Car>", "<Amy>: a woman"]);
         assert_eq!(wrong, [Wrong::LineMore]);
@@ -419,7 +432,7 @@ mod tests {
         assert_eq!(said["description"], "Amy waves at Tom and <Edit:Video1>");
         assert_eq!((&said["names"], &said["never_describe"]), (&json!(["Amy", "Tom"]), &json!(["Amy"])));
         let fields = payload["schema"]["properties"]["same"]["properties"].as_object().unwrap();
-        for key in fields.keys().map(String::as_str).chain(["description", "names", "never_describe", "start_s", "happens", MOVES, "ends"]) {
+        for key in fields.keys().map(String::as_str).chain(["description", "names", "never_describe", "start_s", "happens", MOVES, "ends", SEEN.0, SEEN.1]) {
             assert!(GUIDE.contains(&format!("`{key}`")), "the guide says nothing of `{key}`");
         }
         assert_eq!(payload["system"], GUIDE);

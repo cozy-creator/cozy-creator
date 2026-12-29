@@ -200,6 +200,46 @@ fn a_restart_goes_on_with_the_line() {
     });
 }
 
+/// A stop waits for a run that's just being recorded, which no abort reaches. Else it's there only once the next start has found none, and
+/// the question sent anew is refused as another under its key: the answer ends there, and the line behind it.
+#[test]
+fn a_restart_goes_on_with_a_question_that_was_being_sent() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        super::bind_calcifer(chat.root.path()).unwrap();
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (stops, stopping) = std::sync::mpsc::channel::<()>();
+        let recorded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (calcifer, over) = (chat.api.calcifer.clone(), recorded.clone());
+        let holds = std::thread::spawn(move || {
+            let _staging = calcifer.staging.lock().unwrap();
+            held.send(()).unwrap();
+            stopping.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            over.store(true, std::sync::atomic::Ordering::Release);
+        });
+        is_held.recv().unwrap();
+        let first = chat.begins("My boat is called FACT-marigold.").await;
+        chat.lines("RECALL", Some(&first)).await;
+        chat.till("its sending", |chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run == 0)).await;
+        // It waits for the staging lock by then.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let id = chat.project.id.clone();
+        stops.send(()).unwrap();
+        let (root, model) = chat.down().await;
+        assert!(recorded.load(std::sync::atomic::Ordering::Acquire), "it stopped before the run was recorded or given up");
+        holds.join().unwrap();
+        let api = build_test_api(root.path());
+        drop(api.projects.store(&api, &id).await.unwrap());
+        let project = api.projects.open(&api, &root.path().join("project")).unwrap();
+        *model.holds.lock().unwrap() = false;
+        let chat = Chat::open(root, api, project, model).await;
+        chat.till("both answers", |chat| chat.newest("chat") == 2 && chat.idle()).await;
+        assert_eq!((chat.model.heard().len(), chat.shown("chat").await.pop().unwrap().2.as_str()), (2, "FACT-marigold"));
+        chat.down().await;
+    });
+}
+
 /// In a copy of the project the line stays for a person to send, and in the project itself it goes on.
 #[test]
 fn a_copy_keeps_the_line_for_its_person() {

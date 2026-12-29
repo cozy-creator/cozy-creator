@@ -13,7 +13,7 @@
 
 use std::f64::consts::FRAC_PI_2;
 #[cfg(feature = "ffmpeg")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "ffmpeg")]
 use std::ffi::{OsStr, OsString};
 #[cfg(feature = "ffmpeg")]
@@ -1811,90 +1811,6 @@ pub fn mux_video_with_source_audio(
     mux(&mixed(probe.to_common_layout()), &["-c:a", "aac", "-b:a", "192k"])
 }
 
-/// Re-encode an intermediate H.264 MP4 (such as a CRF 8 `for_splicing()` render whose `xs-293`
-/// compositor pass bypassed) using `config`'s `libx264` preset, CRF, BT.709 color range, and
-/// container metadata while stream-copying any existing audio track (`-c:a copy`) (`cr-710`).
-#[cfg(feature = "ffmpeg")]
-pub fn transcode_mp4_video_copy_audio(
-    input_path: &Path,
-    config: &Mp4StreamWriterConfig,
-) -> Result<()> {
-    config.validate()?;
-    validate_local_path_no_nul(input_path)?;
-    validate_local_path_no_nul(&config.output_path)?;
-    reject_if_symlink(input_path)?;
-    reject_if_symlink(&config.output_path)?;
-    if comparable_path_key(&config.output_path)? == comparable_path_key(input_path)? {
-        return Err(MediaError::Config(format!(
-            "{} cannot overwrite its own input during MP4 transcode",
-            config.output_path.display()
-        )));
-    }
-    if let Some(parent) = config.output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            MediaError::Io(std::io::Error::new(
-                e.kind(),
-                format!("failed to create output directory {}: {e}", parent.display()),
-            ))
-        })?;
-    }
-
-    let (vf_range, range_flag) = match config.color_range {
-        VideoColorRange::Full => ("full", "pc"),
-        VideoColorRange::Limited => ("limited", "tv"),
-    };
-    let vf = format!(
-        "scale=out_range={vf_range}:out_color_matrix=bt709,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range={vf_range}"
-    );
-    let crf_s = config.crf.to_string();
-    let mut args: Vec<OsString> = ["-y", "-loglevel", "error", "-nostdin"].map(Into::into).into();
-    args.extend(ffmpeg_input_args(input_path, false, true)?);
-    args.extend(
-        [
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-vf",
-            vf.as_str(),
-            "-c:v",
-            "libx264",
-            "-preset",
-            config.preset.as_str(),
-            "-crf",
-            crf_s.as_str(),
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            range_flag,
-            "-c:a",
-            "copy",
-        ]
-        .map(Into::into),
-    );
-    if let Some(gop) = config.keyframe_interval {
-        let gop_s = gop.to_string();
-        args.extend(["-g", gop_s.as_str(), "-keyint_min", gop_s.as_str()].map(Into::into));
-        if gop == 1 {
-            args.extend(["-bf", "0"].map(Into::into));
-        }
-    }
-    args.extend(["-movflags", "+faststart+use_metadata_tags"].map(Into::into));
-    for (k, v) in &config.metadata {
-        args.extend(["-metadata".into(), format!("{k}={v}").into()]);
-    }
-    args.push(ffmpeg_file_arg(&config.output_path)?);
-    run_ffmpeg_checked(&args.iter().map(OsString::as_os_str).collect::<Vec<&OsStr>>())
-}
-
 #[cfg(feature = "ffmpeg")]
 impl Drop for Mp4StreamWriter {
     fn drop(&mut self) {
@@ -2161,6 +2077,25 @@ impl Mp4Probe {
         }
     }
 
+    /// `true` when the probed video stream carries HDR transfer/colorimetry metadata (PQ
+    /// `smpte2084`, HLG `arib-std-b67`, BT.2020 primaries, or BT.2020 matrix coefficients).
+    #[inline]
+    pub fn is_hdr(&self) -> bool {
+        let has_hdr_trc = self.color_transfer.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("smpte2084") || t.eq_ignore_ascii_case("arib-std-b67")
+        });
+        let has_bt2020_primaries = self
+            .color_primaries
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("bt2020"));
+        let has_bt2020_space = self.color_space.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("bt2020nc") || t.eq_ignore_ascii_case("bt2020c")
+        });
+        has_hdr_trc || has_bt2020_primaries || has_bt2020_space
+    }
+
     /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers do.
     pub(crate) fn untagged_colors(&self) -> &'static str {
         let lines = if matches!(self.rotation_deg, 90 | 270) { self.width } else { self.height };
@@ -2387,6 +2322,36 @@ impl Mp4Reader {
         start_frame: usize,
         max_frames: Option<usize>,
     ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
+        let select = match max_frames {
+            _ if start_frame == 0 => None,
+            Some(n) => {
+                let end_incl = start_frame
+                    .checked_add(n)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| {
+                        MediaError::Geometry(format!(
+                            "start_frame ({start_frame}) + max_frames ({n}) overflow"
+                        ))
+                    })?;
+                Some(format!("between(n\\,{start_frame}\\,{end_incl})"))
+            }
+            None => Some(format!("gte(n\\,{start_frame})")),
+        };
+        Self::read_selected_frames_rgb8(path, select, max_frames)
+    }
+
+    /// The frames of `path` with these numbers, in the order they're shown. One past its end is left out.
+    pub fn read_video_frames_at(path: &Path, frames: &BTreeSet<usize>) -> Result<DecodedVideoRgb8> {
+        let each: Vec<String> = frames.iter().map(|frame| format!("eq(n\\,{frame})")).collect();
+        Self::read_selected_frames_rgb8(path, Some(each.join("+")), Some(frames.len())).map(|(_, frames)| frames)
+    }
+
+    /// The frames that ffmpeg's `select` takes, all without it, up to `max_frames`.
+    fn read_selected_frames_rgb8(
+        path: &Path,
+        select: Option<String>,
+        max_frames: Option<usize>,
+    ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
         let (mut probe, non_square_sar, _) = Self::probe_internal(path)?;
         if max_frames == Some(0) {
             let (width, height) = (probe.width, probe.height);
@@ -2414,22 +2379,8 @@ impl Mp4Reader {
         if probe.color_space.is_none() {
             vf_parts.push(format!("setparams=colorspace={}", probe.untagged_colors()));
         }
-        if start_frame > 0 {
-            let end_expr = match max_frames {
-                Some(n) => {
-                    let end_incl = start_frame
-                        .checked_add(n)
-                        .and_then(|v| v.checked_sub(1))
-                        .ok_or_else(|| {
-                            MediaError::Geometry(format!(
-                                "start_frame ({start_frame}) + max_frames ({n}) overflow"
-                            ))
-                        })?;
-                    format!("between(n\\,{start_frame}\\,{end_incl})")
-                }
-                None => format!("gte(n\\,{start_frame})"),
-            };
-            vf_parts.push(format!("select='{end_expr}'"));
+        if let Some(select) = select {
+            vf_parts.push(format!("select='{select}'"));
         }
         if non_square_sar {
             vf_parts.push(format!(
@@ -2441,9 +2392,7 @@ impl Mp4Reader {
             cmd.args(["-vf", &vf_parts.join(",")]);
         }
         cmd.args(ffmpeg_passthrough_args());
-        if start_frame == 0
-            && let Some(n) = max_frames
-        {
+        if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
         }
         cmd.args([
@@ -3714,5 +3663,29 @@ mod tests {
             px(80, crop.height - 1)
         );
         assert!(!reader.read_next_frame_into(&mut out).unwrap());
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn frames_read_by_their_numbers_are_those_frames() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=24:d=2", "-g", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status();
+        assert!(made.unwrap().success());
+        let all = Mp4Reader::read_video_frames_rgb8(&clip, 0, None).unwrap();
+        assert_eq!(all.frame_count, 48);
+        let some = Mp4Reader::read_video_frames_at(&clip, &BTreeSet::from([31, 0, 7, 47, 48])).unwrap();
+        assert_eq!(some.frame_count, 4);
+        for (at, frame) in [0, 7, 31, 47].into_iter().enumerate() {
+            assert!(some.frame(at) == all.frame(frame), "frame {frame}");
+        }
+        let part = Mp4Reader::read_video_frames_rgb8(&clip, 5, Some(3)).unwrap();
+        assert!((0..3).all(|at| part.frame(at) == all.frame(5 + at)) && part.frame_count == 3);
     }
 }

@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/qwen-image-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, RATIO_16_EXTRA_JSON,
@@ -314,7 +314,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: Some(CanvasPolicy { grid: 32, min_side: 64, max_side: 8192, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
-        dialect: "natural",
+        form: Some(PromptForm::Words),
         edit_first: true,
         capabilities: &["t2i", "edit", "ref", "typography"],
         styles: &["realistic", "illustration", "typography", "editorial"],

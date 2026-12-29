@@ -1250,10 +1250,10 @@ fn hash_f64(h: &mut Sha256, v: f64) {
     hash_u64(h, bits);
 }
 
+/// Its pixels, not its `id`: the encoder never reads that, and each run stages the same picture under a new one.
 fn hash_rgb_image(h: &mut Sha256, img: &TextEncodeRgbImage) {
     hash_u64(h, u64::from(img.width));
     hash_u64(h, u64::from(img.height));
-    hash_opt_str(h, img.id.as_deref());
     hash_bytes(h, &img.rgb);
 }
 
@@ -1522,6 +1522,13 @@ mod tests {
         assert_ne!(
             key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_a),
             key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_b)
+        );
+        // The same picture staged by another run.
+        let mut q_ref_again = q_ref_a.clone();
+        q_ref_again.references = vec![TextEncodeRefMedia::Image(TextEncodeRgbImage { id: Some("img-7-aaaa".into()), ..img_a.clone() })];
+        assert_eq!(
+            key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_a),
+            key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_again)
         );
         // Different drop_prefix produces a distinct memo key.
         assert_ne!(

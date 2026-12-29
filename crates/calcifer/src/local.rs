@@ -14,6 +14,7 @@ use std::{
 };
 
 use api::{
+    calcifer::DiskFull,
     config,
     error::{Error, Kind},
 };
@@ -77,6 +78,12 @@ pub(crate) struct Local {
     /// shutting-down host as an external `cozy machine serve`.
     hosted: Mutex<Option<HostSlot>>,
 }
+
+/// The code of a machine's start that failed.
+pub(crate) const START_FAILED: &str = "machine_start_failed";
+
+/// With less free, a disk is full to a machine that starts: its records, locks and logs are written before it serves.
+const START_ROOM: u64 = 100_000_000;
 
 struct BootingGuard<'a>(&'a AtomicBool);
 
@@ -369,7 +376,7 @@ impl Local {
             return Ok(StartedLocal::External(endpoint));
         }
         let log = self.start_log();
-        let failed = |why: String| start_failed(&log, why);
+        let failed = |why: String| start_failed(&log, why, None);
         // A pod's machine is its image's, a rental with a Hub and an idle clock. One this starts would
         // own its root as neither. An explicit isolated COZY_MACHINE_ROOT is unaffected.
         if config::image_machine() && self.root == Path::new("/") {
@@ -397,7 +404,7 @@ impl Local {
             on_idle_stop: Some(on_idle_stop),
         }, downloads)
         .await
-        .map_err(|e| failed(e.to_string()))?;
+        .map_err(|e| start_failed(&log, e.to_string(), self.disk_full(platform::durable::quota_or_space(&e))))?;
         info!(
             target: "cozy.service_health",
             ms = began.elapsed().as_millis() as u64,
@@ -415,6 +422,54 @@ impl Local {
         *self.hosted.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostSlot { generation, host });
         drop(_booting);
         Ok(StartedLocal::InProcess { endpoint, machine })
+    }
+
+    /// The models in this computer's store, its machine running or not.
+    pub(crate) fn models(&self) -> Vec<api::machine::Model> {
+        engine::in_process::local_store(&self.home, &self.config).map(|store| engine::in_process::held_models(&store)).unwrap_or_default()
+    }
+
+    /// What this computer's store holds as `sha256`.
+    pub(crate) fn model_object(&self, sha256: &str) -> Option<Vec<u8>> {
+        let key = tensorfs::format::ObjectRef { sha256: sha256.to_owned(), length: 0 }.try_key().ok()?;
+        std::fs::read(engine::in_process::local_store(&self.home, &self.config).ok()?.join(key)).ok()
+    }
+
+    /// This computer's disk while it has no room for its machine to start, by what's free on it or as a write was `refused`; with the
+    /// models that can go for it.
+    pub(crate) fn disk_full(&self, refused: bool) -> Option<DiskFull> {
+        let free = platform::durable::space(&self.root).ok()?.free;
+        if !refused && free >= START_ROOM {
+            return None;
+        }
+        let disk = |path: &Path| platform::durable::FileId::at(path).ok().map(|id| id.dev);
+        let store = engine::in_process::local_store(&self.home, &self.config).ok().filter(|store| disk(store) == disk(&self.root));
+        let held = store.map(|store| engine::in_process::held_models(&store)).unwrap_or_default();
+        Some(DiskFull {
+            line: format!("This computer's disk is full ({} free), and its machine needs some room to start.", api::room::bytes(free)),
+            // One that's only here isn't suggested: it can't be downloaded again.
+            models: crate::placement::removable(held.iter().filter(|model| model.unique_bytes > 0 && !model.model.starts_with("local/"))),
+        })
+    }
+
+    /// Removes `model` from the machine's store by Calcifer itself, for a person whose machine doesn't start. None: it runs after all.
+    /// Nothing starts or stops meanwhile. A run it left unfinished that reads the model downloads it again.
+    pub(crate) async fn remove_unstarted(&self, model: &str) -> Result<Option<api::calcifer::RemovedModel>, Error> {
+        let _starting = self.starting.lock().await;
+        if self.running() || self.host_generation().is_some() {
+            return Ok(None);
+        }
+        let model = model.trim().to_owned();
+        if !tensorfs::format::model_name(&model) || model.contains('@') {
+            return Err(Error::validation("model_ref_invalid", "Specify a model repository as org/name, without a release or lane"));
+        }
+        let internal = |why: String| Error::internal("model_remove_failed", why);
+        let store = engine::in_process::local_store(&self.home, &self.config).map_err(|e| internal(e.to_string()))?;
+        let name = model.clone();
+        let removed = tokio::task::spawn_blocking(move || crate::runs::files::without_machine(store, |store| store.remove_cached_model(&name)))
+            .await
+            .map_err(|e| internal(e.to_string()))??;
+        Ok(Some(api::calcifer::RemovedModel { model, removed: removed.removed, cache_bytes_removed: removed.cache_bytes_removed, retained_bytes: removed.retained_bytes }))
     }
 
     /// Stops `host` on the blocking pool; its store is free again once this returns.
@@ -472,7 +527,7 @@ impl Local {
     }
 
     /// Builds the config for an in-process boot, overlaying mutable machine settings
-    /// (`gpu_memory_limit`, `mode`) from `<home>/config.toml` when present while preserving
+    /// (`gpu_memory_limit`, `models_budget`, `mode`) from `<home>/config.toml` when present while preserving
     /// this `Local`'s root, store, and test settings.
     fn effective_config(&self) -> config::Config {
         let mut cfg = self.config.clone();
@@ -480,6 +535,7 @@ impl Local {
             && let Ok(disk) = toml::from_str::<config::Config>(&raw)
         {
             cfg.machine.gpu_memory_limit = disk.machine.gpu_memory_limit;
+            cfg.machine.models_budget = disk.machine.models_budget;
             cfg.machine.mode = disk.machine.mode;
         }
         cfg
@@ -495,13 +551,18 @@ fn endpoint_of_host(host: &InProcessHost) -> Endpoint {
     }
 }
 
-/// `machine_start_failed`: why, and where its log is.
-fn start_failed(log: &Path, why: String) -> Error {
-    let message = format!(
-        "This computer's machine didn't start: {why}. Its log is at {}.",
-        log.display()
-    );
-    Error::new(Kind::Unavailable, "machine_start_failed", message).next("cozy doctor")
+/// `machine_start_failed`: why, and where its log is; on a full disk, how to make room.
+fn start_failed(log: &Path, why: String, full: Option<DiskFull>) -> Error {
+    let failed = |message: String| Error::new(Kind::Unavailable, START_FAILED, message);
+    let log = log.display();
+    let Some(full) = full else {
+        return failed(format!("This computer's machine didn't start: {why}. Its log is at {log}.")).next("cozy doctor");
+    };
+    let error = failed(format!("{} It said: {why}. Its log is at {log}.", full.line)).remedy(match full.models.is_empty() {
+        true => "Free some room on the disk, then try again.",
+        false => "Remove a model you don't need, or free some room otherwise, then try again.",
+    });
+    full.models.iter().fold(error, |error, model| error.next(format!("cozy model uninstall {}", model.model)))
 }
 
 /// `machine_not_answering`: how long since it started, what is stuck, and the next command.
@@ -596,6 +657,81 @@ mod tests {
     use api::{ids::Digest, machine as v1};
     use platform::lock::Kind as LockKind;
     use sha2::{Digest as _, Sha256};
+
+    /// cl-1857: a person removes a model though their machine doesn't start, as on a full disk; another stays, and so does all of it while
+    /// a machine has the store. Once it starts, the machine does it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_can_be_removed_though_the_machine_does_not_start() {
+        use tensorfs::{format::{Header, Model, Tree}, store::StoreWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let mut cfg = config::Config::default();
+        let (root, at) = (dir.path().join("machine-root"), dir.path().join("tensorfs-store"));
+        (cfg.machine.root, cfg.machine.store, cfg.machine.visible_devices) = (Some(root.clone()), Some(at.clone()), Some(String::new()));
+        {
+            let mut writer = StoreWriter::open_exclusive(&at).unwrap();
+            writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+            let store = writer.store();
+            for name in ["test/one", "test/two", "test/three"] {
+                let weights = store.put_bytes(name.repeat(1000).as_bytes()).unwrap();
+                let header = store.put_bytes(&Header::new(vec![weights], None, vec![], Default::default()).unwrap().to_cbor().unwrap()).unwrap();
+                let tree = store.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+                store.update_ref(name, |_| {
+                    let mut model = Model::new(name);
+                    model.set_lane("1", "bf16", tree.clone());
+                    Some(model)
+                }).unwrap();
+            }
+        }
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home.clone(), dir.path(), &cfg);
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "full-disk-test");
+        let remove = async |model: &str| {
+            let body = serde_json::to_vec(&api::calcifer::RemoveModel { model: model.into() }).unwrap();
+            crate::machines::remove_model(axum::extract::State(api.clone()), axum::extract::Path("local".to_owned()), Ok(body.into())).await
+                .map(|removed| (removed.0.removed, removed.0.cache_bytes_removed)).map_err(|refused| refused.0.code.to_string())
+        };
+        let held = || engine::in_process::held_models(&at).into_iter().map(|model| model.model).collect::<Vec<_>>();
+        assert_eq!(held(), ["test/one", "test/three", "test/two"]);
+
+        // Where the machine keeps its state is a file: no start can make its folder.
+        let blocked = root.join("var/lib/cozy/machine");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, b"").unwrap();
+        assert_eq!(machines.local_up().await.unwrap_err().code, START_FAILED);
+        {
+            // Another program's machine has the store.
+            let _theirs = StoreWriter::open_exclusive(&at).unwrap();
+            assert_eq!(remove("test/one").await.unwrap_err(), "file_store_unusable");
+        }
+        assert!(remove("test/one").await.is_ok_and(|(removed, bytes)| removed && bytes > 8000));
+        assert_eq!(held(), ["test/three", "test/two"]);
+        assert!(remove("test/one").await.is_ok_and(|(removed, _)| !removed), "it's gone already");
+        assert_eq!(remove("test/two@1").await.unwrap_err(), "model_ref_invalid");
+
+        std::fs::remove_file(&blocked).unwrap();
+        machines.local_up().await.unwrap();
+        assert!(machines.local.remove_unstarted("test/two").await.unwrap().is_none(), "the machine runs: it's the machine's to do");
+        assert_eq!(held(), ["test/three", "test/two"]);
+        assert!(remove("test/two").await.is_ok_and(|(removed, _)| removed));
+        assert_eq!(held(), ["test/three"]);
+        machines.local.shutdown();
+    }
+
+    /// A full disk says so, with how to make room (cl-1857).
+    #[test]
+    fn a_start_on_a_full_disk_says_how_to_make_room() {
+        let model = |name: &str| v1::Model { model: name.into(), unique_bytes: 1, ..Default::default() };
+        let full = |models: &[v1::Model]| Some(DiskFull { line: "This computer's disk is full.".into(), models: crate::placement::removable(models.iter()) });
+        let said = start_failed(Path::new("start.log"), "no space".into(), full(&[model("a/b"), model("c/d")]));
+        assert_eq!((said.code.to_string(), said.message.as_str()), (START_FAILED.to_owned(), "This computer's disk is full. It said: no space. Its log is at start.log."));
+        assert_eq!(said.next, ["cozy model uninstall a/b", "cozy model uninstall c/d"]);
+        assert!(said.remedy.as_ref().unwrap().starts_with("Remove a model"));
+        let none = start_failed(Path::new("start.log"), "no space".into(), full(&[]));
+        assert!(none.next.is_empty() && none.remedy.as_ref().unwrap().starts_with("Free some room"));
+        assert_eq!(start_failed(Path::new("start.log"), "no".into(), None).next, ["cozy doctor"]);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn calcifer_hosts_local_in_process_without_loopback_http_and_shuts_down_cleanly() {

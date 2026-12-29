@@ -2520,6 +2520,18 @@ impl Sampler {
                 };
                 let (a0, sig0) = self.alpha_sigma_at(step_index);
                 let (a1, sig1) = self.alpha_sigma_at(step_index + 1);
+                if matches!(self.schedule_space(), ScheduleSpace::FlowDecreasing | ScheduleSpace::FlowIncreasing) {
+                    // Down to less noise than the next step has, and up to it again. As the picture is `1 - sigma` of the mix,
+                    // it's scaled as well (Lightricks' `EulerAncestralDiffusionStep`, ComfyUI's `euler_ancestral` for flows).
+                    let share = if sig0 <= 1e-12 { 0.0 } else { sig1 / sig0 * (1.0 + (sig1 / sig0 - 1.0) * eta) };
+                    let rescale = a1 / (1.0 - sig0 * share);
+                    let kept = rescale * share * sig0;
+                    return Ok(match name {
+                        "__anc_c_x" => rescale * share,
+                        "__anc_c_x0" => rescale * (1.0 - share),
+                        _ => (sig1 * sig1 - kept * kept).max(0.0).sqrt(),
+                    } as f32);
+                }
                 let (sig_up, sig_down) = if let Some(ref alphas) = self.vp_alphas {
                     let a_t = f64::from(alphas[step_index]);
                     let a_prev = f64::from(alphas[step_index + 1]);
@@ -4381,6 +4393,24 @@ mod tests {
             ],
         );
         assert!((out_v[0] - 7.0).abs() < 1e-4 && (out_v[1] - (-2.0)).abs() < 1e-4);
+    }
+
+    /// What Lightricks' `EulerAncestralDiffusionStep` makes of the picture so far, the finished picture and the noise.
+    #[test]
+    fn an_ancestral_step_of_a_flow_is_the_makers() {
+        let sigmas = vec![1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0];
+        for (eta, step, theirs) in [
+            (1.0, 0, [0.4953165, 0.00625, 0.8615106]),
+            (1.0, 4, [0.5192288, 0.0776443, 0.7554309]),
+            (1.0, 6, [0.259446, 0.5067773, 0.3776209]),
+            (1.0, 7, [0.0, 1.0, 0.0]),
+            (0.5, 5, [0.5653376, 0.2237663, 0.5111969]),
+        ] {
+            let grid = Grid::sigmas(sigmas.clone(), SigmaSpace::Flow).unwrap();
+            let sampler = Sampler::new(SamplerKind::EulerAncestral { eta }, grid, PredictionKind::Velocity).unwrap();
+            let ours = ["__anc_c_x", "__anc_c_x0", "__anc_sigma_up"].map(|name| sampler.resolve_table_value(name, step).unwrap());
+            assert!(ours.iter().zip(theirs).all(|(a, b): (&f32, f32)| (a - b).abs() < 2e-6), "eta {eta}, step {step}: {ours:?}, not {theirs:?}");
+        }
     }
 
     #[test]

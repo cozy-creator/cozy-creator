@@ -336,6 +336,16 @@ pub(crate) enum State {
     Settled,
 }
 
+/// A file that a run made: the key the run was sent under, its number, when it ended, and what the file is.
+pub(crate) struct Made {
+    pub key: String,
+    pub run: u64,
+    pub at_ms: i64,
+    pub digest: String,
+    pub length: u64,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RunRow {
     pub project_root: Option<PathBuf>,
@@ -662,6 +672,8 @@ pub(crate) struct Store {
     rewrote: std::sync::atomic::AtomicI64,
     /// Held by a checkpoint while it goes on beside the writer (`checkpoint_beside`).
     checkpoint: std::sync::Arc<Mutex<()>>,
+    /// The release that's tried on a copy of this one now (`begin_trial`).
+    trial: Mutex<Option<std::sync::Arc<crate::cozy::Trial>>>,
 }
 
 /// How many reads go on at once: a slow one (a scan on a cold, busy disk) holds up only itself (cl-1010).
@@ -823,7 +835,7 @@ fn forget_jobs(tx: &Transaction<'_>, which: &str, values: impl rusqlite::Params)
         statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for (id, key) in &jobs {
-        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1", "DELETE FROM responses WHERE run = ?1",
+        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_came_from WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1", "DELETE FROM responses WHERE run = ?1",
                     "UPDATE asks SET run = NULL WHERE run = ?1", "DELETE FROM ended_jobs WHERE run = ?1"] {
             tx.execute(sql, [id])?;
         }
@@ -929,6 +941,11 @@ pub(crate) trait RunJournal {
             )?;
             Ok(!busy)
         })
+    }
+
+    /// The machine run `id` last came back from into the queue.
+    fn came_from(&self, id: &str) -> Result<Option<String>> {
+        self.journal_read(|conn| Ok(conn.query_row("SELECT machine FROM run_came_from WHERE run = ?1", [id], |row| row.get(0)).optional()?))
     }
 
     /// Where the plan sent run `id`, and its offer there (cl-967): the first said stands.
@@ -1054,15 +1071,6 @@ pub(crate) trait RunJournal {
 
     fn ask(&self, key: &str) -> Result<Option<Ask>> {
         self.journal_read(|conn| ask_in(conn, key))
-    }
-
-    /// When the ask under `key` was first made.
-    fn ask_made_at(&self, key: &str) -> Result<Option<i64>> {
-        self.journal_read(|conn| {
-            Ok(conn
-                .query_row("SELECT created_at FROM asks WHERE key = ?1", [key], |r| r.get(0))
-                .optional()?)
-        })
     }
 
     /// Replaces a pending ask's body: what it is to do, changed by its asker while it waits.
@@ -1934,6 +1942,21 @@ pub(crate) trait RunJournal {
         })
     }
 
+    /// Every file that the runs sent under a key that begins with `prefix` made, each output's newest.
+    fn made(&self, prefix: &str) -> Result<Vec<Made>> {
+        self.journal_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT runs.idempotency_key, runs.number, COALESCE(runs.settled_at, runs.created_at), outputs.digest, outputs.length, outputs.media_type
+                 FROM outputs JOIN runs ON runs.id = outputs.run
+                 WHERE substr(runs.idempotency_key, 1, length(?2)) = ?2 AND outputs.digest <> '' AND (?1 IS NULL OR runs.owner = ?1)",
+            )?;
+            let made = statement.query_map(params![self.journal_owner_id(), prefix], |row| Ok(Made {
+                key: row.get(0)?, run: row.get::<_, i64>(1)? as u64, at_ms: row.get(2)?, digest: row.get(3)?, length: row.get::<_, i64>(4)? as u64, media_type: row.get(5)?,
+            }))?;
+            Ok(made.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The runs, by id and number, with an output whose file lacks its newest revision that
     /// Calcifer has not given up.
     fn exports_owed(&self) -> Result<Vec<(RunId, u64)>> {
@@ -2360,6 +2383,7 @@ impl Store {
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
         writer.execute_batch(crate::project::journal::WORDS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
+        writer.execute_batch(crate::project::journal::CAME_FROM)?;
         writer.execute_batch(crate::project::journal::ROUTES)?;
         writer.execute_batch(crate::project::journal::RESPONSES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
@@ -2369,6 +2393,10 @@ impl Store {
             writer.execute_batch("ALTER TABLE machine_owed ADD COLUMN project TEXT NOT NULL DEFAULT ''")?;
         }
         if version == 0 { writer.execute("INSERT INTO erasures (one, made, done) VALUES (1, 0, 0)", [])?; }
+        // An earlier Cozy kept where projects that are gone had been.
+        if writer.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects_gone')", [], |row| row.get(0))? {
+            writer.execute_batch("BEGIN IMMEDIATE; DROP TABLE projects_gone; UPDATE erasures SET made = made + 1; COMMIT")?;
+        }
         due_once(&mut writer)?;
         writer.execute_batch(MACHINE_LOGS)?;
         // The store step's parts, in the closed health log: a slow start names its slow part (cl-1010).
@@ -2389,6 +2417,7 @@ impl Store {
             wal: platform::durable::wal::Wal::new("state.db"),
             rewrote: Default::default(),
             checkpoint,
+            trial: Mutex::default(),
         };
         // What an earlier run still owes (`erase`) goes now, before any read here. With nothing owed the WAL stays, as SQLite reads it with
         // the database: only what that run was killed before flushing is flushed, before an answer here says it's kept.
@@ -2479,6 +2508,33 @@ impl Store {
         }
     }
 
+    /// `trial` is of a copy of this one: it ends as soon as the copy would keep what this one lets go of.
+    pub(crate) fn begin_trial(&self, trial: &std::sync::Arc<crate::cozy::Trial>) {
+        *self.trial.lock().unwrap_or_else(|e| e.into_inner()) = Some(trial.clone());
+    }
+
+    pub(crate) fn end_trial(&self) {
+        // Held until its copy is gone: who else asks at the same moment waits for that.
+        let mut trial = self.trial.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(trial) = trial.take() {
+            trial.end();
+        }
+    }
+
+    /// The store at `at`, this one, whole as it is now, written to `to` by SQLite for `trial`.
+    pub(crate) fn copy_to(&self, at: &Path, to: &Path, trial: &crate::cozy::Trial) -> Result<()> {
+        let copier = Connection::open(at)?;
+        register_owner(&copier, None)?;
+        trial.copies(copier.get_interrupt_handle());
+        // Ended just before.
+        if trial.over() {
+            return Ok(());
+        }
+        copier.execute("VACUUM INTO ?1", [to.to_string_lossy()])?;
+        private(to);
+        Ok(())
+    }
+
     /// `write`s a deletion of rows that must leave no trace (cl-984, cl-1031), then finishes it (`erased`). It's owed from the same
     /// transaction until then: what a kill, or a reader outside Calcifer, cuts short is finished by the next write or the next start.
     pub(crate) fn erase<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
@@ -2486,6 +2542,7 @@ impl Store {
             tx.execute("INSERT INTO erasures (one, made, done) VALUES (1, 1, 0) ON CONFLICT (one) DO UPDATE SET made = made + 1", [])?;
             f(tx)
         })?;
+        self.end_trial();
         self.erased();
         Ok(value)
     }
@@ -2777,14 +2834,6 @@ impl Store {
         })
     }
 
-    /// Whether an update of `machine` after run `number` has ended: what that run moved may be undone.
-    pub(crate) fn updated_since(&self, machine: &str, number: u64) -> Result<bool> {
-        self.read(|db| {
-            let sql = "SELECT EXISTS(SELECT 1 FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'settled' AND number > ?2)";
-            Ok(db.query_row(sql, params![machine, number as i64], |r| r.get::<_, bool>(0))?)
-        })
-    }
-
     /// `machine`'s move to the open RC (bootstrap or idle) yet to end, if one is.
     pub(crate) fn moving(&self, machine: &str) -> Result<Option<RunRow>> {
         self.read(|db| {
@@ -3014,6 +3063,42 @@ fn export_settled(tx: &Transaction, run: &str, name: &str, index: u32, rev: u64,
     }])
 }
 
+
+/// Whether a run's files are on their way to or from this computer's machine: inputs of one that's being sent, or an output that's still to land.
+pub(crate) fn moving_here(conn: &Connection) -> Result<bool> {
+    let moving = format!("SELECT EXISTS(SELECT 1 FROM runs WHERE machine IS 'local' AND state IN ('queued', 'sent'))
+        OR EXISTS(SELECT 1 FROM outputs JOIN runs ON runs.id = outputs.run WHERE runs.machine IS 'local' AND {OWED})");
+    Ok(conn.query_row(&moving, [], |row| row.get(0))?)
+}
+
+/// The inputs that runs had staged and that go with `gone`, files deleted for good: those files, and what only runs read all of whose outputs are among them,
+/// such as a crop. None that an unsettled run names; whether one names any.
+pub(crate) fn staged_for_gone(conn: &Connection, gone: &std::collections::BTreeSet<Digest>) -> Result<(std::collections::BTreeSet<Digest>, bool)> {
+    let mut made: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut statement = conn.prepare("SELECT run, digest FROM outputs WHERE done")?;
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+        let (run, digest) = row?;
+        made.entry(run).or_default().push(digest);
+    }
+    let (mut goes, mut stays, mut reads) = (gone.clone(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let mut statement = conn.prepare("SELECT id, inputs, state <> 'settled' FROM runs")?;
+    for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)))? {
+        let (id, inputs, going) = row?;
+        let inputs: Vec<(Digest, u64)> = serde_json::from_str(&open_text(&run_context(&id, "inputs"), &inputs)?).map_err(|_| corrupt("a run's inputs"))?;
+        let inputs = inputs.into_iter().map(|(digest, _)| digest);
+        let deleted = || made.get(&id).is_some_and(|made| made.iter().all(|digest| digest.parse().is_ok_and(|digest| gone.contains(&digest))));
+        match going {
+            true => reads.extend(inputs),
+            false if deleted() => goes.extend(inputs),
+            false => stays.extend(inputs),
+        }
+    }
+    goes.retain(|digest| gone.contains(digest) || !stays.contains(digest));
+    let all = goes.len();
+    goes.retain(|digest| !reads.contains(digest));
+    let waits = goes.len() < all;
+    Ok((goes, waits))
+}
 
 /// An output owed to this computer: its newest revision neither landed nor given up, no checkpoint, and none that stays on another
 /// machine. A local run's latents land in its project like any output (cl-1046): an ordinary file of its take, there as long as the
@@ -3540,6 +3625,7 @@ impl From<&MachineRow> for Machine {
             rc: None,
             held: None,
             unheld: None,
+            disk_full: None,
             operations: vec![],
         }
     }
@@ -3652,6 +3738,8 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
     if taken {
         retried(tx, id, why)?;
     }
+    // Once it's back in the queue only this says which rental never came up (`never_came`), as whoever asked for it may note it only now (cl-1799).
+    tx.execute("INSERT OR REPLACE INTO run_came_from (run, machine) SELECT id, machine FROM runs WHERE id = ?1 AND machine IS NOT NULL", [id])?;
     tx.execute(
         "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
             machine = NULL, wants = 'any', pinned = 0
@@ -4017,6 +4105,12 @@ fn run_name(conn: &Connection, row: &RunRow) -> String {
     key.map_or_else(|| row.number.to_string(), |key| api::calcifer::project::run_label(&key, row.number))
 }
 
+/// `path` by its names below `folder`, as every system writes them on the wire.
+fn file_in(folder: Option<&Path>, path: Option<&Path>) -> Option<String> {
+    let names: Vec<&str> = path?.strip_prefix(folder?).ok()?.iter().map(|name| name.to_str()).collect::<Option<_>>()?;
+    Some(names.join("/"))
+}
+
 fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     let mut statement = conn.prepare(&format!(
         "SELECT name, idx, rev, length, digest, media_type, label, done,
@@ -4025,6 +4119,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
          FROM outputs WHERE run = ?1 ORDER BY created_seq"
     ))?;
     let settled_ok = row.status == Some(Status::Completed);
+    let folder = row.project_root.as_deref().filter(|root| !crate::project::vault::encrypted(root));
     // Its outputs that stay on its machine, read once: STAYS read the run's row again for each output, through its outcome (cl-1010).
     let stays: Vec<String> = conn.query_row("SELECT stays FROM runs WHERE id = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional()?
         .and_then(|stays| serde_json::from_str(&stays).ok()).unwrap_or_default();
@@ -4066,6 +4161,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             name,
             index,
             url,
+            file: file_in(folder, path.as_deref().filter(|_| checkpoint.is_none())),
             width: measured(12)?,
             height: measured(13)?,
             duration_ms: Some(if measured_ms > 0 { measured_ms } else { grown_us / 1000 }).filter(|ms| *ms > 0),

@@ -387,7 +387,7 @@ pub fn forward_step_embed<'g>(
 }
 
 /// Single-block target denoising pass consuming layer `idx`'s `(k_prefix, v_prefix)` streamed
-/// from 3-tier [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`].
+/// from [`strassen::KvCache`] via [`DenseAttention::apply_with_kv_prefix`].
 #[allow(clippy::too_many_arguments)]
 pub fn forward_step_block<'g>(
     ops: &Ops<'g>,
@@ -649,6 +649,23 @@ mod plan_tests {
         let made = pass.outputs.iter().copied().collect();
         let read = step.inputs[4..].iter().copied().collect();
         [pass.with_leaving(made), step.with_in_place(read)]
+    }
+
+    /// On a card that has 160 MiB less than a 6 GB card says it has (cr-741).
+    #[test]
+    fn a_step_gets_through_on_a_card_with_less_than_it_says() {
+        let space = |graph: &OpGraph, node: &strassen::exec::graph::OpNode| match &node.op {
+            OpKind::Linear { .. } => graph.value_desc(node.inputs[0]).unwrap().numel().unwrap() as u64,
+            _ => 1 << 20,
+        };
+        for (megapixels, references) in [(1, 1), (4, 0), (4, 1), (1, 5)] {
+            let (pass, step, _) = graphs(WeightEncoding::Int8, megapixels, references);
+            for graph in held_once(pass, step).map(OpGraph::with_room_beside) {
+                let needs = strassen::exec::finer::gets_through(&graph, 5_003 << 20, (5_003 - 160) << 20, false, space);
+                eprintln!("{megapixels} MP, {references} references: {:?} MiB", needs.map(|needs| needs >> 20));
+                assert!(needs.is_some());
+            }
+        }
     }
 
     #[test]

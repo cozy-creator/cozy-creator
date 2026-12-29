@@ -213,6 +213,7 @@ mod tests {
                 ],
                 total: 5,
                 older: 1,
+                kept: false,
             },
             Some(vec![HeldModel {
                 model: "author/two".into(),

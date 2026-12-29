@@ -48,7 +48,8 @@ fn a_first_open_a_power_loss_cut_off_is_put_back() {
 
 #[test]
 fn unsupported_schema_refuses_before_writable_setup_or_backup() {
-    for version in [0, 1, 3] {
+    // v0.29.0's is 7, and updating doesn't open it.
+    for (version, newer) in [(0, false), (1, false), (3, false), (7, false), (8, true)] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(DB);
         let conn = Connection::open(&path).unwrap();
@@ -56,7 +57,8 @@ fn unsupported_schema_refuses_before_writable_setup_or_backup() {
         conn.pragma_update(None, "user_version", version).unwrap();
         drop(conn);
         let before = std::fs::read(&path).unwrap();
-        assert_eq!(open(&path).err().unwrap().code, "project_db_version");
+        let refused = open(&path).err().unwrap();
+        assert_eq!((refused.code.as_str(), refused.message.contains("a newer Cozy")), ("project_db_version", newer));
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!temp.path().join("project.db.v1").exists());
         assert!(!temp.path().join("project.db.new").exists());
@@ -76,7 +78,8 @@ fn unsupported_native_format_preserves_existing_backup_and_stage() {
     std::fs::write(&backup, b"owner's existing backup").unwrap();
     std::fs::write(&stage, b"owner's existing stage").unwrap();
     let before = std::fs::read(&path).unwrap();
-    assert_eq!(open(&path).err().unwrap().code, "project_db_version");
+    let refused = open(&path).err().unwrap();
+    assert_eq!((refused.code.as_str(), refused.message.contains("a newer Cozy")), ("project_db_version", true));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(std::fs::read(backup).unwrap(), b"owner's existing backup");
     assert_eq!(std::fs::read(stage).unwrap(), b"owner's existing stage");

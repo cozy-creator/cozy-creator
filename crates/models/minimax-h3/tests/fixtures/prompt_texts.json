@@ -702,5 +702,55 @@
       "",
       "non_diegetic_music: N/A"
     ]
+  },
+  {
+    "name": "somebody of the take comes back into it",
+    "request": {
+      "prompt": {
+        "text": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. Only the tall windows and the green curtains are in view. Photorealistic film. Eye-level, medium shot, about three metres away. the pianist, <pianist>: a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves. Late afternoon sun falls in low through the windows, dust in the air. A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right. The place is <setting>. The camera pans back to the left, to the grand piano and the pianist. The pianist stands upright beside the piano, one hand on its closed lid, facing the camera, and bows her head slightly. The camera rests on her. The pianist stands beside the piano and looks into the camera.\noverall_soundscape: Soft piano notes that stop, a wooden floor creaking, a clock far away.\nnon_diegetic_music: N/A",
+        "references": [
+          {
+            "key": "pianist",
+            "type": "image",
+            "asset_type": "character",
+            "role": "returns",
+            "description": "a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves",
+            "file": "pianist_img"
+          },
+          {
+            "key": "setting",
+            "type": "image",
+            "asset_type": "background",
+            "role": "returns",
+            "description": "A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right.",
+            "file": "place_img"
+          }
+        ]
+      },
+      "pickup": {
+        "take": {
+          "file": "take_video"
+        },
+        "out_frame": 124
+      },
+      "duration_s": 5
+    },
+    "told": [
+      "subject_definitions:",
+      "<pianist> is the person whose appearance comes from <Picture 1> and whose pose and actions come from [Shot 1]: a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves.",
+      "<setting> is the place in <Picture 2>: A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right.",
+      "",
+      "summary:",
+      "[reference generation] The take goes on, and <pianist> comes back into the picture.",
+      "",
+      "retention_analysis:",
+      "<pianist> (appears in [Shot 1]): fully_preserved - the person's identity, face, hair and clothing are retained, with the pose and actions newly set by [Shot 1].",
+      "<setting> (appears in [Shot 1]): fully_preserved - the place's walls, furniture and larger things are retained.",
+      "",
+      "detailed_description:",
+      "[Shot 1] The same take goes on without a cut. Only the tall windows and the green curtains are in view. Photorealistic film. Eye-level, medium shot, about three metres away. the pianist, <pianist>: a tall Black woman in her fifties with short cropped silver hair, large round gold earrings and a burgundy velvet dress with long sleeves. Late afternoon sun falls in low through the windows, dust in the air. A faded ballroom with a black grand piano on a worn parquet floor, tall mirrors in gilded frames on the left wall and three tall windows with heavy green curtains on the right. The place is <setting>. The camera pans back to the left, to the grand piano and the pianist. The pianist stands upright beside the piano, one hand on its closed lid, facing the camera, and bows her head slightly. The camera rests on her. The pianist stands beside the piano and looks into the camera.",
+      "overall_soundscape: Soft piano notes that stop, a wooden floor creaking, a clock far away.",
+      "non_diegetic_music: N/A"
+    ]
   }
 ]

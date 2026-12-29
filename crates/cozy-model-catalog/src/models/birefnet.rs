@@ -47,7 +47,7 @@ pub struct RemoveBackgroundInput {
     pub image: StagedMedia,
     #[cozy(choice, default, alias = "mode")]
     pub output_mode: RemoveBackgroundMode,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, hidden)]
     pub output_format: RemoveBackgroundFormat,
 }
 
@@ -95,5 +95,8 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
-    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY,
+    // BiRefNet fp16 weights (~419 MiB) + 1024×1024 Swin-L / DCNv2 activations & workspace peak
+    // around ~1,040 MiB on Blackwell; a 784 MiB activation floor budgets ~1,203 MiB total.
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY
+        .with_min_activation_vram_mib(784),
 };

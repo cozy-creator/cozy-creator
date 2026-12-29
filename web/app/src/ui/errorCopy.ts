@@ -4,6 +4,7 @@ import { bodyDiagnostics, bodyText, errorText } from "./CopyError"
 
 export type FailureCategory =
   | "machine_lost"
+  | "machine_silent"
   | "missing_weights"
   | "out_of_memory"
   | "out_of_ram"
@@ -58,6 +59,9 @@ const EXECUTION_CODES = new Set([
   "media_failed",
   "cuda_kernels_unavailable",
 ])
+/** A render that wasn't sent: its prompt couldn't be rewritten into its model's form (`calcifer::enhance::UNWRITTEN`). */
+export const UNWRITTEN = "prompt_unwritten"
+export const AS_WRITTEN = "Send my prompt as I wrote it"
 const NON_RETRYABLE_KINDS = new Set(["usage", "validation", "not_found", "credential", "forbidden", "conflict"])
 
 const MISSING_WEIGHTS_RE =
@@ -146,6 +150,8 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
   // A function's own no, written for the person: whatever words are in it, they stay.
   if (codes.has("request_refused")) return "human"
   if (codes.has("machine_lost")) return "machine_lost"
+  // Whatever refused the connection: its words would read as a download's.
+  if (codes.has("machine_unreachable")) return "machine_silent"
   if (hasAny(codes, MISSING_WEIGHTS_CODES) || MISSING_WEIGHTS_RE.test(haystack)) return "missing_weights"
   if (codes.has("gpu_handover_failed")) return "execution_failed"
   if (hasAny(codes, RAM_CODES)) return "out_of_ram"
@@ -175,6 +181,12 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
   return "human"
 }
 
+/** Which machine didn't answer, as Calcifer names it before the addresses it tried. */
+function silent(message: string): string {
+  const name = /^(\S+?)(?: hasn't answered\b| isn't answering\b|: )/.exec(message)?.[1]
+  return `${name === "local" ? "this computer's machine" : name ?? "the machine"} didn't answer.`
+}
+
 /** The run's own words, unless they are technical. */
 function said(codes: Set<string>, message: string, otherwise: string): string {
   return hasAny(codes, SAID_CODES) && message && !looksTechnical(message) ? message : otherwise
@@ -196,6 +208,8 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
       const technical = clean && !meta.detail ? undefined : copy
       return { category, headline, remedy, technical, copy, retryable: true }
     }
+    case "machine_silent":
+      return { category, headline: `${name} didn't render — ${silent(stripped)}`, remedy, technical: copy, copy, retryable: true }
     case "missing_weights":
       return {
         category,
@@ -268,7 +282,7 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
         remedy,
         technical: meta.detail ? copy : undefined,
         copy,
-        retryable: !NON_RETRYABLE_KINDS.has(failure.kind) && failure.code !== "version_canceled" && failure.code !== "version_failed",
+        retryable: failure.code === UNWRITTEN || !NON_RETRYABLE_KINDS.has(failure.kind) && failure.code !== "version_canceled" && failure.code !== "version_failed",
       }
     }
   }
@@ -305,6 +319,8 @@ export function formatErrorNotice(lead: string, error: unknown): FormattedFailur
   const modelContext = hasAny(codes, MODEL_CONTEXT_CODES) || MODEL_CONTEXT_RE.test(inspect) || MODEL_CONTEXT_RE.test(lead)
 
   switch (category) {
+    case "machine_silent":
+      return { category, headline: `${cleanLead} — ${silent(inspect)}`, remedy, technical: copy, copy, retryable: true }
     case "missing_weights":
       return {
         category,

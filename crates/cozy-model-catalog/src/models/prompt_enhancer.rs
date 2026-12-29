@@ -78,7 +78,7 @@ pub struct EnhanceInput {
 pub const DIVIDE_SEGMENTS_TYPE_JSON: &str = r#"{"list":{"fields":[{"name":"start_s","type":"float"},{"name":"end_s","type":"float"}]}}"#;
 
 /// Typed JSON output schema for `_/prompt-enhancer/divide`.
-pub const DIVIDE_RESULT_JSON: &str = r#"{"fields":[{"name":"same","type":{"fields":[{"name":"look","type":"str"},{"name":"people","type":{"list":"str"}},{"name":"place","type":"str"},{"name":"light","type":"str"},{"name":"camera","type":"str"},{"name":"sound","type":"str"},{"name":"music","type":"str"}]}},{"name":"segments","type":{"list":{"fields":[{"name":"happens","type":"str"},{"name":"ends","type":"str"}]}}},{"name":"warnings","type":{"list":"str"}}]}"#;
+pub const DIVIDE_RESULT_JSON: &str = r#"{"fields":[{"name":"same","type":{"fields":[{"name":"look","type":"str"},{"name":"people","type":{"list":"str"}},{"name":"place","type":"str"},{"name":"light","type":"str"},{"name":"camera","type":"str"},{"name":"sound","type":"str"},{"name":"music","type":"str"}]}},{"name":"segments","type":{"list":{"fields":[{"name":"happens","type":"str"},{"name":"ends","type":"str"},{"name":"in_picture","type":{"list":"str"}},{"name":"place_in_picture","type":"bool"}]}}},{"name":"warnings","type":{"list":"str"}}]}"#;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -155,7 +155,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     id: "_/prompt-enhancer",
     aliases: &[],
     title: "Prompt Enhancer",
-    summary: "Weightless composable prompt enhancer calling Qwen-4 or a target model's official upsampler with 1024 px image capping and strict output validation",
+    summary: "Turns a few words into the full description that a picture or video model works best with, and divides a long shot into parts",
     runtime: RuntimeKind::Strassen,
     family: "prompt-enhancer",
     application: "prompt_enhancer:app",

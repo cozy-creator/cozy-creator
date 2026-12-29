@@ -157,7 +157,11 @@ impl Take<'_> {
         if let Some(failure) = &version.failure {
             take.insert("error".to_owned(), json!(failure));
             if full {
-                take.insert("fields".to_owned(), json!(version.fields));
+                let fields = version.fields.clone().map(|mut f| {
+                    super::video_timeline::upgrade_fields_map(&mut f);
+                    f
+                });
+                take.insert("fields".to_owned(), json!(fields));
                 if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
                 if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
             }
@@ -181,7 +185,11 @@ impl Take<'_> {
         }
         if full {
             // A stored authoring snapshot is different from a resolved executor request.
-            take.insert("fields".to_owned(), json!(version.fields));
+            let fields = version.fields.clone().map(|mut f| {
+                super::video_timeline::upgrade_fields_map(&mut f);
+                f
+            });
+            take.insert("fields".to_owned(), json!(fields));
             take.insert("outputs".to_owned(), json!(version.files));
             if version.execution_ms > 0 { take.insert("execution_ms".to_owned(), json!(version.execution_ms)); }
             if let Some(pickup) = &version.pickup { take.insert("pickup".to_owned(), json!(pickup)); }
@@ -251,7 +259,7 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     let mut node = Map::new();
     node.insert("kind".to_owned(), json!(view.kind));
     if let Some(plan) = &view.video_timeline {
-        node.insert(VIDEO_TIMELINE.to_owned(), plan.clone());
+        node.insert(VIDEO_TIMELINE.to_owned(), super::video_timeline::served(plan));
     }
     if let Some(asset_type) = &view.asset_type {
         node.insert(ASSET_TYPE.to_owned(), json!(asset_type));
@@ -478,7 +486,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, created_at_ms: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -545,7 +553,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
+        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), created_at_ms: None, run: Some(99), queued: false, asked: None, after: None, character_look: None, why: None, summing: None, summary: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");

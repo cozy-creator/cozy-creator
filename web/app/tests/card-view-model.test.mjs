@@ -534,17 +534,17 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmRest.showTakesRail, false)
   })
 
-  it("8. video_editing enables LeadIn, ContinueFrom, Corner, AssetEdit, and 320px footerRoom", () => {
+  it("8. video_editing enables Corner, AssetEdit, and 320px footerRoom without legacy pickup controls", () => {
     const node = makeNode({
       asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id }),
-      ui: { here: true, hereWords: true, continuing: true },
+      ui: { here: true, hereWords: true },
     })
     const vm = derive(node)
-    assert.deepEqual(vm.surface, { kind: "video_editing", showLeadIn: true })
+    assert.deepEqual(vm.surface, { kind: "video_editing" })
     assert.equal(vm.plays, false)
     assert.equal(vm.editing, true)
-    assert.equal(vm.showLeadIn, true)
-    assert.equal(vm.showContinueFrom, true)
+    assert.equal("showLeadIn" in vm, false)
+    assert.equal("showContinueFrom" in vm, false)
     assert.equal(vm.showCorner, true)
     assert.equal(vm.showToolLine, true)
     assert.equal(vm.showAssetEdit, true)
@@ -596,6 +596,21 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmWatch.editing, false)
     assert.equal(vmWatch.inFrameMode, "none")
     assert.ok(!classesOf(vmWatch).has("plays"))
+  })
+
+  it("9b. a video box with a timeline shows it, or its chat; an ordinary one keeps its page", () => {
+    const plan = { version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips: [] }
+    const box = (ui, fields = {}) => makeNode({ asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id, fields }), ui: { here: true, ...ui } })
+    for (const node of [box({}, { video_timeline: plan }), box({ hereWords: true }, { video_timeline: plan }), { ...box({ newTimeline: true }), asset: makeAsset({ kind: "video", tool: "_/minimax-h3/generate" }) }]) {
+      const vm = derive(node)
+      assert.deepEqual(vm.surface, { kind: "video_timeline", isWatching: false })
+      assert.deepEqual([vm.editing, vm.showCorner, vm.showToolLine, vm.showAssetEdit, vm.showUnder, vm.footerRoom], [false, false, false, false, false, 0])
+      assert.ok(classesOf(vm).has("planning"))
+      assert.deepEqual(derive({ ...node, ui: { ...node.ui, focusTab: "chat" } }).surface, { kind: "video_director_chat" })
+    }
+    assert.deepEqual(derive(box({ here: false }, { video_timeline: plan })).surface, { kind: "video_playing", plays: true, isWatching: false })
+    assert.deepEqual(derive(box({ hereWords: true }, { prompt: "A boat" })).surface, { kind: "video_editing" })
+    assert.deepEqual(derive(box({}, { prompt: "A boat" })).surface, { kind: "video_playing", plays: true, isWatching: false })
   })
 
   it("10. text_note uses text_asset in-frame, unfitted FocusFrame, and hides Takes rail", () => {

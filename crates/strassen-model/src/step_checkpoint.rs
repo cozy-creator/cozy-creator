@@ -89,6 +89,23 @@ struct Envelope<M> {
     blobs: Vec<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edit_source_dims: Option<(u32, u32, u8)>,
+    /// [`StepCheckpointWriter::in_try`].
+    #[serde(default)]
+    attempt: u64,
+}
+
+/// What a run goes on from, and the try it was paused in; `(0, None)` for a run that begins.
+pub fn resumed_try(req: &Request<'_>) -> AuthorResult<(u64, Option<Vec<u8>>)> {
+    let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) else { return Ok((0, None)) };
+    Ok((try_of(&raw)?, Some(raw)))
+}
+
+/// Which try a checkpoint was paused in; 0 in one that doesn't say.
+pub fn try_of(raw: &[u8]) -> AuthorResult<u64> {
+    let op = "step_checkpoint::try_of";
+    let envelope = raw.get(HEADER_BYTES..).ok_or_else(|| invalid_op(op, "truncated step checkpoint"))?;
+    let (env, _) = BinaryPacketReader::open::<Envelope<serde_json::Value>>(envelope).map_err(|e| invalid_op(op, e))?;
+    Ok(env.attempt)
 }
 
 /// Checked `usize` area `h * w` for latent grids and pixel canvases.
@@ -101,7 +118,7 @@ pub fn checked_grid_area(h: u32, w: u32, op: &str) -> AuthorResult<usize> {
 
 /// Validate checkpoint reference grid count, per-grid divisibility by `cell_divisor`, positive
 /// token count divisible by `token_multiple`, and overflow-safe summed token count.
-pub fn validate_ref_grids_tokens(
+pub(crate) fn validate_ref_grids_tokens(
     ref_grids: &[(u32, u32)],
     expected_count: usize,
     max_count: usize,
@@ -222,11 +239,18 @@ pub struct StepCheckpointWriter<M> {
     tensors: Vec<(TensorMeta, Vec<u8>)>,
     blobs: Vec<((String, u64), Vec<u8>)>,
     edit_source_dims: Option<(u32, u32, u8)>,
+    attempt: u64,
 }
 
 impl<M: Serialize> StepCheckpointWriter<M> {
     pub fn new(kind: &'static str, next_step: usize, total_steps: usize, meta: M) -> Self {
-        Self { kind, next_step, total_steps, meta, tensors: Vec::new(), blobs: Vec::new(), edit_source_dims: None }
+        Self { kind, next_step, total_steps, meta, tensors: Vec::new(), blobs: Vec::new(), edit_source_dims: None, attempt: 0 }
+    }
+
+    /// For a picture that may be made more than once: which try this one is, from 0. [`resumed_try`] gives it back.
+    pub fn in_try(mut self, attempt: u64) -> Self {
+        self.attempt = attempt;
+        self
     }
 
     fn push_raw_blob(&mut self, name: &str, bytes: Vec<u8>) -> AuthorResult<&mut Self> {
@@ -363,7 +387,7 @@ impl<M: Serialize> StepCheckpointWriter<M> {
         prefix[8..12].copy_from_slice(&STEP_CHECKPOINT_FORMAT_VERSION.to_le_bytes());
         let env = Envelope {
             kind: self.kind.to_owned(), next_step: self.next_step, total_steps: self.total_steps,
-            meta: self.meta, tensors: tensor_metas, blobs: blob_metas, edit_source_dims: self.edit_source_dims,
+            meta: self.meta, tensors: tensor_metas, blobs: blob_metas, edit_source_dims: self.edit_source_dims, attempt: self.attempt,
         };
         let mut w = BinaryPacketWriter::new_with_prefix(&prefix, &env, payload_cap).map_err(|e| invalid_op(&op, e))?;
         for bytes in tensor_bytes.iter().chain(blob_bytes.iter()) { w.push_bytes(bytes); }
@@ -735,7 +759,7 @@ mod tests {
             assert!(StepCheckpointWriter::new("model-a", bad_step, 6, sample_meta()).finish().is_err());
             let env = Envelope {
                 kind: "model-a".into(), next_step: bad_step, total_steps: 6, meta: sample_meta(),
-                tensors: vec![], blobs: vec![], edit_source_dims: None,
+                tensors: vec![], blobs: vec![], edit_source_dims: None, attempt: 0,
             };
             let raw = build_raw_envelope(STEP_CHECKPOINT_MAGIC, STEP_CHECKPOINT_FORMAT_VERSION, &env, &[], &[]);
             assert!(StepCheckpointReader::<TestMeta>::open(&raw, "model-a", 6).is_err());
@@ -750,7 +774,7 @@ mod tests {
             let env = Envelope {
                 kind: "model-a".into(), next_step: 1, total_steps: 4, meta: sample_meta(),
                 tensors: vec![TensorMeta { name: "latent".into(), shape, dtype: DType::F32, byte_len }],
-                blobs: vec![], edit_source_dims: None,
+                blobs: vec![], edit_source_dims: None, attempt: 0,
             };
             let raw = build_raw_envelope(STEP_CHECKPOINT_MAGIC, STEP_CHECKPOINT_FORMAT_VERSION, &env, &[payload.as_slice()], &[]);
             assert!(StepCheckpointReader::<TestMeta>::open(&raw, "model-a", 4).is_err());
@@ -766,7 +790,7 @@ mod tests {
                 TensorMeta { name: "x".into(), shape: vec![1], dtype: DType::F32, byte_len: 4 },
                 TensorMeta { name: "x".into(), shape: vec![1], dtype: DType::F32, byte_len: 4 },
             ],
-            blobs: vec![], edit_source_dims: None,
+            blobs: vec![], edit_source_dims: None, attempt: 0,
         };
         let z4 = [0u8; 4];
         let dup_raw = build_raw_envelope(STEP_CHECKPOINT_MAGIC, STEP_CHECKPOINT_FORMAT_VERSION, &dup_env, &[z4.as_slice(), z4.as_slice()], &[]);
@@ -777,7 +801,7 @@ mod tests {
                 kind: "model-a".into(), next_step: 1, total_steps: 4, meta: sample_meta(),
                 tensors: vec![],
                 blobs: vec![(EDIT_SOURCE_BLOB.into(), pixels.len() as u64)],
-                edit_source_dims: Some(dims),
+                edit_source_dims: Some(dims), attempt: 0,
             };
             let raw = build_raw_envelope(STEP_CHECKPOINT_MAGIC, STEP_CHECKPOINT_FORMAT_VERSION, &env, &[pixels.as_slice()], &[]);
             assert!(StepCheckpointReader::<TestMeta>::open(&raw, "model-a", 4).is_err());

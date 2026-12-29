@@ -224,6 +224,7 @@ export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "insta
   publish: { mark: "upload", word: "Publishing", nameless: "A package" },
   update: { mark: "install", word: "Update", nameless: "Cozy" },
   remove: { mark: "install", word: "Removed", nameless: "A model" },
+  clear: { mark: "install", word: "Cleared", nameless: "Old results and caches" },
   import: { mark: "download", word: "File", nameless: "Another project's file" },
   dataset_pull: { mark: "download", word: "Dataset", nameless: "A dataset" },
   dataset_push: { mark: "upload", word: "Dataset", nameless: "A dataset" },

@@ -38,6 +38,7 @@ struct Going {
     told: Instant,
     /// Told once somebody stops it.
     stop: Arc<Notify>,
+    asked: bool,
 }
 
 /// One of them, listed until this is dropped.
@@ -54,10 +55,18 @@ impl Calcifer {
 
     /// Stops operation `id`. None: it's over. False: it can't be stopped.
     pub(crate) fn stop_operation(&self, id: &str) -> Option<bool> {
-        let going = lock(&self.doings.going);
-        let one = going.values().find(|one| one.operation.id == id)?;
-        if one.operation.stops { one.stop.notify_one(); }
+        let mut going = lock(&self.doings.going);
+        let one = going.values_mut().find(|one| one.operation.id == id)?;
+        if one.operation.stops {
+            one.asked = true;
+            one.stop.notify_one();
+        }
         Some(one.operation.stops)
+    }
+
+    /// Whether Calcifer does anything but updating cozy.
+    pub(crate) fn does_more_than_update(&self) -> bool {
+        lock(&self.doings.going).values().any(|one| one.operation.kind != OperationKind::Update)
     }
 
     /// What Calcifer does with `machine` now, as a view of `projects` reads it. Another project's, or a locked one's, is its kind alone.
@@ -106,7 +115,7 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
             ..Default::default()
         };
         let project = project.map(|project| (project.id.clone(), project.root.clone()));
-        lock(&calcifer.doings.going).insert(id, Going { machine: machine.to_owned(), project, operation, seen: Default::default(), told: Instant::now(), stop: Arc::default() });
+        lock(&calcifer.doings.going).insert(id, Going { machine: machine.to_owned(), project, operation, seen: Default::default(), told: Instant::now(), stop: Arc::default(), asked: false });
         calcifer.machine_changed();
         Self { calcifer, id }
     }
@@ -190,6 +199,11 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
                 None => std::future::pending().await,
             }
         }
+    }
+
+    /// Whether somebody stopped it, and was told so.
+    pub(crate) fn asked(&self) -> bool {
+        lock(&self.calcifer.doings.going).get(&self.id).is_some_and(|one| one.asked)
     }
 
     /// Where it is now, in words.
@@ -280,5 +294,54 @@ mod tests {
         assert!(now.stage.is_empty() && (36..=40).contains(&now.eta_s.unwrap()), "what it waited isn't counted: {now:?}");
         film.share(0.4);
         assert_eq!((calcifer.operations_with("local", &["alpha".into()])[0].share, calcifer.operations_with("local", &[])[0].share), (Some(0.4), None));
+    }
+    /// A stop that comes at the same moment as the work's end counts as well: it was answered that it's stopped.
+    #[tokio::test]
+    async fn a_run_of_calcifers_own_is_canceled_at_its_row_until_its_last_step() {
+        use crate::store::RunJournal as _;
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Arc::new(Calcifer::open(dir.path()).unwrap());
+        let committed = Arc::new(AtomicBool::new(false));
+        let own = async |key: &str, sent: Arc<Notify>| {
+            let (its, committed) = (calcifer.clone(), committed.clone());
+            let work = move |here: crate::Here| async move {
+                let row = its.listed("local", None, OperationKind::Publish, "acme/pins", 0);
+                here.stopped_at(&row, async { sent.notified().await; Ok(()) }).await?;
+                committed.store(true, Ordering::Relaxed);
+                row.stage("committing");
+                std::future::pending::<()>().await;
+                Ok(serde_json::Value::Null)
+            };
+            calcifer.here(None, key, key, "test/own".into(), crate::store::Task::None, &Default::default(), vec![], work).await.unwrap().run.id
+        };
+        let mut told = calcifer.machines_changed();
+        let mut until = async |is: &dyn Fn(&[Operation]) -> bool| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let rows = calcifer.operations_with("local", &[]);
+                    if is(&rows) { return rows; }
+                    told.changed().await.unwrap();
+                }
+            }).await.expect("it never came")
+        };
+        for (key, first, then) in [("sending", false, false), ("sent, then stopped", true, false), ("stopped, then sent", false, true)] {
+            let sent = Arc::new(Notify::new());
+            let run = own(key, sent.clone()).await;
+            let rows = until(&|rows| rows.first().is_some_and(|row| row.stops)).await;
+            // Nothing else runs on this one thread between these.
+            if first { sent.notify_one(); }
+            assert_eq!(calcifer.stop_operation(&rows[0].id), Some(true));
+            if then { sent.notify_one(); }
+            until(&|rows| rows.is_empty()).await;
+            let ended = || calcifer.record(&calcifer.store().run(run.as_str()).unwrap().unwrap()).unwrap().status;
+            tokio::time::timeout(Duration::from_secs(30), async { while ended() != api::calcifer::Status::Canceled { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect(key);
+            assert!(!committed.load(Ordering::Relaxed), "{key}");
+        }
+        let sent = Arc::new(Notify::new());
+        sent.notify_one();
+        own("committing", sent).await;
+        let rows = until(&|rows| rows.first().is_some_and(|row| row.stage == "committing")).await;
+        assert_eq!(calcifer.stop_operation(&rows[0].id), Some(false), "it's too late for that");
     }
 }

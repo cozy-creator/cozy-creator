@@ -29,7 +29,7 @@ type Mark = "broken" | "slow" | "up" | "download" | "upload" | "install" | "work
  *  blinking while it runs inference; steady grey with nothing to do (plus a muted download arrow while speculatively preloading). Steady red
  *  first while something makes its runs slow (cl-913). */
 function marksOf(machine: Machine, doing: Doing[], speculative: SpeculativePreload[]): Mark[] {
-  if (machine.broken || machine.end_failed || machine.unreachable_since_ms || machine.rental?.unreachable_since_ms) return ["broken"]
+  if (machine.broken || machine.end_failed || machine.disk_full || machine.unreachable_since_ms || machine.rental?.unreachable_since_ms) return ["broken"]
   if (machine.state === "booting" || machine.state === "ending") return ["up"]
   if (machine.state !== "ready" && machine.state !== "stopped") return ["broken"]
   const kinds = new Set(

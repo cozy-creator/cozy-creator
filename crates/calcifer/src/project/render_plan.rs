@@ -623,16 +623,13 @@ fn preview(
             });
         }
     }
-    let held = asking.lock.asset(&asset.name);
     let key = asking.stand[i].inputs.as_ref();
     let retry = key.and_then(|key| asking.lock.seed_again(&asset.name, key));
     let draw = !bound.payload.contains_key("seed") && renderer.accepts.contains("seed");
     out.seed_policy = Some(
         if !draw {
             let own = bound.payload.get("seed").and_then(Value::as_u64);
-            out.reuse_take = held
-                .and_then(|held| held.made_of(key?, own, own))
-                .map(|v| v.number);
+            out.reuse_take = key.and_then(|key| asking.lock.made_of(&asset.name, key, own, own)).map(|v| v.number);
             if bound.payload.contains_key("seed") {
                 "fixed"
             } else {

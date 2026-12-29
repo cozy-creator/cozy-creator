@@ -10,8 +10,8 @@
 //!   availability probe, pre-rent announcement, graceful `"unavailable"` handling, background
 //!   `cozy machine keepalive` thread, and guaranteed RAII `Drop` teardown (`cozy machine end <pod> -y`).
 //! - [`ComfyRunner`]: probes ComfyUI git SHA + `custom_nodes` + `comfy_kitchen` + `torch` via
-//!   `cozy machine ssh` FIRST, skips execution on cache hit, and retries `--lowvram` / `--novram`
-//!   on OOM for 12–16 GiB GPUs.
+//!   `cozy machine ssh` FIRST, skips execution on cache hit, and tries its low-memory settings
+//!   under a memory limit and where a 12–16 GiB GPU runs out.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -428,6 +428,7 @@ impl CozyRunner {
         let fits = |hit: &CacheRecord| {
             hit.status == "ok"
                 && words::of(hit).is_some()
+                && words::all_new(hit)
                 && (roles.is_empty() || hit.metadata.get("edit_roles") == Some(&json!(roles)))
                 // Require cached records for models with a declared step schedule to carry a
                 // matching observed receipt step count rather than trusting requested steps (#5077).
@@ -504,7 +505,6 @@ impl CozyRunner {
         init_scratch_project(&self.cfg.cozy_bin, scratch_proj.path())?;
 
         // Build request payload JSON and matching `--file NAME=PATH` attachments.
-        let mut payload = build_cozy_bench_payload(model, case, &prompt_sent);
         let file_args = build_cozy_bench_file_args(model, case, &prompt_sent, cache);
         let req_path = scratch_proj.path().join("request.json");
 
@@ -512,6 +512,7 @@ impl CozyRunner {
         let mut cold_s: Option<f64> = None;
         let mut warm_times_s: Vec<f64> = Vec::new();
         let mut warm_exec_times_s: Vec<f64> = Vec::new();
+        let mut pictures: Vec<Value> = Vec::new();
         let mut kept_run_id: Option<String> = None;
         let mut kept_show: Option<Value> = None;
         let mut output_blob: Option<String> = None;
@@ -539,9 +540,12 @@ impl CozyRunner {
         for iter in 0..total_iters {
             let export_dir = scratch_proj.path().join(format!("export_{iter}"));
             fs::create_dir_all(&export_dir)?;
-            // The same request again is answered from the machine's memory. ComfyUI's runs count their seed up as well.
-            if let Some(seed) = payload.get_mut("seed") {
-                *seed = json!(case.seed + iter as u64);
+            // Each run computes everything: the same request again is answered from the machine's memory, and the same words' encoding is too.
+            // ComfyUI's runs have the same words and seeds.
+            let (words, seed) = (words::of_run(&prompt_sent, iter), case.seed + iter as u64);
+            let mut payload = build_cozy_bench_payload(model, case, &words);
+            if let Some(field) = payload.get_mut("seed") {
+                *field = json!(seed);
             }
             fs::write(&req_path, serde_json::to_string_pretty(&payload)?)?;
 
@@ -641,6 +645,12 @@ impl CozyRunner {
                         last_steps = observed_steps;
                     }
                     last_telemetry = KernelTelemetry::extract_from_run_show(&show_val);
+                    // ComfyUI is timed on the machine. The whole time here also has the way there and the result's way back.
+                    let on_machine = show_val["settled_at_ms"].as_f64().zip(show_val["started_at_ms"].as_f64()).map(|(end, start)| round3((end - start) / 1000.0));
+                    pictures.push(json!({
+                        "prompt": words, "seed": seed, "e2e_s": elapsed, "on_machine_s": on_machine,
+                        "text_encoded_s": last_telemetry.stages_ms.get("encoding prompt").map(|ms| round3(ms / 1000.0)),
+                    }));
                     if let Some(ms) = show_val
                         .get("execution_ms")
                         .and_then(Value::as_f64)
@@ -756,7 +766,7 @@ impl CozyRunner {
         } else {
             "ok".to_owned()
         };
-        let mut metadata = BTreeMap::new();
+        let mut metadata = BTreeMap::from([(words::PICTURES.to_owned(), Value::Array(pictures))]);
         if !roles.is_empty() {
             metadata.insert("edit_roles".into(), json!(roles));
         }
@@ -2506,7 +2516,7 @@ esac
             r#"#!/bin/sh
 cd "{}" || exit 1
 case "$1 $2" in
-  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\"}}" ;;
+  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\", \"started_at_ms\": 1000, \"settled_at_ms\": 3500, \"measurements\": {{\"attribution\": {{\"stages\": {{\"encoding prompt\": {{\"total_ms\": 1250.0}}}}}}}}}}" ;;
   "run "*)
     n=$(ls sent-*.json 2>/dev/null | wc -l | tr -d ' ')
     while [ $# -gt 0 ]; do
@@ -2528,6 +2538,10 @@ esac
         assert_eq!((saved.status.as_str(), saved.warm_times_s.len()), ("ok", 2), "{:?}", saved.error);
         let sent = |run: u32| serde_json::from_slice::<Value>(&fs::read(dir.path().join(format!("sent-{run}.json"))).unwrap()).unwrap();
         assert_eq!([0, 1, 2].map(|run| sent(run)["seed"].as_u64().unwrap()), [case.seed, case.seed + 1, case.seed + 2]);
+        let prompts = [0, 1, 2].map(|run| sent(run)["prompt"].clone());
+        assert_eq!(prompts, [0, 1, 2].map(|run| json!(words::of_run(&case.prompt, run))));
+        let kept = saved.metadata[words::PICTURES].as_array().unwrap().iter().map(|picture| (picture["prompt"].clone(), picture["on_machine_s"].as_f64(), picture["text_encoded_s"].as_f64()));
+        assert_eq!(kept.collect::<Vec<_>>(), prompts.map(|prompt| (prompt, Some(2.5), Some(1.25))));
         assert_eq!((saved.seed, saved.run_id.as_deref(), saved.width, saved.height), (Some(case.seed), Some("R-0"), Some(32), Some(32)));
         let kept = cache.blob_abs_path(saved.output_blob.as_deref().unwrap());
         assert_eq!(fs::read(kept).unwrap(), fs::read(dir.path().join("out-0.png")).unwrap());

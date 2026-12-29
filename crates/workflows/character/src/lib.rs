@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use cozy_model_catalog::models::{
-    character::{CropInput, LookInput, PrepareInput, SPEC},
+    character::{CropInput, FindInVideoInput, FramesInput, LookInput, PrepareInput, SPEC},
     qwen_image_2::ImageInput,
     qwen4::AskInput,
 };
@@ -17,6 +17,7 @@ use strassen_media::{RoundingMode, resize_lanczos_rgba8_premultiplied};
 use strassen_model::{EntrypointPrepareHints, TypedEntrypointPackage, TypedPrepareCtx};
 
 mod expressions;
+mod find;
 mod photos;
 
 #[derive(Debug, Clone, Serialize, Deserialize, WireSchema)]
@@ -45,8 +46,17 @@ const AUTO_TRIM_BG_CORNER_TOL: u8 = 8;
 /// Minimum non-background pixel fraction per row/column (`0.25%`) so isolated studio shadow or
 /// vignette specks cannot disable auto-trim or shift centering (`cr-712`).
 const AUTO_TRIM_MIN_DENSITY_FRACTION: f64 = 0.0025;
-/// Target white margin preserved around trimmed full-body subjects (~5% of subject span).
-const BODY_AUTO_TRIM_MARGIN_FRACTION: f64 = 0.05;
+/// Canonical aspect ratio for generated full-body front/back character turnaround panels (`cl-1850`).
+/// Standing human figures are naturally narrow (~0.35-0.50 W:H), so `9:16` packs ~16% more
+/// head-to-toe detail onto the person while eliminating wasted blank studio white side margins.
+const BODY_PANEL_ASPECT_RATIO: &str = "9:16";
+/// Target vertical white margin preserved above head and below shoes (~4% of union height).
+const BODY_AUTO_TRIM_MARGIN_Y_FRACTION: f64 = 0.04;
+/// Target horizontal white margin per panel side (~8% of widest figure width, `cl-1850`).
+const BODY_AUTO_TRIM_MARGIN_X_FRACTION: f64 = 0.08;
+/// Cap horizontal padding per panel side at ~3% of union height so wide coats/dresses keep a
+/// compact center gutter without clipping (`cl-1850`).
+const BODY_AUTO_TRIM_MAX_X_OF_HEIGHT_FRACTION: f64 = 0.03;
 
 #[inline]
 fn is_studio_white_rgba(px: &[u8]) -> bool {
@@ -250,12 +260,14 @@ fn crop_panel_rgba8(rgba: &[u8], width: usize, height: usize, rect: CropRect) ->
 }
 
 /// Auto-trim excess blank pure-white outer margins on front & back full-body panels using a
-/// shared panel size so both views preserve exact 1:1 subject scale, zero aspect distortion, a
-/// clean ~4–6% pure-white margin, and exact 50/50 split symmetry for `_/character/look` (`cr-677`).
+/// shared panel size so both views preserve exact 1:1 subject scale, zero aspect distortion,
+/// tight width-proportional horizontal padding (`cl-1850`), comfortable vertical head/shoe margin,
+/// and exact 50/50 split symmetry for `_/character/look` (`cr-677`).
 fn stitch_body_panels_trimmed_rgba8(
     left: (&[u8], usize, usize),
     right: (&[u8], usize, usize),
-    margin_fraction: f64,
+    margin_x_fraction: f64,
+    margin_y_fraction: f64,
 ) -> Result<(u32, u32, Vec<u8>)> {
     let (left_rgba, lw, lh) = left;
     let (right_rgba, rw, rh) = right;
@@ -292,9 +304,16 @@ fn stitch_body_panels_trimmed_rgba8(
     let max_y = (lb.y as usize + lb.height as usize).max(rb.y as usize + rb.height as usize);
     let union_h = max_y.saturating_sub(min_y);
     let max_subj_w = (lb.width as usize).max(rb.width as usize);
-    let pad = ((max_subj_w.max(union_h) as f64) * margin_fraction.max(0.0)).round() as usize;
-    let out_pw = snap_even_within(max_subj_w.saturating_add(pad.saturating_mul(2)), lw);
-    let out_ph = snap_even_within(union_h.saturating_add(pad.saturating_mul(2)), lh);
+    // Size vertical margin from standing height and horizontal margin from actual figure width
+    // (capped against union height) so blank white side bars and the center gutter stay compact
+    // without ever clipping wide sleeves, coats, or dresses (`cl-1850`).
+    let pad_y = ((union_h as f64) * margin_y_fraction.max(0.0)).round() as usize;
+    let raw_pad_x = ((max_subj_w as f64) * margin_x_fraction.max(0.0)).round() as usize;
+    let max_pad_x = ((union_h as f64) * BODY_AUTO_TRIM_MAX_X_OF_HEIGHT_FRACTION).round() as usize;
+    let min_pad_x = if margin_x_fraction > 0.0 && max_subj_w >= 32 { 2 } else { 0 };
+    let pad_x = raw_pad_x.min(max_pad_x.max(min_pad_x)).max(min_pad_x);
+    let out_pw = snap_even_within(max_subj_w.saturating_add(pad_x.saturating_mul(2)), lw);
+    let out_ph = snap_even_within(union_h.saturating_add(pad_y.saturating_mul(2)), lh);
     if out_pw == lw && out_ph == lh {
         return stitch_rgba8_side_by_side((left_rgba, lw, lh), (&right_norm, lw, lh), None);
     }
@@ -374,6 +393,7 @@ fn crop_input(source: &Image, rect: CropRect) -> Result<CropInput> {
         y: rect.y,
         width: rect.width,
         height: rect.height,
+        side: None,
     })
 }
 
@@ -496,7 +516,8 @@ async fn stitch_body_side_by_side(
             right_img.width() as usize,
             right_img.height() as usize,
         ),
-        BODY_AUTO_TRIM_MARGIN_FRACTION,
+        BODY_AUTO_TRIM_MARGIN_X_FRACTION,
+        BODY_AUTO_TRIM_MARGIN_Y_FRACTION,
     )?;
     req.image_from_host(
         HostImage::from_rgba8(w, h, pixels)?,
@@ -528,6 +549,8 @@ pub fn package() -> TypedEntrypointPackage {
         .with_entrypoint(&CROP_REGISTRATION, |input: &CropInput, ctx| {
             stage(ctx, std::slice::from_ref(&input.image), true)
         })
+        .with_entrypoint(&FIND_IN_VIDEO_REGISTRATION, |_: &FindInVideoInput, ctx| stage(ctx, &[], false))
+        .with_entrypoint(&FRAMES_REGISTRATION, |_: &FramesInput, ctx| stage(ctx, &[], false))
         .with_entrypoint(&LOOK_REGISTRATION, |input: &LookInput, ctx| {
             stage(ctx, &[input.body.clone(), input.face.clone()], true)
         })
@@ -600,7 +623,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
         req,
         &[photos.wide.clone(), head.staged_ref()],
         FRONT_VIEW,
-        "3:4",
+        BODY_PANEL_ASPECT_RATIO,
         input.seed,
         4.0,
         false,
@@ -611,7 +634,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
         req,
         &[front.staged_ref()],
         BACK_VIEW,
-        "3:4",
+        BODY_PANEL_ASPECT_RATIO,
         input.seed.map(|s| s.wrapping_add(1)),
         4.0,
         false,
@@ -646,7 +669,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
 
 /// The existing face stays with the Look. Split the body sheet into front and back
 /// halves via the internal crop child so Engine grants each half to `qwen-image-2`,
-/// edit front and back independently at 3:4, and stitch them side-by-side.
+/// edit front and back independently at 9:16, and stitch them side-by-side.
 #[entrypoint(package = "_/character")]
 async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let change = input.instruction.trim();
@@ -674,7 +697,7 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
         req,
         &[old_front.staged_ref(), neutral_face.staged_ref()],
         &front_prompt,
-        "3:4",
+        BODY_PANEL_ASPECT_RATIO,
         input.seed,
         4.0,
         true,
@@ -689,7 +712,7 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
         req,
         &[old_back.staged_ref(), new_front.staged_ref()],
         &back_prompt,
-        "3:4",
+        BODY_PANEL_ASPECT_RATIO,
         input.seed.map(|s| s.wrapping_add(1)),
         4.0,
         true,
@@ -716,11 +739,32 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
         region,
     )
     .map_err(invalid)?;
+    let (width, height) = (input.width, input.height);
+    let longer = f64::from(width.max(height));
+    let scaled = |side: u32, wanted: u32| (f64::from(side) * f64::from(wanted) / longer).round().max(1.0) as u32;
+    let (width, height, pixels) = match input.side.map(|side| (scaled(width, side), scaled(height, side))) {
+        Some((w, h)) if (w, h) != (width, height) => {
+            let sizes = [width, height, w, h].map(|side| side as usize);
+            let scaled = resize_lanczos_rgba8_premultiplied(&pixels, sizes[0], sizes[1], sizes[2], sizes[3], RoundingMode::TiesToEven);
+            (w, h, scaled.map_err(invalid)?)
+        }
+        _ => (width, height, pixels),
+    };
     req.image_from_host(
-        HostImage::from_rgba8(input.width, input.height, pixels)?,
+        HostImage::from_rgba8(width, height, pixels)?,
         &ImageEncode::rgba_png(),
     )
     .await
+}
+
+#[entrypoint(package = "_/character")]
+async fn find_in_video(req: &mut Request<'_>, input: FindInVideoInput) -> Result<find::Found> {
+    find::find(req, input).await
+}
+
+#[entrypoint(package = "_/character")]
+async fn frames(req: &mut Request<'_>, input: FramesInput) -> Result<find::Frames> {
+    find::frames(req, input).await
 }
 
 const FRONT_VIEW: &str = "Single head-to-toe studio catalog photograph of one adult standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image2>. Take their clothing and build from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";
@@ -856,7 +900,7 @@ mod tests {
         let front_in = build_draw_input(
             &["wide.png".into(), "head.png".into()],
             FRONT_VIEW,
-            "3:4",
+            BODY_PANEL_ASPECT_RATIO,
             Some(42),
             4.0,
             false,
@@ -864,6 +908,7 @@ mod tests {
         .unwrap();
         assert!(!front_in.turbo, "character reference generation must use 40-step Base (turbo: false)");
         assert_eq!(front_in.megapixels, 4.0);
+        assert_eq!(BODY_PANEL_ASPECT_RATIO, "9:16");
 
         let expr_in = build_draw_input(
             &["head.png".into()],
@@ -910,23 +955,26 @@ mod tests {
         let right = make_panel(92, 44, [30, 65, 48, 255]);
 
         // Dual-panel body stitch with shared vertical horizon lock (`min_y=40`, `max_y=364`,
-        // `union_h=324`): 100×324 span + 5% of 324 (=16px) each side -> 132×356 per panel ->
-        // 264×356 stitched while keeping exact 50/50 split symmetry for `look()` and preserving
-        // front/back feet horizon alignment (`cr-712`).
+        // `union_h=324`): vertical pad = round(324 * 0.04) = 13 -> out_ph = 350; horizontal pad =
+        // round(100 * 0.08) = 8 (capped <= round(324 * 0.03) = 10) -> out_pw = 116 per panel ->
+        // 232×350 stitched (narrower portrait 0.66:1 aspect ratio, zero wasted side white bars),
+        // keeping exact 50/50 split symmetry for `look()` and feet horizon alignment (`cr-712`, `cl-1850`).
         let (out_w, out_h, stitched) = stitch_body_panels_trimmed_rgba8(
             (&left, pw, ph),
             (&right, pw, ph),
-            BODY_AUTO_TRIM_MARGIN_FRACTION,
+            BODY_AUTO_TRIM_MARGIN_X_FRACTION,
+            BODY_AUTO_TRIM_MARGIN_Y_FRACTION,
         )
         .unwrap();
-        assert_eq!((out_w, out_h), (264, 356));
+        assert_eq!((out_w, out_h), (232, 350));
+        assert!((out_w as f64) / (out_h as f64) < 1.05, "narrow standing sheet must stay compact");
         let (lb, rb) = split_side_by_side_bounds(out_w, out_h).unwrap();
-        assert_eq!((lb.width, rb.width), (132, 132));
-        // Verify clean 16px white margin on outer corners AND intact jacket + interior white shirt!
+        assert_eq!((lb.width, rb.width), (116, 116));
+        // Verify clean 8px horizontal / 13px vertical white margin AND intact jacket + interior white shirt!
         assert!(is_studio_white_rgba(&stitched[0..4]));
-        let fg_off = ((16 * out_w as usize) + 16) * 4;
+        let fg_off = ((13 * out_w as usize) + 8) * 4;
         assert_eq!(&stitched[fg_off..fg_off + 4], &[25, 70, 50, 255]);
-        let shirt_off = (((16 + 80) * out_w as usize) + (16 + 40)) * 4;
+        let shirt_off = (((13 + 80) * out_w as usize) + (8 + 40)) * 4;
         assert_eq!(&stitched[shirt_off..shirt_off + 4], &[255, 255, 255, 255]);
 
         // Both halves contain 100% of their non-white subject pixels.
@@ -934,12 +982,33 @@ mod tests {
         let expected_fg = count_non_white(&left) + count_non_white(&right);
         assert_eq!(count_non_white(&stitched), expected_fg, "auto-trim must clip ZERO subject pixels");
 
+        // Wide coat/dress pose (170x320 inside a 225x400 9:16 panel): horizontal pad caps cleanly
+        // at 3% of height (10px) so zero pixels clip and aspect stays compact.
+        let (pw9, ph9) = (225usize, 400usize);
+        let mut wide = solid_rgba(pw9, ph9, [255, 255, 255, 255]);
+        for y in 40..360 {
+            for x in 27..197 {
+                let off = (y * pw9 + x) * 4;
+                wide[off..off + 4].copy_from_slice(&[60, 40, 80, 255]);
+            }
+        }
+        let (ww, wh, w_stitched) = stitch_body_panels_trimmed_rgba8(
+            (&wide, pw9, ph9),
+            (&wide, pw9, ph9),
+            BODY_AUTO_TRIM_MARGIN_X_FRACTION,
+            BODY_AUTO_TRIM_MARGIN_Y_FRACTION,
+        )
+        .unwrap();
+        assert_eq!((ww, wh), (380, 346));
+        assert_eq!(count_non_white(&w_stitched), count_non_white(&wide) * 2, "wide coat/dress must clip zero pixels");
+
         // All-white panels fall back cleanly without shrinking or erroring.
         let blank = solid_rgba(64, 64, [255, 255, 255, 255]);
         let (bw, bh, b_out) = stitch_body_panels_trimmed_rgba8(
             (&blank, 64, 64),
             (&blank, 64, 64),
-            BODY_AUTO_TRIM_MARGIN_FRACTION,
+            BODY_AUTO_TRIM_MARGIN_X_FRACTION,
+            BODY_AUTO_TRIM_MARGIN_Y_FRACTION,
         )
         .unwrap();
         assert_eq!((bw, bh), (128, 64));
@@ -962,7 +1031,7 @@ mod tests {
         let (front, back, face) = ([25, 70, 50, 255], [160, 40, 30, 255], solid_rgba(400, 200, [90, 90, 90, 255]));
         for figure_w in [60, 150, 240] {
             let (l, r) = (panel(figure_w, front), panel(figure_w, back));
-            let (w, h, body) = stitch_body_panels_trimmed_rgba8((&l, pw, ph), (&r, pw, ph), BODY_AUTO_TRIM_MARGIN_FRACTION).unwrap();
+            let (w, h, body) = stitch_body_panels_trimmed_rgba8((&l, pw, ph), (&r, pw, ph), BODY_AUTO_TRIM_MARGIN_X_FRACTION, BODY_AUTO_TRIM_MARGIN_Y_FRACTION).unwrap();
             let (picture, (all_w, all_h)) = strassen_media::character_picture((&face, (400, 200)), (&body, (w, h))).unwrap();
             let at = |y: u32| <[u8; 4]>::try_from(&picture[((y * all_w + (1024 + all_w) / 2) * 4) as usize..][..4]).unwrap();
             assert_eq!([at(all_h / 4), at(all_h * 3 / 4)], [front, back], "a sheet of {w}x{h}");
@@ -1047,7 +1116,8 @@ mod tests {
         let (out_w, out_h, stitched) = stitch_body_panels_trimmed_rgba8(
             (&left, pw, ph),
             (&right, pw, ph),
-            BODY_AUTO_TRIM_MARGIN_FRACTION,
+            BODY_AUTO_TRIM_MARGIN_X_FRACTION,
+            BODY_AUTO_TRIM_MARGIN_Y_FRACTION,
         )
         .unwrap();
         let half_w = (out_w / 2) as usize;

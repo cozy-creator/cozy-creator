@@ -2,15 +2,15 @@
 //! (`step_rows` / `needs`) for MiniMax-H3, Upscale, and Orbit requests.
 
 use strassen::adapter::InferenceProfile;
-use strassen::prelude::AuthorResult;
+use strassen::prelude::{AuthorResult, ClipGrid, thin_clip_range};
 use strassen::{Error, Result};
 use strassen_media::fit::resample_frame_count_at_fps;
 
 use super::av_context::read_media_raw_bytes;
-use super::invalid_op;
+use super::{h3_vae_latent_pixel_ranges, invalid_op};
 use super::upscale::resolve_upscale_draft_hw;
 use crate::continuation::{
-    AVContext, CONTEXT_FRAMES, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, RetakePlan,
+    AVContext, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, RetakePlan,
 };
 use crate::orbit::ORBIT_GENERATED_FRAMES;
 use crate::plugin_video_req::{
@@ -19,12 +19,12 @@ use crate::plugin_video_req::{
 };
 use crate::ref2va::{
     H3_QWEN_VIDEO_SAMPLE_FPS, H3_REFERENCE_IMAGE_SHORT_EDGE, RefKind, clip_canvas_size,
-    clip_pruning, within_ratio,
+    thins_clips, within_ratio,
 };
 use crate::upscale::{LatentResizer3DConfig, Upscale2kPlan, latent_resizer_bytes};
 use crate::{
     H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES,
-    H3_MIN_FRAMES, H3_PATCH_SIZE, H3SequenceGeometry, MinimaxH3Error, align_num_frames,
+    H3_MIN_FRAMES, H3_PATCH_SIZE, H3SequenceGeometry, KeyframeAnchor, MinimaxH3Error, align_num_frames,
     audio_latent_num_frames, video_latent_num_frames,
 };
 
@@ -154,11 +154,13 @@ pub(super) fn resolve_reference_image_short_edge(
     *candidates.last().unwrap_or(&256)
 }
 
-/// The rows of one denoise step, and into how many stretches they fall that are modulated alike.
+/// The rows of one denoise step, how many of them it makes, where the others are only read, and into how many stretches they fall
+/// that are modulated alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StepRows {
     pub(crate) fewest: usize,
     pub(crate) most: usize,
+    pub(crate) made: usize,
     pub(crate) stretches: usize,
 }
 
@@ -177,8 +179,15 @@ impl MinimaxH3Request {
             _ => None,
         };
         let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
-        let pruning = clip_pruning(profile);
-        let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
+        // Of a clip of `frames` frames at `w` x `h`, as it's encoded.
+        let kept = |w: u32, h: u32, frames: usize, latent_frames: usize| {
+            let (rows, columns) = ((h / H3_CANVAS_MULTIPLE) as usize, (w / H3_CANVAS_MULTIPLE) as usize);
+            if thins_clips(profile) {
+                thin_clip_range(&ClipGrid { rows, columns, encoded_from: &h3_vae_latent_pixel_ranges(frames, latent_frames) })
+            } else {
+                (rows * columns * latent_frames, rows * columns * latent_frames)
+            }
+        };
         let mut may_stay = 0;
         // The words, the sound and the video itself. A picture or a carried part comes with words of its own at most.
         let mut stretches = 3;
@@ -196,16 +205,18 @@ impl MinimaxH3Request {
         let target =
             H3SequenceGeometry::build(self.width, self.height, frames, 128, Vec::new()).map_err(geometry)?;
         let mut rows = target.total_tokens - if self.generate_audio { 0 } else { target.audio_tokens };
+        let made = rows;
         if let Some(plate) = plate {
-            let (fewest, most) = kept(plate.guide_video_latents as usize * target.rows_per_frame);
+            let (fewest, most) =
+                kept(self.width, self.height, plate.guide_frames as usize, plate.guide_video_latents as usize);
             rows += fewest + plate.guide_audio_rows;
             may_stay += most - fewest;
             stretches += 2;
         }
 
-        let last = self.last_frame.is_some()
-            || redo.as_ref().is_some_and(|redo| redo.plan.last_frame_anchor.is_some());
-        let keyframes = usize::from(self.first_frame.is_some()) + usize::from(last);
+        // A retake is held to the take's own frame at its end where no picture of its own is.
+        let own_end = self.keyframes.iter().any(|pinned| pinned.at == KeyframeAnchor::Last);
+        let keyframes = self.keyframes.len() + usize::from(!own_end && redo.as_ref().is_some_and(|redo| redo.plan.last_frame_anchor.is_some()));
         let seen = if self.qwen3vl_mode_str() == "fl2va" {
             reference_image_vision_tokens(self.width, self.height)
         } else {
@@ -225,7 +236,7 @@ impl MinimaxH3Request {
             }
             (None, Some(redo), _) => taken(redo.prefix_frames),
             (None, None, Some(pickup)) if pickup.take_video.is_some() => {
-                taken(pickup.frames_carried(pickup.frames_before()).unwrap_or(CONTEXT_FRAMES[0]))
+                taken(pickup.frames_from_video())
             }
             _ => 0,
         };
@@ -251,7 +262,7 @@ impl MinimaxH3Request {
                     vision += reference_video_vision_tokens(clip.width, clip.height, frames, f64::from(H3_FPS));
                     // The text encoder sees two frames for each second: each pair with its time in words before it.
                     stretches += 2 + 2 * frames.div_ceil(12).div_ceil(2);
-                    let (fewest, most) = kept(latent_frames * rows_of(clip.width, clip.height));
+                    let (fewest, most) = kept(clip.width, clip.height, frames, latent_frames);
                     rows += fewest;
                     may_stay += most - fewest;
                     if reference.has_audio.unwrap_or(false) {
@@ -269,7 +280,7 @@ impl MinimaxH3Request {
             vision += reference_image_vision_tokens(w, h);
             stretches += 3;
         }
-        Ok(StepRows { fewest: rows + vision, most: rows + vision + may_stay, stretches })
+        Ok(StepRows { fewest: rows + vision, most: rows + vision + may_stay, made, stretches })
     }
 
     /// What a redo of a part of `source` renders.
@@ -343,7 +354,7 @@ impl MinimaxH3UpscaleRequest {
         let rows = plan.windows.iter().map(|window| window.num_rows).max()?;
         let resizer = LatentResizer3DConfig::canonical();
         let latents = plan.upscale_passes_latent_hw.iter().map(|&hw| latent_resizer_bytes(&resizer, latent_frames as usize, hw)).max();
-        Some((StepRows { fewest: rows, most: rows, stretches: 3 }, latents.unwrap_or(0)))
+        Some((StepRows { fewest: rows, most: rows, made: rows, stretches: 3 }, latents.unwrap_or(0)))
     }
 }
 

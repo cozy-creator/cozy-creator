@@ -21,27 +21,27 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_media::edit_frame::{
     OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
-    outpaint_paste_allowed, plan_unpadded_overlap_placement, settle_pure_outpaint,
+    plan_unpadded_overlap_placement, settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
-    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
+    ImageDitEditFinish, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     bytes_to_vae_f16_nchw, compress_staged_ref_latents, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, encode_image_dit_prompt, finish_rgba8_webp_output,
-    import_rope_pair, log_spatial_prune_stats, prepare_flow_outpaint_from_device,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
+    decoded_host_tensor_to_rgba8, encode_image_dit_prompt, finish_image_dit_edit_rgba8,
+    finish_rgba8_webp_output, import_rope_pair, log_spatial_prune_stats,
+    prepare_flow_outpaint_from_device, prepare_staged_image_references,
+    reference_conditioned_torch_cpu_noise,
 };
 use strassen_model::staged_media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
-    ImageDitResolvedLayout, InPlaceEditSnapback, ModelError, PrepareMeta, StepCheckpointReader,
-    StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage,
-    TypedPrepareCtx, active_primary_edit_frame, catalog_edit_frame, checked_grid_area,
-    crop_rgba8_box, image_dit_package, maybe_apply_in_place_edit_snapback_rgba8,
+    ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
+    TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
+    active_primary_edit_frame, catalog_edit_frame, checked_grid_area, image_dit_package,
     plan_image_dit_geometry, resolve_prepared_or, vae_slot_mount,
     validate_compressed_ref_grids_and_offset,
 };
@@ -230,7 +230,7 @@ const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 /// Distilled `flow_map` with continuous 4D RoPE, `cr-612`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KleinPrefixOptPolicy {
-    /// Optional pre-DiT Spatial-PCRG + 2×2 centroid pooling applied to reference image latents.
+    /// Optional thinning and 2×2 centroid pooling before the DiT, applied to reference image latents.
     pub spatial_prune: Option<SpatialRefPruneConfig>,
 }
 
@@ -750,12 +750,28 @@ async fn run_klein_entrypoint<'r>(
                 (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached),
                 latent_blend.clone(),
             );
+            // As one batch where that fits, if need be in groups of heads. One pass after the other needs about half the memory (cr-733).
+            let together = *neg_seq == pos_seq && {
+                let bf16 = |shape: [usize; 2]| TensorDesc::contiguous(shape, DType::Bf16);
+                let mut inputs = vec![("latent", bf16([img_tokens, cfg.in_channels])), ("t_sin", bf16([1, cfg.timestep_channels]))];
+                let (pos, neg) = (&pos_branch.0, &neg_branch.0);
+                inputs.extend([("txt", &pos.0), ("mod_txt", &pos.1), ("cos", &pos.2), ("sin", &pos.3), ("neg", &neg.0), ("mod_neg", &neg.1)].map(|(name, tensor)| (name, tensor.desc().clone())));
+                if let Some((refs, mod_refs)) = &pos.4 {
+                    inputs.extend([("refs", refs.desc().clone()), ("mod_refs", mod_refs.desc().clone())]);
+                }
+                req.fits(&inputs, |ops, v| {
+                    let refs = (v.len() > 8).then(|| (v[8], v[9]));
+                    let branches = Branches { cond: (v[2], v[3], v[4], v[5], refs), uncond: (v[6], v[7], v[4], v[5], refs) };
+                    let preds = flux3_klein_cached_step_pair(ops, &cfg, v[0], v[1], branches, true, &attention)?;
+                    Ok([Some(preds.cond), preds.uncond].into_iter().flatten().collect())
+                })?
+            };
             let guided =
                 Guided::new(pos_branch, neg_branch, Guidance::Cfg { scale: layout.guidance_scale });
             req.sample_resumable(init_f32, start_step, &sampler, &guided, |ops, x_f32, st, br| {
                 let preds = flux3_klein_cached_step_pair(
                     ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?,
-                    Branches { cond: br.cond.0, uncond: br.uncond.0 }, &attention,
+                    Branches { cond: br.cond.0, uncond: br.uncond.0 }, together, &attention,
                 )?;
                 apply_flow_outpaint_preds(ops, preds, x_f32, st, br.cond.1)
             })
@@ -819,43 +835,25 @@ async fn run_klein_entrypoint<'r>(
         req, &final_latent, rows as usize, cols as usize, VAE_SLOT, &vae_cfg,
     )
     .await?;
-    let mut rgba_full = decoded_host_tensor_to_rgba8(
+    let rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    let interior_preserve_post = !layout.upscale
-        && !layout.references.is_empty()
-        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
-    let (rgba_out, out_w, out_h) = if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
-        (&outpaint_mask, &raw_edit_source, &layout.edit_frame, layout.references.first())
-    {
-        let paste = outpaint_paste_allowed(
-            Some(mask), frame, source.src_width, source.src_height, layout.width, layout.height,
-        );
-        paste_original_rgba8(&mut rgba_full, canvas, mask, paste).map_err(|e| AuthorError::InvalidOp {
-            op: "flux3_klein::paste_original".into(),
-            detail: e.to_string(),
-        })?;
-        crop_rgba8_box(rgba_full, layout.width, layout.height, layout.single_ref_crop_box)
-    } else {
-        let (cropped, cw, ch) =
-            crop_rgba8_box(rgba_full, layout.width, layout.height, layout.single_ref_crop_box);
-        let snapped = maybe_apply_in_place_edit_snapback_rgba8(
-            req,
-            cropped,
-            cw,
-            ch,
-            InPlaceEditSnapback {
-                has_edit_target: layout.has_edit_target,
-                upscale: layout.upscale,
-                interior_preserve: interior_preserve_post,
-                edit_frame: layout.edit_frame,
-                primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
-                model_label: "flux.3-klein",
-            },
-        )
-        .await?;
-        (snapped, cw, ch)
-    };
+    let (rgba_out, out_w, out_h) = finish_image_dit_edit_rgba8(
+        req,
+        rgba_full,
+        layout.width,
+        layout.height,
+        ImageDitEditFinish::for_layout(
+            layout,
+            outpaint_mask.as_deref(),
+            raw_edit_source.as_ref(),
+            total_cond_refs,
+            (layout.width, layout.height),
+            FLUX3_KLEIN_OUTPAINT_BLEND,
+            "flux.3-klein",
+        ),
+    )
+    .await?;
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
     finish_rgba8_webp_output(req, rgba_out, out_w, out_h, None).await
@@ -1036,6 +1034,7 @@ mod tests {
     use cozy_plugin_spec::{MediaKind, SchemaError, StagedInputs};
     use serde_json::json;
     use strassen_media::edit_frame::EditFrame;
+    use strassen_media::edit_preserve::paste_original_rgba8;
     use strassen_model::diffusion::{
         PreparedImageRefRgba, bytes_to_vae_bf16_nchw, prepare_image_reference_rgba,
     };

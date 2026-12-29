@@ -56,14 +56,13 @@ pub(super) async fn check(State(api): State<Arc<Api>>, Path(id): Path<String>, Q
     reader.map_err(|error| Refusal(Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't start reading: {error}."))))?;
     let (mut done, wrong) = told.await.map_err(|_| Refusal(Error::internal("check_files", "The check of the files broke off.")))?;
     if wrong.is_empty() { return Ok(Json(done)); }
-    let scope = crate::private_io::of_output(&landing(&project.root)).map_err(Refusal)?;
     // This computer's machine has the same file under a second name, not another copy.
     let others = api.calcifer.store().machines().map_err(Refusal::from)?.into_iter().map(|machine| machine.name).filter(|name| name != "local").collect::<Vec<_>>();
     let host = Host::new(&api);
     for (sha256, why) in wrong {
         let mut machine = None;
         for other in &others {
-            if crate::private_io::context(scope.clone(), host.fetchable(&sha256, other)).await {
+            if host.fetchable(&project.folder.dir, &sha256, other).await {
                 machine = Some(other.clone());
                 break;
             }
@@ -75,7 +74,10 @@ pub(super) async fn check(State(api): State<Arc<Api>>, Path(id): Path<String>, Q
 
 /// The takes the file `sha256` is of, `shot.3`, and the runs that left it here, `run 12`.
 fn used_by(lock: &Lock, sha256: &str) -> Vec<String> {
-    let of = |asset: &folder::Asset| asset.on_record().filter(|version| version.kept().any(|file| file == sha256)).map(|version| format!("{}.{}", asset.name, version.number)).collect::<Vec<_>>();
+    let of = |asset: &folder::Asset| asset.on_record().filter(|version| version.kept().any(|file| file == sha256)).map(|version| match version.of_shot {
+        Some(_) => format!("{}'s film {}", asset.name, folder::shown(version.number)),
+        None => format!("{}.{}", asset.name, version.number),
+    }).collect::<Vec<_>>();
     lock.assets.values().flat_map(of).chain(lock.runs.iter().filter(|file| file.sha256 == sha256).map(|file| format!("run {}", file.run))).collect()
 }
 

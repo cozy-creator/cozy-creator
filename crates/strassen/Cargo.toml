@@ -41,7 +41,6 @@ name = "cr434_gpu_conformance"
 required-features = ["test-hooks"]
 
 [dependencies]
-aws-lc-rs.workspace = true
 cozy-inputs-derive.workspace = true
 cozy-plugin-spec.workspace = true
 cozytensors.workspace = true

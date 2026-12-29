@@ -56,7 +56,7 @@ pub(crate) struct Call<'a> {
     pub own: Option<usize>,
     pub lock: &'a Lock,
     pub stand: &'a [Standing],
-    /// Files kept by a machine that's gone: nothing reads them.
+    /// Files that no machine has any more. Naming one is refused; what a take left to be gone on from is done without.
     pub gone: &'a BTreeSet<String>,
     /// Pick up from here, the one way a box's pickup is filled.
     pub pickup: Option<&'a Pickup>,
@@ -186,6 +186,8 @@ struct Binder<'a> {
     inline_overflow: Option<String>,
     /// A bad Character selection is never silently omitted from a shot.
     character_error: Option<String>,
+    /// The first box named here whose file can't be had, and why: what a person put in is never left out of a run.
+    lost: Option<(String, String)>,
     selected_looks: HashMap<usize, (String, bool)>,
 }
 
@@ -213,6 +215,7 @@ impl<'a> Binder<'a> {
             used_inline: BTreeSet::new(),
             inline_overflow: None,
             character_error: None,
+            lost: None,
             selected_looks: HashMap::new(),
         }
     }
@@ -314,6 +317,9 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     binder.fields()?;
     if let Some(message) = binder.character_error {
         return Err(Error::new(Kind::Validation, "character_reference", message));
+    }
+    if let Some((name, message)) = binder.lost {
+        return Err(Error::new(Kind::NotFound, "file_missing", message).remedy(format!("Render {name} again, or take it out of {}.", call.name)));
     }
     binder.apply_slot_bindings();
     let declared = &call.callable.request;
@@ -582,11 +588,36 @@ impl<'a> Binder<'a> {
         if !field.is_inferable() {
             return None;
         }
-        // Never override an explicit `edit_frame`'s geometry with an inferred `aspect_ratio`.
+        // Never override an explicit `edit_frame` or `first_frame` geometry with an inferred `aspect_ratio`.
         if field.name == "aspect_ratio"
-            && self.call.fields.get(EDIT_FRAME_FIELD).is_some_and(|v| !v.is_null())
+            && (self.call.fields.get(EDIT_FRAME_FIELD).is_some_and(|v| !v.is_null())
+                || self.call.fields.get("first_frame").is_some_and(|v| !v.is_null())
+                || self.slot_bindings.contains_key("first_frame"))
         {
             return None;
+        }
+        // Respect declared `When` predicates (e.g. `carried_frames` only applies when `pickup` is set).
+        if let Some(when) = field.when() {
+            let peer_val = if when.field == "pickup" && self.call.pickup.is_some() {
+                Cow::Owned(Value::Bool(true))
+            } else {
+                let peer = self.call.callable.field(&when.field);
+                self.call
+                    .fields
+                    .get(&when.field)
+                    .filter(|v| !v.is_null())
+                    .or_else(|| {
+                        peer.and_then(|p| {
+                            p.aliases()
+                                .find_map(|alias| self.call.fields.get(alias).filter(|v| !v.is_null()))
+                        })
+                    })
+                    .or_else(|| peer.and_then(|p| p.default.as_ref()))
+                    .map_or(Cow::Owned(Value::Null), Cow::Borrowed)
+            };
+            if !when.holds(peer_val.as_ref()) {
+                return None;
+            }
         }
         if self.call.fields.get(&field.name).is_some_and(|v| !v.is_null()) {
             return None;
@@ -598,9 +629,11 @@ impl<'a> Binder<'a> {
             return None;
         }
         let raw_val = enhanced.inferred_params.get(&field.name)?;
-        let spec = api::param_inference::InferableParamSpec::from_interface_field(
+        let spec = api::param_inference::InferableParamSpec::from_interface_field_for_inputs(
+            self.call.callable,
             &field.name,
             field,
+            self.call.fields,
         )?;
         api::param_inference::sanitize_param_value(raw_val, &spec)
     }
@@ -1109,7 +1142,7 @@ impl<'a> Binder<'a> {
             }
             let words = self.named(&mention).flatten().filter(|named| named.kind == TEXT).and_then(|named| self.words_of(&named));
             if words.is_none() {
-                said.push(self.no_file(at, inner));
+                said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
             }
             PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()))
         });
@@ -1293,7 +1326,7 @@ impl<'a> Binder<'a> {
                         });
                     }
                 } else {
-                    state.said.push(format!("{}'s {slot_name}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name));
+                    state.said.extend(self.no_file(&slot_name, &mention, "Cozy left it empty"));
                 }
                 return PromptAction::Strip;
             };
@@ -1398,7 +1431,7 @@ impl<'a> Binder<'a> {
             }
             let should_warn = is_edited || mention.version.is_some() || self.box_has_takes(&mention);
             if should_warn {
-                state.said.push(self.no_file(at, inner));
+                state.said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
             }
             return PromptAction::Words(mention.name.to_owned());
         };
@@ -1419,7 +1452,7 @@ impl<'a> Binder<'a> {
             }
             let words = self.words_of(&named);
             if words.is_none() {
-                state.said.push(self.no_file(at, inner));
+                state.said.extend(self.no_file(at, &mention, "Cozy sends its name instead"));
             }
             return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
         }
@@ -1605,9 +1638,27 @@ impl<'a> Binder<'a> {
         Value::Object(request)
     }
 
-    /// What's said of `<inner>`, written at `at`, whose file isn't here: its name goes instead.
-    fn no_file(&self, at: &str, inner: &str) -> String {
-        format!("{}'s {at}: <{inner}> has no file on this computer, so Cozy sends its name instead.", self.call.name)
+    /// What's said of the box `mention` names at `at` that has no file yet, and what is done `instead`. One that had a file is `lost`.
+    fn no_file(&mut self, at: &str, mention: &graph::Mention, instead: &str) -> Option<String> {
+        let (name, call) = (mention.spelled(mention.name), self.call);
+        if self.box_has_takes(mention) {
+            let file = self.found(mention).flatten().and_then(|named| call.lock.files.get(&named.file));
+            let what = match file.map(folder::File::field) {
+                Some("image") => "picture",
+                Some("audio") => "sound",
+                Some("video") => "video",
+                _ => "file",
+            };
+            let why = match file.filter(|file| file.stays()) {
+                Some(file) if call.gone.contains(&file.sha256) => format!("was only on {}, and Cozy can't get it from there", file.machine),
+                Some(file) => format!("is only on {}", file.machine),
+                None => "isn't on this computer".into(),
+            };
+            let message = format!("{}: <{name}>'s {what} {why}.", call.name);
+            self.lost.get_or_insert((mention.name.to_owned(), message));
+            return None;
+        }
+        Some(format!("{}'s {at}: <{name}> has no file yet, so {instead}.", call.name))
     }
 
     /// The words a version of words holds (xs-204): what a mention of it says in place, as a Text box's do. None: its file isn't here.
@@ -1648,7 +1699,7 @@ impl<'a> Binder<'a> {
             None => self.call.doc.assets[self.box_of(mention)?].kind.clone(),
         };
         Some(match mention.span {
-            Some(Span::Angle(_)) if kind == "video" => "image".to_owned(),
+            Some(span) if span.is_single_frame() && kind == "video" => "image".to_owned(),
             _ => kind,
         })
     }
@@ -1661,11 +1712,16 @@ impl<'a> Binder<'a> {
             ));
             return None;
         }
-        let Some(mut named) = self.found(mention)? else { return Some(None) };
+        let gone = self.call.gone;
+        let Some(mut named) = self.found(mention)?.filter(|named| !gone.contains(&named.file)) else { return Some(None) };
+        named.files.retain(|_, sha256| !gone.contains(sha256));
         let cut = match mention.span {
             None => return Some(Some(named)),
             Some(Span::Frames(from, to)) => self.range(&named, from, to).map(|cut| Some((cut, named.kind.clone()))),
-            Some(span) => self.turned(&named, span),
+            Some(span @ (Span::Frame(_) | Span::Second(_) | Span::LastFrame)) => {
+                self.single_frame(&named, span).map(|cut| Some((cut, "image".to_owned())))
+            }
+            Some(span @ (Span::Angle(_) | Span::Turn(_, _))) => self.turned(&named, span),
         };
         match cut {
             // A cut is a file of its own: what its source's file says of itself, and a picture's version's other files, aren't its.
@@ -1703,7 +1759,7 @@ impl<'a> Binder<'a> {
 
     /// What `mention` names, before any part of it is cut. None: it names nothing; Some(None): its box has no file.
     fn found(&self, mention: &graph::Mention) -> Option<Option<Named>> {
-        let Call { doc, lock, stand, gone, .. } = self.call;
+        let Call { doc, lock, stand, .. } = self.call;
         let Some(j) = self.box_of(mention) else { return self.inline(mention).map(Some) };
         let asset = &doc.assets[j];
         let (files, number) = match mention.version {
@@ -1716,11 +1772,6 @@ impl<'a> Binder<'a> {
                 },
             },
         };
-        let files: Files = files.into_iter().filter(|(_, sha256)| !gone.contains(sha256)).collect();
-        // All it has stays on a machine that's gone: the function does without it, as with a box that has no version.
-        if files.is_empty() {
-            return Some(None);
-        }
         let (kind, file) = match mention.part {
             Some(part) => (part.to_owned(), files.get(part)?.clone()),
             None => {
@@ -1766,6 +1817,68 @@ impl<'a> Binder<'a> {
         Ok(self.cut(&named.file, Range::Frames { from, to }))
     }
 
+    /// Single frame of a canvas video (`<Video1:7.2s>`, `<Video1:172>`, `<Video1:last>`),
+    /// extracted on demand as a PNG image without creating stray canvas nodes (`cl-1845` §2.4).
+    fn single_frame(&mut self, named: &Named, span: Span) -> Result<String, String> {
+        if named.kind != "video" {
+            return Err(format!("is {}, and only a video can select a single frame", a(&named.kind)));
+        }
+        let file = self.call.lock.files.get(&named.file);
+        let measured = file.map_or(0, |f| match f.frames {
+            0 if f.fps > 0.0 => (f.lasts_ms() as f64 / 1000.0 * f.fps).round() as u64,
+            frames => frames,
+        });
+        let frames = u32::try_from(measured).unwrap_or(u32::MAX);
+        let fps = file.map_or(0.0, |f| f.fps);
+        let idx = match span {
+            Span::Frame(n) => {
+                if frames > 0 && n >= frames {
+                    self.warn(format!(
+                        "{}: <{}> asks for frame {n} past its {frames} frames, so Cozy used its last frame.",
+                        self.call.name, named.key
+                    ));
+                    frames - 1
+                } else {
+                    n
+                }
+            }
+            Span::Second(sec) => {
+                if fps <= 0.0 {
+                    if self.foreseen {
+                        0
+                    } else {
+                        return Err("isn't measured yet, so no timestamp frame of it can be found".into());
+                    }
+                } else {
+                    let raw = (sec * fps).round();
+                    let raw_u64 = if raw.is_finite() && raw >= 0.0 { raw as u64 } else { 0 };
+                    if frames > 0 && raw_u64 >= u64::from(frames) {
+                        self.warn(format!(
+                            "{}: <{}> asks for {sec}s past its {frames} frames, so Cozy used its last frame.",
+                            self.call.name, named.key
+                        ));
+                        frames - 1
+                    } else {
+                        u32::try_from(raw_u64).unwrap_or(u32::MAX)
+                    }
+                }
+            }
+            Span::LastFrame => {
+                if frames == 0 {
+                    if self.foreseen {
+                        0
+                    } else {
+                        return Err("isn't measured yet, so its last frame can't be found".into());
+                    }
+                } else {
+                    frames - 1
+                }
+            }
+            _ => unreachable!("non-single-frame span"),
+        };
+        Ok(self.cut(&named.file, Range::Frame(idx)))
+    }
+
     /// An orbit's frame at an angle, as a picture, or its turn from one angle to another, as a clip, to be cut, with the kind it is. An angle
     /// is the frame `floor(angle / degrees × frames) mod frames`, as the page shows it, and a turn the frames shown while turning. A looping
     /// orbit's angles wrap, and its turn may cross 0°; another's are held to its turn, said. None: the video isn't an orbit.
@@ -1790,7 +1903,9 @@ impl<'a> Binder<'a> {
         let first = |angle: f64| (at(angle) + EVEN).floor() as u32;
         let end = |angle: f64| (at(angle) - EVEN).ceil() as u32;
         let range = match span {
-            Span::Frames(..) => unreachable!("frames are a range"),
+            Span::Frames(..) | Span::Frame(_) | Span::Second(_) | Span::LastFrame => {
+                unreachable!("only orbit angle/turn spans reach turned()")
+            }
             Span::Angle(angle) if loops => Range::Frame(first(angle.rem_euclid(degrees)) % frames),
             Span::Angle(angle) => {
                 if angle < 0.0 {
@@ -1897,7 +2012,10 @@ impl<'a> Binder<'a> {
                         own: false,
                         asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
                     }),
-                    None => self.warn(format!("{}'s {at}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name)),
+                    None => {
+                        let said = self.no_file(at, &mention, "Cozy left it empty");
+                        said.into_iter().for_each(|line| self.warn(line));
+                    }
                     Some(named) if kind != "file" && named.kind != kind => {
                         let why = self.unusable(&[kind], &named.kind).unwrap_or_default();
                         self.left_out(at, inner, why);
@@ -5251,6 +5369,7 @@ mod tests {
         );
         let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
         let stand = doc.stand(&lock);
+        lock.away(&vega_sha, "pod", 9, "vega.png", false);
         let gone = BTreeSet::from([vega_sha]);
         let qwen = api::builtins::find("qwen-image-2").unwrap().interface();
         let callable = qwen.callables.iter().find(|c| c.name == "image").unwrap();
@@ -5279,10 +5398,10 @@ mod tests {
         assert_eq!(bound_mio.payload["prompt"]["text"], json!("Design sheet of mio"));
         assert!(bound_mio.warnings.is_empty(), "expected no warning for zero-take character node, got {:?}", bound_mio.warnings);
 
-        // 2. Mentioning `<vega>` whose take exists but whose file is missing/gone DOES still warn.
+        // 2. `<vega>` had a picture, and no machine has it any more: nothing is sent without it.
         let fields_vega: Map<String, Value> =
             serde_json::from_value(json!({ "prompt": "Portrait of <vega>" })).unwrap();
-        let bound_vega = bind(&Call {
+        let refused = bind(&Call {
             name: "vega_sheet",
             tool: "qwen-image-2/image",
             package: "_/qwen-image-2",
@@ -5299,12 +5418,9 @@ mod tests {
             inline: &[],
             enhanced: None,
         })
+        .err()
         .unwrap();
-        assert!(
-            bound_vega.warnings.iter().any(|w| w.contains("<vega> has no file on this computer")),
-            "expected warning for missing take file, got {:?}",
-            bound_vega.warnings
-        );
+        assert_eq!((refused.code.as_str(), refused.message.as_str()), ("file_missing", "vega_sheet: <vega>'s picture was only on pod, and Cozy can't get it from there."));
     }
 
     #[test]
@@ -5980,20 +6096,119 @@ mod tests {
         let framed = bound(image, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), inferred);
         assert!(!framed.payload.contains_key("aspect_ratio") && framed.inferred_params.is_empty());
 
-        // As the models are: a box with nothing set sends nothing that the page doesn't show, whatever its saved rewrite chose.
+        // Built-in MiniMax-H3 `generate` applies hidden inferable params when unset, gates `carried_frames`
+        // on `pickup`, respects explicit/alias/timeline locks, and rejects non-inferable / out-of-range keys.
+        let h3_model = api::builtins::find("minimax-h3").unwrap().interface();
+        let h3_gen = h3_model.callables.iter().find(|c| c.name == "generate").unwrap();
+        let h3_edit = h3_model.callables.iter().find(|c| c.name == "edit").unwrap();
+
+        let h3_gen_inferred = json!({
+            "duration_s": 12.0,
+            "hear_source_audio": true,
+            "generate_audio": false,
+            "carried_frames": 56,
+            "turbo": false,
+            "quality": "fast",
+            "steps": 40,
+            "aspect_ratio": "16:9"
+        });
+        let h3_gen_unset = bound(h3_gen, json!({"prompt": "a silent 12 second sunset"}), h3_gen_inferred.clone());
+        assert_eq!(h3_gen_unset.payload["duration_s"], json!(12.0));
+        assert_eq!(h3_gen_unset.payload["hear_source_audio"], json!(true));
+        assert_eq!(h3_gen_unset.payload["generate_audio"], json!(false));
+        assert!(!h3_gen_unset.payload.contains_key("carried_frames"), "carried_frames requires pickup");
+        for non_inferable in ["turbo", "quality", "steps", "aspect_ratio"] {
+            assert!(!h3_gen_unset.payload.contains_key(non_inferable), "non-inferable {non_inferable} must never be applied");
+        }
+        assert_eq!(
+            h3_gen_unset.inferred_params,
+            BTreeMap::from([
+                ("duration_s".into(), json!(12.0)),
+                ("hear_source_audio".into(), json!(true)),
+                ("generate_audio".into(), json!(false)),
+            ])
+        );
+
+        // Explicit / timeline-set values and aliases (`duration`) strictly lock out inference.
+        let h3_gen_locked = bound(
+            h3_gen,
+            json!({"prompt": "a sunset", "duration_s": 8.0, "generate_audio": true}),
+            h3_gen_inferred.clone(),
+        );
+        assert_eq!(h3_gen_locked.payload["duration_s"], json!(8.0));
+        assert_eq!(h3_gen_locked.payload["generate_audio"], json!(true));
+        assert_eq!(
+            h3_gen_locked.inferred_params,
+            BTreeMap::from([("hear_source_audio".into(), json!(true))])
+        );
+        let h3_gen_alias_locked = bound(
+            h3_gen,
+            json!({"prompt": "a sunset", "duration": 10.0}),
+            h3_gen_inferred.clone(),
+        );
+        assert!(!h3_gen_alias_locked.inferred_params.contains_key("duration_s"));
+        assert!(!h3_gen_alias_locked.payload.contains_key("duration_s"));
+
+        // Out-of-range hallucinated values are rejected cleanly while valid keys survive.
+        let h3_gen_bad = bound(
+            h3_gen,
+            json!({"prompt": "a sunset"}),
+            json!({"duration_s": 99.0, "generate_audio": false}),
+        );
+        assert!(!h3_gen_bad.payload.contains_key("duration_s"));
+        assert_eq!(h3_gen_bad.payload["generate_audio"], json!(false));
+        assert_eq!(
+            h3_gen_bad.inferred_params,
+            BTreeMap::from([("generate_audio".into(), json!(false))])
+        );
+
+        // Built-in MiniMax-H3 `edit` applies hidden inferable `edit` and audio flags, while rejecting non-inferable
+        // `composite` / `turbo` / `quality` and honoring explicit `edit`. It's as long as its clip, whatever a rewriter says.
+        let h3_edit_inferred = json!({
+            "edit": "head_swap",
+            "duration_s": 9.0,
+            "hear_source_audio": false,
+            "generate_audio": true,
+            "composite": "on",
+            "turbo": false,
+            "quality": "full"
+        });
+        let h3_edit_unset = bound(
+            h3_edit,
+            json!({"prompt": "swap the head, synthesize new sound", "plate": "<clip>"}),
+            h3_edit_inferred.clone(),
+        );
+        assert_eq!(h3_edit_unset.payload["edit"], json!("head_swap"));
+        assert_eq!(h3_edit_unset.payload["hear_source_audio"], json!(false));
+        assert_eq!(h3_edit_unset.payload["generate_audio"], json!(true));
+        for non_inferable in ["composite", "turbo", "quality", "duration_s"] {
+            assert!(!h3_edit_unset.payload.contains_key(non_inferable), "non-inferable {non_inferable} must never be applied");
+        }
+        assert_eq!(
+            h3_edit_unset.inferred_params,
+            BTreeMap::from([
+                ("edit".into(), json!("head_swap")),
+                ("hear_source_audio".into(), json!(false)),
+                ("generate_audio".into(), json!(true)),
+            ])
+        );
+        let h3_edit_locked = bound(
+            h3_edit,
+            json!({"prompt": "swap the character", "plate": "<clip>", "edit": "character_swap"}),
+            h3_edit_inferred,
+        );
+        assert_eq!(h3_edit_locked.payload["edit"], json!("character_swap"));
+        assert!(!h3_edit_locked.inferred_params.contains_key("edit"));
+        assert!(!h3_edit_locked.payload.contains_key("duration_s"), "an interval of a video is sent with these fields too");
+
+        // Non-inferable models (e.g. `qwen-image-2/image`) apply nothing from inferred_params.
         let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
-        for (package, function, fields) in [
-            ("minimax-h3", "generate", json!({"prompt": "a silent 15 second sunset"})),
-            ("minimax-h3", "edit", json!({"prompt": "swap the head, no sound", "plate": "<clip>"})),
-            ("qwen-image-2", "image", json!({"prompt": "wide sunset"})),
-        ] {
-            let model = api::builtins::find(package).unwrap().interface();
-            let callable = model.callables.iter().find(|c| c.name == function).unwrap();
-            let sent = bound(callable, fields, every.clone());
-            assert!(sent.inferred_params.is_empty(), "{package}/{function}: {:?}", sent.inferred_params);
-            for name in ["duration_s", "hear_source_audio", "generate_audio", "edit", "aspect_ratio"] {
-                assert!(!sent.payload.contains_key(name), "{package}/{function} sends {name}, which its box doesn't show");
-            }
+        let qwen_model = api::builtins::find("qwen-image-2").unwrap().interface();
+        let qwen_callable = qwen_model.callables.iter().find(|c| c.name == "image").unwrap();
+        let qwen_sent = bound(qwen_callable, json!({"prompt": "wide sunset"}), every.clone());
+        assert!(qwen_sent.inferred_params.is_empty(), "{:?}", qwen_sent.inferred_params);
+        for name in ["duration_s", "hear_source_audio", "generate_audio", "edit", "aspect_ratio"] {
+            assert!(!qwen_sent.payload.contains_key(name), "qwen-image-2/image sends {name}, which isn't inferable");
         }
         // A saved box with an unticked "Lock interior" has no `preserve_interior`: it stays unlocked.
         for package in ["qwen-image-2", "flux.3-klein", "minimax-h3-image", "p-h3-image"] {
@@ -6002,5 +6217,38 @@ mod tests {
             let sent = bound(callable, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), every.clone());
             assert_ne!(sent.payload["edit_frame"].get("preserve_interior"), Some(&json!(true)), "{package}");
         }
+
+        // LTX 2.5 at 1080p clamps inferred `duration_s > 12` down to `12.0` so hidden duration
+        // inference never triggers `InvalidInput`, while 720p keeps `16.0` and explicit user
+        // `duration_s=16` at 1080p remains untouched (for explicit package validation).
+        let ltx = api::builtins::find("ltx-2.5").unwrap().interface();
+        let ltx_gen = ltx.callables.iter().find(|c| c.name == "generate").unwrap();
+        let ltx_1080p = bound(
+            ltx_gen,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "1080p"}),
+            json!({"duration_s": 16.0}),
+        );
+        assert_eq!(ltx_1080p.payload["duration_s"], json!(12.0));
+        assert_eq!(
+            ltx_1080p.inferred_params,
+            BTreeMap::from([("duration_s".into(), json!(12.0))])
+        );
+        let ltx_720p = bound(
+            ltx_gen,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "720p"}),
+            json!({"duration_s": 16.0}),
+        );
+        assert_eq!(ltx_720p.payload["duration_s"], json!(16.0));
+        assert_eq!(
+            ltx_720p.inferred_params,
+            BTreeMap::from([("duration_s".into(), json!(16.0))])
+        );
+        let ltx_1080p_explicit = bound(
+            ltx_gen,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "1080p", "duration_s": 16.0}),
+            json!({"duration_s": 10.0}),
+        );
+        assert_eq!(ltx_1080p_explicit.payload["duration_s"], json!(16.0));
+        assert!(ltx_1080p_explicit.inferred_params.is_empty());
     }
 }

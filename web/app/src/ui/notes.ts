@@ -10,6 +10,8 @@ export interface Note {
   technical?: string
   /** What it offers, for as long as it's up. */
   action?: { label: string; run: () => void }
+  /** The other way on, beside `action` once it's opened: the one line has room for one. */
+  other?: { label: string; run: () => void }
   /** An error's whole text, to copy and paste: every error the page says has it. */
   copy?: string
   /** A small picture of what it's about: a take's thumbnail, by its project and file (cl-937). */
@@ -65,6 +67,7 @@ export const isUnviewed = (id: number) => unviewed.get().has(id)
 
 export interface SayOffer {
   action?: NonNullable<Note["action"]>
+  other?: Note["other"]
   picture?: Note["picture"]
   remedy?: string
   technical?: string
@@ -80,7 +83,7 @@ export function say(message: string, error?: unknown, offer?: SayOffer): number 
   const copy = offer?.copy ?? formatted?.copy ?? technical
   const project = offer?.project ?? offer?.picture?.project ?? activeProject
   const id = ++last
-  const note: Note = { id, message: text, remedy, technical, action: offer?.action, copy, picture: offer?.picture, project }
+  const note: Note = { id, message: text, remedy, technical, action: offer?.action, other: offer?.other, copy, picture: offer?.picture, project }
   const live = notes.get()
   const overflow = live.length - 7
   if (overflow > 0) {
@@ -146,15 +149,17 @@ export function dismiss(id: number, options?: { viewed?: boolean }): boolean {
 }
 
 /** Triggers a live toast's action at most once, guarding against rapid double-clicks during the exit animation. */
-export function runAction(note: Note, options?: { closeOpened?: boolean }): boolean {
-  if (!note.action || acted.has(note.id)) return false
+export function runAction(note: Note, options?: { closeOpened?: boolean; other?: boolean }): boolean {
+  const offered = options?.other ? note.other : note.action
+  if (!offered || acted.has(note.id)) return false
   if (!dismiss(note.id, { viewed: true })) return false
   acted.add(note.id)
   if (options?.closeOpened) close()
-  note.action.run()
+  offered.run()
   return true
 }
 
+/** Off the page and out of its history: a person took it out, or what it says didn't happen after all. */
 export function removePast(id: number) {
   clearTimer(id)
   held.delete(id)
