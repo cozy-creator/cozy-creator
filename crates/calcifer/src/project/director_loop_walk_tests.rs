@@ -213,6 +213,30 @@ fn a_film_is_watched_beside_whom_it_has_to_show() {
     });
 }
 
+/// Nobody was found of whom the shot takes over: there's nothing to compare, and nothing is asked of it.
+#[test]
+fn without_a_picture_nothing_is_said_of_likeness() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| {
+            plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.");
+            plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": S1, "selector": {"by": "seconds", "at_s": 1.0}, "label": "Mara", "subject": "a woman in a red coat"}]);
+        }).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let plain = |shot: &str| calls("accept_shot", json!({"shot_id": shot, "reason": GOOD}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render("s2"), watch("s2"), and(plain(S1), plain("s2"))]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.searched(2, Ok(None)).await;
+        film.makes(3).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("`Mara` wasn't found in shot `s1`") && !qwen4.was_told("the very same one"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 3), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// A film that goes on from another shot's is watched beside how that one ends.
 #[test]
 fn a_film_that_goes_on_is_watched_beside_the_end_before_it() {

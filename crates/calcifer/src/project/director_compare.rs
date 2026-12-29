@@ -41,7 +41,10 @@ pub(super) fn beside(project: &Project, home: &platform::paths::Home, name: &str
         let png = one.kept(&dir)?.map(|(_, path)| watch_picture_png(&path, WATCH_FRAME_MAX_EDGE).map_err(unreadable)).transpose()?;
         let shows = match &png {
             Some(_) => format!("`{}` as cut out of shot `{from}`: the picture H3 was given of them", one.name),
-            None => format!("`{}` wasn't found in shot `{from}`, so H3 had no picture of them", one.name),
+            None => {
+                let why = if one.unfound(&dir).is_file() { "wasn't found" } else { "hasn't been looked for yet" };
+                format!("`{}` {why} in shot `{from}`: there's no picture of them, so say nothing of whether it's the same one", one.name)
+            }
         };
         all.push(Beside { shows, film: one.film, png });
     }
