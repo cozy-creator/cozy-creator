@@ -247,6 +247,9 @@ test("size and shape are read from the words, and what's set by hand counts", as
     await expect(chips).toHaveText(["Same size as the original"])
     await expect(size).toHaveText("Auto · original's size")
     await shots.snap(page, "original")
+    await patch({ megapixels: 4 })
+    await expect(chips).toHaveCount(0)
+    await expect(size).toHaveText("4 MP")
     health.assertClean("at the end")
   } finally {
     await page.close()

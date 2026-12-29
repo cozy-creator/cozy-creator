@@ -1,6 +1,6 @@
 //! Shared image sizing and placement. Keep model-specific presets in the plugin.
 use cozy_plugin_spec::{AspectRatio, EditFrame as CatalogEditFrame};
-use strassen_media::aspect::{BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS};
+use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS};
 use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
     crop_edit_frame_overlap_rgba8, prepare_edit_frame_rgba8_with_fill,
