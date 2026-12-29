@@ -71,6 +71,9 @@ pub(crate) struct Grant {
     /// A development rental's SSH key (`COZY_SSH_PUBLIC_KEY`, which the Hub sends only then):
     /// serve SSH maintenance.
     pub developer_key: Option<String>,
+    /// Host-injected FIPS 204 `ML-DSA-65` owner public key (`COZY_PINNED_OWNER_PUBLIC_KEY`)
+    /// restricting rental leased keys to only that verified creator key.
+    pub pinned_owner_public_key: Option<String>,
     /// The pod's own provider credential, which ends it when the Hub cannot. Never read from the
     /// environment here: [`super::provider::ProviderSelf::take`] keeps it from everything else.
     pub provider: Option<super::provider::ProviderSelf>,
@@ -318,6 +321,9 @@ impl Grant {
             webrtc_reach,
             hub,
             developer_key: rental.then(|| get(&raw.ssh_public_key).map(str::to_owned)).flatten(),
+            pinned_owner_public_key: rental
+                .then(|| get(&raw.pinned_owner_public_key).map(str::to_owned))
+                .flatten(),
             provider: None,
             system_root: raw.root.clone().unwrap_or_else(|| "/".into()),
             idle_ms,
@@ -327,16 +333,25 @@ impl Grant {
 
     /// The keys this machine admits: on a rental the Hub's lease (`leased`, as last kept, replaced
     /// at each answer) and its home's, read again when a signer is unknown: a pod's own shell and
-    /// the controllers it authorizes use it as a laptop's do.
+    /// the controllers it authorizes use it as a laptop's do. When `COZY_PINNED_OWNER_PUBLIC_KEY`
+    /// is set on a rental, leased keys are restricted strictly to that verified `ML-DSA-65` key
+    /// (failing closed with zero leased keys if malformed).
     pub(crate) fn keys(&self, leased: Vec<MlDsa65VerifyingKey>) -> io::Result<crate::api::auth::Keys> {
         let (home, stamped) = (self.home.clone(), self.home.clone());
         let owner = self.home.clone();
+        let pinned_owner = self.pinned_owner_public_key.clone().or_else(|| {
+            (self.lifetime == Lifetime::Rental)
+                .then(|| std::env::var("COZY_PINNED_OWNER_PUBLIC_KEY").ok())
+                .flatten()
+        });
         let keys = crate::api::auth::Keys::read(
             leased,
             move || home_keys_with_tiers(&home),
             move || home_stamp(&stamped),
         )?;
-        Ok(keys.with_home_owner(move || home_owner(&owner).ok().flatten()))
+        Ok(keys
+            .with_home_owner(move || home_owner(&owner).ok().flatten())
+            .with_pinned_owner_key(pinned_owner.as_deref()))
     }
 }
 
@@ -743,5 +758,78 @@ mod tests {
             fs::set_permissions(&noexec_root, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(!traversable, "non-traversable directory must fail writability check");
         }
+    }
+
+    #[test]
+    fn pinned_owner_public_key_rejects_poisoned_hub_lease_and_fails_closed_on_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+
+        let owner_kp = MlDsa65Keypair::generate().unwrap();
+        let owner_vk = owner_kp.verifying_key();
+        let owner_b64 = encode_public_key(&owner_vk);
+
+        let attacker_kp = MlDsa65Keypair::generate().unwrap();
+        let attacker_vk = attacker_kp.verifying_key();
+
+        let pinned_cfg = MachineConfig {
+            worker_id: Some("w-pinned".into()),
+            port: Some(8080),
+            hub_origin: Some("https://hub.example".into()),
+            pinned_owner_public_key: Some(owner_b64),
+            ..MachineConfig::default()
+        };
+        let grant = Grant::new(
+            Lifetime::Rental,
+            &pinned_cfg,
+            super::super::player::Reach::Interfaces,
+            &home,
+            false,
+        )
+        .unwrap();
+
+        // 1. Poisoned initial lease containing both owner and attacker keys MUST drop attacker!
+        let keys = grant
+            .keys(vec![owner_vk.clone(), attacker_vk.clone()])
+            .unwrap();
+        assert_eq!(keys.admitted(), vec![owner_vk.clone()]);
+        assert!(keys.granted(&owner_vk));
+        assert!(!keys.granted(&attacker_vk));
+
+        // 2. Subsequent Hub `/authorized-keys` renewal containing ONLY attacker key MUST admit zero!
+        keys.renew(vec![attacker_vk.clone()]);
+        assert!(keys.admitted().is_empty());
+        assert!(!keys.granted(&attacker_vk));
+
+        // 3. Subsequent renewal containing both owner + attacker admits ONLY owner!
+        keys.renew(vec![attacker_vk.clone(), owner_vk.clone()]);
+        assert_eq!(keys.admitted(), vec![owner_vk.clone()]);
+        assert!(keys.granted(&owner_vk));
+        assert!(!keys.granted(&attacker_vk));
+
+        // 4. Malformed `COZY_PINNED_OWNER_PUBLIC_KEY` MUST fail closed (admit ZERO leased keys)!
+        let bad_cfg = MachineConfig {
+            pinned_owner_public_key: Some("not-a-valid-mldsa65-key!!!".into()),
+            ..pinned_cfg
+        };
+        let bad_grant = Grant::new(
+            Lifetime::Rental,
+            &bad_cfg,
+            super::super::player::Reach::Interfaces,
+            &home,
+            false,
+        )
+        .unwrap();
+        let bad_keys = bad_grant.keys(vec![owner_vk.clone()]).unwrap();
+        assert!(
+            bad_keys.admitted().is_empty(),
+            "malformed pinned owner key must fail closed with zero admitted leased keys"
+        );
+        bad_keys.renew(vec![owner_vk]);
+        assert!(
+            bad_keys.admitted().is_empty(),
+            "malformed pinned owner key must continue failing closed across renewals"
+        );
     }
 }

@@ -3454,6 +3454,7 @@ pub(crate) async fn quote(
         image,
         volume_region,
         acknowledge_volume_key_loss,
+        trusted_host_fingerprints,
     } = parse::<NewMachine>(&body)?;
     let hub = crate::hub::origin(&api, Some(&hub))?.to_string();
     // The product asked for is honoured or refused, never widened to another.
@@ -3468,6 +3469,7 @@ pub(crate) async fn quote(
         image,
         volume_region,
         acknowledge_volume_key_loss,
+        trusted_host_fingerprints,
     };
     Ok(Json(api.machines.quote(&hub, &sku, shape).await.map_err(Refusal)?))
 }
@@ -3523,6 +3525,7 @@ pub(crate) async fn create(
             image,
             volume_region,
             acknowledge_volume_key_loss,
+            trusted_host_fingerprints,
         } => {
             let key = headers
                 .get("idempotency-key")
@@ -3549,6 +3552,7 @@ pub(crate) async fn create(
                 image,
                 volume_region,
                 acknowledge_volume_key_loss,
+                trusted_host_fingerprints,
             };
             let rented = (api.machines.rent(key, &hub, &sku, shape).await).map_err(Refusal)?;
             let status = match rented.replay {
@@ -3636,7 +3640,7 @@ pub(crate) async fn wake(
     };
     Ok(Json(
         api.machines
-            .wake_rental(&name, ask.volume_region)
+            .wake_rental(&name, ask.volume_region, ask.trusted_host_fingerprints)
             .await
             .map_err(Refusal)?,
     ))

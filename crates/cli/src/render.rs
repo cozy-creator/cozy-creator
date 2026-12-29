@@ -104,6 +104,9 @@ pub(crate) struct Args {
     /// MiniMax-H3-Image and P-H3-Image want a full description that also names what is to stay. Without one, a person can vanish from an edit.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
+    /// Acknowledge that your encrypted portable volume key lives only on this computer (`--on new:<card>`).
+    #[arg(long)]
+    acknowledge_volume_key_loss: bool,
 }
 
 /// Render a single project node (used when `cozy run <node>` resolves to a node in the current project).
@@ -115,6 +118,7 @@ pub(crate) async fn render_node(
     detach: bool,
     rewriter: Option<String>,
     no_enhance: bool,
+    acknowledge_volume_key_loss: bool,
 ) -> Result<ExitCode, Error> {
     exec(
         ctx,
@@ -130,6 +134,7 @@ pub(crate) async fn render_node(
             video_shot: None,
             rewriter,
             no_enhance,
+            acknowledge_volume_key_loss,
         },
     )
     .await
@@ -226,7 +231,12 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     // One rental for all it sends, quoted and agreed first as `cozy run --on new:<card>` is (cl-1066). None: it sends nothing to a machine.
     if matches!(runs.on.as_slice(), [On::New(_)]) {
         let quoted: Option<RunQuote> = project.calcifer.post(&project.at(&["render-quotes"]), &runs, None).await?;
-        runs.agreed = crate::machine::agreed(ctx, quoted.as_ref(), "nothing was rendered")?;
+        runs.agreed = crate::machine::agreed(
+            ctx,
+            quoted.as_ref(),
+            "nothing was rendered",
+            args.acknowledge_volume_key_loss,
+        )?;
     }
     let answer: Asked = project.calcifer.post(&project.at(&["runs"]), &runs, Some(&mint_key())).await?;
     let mut follow = Follow::new(ctx, &args.names, &head.board.unwrap_or_default());

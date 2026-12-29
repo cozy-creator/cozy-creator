@@ -873,6 +873,8 @@ pub struct RentalWakeRequest {
     pub volume_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_volume_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_volume_host_id: Option<String>,
 }
 
 pub use crate::volume_key::HostKeyProof;
@@ -970,6 +972,8 @@ pub struct Rental {
     pub provider_cost_usd_micros: Option<i64>,
     pub provider_cost_basis: Option<String>,
     pub container_disk_gb: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator_public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

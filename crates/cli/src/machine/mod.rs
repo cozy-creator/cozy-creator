@@ -95,6 +95,9 @@ enum Verb {
         /// Optional region name scoping this account's local portable encrypted volume key file.
         #[arg(long, value_name = "REGION")]
         volume_region: Option<String>,
+        /// Explicitly pin a newly encountered or changed volume host (`HOST_ID=SHA256`).
+        #[arg(long = "trust-volume-host", value_name = "HOST_ID=SHA256")]
+        trust_volume_host: Vec<String>,
     },
     /// Evict idle GPU executors/daemons and pause speculative prewarm (or `--resume` prewarm).
     Evict {
@@ -191,7 +194,11 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::Rent(rent) => rent::exec(ctx, rent).await,
         Verb::End { name, force } => end::end(ctx, &name, force).await,
         Verb::Keepalive { name } => end::keepalive(ctx, &name).await,
-        Verb::Wake { name, volume_region } => wake(ctx, &name, volume_region).await,
+        Verb::Wake {
+            name,
+            volume_region,
+            trust_volume_host,
+        } => wake(ctx, &name, volume_region, trust_volume_host).await,
         Verb::Evict { name, resume } => end::evict(ctx, &name, resume).await,
         Verb::Replay { name, from_seq } => end::replay(ctx, &name, from_seq).await,
         Verb::Ssh { name, command } => ssh(ctx, &name, &command).await,
@@ -471,16 +478,33 @@ async fn wake(
     ctx: &Context,
     name: &str,
     volume_region: Option<String>,
+    trust_volume_host: Vec<String>,
 ) -> Result<ExitCode, Error> {
     let path = format!("{}/wake", route(name)?);
-    let body = api::calcifer::WakeMachineRequest {
-        volume_region: volume_region
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+    let mut trusted_host_fingerprints = rent::parse_trusted_host_fingerprints(&trust_volume_host)?;
+    let calcifer = ctx.calcifer().await?;
+    let volume_region = volume_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let woke: Machine = loop {
+        let body = api::calcifer::WakeMachineRequest {
+            volume_region: volume_region.clone(),
+            trusted_host_fingerprints: trusted_host_fingerprints.clone(),
+        };
+        match calcifer.post::<_, Machine>(&path, &body, None).await {
+            Ok(woke) => break woke,
+            Err(e) if e.code == "host_identity_unpinned" => {
+                if let Some((host_id, fp)) = rent::confirm_unpinned_host(ctx, &e)? {
+                    trusted_host_fingerprints.insert(host_id, fp);
+                    continue;
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
     };
-    let woke: Machine = ctx.calcifer().await?.post(&path, &body, None).await?;
     if ctx.json {
         output::json(&woke);
         return Ok(ExitCode::SUCCESS);

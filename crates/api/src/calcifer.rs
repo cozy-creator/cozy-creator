@@ -216,6 +216,12 @@ pub struct RunRequest {
     /// The quote a `new` run's renter agreed to (`POST /v1/run-quotes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed: Option<Agreed>,
+    /// Explicit user acknowledgement of first-use portable volume key loss disclosure (`--on new:<sku>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_volume_key_loss: bool,
+    /// Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins for portable volume sealing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_host_fingerprints: BTreeMap<String, String>,
     /// Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
@@ -2630,6 +2636,9 @@ pub struct Quote {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Agreed {
     pub usd_micros_per_hour: i64,
+    /// Explicit user acknowledgement of first-use portable volume key loss disclosure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_volume_key_loss: bool,
 }
 
 /// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is: nobody
@@ -2750,6 +2759,10 @@ pub enum NewMachine {
         /// Explicit user acknowledgement of first-use portable volume key loss disclosure.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         acknowledge_volume_key_loss: bool,
+        /// Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins when sealing an
+        /// existing volume key to a newly encountered remote host.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        trusted_host_fingerprints: BTreeMap<String, String>,
     },
 }
 
@@ -2761,6 +2774,10 @@ pub struct WakeMachineRequest {
     /// Optional region name scoping this account's local portable volume key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_region: Option<String>,
+    /// Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins when authorizing a
+    /// new or changed host identity during wake.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_host_fingerprints: BTreeMap<String, String>,
 }
 
 /// `GET /v1/machines/{name}/logs/{log}`: the logs a machine keeps.
@@ -3343,6 +3360,7 @@ mod tests {
                 image: None,
                 volume_region: None,
                 acknowledge_volume_key_loss: false,
+                trusted_host_fingerprints: BTreeMap::new(),
             }
         );
         // When `image` is `None`, it is omitted on the wire.
@@ -3361,6 +3379,7 @@ mod tests {
             image: Some("strassen-cu132-linux-x86".into()),
             volume_region: None,
             acknowledge_volume_key_loss: false,
+            trusted_host_fingerprints: BTreeMap::new(),
         };
         let wire_some = serde_json::to_value(&with_image).unwrap();
         assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");

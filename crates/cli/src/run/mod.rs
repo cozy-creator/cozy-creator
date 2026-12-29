@@ -111,6 +111,9 @@ struct RunArgs {
     /// MiniMax-H3-Image and P-H3-Image want a full description that also names what is to stay. Without one, a person can vanish from an edit.
     #[arg(long = "no-enhance", visible_alias = "raw")]
     no_enhance: bool,
+    /// Acknowledge that your encrypted portable volume key lives only on this computer (`--on new:<card>`).
+    #[arg(long)]
+    acknowledge_volume_key_loss: bool,
 }
 
 impl RunArgs {
@@ -436,6 +439,7 @@ async fn run(ctx: &Context, args: RunArgs) -> Result<ExitCode, Error> {
                 args.detach,
                 args.rewriter,
                 args.no_enhance,
+                args.acknowledge_volume_key_loss,
             )
             .await;
         }
@@ -578,6 +582,7 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         project: Some(project),
         recipes: false,
         agreed: None,
+        acknowledge_volume_key_loss: args.acknowledge_volume_key_loss,
         stays: args.stays,
         rewriter: args.rewriter.clone(),
         no_enhance: args.no_enhance,

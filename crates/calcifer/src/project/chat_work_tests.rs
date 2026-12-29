@@ -1993,7 +1993,7 @@ fn a_render_canceled_as_it_is_planned_orders_no_rental() {
             let mut asked = chat_work::runs(vec!["shot_2".into()], takes, vec![On::New("rtx-4090".into())]);
             (asked.hub, asked.takes) = (origin.to_string(), ids.clone());
             let mut plan = planned(&chat.api, &chat.project.id, asked, &Terms::default()).await.map_err(|refused| refused.0).unwrap();
-            plan.ask.order = Some(RenderOrder { sku: "rtx-4090".into(), gpus: None, agreed: Agreed { usd_micros_per_hour: 400_000 } });
+            plan.ask.order = Some(RenderOrder { sku: "rtx-4090".into(), gpus: None, agreed: Agreed { usd_micros_per_hour: 400_000, acknowledge_volume_key_loss: false } });
             let (status, said) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": [], "takes": ids[..canceled]})).await;
             assert_eq!((status, &said), (200, &json!({})), "nothing to cancel yet");
 

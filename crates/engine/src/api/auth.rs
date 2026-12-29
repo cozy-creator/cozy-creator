@@ -72,10 +72,21 @@ pub(crate) struct HomeKeys {
     pub(crate) tiers: HashMap<String, PeerTier>,
 }
 
+/// Host-enforced owner key pin for rentals (`COZY_PINNED_OWNER_PUBLIC_KEY`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum PinnedOwner {
+    #[default]
+    Unpinned,
+    Pinned(MlDsa65VerifyingKey),
+    /// Configured pin was malformed: fail closed and admit zero leased keys.
+    Malformed,
+}
+
 /// The `ML-DSA-65` signing keys this machine admits, shared by every clone of its Authority.
 #[derive(Clone)]
 pub(crate) struct Keys {
     granted: Arc<RwLock<Vec<MlDsa65VerifyingKey>>>,
+    pinned_owner: PinnedOwner,
     home: Arc<RwLock<Vec<MlDsa65VerifyingKey>>>,
     tiers: Arc<RwLock<HashMap<String, PeerTier>>>,
     changes: Arc<tokio::sync::watch::Sender<u64>>,
@@ -93,6 +104,7 @@ impl Keys {
     pub(crate) fn fixed(keys: Vec<MlDsa65VerifyingKey>) -> Self {
         Self {
             granted: Arc::new(RwLock::new(keys)),
+            pinned_owner: PinnedOwner::Unpinned,
             home: Arc::default(),
             tiers: Arc::default(),
             changes: Arc::new(tokio::sync::watch::channel(0).0),
@@ -101,6 +113,35 @@ impl Keys {
             stamped: Arc::default(),
             last_miss_reload: Arc::default(),
             home_owner: None,
+        }
+    }
+    /// Pins leased keys to the exact `ML-DSA-65` owner public key (`COZY_PINNED_OWNER_PUBLIC_KEY`).
+    /// If `raw` is malformed, fails closed and admits zero leased keys.
+    pub(crate) fn with_pinned_owner_key(mut self, raw: Option<&str>) -> Self {
+        self.pinned_owner = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => PinnedOwner::Unpinned,
+            Some(trimmed) => match decode_public_key(trimmed) {
+                Ok(vk) => PinnedOwner::Pinned(vk),
+                Err(err) => {
+                    tracing::error!(
+                        "COZY_PINNED_OWNER_PUBLIC_KEY is malformed ({err}); failing closed with zero leased keys"
+                    );
+                    PinnedOwner::Malformed
+                }
+            },
+        };
+        let filtered = {
+            let current = self.granted.read().unwrap().clone();
+            self.filter_leased(current)
+        };
+        *self.granted.write().unwrap() = filtered;
+        self
+    }
+    fn filter_leased(&self, keys: Vec<MlDsa65VerifyingKey>) -> Vec<MlDsa65VerifyingKey> {
+        match &self.pinned_owner {
+            PinnedOwner::Unpinned => keys,
+            PinnedOwner::Pinned(pinned) => keys.into_iter().filter(|k| k == pinned).collect(),
+            PinnedOwner::Malformed => Vec::new(),
         }
     }
     /// These keys, the home's owner key read by `owner`.
@@ -273,9 +314,9 @@ impl Keys {
     fn changed(&self) {
         self.changes.send_modify(|generation| *generation += 1);
     }
-    /// The Hub's current answer: these keys.
+    /// The Hub's current answer: these keys (restricted to the pinned owner key when configured).
     pub(crate) fn renew(&self, keys: Vec<MlDsa65VerifyingKey>) {
-        *self.granted.write().unwrap() = keys;
+        *self.granted.write().unwrap() = self.filter_leased(keys);
         self.changed();
     }
     /// The Hub denied this rental: its keys go; the home's stay.

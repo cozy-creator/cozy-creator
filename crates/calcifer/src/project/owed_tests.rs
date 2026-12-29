@@ -83,7 +83,7 @@ fn a_render_that_a_lock_canceled_isnt_called_lost() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, ask) = boat_waits(root.path()).await;
-        let agreed = api::calcifer::Agreed { usd_micros_per_hour: 5_000_000 };
+        let agreed = api::calcifer::Agreed { usd_micros_per_hour: 5_000_000, acknowledge_volume_key_loss: false };
         project.folder.update_walk(|walk| {
             let ask = &mut walk.walk.asks[0];
             ask.order = Some(crate::rentals::RenderOrder { sku: "rtx-5090".into(), gpus: None, agreed });

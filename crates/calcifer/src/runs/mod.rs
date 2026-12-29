@@ -1008,7 +1008,12 @@ pub(crate) fn asked(row: &crate::store::RunRow, prompt: &Prompt) -> Option<api::
 
 /// The ask's identity: what it asks, whatever price it was quoted since.
 pub(crate) fn digest(ask: &RunRequest) -> String {
-    let asked = RunRequest { agreed: None, ..ask.clone() };
+    let asked = RunRequest {
+        agreed: None,
+        acknowledge_volume_key_loss: false,
+        trusted_host_fingerprints: Default::default(),
+        ..ask.clone()
+    };
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))
 }
 
@@ -1567,7 +1572,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         .collect();
     // The price its renter agreed to (`POST /v1/run-quotes`), which a `new` run is admitted on: dropped here since cl-716 B, so every
     // new rental was refused `quote_unagreed` (cl-1066).
-    submit.agreed = ask.agreed.clone();
+    submit.agreed = ask.agreed.map(|mut agreed| {
+        agreed.acknowledge_volume_key_loss |= ask.acknowledge_volume_key_loss;
+        agreed
+    });
     // Longer than its model makes in one go: it's placed, quoted and sent as its first, and its driver writes the others (cl-1580).
     let mut whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
     if let Some(whole) = whole.as_mut().filter(|whole| goes::picks_up(callable, whole)) {
@@ -2709,7 +2717,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let d1 = digest(&req_unagreed);
-        req_unagreed.agreed = Some(Agreed { usd_micros_per_hour: 500_000 });
+        req_unagreed.agreed = Some(Agreed {
+            usd_micros_per_hour: 500_000,
+            acknowledge_volume_key_loss: false,
+        });
         let d2 = digest(&req_unagreed);
         assert_eq!(d1, d2, "agreement must not change request digest");
 

@@ -60,7 +60,12 @@ pub(super) async fn submit(
             .calcifer
             .post(&project.at(&["render-quotes"]), &runs, None)
             .await?;
-        runs.agreed = crate::machine::agreed(ctx, quote.as_ref(), "nothing was rendered")?;
+        runs.agreed = crate::machine::agreed(
+            ctx,
+            quote.as_ref(),
+            "nothing was rendered",
+            args.acknowledge_volume_key_loss,
+        )?;
     }
     let answer: Asked = project
         .calcifer
@@ -373,6 +378,7 @@ mod tests {
             video_shot: None,
             rewriter: None,
             no_enhance: false,
+            acknowledge_volume_key_loss: false,
         };
         let runs = Runs {
             names: vec!["shot_1".into()],

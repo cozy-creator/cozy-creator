@@ -41,7 +41,12 @@ pub(crate) async fn submit_request(ctx: &Context, ask: &mut RunRequest, key: &st
         // Owner decision (2026-12-16, cl-1368): pass `key` to `/v1/run-quotes` and keep `ask.agreed`
         // across `preparing` retries so `model=auto` asks for confirmation once against the ceiling.
         let quoted: Option<RunQuote> = calcifer.post("/v1/run-quotes", &*ask, Some(key)).await?;
-        ask.agreed = crate::machine::agreed(ctx, quoted.as_ref(), "the run was not sent")?;
+        ask.agreed = crate::machine::agreed(
+            ctx,
+            quoted.as_ref(),
+            "the run was not sent",
+            ask.acknowledge_volume_key_loss,
+        )?;
     }
     let route = match &ask.project {
         Some(project) => crate::calcifer_client::path(&["v1", "projects", project, "runs", "submit"]),

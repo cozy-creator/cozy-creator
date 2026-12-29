@@ -39,6 +39,9 @@ pub(crate) struct Rent {
     /// Acknowledge that your encrypted portable volume key lives only on this computer.
     #[arg(long, requires = "sku")]
     acknowledge_volume_key_loss: bool,
+    /// Explicitly pin an unpinned remote volume host (`HOST_ID=SHA256`) before sealing an existing volume key.
+    #[arg(long = "trust-volume-host", requires = "sku", value_name = "HOST_ID=SHA256")]
+    trust_volume_host: Vec<String>,
 }
 
 pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
@@ -61,9 +64,10 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     };
     let gpus = rent.gpus.unwrap_or(1);
     let ssh_key = rent.ssh.as_ref().map(|file| ssh_key(ctx, file.as_deref())).transpose()?;
+    let mut trusted_host_fingerprints = parse_trusted_host_fingerprints(&rent.trust_volume_host)?;
     // One key names this order: Calcifer keeps the ask under it, and a retry never orders twice.
-    let key = crate::util::mint_key("rent");
-    let ask = |agreed, ack_loss| NewMachine::Rent {
+    let mut key = crate::util::mint_key("rent");
+    let ask = |agreed, ack_loss, trusted: &std::collections::BTreeMap<String, String>| NewMachine::Rent {
         sku: sku.clone(),
         hub: hub.to_string(),
         gpus: rent.gpus,
@@ -74,12 +78,17 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         image: image.clone(),
         volume_region: volume_region.clone(),
         acknowledge_volume_key_loss: ack_loss,
+        trusted_host_fingerprints: trusted.clone(),
     };
     let calcifer = ctx.calcifer().await?;
     // The Hub's price for exactly this order, agreed before it is placed or resumed. Calcifer
     // admits the product first: an explicit ask is honoured or refused, never widened.
     let quote: Quote = calcifer
-        .post("/v1/rental-quotes", &ask(None, rent.acknowledge_volume_key_loss), None)
+        .post(
+            "/v1/rental-quotes",
+            &ask(None, rent.acknowledge_volume_key_loss, &trusted_host_fingerprints),
+            None,
+        )
         .await?;
     let quoted = RunQuote {
         sku: sku.clone(),
@@ -100,15 +109,33 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         output::say(ctx, "nothing was rented");
         return Ok(ExitCode::SUCCESS);
     }
-    let agreed = Some(quoted.quote.agreed);
+    let agreed = Some(Agreed {
+        usd_micros_per_hour: quoted.quote.agreed.usd_micros_per_hour,
+        acknowledge_volume_key_loss,
+    });
     // Register SIGINT/SIGTERM before POST /v1/machines so Ctrl-C while the order is in flight
     // warns the user and exits UNFOLLOWED (3) rather than silently orphaning a paid rental.
     let stop = crate::util::interrupt();
     tokio::pin!(stop);
-    let order = ask(agreed, acknowledge_volume_key_loss);
-    let post = calcifer.post::<_, Rented>("/v1/machines", &order, Some(&key));
-    let rented: Rented = tokio::select! {
-        answer = post => match answer {
+    let rented: Rented = loop {
+        let order = ask(agreed, acknowledge_volume_key_loss, &trusted_host_fingerprints);
+        let post = calcifer.post::<_, Rented>("/v1/machines", &order, Some(&key));
+        let answer = tokio::select! {
+            answer = post => answer,
+            _ = &mut stop => {
+                return Ok(interrupted_before_accept(ctx, &sku, gpus));
+            }
+        };
+        match answer {
+            Ok(rented) => break rented,
+            Err(e) if e.code == "host_identity_unpinned" => {
+                if let Some((host_id, fp)) = confirm_unpinned_host(ctx, &e)? {
+                    trusted_host_fingerprints.insert(host_id, fp);
+                    key = crate::util::mint_key("rent");
+                    continue;
+                }
+                return Err(e);
+            }
             // An answer lost on the way back may still have placed the order, which Calcifer keeps.
             Err(e) if matches!(e.kind, Kind::Unavailable | Kind::Internal) => {
                 let e = match e.remedy {
@@ -119,10 +146,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
                 output::refusal(ctx, &e);
                 return Ok(ExitCode::from(UNFOLLOWED));
             }
-            answer => answer?,
-        },
-        _ = &mut stop => {
-            return Ok(interrupted_before_accept(ctx, &sku, gpus));
+            Err(e) => return Err(e),
         }
     };
     if ctx.json {
@@ -362,14 +386,109 @@ fn interrupted_before_accept(ctx: &Context, sku: &str, gpus: u32) -> ExitCode {
     ExitCode::from(UNFOLLOWED)
 }
 
-/// The price a `new` run's or render's quote was agreed at (`agree`): none for one that rents nothing. Declined, it is refused
-/// `quote_declined`, saying what wasn't sent.
-pub(crate) fn agreed(ctx: &Context, quoted: Option<&RunQuote>, unsent: &str) -> Result<Option<Agreed>, Error> {
+/// Parses repeatable `--trust-volume-host HOST_ID=SHA256` entries into a validated map.
+pub(crate) fn parse_trusted_host_fingerprints(
+    entries: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, Error> {
+    let mut map = std::collections::BTreeMap::new();
+    for raw in entries {
+        let Some((host, fp)) = raw.split_once('=') else {
+            return Err(Error::new(
+                Kind::Usage,
+                "trust_volume_host_invalid",
+                format!("--trust-volume-host {raw:?} must have the form HOST_ID=SHA256"),
+            ));
+        };
+        let host = host.trim();
+        let fp = fp.trim().to_ascii_lowercase();
+        if host.is_empty() || fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::new(
+                Kind::Usage,
+                "trust_volume_host_invalid",
+                format!(
+                    "--trust-volume-host {raw:?} must specify a non-empty HOST_ID and 64-hex SHA-256 fingerprint"
+                ),
+            ));
+        }
+        map.insert(host.to_owned(), fp);
+    }
+    Ok(map)
+}
+
+/// Prompts interactively for explicit confirmation when Calcifer refuses to seal an existing
+/// volume key to an unpinned remote host (`host_identity_unpinned`).
+pub(crate) fn confirm_unpinned_host(
+    ctx: &Context,
+    err: &Error,
+) -> Result<Option<(String, String)>, Error> {
+    if err.code != "host_identity_unpinned" || !output::can_ask(ctx) {
+        return Ok(None);
+    }
+    let Some(meta) = err.metadata.as_ref() else {
+        return Ok(None);
+    };
+    let Some(host_id) = meta.get("host_id").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let Some(fp) = meta
+        .get("identity_fingerprint_sha256")
+        .and_then(|v| v.as_str())
+    else {
+        return Ok(None);
+    };
+    let endpoint = meta
+        .get("key_proof_endpoint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("—");
+    anstream::eprintln!("\nUnpinned remote volume host:");
+    if let Some(prev) = meta.get("previous_host_id").and_then(|v| v.as_str()) {
+        anstream::eprintln!("  previous host: {prev}");
+    }
+    anstream::eprintln!("  host_id:     {host_id}");
+    anstream::eprintln!("  endpoint:    {endpoint}");
+    anstream::eprintln!("  fingerprint: {fp}");
+    anstream::eprint!("Pin this host identity and seal your existing volume key to it? [y/N] ");
+    let _ = std::io::stderr().flush();
+    if read_explicit_yes(&mut std::io::stdin().lock()) {
+        Ok(Some((host_id.to_owned(), fp.to_owned())))
+    } else {
+        Ok(None)
+    }
+}
+
+/// The price a `new` run's or render's quote was agreed at (`agree`), plus explicit first-use
+/// portable volume key loss acknowledgement when required: none for one that rents nothing.
+/// Declined, it is refused `quote_declined`, saying what wasn't sent.
+pub(crate) fn agreed(
+    ctx: &Context,
+    quoted: Option<&RunQuote>,
+    unsent: &str,
+    acknowledge_volume_key_loss: bool,
+) -> Result<Option<Agreed>, Error> {
     let Some(quoted) = quoted else { return Ok(None) };
     if !agree(ctx, quoted)? {
-        return Err(Error::new(Kind::Usage, "quote_declined", format!("nothing was rented and {unsent}")));
+        return Err(Error::new(
+            Kind::Usage,
+            "quote_declined",
+            format!("nothing was rented and {unsent}"),
+        ));
     }
-    Ok(Some(quoted.quote.agreed))
+    let acked = acknowledge_loss(
+        ctx,
+        quoted.quote.volume_key_loss_disclosure.as_deref(),
+        acknowledge_volume_key_loss,
+    )?;
+    if quoted.quote.volume_key_loss_disclosure.is_some() && !acked {
+        return Err(Error::new(
+            Kind::Usage,
+            "quote_declined",
+            format!("nothing was rented and {unsent}"),
+        ));
+    }
+    Ok(Some(Agreed {
+        usd_micros_per_hour: quoted.quote.agreed.usd_micros_per_hour,
+        acknowledge_volume_key_loss: acked,
+    }))
 }
 
 /// What following an order came to: its machine ready, or the follower stopped (and said so)
@@ -652,16 +771,23 @@ mod tests {
 
     #[test]
     fn rent_cli_parses_volume_region_and_loss_ack_flags() {
+        let fp = "ab".repeat(32);
+        let trust_arg = format!("host-02={fp}");
         let parsed = TestCli::try_parse_from([
             "rent",
             "rtx-5090",
             "--volume-region",
             "us-east",
             "--acknowledge-volume-key-loss",
+            "--trust-volume-host",
+            &trust_arg,
         ])
         .unwrap();
         assert_eq!(parsed.rent.volume_region.as_deref(), Some("us-east"));
         assert!(parsed.rent.acknowledge_volume_key_loss);
+        let trusted = parse_trusted_host_fingerprints(&parsed.rent.trust_volume_host).unwrap();
+        assert_eq!(trusted.get("host-02").map(String::as_str), Some(fp.as_str()));
+        assert!(parse_trusted_host_fingerprints(&["host-02=nothex".into()]).is_err());
         assert!(TestCli::try_parse_from(["rent", "--acknowledge-volume-key-loss"]).is_err());
     }
 
@@ -695,6 +821,50 @@ mod tests {
         .unwrap();
         let err = agree(&ctx, &quoted).unwrap_err();
         assert_eq!(err.code, "quote_unagreed");
+    }
+
+    #[test]
+    fn agreed_propagates_volume_key_loss_disclosure_for_run_on_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(
+            false,
+            false,
+            true,
+            api::config::Loaded {
+                config: Default::default(),
+                home: platform::paths::Home::under(dir.path()),
+                user_home: dir.path().into(),
+                warnings: vec![],
+            },
+            output::Term::detect(),
+        );
+        let quoted: RunQuote = serde_json::from_value(serde_json::json!({
+            "sku": "rtx-pro-6000",
+            "gpus": 1,
+            "quote": {
+                "usd_micros_per_hour": 1_500_000,
+                "disk_gb": 300,
+                "expected_hours": 1.0,
+                "expected_download_gb": 0,
+                "expected_total_usd_micros": 1_500_000,
+                "agreed": { "usd_micros_per_hour": 1_500_000 },
+                "portable_volume_supported": true,
+                "volume_key_loss_disclosure": api::volume_key::VOLUME_KEY_LOSS_DISCLOSURE
+            }
+        }))
+        .unwrap();
+        // With --yes alone (non-interactive stdin) and without --acknowledge-volume-key-loss,
+        // `agreed` must require explicit loss acknowledgement.
+        if !output::can_ask(&ctx) {
+            let err = agreed(&ctx, Some(&quoted), "the run was not sent", false).unwrap_err();
+            assert_eq!(err.code, "volume_key_loss_acknowledgement_required");
+        }
+        // With --acknowledge-volume-key-loss, `agreed` propagates `acknowledge_volume_key_loss = true`.
+        let accepted = agreed(&ctx, Some(&quoted), "the run was not sent", true)
+            .unwrap()
+            .expect("accepted quote");
+        assert_eq!(accepted.usd_micros_per_hour, 1_500_000);
+        assert!(accepted.acknowledge_volume_key_loss);
     }
 
     /// An order and a run agree to the price they were shown, here $1.441, and not to more: if it has risen, that's said, and nothing is

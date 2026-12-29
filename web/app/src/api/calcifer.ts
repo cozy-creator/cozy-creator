@@ -64,7 +64,11 @@ export type AdmittedPeer = { name: string, tier: PeerTier, added_at_ms: number, 
 /**
  * The most a renter agreed to pay an hour: the order's `max_usd_micros_per_hour` at the Hub.
  */
-export type Agreed = { usd_micros_per_hour: number, };
+export type Agreed = { usd_micros_per_hour: number,
+/**
+ * Explicit user acknowledgement of first-use portable volume key loss disclosure.
+ */
+acknowledge_volume_key_loss?: boolean, };
 
 /**
  * The code and weights a machine has ready ahead of a job (cl-967): an upcoming job's, or with no job yet a guess's, what a render of
@@ -2562,7 +2566,12 @@ volume_region?: string | null,
 /**
  * Explicit user acknowledgement of first-use portable volume key loss disclosure.
  */
-acknowledge_volume_key_loss?: boolean, };
+acknowledge_volume_key_loss?: boolean,
+/**
+ * Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins when sealing an
+ * existing volume key to a newly encountered remote host.
+ */
+trusted_host_fingerprints?: { [key in string]: string }, };
 
 /**
  * A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
@@ -3967,6 +3976,14 @@ recipes?: boolean,
  */
 agreed?: Agreed | null,
 /**
+ * Explicit user acknowledgement of first-use portable volume key loss disclosure (`--on new:<sku>`).
+ */
+acknowledge_volume_key_loss?: boolean,
+/**
+ * Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins for portable volume sealing.
+ */
+trusted_host_fingerprints?: { [key in string]: string },
+/**
  * Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
  */
 stays?: boolean,
@@ -5112,7 +5129,12 @@ export type WakeMachineRequest = {
 /**
  * Optional region name scoping this account's local portable volume key file.
  */
-volume_region?: string | null, };
+volume_region?: string | null,
+/**
+ * Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins when authorizing a
+ * new or changed host identity during wake.
+ */
+trusted_host_fingerprints?: { [key in string]: string }, };
 
 /**
  * One member of this controller's warm set on the machine.

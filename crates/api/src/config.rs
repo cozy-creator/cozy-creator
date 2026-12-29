@@ -141,6 +141,9 @@ pub struct MachineConfig {
     pub worker_id: Option<String>,
     /// A development rental's SSH key.
     pub ssh_public_key: Option<String>,
+    /// Host-injected FIPS 204 `ML-DSA-65` owner public key (unpadded base64url) pinning rental
+    /// authorized keys on client-keyed encrypted volume mounts.
+    pub pinned_owner_public_key: Option<String>,
     pub hub_origin: Option<String>,
     pub hub_ca_der: Option<String>,
     /// Exact hosts, or `.suffix` for subdomains (`a,b` in the environment).
@@ -530,16 +533,17 @@ impl Origin {
 
     /// Per-account portable regional volume key file (`~/.cozy/keys/volumes/account-<sha256>.json`,
     /// mode 0600), keyed by `hub_origin || "\0" || account_id || "\0" || region`.
-    pub fn account_volume_key(&self, home: &Home, account_id: &str, region: &str) -> PathBuf {
-        let region = normalize_volume_region(Some(region));
+    pub fn account_volume_key(&self, home: &Home, account_id: &str, region: &str) -> Result<PathBuf, Error> {
+        let region = normalize_volume_region(Some(region))?;
         let mut h = Sha256::new();
         h.update(self.0.as_bytes());
         h.update([0u8]);
         h.update(account_id.trim().as_bytes());
         h.update([0u8]);
         h.update(region.as_bytes());
-        home.volumes_dir()
-            .join(format!("account-{}.json", hex::encode(h.finalize())))
+        Ok(home
+            .volumes_dir()
+            .join(format!("account-{}.json", hex::encode(h.finalize()))))
     }
 
     /// Per-account persisted acknowledgement marker for first-use portable volume key loss
@@ -558,13 +562,38 @@ impl Origin {
     }
 }
 
-/// Normalizes an optional portable volume region identifier (trimmed lowercase, defaulting to
-/// `"default"` when absent or blank).
-pub fn normalize_volume_region(region: Option<&str>) -> String {
-    match region.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(value) => value.to_ascii_lowercase(),
-        None => "default".to_owned(),
+/// Validates and normalizes an optional portable volume region identifier.
+///
+/// When `None`, defaults to `"default"`. When `Some`, trims and lowercases the input and
+/// requires it to strictly match `^[a-z0-9][a-z0-9_-]{0,62}$`, returning `Kind::Validation`
+/// (`volume_region_invalid`) on empty/whitespace, path-traversal, NUL, or overlong values.
+pub fn normalize_volume_region(region: Option<&str>) -> Result<String, Error> {
+    let Some(raw) = region else {
+        return Ok("default".to_owned());
+    };
+    if raw.contains('\0') {
+        return Err(Error::new(
+            Kind::Validation,
+            "volume_region_invalid",
+            "volume_region must match ^[a-z0-9][a-z0-9_-]{0,62}$",
+        ));
     }
+    let normalized = raw.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !valid {
+        return Err(Error::new(
+            Kind::Validation,
+            "volume_region_invalid",
+            format!("volume_region {raw:?} must match ^[a-z0-9][a-z0-9_-]{{0,62}}$"),
+        ));
+    }
+    Ok(normalized)
 }
 
 impl std::ops::Deref for Origin {

@@ -67,6 +67,7 @@ pub const RENTAL_ENV: &[(&str, &str)] = &[
     ("COZY_WORKER_INTERNAL_PORT", "machine.port"),
     ("COZY_WEBRTC_INTERNAL_PORT", "machine.webrtc_port"),
     ("COZY_SSH_PUBLIC_KEY", "machine.ssh_public_key"),
+    ("COZY_PINNED_OWNER_PUBLIC_KEY", "machine.pinned_owner_public_key"),
     ("TENSORHUB_ORIGIN", "machine.hub_origin"),
     ("TENSORHUB_CA_DER_B64URL", "machine.hub_ca_der"),
     ("TENSORHUB_OBJECT_STORAGE_HOSTS", "machine.object_storage_hosts"),
