@@ -229,6 +229,9 @@ fn guide_adapter(hints: &EntrypointPrepareHints, weights: &WeightSlots, held: &m
     if let Some(adapter) = found {
         let scale = adapter.components().iter().find_map(|part| part.config.get("reference_downscale_factor")).and_then(whole_number);
         let scale = scale.ok_or_else(|| ModelError::Weights("this adapter doesn't say how large a guide clip it wants (reference_downscale_factor), so it isn't made for one".into()))?;
+        if adapter.components().iter().filter_map(|part| part.config.get("reference_temporal_scale_factor")).any(|every| whole_number(every) != Some(1)) {
+            return Err(ModelError::Weights("this adapter wants a guide clip with fewer frames than the video (reference_temporal_scale_factor), which Cozy doesn't make yet".into()));
+        }
         let name = format!("{GUIDE_LORA}:{}", adapter.id().sha256);
         let lora = load_peft_lora_from_checkpoint(&name, adapter, 1.0, str::to_owned)?;
         loras.push(lora.ok_or_else(|| ModelError::Weights("the guide adapter has no LoRA in it".into()))?);

@@ -105,7 +105,7 @@ async fn followed<'r>(req: &mut Request<'r>, clip: Clip, guide: &Guide) -> Resul
         return Err(wrong(format!("this adapter wants a guide clip {scale} times smaller, so the video's sides have to be multiples of {side}; ask for another size or shape")));
     }
     let (width, height) = (columns * PIXELS, rows * PIXELS);
-    let found = decode_video_file_resampled_rgb8(&guide.path, FPS as u32, 0.0, clip.pictures(), None, FrameFit::Cover, |_, _| Ok::<_, MediaError>((width as u32, height as u32))).map_err(wrong)?;
+    let found = decode_video_file_resampled_rgb8(&guide.path, FPS as u32, 0.0, clip.pictures(), None, FrameFit::CoverNearestFour, |_, _| Ok::<_, MediaError>((width as u32, height as u32))).map_err(wrong)?;
     // A shorter clip guides the beginning. One frame, then eight at a time.
     let frames = found.num_frames.checked_sub(1).ok_or_else(|| wrong("the guide clip has no frames"))? / FRAMES + 1;
     let pictures = (frames - 1) * FRAMES + 1;
