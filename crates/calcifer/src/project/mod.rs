@@ -7037,11 +7037,11 @@ impl Walk {
             // One held for its rewriter has no place in the plan, or what it won't download yet would be missing for the others.
             let (rewrite, on) = match job.divider.as_deref().filter(|_| unsent.rewriter != EnhancerMode::Off) {
                 // Its package won't make it, whatever its words are: it goes on to end with that (`refused_as_bound`).
-                _ if job.refused.is_some() => (None, job.on.clone()),
+                _ if job.refused.is_some() => (vec![], job.on.clone()),
                 Some(divider) => placement::divided_on(job, divider, &pictures, now),
                 None => (placement::rewrite_without_room(job, &pictures, now), job.on.clone()),
             };
-            let machines: Vec<usize> = on.iter().filter(|_| rewrite.is_none()).filter_map(|on| plan::index(&pictures, on)).collect();
+            let machines: Vec<usize> = on.iter().filter(|_| rewrite.is_empty()).filter_map(|on| plan::index(&pictures, on)).collect();
             rewrites.push(rewrite);
             let mut priors = vec![];
             for &m in &machines {
@@ -7075,6 +7075,8 @@ impl Walk {
         let said = |offers: &[Offer]| offers.iter().map(|offer| placement::said(offer, now)).collect::<Vec<_>>().join("; ");
         // What a job none of whose machines can run it says, once each time it changes (cl-1175, cl-1279).
         let (mut roomless, mut rooms) = (vec![], false);
+        // Those that nobody is there for, their machines and what each offered.
+        let mut alone: Vec<(&Unsent, &Vec<On>, Vec<Offer>)> = vec![];
         let mut walker = self.project.walker.lock().expect("walker lock");
         for (_, unsent) in unsent.iter().enumerate().filter(|(at, _)| !jobs.iter().any(|(planned, _)| planned == at)) {
             walker.waiting.remove(&unsent.key);
@@ -7115,9 +7117,10 @@ impl Walk {
                 // None of its machines can run it: no room for its weights (cl-1175, Paul 11-17: "stop them from trying to download
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
-                let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on)))
-                    .map(|offer| placement::keeping(offer, if job.goes > 1 { &[] } else { &rewriters }));
-                if let Some(offer) = rewrite.as_ref().or(unable.as_ref()) {
+                let keeping = |offer: &Offer| placement::keeping(offer, if job.goes > 1 { &[] } else { &rewriters });
+                let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on))).map(keeping);
+                let short = placement::roomless(&rewrite);
+                if let Some(offer) = short.or(unable.as_ref()) {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
                     let held = HeldBack { offer: offer.clone(), asks: None, on: job.on.clone(), said: unsent.ready || said_already };
@@ -7126,11 +7129,14 @@ impl Walk {
                         walker.waiting.remove(&unsent.key);
                         if !said_already {
                             if named {
-                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(rewrite.as_ref().map_or(&placement.offers[..], std::slice::from_ref)));
+                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(short.map_or(&placement.offers[..], std::slice::from_ref)));
                             }
                             let waits = if held.offer.roomless.as_ref().is_some_and(|disk| !disk.waits && !disk.never()) { " It waits, and goes on by itself once there's room." } else { "" };
                             roomless.push(Told::Warning { message: format!("{}: {}{}{waits}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
                         }
+                    }
+                    if unsent.ready && walk.walk.asks.iter().any(|ask| ask.id == unsent.ask && ask.unattended) {
+                        alone.push((unsent, &job.on, if short.is_some() { rewrite } else { placement.offers.iter().map(keeping).collect() }));
                     }
                     walker.unable.insert(unsent.key.clone(), held);
                     continue;
@@ -7231,21 +7237,39 @@ impl Walk {
             walker.missed.remove(&unsent.key);
             walker.placed.insert(unsent.key.clone(), Placed { offers: placement.offers, soonest: chosen });
         }
-        // Nobody is there who could make room for it, and none comes by itself: it ends with why, said once.
-        let ended: Vec<(String, String, &'static str, String)> = (unsent.iter().filter(|unsent| unsent.ready))
-            .filter(|unsent| walk.walk.asks.iter().any(|ask| ask.id == unsent.ask && ask.unattended))
-            .filter_map(|unsent| {
-                let held = walker.unable.get(&unsent.key).filter(|held| held.asks.is_none())?;
-                let waited_for = walker.unable.keys().filter(|key| **key != unsent.key).filter_map(|key| walker.reads.get(key)).flatten().collect();
-                let here = held.offer.machine.is_local();
-                let comes = held.offer.roomless.as_ref().is_some_and(|disk| disk.comes(here, !here || api.machines.models_budget().is_some(), &waited_for));
-                (!comes).then(|| (unsent.key.clone(), unsent.asset.clone(), held.offer.unable_code(), format!("{}{}", held.line(), held.ways())))
-            })
-            .collect();
-        for (key, asset, code, why) in ended {
-            walker.unable.remove(&key);
-            walker.unquoted.insert(key, Unquoted { code, why, gave_up: true, silent: vec![] });
-            roomless.retain(|told| !matches!(told, Told::Warning { name: Some(name), .. } if *name == asset));
+        // With nobody there who could change it, one ends with why if none of its machines can run it and none will by itself. A machine that
+        // isn't known now, or is on its way, may yet.
+        let never = |on: &On, offers: &[Offer], waited_for: &HashSet<&String>| match (pictures.iter().find(|picture| picture.on == *on), offers.iter().find(|offer| offer.machine == *on)) {
+            (Some(picture), Some(offer)) => {
+                let clears = !on.is_local() || api.machines.models_budget().is_some();
+                picture.ready_at_ms.is_none() && placement::stays_unable(offer, &picture.frame, clears, waited_for)
+            }
+            _ => matches!(on, On::Machine(name) if api.machines.not_answering(name).is_some_and(|(_, dropped)| dropped)),
+        };
+        let ends = |(_, on, offers): &(&Unsent, &Vec<On>, Vec<Offer>), waited_for: &HashSet<&String>| on.iter().all(|on| never(on, offers, waited_for));
+        // What one without room reads is no room for another, unless that one ends anyway, or goes on itself.
+        let (sure, mut rest): (Vec<_>, Vec<_>) = alone.into_iter().partition(|one| ends(one, &HashSet::new()));
+        let mut stuck: HashSet<&String> = walker.unable.keys().filter(|key| !sure.iter().any(|(unsent, ..)| unsent.key == **key)).collect();
+        loop {
+            let goes: Vec<&String> = (rest.iter().filter(|(unsent, ..)| stuck.contains(&unsent.key)))
+                .filter(|one| {
+                    let others = stuck.iter().filter(|key| ***key != one.0.key).filter_map(|key| walker.reads.get(*key)).flatten().collect();
+                    !ends(one, &others)
+                })
+                .map(|(unsent, ..)| &unsent.key)
+                .collect();
+            if goes.is_empty() {
+                break;
+            }
+            stuck.retain(|key| !goes.contains(key));
+        }
+        let stuck: HashSet<String> = stuck.into_iter().cloned().collect();
+        rest.retain(|(unsent, ..)| stuck.contains(&unsent.key));
+        for (unsent, ..) in sure.into_iter().chain(rest) {
+            let Some(held) = walker.unable.remove(&unsent.key) else { continue };
+            let why = format!("{}{}", held.line(), held.ways());
+            walker.unquoted.insert(unsent.key.clone(), Unquoted { code: held.offer.unable_code(), why, gave_up: true, silent: vec![] });
+            roomless.retain(|told| !matches!(told, Told::Warning { name: Some(name), .. } if *name == unsent.asset));
             rooms = true;
         }
         for unsent in unsent.iter().filter(|unsent| unsent.ready) {
@@ -7392,7 +7416,7 @@ impl Walk {
         job.on.retain(|on| !matches!(on, On::Machine(name) if api.machines.ended_here(name)));
         let now = now_ms();
         let pictures: Vec<_> = placement::pictures(&api, &placement::machines_of(std::slice::from_ref(&job)), false, now).await.into_iter().flatten().collect();
-        if placement::rewrite_without_room(&job, &pictures, now).is_none() {
+        if placement::rewrite_without_room(&job, &pictures, now).is_empty() {
             return false;
         }
         let mut walker = self.project.walker.lock().expect("walker lock");

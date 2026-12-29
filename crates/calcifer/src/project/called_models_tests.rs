@@ -378,11 +378,53 @@ fn a_script_waits_for_no_room_that_never_comes() {
         comes(&project, "its end", async { while failed("Next").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
         let why = failed("Next").unwrap();
         assert_eq!((&*why.code, why.message.contains("This needs 6 GB of models, and this computer has room for 3 GB. 53 GB is free, and Cozy leaves 50 GB free.")), ("machine_disk_full", true), "{why:?}");
+        // Another's model is coming and has taken some of the room: nothing is decided before that's over.
+        let coming = |comes: bool| {
+            let mut frame = api.machines.frame("local").unwrap();
+            let download = v1::Operation { id: "one".into(), kind: "download".into(), subject: "prunaai/another".into(), bytes_done: GB, bytes_total: 9 * GB, ..Default::default() };
+            frame.activity = if comes { vec![download] } else { vec![] };
+            api.machines.stream_test_frame("local", frame);
+            api.calcifer.machine_changed();
+        };
+        coming(true);
         render("Script", true).await;
+        waits(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(failed("Script").is_none(), "{:?}", failed("Script"));
+        coming(false);
         comes(&project, "the script's end", async { while failed("Script").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
         assert_eq!(says("Script").iter().filter(|said| said.contains("It waits")).count(), 0);
         // The person's still waits.
         assert_eq!((held(&project).len(), failed("Mine").is_none()), (1, true));
+
+        // It may go to a rental too, which has no room either: as long as somebody's run goes on there, it waits.
+        let on_rental = |runs: bool| {
+            let mut frame = api.machines.frame("rental").unwrap();
+            frame.queue = Some(if runs { vec![v1::Queued { run: "theirs".into(), function: "org/video/generate".into(), running: true, ..Default::default() }] } else { vec![] });
+            frame.disk = Some(v1::Disk { total_bytes: 1000 * GB, free_bytes: 13 * GB, reserve_bytes: 10 * GB, ..Default::default() });
+            api.machines.stream_test_frame("rental", frame);
+            api.calcifer.machine_changed();
+        };
+        makes(&api, &project, "Either", "p-h3-image/generate").await;
+        on_rental(true);
+        renders(&api, &project, json!({"names": ["Either"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        waits(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(failed("Either").is_none(), "{:?}", failed("Either"));
+        on_rental(false);
+        comes(&project, "its end with both idle", async { while failed("Either").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // Nor while a machine that could take it is still on its way, and goes there once it's up.
+        api.calcifer.maintenance_store().put_machine(&crate::runs::tests::rented(root.path(), "late", api::calcifer::MachineState::Booting)).unwrap();
+        makes(&api, &project, "Late", "p-h3-image/generate").await;
+        renders(&api, &project, json!({"names": ["Late"], "on": ["local", "late"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(failed("Late").is_none(), "{:?}", failed("Late"));
+        // With room there it goes there.
+        free(&api, 60);
+        makes(&api, &project, "There", "p-h3-image/generate").await;
+        renders(&api, &project, json!({"names": ["There"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        goes(&project, "There").await;
+        assert!(failed("There").is_none_or(|why| why.code != "machine_disk_full"), "{:?}", failed("There"));
         api.down().await.unwrap();
     });
 }

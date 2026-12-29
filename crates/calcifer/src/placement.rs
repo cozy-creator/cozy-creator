@@ -507,6 +507,9 @@ impl Roomless {
     }
 }
 
+/// The code of a job whose machine's disk has no room for its models.
+const DISK_FULL: &str = "machine_disk_full";
+
 impl Offer {
     /// Its machine has no GPU, or none that Cozy can use, and nothing measured says its job runs without one (`api::estimate::NO_GPU`,
     /// cl-1279).
@@ -543,7 +546,7 @@ impl Offer {
             _ if self.no_gpu() => "machine_no_gpu",
             _ if self.insufficient_gpus() => api::estimate::INSUFFICIENT_GPUS,
             _ if self.memory_small() => api::estimate::MEMORY_SMALL,
-            _ => "machine_disk_full",
+            _ => DISK_FULL,
         }
     }
 
@@ -1351,17 +1354,28 @@ pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
 }
 
 /// Why `job`'s prompt can't be rewritten on any of its machines for want of room, though it could be made there: it waits as one whose own
-/// models have none. Those aren't offered for removal, as it needs them right after. None: it can, or nothing says it can't.
-pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) -> Option<Offer> {
-    let rewrite = job.rewrite.as_ref()?;
+/// models have none. Those aren't offered for removal, as it needs them right after. Each machine's offer, `roomless` says which it waits
+/// with. Empty: it can, or nothing says it can't.
+pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) -> Vec<Offer> {
+    let Some(rewrite) = job.rewrite.as_ref() else { return vec![] };
     let on = pictures.iter().filter(|picture| job.on.contains(&picture.on));
-    let offers: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&rewrite.job, Prior::default())], now)).collect();
-    let mut short = roomless(&offers).filter(|_| offers.iter().all(Offer::unable))?.clone();
-    if let Some(disk) = short.roomless.as_mut().map(Arc::make_mut) {
+    let mut offers: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&rewrite.job, Prior::default())], now)).collect();
+    if roomless(&offers).is_none() || !offers.iter().all(Offer::unable) {
+        return vec![];
+    }
+    for disk in offers.iter_mut().filter_map(|offer| offer.roomless.as_mut()).map(Arc::make_mut) {
         disk.keep(job.models.iter().map(|read| read.model.as_str()));
         disk.rewriter = Some(rewrite.rewriter.clone());
     }
-    Some(short)
+    offers
+}
+
+/// Whether the machine of `offer`, which can't run its job, won't later by itself: it's no matter of its disk, or nothing runs or downloads
+/// there (`frame`) and no room comes (`Roomless::comes`).
+pub(crate) fn stays_unable(offer: &Offer, frame: &v1::StatusFrame, clears: bool, waited_for: &HashSet<&String>) -> bool {
+    let busy = frame.queue.as_ref().is_some_and(|queue| !queue.is_empty()) || !frame.runs.is_empty() || !frame.activity.is_empty();
+    let comes = busy || offer.roomless.as_ref().is_some_and(|disk| disk.comes(offer.machine.is_local(), clears, waited_for));
+    offer.unable() && (offer.unable_code() != DISK_FULL || !comes)
 }
 
 /// What a person is asked before `job`, whose render goes to their own computer as `picture` has it: how much Cozy's models may take of it
@@ -1392,14 +1406,15 @@ pub(crate) fn brings(job: &Job, frame: &v1::StatusFrame) -> Vec<(String, u64)> {
     each
 }
 
-/// Those of `job`'s machines that have room for what divides its words beside its own models, as its run needs both there. None has: why.
-pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRef>), pictures: &[Picture], now: i64) -> (Option<Offer>, Vec<On>) {
+/// Those of `job`'s machines that have room for what divides its words beside its own models, as its run needs both there. None has: why,
+/// each machine's offer.
+pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRef>), pictures: &[Picture], now: i64) -> (Vec<Offer>, Vec<On>) {
     let both = Job { models: [&job.models[..], &models[..]].concat(), ..job.clone() };
     let on = pictures.iter().filter(|picture| job.on.contains(&picture.on));
     let mut short: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&both, Prior::default())], now)).filter(|offer| offer.short_bytes > 0).collect();
     let roomy: Vec<On> = job.on.iter().filter(|on| !short.iter().any(|offer| offer.machine == **on)).cloned().collect();
     short.iter_mut().filter_map(|offer| offer.roomless.as_mut()).for_each(|disk| Arc::make_mut(disk).divider = Some(divider.clone()));
-    (roomless(&short).filter(|_| roomy.is_empty()).cloned(), roomy)
+    (if roomy.is_empty() { short } else { vec![] }, roomy)
 }
 
 /// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,
