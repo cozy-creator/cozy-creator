@@ -1710,7 +1710,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                 .await?;
 
             // Phase 3: Prepare H3 shot inputs and bind under bounded vault lease.
-            let (tool_target, payload, expected_offset, holds_frames, carry_frames, used_seed, _plate_guard) = {
+            let (tool_target, payload, expected_offset, holds_frames, carry_frames, used_seed) = {
                 let _access = vault::admit_root(&project.root).await?;
                 project.require_view()?;
                 let (live_name_now, _, tl_opt) =
@@ -1876,7 +1876,6 @@ impl LoopExecutor for CalciferLoopExecutor {
                     frame_plan.new_model_frames,
                     carried_for_latents,
                     used_seed,
-                    prep._plate,
                 )
             };
 
