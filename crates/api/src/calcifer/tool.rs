@@ -1950,7 +1950,7 @@ mod tests {
         let ltx = crate::builtins::tool_of("ltx-2.5/generate").expect("ltx-2.5/generate");
         let ltx_dur = ltx.fields.iter().find(|f| f.field == "duration_s").expect("duration_s");
         assert!(ltx_dur.hidden && ltx_dur.inferable);
-        assert_eq!(visible_fields("ltx-2.5/generate"), vec!["prompt", "aspect_ratio", "resolution"]);
+        assert_eq!(visible_fields("ltx-2.5/generate"), vec!["prompt", "aspect_ratio", "resolution", "guide"]);
 
         assert_eq!(visible_fields("seedvr2/upscale"), vec!["video", "resolution"]);
         assert_eq!(visible_fields("seedvr2/upscale_image"), vec!["image", "resolution"]);

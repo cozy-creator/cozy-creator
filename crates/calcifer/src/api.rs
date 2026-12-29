@@ -675,6 +675,10 @@ pub(crate) struct RunPath {
     run: Option<String>,
 }
 impl RunPath {
+    #[cfg(test)]
+    pub(crate) fn for_project(project: impl Into<String>, run: impl Into<String>) -> Self {
+        Self { id: project.into(), run: Some(run.into()) }
+    }
     pub(crate) fn project(&self) -> Option<&str> { self.run.as_ref().map(|_| self.id.as_str()) }
     pub(crate) fn key(&self) -> &str { self.run.as_deref().unwrap_or(&self.id) }
 }
@@ -857,6 +861,7 @@ pub(crate) async fn cancel(
         return Ok((StatusCode::OK, Json(api.calcifer.record(&row)?)));
     }
     let run = api.calcifer.cancel(&row.id)?;
+    api.enhancer.cancel_by_run(&row.id);
     let run =
         run.ok_or_else(|| refuse(Kind::NotFound, "run_not_found", format!("There's no run {key}.")))?;
     Ok((StatusCode::ACCEPTED, Json(run)))

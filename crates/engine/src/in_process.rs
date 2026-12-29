@@ -321,7 +321,6 @@ impl InProcessHost {
                 gpu_memory_limit,
                 models_budget,
                 mode,
-                display_pace,
                 logs,
                 gpu_samples,
                 dev,
@@ -386,7 +385,7 @@ impl InProcessHost {
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
-            let origin = crate::origin::Machine::with(store.clone(), layout.cache.as_deref(), true)?;
+            let origin = crate::origin::Machine::of_layout(store.clone(), &layout, true)?;
             // Before the sweep: earlier executor scopes are found where this machine's go.
             if mode == ::api::config::MachineMode::Shared {
                 group_apart(&engine);
@@ -537,7 +536,6 @@ impl InProcessHost {
                     "problems": gpu_problems,
                     "authorized_device_limit_bytes": null,
                     "gpu_memory_limit": gpu_memory_limit,
-                    "display_pace": display_pace,
                     "environment": executor_env,
                     "sidecar_dir": sidecar_env.as_ref().map(|p| p.lib_dir.clone()),
                     "host": {"mode": mode.name()},

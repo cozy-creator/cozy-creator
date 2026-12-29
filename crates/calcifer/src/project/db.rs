@@ -51,6 +51,12 @@ pub(super) const DIRECTOR_TURNS_SCHEMA: &str = "
         PRIMARY KEY (box_id, turn_id)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS director_turns_box_ord ON director_turns(box_id, ord);";
+/// Per-video-node persisted Autonomous Director Loop state & USD/render budget (`cl-1848`).
+pub(super) const DIRECTOR_LOOP_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS director_loop (
+        box_id TEXT PRIMARY KEY,
+        record TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;";
 const SCHEMA: &str = "
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
     CREATE TABLE head (key TEXT PRIMARY KEY, ord INTEGER NOT NULL, value TEXT NOT NULL) STRICT;
@@ -492,6 +498,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(super::journal::RESPONSES).map_err(e)?;
     conn.execute_batch(super::journal::ELSEWHERE).map_err(e)?;
     conn.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
+    conn.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     // What's deleted is overwritten, not left in a free page.
@@ -1242,6 +1249,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
     tx.execute_batch(super::journal::SCHEMA).map_err(|error| sql(at, error))?;
     tx.execute_batch(KEYS).map_err(|error| sql(at, error))?;
     tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(|error| sql(at, error))?;
+    tx.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(|error| sql(at, error))?;
     if let Some((key,digest))=key { tx.execute("INSERT INTO request_keys(key,digest,at_ms) VALUES(?1,?2,?3)",params![key,digest,super::now_ms()]).map_err(|error|sql(at,error))?; }
     tx.execute("INSERT INTO meta VALUES ('seq', '0')", []).map_err(|error| sql(at, error))?;
     let mut doc = crdt::Document::new(at);
@@ -1684,6 +1692,37 @@ pub(super) fn read_director_turns(conn: &Connection, at: &Path, box_id: &str) ->
         })
         .map_err(|e| sql(at, e))?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| sql(at, e))
+}
+
+/// Read persisted Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
+pub(super) fn read_director_loop(conn: &Connection, at: &Path, box_id: &str) -> Result<Option<String>, Error> {
+    if !has_table(conn, "director_loop").map_err(|e| sql(at, e))? {
+        return Ok(None);
+    }
+    conn.query_row("SELECT record FROM director_loop WHERE box_id = ?1", [box_id], |row| row.get(0))
+        .optional()
+        .map_err(|e| sql(at, e))
+}
+
+/// Persist Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
+pub(super) fn write_director_loop(conn: &Connection, at: &Path, box_id: &str, record: &str) -> Result<(), Error> {
+    conn.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(|e| sql(at, e))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO director_loop (box_id, record) VALUES (?1, ?2)",
+        params![box_id, record],
+    )
+    .map(drop)
+    .map_err(|e| sql(at, e))
+}
+
+/// Delete persisted Autonomous Director Loop state for `box_id` (`cl-1848`).
+pub(super) fn delete_director_loop(conn: &Connection, at: &Path, box_id: &str) -> Result<(), Error> {
+    if !has_table(conn, "director_loop").map_err(|e| sql(at, e))? {
+        return Ok(());
+    }
+    conn.execute("DELETE FROM director_loop WHERE box_id = ?1", [box_id])
+        .map(drop)
+        .map_err(|e| sql(at, e))
 }
 
 /// The text a render was asked with, by its digest.
@@ -2206,6 +2245,7 @@ pub(super) fn create_from_synced(
     tx.execute_batch(super::journal::SCHEMA).map_err(e)?;
     tx.execute_batch(KEYS).map_err(e)?;
     tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
+    tx.execute_batch(DIRECTOR_LOOP_SCHEMA).map_err(e)?;
     tx.execute("INSERT INTO meta VALUES ('seq', '1')", [])
         .map_err(e)?;
     save_document(&tx, path, &mut doc, None)?;

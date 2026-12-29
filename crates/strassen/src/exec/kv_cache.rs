@@ -4004,7 +4004,7 @@ mod tests {
         // As a step that lacks room does it, with the tensors nobody has used for longest.
         let none = std::collections::BTreeSet::new();
         for idle in store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none) {
-            assert!(store.evict_to_host_ram_cuda(cuda, &idle).unwrap() > 0);
+            assert!(store.evict_to_host_ram_cuda(cuda, &idle, false).unwrap() > 0);
         }
         assert_eq!(store.resident_tensor_bytes(), 0);
         assert_eq!(read(&mut store), before);
@@ -4087,7 +4087,7 @@ mod tests {
         let Some(LayerBacking::Vram(VramBacking::EncodedCuda { packed, .. })) = cache.layers[0].as_ref().map(|layer| &layer.backing) else {
             panic!("the first layer is on the card")
         };
-        assert!(store.evict_to_host_ram_cuda(cuda, packed).unwrap() > 0);
+        assert!(store.evict_to_host_ram_cuda(cuda, packed, false).unwrap() > 0);
         let read = cache.read_layer(&mut KvExecContext::from_engine(&mut store, &engine, None), 0);
         assert!(matches!(read, Err(ExecError::OutOfMemory { .. })), "{read:?}");
         cache.clear(&mut store);

@@ -136,6 +136,15 @@ async fn project_of(api: &Arc<Api>, parts: &mut axum::http::request::Parts) -> R
     api.projects.get(api, &named).map(Some)
 }
 
+/// How such a request holds its project unlocked. One that may wait for its run's turn on a machine, behind others' films even, is no work
+/// that holds its maximum; and a rewrite says itself whether somebody asked for it (`enhance_asset`).
+fn holds(api: &Arc<Api>, method: &Method, path: &str, root: &std::path::Path) -> Option<super::RequestActivity> {
+    let posts = |last: &str| method == Method::POST && path.ends_with(last);
+    if posts("/enhance") { return None; }
+    let waits = path.ends_with("/runs/submit") || path.ends_with("/caption") || posts("/director");
+    Some(if waits { api.projects.track_submit(api, root) } else { api.projects.track_request(api, root) })
+}
+
 /// Around every project route: a write with an `Idempotency-Key` is answered once, and again as it was. It goes on in a task of its own to
 /// its answer, kept: an asker gone before it (a page's try cut off as Calcifer came back) leaves nothing half done, and the next try of the
 /// same key waits for it and hears what it said.
@@ -150,10 +159,7 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
             let store=match api.projects.store(&api,&project.id).await {Ok(store)=>store,Err(error)=>return Refusal(error).into_response()};
             let root=store.execution_scope().1;
             let path = parts.uri.path();
-            let async_wait = path.ends_with("/runs/submit")
-                || path.ends_with("/caption")
-                || (parts.method == Method::POST && path.ends_with("/director"));
-            activity = Some(if async_wait { api.projects.track_submit(&api, root) } else { api.projects.track_request(&api, root) });
+            activity = holds(&api, &parts.method, path, root);
         }
         request=Request::from_parts(parts,body);
     }

@@ -18,6 +18,11 @@ impl Store {
         self.put_bytes(&tree.to_json()?)
     }
 
+    /// Puts the tree document and atomically pins it under `gc_read` (zero GC window before rooting).
+    pub fn put_tree_pinned(&self, tree: &Tree) -> Result<(ObjectRef, super::StorePin)> {
+        self.put_bytes_pinned(&tree.to_json()?)
+    }
+
     /// Admits the plain folder `dir` as a commit in lane `lane`: every object its header cites
     /// that `chunks/` has, then the header and repo files, then the tree. Every byte is hashed
     /// once, here. Returns the tree and the cited objects in neither the folder nor this store (a
@@ -67,7 +72,7 @@ impl Store {
     }
 
     /// `object` at `dest`, the one store-to-folder writer: inside this store a hard link of its
-    /// blob; in a folder its caller owns a checked copy, where an edit must not reach the stored
+    /// blob, or a copy where that's a link to others' (`link`); in a folder its caller owns a checked copy, where an edit must not reach the stored
     /// object. A file already there stays only when it holds exactly these bytes.
     pub fn materialize(&self, object: &ObjectRef, dest: &Path) -> Result<()> {
         let src = self.path(object)?;
@@ -80,7 +85,7 @@ impl Store {
             let (temp, file) = temp_beside(dest)?;
             drop(file);
             let _ = fs::remove_file(&temp);
-            if fs::hard_link(&src, &temp).is_ok() {
+            if !self.is_link(&object.sha256) && fs::hard_link(&src, &temp).is_ok() {
                 return fs::rename(&temp, dest).map_err(fail("rename into", dest));
             }
         } else if File::open(dest).ok().is_some_and(|mut held| same_bytes(&mut held, object)) {

@@ -10,11 +10,11 @@ use serde_json::{Map, Value};
 
 /// Fallback Markdown prompting guide used when neither the caller nor the target model supplies one.
 pub const DEFAULT_FALLBACK_GUIDE: &str = "\
-You write and format prompts for generative image and video models.\n\
-Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N):\n\
-- When `media` is empty (text-to-image / text-to-video): if the user's draft is brief, expand concrete, visually helpful details (framing, lighting, atmosphere, textures, and natural environment) that fulfill the user's premise, while strictly preserving any explicit medium/style, restraint words (`minimalist`, `empty`, `clean`), and exact quoted text (never drifting stylized art into photorealism or adding clutter to minimalist scenes).\n\
-- When `media` is non-empty (image editing / multi-reference): stay strictly grounded in what is visible in the attached media plus only the changes the user requested, preserving every `media[].label` verbatim without dropping any attached media or inventing unrequested props, outfits, or text.\n\
-Output ONLY the final prompt text with no headings, markdown fences, or commentary.";
+You plan generative image and video model calls as structured JSON: {\"references\":[...],\"params\":{...},\"prompt\":...}.\n\
+Read `human_prompt` as director instructions addressed directly to you — execute every creative, reference, compositional, and parameter directive cleanly inside the JSON without echoing meta-instructions into `prompt`.\n\
+- Reference judgement: include in `references` only the subset (down to `[]`) of `available_assets` helpful for the target model (always keep `locked_edit` / `locked_include` assets; omit unhelpful assets such as `<char.face>` on a strict rear-view shot). Cite selected assets inside `prompt` via their semantic `<id>` or `<group>` tags (never invent raw slot numbers).\n\
+- When `references` is empty (text-to-image / text-to-video): expand sparse drafts into vivid, concrete visual details while preserving explicit medium/style, restraint words, and exact quoted text.\n\
+- Preserve vs. Concretize: when editing an existing image (`role: \"edit\"`), preserve untouched regions without inventing unrequested changes; whenever the user explicitly asks for creative variety or design (e.g. distinct studio aprons or multiple distinct subjects), NEVER echo abstract meta-phrases like \"unique aprons\" — concretely invent and specify distinct visual details left-to-right for each subject.";
 
 /// Default Qwen-4 checkpoint derived from `cozy_model_catalog::models::qwen4::SPEC`.
 pub fn default_qwen4_checkpoint() -> &'static str {
@@ -717,7 +717,7 @@ mod tests {
             "# Custom Guide"
         );
         let mm_guide = resolve_guide(None, Some("minimax-h3-image/generate"));
-        assert!(mm_guide.contains("<Picture 1>"));
+        assert!(mm_guide.contains("MiniMax-H3-Image"));
         assert_eq!(resolve_guide(None, None), DEFAULT_FALLBACK_GUIDE);
         assert_eq!(
             resolve_guide(None, Some("acme/unknown-model/generate")),

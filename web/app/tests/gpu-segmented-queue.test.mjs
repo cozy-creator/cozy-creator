@@ -579,4 +579,43 @@ describe("this computer's own operations (cl-1761)", () => {
     await assert.rejects(sending, { name: "AbortError" })
     assert.deepEqual([moving.get().length, stopMoving(row.id)], [0, false])
   })
+
+  it("shows a queued speculative prompt enhancement in Queue with box name, waiting state, and cancel target (cl-1855)", async () => {
+    const { runCancelTarget, runName, waits, working } = await import("../src/panels/machines/activity.ts")
+    const enhanceRun = makeRun(2, {
+      id: "run-enhance-2",
+      target: "_/prompt-enhancer/enhance",
+      display_label: "Shot \u00b7 Prompt enhancement (Qwen-4)",
+      status: "in_progress",
+      machine_state: "queued",
+      waiting: "waiting for a GPU",
+      started_at_ms: 2000,
+    })
+    const machine = makeMachine(1, {
+      status: {
+        runs: [
+          { id: "run-1", state: "running", run: makeRun(1), gpus: [0] },
+          { id: "run-enhance-2", state: "queued", waiting: "waiting for a GPU", run: enhanceRun, gpus: [] },
+        ],
+      },
+    })
+    const doing = doingOf(machine, "proj-1")
+    const segments = segmentByGpu(machine, doing, (item) => doingGpus(item, machine))
+    assert.deepEqual(
+      segments.map((s) => ({ key: s.key, label: s.label, items: s.items.map((item) => item.key) })),
+      [
+        { key: "gpu:0", label: "GPU 0", items: ["run proj-1 1"] },
+        { key: "general", label: "Queue", items: ["run proj-1 2"] },
+      ],
+    )
+    assert.equal(runName(enhanceRun, new Map()), "Shot \u00b7 Prompt enhancement (Qwen-4)")
+    assert.equal(waits(enhanceRun), true)
+    assert.equal(working(enhanceRun), false)
+    assert.deepEqual(runCancelTarget(enhanceRun), {
+      key: "run-enhance-2",
+      project: "proj-1",
+      run: "run-enhance-2",
+      label: "run 2",
+    })
+  })
 })

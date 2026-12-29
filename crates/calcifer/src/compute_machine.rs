@@ -933,7 +933,11 @@ pub(crate) mod tests {
         pub(crate) away: tokio::sync::watch::Sender<bool>,
         /// How often it was told that it isn't idle.
         pub(crate) kept: std::sync::atomic::AtomicUsize,
-        /// How each run ended there. None: they go on.
+        /// The requests it was sent, each admission by itself.
+        pub(crate) asked: std::sync::Mutex<Vec<Vec<v1::RunRequest>>>,
+        /// How one run ended there, by the id it was sent under.
+        pub(crate) ends: std::sync::Mutex<std::collections::BTreeMap<String, v1::Outcome>>,
+        /// How each other run ended there. None: they go on.
         pub(crate) ended: std::sync::Mutex<Option<v1::Outcome>>,
         /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
         pub(crate) sends: std::sync::Mutex<std::collections::VecDeque<(u64, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>)>>,
@@ -1036,6 +1040,7 @@ pub(crate) mod tests {
             batch: &'a v1::RunBatch,
         ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
             self.told.sent.lock().unwrap().extend(batch.runs.iter().map(|run| run.id.clone()));
+            self.told.asked.lock().unwrap().push(batch.runs.clone());
             let states = batch
                 .runs
                 .iter()
@@ -1064,6 +1069,7 @@ pub(crate) mod tests {
         fn events<'a>(&'a self, id: &'a str, _after: u64) -> BoxFuture<'a, Result<MachineStream<v1::RunEvent>, MachineError>> {
             let id = id.to_owned();
             Box::pin(async move {
+                let own = self.told.ends.lock().unwrap().get(&id).cloned();
                 let first = v1::RunEvent {
                     sequence: 0,
                     at_ms: 0,
@@ -1073,7 +1079,7 @@ pub(crate) mod tests {
                         ..Default::default()
                     }),
                 };
-                let end = self.told.ended.lock().unwrap().clone().map(|outcome| v1::RunEvent { sequence: 1, at_ms: 0, event: v1::Event::Outcome(outcome) });
+                let end = own.or_else(|| self.told.ended.lock().unwrap().clone()).map(|outcome| v1::RunEvent { sequence: 1, at_ms: 0, event: v1::Event::Outcome(outcome) });
                 Ok(Box::pin(futures_util::stream::iter(std::iter::once(first).chain(end).map(Ok))) as MachineStream<v1::RunEvent>)
             })
         }

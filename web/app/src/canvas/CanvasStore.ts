@@ -21,7 +21,6 @@ import type {
   ErrorBody,
   HistoryStep,
   HistoryStepped,
-  Job,
   JsonValue,
   MainFile,
   ModelDetail,
@@ -48,7 +47,8 @@ import { dismiss, removePast, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
-import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
+import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
+import { modelLabel } from "./palette"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -67,8 +67,10 @@ import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls
 import {
   angleOf,
   baseOf,
+  FPS,
   isEditMention,
   mentionRoleOf,
+  rangeOf,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
@@ -140,6 +142,9 @@ import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
+  type Clips,
+  clipEditor,
+  clipsIn,
   comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
@@ -150,6 +155,7 @@ import {
   startsFrom,
   type ToolStep,
   wontGoOn,
+  wordsMoved,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
@@ -221,6 +227,7 @@ import {
   type RenderOverlay,
   type RowEdit,
 } from "./state"
+import { stands } from "./stands"
 
 export {
   asNodeId,
@@ -435,14 +442,6 @@ const UPLOADS_AGAIN = 3
 const notHeld = (error: unknown) => error instanceof ApiError && error.body.code === "file_not_held"
 
 const lostSaid = (lost: string[]) => lost.map((said) => `${said}.`).join(" ")
-const SAYS_ITSELF = ["it stands", "nothing to do", "stays pinned"]
-const stood = (job: Job) =>
-  job.state === "done" &&
-  job.run == null &&
-  job.number != null &&
-  job.seconds == null &&
-  Boolean(job.why) &&
-  !SAYS_ITSELF.includes(job.why!)
 
 function linksOf(entity: Entity): string[] {
   return [...Object.values(entity.links ?? {}), ...(entity.subs ?? []).flatMap(linksOf)]
@@ -589,6 +588,8 @@ export class CanvasStore {
   private sayings = new Set<Saying>()
   /** What says it once that's there, by box and what it waits for: whether it was saved. */
   private owed = new Map<string, Promise<boolean>>()
+  /** In-flight field PATCH promises per box so `ready(name)` waits for writes already flushed out of `drafts` (e.g. `onBlur` -> `onSave()` -> `enhanceAsset`). */
+  private pendingWrites = new Map<NodeId, Set<Promise<boolean>>>()
   /** The edits of which nothing went yet, all of it left out. */
   private silent = new Set<string>()
   /** The boxes whose first name is still being typed, each with who waits for it. */
@@ -992,6 +993,7 @@ export class CanvasStore {
     this.unsaid.clear()
     this.sayings.clear()
     this.owed.clear()
+    this.pendingWrites.clear()
     this.silent.clear()
     this.naming.clear()
     this.files.clear()
@@ -1108,9 +1110,9 @@ export class CanvasStore {
   }
 
   private reauto(rec: NodeRecord): NodeRecord {
-    const { ratio: auto, from: autoFrom } = this.autoOf(rec)
-    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom) return rec
-    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom } }
+    const { ratio: auto, from: autoFrom, unread: autoUnread } = this.autoOf(rec)
+    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom && autoUnread === rec.ui.autoUnread) return rec
+    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom, autoUnread } }
     this.commitRecord(now)
     if (reshapes(now)) {
       this.notify(now.localName)
@@ -1119,7 +1121,29 @@ export class CanvasStore {
     return now
   }
 
-  private autoOf(rec: NodeRecord): { ratio?: number; from?: string } {
+  /** What rewrites a prompt whose box doesn't say, by Settings. */
+  private rewriter = "qwen4"
+
+  setRewriter(setting: string) {
+    if (setting === this.rewriter) return
+    this.rewriter = setting
+    this.followAll()
+  }
+
+  /** The shape a render makes while none is set: the one the words ask for, else its own. */
+  private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
+    const usual = this.usualShapeOf(rec)
+    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
+    if (!usual.ratio || !control?.inferable || mode === "off") return usual
+    const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
+    const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
+    if (!rewrite) return { ...usual, unread: true }
+    const read = ratioOf(rewrite.inferred_params?.[control.field])
+    return read ? { ratio: heldTo(control, read), from: "your words" } : usual
+  }
+
+  private usualShapeOf(rec: NodeRecord): { ratio?: number; from?: string } {
     const asset = rec.asset
     const tools = this.tools.get()
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
@@ -2443,9 +2467,10 @@ export class CanvasStore {
       this.note(failure.message, new ApiError(0, failure))
     }
     for (const job of state.board?.jobs ?? []) {
-      if (!stood(job) || this.stoodSaid.has(job.id)) continue
+      const said = stands(job)
+      if (!said || this.stoodSaid.has(job.id)) continue
       this.stoodSaid.add(job.id)
-      if (this.seen) this.note(`${job.asset}: nothing new to render: ${job.why}`)
+      if (this.seen) this.note(said)
     }
   }
 
@@ -3481,7 +3506,7 @@ export class CanvasStore {
     const said = { take, text: words, pasted: counted(pasted, words), after }
     line((all) => [...all, said])
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.lineUp(project, served, { ...said, on: this.ports.machines() }, write),
+      send: (served, write) => this.client.lineUp(project, served, { ...said, on: [] }, write),
       gone,
       refused: (error) => {
         gone()
@@ -3506,7 +3531,7 @@ export class CanvasStore {
       this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end } })
     }
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, pasted: counted(change.pasted ?? [], change.text ?? ""), send: change.send && { ...change.send, on: this.ports.machines() } }, write),
+      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, pasted: counted(change.pasted ?? [], change.text ?? ""), send: change.send && { ...change.send, on: [] } }, write),
       refused: (error) => {
         if (error === CANCELED) return
         if (change.text) this.writeAgain(id, change.text, change.pasted)
@@ -3605,7 +3630,10 @@ export class CanvasStore {
 
   /** Whether box `name`'s words are with Calcifer, and every name that waited for a box or take. */
   ready(name: string): Promise<boolean> {
-    return Promise.all([this.save(name), ...this.owed.values()]).then((all) => all.every(Boolean))
+    const rec = this.get(name)
+    const flush = this.save(name)
+    const inflight = rec ? [...(this.pendingWrites.get(rec.id) ?? [])] : []
+    return Promise.all([flush, ...inflight, ...this.owed.values()]).then((all) => all.every(Boolean))
   }
 
   /** What a person pressed Render for. */
@@ -4326,8 +4354,10 @@ export class CanvasStore {
     if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
     void this.save(key)
-    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
-    this.retool(
+    const clips = this.clipsFor(rec, tool)
+    const editor = !rec.asset.tool && rec.asset.kind === "video" && holdsPictures(rec.asset) ? clips.editor : undefined
+    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed, clips)
+    const note = this.retool(
       rec.id,
       key,
       step,
@@ -4335,6 +4365,50 @@ export class CanvasStore {
     )
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
+    if (editor) this.changesClip(rec.id, editor, note)
+  }
+
+  private clipsFor(rec: NodeRecord, tool: Tool | undefined): Clips {
+    return {
+      isVideo: (mention) => this.kindOf(mention, rec.localName) === "video",
+      // One with shots of its own makes those.
+      editor: rec.asset?.timeline || valuesOf(rec).video_timeline != null ? undefined : clipEditor(this.tools.get().values(), tool),
+    }
+  }
+
+  /** `editor` goes on clip `id` right after the tool that was picked, which only makes new videos: a step of its own, so Undo gives back the one picked.
+   *  Not where the words mention another clip too: that one may be what's meant, or a reference for something new. `picked`: the first step's note. */
+  private changesClip(id: NodeId, editor: Tool, picked: number) {
+    const name = this.nameOfId(id)
+    const own = name && this.clipEditorOf(name)
+    if (!own) return
+    let note = 0
+    const edit = this.setTool(name, editor.id, () => removePast(note))
+    if (!edit) return
+    dismiss(picked)
+    const [label, first] = [modelLabel(editor), own.first]
+    note = this.offer(edit, first ? `${label} changes your clip's first ${first} s` : `This changes your clip, so it's ${label}`)
+  }
+
+  /** What changes the one clip that `name` mentions, where its own tool only makes a new video from it, and how much of the clip that takes if not all of
+   *  it. Null: it mentions none, or several. */
+  clipEditorOf(name: string): { tool: Tool; first?: number } | null {
+    const rec = this.get(name)
+    if (!rec?.asset?.tool) return null
+    const { isVideo, editor: tool } = this.clipsFor(rec, lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind))
+    if (!tool) return null
+    const words = valuesOf(rec)[this.promptOf(rec.asset.tool, rec.asset.kind)]
+    const clips = (["edit", "reference"] as const).flatMap((role) => clipsIn(words, role, isVideo))
+    return new Set(clips.map(baseOf)).size === 1 ? { tool, first: this.firstOf(tool, clips[0], name) } : null
+  }
+
+  /** How many seconds `editor` takes of `clip`, mentioned in box `name`, where that's not all of it. */
+  private firstOf(editor: Tool, clip: string, name: string): number | undefined {
+    const most = editor.fields.find((field) => field.field === "duration_s")?.max
+    const range = rangeOf(clip)
+    const whole = this.fileOf(clip, name)?.duration_ms
+    const to = range?.to !== undefined ? range.to / FPS : whole && whole / 1000
+    return most && to && to - (range?.from ?? 0) / FPS > most + 0.5 ? most : undefined
   }
 
   private madeFrom(from: string, asset: Asset, tool: Tool) {
@@ -4408,7 +4482,7 @@ export class CanvasStore {
     this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}. ${words}`)
   }
 
-  private retool(id: NodeId, key: string, step: ToolStep, said: string) {
+  private retool(id: NodeId, key: string, step: ToolStep, said: string): number {
     const edit = this.stepNode(key, said)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
     const pruneTyped = this.pruneTouchedFields(id, touched)
@@ -4430,6 +4504,7 @@ export class CanvasStore {
     if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
     note = this.offer(edit, said)
+    return note
   }
 
   pin(name: string, number: number, edit?: string) {
@@ -4681,15 +4756,16 @@ export class CanvasStore {
     })
   }
 
-  /** Box `name`'s waiting render may download to this computer; with `budget`, Cozy's models may take that many bytes of it from now on. */
-  agreeToDownloads(name: string, budget?: number) {
+  /** Box `name`'s waiting render may download what the person was `shown` to this computer; with `budget`, Cozy's models may take that many
+   *  bytes of it from now on. If something else is asked for by now, that's refused, and its box asks anew. */
+  agreeToDownloads(name: string, shown?: Pick<Asks, "bytes" | "models">, budget?: number) {
     const rec = this.get(name)
     if (!rec) return
     this.act(rec.id, {
       changes: [],
       atOnce: true,
-      send: (served, write) => this.client.agreeToDownloads(this.projectId!, served, budget, write.once),
-      refused: (error) => this.note(`Couldn't render ${name}`, error),
+      send: (served, write) => this.client.agreeToDownloads(this.projectId!, served, shown, budget, write.once),
+      refused: (error) => this.note(`Couldn't go on with ${name}`, error),
     })
   }
 
@@ -5444,7 +5520,7 @@ export class CanvasStore {
       this.going.delete(id)
       this.newest.set(id, Object.fromEntries(Object.entries(this.newest.get(id) ?? {}).filter(([, by]) => by !== read)))
     }
-    return new Promise((settledPromise) => {
+    const promise = new Promise<boolean>((settledPromise) => {
       this.act<AssetPatched | null>(id, {
         ...turn,
         send: async (served, write) => {
@@ -5525,6 +5601,17 @@ export class CanvasStore {
         },
       })
     })
+    let set = this.pendingWrites.get(id)
+    if (!set) {
+      set = new Set()
+      this.pendingWrites.set(id, set)
+    }
+    set.add(promise)
+    void promise.finally(() => {
+      set?.delete(promise)
+      if (set?.size === 0) this.pendingWrites.delete(id)
+    })
+    return promise
   }
 
   setField(name: string, field: string, value: unknown, edit?: string) {
@@ -5614,7 +5701,8 @@ export class CanvasStore {
     return pruneTyped
   }
 
-  setTool(name: string, tool: string) {
+  /** Puts `tool` on box `name`: the step it is, none if it has it already. `refused` runs if Calcifer doesn't take it. */
+  setTool(name: string, tool: string, refused?: () => void): string | undefined {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
@@ -5632,7 +5720,8 @@ export class CanvasStore {
       for (const [field, value] of Object.entries(startingFields(toTool))) {
         if (currentFields[field] == null) sendFields[field] = value as JsonValue
       }
-      for (const [field, value] of Object.entries(migratePromptField(currentFields, fromTool, toTool))) {
+      const moved = isAutoTool(tool) ? migratePromptField(currentFields, fromTool, toTool) : wordsMoved(currentFields, fromTool, toTool, this.clipsFor(rec, toTool))
+      for (const [field, value] of Object.entries(moved)) {
         sendFields[field] = value as JsonValue
       }
       if (!isAutoTool(tool)) {
@@ -5662,10 +5751,12 @@ export class CanvasStore {
           pruneTyped()
           answer.warnings?.forEach((line) => this.note(line))
         },
+        refused,
       },
     )
     this.syncActiveDraftFromLive(rec.id)
     this.reshape(key)
+    return edit
   }
 
   pinAutoSetup(name: string, patch: PinSetupPatch) {

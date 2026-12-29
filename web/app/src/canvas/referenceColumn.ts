@@ -1,6 +1,12 @@
 import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
-import { lookupTool } from "./autoRoute"
+import {
+  activeEnhancedModelKey,
+  lookupTool,
+  readEnhancedMap,
+  resolveEnhancerMode,
+  selectActiveEnhancedEntry,
+} from "./autoRoute"
 import type { CanvasStore } from "./CanvasStore"
 import { isRenderAsked, type NodeRecord } from "./state"
 import { fieldsOf, mainText, shapeNear } from "./controls"
@@ -31,6 +37,7 @@ export interface FocusReferenceItem {
   making: boolean
   missing: boolean
   unused?: string
+  skippedLabel?: string
   clickable: boolean
 }
 
@@ -44,8 +51,58 @@ export interface TakeReferencesOverride {
   tool?: string | null
   /** Persisted authoring fields of this take (`take.fields`). */
   fields?: Record<string, unknown> | null
+  /** Semantic reference IDs omitted by Qwen-4 for this take (`cl-1851`). */
+  omittedReferences?: readonly string[] | null
   /** Include `<edit:...>` source targets in the left column (true when viewing a rendered/failed take). */
   includeEditTargets?: boolean
+}
+
+/**
+ * Matches a Focus reference chip (`targetName` + optional character `look`) against Qwen-4's
+ * `omitted_references` list (`cl-1851`), returning a concise chip badge label (`"Skipped"`,
+ * `"Face skipped"`, or `"Body skipped"`). Normalizes via `nameKey` (folding `_`/`-`/spaces)
+ * and ignores `look === "default"` to match Rust `character.rs`.
+ */
+export function matchOmittedReferenceLabel(
+  omittedReferences: readonly string[] | null | undefined,
+  targetName: string,
+  look?: string,
+): string | undefined {
+  if (!omittedReferences?.length) return undefined
+  const omittedSet = new Set(
+    omittedReferences
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .map((id) => nameKey(id)),
+  )
+  if (omittedSet.size === 0) return undefined
+  const cleanLook = look ? nameKey(look) : ""
+  const useLook = cleanLook.length > 0 && cleanLook !== "default"
+  const base = nameKey(useLook ? `${targetName}.${look}` : targetName)
+  if (!base) return undefined
+  if (omittedSet.has(base)) return "Skipped"
+  const faceSkipped = omittedSet.has(`${base}.face`)
+  const bodySkipped = omittedSet.has(`${base}.body`)
+  if (faceSkipped && bodySkipped) return "Skipped"
+  if (faceSkipped) return "Face skipped"
+  if (bodySkipped) return "Body skipped"
+  return undefined
+}
+
+export function readDraftOmittedReferences(
+  store: Pick<CanvasStore, "valueOf">,
+  name: string,
+  asset: Pick<NonNullable<NodeRecord["asset"]>, "tool" | "basis">,
+  rewriterSetting = "qwen4",
+): string[] {
+  const enhancerMode = resolveEnhancerMode(store.valueOf(name, "rewriter"), rewriterSetting)
+  if (enhancerMode === "off") return []
+  const enhancedMap = readEnhancedMap(store.valueOf(name, "enhanced"))
+  const modelKey = activeEnhancedModelKey(asset.tool, store.valueOf(name, "models") ?? null)
+  const entry = selectActiveEnhancedEntry(enhancedMap, modelKey, asset.basis, enhancerMode)
+  if (!entry) return []
+  return Array.isArray(entry.omitted_references)
+    ? entry.omitted_references.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+    : []
 }
 
 const NON_REFERENCE_TAKE_KEYS = new Set<string>([
@@ -131,6 +188,7 @@ export function collectFocusReferences(
   view: NodeRecord,
   tools: Map<string, Tool>,
   takeOverride?: TakeReferencesOverride,
+  rewriterSetting = "qwen4",
 ): FocusReferenceItem[] {
   const asset = view.asset
   if (!asset) return []
@@ -183,6 +241,9 @@ export function collectFocusReferences(
   const toolFields = isTakeScoped ? fields : store.toolFieldsOf(name)
   const missingSet = isTakeScoped ? new Set<string>() : new Set(asset.missing ?? [])
   const includeEditTargets = Boolean(takeOverride?.includeEditTargets)
+  const omittedRefs = isTakeScoped
+    ? (takeOverride.omittedReferences ?? [])
+    : readDraftOmittedReferences(store, name, asset, rewriterSetting)
   const plate = toolFields.find(isEditPlate)
   const seen = new Set<string>()
   const editItems: FocusReferenceItem[] = []
@@ -215,6 +276,10 @@ export function collectFocusReferences(
     )
     const isMissing = Boolean(!said || explicitMissing || said.gone || !targetView?.asset)
     const unused = isTakeScoped || isMissing ? undefined : asset.unused?.find((entry) => entry.mention === mention)?.why
+    const skippedLabel =
+      !isEdit && !isMissing && !unused
+        ? matchOmittedReferenceLabel(omittedRefs, targetName, said?.look)
+        : undefined
 
     let roleLabel: string | undefined
     if (isEdit) {
@@ -273,6 +338,7 @@ export function collectFocusReferences(
       making,
       missing: isMissing,
       unused,
+      ...(skippedLabel ? { skippedLabel } : {}),
       clickable: Boolean(said && !isMissing && targetView?.asset && nameKey(said.name) !== nameKey(name)),
     }
     if (isEdit) editItems.push(item)

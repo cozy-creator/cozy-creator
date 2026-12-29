@@ -326,6 +326,8 @@ pub struct Flux3KleinGenerateRequest {
     pub negative_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinGenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Flux3KleinGenerateRequest {
@@ -372,6 +374,8 @@ pub struct Flux3KleinGenerateTurboRequest {
     pub regions: Option<Vec<Flux3KleinGenerateTurboRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinGenerateTurboEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Flux3KleinGenerateTurboRequest {
@@ -418,6 +422,8 @@ pub struct Flux3KleinImageRequest {
     pub regions: Option<Vec<Flux3KleinImageRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinImageEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Flux3KleinImageRequest {
@@ -480,6 +486,8 @@ pub struct Ideogram46GenerateRequest {
     pub steps: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Ideogram46GenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Ideogram46GenerateRequest {
@@ -510,6 +518,8 @@ pub struct Ideogram46ImageRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Ideogram46ImageEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Ideogram46ImageRequest {
@@ -530,7 +540,7 @@ impl ModelRequest for Ideogram46QuantizeRequest {
     const TARGET: &'static str = "ideogram-4-6/quantize";
 }
 
-/// Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.
+/// Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ltx25GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,6 +553,9 @@ pub struct Ltx25GenerateRequest {
     pub resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    /// Read through an adapter that was trained for it, and that says how much smaller the clip has to be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<MediaInput>,
 }
 
 impl ModelRequest for Ltx25GenerateRequest {
@@ -875,6 +888,8 @@ pub struct MinimaxH3ImageGenerateRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<MinimaxH3ImageGenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for MinimaxH3ImageGenerateRequest {
@@ -936,6 +951,8 @@ pub struct PH3ImageGenerateRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<PH3ImageGenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for PH3ImageGenerateRequest {
@@ -1015,15 +1032,55 @@ pub struct PromptEnhancerEnhanceMediaItem {
     pub description: Option<String>,
 }
 
-/// Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.
+/// Structured field payload for `PromptEnhancerEnhanceAvailableAssetsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerEnhanceAvailableAssetsItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentioned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_edit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_include: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+/// Request payload for `prompt-enhancer/enhance`: Plan a generative model invocation ({ references, params, prompt }) using Qwen-4 with JSON Schema constrained decoding and the target model's PROMPT_GUIDE.md, or the target model's declared official upsampler, capping attached reference images at 1024 px.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptEnhancerEnhanceRequest {
-    /// Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`).
+    /// Human prompt (semantic `<id>` / `<group>` mentions for Qwen-4; compiled native labels for official upsamplers).
     pub prompt: String,
-    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`).
+    /// Ordered 1-indexed legacy media descriptors (`{ slot, role, kind, label, asset, description? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<PromptEnhancerEnhanceMediaItem>>,
-    /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
+    /// Semantic available-asset descriptors (`{ id, group?, kind, role, asset, description?, mentioned?, locked_edit?, locked_include?, slot_only? }`) for `cl-1851` reference selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_assets: Option<Vec<PromptEnhancerEnhanceAvailableAssetsItem>>,
+    /// Target model's declared prompt form (`"words"`, `"json"`, or `"h3_sections"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_form: Option<String>,
+    /// Explicit user-locked invocation parameters (never overwritten by Qwen-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_params: Option<BTreeMap<String, Value>>,
+    /// Model reference modality caps (`{ max_images?, max_videos?, max_audios?, max_total? }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_limits: Option<BTreeMap<String, Value>>,
+    /// Optional attached reference images staged for VLM inspection (in slot/asset order; omitted when digests are supplied only via `available_assets[].asset` / `media[].asset`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<MediaInput>>,
     /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
@@ -1095,6 +1152,8 @@ pub struct QwenImage2GenerateRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2GenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2GenerateRequest {
@@ -1125,6 +1184,8 @@ pub struct QwenImage2GenerateTurboRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2GenerateTurboEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2GenerateTurboRequest {
@@ -1157,6 +1218,8 @@ pub struct QwenImage2ImageRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2ImageEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2ImageRequest {
