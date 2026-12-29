@@ -669,6 +669,8 @@ struct Planning<'a> {
     edit_target: Option<(String, String)>,
     /// Declared `FieldType::Slot` fields on the tool currently being checked.
     tool_slots: Vec<ToolSlot>,
+    /// The words before a mention that its tool reads (`api::workflow`): a model's.
+    keywords: Vec<String>,
     /// First canonical `<slot:...>` target seen per single-value slot across the current node's prompt fields.
     slot_targets: HashMap<String, (String, String)>,
     /// Explicit non-null single-value slot targets present on the current node (`slot_field -> canonical_key`).
@@ -1247,6 +1249,8 @@ impl Planning<'_> {
             .filter(|field| field.ty == FieldType::Slot)
             .map(|field| ToolSlot { field: field.field.clone(), accept: field.accept.clone(), multiple: field.multiple })
             .collect();
+        let words = tool.workflows.iter().chain(api::workflow::finishing()).filter(|_| tool.function.is_empty());
+        self.keywords = words.map(|flow| flow.workflow.keyword.clone()).collect();
         self.slot_targets.clear();
         self.explicit_slots.clear();
         for field in tool.fields.iter().filter(|field| field.ty == FieldType::Slot && !field.multiple) {
@@ -1493,6 +1497,8 @@ impl Planning<'_> {
                     let slot_key = graph::slot_field_key(raw_prefix);
                     let spec = self.slot_spec(&slot_key).map(|s| (s.field.clone(), s.accept.clone(), s.multiple));
                     match spec {
+                        // A word of the model, or one for something finished: what it runs is said as the project is read (`workflows`).
+                        None if self.keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(raw_prefix)) => {}
                         None => {
                             let avail = if self.tool_slots.is_empty() {
                                 String::new()
@@ -1955,6 +1961,7 @@ pub(super) async fn worked(api: &Arc<Api>, project: &Arc<Project>, asked: &Apply
         node_name: String::new(),
         edit_target: None,
         tool_slots: vec![],
+        keywords: vec![],
         slot_targets: HashMap::new(),
         explicit_slots: HashMap::new(),
     };
@@ -2258,6 +2265,7 @@ mod tests {
                 node_name: String::new(),
                 edit_target: None,
                 tool_slots: vec![],
+                keywords: vec![],
                 slot_targets: HashMap::new(),
                 explicit_slots: HashMap::new(),
             };
@@ -2476,6 +2484,7 @@ mod tests {
                 node_name: String::new(),
                 edit_target: None,
                 tool_slots: vec![],
+                keywords: vec![],
                 slot_targets: HashMap::new(),
                 explicit_slots: HashMap::new(),
             };
@@ -2560,7 +2569,7 @@ mod tests {
                 canonical_names: held_canonical.clone(), batch_attached: HashMap::new(),
                 batch_detached: BTreeSet::new(), fields: &fields, force: false, told: Told::default(),
                 changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of(""),
-                node_name: String::new(), edit_target: None, tool_slots: vec![],
+                node_name: String::new(), edit_target: None, tool_slots: vec![], keywords: vec![],
                 slot_targets: HashMap::new(), explicit_slots: HashMap::new(),
             };
             (planning.checked_block(node, id, t, &block), planning.told)
@@ -2686,6 +2695,7 @@ mod tests {
                 node_name: String::new(),
                 edit_target: None,
                 tool_slots: vec![],
+                keywords: vec![],
                 slot_targets: HashMap::new(),
                 explicit_slots: HashMap::new(),
             };

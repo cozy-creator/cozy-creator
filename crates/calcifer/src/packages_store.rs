@@ -1507,7 +1507,7 @@ mod tests {
         assert_eq!(installed.package, "acme/demo-filter");
         assert_eq!(installed.source, PackageSource::Wasm);
         assert_eq!(installed.sha256.as_deref(), Some(expected_sha.as_str()));
-        assert_eq!(installed.tools, vec!["acme/demo-filter/apply"]);
+        assert_eq!(installed.tools, vec!["acme/demo-filter/apply", "acme/demo-filter"]);
         assert!(installed.removable);
 
         let blob_dir = store.root().join(&expected_sha);
@@ -1595,7 +1595,7 @@ mod tests {
         let tool_ids: BTreeSet<String> = store.tools().into_iter().map(|t| t.id).collect();
         assert_eq!(
             tool_ids,
-            BTreeSet::from(["acme/alpha/alpha_fn".to_owned(), "acme/beta/beta_fn".to_owned()])
+            BTreeSet::from(["acme/alpha", "acme/alpha/alpha_fn", "acme/beta", "acme/beta/beta_fn"].map(str::to_owned))
         );
         assert!(store.tool_of("acme/alpha/alpha_fn").is_some());
         assert!(store.tool_of("acme/beta/beta_fn").is_some());

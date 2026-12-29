@@ -6,7 +6,7 @@ use cozy_plugin_spec::{
     AspectRatio, AssetEntry, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec,
     NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind,
     PackageAssetBundle, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
-    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WorkflowSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -213,6 +213,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)
         .with_tool("Upscale", "image")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "image", &["image"], "Makes this picture larger and sharper") }])
         .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];

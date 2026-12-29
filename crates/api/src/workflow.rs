@@ -173,6 +173,11 @@ static FINISHING: LazyLock<Vec<Flow>> = LazyLock::new(|| {
     ranked.into_iter().map(|(_, flow)| flow).collect()
 });
 
+/// What works on something finished, whatever model a box has.
+pub fn finishing() -> &'static [Flow] {
+    &FINISHING
+}
+
 impl Workflows {
     /// The built-in `package`'s, by any of its names.
     pub fn builtin(package: &str) -> Option<&'static Self> {

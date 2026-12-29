@@ -82,6 +82,18 @@ describe("a box's words say what its model does", () => {
     assert.equal(words(), "<Clip:0-48> in the rain, as in <Photo>")
   })
 
+  it("a box shows the settings of what its words run", async () => {
+    const { fieldsOf } = await vite.ssrLoadModule("/src/canvas/controls.ts")
+    const field = (name) => ({ field: name, type: "choice", label: name, options: ["a", "b"] })
+    const model = { ...H3, fields: [prompt, field("aspect_ratio"), field("edit")] }
+    const tools = new Map([model, tool("minimax-h3/generate", [prompt, field("aspect_ratio")]), tool("minimax-h3/edit", [slot("plate"), prompt, field("edit")], { workflows: [EDIT] }), SHARP].map((one) => [one.id, one]))
+    const shown = (runs) => fieldsOf(box("shot", { tool: H3.id, runs: runs && { tool: runs } }), tools).map((one) => one.field)
+    assert.deepEqual(shown("minimax-h3/generate"), ["prompt", "aspect_ratio"])
+    assert.deepEqual(shown("minimax-h3/edit"), ["prompt", "edit"])
+    assert.deepEqual(shown(SHARP.id), ["prompt"], "its words stay, whatever it runs")
+    assert.deepEqual(shown(undefined), ["prompt", "aspect_ratio", "edit"])
+  })
+
   it("an upscale of another package says whose it is", () => {
     assert.deepEqual(of("<Upscale:Clip>").store.wordsTakenFor("shot"), { clips: [], keyword: "Upscale", by: "SeedVR2" })
   })

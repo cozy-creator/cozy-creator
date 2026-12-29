@@ -2059,7 +2059,8 @@ mod tests {
         let has = |field: &str| h3.fields.iter().any(|held| held.field == field);
         assert_eq!((h3.function.as_str(), h3.makes.as_str(), h3.name.as_str()), ("", "video", "shot_1"));
         assert!(has("first_frame") && has("edit") && !has("plate") && !has("video"), "what a new video or an edit asks for, but no file that a word is for");
-        assert!(h3.models.iter().any(|slot| slot.slot == "turbo_lora") && h3.models.iter().filter(|slot| slot.slot == "base_model").count() == 1);
+        let slot = |name: &str| h3.models.iter().filter(|held| crate::model_ref::slot_leaf(&held.slot) == name).map(|held| held.default.clone()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!((slot("base_model").len(), slot("motion_transfer").len()), (1, 1), "one base model for all of them, and an edit's own LoRA beside it");
         assert!(
             crate::builtins::find("qwen4")
                 .unwrap()
