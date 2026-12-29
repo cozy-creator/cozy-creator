@@ -1424,7 +1424,7 @@ impl NodeScheduler {
         if !status.active_matched {
             return YieldReleaseOutcome::default();
         }
-        let confirmed = self.evict_idle_workers_confirmed("external_arbiter_yield");
+        let confirmed = self.evict_idle_workers_confirmed("external_arbiter_yield", &BTreeSet::new());
         self.clear_confirmed_idle_vram_overlays(&confirmed);
         self.caught_up();
         let any_busy = self.gpu_occupancy().iter().any(|o| o.busy);
@@ -1448,7 +1448,7 @@ impl NodeScheduler {
             // progressing steps or failing waiting jobs) while `ArbiterClient` reconnects.
             let _ = self.handle_external_yield(&lease.lease_id, 0, reason);
         } else {
-            let confirmed = self.evict_idle_workers_confirmed("arbiter_disconnected");
+            let confirmed = self.evict_idle_workers_confirmed("arbiter_disconnected", &BTreeSet::new());
             self.clear_confirmed_idle_vram_overlays(&confirmed);
         }
         let _ = self.inbox.send(InboxMsg::ArbiterDisconnected {
@@ -1469,7 +1469,7 @@ impl NodeScheduler {
             return None;
         }
         let lease_id = rx.recv().ok()??;
-        let confirmed = self.evict_idle_workers_confirmed("idle_vram_release");
+        let confirmed = self.evict_idle_workers_confirmed("idle_vram_release", &BTreeSet::new());
         self.clear_confirmed_idle_vram_overlays(&confirmed);
         self.caught_up();
         let vram_rem = self.reported_vram_used_bytes();
