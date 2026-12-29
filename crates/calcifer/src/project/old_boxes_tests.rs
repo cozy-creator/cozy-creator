@@ -2,7 +2,8 @@
 //!
 //! `old_boxes/0.30.0-rc.768.zip` is a project that Cozy 0.30.0-rc.768 saved, with a made-up box of each kind (`boxes.json`). Each is rendered here,
 //! and every request that reaches a machine, Qwen4's rewrites and divisions among them, is compared field by field with what the RC before that
-//! change sent, `eb541c7882` (`sent.json`). Then each is rendered once more after its timeline was read and saved back, as a change on the page does:
+//! change sent, `eb541c7882` (`sent.json`). What Qwen4 is asked is as #6447 made it, taken from this test's run on that RC alone, `b356790636`: a length
+//! or sound that nobody set isn't said as if they had, and is named among `inferable_params`. Then each is rendered once more after its timeline was read and saved back, as a change on the page does:
 //! what is another then is meant so, and written down with its reason (`on_purpose.json`).
 use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::{Duration, Instant}};
 
