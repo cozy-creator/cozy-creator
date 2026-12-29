@@ -1866,7 +1866,11 @@ video.preview.on {
   line-height: 1.45;
 }
 .status.new-notice {
+  max-width: 860px;
   border-color: var(--line2);
+}
+.status.new-notice > p {
+  padding-right: 34px;
 }
 .status.slow-notice p,
 .status.new-notice p {

@@ -160,7 +160,7 @@ test("UI-9: with no machine, an upscale and a removed background each go to a ne
         return new Response(JSON.stringify({ ...(await answer.json()), signed_in: true, local_usable: false }), answer)
       }
     })
-    await page.route("**/v1/machines", (route) => (route.request().method() === "GET" ? route.fulfill({ json: { machines: [], hubs: [], unanswered: [], signed_out: [], rentals: { count: 0, usd_micros_per_hour: 0 } } }) : route.abort()))
+    await page.route(/\/v1\/machines(\?.*)?$/, (route) => (route.request().method() === "GET" ? route.fulfill({ json: { machines: [], hubs: [], unanswered: [], signed_out: [], rentals: { count: 0, usd_micros_per_hour: 0 } } }) : route.abort()))
     await page.route("**/v1/rental-skus*", (route) => route.fulfill({ json: { rental_skus: [card] } }))
     const caught = (name: string, answer: unknown) =>
       page.route(`**/v1/projects/*/${name}`, (route) => {
@@ -190,6 +190,7 @@ test("UI-9: with no machine, an upscale and a removed background each go to a ne
       await notice.getByRole("combobox", { name: "New rental" }).selectOption("new:rtx-5090")
       const agree = notice.getByRole("button", { name: /^Render on a new .*5090 at \$0\.79\/h$/ })
       await expect(agree).toBeEnabled()
+      await expect(agree, "its price is in sight without scrolling").toBeInViewport({ ratio: 1 })
       await shots.snap(page, action === "Upscale" ? "upscale" : "remove_background")
       await agree.click()
       await expect.poll(() => asked.map(({ route }) => route).filter((route) => route !== "fit")).toEqual(["render-quotes", "runs"])
