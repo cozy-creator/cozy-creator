@@ -3675,8 +3675,13 @@ export class CanvasStore {
     const of = action && mentionsIn(String(made?.[action.field] ?? ""))[0]
     const number = of && versionOf(of)?.number
     if (!action || !made || !number || !versionIn(rec.asset, number)) return this.note(`${name}'s take isn't here any more, so this can't be asked again`)
-    const own = new Set(action.tool.fields.map((field) => field.field).filter((field) => field !== action.field && field !== "seed"))
-    this.setAsking(this.askingOf(name, number, action.tool.id), name, Object.fromEntries(Object.entries(made).filter(([field]) => own.has(field))))
+    const key = this.askingOf(name, number, action.tool.id)
+    // What was typed for that take since is newer than what failed.
+    if (!Object.keys(this.asking.get().get(key)?.fields ?? {}).length) {
+      const own = new Set(action.tool.fields.map((field) => field.field).filter((field) => field !== action.field && field !== "seed"))
+      const words = String(made[action.field]).replace(`<${of}>`, "").trim()
+      this.setAsking(key, name, { ...Object.fromEntries(Object.entries(made).filter(([field]) => own.has(field))), ...(words && { [action.field]: words }) })
+    }
     this.acting.set({ name: rec.localName, number, action, ...at })
   }
 
