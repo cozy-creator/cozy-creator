@@ -52,9 +52,10 @@ pub use crate::ctx::{
     RunArtifactMeta, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::dit_moe_stream::{
-    DEFAULT_MAX_SLAB_BYTES, DEFAULT_SLAB_ALIGN_BYTES, DitMoeLayoutSpec, DitMoeTierPlan,
-    DitMoeTilingPlan, ExpertSlabCoord, ExpertSlabLocation, ExpertSlabPlacement,
-    plan_dit_moe_residency, plan_head_tiling,
+    DEFAULT_MAX_SLAB_BYTES, DEFAULT_SLAB_ALIGN_BYTES, DitMoeLayoutSpec, DitMoeParallelRank,
+    DitMoeResidencyBudget, DitMoeResidencyPlan, DitMoeTierPlan, DitMoeTilingPlan, ExpertSlabCoord,
+    ExpertSlabLocation, ExpertSlabPlacement, head_range_for_rank, per_rank_host_budget,
+    plan_dit_moe_residency, plan_dit_moe_residency_for_rank, plan_head_tiling,
 };
 pub use crate::exec_core::IdleReclaimReport;
 pub use crate::diffusion::{

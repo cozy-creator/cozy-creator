@@ -89,7 +89,13 @@ pub mod __private {
     };
 }
 
-pub use exec::{BakedWeightCache, HardwareBudget, OpGraph};
+pub use exec::{
+    BakedWeightCache, DitAttentionBackend, DitAttentionConfig, DitQuantFormat, DitStepMetrics,
+    HardwareBudget, KernelParityEntry, KernelParityReport, MoeExpertSlabBatch,
+    MoeExpertSlabLayout, MoeHeadConfig, OpGraph, QuantMatrixSlabLayout, SlabTier, SlabWeightHandle,
+};
+#[cfg(feature = "cuda")]
+pub use exec::{DitMoeGpuExecutor, QuantLinearWeight, ThreeTierWeightBank};
 pub use toolkit::{diffusion, noise};
 
 pub use crate::engine::{Engine, EngineConfig};

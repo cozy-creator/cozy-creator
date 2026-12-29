@@ -56,6 +56,53 @@ __global__ void w4a8_unpack_kernel(const uint8_t* w, const uint8_t* s, const flo
     }
 }
 
+// Unpack two packed low-first signed 4-bit bytes (`4` nibbles in [-8, +7]) into 4 exact two's-complement
+// `int8_t` bytes packed in a `uint32_t`, matching `crates/cozytensors/src/format/decode/comfy.rs`
+// (`INT4_CONVROT`: `Codes::Signed`, `Order::LowFirst`, preserving exact integer values `[-8, +7]` so
+// `gemm_int8_mma` produces exact dot products directly with the existing per-row FP32 `scale`).
+__device__ __forceinline__ uint32_t unpack_s4_u16_to_i8x4(uint32_t two_bytes) {
+    const uint32_t b0 = two_bytes & 0xFFu;
+    const uint32_t b1 = (two_bytes >> 8) & 0xFFu;
+    const uint32_t x = (b0 & 0x0Fu)
+                     | ((b0 & 0xF0u) << 4)
+                     | ((b1 & 0x0Fu) << 16)
+                     | ((b1 & 0xF0u) << 20);
+    // Each byte of `x` is 0x00..0x0F. Bit 3 (`0x08`) * 30 == `0xF0` (zero carry into adjacent bytes),
+    // sign-extending all 4 nibbles simultaneously to exact 8-bit two's complement `[-8, +7]`.
+    return x | ((x & 0x08080808u) * 30u);
+}
+
+__global__ __launch_bounds__(256) void int4_convrot_unpack_vec16_kernel(
+    const uint2* __restrict__ packed_s4,
+    uint4* __restrict__ out_i8,
+    int64_t chunks16) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < chunks16;
+         i += stride) {
+        const uint2 raw = packed_s4[i];
+        const uint32_t w0 = unpack_s4_u16_to_i8x4(raw.x);
+        const uint32_t w1 = unpack_s4_u16_to_i8x4(raw.x >> 16);
+        const uint32_t w2 = unpack_s4_u16_to_i8x4(raw.y);
+        const uint32_t w3 = unpack_s4_u16_to_i8x4(raw.y >> 16);
+        out_i8[i] = make_uint4(w0, w1, w2, w3);
+    }
+}
+
+__global__ __launch_bounds__(256) void int4_convrot_unpack_scalar_kernel(
+    const uint8_t* __restrict__ packed_s4,
+    int8_t* __restrict__ out_i8,
+    int64_t packed_bytes) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < packed_bytes;
+         i += stride) {
+        const uint8_t b = packed_s4[i];
+        out_i8[i * 2 + 0] = static_cast<int8_t>((static_cast<int>(b & 0x0Fu) ^ 8) - 8);
+        out_i8[i * 2 + 1] = static_cast<int8_t>((static_cast<int>((b >> 4) & 0x0Fu) ^ 8) - 8);
+    }
+}
+
 }  // namespace
 }  // namespace strassen_w4a8
 
@@ -80,6 +127,47 @@ STRASSEN_EXPORT int w4a8_unpack(
     const int64_t groups = static_cast<int64_t>(n) * (k / 16);
     const int64_t blocks = std::min<int64_t>((groups + 255) / 256, static_cast<int64_t>(sms) * 8);
     strassen_w4a8::w4a8_unpack_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(w, s, codebook, out, groups);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// Unpack `int4.convrot` signed 4-bit nibbles (`[n, k/2]`, low nibble = even col) into exact
+// `int8_t` values in `[-8, +7]` (`[n, k]`) for direct `gemm_int8_mma` execution with per-row FP32 scales.
+STRASSEN_EXPORT int int4_convrot_unpack_to_int8(
+    const uint8_t* packed_s4,
+    int8_t* out_i8,
+    int n,
+    int k,
+    int sms,
+    cudaStream_t stream) {
+    if (n < 0 || k < 0 || (k & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (n == 0 || k == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (packed_s4 == nullptr || out_i8 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int eff_sms = sms > 0 ? sms : 64;
+    const int64_t packed_bytes = static_cast<int64_t>(n) * static_cast<int64_t>(k >> 1);
+    if ((packed_bytes & 7) == 0
+        && (reinterpret_cast<uintptr_t>(packed_s4) & 7u) == 0u
+        && (reinterpret_cast<uintptr_t>(out_i8) & 15u) == 0u) {
+        const int64_t chunks16 = packed_bytes >> 3;
+        const int64_t blocks = std::max<int64_t>(
+            1, std::min<int64_t>((chunks16 + 255) / 256, static_cast<int64_t>(eff_sms) * 8));
+        strassen_w4a8::int4_convrot_unpack_vec16_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            reinterpret_cast<const uint2*>(packed_s4),
+            reinterpret_cast<uint4*>(out_i8),
+            chunks16);
+    } else {
+        const int64_t blocks = std::max<int64_t>(
+            1, std::min<int64_t>((packed_bytes + 255) / 256, static_cast<int64_t>(eff_sms) * 8));
+        strassen_w4a8::int4_convrot_unpack_scalar_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+            packed_s4,
+            out_i8,
+            packed_bytes);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

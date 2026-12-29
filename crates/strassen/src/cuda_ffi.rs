@@ -5966,6 +5966,35 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Whether the loaded sidecar exports `int4_convrot_unpack_to_int8` alongside `int8.convrot` GEMM.
+    #[inline]
+    pub fn has_int4_convrot_unpack(&self) -> bool {
+        self.sidecar.has_int4_convrot_unpack() && self.has_int8_convrot()
+    }
+
+    /// Unpack signed 4-bit low-first nibbles `[n, k/2]` into exact two's-complement `int8_t`
+    /// values `[-8, +7]` `[n, k]` (`int4_convrot_unpack_to_int8`) for direct `gemm_int8_mma`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn int4_convrot_unpack_to_int8(
+        &self,
+        packed_s4: CuDevicePtr,
+        out_i8: CuDevicePtr,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().int4_convrot_unpack_to_int8.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export int4_convrot_unpack_to_int8; rebuild sidecar".into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device pointers matching `(n, k)` with even `k` on `stream`.
+        check_cu("int4_convrot_unpack_to_int8", unsafe {
+            func(packed_s4 as *const u8, out_i8 as *mut i8, n, k, sms, stream.raw())
+        })
+    }
+
     /// Whether the kernel library has what an NVFP4 linear needs besides cuBLASLt.
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
@@ -7359,6 +7388,71 @@ impl StrassenKernelOps {
                 v_seq_stride,
                 o_seq_stride,
                 scale,
+                stream.raw(),
+            )
+        })?;
+        crate::telemetry::inc_attn_fa2_mma();
+        Ok(())
+    }
+
+    /// Whether the loaded sidecar exports `flash_attention_bf16_lse` (exact BF16 FlashAttention
+    /// with native GQA `heads_q`/`heads_kv` and natural-log `[batch, heads_q, seq_q]` LSE output).
+    #[inline]
+    pub fn has_flash_sdpa_bf16_lse(&self) -> bool {
+        self.sidecar.has_flash_sdpa_bf16_lse()
+    }
+
+    /// Exact BF16 FlashAttention supporting GQA (`heads_q % heads_kv == 0`), optional bottom-right
+    /// causal masking, and optional `[batch, heads_q, seq_q]` FP32 natural-log LSE output
+    /// (`m_i + logf(l_i)`) for exact learned softmax sinks (`flash_attention_bf16_lse`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_bf16_lse(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        lse_out: Option<CuDevicePtr>,
+        batch: i32,
+        heads_q: i32,
+        heads_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        causal: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if causal {
+            validate_causal_sdpa_dims("flash_attention_bf16_lse", batch, heads_q, seq_q, seq_k, head_dim)?;
+        }
+        let func = self.ew().flash_sdpa_bf16_lse.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing flash_attention_bf16_lse; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid Q/K/V/O (BF16) and optional F32 LSE `[B, H_q, S_q]` device buffers.
+        check_cu("flash_attention_bf16_lse", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                lse_out.map_or(std::ptr::null_mut(), |p| p as *mut f32),
+                batch,
+                heads_q,
+                heads_kv,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                i32::from(causal),
                 stream.raw(),
             )
         })?;
@@ -9890,6 +9984,112 @@ impl StrassenKernelOps {
                 num_experts,
                 top_k,
                 route_scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Exclusive prefix sum `expert_offsets[E+1]` + stable expert-grouped token permutation
+    /// (`moe_permute`): produces `sorted_token_indices`, `sorted_weights`, and `inv_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_permute(
+        &self,
+        topk_indices: CuDevicePtr,
+        topk_weights: CuDevicePtr,
+        expert_counts: CuDevicePtr,
+        expert_offsets: CuDevicePtr,
+        sorted_token_indices: CuDevicePtr,
+        sorted_weights: CuDevicePtr,
+        inv_pos: CuDevicePtr,
+        num_tokens: i32,
+        num_experts: i32,
+        top_k: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_permute_indices_i32.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_permute; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid device buffers sized for `(num_tokens, num_experts, top_k)`.
+        check_cu("moe_permute", unsafe {
+            func(
+                topk_indices as *const i32,
+                topk_weights as *const f32,
+                expert_counts as *const i32,
+                expert_offsets as *mut i32,
+                sorted_token_indices as *mut i32,
+                sorted_weights as *mut f32,
+                inv_pos as *mut i32,
+                num_tokens,
+                num_experts,
+                top_k,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Whether the loaded sidecar exports `moe_gather_bf16`.
+    #[inline]
+    pub fn has_moe_gather_bf16(&self) -> bool {
+        self.sidecar.has_moe_gather_bf16()
+    }
+
+    /// Gather BF16 rows `x[num_tokens, cols]` into `x_sorted[total_tokens, cols]` via
+    /// `sorted_token_indices[total_tokens]` (`moe_gather_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gather_bf16(
+        &self,
+        x: CuDevicePtr,
+        sorted_token_indices: CuDevicePtr,
+        x_sorted: CuDevicePtr,
+        total_tokens: i64,
+        num_tokens: i32,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_gather_bf16.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_gather_bf16; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `[num_tokens, cols]` / `[total_tokens, cols]` and I32 indices.
+        check_cu("moe_gather_bf16", unsafe {
+            func(
+                x as *const c_void,
+                sorted_token_indices as *const i32,
+                x_sorted as *mut c_void,
+                total_tokens,
+                num_tokens,
+                cols,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Weighted scatter-combine of expert outputs `[S*top_k, cols]` into `[S, cols]` BF16
+    /// using `tok_pos = inv_pos[S, top_k]` and `tok_weight = topk_weights[S, top_k]` (`moe_combine`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_bf16(
+        &self,
+        expert_out: CuDevicePtr,
+        tok_pos: CuDevicePtr,
+        tok_weight: CuDevicePtr,
+        out: CuDevicePtr,
+        num_tokens: i64,
+        top_k: i32,
+        cols: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().moe_combine_bf16.ok_or_else(|| {
+            Error::Kernel("loaded sidecar is missing moe_combine; rebuild sidecar".into())
+        })?;
+        // SAFETY: Caller supplies valid BF16 `expert_out`/`out` and `[num_tokens, top_k]` pos/weight buffers.
+        check_cu("moe_combine", unsafe {
+            func(
+                expert_out as *const c_void,
+                tok_pos as *const i32,
+                tok_weight as *const f32,
+                out as *mut c_void,
+                num_tokens,
+                top_k,
+                cols,
                 stream.raw(),
             )
         })
