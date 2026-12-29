@@ -7694,8 +7694,8 @@ impl Walk {
         {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let Walker { graph, readings, names, placed, quoting, waiting, unable, asked, .. } = &mut *walker;
-            let stuck = |key: &String| quoting.contains(key) || waiting.contains(key) || unable.contains_key(key) || asked.contains_key(key);
-            // One given its turn before, on its way there, is that one; so is one that may go nowhere else.
+            let stuck = |key: &String| waiting.contains(key) || unable.contains_key(key) || asked.contains_key(key);
+            // One given its turn before, on its way there, is that one; so is one that may go nowhere else, though its quote is still being read.
             for (id, job) in graph.jobs.iter().enumerate() {
                 if ahead.is_empty() { break; }
                 match job.state {
@@ -7741,7 +7741,7 @@ impl Walk {
                 // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends. Behind
                 // rewrites made ahead alone, one goes at a time (`ahead`, cl-1855).
                 let mut held_for = |soonest: &Offer| soonest.ready_at_ms.is_some()
-                    || (soonest.waits_ms(now_ms()) != Some(0) && (stuck(&key) || !soonest.fits || !ahead.remove(&soonest.machine.to_string())));
+                    || (soonest.waits_ms(now_ms()) != Some(0) && (quoting.contains(&key) || stuck(&key) || !soonest.fits || !ahead.remove(&soonest.machine.to_string())));
                 if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| held_for(&placed.soonest)) {
                     acts.push(Act::Held { id });
                     continue;
