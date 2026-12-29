@@ -105,10 +105,18 @@ fn a_takes_upscales_are_beside_it_and_no_takes() {
         film.asks(Method::POST, &format!("assets/Movie/upscales/{picked}"), json!({})).await;
         assert_eq!((listed(&film).await[1].clone(), reads(&film, "Cut")), (("2K".into(), 2, true), larger.clone()), "brought back");
 
-        // They go with their take, and come back with it.
+        // They go with their take, and come back with it. Meanwhile only the take is among what's deleted, and a copy of the box has neither.
+        film.asks(Method::DELETE, &format!("assets/Movie/upscales/{}", id(&film, 0).await), json!({})).await;
+        let deleted = async || film.asks(Method::GET, "deleted", json!({})).await["items"].as_array().unwrap().iter().map(|item| (item["noun"].as_str().unwrap().to_owned(), item["take"].as_u64().unwrap())).collect::<Vec<_>>();
+        assert_eq!(deleted().await, [("2K upscale".to_owned(), 1)], "called as it was");
         film.asks(Method::DELETE, "assets/Movie/versions/1", json!({})).await;
+        assert_eq!(deleted().await, [("take".to_owned(), 1)]);
+        let copied = film.asks(Method::POST, "copies", json!({"boxes": [{"from": "Movie"}]})).await["made"][0]["name"].as_str().unwrap().to_owned();
+        assert_eq!(film.project.folder.lock().unwrap().asset(&copied).map_or(0, |held| held.on_record().count()), 0);
+        undoes(&film).await;
         let row = film.asks(Method::GET, "assets/Movie", json!({})).await;
         assert!(row["asset"]["prefixes"].as_array().is_none_or(Vec::is_empty) && film.versions().is_empty(), "{row}");
+        undoes(&film).await;
         undoes(&film).await;
         assert_eq!((listed(&film).await.len(), reads(&film, "Cut")), (4, larger));
 
@@ -189,7 +197,7 @@ fn two_computers_first_of_a_size_are_first_and_second_on_both() {
     for films in [films.to_vec(), films.iter().rev().cloned().collect()] {
         let mut lock = lock(films);
         assert_eq!(names(&lock), expected);
-        lock.name_upscales();
+        lock.settle_upscales();
         assert_eq!(names(&lock), expected);
     }
 }
@@ -198,26 +206,38 @@ fn two_computers_first_of_a_size_are_first_and_second_on_both() {
 #[test]
 fn a_number_is_given_once_and_nothing_outlives_its_take() {
     let mut lock = lock(vec![row("a", Some(("t", 0)), 10), row("b", Some(("t", 0)), 20)]);
-    lock.name_upscales();
+    lock.settle_upscales();
     assert_eq!(names(&lock).iter().map(|one| (one.1.as_str(), one.2)).collect::<Vec<_>>(), [("4K", 1), ("4K", 2)]);
     let held = lock.asset_mut("Movie", "video");
     held.discard(FILMS + 2);
     held.clear_discarded(None);
     held.list(Version { number: FILMS + 3, ..row("c", Some(("t", 0)), 30) });
-    lock.name_upscales();
+    lock.settle_upscales();
     assert_eq!(names(&lock).iter().map(|one| one.2).collect::<Vec<_>>(), [1, 3]);
 
     let mut ended = lock.clone();
     ended.asset_mut("Movie", "video").discard(1);
     ended.end_take("Movie", 1, 5);
-    assert_eq!(ended.asset("Movie").unwrap().on_record().count(), 0);
-    let gone = ended.assets.values().find(|held| held.deleted_ms == Some(5)).unwrap();
-    assert_eq!(gone.on_record().map(|version| version.id.as_str()).collect::<std::collections::BTreeSet<_>>(), ["t", "a", "c"].into(), "the purge takes their files");
-
-    let held = lock.asset_mut("Movie", "video");
+    let mut reclaimed = lock.clone();
+    let held = reclaimed.asset_mut("Movie", "video");
     held.discard(1);
     held.clear_discarded(None);
-    assert_eq!(held.on_record().count(), 0);
+    for (lock, all) in [(&mut ended, &["t", "a", "c"][..]), (&mut reclaimed, &["a", "c"][..])] {
+        lock.settle_upscales();
+        assert_eq!(lock.asset("Movie").unwrap().on_record().count(), 0);
+        let gone = |lock: &Lock| lock.assets.values().filter(|held| held.deleted_ms.is_some()).flat_map(|held| held.on_record().map(|version| version.id.clone())).collect::<Vec<_>>();
+        let (first, rows) = (gone(lock), lock.assets.len());
+        assert_eq!(first.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), all.iter().copied().collect(), "the purge takes their files");
+        lock.settle_upscales();
+        assert_eq!((gone(lock), lock.assets.len()), (first, rows), "once");
+    }
+
+    // A take that this Cozy can't read is there all the same.
+    let held = lock.asset_mut("Movie", "video");
+    let take = held.versions.remove(0);
+    held.unread.push(super::folder::Unread { id: take.id, number: 1, ..Default::default() });
+    lock.settle_upscales();
+    assert_eq!(lock.asset("Movie").unwrap().films.len(), 2);
 }
 
 /// A copy of a box has its take's upscales, each of the copy's own take, and the same one picked.

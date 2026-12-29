@@ -2133,7 +2133,6 @@ async fn upscales_of_one_take_made_on_two_computers_come_together() {
             let mut version = folder::Version { id: made, files: BTreeMap::from([("image".to_owned(), sha256)]), upscale_of: Some(of), created_at_ms: Some(at), ..Default::default() };
             version.number = lock.number_for("one", "image", &version);
             lock.asset_mut("one", "image").list(version);
-            lock.name_upscales();
         });
         id
     };
@@ -2159,6 +2158,46 @@ async fn upscales_of_one_take_made_on_two_computers_come_together() {
         assert_eq!(asset.versions.iter().map(|take| take.number).collect::<Vec<_>>(), [1, 2], "the box's own takes");
         assert!(db::integrity(&conn, &at).unwrap().is_empty());
     }
+}
+
+/// One computer deletes a take for good while another upscales it: the upscale goes with its take, with its file, on both and in a clone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upscale_goes_with_the_take_that_another_computer_deleted_for_good() {
+    let f = Fixture::new().await;
+    let (take, _) = import(&f.a, MEDIA);
+    import(&f.a, b"a take that stays");
+    f.replicas().await;
+    edit(&f.a, |lock, _| {
+        let one = lock.asset_mut("one", "image");
+        one.discard(1);
+        one.clear_discarded(None);
+    });
+    let id = crate::project::new_key();
+    let sha256 = format!("sha256:{}", write_media(&f.b, "png", b"an upscale of it"));
+    let (made, file, of) = (id.clone(), sha256.clone(), take.clone());
+    edit(&f.b, move |lock, _| {
+        let of = folder::UpscaleOf { take: of, size: "2K".into(), nth: 1 };
+        let mut version = folder::Version { id: made, files: BTreeMap::from([("image".to_owned(), file)]), upscale_of: Some(of), ..Default::default() };
+        version.number = lock.number_for("one", "image", &version);
+        lock.asset_mut("one", "image").list(version);
+    });
+    for dir in [&f.a, &f.b, &f.a] { f.sync(dir).await; }
+    let load = |dir: &FsPath| { let at = dir.join(db::DB); db::load(&db::open(&at).unwrap(), &at).unwrap() };
+    let films = |dir: &FsPath| load(dir).lock.asset("one").unwrap().films.iter().map(|film| film.id.clone()).collect::<Vec<_>>();
+    for dir in [&f.a, &f.b] {
+        assert!(load(dir).lock.has_left_alone(), "it's there without its take in {}", dir.display());
+        // As the next change does it, or `upscales::follow` right after the sync.
+        edit(dir, |lock, _| lock.settle_upscales());
+        assert_eq!(films(dir), Vec::<String>::new(), "{}", dir.display());
+        assert!(load(dir).lock.assets.values().any(|held| held.deleted_ms.is_some() && held.files().any(|file| *file == sha256)), "the purge has its file to take");
+    }
+    names::settled(&f, &[&f.a, &f.b]).await;
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    for dir in [&f.a, &f.b, &c] {
+        assert_eq!((films(dir), load(dir).lock.asset("one").unwrap().versions.len()), (vec![], 1), "{}", dir.display());
+    }
+    assert!(!c.join(folder::FILES).join(format!("{}.png", folder::hex_of(&sha256))).exists(), "a clone doesn't have its file");
 }
 
 /// Two computers each have a film made of a shot, and each chooses another of an older one (cl-1845). Both films and both choices are on both computers, a

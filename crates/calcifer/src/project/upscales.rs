@@ -79,6 +79,15 @@ pub(super) async fn bring_back(State(api): State<Arc<Api>>, Path((id, name, upsc
     moved(&api, &id, &name, &upscale, Took::Discarded, Took::Listed)
 }
 
+/// After a sync: a take that another computer has deleted for good takes the upscales with it that were made of it here since.
+pub(super) fn follow(project: &super::Project) -> Result<(), Error> {
+    if project.folder.reading_lock(Lock::has_left_alone)? {
+        project.folder.update_lock(|_| {})?;
+        super::purge::due(&project.id, super::now_ms());
+    }
+    Ok(())
+}
+
 fn moved(api: &Arc<Api>, id: &str, name: &str, upscale: &str, before: Took, after: Took) -> Result<StatusCode, Refusal> {
     let project = api.projects.get(api, id)?;
     let folder = &project.folder;
@@ -96,7 +105,8 @@ fn moved(api: &Arc<Api>, id: &str, name: &str, upscale: &str, before: Took, afte
                     _ => held.discard(version.number),
                 }
             })?;
-            let of = version.upscale_of.clone().unwrap_or_default();
+            // As it's called now: it can have got its size with this write.
+            let of = folder.reading_lock(|lock| lock.asset(&name)?.upscale(upscale)?.upscale_of.clone())?.unwrap_or_default();
             history::upscale(folder, &name, upscale, &of.size, of.nth, before, after);
         }
         keyed::answering(StatusCode::NO_CONTENT, &());

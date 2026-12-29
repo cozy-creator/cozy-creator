@@ -280,7 +280,9 @@ pub(super) async fn copy(
                 // Versions of its own, a chat's still going on from each other.
                 let mut versions = held.versions;
                 let mut ids = BTreeMap::new();
+                // An upscale of a take that isn't copied, a deleted one, isn't either.
                 let mut films = held.films;
+                films.retain(|film| film.upscale_of.as_ref().is_none_or(|of| versions.iter().any(|take| take.id == of.take)));
                 for version in versions.iter_mut().chain(&mut films) {
                     let id = super::new_key();
                     let old = std::mem::replace(&mut version.id, id.clone());

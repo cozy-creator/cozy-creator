@@ -1138,8 +1138,11 @@ impl<'a> Now<'a> {
                     true
                 }
                 Change::Take { id, number, noun, before, after, .. } => {
-                    let (now, number) = self.folder.reading_lock(|lock| took(lock, &name, id, *number)).unwrap_or((Took::Absent, *number));
-                    let number = super::folder::shown(number);
+                    let (now, number) = self.folder.reading_lock(|lock| {
+                        let (now, at) = took(lock, &name, id, *number);
+                        // An upscale is called by which of its size it is, as its entry has it.
+                        (now, if lock.asset(&name).is_some_and(|held| held.upscale(id).is_some()) { *number } else { super::folder::shown(at) })
+                    }).unwrap_or((Took::Absent, super::folder::shown(*number)));
                     now.is(*way.ends(before, after).0) || stays(match now {
                         Took::Absent => format!("{name}'s {noun} {number} is gone. Clearing out unused files removed it, so it can't come back"),
                         Took::Listed => format!("{name}'s {noun} {number} is back already"),

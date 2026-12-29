@@ -4673,7 +4673,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             lost.set(lock.tombstone(|key| doc.find(key).is_some()));
             let mut ask = ask.clone();
             for take in &mut ask.takes {
-                if let Some(held) = lock.assets.get_mut(&name_key(&take.asset)) {
+                if let Some(held) = lock.assets.get_mut(&name_key(&take.asset)).filter(|_| take.upscales().is_none()) {
                     held.failed = None;
                 }
                 // In the order asked, whichever is sent or lands first: `--seed 101,102` makes 101 the first of the two (cl-1573).
@@ -9092,7 +9092,8 @@ impl Walk {
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
             let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(|take| Box::new(folder::Take { number, ..take })), words, target: send_target, stopped: false, box_id: asset.id.clone() };
-            if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
+            // What failed of the box isn't mended by an upscale.
+            if pending.version.upscale_of.is_none() && now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
                     if let Some(held) = lock.assets.get_mut(&name_key(&name)) {
                         held.failed = None;
@@ -10713,6 +10714,10 @@ impl Walk {
             self.deleted_as(pending.job_of(key), &name, why);
             return Ok(None);
         };
+        // Its take can have been deleted for good meanwhile: then it's on its way out with its file (`Lock::settle_upscales`).
+        if film && self.folder().reading_lock(|lock| lock.asset(&name).is_none_or(|held| held.on_record().all(|version| version.id != id)))? {
+            purge::due(&self.project.id, now_ms());
+        }
         if coming && !film {
             keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }

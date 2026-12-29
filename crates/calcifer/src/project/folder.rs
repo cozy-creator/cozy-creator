@@ -822,7 +822,6 @@ impl Asset {
         let named = |number: &u32| read.is_some_and(|read| read.contains(number));
         self.discarded.retain(|version| named(&version.number));
         self.unread.retain(|version| !version.discarded || named(&version.number));
-        self.drop_upscales();
         self.keep_texts(texts);
     }
 
@@ -836,9 +835,23 @@ impl Asset {
         self.keep_texts(texts);
     }
 
-    /// The upscales of takes that are gone for good, gone with them.
-    fn drop_upscales(&mut self) -> Vec<Version> {
-        let takes: BTreeSet<String> = self.own_takes().map(|take| take.id.clone()).collect();
+    /// The takes on record, those this Cozy can't read too.
+    fn takes(&self) -> BTreeSet<&str> {
+        self.own_takes().map(|take| take.id.as_str()).chain(self.unread.iter().map(|unread| unread.id.as_str())).collect()
+    }
+
+    /// Whether it has an upscale whose take is on no record of it any more: deleted for good here or on another computer. One of a deleted box, or
+    /// on a row of its own for the purge, goes with that.
+    fn is_left_alone(&self) -> bool {
+        let of = |version: &Version| version.upscale_of.as_ref().map(|of| of.take.clone());
+        if self.deleted_ms.is_some() { return false }
+        let mut upscales = self.films.iter().chain(&self.discarded).filter_map(of).peekable();
+        upscales.peek().is_some() && { let takes = self.takes(); upscales.any(|take| !takes.contains(take.as_str())) }
+    }
+
+    fn left_alone(&mut self) -> Vec<Version> {
+        if !self.is_left_alone() { return vec![] }
+        let takes: BTreeSet<String> = self.takes().into_iter().map(str::to_owned).collect();
         let alone = |version: &mut Version| version.upscale_of.as_ref().is_some_and(|of| !takes.contains(&of.take));
         self.films.extract_if(.., alone).chain(self.discarded.extract_if(.., alone)).collect()
     }
@@ -1669,13 +1682,23 @@ impl Lock {
         let row = self.free_row("");
         let mut gone = Asset { deleted_ms: Some(ended), ..Asset::default() };
         gone.list(take);
-        gone.films.extend(self.asset_mut(name, "").drop_upscales());
         self.assets.insert(row, gone);
     }
 
-    /// What's been measured since gives the upscales their size and number. Run with every change, as a file is measured before or after its
-    /// version is listed (`update_lock`).
-    pub(crate) fn name_upscales(&mut self) {
+    /// Whether an upscale has outlived its take (`Asset::is_left_alone`).
+    pub(crate) fn has_left_alone(&self) -> bool {
+        self.assets.values().any(Asset::is_left_alone)
+    }
+
+    /// Run with every change of the lock (`update_lock`). What's been measured since gives the upscales their size and number, as a file is
+    /// measured before or after its version is listed. One that has outlived its take, however that came about, goes to a row of its own, and
+    /// the purge takes it with its file.
+    pub(crate) fn settle_upscales(&mut self) {
+        let alone: Vec<Version> = self.assets.values_mut().flat_map(Asset::left_alone).collect();
+        if !alone.is_empty() {
+            let row = self.free_row("");
+            self.assets.insert(row, Asset { deleted_ms: Some(super::now_ms() - super::purge::window_ms() - 1), films: alone, ..Asset::default() });
+        }
         let files = &self.files;
         self.assets.values_mut().filter(|held| held.films.iter().any(|film| film.upscale_of.is_some())).for_each(|held| held.name_upscales(files));
     }
@@ -3415,7 +3438,7 @@ impl Folder {
             let moved = self.writing_bare_lock(|lock| {
                 (lock.pending, lock.walk) = (walk.pending.clone(), walk.walk.clone());
                 change(lock);
-                lock.name_upscales();
+                lock.settle_upscales();
                 let owed = (std::mem::take(&mut lock.pending), std::mem::take(&mut lock.walk));
                 Ok(owed)
             })?;
