@@ -2904,7 +2904,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     // One this computer sent before, and the first since Calcifer's start.
     let (_, run) = (warm(1, "draw"), warm(2, "paint"));
     api.calcifer.known_warm(&run, "rental-warm", &link).await.unwrap();
-    let sent = api.calcifer.sent_spec(&run, "rental-warm").await.unwrap();
+    let sent = api.calcifer.sent_spec(&run, "rental-warm", None).await.unwrap();
     assert_eq!(sent.set.unwrap().items, [item("draw"), item("paint")]);
     api.machines.close();
 }
