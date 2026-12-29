@@ -38,7 +38,7 @@ const changes = (tool: Tool) =>
   tool.role === "edit" || tool.role === "post_process" || hasSource(tool.fields, tool.makes)
 
 /** Whether a box of `kind` can hold `tool` as its model. */
-const models = (tool: Tool, kind: string): boolean =>
+const holds = (tool: Tool, kind: string): boolean =>
   !tool.hidden_in_palette && !isAutoTool(tool.id) && !madeHere(tool.id) && !finishes(tool) && (tool.makes === kind || Boolean(tool.kind_fields?.[kind]))
 
 /** A tool's row in its group: its model, its package's title as its description writes it (Calcifer's `title`: MiniMax H3, Qwen-Image-2.1),
@@ -80,11 +80,12 @@ function inGroup(tools: Tool[]): { variants: Tool[]; labels: Map<string, string>
 export function paletteEntries(tools: Tool[]): PaletteEntry[] {
   return OPERATIONS.flatMap((operation) => {
     const own = { character: CHARACTER_TOOL.id, text: TEXT_TOOL.id, timeline: EDIT }[operation.key as string]
-    const held = own ? withBuiltIns(tools).filter((tool) => tool.id === own) : tools.filter((tool) => models(tool, operation.makes))
+    const held = own ? withBuiltIns(tools).filter((tool) => tool.id === own) : tools.filter((tool) => holds(tool, operation.makes))
     if (operation.key === "audio" && !held.length) return []
-    const first = (tool: Tool) => (operation.key === "chat" && !chatField(tool) ? 1 : 0)
-    const best = [...held].sort((a, b) => first(a) - first(b) || (b.router_priority ?? 0) - (a.router_priority ?? 0))
-    return [{ ...operation, models: best }]
+    // A chat that talks, where there is one: another tool that writes is picked in the box.
+    const talk = operation.key === "chat" ? held.filter(chatField) : []
+    const models = [...(talk.length ? talk : held)].sort((a, b) => (b.router_priority ?? 0) - (a.router_priority ?? 0))
+    return [{ ...operation, models }]
   })
 }
 
@@ -102,7 +103,7 @@ export function modelFor(entry: PaletteEntry, boxes: Iterable<Pick<Asset, "tool"
 export function toolFitsNode(tool: Tool, asset: Pick<Asset, "kind">): boolean {
   if (tool.id === TEXT_TOOL.id || tool.id === CHARACTER_TOOL.id) return false
   if (isAutoTool(tool.id)) return isAutoEligibleKind(asset.kind)
-  return tool.id === EDIT ? asset.kind === tool.makes : models(tool, asset.kind)
+  return tool.id === EDIT ? asset.kind === tool.makes : holds(tool, asset.kind)
 }
 
 export interface ModelSwitcherOption {

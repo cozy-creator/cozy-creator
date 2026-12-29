@@ -81,6 +81,8 @@ fn a_part_made_anew_leaves_its_box_as_it_was() {
         assert_eq!((&asked["start_s"], &asked["end_s"], first.machine.as_deref()), (&json!(1.0), &json!(3.0), Some("rental")), "{asked}");
         assert!(asked["video"].to_string().contains(film.project.folder.keep(&film.clip).unwrap().trim_start_matches("sha256:")), "{asked}");
         assert_eq!(boxes(&film), before, "on its way");
+        let going = film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["takes"].clone();
+        assert_eq!((going.as_array().unwrap().len(), &going[0]["with"]), (1, &retake()), "any window can ask for it again: {going}");
         assert!(film.project.draft_seed("Movie") == draft && asked["seed"].as_u64().is_some_and(|seed| seed != draft), "it took the seed that the box's next render was made ready with");
 
         film.loses(first.number).await;

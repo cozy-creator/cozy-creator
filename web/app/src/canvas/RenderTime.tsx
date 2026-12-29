@@ -5,8 +5,8 @@ import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
-import { lookupTool } from "./autoRoute"
 import { useCanvasStore } from "./context"
+import { fieldsOf } from "./controls"
 import { useRewrite } from "./EnhancedPromptDrawer"
 import { lengthNotChosen } from "./inferredParams"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
@@ -69,7 +69,7 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
   const faster = Boolean(estimate?.faster)
   if (!estimate || (estimate.run_ms != null && estimate.run_ms < SHOWN_MS && !faster)) return null
   // Its length comes from its prompt as it's rewritten: until then the time holds for the length named beside it (cl-1844).
-  const length = enhancerMode === "off" ? undefined : lengthNotChosen(lookupTool(tools, view.asset?.tool, view.asset?.kind)?.fields ?? [], valuesOf(view), entry?.inferred_params)
+  const length = enhancerMode === "off" ? undefined : lengthNotChosen(view.asset ? fieldsOf(view.asset, tools) : [], valuesOf(view), entry?.inferred_params)
   return (
     <span className="render-notes">
       <TimeNote estimate={estimate} length={length} />

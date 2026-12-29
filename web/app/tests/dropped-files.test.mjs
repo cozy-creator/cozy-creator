@@ -115,7 +115,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return { etag: etags.get(name) ?? "none", was, fields: said, heads: [`h${made}`] }
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
-      render: async (_, names, __, ___, { question, pickup, video_makes }) => (gone(), sent.push(`render ${names}${video_makes ? ` making ${video_makes.join()}` : ""}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
+      render: async (_, names, __, ___, { question, pickup, video_makes, with: made }) => (gone(), sent.push(`render ${names}${made ? ` with ${made.tool} ${made.fields.video}` : ""}${video_makes ? ` making ${video_makes.join()}` : ""}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
       chatWork: async (_, name, { say, answer }) => (gone(), await worked?.promise, sent.push(`${name}: ${say} ${answer}`), asked),
       refuseWork: async (_, name, { answer }) => (sent.push(`${name}: refuse ${answer}`), []),
       cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
@@ -321,6 +321,22 @@ describe("While a dropped file is on its way to Calcifer", () => {
     store.remove(["shot"])
     await landed()
     assert.deepEqual(sent, ["import ref", "import ref_2"], "nor one whose card is gone")
+  })
+
+  it("brings back what a cancel ended, each as it was asked, whichever window asked for it", async () => {
+    const again = { tool: "minimax-h3/retake", fields: { video: "<self.1>" } }
+    const undone = async (...takes) => {
+      open({ ...card("shot", "a cat"), takes, making: takes.map(({ run }) => run) })
+      const offers = []
+      store.note = (_said, _error, offer) => offers.push(offer)
+      store.cancelRender("shot")
+      await settled()
+      offers.at(-1).action.run()
+      await settled()
+      return sent.splice(0)
+    }
+    assert.deepEqual(await undone({ id: "one", run: 12, with: again }), ["cancel shot", "render shot with minimax-h3/retake <self.1>"], "not the box's own words")
+    assert.deepEqual(await undone({ id: "one", run: 12 }, { id: "two", run: 13, with: again }), ["cancel shot", "render shot", "render shot with minimax-h3/retake <self.1>"])
   })
 
   it("Retry on a timeline makes the shots its button names, and nothing on its own", async () => {
