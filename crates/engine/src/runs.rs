@@ -4130,6 +4130,29 @@ mod model_need_tests {
         }
     }
 
+    /// A run that comes again under its id, while it goes on or once it has ended, is the one that's here: nothing of it is prepared or made again,
+    /// and what it ended with stays. Another request under that id is refused.
+    #[test]
+    fn a_run_that_comes_again_is_the_one_that_is_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = read::lease_tests::test_runs_and_pool(dir.path());
+        let (engine, runs) = (runs.service.engine.clone(), Arc::new(runs));
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "segment", 1, "", 0).id;
+        let comes = |n: u64| {
+            let spec = Spec { warm: false, digest: format!("sha256:{n:064x}"), ..asked_of("generate", json!({}), &[], (true, "")) };
+            runs.admit("actor", vec![("segment".into(), spec)]).unwrap().remove(0).map(|(same, new)| (same.id, new)).map_err(|refused| refused.code)
+        };
+        let now = || engine.get(&run).map(|run| (run.state, run.revision)).unwrap();
+        for ended in [false, true] {
+            if ended { engine.finish(&run, read::lease_tests::empty_completed()).unwrap(); }
+            let before = now();
+            assert_eq!(before.0 == crate::journal::State::Completed, ended);
+            assert_eq!((comes(1), now()), (Ok((run.clone(), false)), before));
+            assert_eq!((comes(2).unwrap_err().to_string().as_str(), now()), ("run_id_conflict", before));
+        }
+        pool.stop().unwrap();
+    }
+
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
     fn local_package(dir: &std::path::Path, package: &str) -> Arc<Runs> {
         std::fs::create_dir_all(dir).unwrap();
