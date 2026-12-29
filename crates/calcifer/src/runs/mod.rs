@@ -5253,6 +5253,7 @@ pub(crate) mod tests {
                 typed,
                 rewriter: rewriter.map(str::to_owned),
                 inferred_params: BTreeMap::new(),
+                shot: None,
             },
             goes: None,
             on: On::Machine("gpu-1".into()),
@@ -5275,6 +5276,7 @@ pub(crate) mod tests {
                 typed: BTreeMap::from([("prompt".into(), "original words".into())]),
                 rewriter: prior_rewriter.map(str::to_owned),
                 inferred_params: BTreeMap::from([("duration_s".into(), serde_json::json!(10.0))]),
+                shot: None,
             };
             let ask = RunRequest {
                 target: "_/minimax-h3/generate".into(),
@@ -5311,6 +5313,7 @@ pub(crate) mod tests {
             typed: BTreeMap::new(),
             rewriter: None,
             inferred_params: BTreeMap::new(),
+            shot: None,
         };
         let retry_unwritten = RunRequest {
             target: "_/minimax-h3/edit".into(),
@@ -5336,6 +5339,7 @@ pub(crate) mod tests {
             typed: BTreeMap::new(),
             rewriter: Some("qwen4".into()),
             inferred_params: BTreeMap::new(),
+            shot: None,
         };
         let no_enh_ask = RunRequest {
             target: "_/minimax-h3/generate".into(),
