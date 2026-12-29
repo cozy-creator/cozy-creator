@@ -394,10 +394,6 @@ pub struct Start {
     /// does). The development `gpu_memory_limit` holds where it is lower.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_limit: Vec<u64>,
-    /// A GPU of the session drives this computer's display (a shared machine): its calls pause
-    /// for the desktop to draw.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_pace: Option<DisplayPace>,
     /// Optional path to a sandboxed WebAssembly Component Model package (`module.wasm`) hosted by
     /// `cozy-runtime` via `wasmtime`. When set, invocations execute inside the Wasm sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,25 +416,9 @@ impl Default for Start {
             gpu_memory_limit: None,
             shared: false,
             display_limit: Vec::new(),
-            display_pace: None,
             wasm_module: None,
             wasm_sha256: None,
         }
-    }
-}
-
-/// How a call shares a GPU with the display it drives (`machine.display_pace`): it pauses
-/// `pause_ms` (a 60 Hz frame) after each `work_ms` of work, keeping about work / (work + pause)
-/// of its speed. A `pause_ms` of 0 never pauses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DisplayPace {
-    pub work_ms: u32,
-    pub pause_ms: u32,
-}
-impl Default for DisplayPace {
-    fn default() -> Self {
-        Self { work_ms: 80, pause_ms: 16 }
     }
 }
 

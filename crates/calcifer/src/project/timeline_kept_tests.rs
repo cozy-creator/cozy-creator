@@ -484,11 +484,15 @@ fn the_boxs_settings_reach_its_shots() {
         let film = Film::of(root.path()).await;
         film.asks(Method::PATCH, "assets/Movie", json!({"tool": "_/minimax-h3/generate", "fields": {"steps": 21, "seed": 77, "quality": "high", "first_frame": "<Performer>"}})).await;
         film.renders().await;
-        film.accepted(1).await;
-        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
-        let sent: Value = serde_json::from_str(store.run_by_number(1).unwrap().unwrap().spec.payload.as_ref().unwrap().get()).unwrap();
-        assert_eq!([&sent["steps"], &sent["seed"]], [&json!(21), &json!(77)], "{sent}");
-        assert!(sent["first_frame"].is_string() && sent["keyframes"].is_null(), "a first picture alone is H3's own first frame at any length: {sent}");
+        // Both are sent side by side, so either can be the first run.
+        let sent = [film.sent(1).await, film.sent(2).await];
+        let of = |words: &str| sent.iter().find(|sent| sent["prompt"]["text"].as_str().unwrap().contains(words)).unwrap_or_else(|| panic!("no run for {words}: {sent:?}"));
+        let (ferry, gulls) = (of("ferry"), of("Gulls"));
+        for sent in [ferry, gulls] {
+            assert_eq!([&sent["steps"], &sent["seed"]], [&json!(21), &json!(77)], "{sent}");
+        }
+        assert!(ferry["first_frame"].is_string() && ferry["keyframes"].is_null(), "a first picture alone is H3's own first frame at any length: {ferry}");
+        assert!(gulls["first_frame"].is_null(), "only the shot the video begins with has it: {gulls}");
         film.makes(1).await;
         film.makes(2).await;
         film.lands(1).await;
