@@ -1,4 +1,4 @@
-//! Video-Edit Plate LoRAs (all 5 modes), Orbit `orb360`, and MiniMax-H3 `h3.lora.json`
+//! Video-Edit Plate LoRAs (all 4 modes), Orbit `orb360`, and MiniMax-H3 `h3.lora.json`
 //! key-remapping over shared [`strassen_model::adapters`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +21,6 @@ use crate::{H3_MODALITY_NUM, MinimaxH3Error, MinimaxH3Variant, Result};
 // ============================================================================
 
 pub const H3_PLATE_CHARACTER_SWAP_REF: &str = "alissonerdx/minimax-h3-character-swap@0.1.0";
-pub const H3_PLATE_HEAD_SWAP_REF: &str = "alissonerdx/minimax-h3-head-swap@0.1.0";
 pub const H3_PLATE_STYLE_TRANSFER_REF: &str = "alissonerdx/minimax-h3-style-transfer@0.1.0";
 pub const H3_PLATE_VFX_EDIT_REF: &str = "alissonerdx/minimax-h3-vfx-edit@0.1.0";
 pub const H3_PLATE_MOTION_TRANSFER_REF: &str = "alissonerdx/minimax-h3-motion-transfer@0.1.0";
@@ -37,16 +36,14 @@ pub const H3_ORB360_ALIGNED_FRAMES: u32 = 362;
 #[serde(rename_all = "snake_case")]
 pub enum PlateMode {
     CharacterSwap,
-    HeadSwap,
     StyleTransfer,
     VfxEdit,
     MotionTransfer,
 }
 
 impl PlateMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 4] = [
         Self::CharacterSwap,
-        Self::HeadSwap,
         Self::StyleTransfer,
         Self::VfxEdit,
         Self::MotionTransfer,
@@ -55,12 +52,11 @@ impl PlateMode {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "character_swap" | "body_swap" => Ok(Self::CharacterSwap),
-            "head_swap" => Ok(Self::HeadSwap),
             "style_transfer" => Ok(Self::StyleTransfer),
             "vfx_edit" => Ok(Self::VfxEdit),
             "motion_transfer" => Ok(Self::MotionTransfer),
             other => Err(MinimaxH3Error::Config(format!(
-                "unknown MiniMax-H3 plate mode {other:?}; expected character_swap|head_swap|style_transfer|vfx_edit|motion_transfer"
+                "unknown MiniMax-H3 plate mode {other:?}; expected character_swap|style_transfer|vfx_edit|motion_transfer"
             ))),
         }
     }
@@ -69,7 +65,6 @@ impl PlateMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CharacterSwap => "character_swap",
-            Self::HeadSwap => "head_swap",
             Self::StyleTransfer => "style_transfer",
             Self::VfxEdit => "vfx_edit",
             Self::MotionTransfer => "motion_transfer",
@@ -80,7 +75,6 @@ impl PlateMode {
     pub const fn default_model_ref(self) -> &'static str {
         match self {
             Self::CharacterSwap => H3_PLATE_CHARACTER_SWAP_REF,
-            Self::HeadSwap => H3_PLATE_HEAD_SWAP_REF,
             Self::StyleTransfer => H3_PLATE_STYLE_TRANSFER_REF,
             Self::VfxEdit => H3_PLATE_VFX_EDIT_REF,
             Self::MotionTransfer => H3_PLATE_MOTION_TRANSFER_REF,
@@ -92,7 +86,6 @@ impl PlateMode {
     pub const fn prompt_trigger(self) -> &'static str {
         match self {
             Self::CharacterSwap => "body_swap:",
-            Self::HeadSwap => "head_swap:",
             Self::StyleTransfer => "style_transfer:",
             Self::VfxEdit => "vfx_edit:",
             Self::MotionTransfer => "motion_transfer:",
@@ -114,9 +107,6 @@ impl PlateMode {
         match self {
             Self::CharacterSwap => {
                 "Replace the main guide subject with the character in a reference image while following the guide performance"
-            }
-            Self::HeadSwap => {
-                "Experimental reference-image head replacement over an aligned source video"
             }
             Self::StyleTransfer => {
                 "Transfer a visual style from an image or text description onto a video"
@@ -189,7 +179,7 @@ impl Default for Orb360Spec {
     }
 }
 
-/// Return the full registry of all 5 built-in MiniMax-H3 plate edit modes.
+/// Return the full registry of all 4 built-in MiniMax-H3 plate edit modes.
 pub fn plate_mode_registry() -> Vec<PlateSpec> {
     PlateMode::ALL.into_iter().map(PlateMode::spec).collect()
 }

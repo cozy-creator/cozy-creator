@@ -1303,7 +1303,6 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("alibaba-pai/minimax-h3-turbo-lora@1.0.1", "minimax-h3"),
     ("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1", "qwen-image-2"),
     ("alissonerdx/minimax-h3-character-swap@0.1.0", "minimax-h3"),
-    ("alissonerdx/minimax-h3-head-swap@0.1.0", "minimax-h3"),
     ("alissonerdx/minimax-h3-motion-transfer@0.1.0", "minimax-h3"),
     ("alissonerdx/minimax-h3-style-transfer@0.1.0", "minimax-h3"),
     ("alissonerdx/minimax-h3-vfx-edit@0.1.0", "minimax-h3"),

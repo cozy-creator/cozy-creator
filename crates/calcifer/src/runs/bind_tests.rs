@@ -1102,10 +1102,10 @@ async fn a_lora_given_for_one_kind_of_edit_asks_for_that_kind() {
         local_path: None,
     };
     for (lora, asked, kind) in [
-        (Some("head_swap=author/look@1.0,0.7"), None, Some("head_swap")),
-        (Some("head_swap=author/look@1.0,0.7"), Some("edit=vfx_edit"), Some("vfx_edit")),
-        (Some("head_swap=author/look@1.0,0"), None, Some("head_swap")),
-        (Some("head_swap=author/look@1.0"), Some("model.vfx_edit=author/glow@1.0"), None),
+        (Some("motion_transfer=author/look@1.0,0.7"), None, Some("motion_transfer")),
+        (Some("motion_transfer=author/look@1.0,0.7"), Some("edit=vfx_edit"), Some("vfx_edit")),
+        (Some("motion_transfer=author/look@1.0,0"), None, Some("motion_transfer")),
+        (Some("motion_transfer=author/look@1.0"), Some("model.vfx_edit=author/glow@1.0"), None),
         (None, None, None),
     ] {
         let terms = Terms {

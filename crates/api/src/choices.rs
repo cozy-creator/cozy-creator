@@ -539,16 +539,16 @@ mod tests {
         let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
         let set = |set: Value| set.as_object().unwrap().clone();
         let named = |chosen: &[&'static str], fields: Value| Value::Object(super::named(edit, chosen.iter().copied(), &set(fields)));
-        for kind in ["character_swap", "head_swap", "style_transfer", "vfx_edit", "motion_transfer"] {
+        for kind in ["character_swap", "style_transfer", "vfx_edit", "motion_transfer"] {
             assert_eq!(named(&[kind], json!({"prompt": "Make it red."})), json!({"edit": kind}));
             assert!(super::only_for(edit, [kind])[0].unused(&set(json!({"edit": kind}))).is_none());
         }
-        assert_eq!(named(&["edit.models.head_swap", "base_model"], json!({"edit": null})), json!({"edit": "head_swap"}), "a slot by its path, beside another");
-        assert_eq!(named(&["head_swap"], json!({"edit": "vfx_edit"})), json!({}), "what's set counts");
-        assert_eq!(named(&["head_swap", "vfx_edit"], json!({})), json!({}), "two kinds name none");
+        assert_eq!(named(&["edit.models.motion_transfer", "base_model"], json!({"edit": null})), json!({"edit": "motion_transfer"}), "a slot by its path, beside another");
+        assert_eq!(named(&["motion_transfer"], json!({"edit": "vfx_edit"})), json!({}), "what's set counts");
+        assert_eq!(named(&["motion_transfer", "vfx_edit"], json!({})), json!({}), "two kinds name none");
         assert_eq!(named(&["base_model", "turbo_lora"], json!({})), json!({}));
-        let unused = |fields: Value| super::only_for(edit, ["head_swap", "base_model"]).iter().filter_map(|choice| choice.unused(&set(fields.clone()))).collect::<Vec<_>>();
-        assert_eq!(unused(json!({"edit": "character_swap"})), ["What you chose for head_swap isn't used, as edit is character_swap."]);
-        assert_eq!(unused(json!({})), ["What you chose for head_swap isn't used, as edit is vfx_edit."], "its default");
+        let unused = |fields: Value| super::only_for(edit, ["motion_transfer", "base_model"]).iter().filter_map(|choice| choice.unused(&set(fields.clone()))).collect::<Vec<_>>();
+        assert_eq!(unused(json!({"edit": "character_swap"})), ["What you chose for motion_transfer isn't used, as edit is character_swap."]);
+        assert_eq!(unused(json!({})), ["What you chose for motion_transfer isn't used, as edit is vfx_edit."], "its default");
     }
 }

@@ -129,13 +129,13 @@ pub fn edit_mode_requires_reference(edit_mode: Option<&str>) -> bool {
     edit_mode.is_some_and(|mode| {
         matches!(
             mode.trim().to_ascii_lowercase().replace('-', "_").as_str(),
-            "character_swap" | "body_swap" | "head_swap" | "motion_transfer"
+            "character_swap" | "body_swap" | "motion_transfer"
         )
     })
 }
 
 /// Effective required reference minimum for `bundle`, also honoring an inferred `edit` mode
-/// chosen inside `inferred_params` (e.g. when Qwen-4 picks `character_swap`, `head_swap`, or
+/// chosen inside `inferred_params` (e.g. when Qwen-4 picks `character_swap` or
 /// `motion_transfer` on `minimax-h3/edit` while the caller left `edit` unset).
 pub fn effective_min_references(
     bundle: &PromptBundle,
@@ -169,7 +169,7 @@ impl RefLimits {
     }
 
     /// Derive the effective reference modality limits including edit-mode minimum requirements
-    /// (e.g. `minimax-h3/edit` `character_swap`/`head_swap`/`motion_transfer` and `orbit` `min: 1`).
+    /// (e.g. `minimax-h3/edit` `character_swap`/`motion_transfer` and `orbit` `min: 1`).
     pub fn for_callable_with_edit_mode(
         package: &str,
         callable: &Callable,
@@ -447,7 +447,7 @@ impl PromptBundle {
     }
 
     /// When a tool or edit mode requires at least `min_total >= 1` prompt references (e.g.
-    /// `minimax-h3/edit` `character_swap`/`head_swap`/`motion_transfer`, or `orbit` `min: 1`)
+    /// `minimax-h3/edit` `character_swap`/`motion_transfer`, or `orbit` `min: 1`)
     /// and the bundle offers strictly 1 selectable reference, pin `locked_include = true` on that
     /// sole reference so Qwen-4 cannot drop it.
     pub fn lock_required_single_reference(&mut self) {

@@ -730,7 +730,6 @@ mod tests {
             ty: "choice".into(),
             choices: vec![
                 json!("character_swap"),
-                json!("head_swap"),
                 json!("motion_transfer"),
                 json!("style_transfer"),
                 json!("vfx_edit"),

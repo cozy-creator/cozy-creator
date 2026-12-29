@@ -22,7 +22,6 @@ const PARAM_ORDER: Readonly<Record<string, number>> = {
 
 const EDIT_MODE_LABELS: Readonly<Record<string, string>> = {
   character_swap: "Character swap",
-  head_swap: "Head swap",
   motion_transfer: "Motion transfer",
   style_transfer: "Style transfer",
   vfx_edit: "VFX edit",

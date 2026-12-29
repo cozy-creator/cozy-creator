@@ -11,7 +11,7 @@ export interface TimelineRate {
 export type VideoTrack = "V1" | "V2"
 export type CarriedFrames = 22 | 39 | 56
 export type ClipAudioMode = "use_shot" | "mute" | "replace" | "mix"
-export type ShotEditMode = "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit"
+export type ShotEditMode = "character_swap" | "motion_transfer" | "style_transfer" | "vfx_edit"
 export type ShotRefRole = "reference" | "voice" | "style" | "motion"
 export type RefMediaKind = "image" | "video" | "audio"
 export type ShotBuildStatus = "draft" | "waiting" | "queued" | "rendering" | "ready" | "stale" | "failed"

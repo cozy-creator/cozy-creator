@@ -1581,7 +1581,6 @@ mod tests {
         let edit_models = api::interface::models(h3_edit);
         for parent_slot in [
             "character_swap",
-            "head_swap",
             "style_transfer",
             "vfx_edit",
             "motion_transfer",
