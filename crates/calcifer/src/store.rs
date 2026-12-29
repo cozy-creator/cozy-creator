@@ -1258,8 +1258,9 @@ pub(crate) trait RunJournal {
         self.journal_read(|conn| run_in(conn, id))
     }
 
-    /// Run `id` and the others of its batch its machine hasn't accepted (queued or sent there), in their order. Without those whose words
-    /// aren't written yet, or whose film so far is still on its way here: each goes by its own driver once that's done.
+    /// Run `id` and the others of its batch that are still to be sent to its machine, in their order. Without those whose words aren't written
+    /// yet, or whose film so far is still on its way here: each goes by its own driver once that's done. One that was sent is asked after by
+    /// its own driver: taken along again here, it could come to its machine after it has ended there.
     fn batched(&self, id: &str) -> Result<Vec<RunRow>> {
         self.journal_read(|conn| {
             // A run and what its record says of its words are read at one moment: they are written in between.
@@ -1268,7 +1269,7 @@ pub(crate) trait RunJournal {
             let mut statement = conn.prepare(&format!(
                 // The rest by `runs_owed`, never every run.
                 "SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1 OR (state <> 'settled' AND machine = (SELECT machine FROM runs WHERE id = ?1)
-                     AND state IN ('queued', 'sent') AND batch <> '' AND batch = (SELECT batch FROM runs WHERE id = ?1)) ORDER BY number"
+                     AND state = 'queued' AND batch <> '' AND batch = (SELECT batch FROM runs WHERE id = ?1)) ORDER BY number"
             ))?;
             let rows: Vec<RunRow> = statement.query_map([id], run_row)?.map(|row| row?).collect::<Result<_>>()?;
             let mut ready = vec![];
@@ -3852,22 +3853,21 @@ pub(crate) fn end_copied(tx: &Transaction<'_>, id: &str) -> Result<()> {
 /// Why a run ended that a lock canceled.
 const LOCKED: &str = "canceled: the project was locked";
 
-/// What run `id`'s record keeps of its prompt.
-fn prompt_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
+/// What run `id`'s record keeps of its prompt, if it's one of several goes (`runs::Prompt::goes`).
+fn goes_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
     let job: Option<Vec<u8>> = tx.query_row("SELECT job FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
     let Some(job) = job else { return Ok(None) };
-    Ok(serde_json::from_slice(&open_bytes(&run_context(id, "job"), &job)?).ok())
+    let prompt: Option<runs::Prompt> = serde_json::from_slice(&open_bytes(&run_context(id, "job"), &job)?).ok();
+    Ok(prompt.filter(|prompt| prompt.goes.is_some()))
 }
 
-/// That, if it's one of several goes (`runs::Prompt::goes`).
-fn goes_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
-    Ok(prompt_in(tx, id)?.filter(|prompt| prompt.goes.is_some()))
-}
-
-/// Whether queued `row` isn't what's to be sent yet: its prompt is still to be rewritten, or its next go to be written.
+/// Whether queued `row` isn't what's to be sent yet: its prompt is still to be rewritten, or its next go to be written. One whose record can't
+/// be read isn't either: its own driver says what's wrong with it, and the others go.
 fn waits_for_words(tx: &Connection, row: &RunRow) -> Result<bool> {
-    let prompt = prompt_in(tx, row.id.as_str())?.filter(|_| row.state == State::Queued);
-    Ok(prompt.is_some_and(|prompt| prompt.unwritten.is_some() || prompt.goes.is_some_and(|goes| goes.waits(row.attempt))))
+    let id = row.id.as_str();
+    let Some(job) = tx.query_row("SELECT job FROM runs WHERE id = ?1", [id], |r| r.get::<_, Option<Vec<u8>>>(0))? else { return Ok(false) };
+    let prompt = open_bytes(&run_context(id, "job"), &job).ok().and_then(|job| serde_json::from_slice::<runs::Prompt>(&job).ok());
+    Ok(prompt.is_none_or(|prompt| prompt.unwritten.is_some() || prompt.goes.is_some_and(|goes| goes.waits(row.attempt))))
 }
 
 /// How many attempts `row` has had, of its go in hand if it has several (`goes_in`).
