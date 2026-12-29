@@ -18,6 +18,29 @@ pub struct ParsedSectionLine {
     pub is_imd: bool,
 }
 
+/// `prompt` with its parts in H3's order, where a rewriter wrote them in another: H3 takes them as they come. What stands before the
+/// first heading stays there. None: they're in order, or one is there twice.
+pub fn in_order(prompt: &str) -> Option<String> {
+    let (mut before, mut parts) = (String::new(), Vec::<(usize, String)>::new());
+    for line in prompt.lines() {
+        if let Some(head) = parse_section_line(line) {
+            parts.push((REF2VA_SECTIONS.iter().position(|part| *part == head.canonical)?, String::new()));
+        }
+        let into = parts.last_mut().map_or(&mut before, |(_, text)| text);
+        into.push_str(line);
+        into.push('\n');
+    }
+    if parts.is_sorted_by_key(|(place, _)| *place) {
+        return None;
+    }
+    parts.sort_by_key(|(place, _)| *place);
+    if parts.windows(2).any(|two| two[0].0 == two[1].0) {
+        return None;
+    }
+    let texts = std::iter::once(before.as_str()).chain(parts.iter().map(|(_, text)| text.as_str()));
+    Some(texts.map(str::trim).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n\n"))
+}
+
 fn canonicalize_header_token(raw: &str) -> Option<(&'static str, bool)> {
     let trimmed = raw.trim_matches([' ', '\t']);
     if trimmed.is_empty() || trimmed.starts_with(['_', '-']) || trimmed.ends_with(['_', '-']) {
@@ -60,4 +83,25 @@ pub fn parse_section_line(line: &str) -> Option<ParsedSectionLine> {
         return Some(ParsedSectionLine { canonical, body_start: indent + colon + 1, is_bracket: false, is_imd });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_written_in_another_order_are_put_in_h3s_and_nothing_else_is_touched() {
+        let right = "subject_definitions:\nN/A\n\nsummary:\n[video editing] Snow.\n\nretention_analysis:\nGuide plate: fully_preserved\n\ndetailed_description:\nGrey light. [Shot 1] Snow falls.\nIt settles.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A";
+        assert_eq!(in_order(right), None);
+        let (front, rest) = right.split_once("detailed_description:").unwrap();
+        let (main, sound) = rest.split_once("overall_soundscape:").unwrap();
+        let last = |heading: &str| format!("{front}overall_soundscape:{sound}\n\n{heading}{}", main.trim_end());
+        assert_eq!(in_order(&last("detailed_description:")).as_deref(), Some(right));
+        // Its other heading keeps its name, which H3 reads as this one.
+        assert_eq!(in_order(&last("integrated_multimodal_description:")).unwrap(), right.replace("detailed_description:", "integrated_multimodal_description:"));
+
+        assert_eq!(in_order("Two in one.\noverall_soundscape: Wind.\nintegrated_multimodal_description: [Shot 1] A kite."), Some("Two in one.\n\nintegrated_multimodal_description: [Shot 1] A kite.\n\noverall_soundscape: Wind.".into()));
+        assert_eq!(in_order("overall_soundscape: Wind.\nsummary: One.\nsummary: Two."), None);
+        assert_eq!(in_order("A kite in a tree."), None);
+    }
 }
