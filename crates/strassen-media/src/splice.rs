@@ -92,11 +92,6 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     let mut args: Vec<OsString> = ["-y", "-loglevel", "error", "-nostdin"].map(Into::into).into();
     args.extend(ffmpeg_input_args(source, false, true)?);
     args.extend(ffmpeg_input_args(part, false, true)?);
-    if resumes.is_some() {
-        // Read again for what follows the part: `split` would hold every frame before it in memory.
-        // Its picture and sound both, as FFmpeg counts an MPEG file from the first stream in use.
-        args.extend(ffmpeg_input_args(source, false, true)?);
-    }
     args.extend(["-filter_complex", &graph, "-map", "[v]"].map(Into::into));
     args.extend(ffmpeg_passthrough_args().map(Into::into));
     let clock = format!("{}:{}", src.time_base.0, src.time_base.1);
@@ -298,9 +293,10 @@ fn seconds(probe: &Mp4Probe, path: &Path) -> Result<f64> {
         .ok_or_else(|| MediaError::Runtime(format!("{} has no length", path.display())))
 }
 
-/// The source, the part laid over it from `start` on, and the source again over that where it resumes. The
-/// source has every frame there is, the part's last one held under any left over. One the video ends without
-/// stops at `start`, and holds its own last frame under the part for `part_s`.
+/// The source, and the part laid over it from `start` to where it resumes. The source has every frame there
+/// is, the part's last one held over any left over. One the video ends without stops at `start`, and holds
+/// its own last frame under the part for `part_s`. The source is read once, so none of it can wait in memory
+/// for a second reading (cr-811).
 fn picture(src: &Mp4Probe, start: f64, part_s: Option<f64>, resumes: Option<f64>, overlap: f64) -> String {
     let early = 0.5 / src.fps() - TIE_S;
     let (w, h) = (src.width & !1, src.height & !1);
@@ -334,22 +330,13 @@ fn picture(src: &Mp4Probe, start: f64, part_s: Option<f64>, resumes: Option<f64>
          crop=w={w}:h={h}:x=0:y=0,format=yuv420p",
         src.width, src.height
     );
-    let (under, over) = match resumes {
-        Some(end) => (
-            "under",
-            format!(
-                ";[2:v]{clean},trim=start={:.9},scale=in_range={range}:out_range={range},format=yuva420p[after];\
-                 [under][after]overlay=format=yuv420[v]",
-                end - early
-            ),
-        ),
-        None => ("v", String::new()),
-    };
+    // Beside the picture from there on. `enable` would go by the frame read last, which FFmpeg 6 may have from the part.
+    let until = resumes.map_or(String::new(), |end| format!(":x='if(lt(t,{:.9}),0,W)'", end - early));
     format!(
         "[0:v]{clean}{ends}[source];\
          [1:v]scale=w={w}:h={h}:{SCALE}:out_color_matrix={matrix}:out_range={range},setsar=1,\
          format=yuva420p,settb=AVTB,setpts=PTS-STARTPTS+{:.9}/TB,trim=start={:.9},tpad=stop=-1:stop_mode=clone[part];\
-         [source][part]overlay=format=yuv420:shortest=1[{under}]{over}",
+         [source][part]overlay=format=yuv420:shortest=1{until}[v]",
         from - overlap,
         from - 1e-3,
     )
@@ -381,9 +368,8 @@ fn sound(src: &Mp4Probe, new: &Mp4Probe, start: f64, resumes: Option<f64>, total
             join("before", "new", "a")
         ),
         Some(end) => format!(
-            ";{kept}{start:.9},atrim=end={start:.9}[before];\
-             {}{total:.9},atrim=start={end:.9},asetpts=PTS-STARTPTS[after]{part}{};{}",
-            track(2, src),
+            ";{kept}{total:.9},asplit[head][tail];[head]atrim=end={start:.9}[before];\
+             [tail]atrim=start={end:.9},asetpts=PTS-STARTPTS[after]{part}{};{}",
             join("before", "new", "until"),
             join("until", "after", "a")
         ),
