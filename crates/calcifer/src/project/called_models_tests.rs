@@ -1350,7 +1350,7 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         let run = |on: Value, prompt: &str| {
             // LoRAs for two kinds of edit, neither of which the rewriter chooses.
             let lora = |slot: &str| json!({"lora": [{"ref": edit.models.iter().find(|own| own.param == slot).unwrap().default, "strength": 0.5}]});
-            let models = json!({"style_transfer": lora("style_transfer"), "motion_transfer": lora("motion_transfer")});
+            let models = json!({"character_swap": lora("character_swap"), "motion_transfer": lora("motion_transfer")});
             let body = json!({"target": "minimax-h3/edit", "on": on, "rewriter": "qwen4", "input": {"plate": plate, "prompt": prompt, "models": models}});
             asks.lock().unwrap().replace(body.clone());
             let asked = reqwest::Client::new().post(&at).header("idempotency-key", on.to_string()).json(&body).send();
@@ -1381,7 +1381,7 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         } }).await;
         let told: Vec<String> = store.events_after(&id, 0).unwrap().into_iter().map(|event| serde_json::to_string(&event).unwrap()).filter(|event| event.contains("isn't used")).collect();
         assert_eq!(told.len(), 2, "{told:?}");
-        for (told, slot) in told.iter().zip(["style_transfer", "motion_transfer"]) {
+        for (told, slot) in told.iter().zip(["character_swap", "motion_transfer"]) {
             assert!(told.contains("warning") && told.contains(&format!("What you chose for {slot} isn't used, as edit is style_transfer.")), "{told}");
         }
         // How long it takes is asked before anybody chose its kind: nothing is said of what goes unused, unless the kind is set.
