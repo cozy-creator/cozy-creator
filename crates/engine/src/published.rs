@@ -5573,6 +5573,11 @@ mod tests {
         for asked in [ask_as(hub::Local::Asked, "acme/demo", "1.0.0", ""), ask_as(hub::Local::Asked, "acme/demo", "", ""), by_hash(hub::Local::Asked, &first)] {
             assert_eq!(code(asked), NEEDS_CONNECTION);
         }
+        // Pulled before a Hub's names were kept: a later fix of the release that's named serves all the same, signed in or not.
+        store.update_ref("acme/demo", |model| model.map(|mut model| { model.hubs.clear(); model })).unwrap();
+        for local in [hub::Local::Signs, hub::Local::Serves] {
+            assert_eq!(ask_as(local, "acme/demo", "1.0.0", "").unwrap(), ("1.0.2".into(), wide.clone()));
+        }
     }
 
     /// Two Hubs that have a model of the same name: each one's names stay its own, in whichever order they were pulled, by whom, and with
