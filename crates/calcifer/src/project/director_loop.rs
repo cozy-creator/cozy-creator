@@ -1098,7 +1098,7 @@ pub(super) fn loop_tool_schemas() -> Vec<Value> {
                 "label": { "type": "string" },
                 "subject": { "type": "string" },
                 "at_s": { "type": "number" },
-                "place": { "type": "boolean" },
+                "place": { "type": "boolean", "description": "True only for a background: the place is cut out without anybody in it. Leave it out for a person or a thing." },
                 "target_shot_ids": { "type": "array", "minItems": 1, "items": { "type": "string" } }
             }
         }
@@ -4472,7 +4472,10 @@ async fn run_approved_loop(
                                     with_cutout(timeline.clone(), &src_shot.id, at_s, &args.label, &args.subject, args.place, &args.target_shot_ids)?;
                                     // H3 looks for them in the shot's words.
                                     let doc = Doc::load(&project.folder)?;
-                                    let silent = args.target_shot_ids.iter().filter_map(|id| timeline.shot(id)).find(|shot| video_timeline::says(&doc.expand_text_mentions(&shot.prompt, &[]), &args.label) == video_timeline::Said::Never);
+                                    let silent = args.target_shot_ids.iter().filter_map(|id| timeline.shot(id)).find(|shot| {
+                                        let others: Vec<&str> = shot.refs.iter().filter_map(|one| one.whom()).map(|(name, _)| name).collect();
+                                        video_timeline::says(&doc.expand_text_mentions(&shot.prompt, &[]), &args.label, &others) == video_timeline::Said::Never
+                                    });
                                     if let Some(silent) = silent {
                                         return Err(Error::new(Kind::Validation, "whom_unsaid", format!("Shot `{}` never says `{}`, so H3 wouldn't know where they are in it. Say in its prompt what they do there, by that name, with edit_video_timeline. Then take them over.", silent.id, args.label)));
                                     }
