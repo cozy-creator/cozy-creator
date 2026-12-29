@@ -1288,7 +1288,7 @@
       "edit": "motion_transfer",
       "duration_s": 5,
       "prompt": {
-        "text": "<hero> takes the dancer's place.",
+        "text": "<hero> takes the dancer's place",
         "references": [
           {
             "key": "hero",

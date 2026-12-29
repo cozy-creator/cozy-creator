@@ -41,7 +41,8 @@ const REF2VA_TASKS: [&str; 6] = [
     "audio reference",
 ];
 
-/// What the maker of Motion Transfer v2.0 has every text end its shots with.
+/// What the maker of Motion Transfer v2.0 has every text end its shots with, but for a sentence that asks for each subject's looks on
+/// screens, photographs and in reflections: H3 hung pictures of them on an empty wall and made a copy of a second person (cr-804).
 const MOTION_TRANSFER_CLOSING: &str = include_str!("motion_transfer_closing.txt");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -580,7 +581,8 @@ pub fn segment_call(
         && let Some(shots) = sections.get("detailed_description")
     {
         let end = shots.body_start + work[shots.body_start..shots.body_end].trim_end().len();
-        work.insert_str(end, &format!(" {}", MOTION_TRANSFER_CLOSING.trim()));
+        let stop = if work[..end].ends_with(['.', '!', '?', ':', '>']) { "" } else { "." };
+        work.insert_str(end, &format!("{stop} {}", MOTION_TRANSFER_CLOSING.trim()));
         sections = parse_sections(&work);
     }
     let editing = from_clip || used.iter().any(|r| r.kind == K::AnchorVideo);
