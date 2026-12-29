@@ -979,13 +979,16 @@ fn an_old_shot_without_a_model_says_what_helps() {
         film.changes(|plan| *plan = super::video_timeline::served(plan)).await;
         assert_eq!(will().await["video"], json!({"shots": ["s1"]}));
         // One of more than 15 seconds is still its box's after a change of its words, so that isn't what helps.
-        film.changes(|plan| {
-            plan["frames"] = json!(480);
-            plan["shots"][0]["frames"] = json!(480);
-            plan["clips"][0]["out"] = json!(480);
+        let lasts = async |frames: u32| film.changes(|plan| {
+            plan["frames"] = json!(frames);
+            plan["shots"][0]["frames"] = json!(frames);
+            plan["clips"][0]["out"] = json!(frames);
         }).await;
+        lasts(480).await;
         let long = will().await["video"]["refused"].clone();
-        assert!(long.as_str().is_some_and(|why| why.contains("Shorten or divide")), "{long}");
+        assert!(long.as_str().is_some_and(|why| why.contains("Shorten its shot")), "{long}");
+        lasts(360).await;
+        assert_eq!(will().await["video"], json!({"shots": ["s1"]}));
         film.api.down().await.unwrap();
     });
 }

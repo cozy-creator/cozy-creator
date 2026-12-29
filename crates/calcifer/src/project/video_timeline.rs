@@ -679,7 +679,7 @@ pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: u
     let plan = match Timeline::from_value(value) { Ok(plan) => plan, Err(why) => return Some(WillMake { video: refused(why.to_string()), ..WillMake::default() }) };
     let whole = |why: String| Some(WillMake { shots: plan.shots.iter().map(|shot| (shot.id.clone(), refused(why.clone()))).collect(), video: refused(why) });
     if no_model(value) {
-        let helps = if plan.one_long_shot().is_some() { "Shorten or divide its shot" } else { "Change its timeline" };
+        let helps = if plan.one_long_shot().is_some() { "Shorten its shot to 15 seconds or less" } else { "Change its timeline" };
         return whole(format!("This box has no model. {helps}, and H3 makes it."))
     }
     if let Some(issue) = plan.validate_detailed().into_iter().find(|issue| issue.code != "timeline_dependency_cycle") { return whole(issue.message) }
