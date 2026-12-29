@@ -85,6 +85,8 @@ function sampleTool(overrides = {}) {
 }
 
 const { shownOf, selectedOf } = await import("../src/canvas/shown.ts")
+const { droppedFile } = await import("../src/canvas/timeline/opens.ts")
+const { candidates, resolvePins } = await import("../src/canvas/compare.ts")
 
 describe("a take's upscales", () => {
   const file = (sha256, more) => ({ output: "image", field: "image", path: sha256, sha256, ...more })
@@ -96,6 +98,17 @@ describe("a take's upscales", () => {
     const picked = box(upscale("large"), upscale("larger", { picked: true, nth: 2 }))
     assert.deepEqual([shownOf(picked).sha256, shownOf(picked).number, selectedOf(picked).sha256], ["larger", 2, "two"])
     assert.equal(shownOf(box(upscale("large", { picked: true, main: file("large", { absent: true }) }))).sha256, "two", "its file isn't here yet")
+  })
+
+  it("go into no plan: a clip let go on a timeline is the take itself", () => {
+    assert.equal(droppedFile(box(upscale("larger", { picked: true }))).sha256, "two")
+  })
+
+  it("are compared with their take and with each other, whichever is picked", () => {
+    const { asset } = box(upscale("large", { picked: true }), upscale("larger", { nth: 2 }), upscale("coming", { nth: 3, main: file("coming", { absent: true }) }))
+    const all = candidates([{ ...asset, name: "lamp" }])
+    assert.deepEqual(all.map(({ label, id, sha256 }) => [label, id, sha256]), [["lamp.1", "a", "one"], ["lamp.2", "b", "two"], ["lamp.2 · 2K · 1", "b", "large"], ["lamp.2 · 2K · 2", "b", "larger"]])
+    assert.deepEqual(resolvePins(all, [{ id: "b", sha256: "large" }, { id: "b", sha256: "two" }]).map(({ label }) => label), ["lamp.2 · 2K · 1", "lamp.2"])
   })
 })
 

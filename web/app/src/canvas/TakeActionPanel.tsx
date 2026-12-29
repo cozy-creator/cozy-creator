@@ -84,8 +84,7 @@ function Panel({ name, number, action, x, y }: Acting) {
   const render = () => {
     if (missing) return
     close()
-    if (larger) store.upscale(name, made, kept)
-    else store.run(name, { with: made, asking: kept })
+    store.run(name, { with: made, asking: kept })
   }
   const bound = (field: ToolField): Bound => {
     const write = (next: unknown) => setTyped((now) => ({ ...now, [field.field]: next }))

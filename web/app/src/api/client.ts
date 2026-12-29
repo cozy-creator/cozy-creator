@@ -157,6 +157,8 @@ export interface EnhanceAssetResponse {
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
 export interface CropAssetRequest {
   version?: number
+  /** The upscale of that version that's cut, by its id; none: the version's own picture. */
+  upscale?: string
   x: number
   y: number
   w: number

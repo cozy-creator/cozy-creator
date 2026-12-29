@@ -151,7 +151,7 @@ import {
   readsFrom,
   type ToolStep,
 } from "./toolchange"
-import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
+import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf, pickedUpscale } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { plainProject, saveViewed } from "../app/view"
@@ -3293,7 +3293,10 @@ export class CanvasStore {
     const rec = this.get(name)
     const asset = rec?.asset
     if (!rec || !asset) return
-    const from = asset.prefixes?.find((held) => held.number === number)?.main ?? shownOf(rec)
+    // What's cut is what's shown: its take's picked upscale, but while a prompt is written the take itself, which that changes.
+    const take = versionIn(asset, number ?? shownOf(rec)?.number ?? -1)
+    const larger = rec.ui.hereWords ? undefined : pickedUpscale(take)
+    const from = larger?.main ?? take?.main ?? shownOf(rec)
     if (!from) return
     const key = rec.localName
     const { viewed } = rec.ui
@@ -3305,7 +3308,7 @@ export class CanvasStore {
     this.over<CropAssetResponse>(
       key,
       (now) => ({ ...row(now), version: next, approved: next, pinned: true }),
-      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(version && { version: version() }), ...rect }, write),
+      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(version && { version: version() }), ...(larger && { version: take!.number, upscale: larger.id }), ...rect }, write),
       "crop",
       edit,
       {
@@ -3706,6 +3709,7 @@ export class CanvasStore {
     const rec = this.get(name)
     const asset = rec?.asset
     if (!rec || !asset) return
+    if (also.with?.of) return this.upscale(rec, { ...also, with: also.with })
     const key = rec.localName
     const id = rec.id
     // A timeline render owns the selected shot/interval, and another tool's take its own fields, independently of a draft prompt or pickup.
@@ -3922,19 +3926,24 @@ export class CanvasStore {
   }
 
   /** An upscale of the take `made.of`, a new run each time: beside that take, and no take of its own. */
-  upscale(name: string, made: With, asking?: string) {
-    const rec = this.get(name)
-    if (!rec) return
-    if (!this.ports.machines().length) return this.ports.askMachine()
+  private upscale(rec: NodeRecord, also: Also & { with: With }) {
+    const waits = !this.ports.machines().length
+    this.patchUiById(rec.id, { waiting: waits ? also : undefined })
+    if (waits) return this.ports.askMachine()
     const [key, take] = [`take-${crypto.randomUUID()}`, newTakeId()]
-    const typed = asking === undefined ? undefined : this.asking.get().get(asking)
+    const typed = also.asking === undefined ? undefined : this.asking.get().get(also.asking)
+    const saying = this.saying(rec.id, { with: also.with })
+    let made: With | undefined
     this.start(rec.id, [rec.id], {
-      send: (served, write) => this.client.render(this.projectId!, [served], [], key, { takes: [take], with: made }, write),
+      send: (served, write) => this.client.render(this.projectId!, [served], [], key, { takes: [take], with: (made ??= this.goingOut(saying).with as With) }, write),
       done: () => {
         this.readAfter([rec.id])
-        if (typed && this.asking.get().get(asking!) === typed) this.setAsking(asking!, name)
+        if (typed && this.asking.get().get(also.asking!) === typed) this.setAsking(also.asking!, this.getById(rec.id)?.localName ?? rec.localName)
       },
-      refused: (error) => this.note(`Couldn't upscale ${name}`, error),
+      refused: (error) => {
+        this.sayings.delete(saying)
+        this.note(`Couldn't upscale ${this.getById(rec.id)?.localName ?? rec.localName}`, error)
+      },
     })
   }
 
@@ -4977,7 +4986,7 @@ export class CanvasStore {
             run: () => {
               if (asked) return this.askAgain(currentName, asked)
               if (own) this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : undefined)
-              for (const made of apart) made.of ? this.upscale(currentName, made) : this.run(currentName, { with: made })
+              for (const made of apart) this.run(currentName, { with: made })
             },
           },
         })

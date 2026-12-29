@@ -358,6 +358,18 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.equal(typed(), undefined)
   })
 
+  it("keeps an upscale that's asked for before there's a machine, and asks for it once", async () => {
+    machines = []
+    store.run("shot", { with: { tool: "seedvr2/upscale", fields: { video: "<self.1>" }, of: "t1" } })
+    await settled()
+    assert.deepEqual(sent, [])
+    machines = ["pod"]
+    store.machineUp()
+    store.machineUp()
+    await settled()
+    assert.deepEqual([sent, store.get("shot").ui.waiting], [["render shot with seedvr2/upscale <self.1>"], undefined])
+  })
+
   it("opens a failed take's words again, but never over newer ones", async () => {
     const take = (number, more) => ({ number, id: `t${number}`, prefix: "aa", main: { ...hero, field: "image", output: "image", path: "x" }, ...more })
     open({ ...card("shot", "a cat"), prefixes: [take(1), { number: 2, id: "t2", prefix: "", with: "acme/trace", failure: { kind: "internal", code: "x", message: "No" } }], versions: 2 })
