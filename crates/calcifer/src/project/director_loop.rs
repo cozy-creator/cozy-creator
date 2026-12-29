@@ -497,7 +497,7 @@ pub(super) fn read_view(
         return Ok(None);
     };
     if state.status == DirectorLoopStatus::Proposed {
-        if let Ok(quote) = quote_ready_machine(api, project, &state.target_on) {
+        if let Ok(quote) = quote_ready_machine(api, project, &[]) {
             state.estimated_per_render_usd_micros = quote.estimated_per_render_usd_micros;
             state.estimated_per_cutout_usd_micros = quote.estimated_per_cutout_usd_micros;
             state.is_local_machine = quote.is_local_machine;
@@ -872,7 +872,7 @@ pub(super) async fn execute_propose_loop(
         estimated_per_cutout_usd_micros: quote.estimated_per_cutout_usd_micros,
         is_local_machine: quote.is_local_machine,
         target_machine: quote.target_machine.clone(),
-        target_on: quote.target_on.clone(),
+        target_on: Vec::new(),
         hub: String::new(),
         default_max_usd_micros,
         max_usd_micros: default_max_usd_micros,
