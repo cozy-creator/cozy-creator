@@ -42,15 +42,11 @@ def menu(): p.locator(".tool-switcher-trigger").first.click(); p.wait_for_timeou
 def pick(t): menu(); p.locator(f'[data-tool-option="{t}"]').first.click(); p.wait_for_timeout(1500)
 tools = ask("/v1/tools")[1]["tools"]; say("models:", [(t["id"], t["makes"]) for t in tools if not t.get("function")]); say("offered:", [t["id"] for t in tools if not t.get("hidden_in_palette")])
 
-p.goto(s.base); ready(); cat = p.locator('aside.tools button.tool-category[data-kind="video"]').first
-if cat.count() and cat.get_attribute("aria-expanded") != "true": cat.click(); p.wait_for_timeout(500)
-panel = p.locator("aside.tools li.tool-implementation"); say("in the panel:", panel.evaluate_all("(all) => all.map((e) => e.dataset.tool)")); s.shot("words-0-panel")
-item = p.locator(f'aside.tools li.tool-implementation[data-tool="{H3}"]').first
-if item.count():
-    item.scroll_into_view_if_needed(); b = item.bounding_box(); at = p.evaluate("(name) => document.querySelector('.canvas-root').canvasInspection.pointFor(name, 'body')", "harbour")
-    p.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2); p.mouse.down(); p.mouse.move(at["x"], at["y"], steps=15); p.wait_for_timeout(300); p.mouse.up(); p.wait_for_timeout(1500)
-    until(lambda: tool("harbour") == H3, "MiniMax H3 put on a clip: the box holds the model"); check("the clip is the one to change", (words("harbour") or "").lower() == "<edit:self.1>", node("harbour")); say("runs:", runs("harbour")); check("and an edit runs", (runs("harbour") or {}).get("tool") == "minimax-h3/edit", runs("harbour")); s.shot("words-1-put-on")
-    undo(); until(lambda: tool("harbour") is None, "one Undo takes it off")
+p.goto(s.base); ready(); panel = p.locator("aside.tools li[data-entry]"); kinds = panel.evaluate_all("(all) => all.map((e) => e.innerText.trim())"); say("the menu:", kinds); s.shot("words-0-menu")
+check("the menu has kinds of boxes only", kinds and not any("MiniMax" in k or "Upscale" in k or "LTX" in k for k in kinds), kinds)
+opened("harbour"); new = p.get_by_role("button", name="New Take").first; check("a dropped clip can have a new take", new.count() == 1); new.click()
+until(lambda: tool("harbour") == H3, "New Take gives the clip a model"); check("the clip is the one to change", (words("harbour") or "").lower() == "<edit:self.1>", node("harbour")); until(lambda: (runs("harbour") or {}).get("tool") == "minimax-h3/edit", "and an edit runs"); check("its words can be written", p.locator('[contenteditable="true"]').count() >= 1); s.shot("words-1-put-on")
+undo(); until(lambda: tool("harbour") is None, "one Undo takes it off"); say("harbour:", node("harbour")); s.shot("words-1b-undone")
 for name, held in (("coat", "<harbour:0-96> with a blue coat"), ("moon", "a film like <harbour>, but on the moon"), ("two", "<harbour> then <parade>"), ("fog", "Fog over the pier"), ("dance", "<Motion:harbour> <keeper>"), ("alone", "<Motion:harbour>"), ("sharp", "<Upscale:harbour>"), ("last", "the boat sails on from <harbour:last>")):
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=h.env(), input=json.dumps({name: {"kind": "video", "rewriter": "off", H3: {"prompt": held}}}), text=True, capture_output=True)
     check(f"{name}: written with the model as its tool", o.returncode == 0, (o.stdout + o.stderr)[-300:].strip()); say(name, runs(name))
