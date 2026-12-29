@@ -845,6 +845,10 @@ impl<'r> Request<'r> {
     /// (`API-REVISION.md` A9).
     pub fn adapter_set(&self, role: &str, names: &[&str]) -> AuthorResult<AdapterSet> {
         self.check_cancelled()?;
+        // Without any adapter, a role needs none declared.
+        if names.is_empty() {
+            return Ok(AdapterSet::new(role.to_owned(), Vec::new()));
+        }
         let available = self.host.borrow().role_adapter_names(role)?;
         let mut selected = Vec::with_capacity(names.len());
         for &name in names {

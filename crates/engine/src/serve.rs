@@ -290,7 +290,7 @@ fn run_machine(
     // The machine's one downloader, held for its life: it reads the datacenter volume before the
     // Hub and fills it. A variable naming no mount point (the volume was not delivered) is none.
     boot.at("cache");
-    let machine = Machine::with(store.clone(), layout.cache.as_deref(), lifecycle.is_local())?;
+    let machine = Machine::of_layout(store.clone(), &layout, lifecycle.is_local())?;
     boot.at("journal");
     // Before the sweep: earlier executor scopes are found where this machine's go.
     if mode == api::config::MachineMode::Shared {

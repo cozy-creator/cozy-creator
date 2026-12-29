@@ -62,6 +62,7 @@ pub const CLI_ENV: &[(&str, &str)] = &[
 /// Rental pod contract environment variables, read ONLY by `cozy machine serve --rental`.
 pub const RENTAL_ENV: &[(&str, &str)] = &[
     ("COZY_TENSORFS_CACHE", "machine.cache"),
+    ("TENSORFS_BASE_STORE", "machine.base_store"),
     ("COZY_WORKER_ID", "machine.worker_id"),
     ("COZY_WORKER_INTERNAL_PORT", "machine.port"),
     ("COZY_WEBRTC_INTERNAL_PORT", "machine.webrtc_port"),

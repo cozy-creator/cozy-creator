@@ -2404,7 +2404,8 @@ pub struct Checkpoint {
     pub manifest: String,
     /// `model`, `lora`, or `unknown`; empty from older machines.
     pub role: String,
-    /// Whether every object in the header's closure is cached. None from older machines.
+    /// Whether every object in the header's closure is cached. None from older machines, and while the folder of shared models that may
+    /// have it (`machine.base_store`) isn't there or doesn't answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub complete: Option<bool>,
     /// `sha256:<hex>` of its tree, as a Hub card names the checkpoint.

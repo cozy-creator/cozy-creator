@@ -309,7 +309,10 @@ async fn goes(project: &Project, name: &str) {
     comes(project, &format!("{name}'s place"), async { while !placed(&project.walker.lock().unwrap()) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
 }
 
-async fn agrees(api: &Arc<Api>, project: &Project, name: &str, said: Value) {
+/// `name`'s person agrees to what its box shows now, as its button does.
+async fn agrees(api: &Arc<Api>, project: &Project, name: &str, mut said: Value) {
+    let shown = super::queue(project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == name).and_then(|row| row.asks);
+    if let Some(asks) = shown { (said["bytes"], said["models"]) = (json!(asks.bytes), json!(asks.models)); }
     super::downloads(State(api.clone()), Path((project.id.clone(), name.into())), Ok(Bytes::from(said.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
 }
 
@@ -340,6 +343,96 @@ fn a_person_agrees_once_to_what_models_take_of_their_computer() {
         goes(&project, "Shot").await;
         goes(&project, "Boat").await;
         assert_eq!(api.machines.models_budget(), Some(130 * GB));
+        api.down().await.unwrap();
+    });
+}
+
+/// Without room for its model a person's render waits, and says that it goes on by itself. One that nobody is there for ends with why. Not
+/// while a model in use there takes the room, which Cozy clears once it's over: several boxes rendered in one go come one after the other.
+#[test]
+fn a_script_waits_for_no_room_that_never_comes() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        for name in ["Mine", "Script", "Next", "Last"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        let large = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some("500GB".into()) };
+        let _ = crate::settings::patch(State(api.clone()), axum::Json(large)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let _runs = here(&api, 53, 40);
+        let has = |model: &str| {
+            let mut frame = api.machines.frame("local").unwrap();
+            frame.models = vec![v1::Model { model: model.into(), total_bytes: 40 * GB, unique_bytes: 40 * GB, ..Default::default() }];
+            api.machines.stream_test_frame("local", frame);
+            api.calcifer.machine_changed();
+        };
+        let render = async |name: &str, unattended: bool| renders(&api, &project, json!({"names": [name], "on": ["local"], "no_enhance": true, "downloads": true, "unattended": unattended})).await;
+        let failed = |name: &str| project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone()).map(|failed| failed.error);
+        let says = |name: &str| project.jobs.board().said.iter().filter(|said| said.names == [name]).map(|said| said.message.clone()).collect::<Vec<_>>();
+        let waits = async |n: usize| comes(&project, "its wait", async { while held(&project).len() != n { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+
+        // Another run uses it: it goes by itself after that.
+        has("prunaai/another");
+        render("Mine", false).await;
+        waits(1).await;
+        render("Next", true).await;
+        waits(2).await;
+        assert!(says("Mine")[0].ends_with("It waits, and goes on by itself once there's room."), "{:?}", says("Mine"));
+        // Qwen4 never does.
+        has(QWEN4);
+        comes(&project, "its end", async { while failed("Next").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        let why = failed("Next").unwrap();
+        assert_eq!((&*why.code, why.message.contains("This needs 6 GB of models, and this computer has room for 3 GB. 53 GB is free, and Cozy leaves 50 GB free.")), ("machine_disk_full", true), "{why:?}");
+        // Another's model is coming and has taken some of the room: nothing is decided before that's over.
+        let coming = |comes: bool| {
+            let mut frame = api.machines.frame("local").unwrap();
+            let download = v1::Operation { id: "one".into(), kind: "download".into(), subject: "prunaai/another".into(), bytes_done: GB, bytes_total: 9 * GB, ..Default::default() };
+            frame.activity = if comes { vec![download] } else { vec![] };
+            api.machines.stream_test_frame("local", frame);
+            api.calcifer.machine_changed();
+        };
+        coming(true);
+        render("Script", true).await;
+        waits(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(failed("Script").is_none(), "{:?}", failed("Script"));
+        coming(false);
+        comes(&project, "the script's end", async { while failed("Script").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // It said that it waits only while it did: one that nothing comes for ends without that.
+        let waited = |name: &str| says(name).iter().filter(|said| said.contains("It waits")).count();
+        assert_eq!(waited("Script"), 1);
+        render("Last", true).await;
+        comes(&project, "the last one's end", async { while failed("Last").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(waited("Last"), 0);
+        // The person's still waits.
+        assert_eq!((held(&project).len(), failed("Mine").is_none()), (1, true));
+
+        // It may go to a rental too, which has no room either: as long as somebody's run goes on there, it waits.
+        let on_rental = |runs: bool| {
+            let mut frame = api.machines.frame("rental").unwrap();
+            frame.queue = Some(if runs { vec![v1::Queued { run: "theirs".into(), function: "org/video/generate".into(), running: true, ..Default::default() }] } else { vec![] });
+            frame.disk = Some(v1::Disk { total_bytes: 1000 * GB, free_bytes: 13 * GB, reserve_bytes: 10 * GB, ..Default::default() });
+            api.machines.stream_test_frame("rental", frame);
+            api.calcifer.machine_changed();
+        };
+        makes(&api, &project, "Either", "p-h3-image/generate").await;
+        on_rental(true);
+        renders(&api, &project, json!({"names": ["Either"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        waits(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(failed("Either").is_none(), "{:?}", failed("Either"));
+        on_rental(false);
+        comes(&project, "its end with both idle", async { while failed("Either").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // Nor while a machine that could take it is still on its way, and goes there once it's up.
+        api.calcifer.maintenance_store().put_machine(&crate::runs::tests::rented(root.path(), "late", api::calcifer::MachineState::Booting)).unwrap();
+        makes(&api, &project, "Late", "p-h3-image/generate").await;
+        renders(&api, &project, json!({"names": ["Late"], "on": ["local", "late"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(failed("Late").is_none(), "{:?}", failed("Late"));
+        // With room there it goes there.
+        free(&api, 60);
+        makes(&api, &project, "There", "p-h3-image/generate").await;
+        renders(&api, &project, json!({"names": ["There"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        goes(&project, "There").await;
+        assert!(failed("There").is_none_or(|why| why.code != "machine_disk_full"), "{:?}", failed("There"));
         api.down().await.unwrap();
     });
 }
@@ -421,6 +514,13 @@ fn the_hub_is_asked_only_about_models_that_are_not_here() {
         assert_eq!(reads().await, 0, "the Hub was asked");
         holds(&[]);
         assert!(reads().await > 0, "nobody asked for the models that are missing");
+        // No budget is offered that couldn't be enough: the disk has no room for it.
+        written.iter().for_each(|written| fit::weighs(&hub, written, 40 * GB));
+        let mut frame = api.machines.frame("local").unwrap();
+        frame.disk = frame.disk.map(|disk| v1::Disk { free_bytes: 104 * GB, models_bytes: 0, ..disk });
+        api.machines.stream_test_frame("local", frame);
+        let refused = said().await.unwrap_err();
+        assert!(refused.code == "machine_disk_full" && refused.message.contains("this computer has room for 54 GB."), "{refused:?}");
         api.down().await.unwrap();
     });
 }
@@ -481,6 +581,114 @@ fn what_a_machine_would_download_unagreed_is_asked_for() {
         refuses(&rewrite);
         comes(&project, "the end of the other", async { while !ended("Again") { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
         drop(silent);
+        api.down().await.unwrap();
+    });
+}
+
+/// Between what a person read and their press the question grew: nothing is agreed to, no budget is set, and the box asks for the new figure.
+#[test]
+fn a_yes_counts_only_for_what_was_shown() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _runs) = little(root.path()).await;
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["local"], "no_enhance": true})).await;
+        asks(&project, "Boat").await;
+        let shown = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find_map(|row| row.asks).unwrap();
+        let old = shown();
+        assert_eq!((old.bytes, &old.models), (6 * GB, &vec!["P-H3-Image".to_owned()]));
+        let key = project.walker.lock().unwrap().graph.jobs.iter().find(|job| job.asset == "Boat").unwrap().key.clone();
+        super::Walk::new(&api, &project).waits_for_word(&key, "Boat", 50 * GB, &old.models, false).unwrap();
+        let says = async |asks: &api::calcifer::project::Asks, budget: Option<u64>| {
+            let said = json!({"bytes": asks.bytes, "models": asks.models, "budget_bytes": budget});
+            super::downloads(State(api.clone()), Path((project.id.clone(), "Boat".into())), Ok(Bytes::from(said.to_string()))).await.map_err(|refused| refused.0)
+        };
+        let refused = says(&old, Some(200 * GB)).await.unwrap_err();
+        assert_eq!((&*refused.code, &*refused.message), ("downloads_changed", "It downloads 50 GB now, not what you agreed to."));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let walk = project.folder.walk_now().unwrap();
+        assert!(walk.pending.values().all(|pending| pending.run == 0) && walk.walk.asks.iter().all(|ask| ask.agreed.is_empty()), "it went on with the old yes");
+        assert_eq!((api.machines.models_budget(), shown().bytes), (Some(60 * GB), 50 * GB));
+        // One for another model isn't one for this either.
+        let other = api::calcifer::project::Asks { models: vec!["Qwen4".into()], ..shown() };
+        assert_eq!(says(&other, None).await.unwrap_err().code, "downloads_changed");
+        says(&shown(), None).await.unwrap();
+        goes(&project, "Boat").await;
+        api.down().await.unwrap();
+    });
+}
+
+/// The chat of a video's box asks its person in the page before Qwen4 comes to their own computer. The message they typed goes on once they
+/// agree, and by itself; a yes to another figure does nothing, and one that's stopped asks no more.
+#[test]
+fn a_videos_chat_asks_before_qwen4_comes_here() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        makes(&api, &project, "Movie", "minimax-h3/generate").await;
+        let _runs = here(&api, 300, 0);
+        let frame = api.machines.frame("local").unwrap();
+        crate::runs::tests::up(&api, root.path(), "local");
+        api.machines.stream_test_frame("local", frame);
+        let routes = super::routes(&api).with_state(api.clone());
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/projects/{}/assets/Movie", listen.local_addr().unwrap(), project.id);
+        tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        let post = |what: &str, body: Value| {
+            let sent = reqwest::Client::new().post(format!("{at}/{what}")).json(&body).send();
+            async move { let said = sent.await.unwrap(); (said.status().as_u16(), said.json::<Value>().await.unwrap_or_default()) }
+        };
+        let thread = async || reqwest::get(format!("{at}/director")).await.unwrap().json::<Value>().await.unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        // The `n`th question to Qwen4, once this computer's machine has it.
+        let asked = async |n: usize| loop {
+            let runs = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+            if runs.len() == n && runs[0].state == crate::store::State::Accepted { break runs.into_iter().next().unwrap() }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let refuses = |run: &crate::store::RunRow| {
+            let reason = v1::Reason { code: crate::vlm::UNAGREED.into(), message: "This downloads 37 GB first.".into(), needs_bytes: 37 * GB, ..Default::default() };
+            let refused = v1::Outcome { status: "failed".into(), reason: Some(reason), ..Default::default() };
+            api.calcifer.publish(&run.id, store.settle(run.id.as_str(), &refused, 1).unwrap());
+        };
+        let asks = async || loop {
+            let said = thread().await;
+            if said["asks"].is_object() { break said["asks"].clone() }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let says = json!({"message": "Make it rain.", "on": ["local"]});
+
+        let going = tokio::spawn(post("director", says.clone()));
+        let first = comes(&project, "its question to Qwen4", asked(1)).await;
+        assert_eq!(first.spec.downloads.bytes, 0);
+        refuses(&first);
+        let shown = comes(&project, "what it asks", asks()).await;
+        assert_eq!((shown["bytes"].as_u64(), &shown["models"], shown["budget"]["offered_bytes"].as_u64()), (Some(37 * GB), &json!(["Qwen4"]), Some(100 * GB)), "{shown}");
+        let (status, refused) = post("downloads", json!({"bytes": 6 * GB, "models": ["Qwen4"], "budget_bytes": 100 * GB})).await;
+        assert_eq!((status, refused["error"]["code"].as_str(), api.machines.models_budget()), (409, Some("downloads_changed"), None), "{refused}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.len(), 1, "it went on without a word");
+        assert_eq!(post("downloads", json!({"bytes": shown["bytes"], "models": shown["models"], "budget_bytes": 100 * GB})).await.0, 204);
+        let second = comes(&project, "its question again", asked(2)).await;
+        assert_eq!(second.spec.downloads.bytes, 37 * GB);
+        assert!(thread().await["asks"].is_null(), "it still asks");
+        api.calcifer.ended_here(&second.id, Ok(json!({"text": "It rains now."})));
+        let (status, answer) = comes(&project, "its answer", going).await.unwrap();
+        assert_eq!((status, answer["turn"]["answer_text"].as_str()), (200, Some("It rains now.")), "{answer}");
+
+        // Stopped while it asks.
+        let small = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some("60GB".into()) };
+        let _ = crate::settings::patch(State(api.clone()), axum::Json(small)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let going = tokio::spawn(post("director", says));
+        refuses(&comes(&project, "its next question", asked(3)).await);
+        assert!(comes(&project, "what it asks next", asks()).await["budget"].is_null());
+        // More for Cozy's models, with nothing that was shown, answers no question and is refused for none.
+        assert_eq!(post("downloads", json!({"budget_bytes": 80 * GB})).await.0, 204);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!((api.machines.models_budget(), store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.len()), (Some(80 * GB), 3));
+        assert!(thread().await["asks"].is_object(), "it took that for a yes");
+        assert_eq!(post("director/stop", json!({})).await.0, 200);
+        comes(&project, "its end", going).await.unwrap();
+        assert!(thread().await["asks"].is_null() && project.director_asks.lock().unwrap().is_empty(), "it asks on");
         api.down().await.unwrap();
     });
 }

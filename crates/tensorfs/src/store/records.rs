@@ -21,7 +21,8 @@ impl Store {
                 return Err(Error::Absent(root.sha256.clone()));
             }
             let closure = self.closure(root)?;
-            for object in &closure {
+            // A link (`Store::link`) is none of this store's to mend, and its folder isn't waited for under these locks.
+            for object in closure.iter().filter(|object| !self.is_link(&object.sha256)) {
                 self.reuse(object)?;
             }
             reached.push((root.sha256.clone(), closure));
