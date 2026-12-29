@@ -122,7 +122,7 @@ fn take(key: &str, name: &str) -> Take {
 /// Take `key` of `hero` asked, and the walk that is to make it going.
 fn queue(project: &Project, key: &str) {
     let (digest, snapshot) = project.folder.written().unwrap().snapshot();
-    let ask = Ask { id: id_of('d', 1), digest: digest.clone(), takes: vec![take(key, "hero")], ..Default::default() };
+    let ask = Ask { id: id_of('d', 1), digest: digest.clone(), takes: vec![take(key, "hero")].into(), ..Default::default() };
     project.folder.act(|| {
         project.folder.keep_snapshot(&digest, &snapshot)?;
         project.folder.update_walk(|walk| walk.walk.asks.push(ask.clone()))

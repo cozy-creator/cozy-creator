@@ -1834,9 +1834,7 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             let made = format!("the picture {broken}");
             assert_eq!(chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await.0, 409, "{broken}");
             let ran = settles(&store, run, &made);
-            let (status, refused) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
             let label = api::calcifer::project::run_label(&chat.project.key(), run);
-            assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
             let (status, refused) = chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await;
             assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
             // Where the whole walk could be read, nothing keeps a file that no take of it is of.
@@ -1861,11 +1859,12 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             assert_eq!(chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await.0, 200, "{broken}");
             assert_eq!((kept(&dir), told(&chat.at).await, picture.exists(), asked_on(&dir).len()), (None, 0, true, 0), "{broken}");
 
-            // Freeing up space is the person's to ask for: it counts the picture, then deletes it.
+            // What no box has can be counted, and none of it is deleted: the picture may be all that's left of a take (cl-1873).
             let (_, would) = chat.asks(reqwest::Method::POST, "reclaim", json!({})).await;
             assert!(would["files"] == 1 && picture.exists(), "{broken}: {would}");
-            let (status, freed) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
-            assert!(status == 200 && freed["files"] == 1 && !picture.exists(), "{broken}: {status} {freed}");
+            let (status, refused) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
+            assert!(status == 409 && refused["error"]["code"] == "leftovers_kept", "{broken}: {status} {refused}");
+            assert_eq!(std::fs::read_to_string(&picture).unwrap(), made, "{broken}");
             chat.api.down().await.unwrap();
         }
     });
@@ -2075,7 +2074,7 @@ fn a_run_no_one_waits_for_is_canceled_as_it_is_recorded() {
         let vlm = VlmBackend::resolve_with(&chat.api, Some(&chat.project.id), vec![On::Machine("rental".into())], String::new(), None).unwrap();
         let ask = ChatRequest {
             system: String::new(), user: "A fox".into(), plain: true, images: vec![], max_edge: None, max_tokens: 16, temperature: 0.0, top_p: None, top_k: None,
-            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, cancel: None,
+            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, downloads: Default::default(), cancel: None,
         };
         let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
         let recorded = async { while store.run_by_number(1).unwrap().is_none() { tokio::task::yield_now().await } };
@@ -2140,7 +2139,7 @@ fn what_can_be_read_of_a_saved_walk_goes_on() {
             let sent = |chat: &Chat, name: &str| chat.project.folder.walk_now().unwrap().pending.values().find(|pending| pending.asset == name).map(|pending| pending.run);
             // The chat that waited for it asks on, too. Which of the two is sent first is open, and each is sent once.
             let next: BTreeSet<&str> = [("shot_3", queued), ("chat", broken == "the render of the take on its way")].into_iter().filter_map(|(name, goes)| goes.then_some(name)).collect();
-            let goes = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.into_values().filter(|pending| pending.run > run + 1).map(|pending| pending.asset).collect::<Vec<_>>();
+            let goes = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.into_iter().map(|(_, pending)| pending).filter(|pending| pending.run > run + 1).map(|pending| pending.asset).collect::<Vec<_>>();
             chat.till(|chat| boxed(chat) == 1 && sent(chat, "shot_1").is_none() && goes(chat).len() >= next.len()).await;
             let went = goes(&chat);
             assert!(went.len() == next.len() && went.iter().all(|name| next.contains(&**name)), "{broken}: {went:?}");

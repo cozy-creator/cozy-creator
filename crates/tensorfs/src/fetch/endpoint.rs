@@ -15,7 +15,7 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use bytes::Bytes;
@@ -53,6 +53,8 @@ pub struct Endpoint {
     pulse: Arc<Pulse>,
     /// The commit or model its objects belong to, read under one grant (xs-210).
     grant: Option<Grant>,
+    /// Until one has reached it, an ask that reaches nothing isn't made again ([`Endpoint::at_once`]).
+    at_once: AtomicBool,
 }
 
 enum At {
@@ -169,7 +171,13 @@ impl Endpoint {
             At::Http(_) => token,
             At::Dir(..) => None,
         };
-        Ok(Endpoint { url, at, client: client.clone(), token, sent: Arc::default(), pulse: Pulse::new(), grant: None })
+        Ok(Endpoint { url, at, client: client.clone(), token, sent: Arc::default(), pulse: Pulse::new(), grant: None, at_once: AtomicBool::new(false) })
+    }
+
+    /// An ask that reaches nothing isn't made again, until one has: a person waits for it, at a computer that may have no network.
+    pub fn at_once(mut self) -> Self {
+        self.at_once = AtomicBool::new(true);
+        self
     }
 
     pub(crate) fn with_store(self, store: Store) -> Self {
@@ -219,6 +227,7 @@ impl Endpoint {
                 return Ok(Resolved { release, lane: lane.unwrap_or(tree.lane), checkpoint: commit, header, reasons: vec![] });
             }
         };
+        check_hubs_name(name)?;
         let mut url = format!("{}?", repo_url(base, &format!("v1/models/{}/resolve", name.to_ascii_lowercase())));
         let mut query = |key: &str, value: &str| url.push_str(&format!("{key}={}&", query_escape(value)));
         release.into_iter().for_each(|r| query("release", r));
@@ -266,6 +275,7 @@ impl Endpoint {
                 return record.map_err(crate::store::Error::refusal);
             }
         };
+        check_hubs_name(name)?;
         let (url, body) = checkpoint_commit_request(base, name, commit);
         let payload = hex_digest(&body);
         let make = move || Ok(Payload::Bytes(body.clone()));
@@ -527,11 +537,24 @@ impl Endpoint {
     async fn exchange(&self, ask: Ask<'_>) -> Result<Reply> {
         let mut backoff = Backoff::transfer();
         loop {
+            let at_once = self.at_once.load(Ordering::Acquire);
+            if at_once && ask::just_unreached(&self.url) {
+                return refuse(Code::HUB_UNREACHABLE, format!("{} couldn't be reached a moment ago", shown(ask.url)));
+            }
             let Weather { status, why, wait } = match self.challenged(&ask).await {
-                Ok(reply) if !ask::weather(reply.status) => return Ok(reply),
                 Ok(reply) => {
+                    if self.at_once.swap(false, Ordering::AcqRel) {
+                        ask::unreached(&self.url, false);
+                    }
+                    if !ask::weather(reply.status) {
+                        return Ok(reply);
+                    }
                     let wait = reply.header("retry-after").and_then(|s| s.trim().parse().ok()).map(std::time::Duration::from_secs);
                     Weather { status: Some(reply.status), why: format!("{} {}: {}", ask.method, shown(ask.url), reply.status), wait }
+                }
+                Err(GetError::Exchange(refusal)) if at_once && refusal.code == Code::HUB_UNREACHABLE => {
+                    ask::unreached(&self.url, true);
+                    return Err(refusal);
                 }
                 Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => refusal.into(),
                 Err(error) => return Err(error.refusal()),
@@ -705,6 +728,9 @@ impl Endpoint {
 
     /// One grant of `want`, every page; None from a Hub without the route.
     async fn ask_grant(&self, base: &str, want: &Wanted) -> Result<Option<Granted>> {
+        if let Wanted::Model { name, .. } = want {
+            check_hubs_name(name)?;
+        }
         let (url, asked, mut body, mut pages) = (format!("{base}/v1/models/grants"), std::time::Instant::now(), grant::body(want, None), vec![]);
         loop {
             let bytes = Bytes::from(serde_json::to_vec(&body).expect("JSON"));
@@ -970,6 +996,15 @@ fn check_model_name(name: &str) -> Result<()> {
     match model_name(name) {
         true => Ok(()),
         false => refuse(Code::KEY_GRAMMAR, format!("{name:?} is not <org>/<name>")),
+    }
+}
+
+/// A name that a person gave on this computer (`local/…`) is in no other place, so none is asked about it.
+fn check_hubs_name(name: &str) -> Result<()> {
+    check_model_name(name)?;
+    match name.split_once('/').is_some_and(|(org, _)| org.eq_ignore_ascii_case("local")) {
+        true => refuse(Code::REF_NOT_FOUND, format!("{name} is only on the computer it was made on")),
+        false => Ok(()),
     }
 }
 

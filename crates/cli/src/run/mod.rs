@@ -873,7 +873,7 @@ async fn term_paths(paths: &mut Paths<'_, '_>, term: &str, cwd: &Path) -> Result
 fn read_input(ctx: &Context, file: &Path, cwd: &Path) -> Result<(Map<String, Value>, PathBuf), Error> {
     let path = api::target::spelled(&file.to_string_lossy(), cwd, &ctx.user_home);
     let what = format!("--input {}", file.display());
-    let text = std::fs::read_to_string(&path).map_err(|e| {
+    let text = std::fs::File::open(&path).and_then(|mut file| crate::util::read_text(&mut file)).map_err(|e| {
         Error::new(Kind::NotFound, "input_unreadable", format!("Cannot read {what}: {e}"))
     })?;
     let yaml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));

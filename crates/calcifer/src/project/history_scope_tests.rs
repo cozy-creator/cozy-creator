@@ -347,7 +347,7 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
             before: Some(Card { x: f64::from(i * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
             after: Some(Card { x: f64::from((i + 1) * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
         };
-        let _ = add(&mut entries, by.clone(), vec![], vec![change], &written, None);
+        let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
 
     // Record 215 edits inside NodeA (> KEPT_PER_SCOPE = 200).
@@ -356,13 +356,42 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
             name: "NodeA".into(),
             fields: BTreeMap::from([("prompt".into(), (json!(format!("p{i}")), json!(format!("p{}", i + 1))))]),
         };
-        let _ = add(&mut entries, by.clone(), vec![], vec![change], &written, None);
+        let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
 
     let canvas_count = entries.iter().filter(|e| e.scope == SCOPE_CANVAS).count();
     let node_a_count = entries.iter().filter(|e| e.scope == "node:node-a").count();
     assert_eq!(canvas_count, 3, "heavy node-local editing must never evict canvas entries");
     assert_eq!(node_a_count, KEPT_PER_SCOPE, "overflowing node scope caps cleanly at KEPT_PER_SCOPE");
+}
+
+/// What was deleted outstays the limits, of the canvas and in all, only while its box can come back; and the last edit always stays, so that it can be undone.
+#[test]
+fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
+    let boxes = (0..11).map(|n| Boxed { id: format!("id-{n}"), name: format!("Box{n}"), fields: vec![], at: None }).collect();
+    let written = Written { head: vec![], boxes };
+    let by = By { via: "page".into(), client: None };
+    let gone = |n: usize| Change::Asset { name: format!("Gone{n}"), before: Some(Boxed { id: format!("gone-{n}"), name: format!("Gone{n}"), fields: vec![], at: None }), after: None };
+    let moved = || Change::Renamed { from: "a".into(), to: "b".into() };
+    let typed = |n: usize| Change::Fields { name: format!("Box{n}"), fields: BTreeMap::from([("prompt".into(), (json!("a"), json!("b")))]) };
+    for (over, stays) in [(false, true), (true, false)] {
+        let mut entries = vec![];
+        let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], None, vec![change], &written, None));
+        did(gone(0), &mut entries);
+        if over {
+            entries[0].at_ms -= super::super::purge::window_ms() + 1000;
+        }
+        (0..KEPT_PER_SCOPE + 30).for_each(|_| did(moved(), &mut entries));
+        let there = |entries: &[Entry]| entries.iter().any(|entry| entry.changes == [gone(0)]);
+        assert_eq!((there(&entries), entries.len()), (stays, KEPT_PER_SCOPE + usize::from(stays)));
+        (0..11 * KEPT_PER_SCOPE).for_each(|n| did(typed(n % 11), &mut entries));
+        assert_eq!((there(&entries), entries.len()), (stays, KEPT_TOTAL + usize::from(stays)));
+    }
+    // As many deletions as are kept, and one more edit.
+    let mut entries = vec![];
+    (0..KEPT_PER_SCOPE).for_each(|n| drop(add(&mut entries, by.clone(), vec![], None, vec![gone(n)], &written, None)));
+    drop(add(&mut entries, by.clone(), vec![], None, vec![moved()], &written, None));
+    assert_eq!((entries.len(), &entries[KEPT_PER_SCOPE].changes[..]), (KEPT_PER_SCOPE + 1, &[moved()][..]));
 }
 
 #[test]
@@ -401,13 +430,13 @@ fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges
     let mut entries = Vec::new();
     let f1 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("a")))]) };
     let f2 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("seed".into(), (Value::Null, json!(1)))]) };
-    add(&mut entries, by.clone(), vec!["e1".into()], vec![f1], &written, None);
+    add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f1], &written, None);
     assert_eq!(entries[0].scope, "node:id-a");
-    add(&mut entries, by.clone(), vec!["e1".into()], vec![f2], &written, None);
+    add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f2], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, "node:id-a");
     let card = Change::Card { name: "NodeA".into(), before: None, after: Some(Card { x: 1.0, y: 2.0, w: None, attached_to: None, collapsed: false }) };
-    add(&mut entries, by, vec!["e1".into()], vec![card], &written, None);
+    add(&mut entries, by, vec!["e1".into()], None, vec![card], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, SCOPE_CANVAS);
 }
@@ -845,7 +874,7 @@ async fn canvas_undo_takes_back_a_box_that_was_brought_back_unless_it_was_worked
     page.delete("assets/Performer").await;
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let by = By { via: "page".into(), client: None };
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![], quiet: false }), async {
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![], words: None, quiet: false }), async {
         super::super::assets::put_back_box(&project, &project.id, held, None).map_err(|refused| refused.0).unwrap();
     }).await;
     assert!(is_there(&project, "Performer") && takes_of(&project, "Performer") == 1);
@@ -875,4 +904,40 @@ async fn canvas_undo_keeps_a_chats_box_that_got_a_take_since() {
             assert!(!is_there(&project, "Sky"));
         }
     }
+}
+
+/// A box added after another, which moves aside for it, and written in: its Undo is refused, and what it moved stays moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redo_after_a_refused_step_leaves_the_canvas_as_it_was() {
+    let root = tempfile::tempdir().unwrap();
+    let (_api, project, page) = moved_note(root.path()).await;
+    let at = |x: f64, y: f64| json!({ "x": x, "y": y, "w": 240.0 });
+    let _: AssetMade = page.post_json("assets", json!({ "name": "Photo", "kind": "image", "tool": "cozy/auto", "at": at(260.0, 50.0), "moves": { "Note": at(260.0, -148.0) } })).await;
+    page.patch_json("assets/Photo", json!({ "fields": { "prompt": "a kettle" } })).await;
+    let places = || project.folder.canvas().unwrap().iter().map(|(key, row)| (key.clone(), row.card.x, row.card.y)).collect::<Vec<_>>();
+    let before = places();
+    assert_eq!(project.folder.canvas().unwrap()[&name_key("Note")].card.y, -148.0);
+    assert_eq!(page.step_raw("undo", canvas()).await.0, reqwest::StatusCode::CONFLICT);
+    for _ in 0..2 {
+        page.step("undo", canvas()).await;
+        page.step("undo", canvas()).await;
+        assert!(!is_there(&project, "Note") && is_there(&project, "Photo"));
+        page.step("redo", canvas()).await;
+        page.step("redo", canvas()).await;
+        assert_eq!(places(), before);
+    }
+}
+
+/// A box that was only asked to render has a number and no file. Deleted and brought back at once, it lost nothing, and knows its number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_that_never_had_a_file_lost_none() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+    let _: AssetMade = page.post_json("assets", json!({ "name": "Boat", "exact": true, "kind": "image" })).await;
+    project.folder.update_lock(|lock| drop(lock.number("Boat", "image"))).unwrap();
+    page.delete("assets/Boat").await;
+    let undone: HistoryStepped = page.post_json("history/undo", json!({})).await;
+    assert!(undone.lost.is_empty(), "{:?}", undone.lost);
+    assert_eq!(project.folder.lock().unwrap().asset("Boat").map(crate::project::folder::Asset::last_number), Some(1));
 }

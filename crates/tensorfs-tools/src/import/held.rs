@@ -207,11 +207,15 @@ pub fn experts_readable<'a>(arch: &str, mut keys: impl Iterator<Item = &'a str>)
 /// `again`: what to do about experts that can't be read.
 pub fn cant_load(archs: &Archs, parts: &[LoadPart], again: &str) -> Option<String> {
     let may_run = |loaded: &[String], part: &LoadPart| part.arch == COZY_ARCH_UNRECOGNIZED || loaded.iter().any(|loaded| loaded == part.arch);
-    let kind = |part: &str| format!("its {part} is of a kind that this version of Cozy can't run here.");
+    // Every language model this version runs is one that a chat loads, so another kind of them may run in a newer one.
+    let language = |arch: &str| arch.starts_with("cozy.") && arch.contains(".lm/");
+    let newer = |part: &LoadPart, loaded: &[String]| language(part.arch) && loaded.iter().any(|loaded| language(loaded));
+    let update = |may: bool| if may { " A newer Cozy may run it (`cozy update`)." } else { "" };
+    let kind = |part: &LoadPart, loaded: &[String]| format!("its {} is of a kind that this version of Cozy can't run here.{}", part.name, update(newer(part, loaded)));
     let experts = |part: &str| format!("its {part}'s experts are stored in a way that this version of Cozy doesn't read.{again}");
     let named = || parts.iter().filter_map(|part| Some((part, archs.get(part.name)?)));
-    if let Some((part, _)) = named().find(|(part, loaded)| !may_run(loaded, part)) {
-        return Some(kind(part.name));
+    if let Some((part, loaded)) = named().find(|(part, loaded)| !may_run(loaded, part)) {
+        return Some(kind(part, loaded));
     }
     if let Some((part, _)) = named().find(|(part, _)| !part.readable) {
         return Some(experts(part.name));
@@ -219,8 +223,8 @@ pub fn cant_load(archs: &Archs, parts: &[LoadPart], again: &str) -> Option<Strin
     let loaded = archs.get("*").filter(|_| !parts.is_empty())?;
     if !parts.iter().any(|part| may_run(loaded, part)) {
         return Some(match parts {
-            [part] => kind(part.name),
-            _ => "none of its parts is of a kind that this version of Cozy can run here.".into(),
+            [part] => kind(part, loaded),
+            _ => format!("none of its parts is of a kind that this version of Cozy can run here.{}", update(parts.iter().any(|part| newer(part, loaded)))),
         });
     }
     // The loader takes the first one it knows, whatever its experts look like.

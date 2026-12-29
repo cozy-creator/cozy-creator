@@ -10,6 +10,7 @@ import { isFocusedRenameShortcut } from "../focusedRename"
 import { inMemory } from "../pageFiles"
 import type { Placer } from "../place"
 import { isDraftMode, shownOf, takeScope, viewedFailedVersion } from "../shown"
+import { isVideoTimelineNode } from "../timeline/opens"
 
 export interface UseCanvasShortcutsOptions {
   active: boolean
@@ -92,6 +93,24 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
       ctx.event.preventDefault()
       if (ctx.letter === "y" || ctx.event.shiftKey) ctx.store.redo()
       else ctx.store.undo()
+    },
+  },
+  {
+    id: "video-focus-tab-mod",
+    allowWhileTyping: true,
+    // Mod+` flips Video <-> Chat even when typing inside a shot script or director composer (`cl-1847` §1.1).
+    // Plain Tab is intentionally NOT hijacked globally so standard keyboard focus navigation stays intact.
+    match: (ctx) => {
+      if (!ctx.here || !ctx.command || ctx.event.altKey) return false
+      if (ctx.event.code !== "Backquote" && ctx.event.key !== "`") return false
+      return isVideoTimelineNode(ctx.store.get(ctx.here))
+    },
+    run: (ctx) => {
+      const rec = ctx.store.get(ctx.here!)
+      if (!rec) return false
+      ctx.event.preventDefault()
+      const nextTab = (rec.ui.focusTab ?? "video") === "video" ? "chat" : "video"
+      ctx.store.setFocusTab(ctx.here!, nextTab)
     },
   },
   {
@@ -208,6 +227,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
         !view ||
         !asset ||
         isDraftMode(view) ||
+        isVideoTimelineNode(view) ||
         store.chatOf(name) ||
         event.target instanceof HTMLSelectElement ||
         !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)

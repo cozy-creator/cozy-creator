@@ -19,15 +19,20 @@ pub(super) fn build_test_api(root: &std::path::Path) -> std::sync::Arc<crate::ap
 
 /// `build_test_api`, whose cozy finds its releases at `download_url`.
 pub(super) fn build_test_api_updated_from(root: &std::path::Path, download_url: Option<url::Url>) -> std::sync::Arc<crate::api::Api> {
+    // A Hub of its own, where nothing answers, and the same one when its folder is opened again: what a test says of a model
+    // (`fit::weighs`) is kept by Hub, for all tests at once.
+    let of = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    build_test_api_with(root, &format!("http://127.{}.{}.{}:9", of[0], of[1], of[2]), download_url)
+}
+
+/// `build_test_api_updated_from`, whose Hub is at `hub`.
+pub(super) fn build_test_api_with(root: &std::path::Path, hub: &str, download_url: Option<url::Url>) -> std::sync::Arc<crate::api::Api> {
     let home = platform::paths::Home::under(&root.join("cozy"));
     home.open().unwrap();
     std::fs::create_dir_all(home.calcifer()).unwrap();
     let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
-    // A Hub of its own, where nothing answers, and the same one when its folder is opened again: what a test says of a model
-    // (`fit::weighs`) is kept by Hub, for all tests at once.
-    let of = Sha256::digest(root.as_os_str().as_encoded_bytes());
     let config = api::config::Config {
-        hub_url: api::config::Origin::parse(&format!("http://127.{}.{}.{}:9", of[0], of[1], of[2])).unwrap(),
+        hub_url: api::config::Origin::parse(hub).unwrap(),
         machine: api::config::MachineConfig { root: Some(root.join("engine")), visible_devices: Some(String::new()), ..Default::default() },
         download_url,
         ..Default::default()

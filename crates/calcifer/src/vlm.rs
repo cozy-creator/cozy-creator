@@ -95,6 +95,8 @@ pub(crate) struct ChatRequest {
     /// Whether this call is allowed to rent a new GPU (`On::New`). Always `false` for speculative
     /// background drafting (`cl-1426`).
     pub(crate) allow_rent: bool,
+    /// `RunRequest::downloads`.
+    pub(crate) downloads: ::api::machine::Allowed,
     /// Optional cancellation signal; when `true`, the request aborts promptly.
     pub(crate) cancel: Option<watch::Receiver<bool>>,
 }
@@ -367,6 +369,11 @@ impl Asked {
                 let mut unsent = Error::new(Kind::Unavailable, crate::project::UNSENT, said.unwrap_or_default());
                 unsent.metadata = missed.and_then(|missed| serde_json::to_value(missed).ok());
                 return Err(unsent);
+            }
+            if let Some(reason) = self.run.reason.as_ref().filter(|reason| reason.code == UNAGREED && self.run.machine.as_deref() == Some("local")) {
+                let mut unagreed = Error::new(Kind::Conflict, UNAGREED, reason.message.clone());
+                unagreed.metadata = Some(serde_json::json!({"needs_bytes": reason.needs_bytes}));
+                return Err(unagreed);
             }
             let (code, said) = match self.run.reason {
                 Some(reason) if reason.code == REFUSED => (REFUSED, reason.message),
@@ -674,7 +681,18 @@ pub(crate) async fn run_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Run, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn, began } = place;
+    run_call_with_agreed(api, place, target, input, None).await
+}
+
+/// `run_call` with an optional explicit rental `agreed` ceiling (used by node-scoped Director Chat).
+pub(crate) async fn run_call_with_agreed(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+    agreed: Option<&Agreed>,
+) -> Result<Run, Error> {
+    let crate::enhance::Place { project, on, placed, hub, downloads, priority, cancel, in_line, turn, began } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -688,7 +706,7 @@ pub(crate) async fn run_call(
             &on,
             placed,
             &hub,
-            None,
+            agreed,
             target,
             input,
             Vec::new(),
@@ -696,6 +714,7 @@ pub(crate) async fn run_call(
             true,
             priority,
             priority > ::api::machine::Priority::Batch,
+            downloads,
             cancel,
             in_line,
             turn,
@@ -744,7 +763,7 @@ async fn ask_calcifer_run(
                 None => crate::runs::files::hold(&bytes),
             })
             .await
-            .map_err(|e| Error::new(Kind::Internal, "vlm_stage_task", e.to_string()))??;
+            .map_err(|e| crate::project::unfinished(&e, "vlm_stage_task"))??;
             image_digests.push(digest.to_string());
         }
     }
@@ -764,11 +783,21 @@ async fn ask_calcifer_run(
         req.plain,
         req.priority,
         req.allow_rent,
+        req.downloads,
         req.cancel,
         None,
         None,
     )
     .await
+}
+
+/// The code of a run that a person's own computer doesn't download something large for, as they haven't agreed to it
+/// (`machine::RunSpec::downloads`).
+pub(crate) const UNAGREED: &str = "download_unagreed";
+
+/// How many bytes that would have been, where that's why a run ended.
+pub(crate) fn unagreed(why: &Error) -> Option<u64> {
+    (why.code == UNAGREED).then(|| why.metadata.as_ref().and_then(|told| told["needs_bytes"].as_u64()).unwrap_or(0))
 }
 
 /// What the key of each run begins with that Calcifer asks for by itself.
@@ -789,6 +818,7 @@ async fn submit_internal_run(
     plain: bool,
     priority: ::api::machine::Priority,
     allow_rent: bool,
+    downloads: ::api::machine::Allowed,
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
     turn: Option<crate::enhance::Turn>,
@@ -831,6 +861,7 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
+        downloads,
         ahead: priority == ::api::machine::Priority::Batch,
         // `Batch` went to an idle machine (above) and isn't sent as that: a render can come to wait for this very run
         // (`EnhancerService::in_flight`), and nothing raises the priority of a run once sent.
@@ -871,7 +902,7 @@ async fn submit_internal_run(
             Ok::<_, Error>((submitted, guard))
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
-        let (submitted, guard) = submitting.await.map_err(|e| Error::internal("vlm_submit", e.to_string()))??;
+        let (submitted, guard) = submitting.await.map_err(|e| crate::project::unfinished(&e, "vlm_submit"))??;
         // It's in line, or can't be before its machine is ready.
         drop(in_line.take());
         match prepare_state.on_submitted(submitted.preparing) {
@@ -1351,6 +1382,7 @@ mod tests {
             stop: Vec::new(),
             priority: ::api::machine::Priority::Interactive,
             allow_rent: true,
+            downloads: Default::default(),
             cancel: None,
         };
 

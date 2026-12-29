@@ -70,7 +70,6 @@ fn main() {
     v.visit::<calcifer::RentalSkus>();
     v.visit::<project::Projects>();
     v.visit::<project::Leftovers>();
-    v.visit::<project::DeleteLeftovers>();
     v.visit::<project::Open>();
     v.visit::<project::Opened>();
     v.visit::<project::Address>();
@@ -88,6 +87,11 @@ fn main() {
     v.visit::<project::WorkSay>();
     v.visit::<project::MessageSay>();
     v.visit::<project::MessageChange>();
+    v.visit::<project::DirectorThread>();
+    v.visit::<project::DirectorSend>();
+    v.visit::<project::DirectorSendReply>();
+    v.visit::<project::DirectorCleared>();
+    v.visit::<project::DirectorStopped>();
     v.visit::<project::Fit>();
     v.visit::<project::AssetVersions>();
     v.visit::<project::ReadAssets>();
@@ -113,6 +117,8 @@ fn main() {
     v.visit::<project::History>();
     v.visit::<project::HistoryStep>();
     v.visit::<project::HistoryStepped>();
+    v.visit::<project::Deleted>();
+    v.visit::<project::Restored>();
     v.visit::<hub::Account>();
     v.visit::<hub::Code>();
     v.visit::<hub::Proven>();

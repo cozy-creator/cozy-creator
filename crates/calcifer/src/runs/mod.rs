@@ -370,7 +370,9 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
         }
         Prepared::Run { mut submit, mut notes, offers, unwritten } => {
             submit.spec.priority = ask.priority;
-            submit.prompt = asked.clone().unwrap_or(submit.prompt);
+            if let Some(asked) = asked.clone() {
+                merge_asked_prompt(&mut submit, asked, &ask);
+            }
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= placed || as_new.is_some();
             if let Some(auto) = auto_note {
@@ -393,7 +395,9 @@ async fn request_inner(api: &Arc<Api>, key: &str, ask: RunRequest, placed: bool,
                     }
                     let Prepared::Run { mut submit, unwritten, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
                     submit.spec.priority = ask.priority;
-                    submit.prompt = asked.unwrap_or(submit.prompt);
+                    if let Some(asked) = asked {
+                        merge_asked_prompt(&mut submit, asked, &ask);
+                    }
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task, unwritten).await.map_err(refused)?
                 }
@@ -979,14 +983,18 @@ pub(crate) fn asked(row: &crate::store::RunRow, prompt: &Prompt) -> Option<api::
     };
     // A run sent before the weight was named `strength` (xs-282) kept it as `scale`: what it was asked stays what it says.
     let models = row.spec.models.iter().map(|choice| {
-        let lora: Vec<_> = (choice.adapters.iter())
+        let mut lora: Vec<_> = (choice.adapters.iter())
             .map(|a| serde_json::json!({"ref": reference(&a.source, &a.model, &a.manifest, &a.release), "strength": a.retired_scale.as_deref().unwrap_or(&a.strength).parse::<f64>().unwrap_or(1.0)}))
             .collect();
         let mut chosen = serde_json::json!({});
+        // A LoRA slot's own model is asked for as its LoRA, or its strength would be lost.
+        if let Some(strength) = &choice.strength {
+            lora.push(serde_json::json!({"ref": reference(&choice.source, &choice.model, &choice.manifest, &choice.release), "strength": strength.parse::<f64>().unwrap_or(1.0)}));
+        }
         if !lora.is_empty() {
             chosen["lora"] = lora.into();
         }
-        if !choice.model.is_empty() || !choice.source.is_empty() {
+        if choice.strength.is_none() && (!choice.model.is_empty() || !choice.source.is_empty()) {
             chosen["ref"] = reference(&choice.source, &choice.model, &choice.manifest, &choice.release).into();
         }
         (choice.parameter.clone(), chosen)
@@ -1053,6 +1061,7 @@ impl Unwritten {
             return None;
         }
         let applied = crate::enhance::apply_inferred_params_to_payload(
+            None,
             &mut sent,
             inferred_params,
             &self.rewriting.inferable_params,
@@ -1090,6 +1099,59 @@ impl Unwritten {
         })
         .await;
     }
+}
+
+/// Preserves the prior run's prompt metadata when retrying a direct run via `request_again`.
+/// Always keeps `asked.rewriter` intact unless `ask.no_enhance` explicitly opts out (matching
+/// pre-`cl-1844` `submit.prompt = asked` semantics even when `project/mod.rs` supplies a
+/// deferred `ask.rewriter = Some("qwen4")` for a run canceled before its rewrite).
+fn merge_asked_prompt(
+    submit: &mut SubmitRun,
+    asked: api::calcifer::AskedPrompt,
+    ask: &RunRequest,
+) {
+    if !asked.typed.is_empty() {
+        submit.prompt.typed = asked.typed;
+    }
+    if !ask.no_enhance {
+        submit.prompt.rewriter = asked.rewriter;
+    }
+    submit.prompt.inferred_params = asked.inferred_params;
+}
+
+/// The pictures that a rewriter reads of `remote`, files that lie on a machine: they are brought here, where `Unwritten::hold_pictures` finds them.
+async fn hold_remote_pictures(api: &Arc<Api>, project: Option<&str>, rewriting: &crate::enhance::Rewriting, remote: &[(String, crate::artifacts::ResolvedArtifact)]) -> Result<(), Error> {
+    let read = rewriting.input.get("images").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
+    for digest in read {
+        let Some((_, picture)) = remote.iter().find(|(_, picture)| picture.digest.to_string() == digest) else { continue };
+        let path = api.calcifer.fetch_remote_artifact(api, picture, project).await?;
+        let (api, project) = (api.clone(), project.map(str::to_owned));
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path).map_err(|e| Error::internal("remote_picture", e.to_string()))?;
+            match project.as_deref() {
+                Some(project) => files::hold_in(&api, project, &bytes),
+                None => files::hold(&bytes),
+            }
+        })
+        .await
+        .map_err(|e| Error::internal("remote_picture", e.to_string()))??;
+    }
+    Ok(())
+}
+
+/// Expands `explicit_fields` so any declared alias lock also locks its canonical field name when
+/// persisted into `Unwritten` without a live `Callable`.
+fn canonicalize_explicit_fields(
+    callable: &Callable,
+    explicit_fields: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    let mut locked = explicit_fields.clone();
+    for field in &callable.request.fields {
+        if ::api::param_inference::is_param_locked(callable, &field.name, explicit_fields) {
+            locked.insert(field.name.clone());
+        }
+    }
+    locked
 }
 
 enum Prepared {
@@ -1289,6 +1351,41 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         submit.goes = Some(Box::new(goes));
     }
     let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
+    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
+    // a warm set, a quantization or a plain call that names no rewriter.
+    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
+        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
+            true => Some(direct_enhancer_mode.to_string()),
+            false => ask.plain.then(|| "off".into()),
+        };
+    }
+    let bound_for_rewrite = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
+    let pending_rewrite = if purpose == For::Run
+        && ask.warm.is_none()
+        && !ask.recipes
+        && (!ask.plain || ask.rewriter.is_some())
+        && !interface.runs_recipes(callable)
+        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
+        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
+        && let Some(bound_payload) = bound_for_rewrite.as_ref()
+        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload, &explicit_fields)
+    {
+        let prompt = crate::enhance::PromptFor {
+            package,
+            entrypoint: &callable.name,
+            model_target: &named,
+            callable,
+            interface: Some(interface),
+            made: &direct_run_made_models(&submit.spec.models),
+            canonical: &canonical,
+            explicit_inputs: bound_payload,
+            explicit_fields: Some(&explicit_fields),
+            mode: direct_enhancer_mode,
+        };
+        prompt.rewriting().map(|rewriting| (field.to_owned(), rewriting))
+    } else {
+        None
+    };
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
@@ -1320,9 +1417,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         _ => (false, 1),
     };
     let mut offers = vec![];
-    // A machine the run names that has no GPU, where nothing measured says it runs without one: it goes there, warned, as asked (the
-    // release session, 11-18: fix, don't refuse); the refusal is placement's, for a run naming none.
-    let mut named_gpuless = false;
     // Placed among machines here rather than named: one of several.
     let placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
@@ -1330,7 +1424,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
             let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
-            named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
@@ -1346,11 +1439,15 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
             // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one;
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
+            // So is a run that names its machine: no model runs on a CPU, and it would say so only after its download (cr-760).
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | "machine_gpu_unusable" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
                 && !estimates
-                && !named_gpuless
             {
+                // A new driver costs nothing, a rental does.
+                if e.code == "machine_gpu_unusable" {
+                    return Err(e.clone());
+                }
                 return Err(e.clone().next(format!("cozy run {} … --on new:<card>", ask.target)).next("cozy machine rent"));
             }
             if set.len() > 1 {
@@ -1361,7 +1458,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         chosen
                     }
                     // An estimate shows each machine's refusal; a run nothing can take is refused, naming them.
-                    Err(_) if estimates || named_gpuless => on,
+                    Err(_) if estimates => on,
                     Err(e) => return Err(e),
                 };
                 // Held for a machine on its way that finishes it sooner, it says so (cl-915).
@@ -1379,49 +1476,36 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     submit.on = on.clone();
     api::calcifer::local_usable(&submit.on.to_string())?;
     if purpose == For::Run && !remote_inputs.is_empty() {
+        // What divides a shot into segments gets words alone.
+        if let Some((_, rewriting)) = pending_rewrite.as_ref().filter(|_| submit.goes.is_none()) {
+            hold_remote_pictures(api, submit.project.as_deref(), rewriting, &remote_inputs).await?;
+        }
         resolve_remote_inputs_for_target(api, &mut submit, &mut notes, remote_inputs).await?;
     }
-    // `--rewriter`, `--no-enhance` and Settings (`calcifer.prompt_enhancer`) hold for a direct run too (cl-1496), never for a quote, an estimate,
-    // a warm set, a quantization or a plain call that names no rewriter.
-    let bound = submit.spec.payload.as_ref().and_then(|p| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p.get()).ok());
     let mut unwritten = None;
-    if purpose == For::Run && ask.warm.is_none() && crate::project::binder::primary_prompt_field(callable).is_some() {
-        submit.prompt.rewriter = match ask.rewriter.is_some() || ask.no_enhance {
-            true => Some(direct_enhancer_mode.to_string()),
-            false => ask.plain.then(|| "off".into()),
-        };
-    }
-    if purpose == For::Run
-        && ask.warm.is_none()
-        && !ask.recipes
-        && (!ask.plain || ask.rewriter.is_some())
-        && !interface.runs_recipes(callable)
-        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
-        && let Some(field) = crate::project::binder::primary_prompt_field(callable)
-        && let Some(bound_payload) = bound.as_ref()
-        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload)
-    {
-        let prompt = crate::enhance::PromptFor {
-            package,
-            entrypoint: &callable.name,
-            model_target: &named,
-            callable,
-            interface: Some(interface),
-            made: &direct_run_made_models(&submit.spec.models),
-            canonical: &canonical,
-            explicit_inputs: bound_payload,
-            explicit_fields: Some(&explicit_fields),
-            mode: direct_enhancer_mode,
-        };
-        if let Some(rewriting) = prompt.rewriting() {
-            match submit.goes.as_mut() {
-                Some(goes) => goes.divide = true,
-                None => {
-                    notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-                    unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
-                }
+    if let Some((field, rewriting)) = pending_rewrite {
+        match submit.goes.as_mut() {
+            Some(goes) => goes.divide = true,
+            None => {
+                notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
+                unwritten = Some(Unwritten {
+                    rewriting,
+                    field,
+                    explicit_fields: canonicalize_explicit_fields(callable, &explicit_fields),
+                });
             }
         }
+    }
+    // A person is asked here how much Cozy's models may take of their own computer, before anything is sent (cl-1762). Its machine refuses what
+    // this counts too little of (`RunSpec::downloads`). Within a budget a run goes on, and says what comes; what Calcifer asks for by itself has
+    // its render's word. One that goes to another machine has none, should it come here later.
+    if key.starts_with(crate::vlm::OWN_KEY) {
+        submit.spec.downloads.clone_from(&ask.downloads);
+    } else if ask.warm.is_some() {
+        submit.spec.downloads = v1::Allowed::any();
+    } else if purpose == For::Run && submit.on.is_local() {
+        notes.extend(told_first(api, &hub, &submit, &resolved, &callable.name, unwritten.as_ref().map(|unwritten| &unwritten.rewriting)).await?);
+        submit.spec.downloads = if api.machines.models_budget().is_some() { v1::Allowed::any() } else { Default::default() };
     }
     if let Some(goes) = &submit.goes {
         let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
@@ -1430,13 +1514,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
         let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
         notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
-    }
-    // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
-    // for it, go where named, warned.
-    if (offers.is_empty() || named_gpuless)
-        && let Some(warning) = gpuless(api, &submit.on, gpu, &named).await.filter(|_| ask.warm.is_none())
-    {
-        notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
     if submit.on.is_local() && gpu && ask.warm.is_none() {
@@ -1481,6 +1558,18 @@ pub(crate) fn resolve_direct_run_enhancer_mode(
         });
     }
     Ok(global)
+}
+
+/// What `submit` of `function` downloads to this computer, with what rewrites its prompt, where its person is told of it (cl-1762); an error
+/// while nobody has said how much Cozy's models may take here.
+async fn told_first(api: &Arc<Api>, hub: &str, submit: &SubmitRun, resolved: &Resolved, function: &str, rewriting: Option<&crate::enhance::Rewriting>) -> Result<Option<Note>, Error> {
+    if !matches!(resolved, Resolved::Release { .. }) {
+        return Ok(None);
+    }
+    let request: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
+    let dir = submit.out.as_deref().unwrap_or(Path::new("."));
+    let said = Box::pin(crate::project::downloads_here(api, hub, dir, &resolved.package(), function, request.as_ref(), &submit.spec.models, rewriting)).await?;
+    Ok(said.map(|message| Note { level: NoteLevel::Info, message }))
 }
 
 /// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
@@ -1858,6 +1947,7 @@ pub(crate) async fn prefetch_upcoming(
                     source: Some(v1::Source::Release(v1::Release::of(&package, &card.release, card.digest().unwrap_or_default()))),
                     entrypoint,
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -1881,6 +1971,7 @@ pub(crate) async fn prefetch_upcoming(
                         ..Default::default()
                     }],
                     lane: lane.clone(),
+                    downloads: v1::Allowed::any(),
                     ..Default::default()
                 }
             }
@@ -1993,25 +2084,6 @@ pub(crate) async fn cancel_prefetch(
         Json(api::calcifer::PrefetchCanceled { machines: cleared }),
     )
         .into_response())
-}
-
-/// Warns that a GPU function sent to a ready machine with no supported GPU (an NVIDIA GPU, or an
-/// Apple Silicon Mac's own) runs on its CPU, slowly, or is refused there, and how to rent one.
-async fn gpuless(api: &Api, on: &On, gpu: bool, target: &str) -> Option<String> {
-    let On::Machine(name) = on else { return None };
-    if !gpu {
-        return None;
-    }
-    // What its open Status stream last said, else asked now (cl-1172: a round trip a GPU run).
-    let gpuless = match api.machines.named(name).ok().flatten().and_then(|row| api.machines.live_frame(&row.name)) {
-        Some(frame) => frame.node.phase == v1::NodePhase::Ready && frame.gpus.is_empty(),
-        None => api.machines.show(name).await.ok()?.status.is_some_and(|s| s.node.phase == v1::NodePhase::Ready && s.gpus.is_empty()),
-    };
-    gpuless.then(|| {
-        format!(
-            "{name} has no supported GPU, so {target} runs on its CPU: slowly, or not at all if it loads a model. Rent a GPU to run it properly."
-        )
-    })
 }
 
 /// The function `asked` names: exact, else the one name equal with `-` as `_`.
@@ -2410,7 +2482,7 @@ pub(crate) mod tests {
     }
 
     /// The rental `name` is up: it takes each run it's sent, and ends none.
-    fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
+    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
         up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new);
     }
 
@@ -2509,13 +2581,22 @@ pub(crate) mod tests {
                     assert!(status.is_success(), "{said}");
                     said
                 };
-                let waits = async |run: &str, what: &str| loop {
-                    let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
-                    if shown["waiting"] == what {
-                        break shown;
+                // Its machine says its `downloads` again and again, as a real one does: a frame of its Status without them may come between.
+                let hears = async |run: &str, downloads: Option<&[::api::machine::Operation]>, what: &str| {
+                    let began = std::time::Instant::now();
+                    loop {
+                        if let Some(downloads) = downloads {
+                            api.calcifer.observe_downloads("rental", downloads);
+                        }
+                        let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
+                        if shown["waiting"] == what {
+                            break shown;
+                        }
+                        assert!(began.elapsed().as_secs() < 60, "not {what:?}: {shown}");
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 };
+                let waits = async |run: &str, what: &str| hears(run, None, what).await;
                 let said = tokio::time::timeout(std::time::Duration::from_secs(60), ask()).await.expect("no answer before its rewrite");
                 assert!(said["notes"].to_string().contains("Its prompt is rewritten first"), "{said}");
                 let run = said["run"]["id"].as_str().unwrap().to_owned();
@@ -2527,14 +2608,22 @@ pub(crate) mod tests {
                 let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
-                assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
+                assert_eq!(waits(&run, "waiting for Qwen4 to rewrite your prompt").await["status"], "queued");
                 // What its rewriter downloads is said there, and no longer once it's here; another run's download isn't.
                 let download = |runs: &str, done: u64| ::api::machine::Operation { id: format!("download {runs}"), kind: "download".into(), subject: "openuncensored/qwen4".into(),
                     bytes_done: done, bytes_total: 40_000_000_000, runs: vec![runs.to_owned()], ..Default::default() };
-                api.calcifer.observe_downloads("rental", &[download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)]);
-                waits(&run, "waiting for its prompt to be rewritten, downloading qwen4: 12GB of 40GB").await;
-                api.calcifer.observe_downloads("rental", &[download("another", 0)]);
-                waits(&run, "waiting for its prompt to be rewritten").await;
+                let both = [download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)];
+                hears(&run, Some(&both), "downloading qwen4 to rewrite your prompt: 12GB of 40GB").await;
+                hears(&run, Some(&both[1..]), "waiting for Qwen4 to rewrite your prompt").await;
+                // Then where the rewriter's own run is, as it says so itself. `--json` has each as an event.
+                let mut heard = api.calcifer.subscribe();
+                let stages = [("loading qwen4 (23.3GB) on GPU 0", "loading Qwen4 to rewrite your prompt"), ("answering", "Qwen4 is rewriting your prompt")];
+                for (stage, said) in stages {
+                    api.calcifer.progress(&rewrite.id, api::calcifer::Progress { stage: stage.into(), ..Default::default() });
+                    waits(&run, said).await;
+                }
+                let events = std::iter::from_fn(|| heard.try_recv().ok()).filter(|(id, _)| id.as_str() == run).map(|(_, event)| serde_json::to_value(event).unwrap());
+                assert_eq!(events.filter(|event| event["type"] == "run.waiting").map(|event| event["reason"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), stages.map(|(_, said)| said));
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
@@ -2587,7 +2676,7 @@ pub(crate) mod tests {
                 root = rewrite.project_root;
             }
             let says = || renders.iter().map(|id| crate::lock(&api.calcifer.live)[id].waiting.clone().unwrap_or_default()).collect::<Vec<_>>();
-            let own = ["one: 2GB of 10GB", "two: 4GB of 20GB"].map(|which| format!("waiting for its prompt to be rewritten, downloading {which}"));
+            let own = [("one", "2GB of 10GB"), ("two", "4GB of 20GB")].map(|(model, bytes)| format!("downloading {model} to rewrite your prompt: {bytes}"));
             for _ in 0..500 {
                 api.calcifer.observe_downloads("rental", &downloads);
                 if says() == own { break; }
@@ -2739,7 +2828,7 @@ pub(crate) mod tests {
                         let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
                         let question = crate::vlm::ChatRequest {
                             system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
-                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, cancel: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::Priority::Interactive, allow_rent: false, downloads: Default::default(), cancel: None,
                         };
                         return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
                     }
@@ -3361,10 +3450,10 @@ pub(crate) mod tests {
         });
     }
 
-    /// Files of a shot whose take is gone, as an older Cozy left them, are listed and go only as somebody asks. What a take still uses isn't
-    /// among them, nor what a person added, renamed, moved or changed.
+    /// A shot's take is gone and its files stay, as a box that lost what it made has them (cl-1873), or an older Cozy left them. They are listed,
+    /// and asked to delete them, Cozy refuses: each is still there. What a take uses isn't listed, nor what a person added, renamed or moved.
     #[test]
-    fn leftover_files_are_named_and_go_when_asked() {
+    fn leftover_files_are_named_and_none_goes() {
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
@@ -3397,13 +3486,16 @@ pub(crate) mod tests {
             let named = |texts: &[&str]| texts.iter().map(|text| Shooting::hash(text)).collect::<std::collections::BTreeSet<_>>();
             assert_eq!(hashes(&listed), named(&["film 5", "latents 3", "latents 4", "latents 5"]));
             assert_eq!(listed.bytes, 6 + 3 * 9);
-            // One is left out, and one it never listed is asked for.
-            let asked: Vec<_> = named(&["film 5", "latents 3", "latents 4", "latents 1"]).into_iter().collect();
-            let gone = http.post(format!("{at}/delete")).header("idempotency-key", "leftovers").json(&serde_json::json!({"files": asked})).send().await.unwrap();
-            assert!(gone.status().is_success(), "{}", gone.text().await.unwrap());
-            assert_eq!(hashes(&gone.json().await.unwrap()), named(&["film 5", "latents 4"]));
-            assert_eq!(traces(&files, &files, &["film 5", "latents 4"]), []);
-            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X"), (of("latents 5"), "latents 5")] {
+            let asked: Vec<_> = hashes(&listed).into_iter().collect();
+            for (key, at, body) in [("delete", format!("{at}/delete"), serde_json::json!({"files": asked})), ("reclaim", at.replace("/leftovers", "/reclaim"), serde_json::json!({"yes": true}))] {
+                let refused = http.post(&at).header("idempotency-key", key).json(&body).send().await.unwrap();
+                assert_eq!(refused.status(), 409, "{at}");
+                assert_eq!(refused.json::<serde_json::Value>().await.unwrap()["error"]["code"], "leftovers_kept", "{at}");
+            }
+            assert_eq!(left().await, listed);
+            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X")]
+                .into_iter().chain(["film 5", "latents 4", "latents 5"].map(|bytes| (of(bytes), bytes)))
+            {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
             }
             shot.api.down().await.unwrap();
@@ -3456,6 +3548,216 @@ pub(crate) mod tests {
             let inside = traces(&view, &dir, &texts);
             assert!(["a still", "film 2"].iter().all(|text| inside.iter().any(|(found, _)| found == text)), "the search finds nothing: {inside:?}");
             shot.api.down().await.unwrap();
+        });
+    }
+
+    /// What a box shows of a model comes from its card as it was read once. The Hub is asked for one that wasn't, and never for what Cozy's own
+    /// tools read by default.
+    #[test]
+    fn a_box_and_the_tools_ask_nothing_that_is_known_here() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (hears, is_gone) = (heard.clone(), gone.clone());
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let path = request.uri().path().to_owned();
+                hears.lock().unwrap().push(path.clone());
+                match path.as_str() {
+                    _ if is_gone.load(std::sync::atomic::Ordering::SeqCst) => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "/v1/models/acme/lora" => axum::Json(serde_json::json!({"model": {"org": "acme", "name": "lora", "created_at": "2026-12-01T00:00:00Z", "kind": "lora",
+                        "family": "flux-3-klein", "triggers": ["ohwx"], "strength": 0.8, "tags": ["style"]}, "releases": [], "checkpoints": []})).into_response(),
+                    "/v1/models" => axum::Json(serde_json::json!({"models": [{"org": "black-forest-labs", "name": "flux-3-klein", "kind": "base", "family": "flux-3-klein",
+                        "expert": {"summary": "All-round"}}], "search": {"total": 1}})).into_response(),
+                    _ => (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}}))).into_response(),
+                }
+            });
+            use axum::response::IntoResponse as _;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = calcifer_in(dir.path(), api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap());
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().route("/v1/tools", axum::routing::get(crate::toolbox::list)).with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let get = async |path: &str| reqwest::get(format!("{base}/{path}")).await.unwrap().json::<serde_json::Value>().await.unwrap();
+
+            let tools = get("tools").await;
+            let slots = tools["tools"].as_array().unwrap().iter().flat_map(|tool| tool["models"].as_array().into_iter().flatten().chain(tool.get("model")));
+            let unknown: Vec<_> = slots.filter(|slot| slot["default"].is_string() && slot["kind"].is_null()).map(|slot| slot["default"].clone()).collect();
+            assert!(unknown.is_empty(), "add these to `OURS`: {unknown:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
+
+            for _ in 0..3 {
+                let card = get("models/acme/lora?kept=true").await;
+                assert_eq!((&card["triggers"], &card["strength"], &card["family"]), (&serde_json::json!(["ohwx"]), &0.8.into(), &"flux-3-klein".into()), "{card}");
+            }
+            // One of a person's own has no card, and the page is told so without an error.
+            assert_eq!(get("models/local/hers?kept=true").await["model"], "local/hers");
+            assert_eq!(*heard.lock().unwrap(), ["/v1/models/acme/lora"]);
+
+            // That one card isn't all that Auto chooses by: it reads the catalog beside its first choice, and never again.
+            let reads = || heard.lock().unwrap().iter().filter(|path| *path == "/v1/models").count();
+            for _ in 0..3 {
+                let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
+                crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                assert_eq!(reads(), 1);
+            }
+
+            // With the Hub gone, the lists show what was seen of it, and say so.
+            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let all = get("models?q=klein&family=flux-3-klein").await;
+            assert_eq!((&all["kept"], &all["total"], &all["models"][0]["model"]), (&true.into(), &1.into(), &"black-forest-labs/flux-3-klein".into()), "{all}");
+            let loras = get("models?role=lora&tag=style").await;
+            assert_eq!((&loras["total"], &loras["models"][0]["triggers"]), (&1.into(), &serde_json::json!(["ohwx"])), "{loras}");
+            let card = get("models/acme/lora").await;
+            assert_eq!((&card["kept"], &card["strength"], &card["releases"]), (&true.into(), &0.8.into(), &serde_json::json!([])), "{card}");
+            // By this the picker knows that it goes with its box's model.
+            assert_eq!((&card["kind"], &card["family"]), (&"lora".into(), &"flux-3-klein".into()), "{card}");
+            for unseen in ["models/acme/unseen", "models/acme/lora?release=1.0.0"] {
+                assert!(get(unseen).await["error"].is_object(), "{unseen}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Auto's choice comes before its render, and doesn't wait for a Hub that takes the question and says nothing: by what an earlier version kept
+    /// of its models it goes on at once, and with nothing kept only the first one waits.
+    #[test]
+    fn auto_waits_for_no_silent_hub() {
+        use ::api::machine as v1;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// A question the Hub has open, until who asked gives up.
+        struct Open(std::sync::Arc<AtomicUsize>);
+        impl Drop for Open {
+            fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
+        }
+        deep(async {
+            for kept in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (open, most) = <(std::sync::Arc<AtomicUsize>, std::sync::Arc<AtomicUsize>)>::default();
+                let asked = most.clone();
+                let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                    let _open = (request.uri().path() == "/v1/models").then(|| {
+                        most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                        Open(open.clone())
+                    });
+                    std::future::pending::<()>().await;
+                });
+                let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+                tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+                if kept {
+                    let cache = platform::paths::Home::under(&dir.path().join("home")).cache_dir();
+                    std::fs::create_dir_all(&cache).unwrap();
+                    let klein = serde_json::json!({(format!("{origin} black-forest-labs/flux-3-klein")): {"model": "black-forest-labs/flux-3-klein", "role": "model", "family": "flux-3-klein"}});
+                    std::fs::write(cache.join("kept-model-catalog.json"), klein.to_string()).unwrap();
+                }
+                let (api, _, id) = film_of(calcifer_in(dir.path(), origin.clone()), dir.path()).await;
+                assert_eq!(api.machines.hubs.model_tags.entries_for_hub(origin.as_str()).len(), usize::from(kept));
+                // This computer, the only machine, with a card and Qwen4.
+                api.machines.local_up().await.unwrap();
+                while api.machines.live_frame("local").is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let (qwen4, release) = crate::vlm::default_qwen4_checkpoint().split_once('@').unwrap();
+                let held = v1::Checkpoint { tree: format!("sha256:{}", "a".repeat(64)), manifest: format!("sha256:{}", "b".repeat(64)), role: "model".into(), release: release.into(),
+                    bytes: 20 << 30, held_bytes: 20 << 30, complete: Some(true), ..Default::default() };
+                api.machines.stream_test_frame("local", v1::StatusFrame {
+                    node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), ..Default::default() },
+                    gpus: vec![v1::Gpu { name: "NVIDIA GeForce RTX 5090".into(), memory_bytes: 32 << 30, ..Default::default() }],
+                    serving_gpus: 1, queue: Some(vec![]), files_memory_bytes: Some(64 << 30), swap: Some(v1::Swap::Off),
+                    models: vec![v1::Model { model: qwen4.into(), checkpoints: vec![held], ..Default::default() }],
+                    ..Default::default()
+                });
+                let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+                for n in 1..=3 {
+                    let ask = serde_json::from_value::<RunRequest>(serde_json::json!({"target": "auto", "project": id, "terms": ["prompt=a cat"]})).unwrap();
+                    let (key, began) = (format!("auto-{n}"), std::time::Instant::now());
+                    super::request(&api, &key, ask).await.unwrap();
+                    assert!(store.recorded(&super::auto_route_run_key(&key)).unwrap().is_some(), "its routing wasn't sent");
+                    let waited = began.elapsed() > std::time::Duration::from_secs(4);
+                    assert_eq!(waited, !kept && n == 1, "kept {kept}, choice {n}: {:?}", began.elapsed());
+                }
+                assert_eq!(asked.load(SeqCst), 1, "its catalog is read once at a time");
+                api.down().await.unwrap();
+            }
+        });
+    }
+
+    /// The Hub isn't asked about what a person named themselves: a model or LoRA of their own, a file, another place's address, a package of
+    /// their own. Not as a box opens, its render is estimated or sent, and not beside a public LoRA, which it's still asked about.
+    #[test]
+    fn the_hub_is_asked_only_about_its_own() {
+        const MARK: &str = "annaschmidt";
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let hears = heard.clone();
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                hears.lock().unwrap().push(format!("{} {} {:?} {}", parts.method, parts.uri, parts.headers, String::from_utf8_lossy(&body)));
+                (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}})))
+            });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+
+            // The number under which an earlier version sent run reports.
+            let number = platform::paths::Home::under(&dir.path().join("home")).calcifer().join("report-id");
+            std::fs::create_dir_all(number.parent().unwrap()).unwrap();
+            std::fs::write(&number, "0".repeat(32)).unwrap();
+            let api = calcifer_in(dir.path(), cfg.hub_url.clone());
+            assert!(!number.exists());
+            let (api, base, film) = film_of(api, dir.path()).await;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hubs = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let wasm = dir.path().join("module.wasm");
+            std::fs::write(&wasm, crate::toolbox::tests::sample_wasm()).unwrap();
+            std::fs::write(dir.path().join("interface.json"), crate::toolbox::tests::sample_interface().to_string()).unwrap();
+            let own = format!("{MARK}/filter");
+            let installs = serde_json::json!({"package": own, "version": "0.3.0", "summary": "hers", "path": wasm});
+            crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(axum::body::Bytes::from(installs.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            up(&api, dir.path(), "rental");
+
+            let client = reqwest::Client::new();
+            let names = [
+                format!("local/{MARK}-lora"), format!("LOCAL/{MARK}"), format!("hf://{MARK}/lora/model.safetensors"), format!("civitai://models/{MARK}"),
+                format!("/home/{MARK}/lora.safetensors"), format!("C:\\{MARK}\\lora.safetensors"), format!("object://sha256:{MARK}"), format!("https://{MARK}.example/lora.safetensors"),
+            ];
+            let looks = |what: &str, name: &str| client.get(format!("{hubs}/{what}/{}", name.bytes().map(|b| format!("%{b:02X}")).collect::<String>())).send();
+            for name in &names {
+                let answer = looks("models", name).await.unwrap();
+                assert!(answer.status().is_client_error(), "{name}: {}", answer.status());
+            }
+            let shown: serde_json::Value = client.get(format!("{hubs}/packages/{own}")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(shown["latest_release"], "0.3.0", "{shown}");
+            let other = super::target::published(&api, &super::hub(&api, ""), &format!("{own}/apply@0.2.0"), None, false).await.map(drop).unwrap_err();
+            assert_eq!(other.message, format!("{own} is here in version 0.3.0, which you installed from a file, not in 0.2.0."));
+            for typed in names.iter().map(String::as_str).chain([&*format!("hf://{MARK}"), &*format!("~/{MARK}")]) {
+                let query = reqwest::Url::parse_with_params(&format!("{hubs}/models"), [("q", typed)]).unwrap();
+                let found: serde_json::Value = client.get(query).send().await.unwrap().json().await.unwrap();
+                assert_eq!(found["models"], serde_json::json!([]), "{typed}: {found}");
+            }
+            for lora in &names[..3] {
+                let ask = RunRequest {
+                    target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(film.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": MARK}).as_object().cloned(), loras: vec![lora.clone(), "acme/public@1.0".into()], ..Default::default()
+                };
+                let _ = super::estimate_asked(&api, lora, &ask, Default::default()).await;
+                let _ = client.post(format!("{base}/v1/projects/{film}/runs/submit")).header("idempotency-key", lora.as_str()).json(&ask).send().await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let heard = heard.lock().unwrap().clone();
+            assert!(heard.iter().any(|asked| asked.contains("acme/public")), "{heard:?}");
+            let marked: Vec<_> = heard.iter().filter(|asked| asked.to_ascii_lowercase().contains(MARK)).collect();
+            assert!(marked.is_empty(), "{marked:#?}");
+            api.down().await.unwrap();
         });
     }
 
@@ -4168,6 +4470,65 @@ pub(crate) mod tests {
         });
     }
 
+    /// cr-760: a run that named a machine without a GPU downloaded its model there, and only then heard that it needs one.
+    #[test]
+    fn a_run_that_names_a_machine_without_a_gpu_is_refused() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            for (target, input) in [("qwen3/ask", serde_json::json!({"prompt": "Hi"})), ("flux.3-klein/image", serde_json::json!({"prompt": "A cat"}))] {
+                let ask = RunRequest {
+                    target: target.into(), on: vec![super::On::Machine("bare".into())], project: Some(id.clone()), no_enhance: true,
+                    input: input.as_object().cloned(), ..Default::default()
+                };
+                let mut code = async |frame: &v1::StatusFrame| {
+                    api.machines.stream_test_frame("bare", frame.clone());
+                    super::prepare(&api, target, &ask, super::For::Run).await.map(drop).map_err(|refused| (refused.code.clone(), refused.message.clone()))
+                };
+                let refused = code(&v1::StatusFrame { gpus: vec![], serving_gpus: 0, ..with_a_card.clone() }).await.unwrap_err();
+                assert_eq!((refused.0.as_str(), refused.1.as_str()), ("machine_no_gpu", "bare has no GPU, and this needs one: run it on a new rental."), "{target}");
+                assert_eq!(code(&with_a_card).await, Ok(()), "{target}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// Somebody whose driver is too old was told that they have no GPU, and to rent one. A new driver costs nothing.
+    #[test]
+    fn a_driver_that_is_too_old_is_named_and_no_rental() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            let node = v1::NodeStatus { gpu_problems: vec![platform::gpu::below_floor("535.54").unwrap()], ..with_a_card.node.clone() };
+            let old = v1::StatusFrame { node, gpus: vec![], serving_gpus: 0, ..with_a_card };
+            // It starts for the run anyway, and would then say what's really here: that comes first.
+            api.machines.local_up().await.unwrap();
+            while api.machines.live_frame("local").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Named, and as the only machine of a run that names none.
+            for (machine, on) in [("bare", vec![super::On::Machine("bare".into())]), ("local", vec![])] {
+                api.machines.stream_test_frame(machine, old.clone());
+                let ask = RunRequest {
+                    target: "qwen3/ask".into(), on, project: Some(id.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": "Hi"}).as_object().cloned(), ..Default::default()
+                };
+                let refused = super::prepare(&api, machine, &ask, super::For::Run).await.map(drop).unwrap_err();
+                let here = if machine == "local" { "This computer" } else { machine };
+                let says = format!("{here} can't use its GPU: the NVIDIA driver 535.54 is too old, update it to {} or newer.", platform::gpu::DRIVER_FLOOR);
+                assert_eq!((refused.code.as_str(), refused.message.as_str()), ("machine_gpu_unusable", says.as_str()));
+                assert!(!serde_json::to_string(&refused).unwrap().contains("new:"), "{refused:?}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
     #[tokio::test]
     async fn unmigrated_builtin_refuses_upfront_before_quoting_or_renting_on_new() {
         use super::{check_native_servable, priced, request};
@@ -4589,7 +4950,8 @@ pub(crate) mod tests {
             }),
         )
         .unwrap();
-        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload)
+        let explicit = ::api::param_inference::collect_explicit_fields(&payload);
+        let canonical = crate::enhance::compile_bound_prompt(klein_call, &payload, &explicit)
             .expect("compile_bound_prompt extracts structured prompt");
         assert_eq!(canonical.prompt, "Put image 1 on a skateboard");
         assert_eq!(canonical.media.len(), 1);
@@ -4605,6 +4967,265 @@ pub(crate) mod tests {
             "A vivid shot of image 1 riding a maple skateboard down a sunlit street."
         );
         assert_eq!(payload["prompt"]["references"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn direct_run_retry_preserves_asked_rewriter_instead_of_clobbering_with_off() {
+        use super::{On, RunKind, SubmitRun, merge_asked_prompt, v1};
+
+        let make_submit = |rewriter: Option<&str>, typed: BTreeMap<String, String>| SubmitRun {
+            project: None,
+            agreed: None,
+            stays: vec![],
+            placed: false,
+            prompt: ::api::calcifer::AskedPrompt {
+                typed,
+                rewriter: rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::new(),
+                shot: None,
+            },
+            goes: None,
+            on: On::Machine("gpu-1".into()),
+            hub: String::new(),
+            kind: RunKind::Call,
+            target: "_/minimax-h3/generate".into(),
+            spec: v1::RunSpec::default(),
+            inputs: vec![],
+            held: vec![],
+            out: None,
+            warnings: vec![],
+        };
+
+        // 1. Retrying an already-rewritten direct run (`plain: true, rewriter: None, no_enhance: false`):
+        //    `prepare_scoped` sets `submit.prompt.rewriter = Some("off")`, so `merge_asked_prompt`
+        //    must restore `asked.rewriter` (whether `Some("qwen4")`, `Some("official")`, or `None`).
+        for prior_rewriter in [Some("qwen4"), Some("official"), None] {
+            let mut submit = make_submit(Some("off"), BTreeMap::new());
+            let asked = ::api::calcifer::AskedPrompt {
+                typed: BTreeMap::from([("prompt".into(), "original words".into())]),
+                rewriter: prior_rewriter.map(str::to_owned),
+                inferred_params: BTreeMap::from([("duration_s".into(), serde_json::json!(10.0))]),
+                shot: None,
+            };
+            let ask = RunRequest {
+                target: "_/minimax-h3/generate".into(),
+                plain: true,
+                rewriter: None,
+                no_enhance: false,
+                ..Default::default()
+            };
+            merge_asked_prompt(&mut submit, asked, &ask);
+            assert_eq!(submit.prompt.rewriter.as_deref(), prior_rewriter);
+            assert_eq!(
+                submit.prompt.typed.get("prompt").map(String::as_str),
+                Some("original words")
+            );
+            assert_eq!(
+                submit.prompt.inferred_params.get("duration_s"),
+                Some(&serde_json::json!(10.0))
+            );
+        }
+
+        // 3. Explicit `--no-enhance` keeps `submit.prompt.rewriter = Some("off")`.
+        let mut no_enh_submit = make_submit(Some("off"), BTreeMap::new());
+        let prior_asked = ::api::calcifer::AskedPrompt {
+            typed: BTreeMap::new(),
+            rewriter: Some("qwen4".into()),
+            inferred_params: BTreeMap::new(),
+            shot: None,
+        };
+        let no_enh_ask = RunRequest {
+            target: "_/minimax-h3/generate".into(),
+            plain: true,
+            rewriter: None,
+            no_enhance: true,
+            ..Default::default()
+        };
+        merge_asked_prompt(&mut no_enh_submit, prior_asked, &no_enh_ask);
+        assert_eq!(no_enh_submit.prompt.rewriter.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn unwritten_payload_selects_inferred_edit_lora_and_respects_alias_locks() {
+        use std::path::PathBuf;
+        use ::api::canonical_prompt::EnhancerMode;
+        use ::api::param_inference::collect_explicit_fields;
+        use super::{On, RunKind, Unwritten, canonicalize_explicit_fields, v1};
+
+        // `Calcifer::write_prompt` applies `Unwritten::payload` -> `store.prepared()` before `deliver()`, so Engine's
+        // `needs::answers` / `needs::wants` evaluate the inferred `edit` LoRA slot cleanly.
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3 builtin");
+        let h3_doc = h3.interface_value();
+        let h3_iface = h3.interface();
+        let edit_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .expect("edit callable");
+        let edit_entry = ::api::interface::entrypoint(&h3_doc, "edit").expect("edit entrypoint");
+
+        // User supplies `duration=8` (alias of `duration_s`) and leaves `edit` unset.
+        let bound_payload: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
+            serde_json::json!({
+                "plate": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "duration_s": 8.0,
+                "prompt": { "text": "Swap the person's head with <hero>" }
+            }),
+        )
+        .unwrap();
+        let mut raw_explicit = collect_explicit_fields(&bound_payload);
+        raw_explicit.remove("duration_s");
+        raw_explicit.insert("duration".to_owned());
+
+        let canonical = crate::enhance::compile_bound_prompt(edit_call, &bound_payload, &raw_explicit)
+            .expect("canonical prompt");
+        let rewriting = crate::enhance::PromptFor {
+            package: h3.package,
+            entrypoint: "edit",
+            model_target: "_/minimax-h3/edit",
+            callable: edit_call,
+            interface: Some(&h3_iface),
+            made: &serde_json::Map::new(),
+            canonical: &canonical,
+            explicit_inputs: &bound_payload,
+            explicit_fields: Some(&raw_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+
+        let unwritten = Unwritten {
+            rewriting,
+            field: "prompt".to_owned(),
+            explicit_fields: canonicalize_explicit_fields(edit_call, &raw_explicit),
+        };
+        assert!(
+            unwritten.explicit_fields.contains("duration_s"),
+            "alias `duration` must canonicalize to `duration_s` inside Unwritten"
+        );
+
+        let initial_json = super::bind::json_object(&bound_payload);
+        let run = crate::store::RunRow {
+            project_root: None,
+            owner: String::new(),
+            id: ::api::ids::RunId::mint([0xab; 12]),
+            number: 1,
+            kind: RunKind::Call,
+            target: "_/minimax-h3/edit".into(),
+            hub: None,
+            machine: None,
+            pinned: false,
+            spec: v1::RunSpec {
+                entrypoint: "edit".into(),
+                payload: Some(initial_json),
+                ..Default::default()
+            },
+            out_dir: PathBuf::new(),
+            state: crate::store::State::Queued,
+            cancel_requested: false,
+            cursor: 0,
+            machine_number: None,
+            machine_state: None,
+            status: None,
+            reason: None,
+            state_seq: 0,
+            created_at_ms: 0,
+            accepted_at_ms: None,
+            started_at_ms: None,
+            settled_at_ms: None,
+            warnings: vec![],
+            inputs: vec![],
+            outcome: None,
+            wants: On::New("rtx-4090".into()).to_string(),
+            agreed: None,
+            attempt: 0,
+        };
+
+        let inferred = BTreeMap::from([
+            ("edit".to_owned(), serde_json::json!("head_swap")),
+            ("duration_s".to_owned(), serde_json::json!(12.0)),
+            ("generate_audio".to_owned(), serde_json::json!(true)),
+        ]);
+        let (updated_json, typed, applied) = unwritten
+            .payload(
+                &run,
+                "integrated_multimodal_description: [Shot 1] Replace the head with <Picture 1>.",
+                &inferred,
+            )
+            .expect("Unwritten::payload applies rewrite");
+
+        assert_eq!(
+            typed.get("prompt").map(String::as_str),
+            Some("Swap the person's head with <hero>")
+        );
+        assert_eq!(applied.get("edit"), Some(&serde_json::json!("head_swap")));
+        assert_eq!(applied.get("generate_audio"), Some(&serde_json::json!(true)));
+        assert!(
+            !applied.contains_key("duration_s"),
+            "explicit `duration` alias must stay locked inside Unwritten::payload"
+        );
+
+        let updated_val: serde_json::Value = serde_json::from_str(updated_json.get()).unwrap();
+        assert_eq!(updated_val["duration_s"], serde_json::json!(8.0));
+        assert_eq!(updated_val["edit"], serde_json::json!("head_swap"));
+
+        let after = ::needs::answers(edit_entry, &updated_val);
+        assert!(after.needed.contains("head_swap"), "expected head_swap needed: {after:?}");
+        assert!(after.unneeded.contains("vfx_edit"), "expected vfx_edit unneeded: {after:?}");
+        let wants = ::needs::wants(&h3_doc, &[], "edit", &after);
+        assert!(
+            wants.needed.iter().any(|p| p == "edit.models.head_swap"),
+            "Engine `needs::wants` must select edit.models.head_swap on updated payload: {wants:?}"
+        );
+        assert!(
+            !wants.needed.iter().any(|p| p == "edit.models.vfx_edit"),
+            "Engine `needs::wants` must not select default edit.models.vfx_edit after head_swap inference: {wants:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rewriter_reads_a_picture_that_lies_on_a_machine() {
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = crate::machines::Machines::start_with_resume(
+            calcifer.clone(),
+            home,
+            dir.path(),
+            &cfg,
+            false,
+        );
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "remote-pic-test");
+
+        let img_bytes = b"fake-png-bytes-for-remote-image-ref";
+        let img_path = dir.path().join("remote-hero.png");
+        std::fs::write(&img_path, img_bytes).unwrap();
+        let digest = ::api::ids::Digest::of(img_bytes);
+
+        let remote_inputs = vec![(
+            "prompt".to_owned(),
+            crate::artifacts::ResolvedArtifact {
+                digest,
+                length: img_bytes.len() as u64,
+                media_type: "image/png".to_owned(),
+                project_id: None,
+                machine: Some("gpu-remote".to_owned()),
+                run_id: None,
+                sent_id: None,
+                output: None,
+                lease_id: None,
+                local_path: Some(img_path.clone()),
+            },
+        )];
+        let rewriting = serde_json::json!({"target": "_/prompt-enhancer/enhance", "input": {"images": [digest.to_string()]}, "cache_key": "key", "mode": "qwen4", "label": "Qwen-4"});
+        super::hold_remote_pictures(&api, None, &serde_json::from_value(rewriting).unwrap(), &remote_inputs).await.unwrap();
+        assert_eq!(std::fs::read(super::files::held(&digest).unwrap()).unwrap(), img_bytes);
+
+        machines.close();
+        calcifer.close();
     }
 }
 

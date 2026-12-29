@@ -1008,6 +1008,50 @@ fn a_summary_that_a_lock_ended_is_asked_for_again() {
     });
 }
 
+/// A lock cancels a project's runs before anything else that goes on there. A question that waits for its summary's run ends right then. It's kept in
+/// line for its person, and not taken for one whose words were lost (cl-1894).
+#[test]
+fn a_question_whose_summary_a_lock_ended_first_is_kept() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = Arc::new(open_test_vault(&api, root.path(), "chats", "a passphrase"));
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let mut chat = Chat::with(root, api, project, SMALL, 8_192).await;
+        chat.talks(4).await;
+        chat.model.sums(Sums::Later);
+        let last = chat.newest("chat");
+        let question = format!("RECALL {}", "word ".repeat(2_900).trim_end());
+        chat.sends("chat", &question, Some(last), 1).await;
+        chat.till("its summary's run", |chat| chat.keyed_now("compact-") == 1).await;
+
+        let unstopped = chat.api.calcifer.unstopped.lock().await;
+        let (api, locked) = (chat.api.clone(), vault.clone());
+        let lock = tokio::task::spawn_blocking(move || super::vault::locking_tests::locks(&api, &locked));
+        let ends = async {
+            while !chat.project.walker.lock().unwrap().graph.open_jobs().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        tokio::time::timeout(Duration::from_secs(20), ends).await.expect("the question waits on");
+        drop(unstopped);
+        lock.await.unwrap();
+        super::vault::locking_tests::opened_again(&chat.api, &vault);
+        chat.answering.abort();
+        let id = chat.project.id.clone();
+        drop(chat.api.projects.store(&chat.api, &id).await.unwrap());
+        chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
+        chat.model.sums(Sums::Well);
+        chat.answering = answering(chat.api.clone(), id, chat.model.clone());
+        chat.till("rest", |chat| chat.idle()).await;
+        let kept: Vec<_> = chat.project.folder.walk_now().unwrap().walk.messages.into_iter().map(|message| (message.text, message.goes)).collect();
+        assert_eq!((chat.row("chat").await.failure, chat.newest("chat"), kept), (None, last, vec![(question, Goes::Held)]));
+        chat.down().await;
+    });
+}
+
 /// `chat`'s project at its address for apps.
 async fn app(chat: &Chat) -> String {
     let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

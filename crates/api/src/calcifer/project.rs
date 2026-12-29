@@ -222,6 +222,9 @@ pub struct Queued {
     /// None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_machine: Option<NoMachine>,
+    /// It waits for a person's word before it downloads anything to their computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Asks>,
     /// It waits for rewrites: its own prompt's, or those of others it goes with.
     #[serde(default)]
     pub rewriting: bool,
@@ -268,9 +271,57 @@ pub struct NoRoom {
     /// (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
+    /// It's what the models may take that has no room for it, not the disk: the budget that would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
     /// The machine that was rented for it and never came up, until it's sent again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed: Option<MissedRental>,
+}
+
+/// A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
+/// may take of it; after that only where they allowed less than Cozy needs to run well. A rental never waits for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Asks {
+    /// `Cozy keeps its models on this computer, up to 100 GB.` Or `This downloads 19 GB first (FLUX.3 Klein).`
+    pub line: String,
+    /// What is free, what the models take, and what this render downloads.
+    pub detail: String,
+    /// What it downloads: `19 GB`.
+    pub size: String,
+    #[serde(skip)]
+    pub bytes: u64,
+    /// The budget to agree to, or to change. None: there's one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
+    /// `NoRoom::missed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<MissedRental>,
+}
+
+/// What Cozy's models may take in all on a person's own computer (`machine.models_budget`), as it's offered to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Budget {
+    pub offered_bytes: u64,
+    /// The disk allows no more.
+    pub most_bytes: u64,
+    /// With less than this Cozy asks before each download.
+    pub enough_bytes: u64,
+}
+
+/// What a run or render that nobody can be asked about ends with, where it would download something large before there's a budget.
+pub const NO_BUDGET: &str = "models_budget_unset";
+
+/// `POST /v1/projects/{id}/assets/{name}/downloads`: its renders that wait (`Asks`, `NoRoom::budget`) may download what they need.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct Downloads {
+    /// Cozy's models may take this much of the computer from now on. None: as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
 }
 
 /// A rental that ended before it ever came up, though nobody ended it (cl-1799).
@@ -1143,6 +1194,59 @@ pub enum Standing {
     Missing,
 }
 
+/// What a render of a video's timeline makes, and pays for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct WillMake {
+    /// Of the whole video.
+    pub video: ToMake,
+    /// Of one shot alone, by its id.
+    pub shots: BTreeMap<String, ToMake>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ToMake {
+    /// The shots it makes, by id, in the order they're made. None: the films are there.
+    pub shots: Vec<String>,
+    /// Why it can't be asked now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ShotFilm {
+    pub id: String,
+    /// The shot's id in the plan.
+    pub shot: String,
+    /// 1, 2, 3 of its box's films.
+    pub number: u32,
+    /// Its shot plays it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plays: bool,
+    /// It was made for what its shot says now. The shot is made again by a render if the film it plays wasn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suits: bool,
+    /// Where in the file its shot begins, and how many of its frames are the shot's.
+    #[serde(default)]
+    pub offset: u32,
+    pub holds: u32,
+    /// The length its shot had as it was made: a longer one needs another film.
+    pub frames: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<MainFile>,
+}
+
 /// An asset: a stable name holding a set of files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1174,6 +1278,12 @@ pub struct Asset {
     /// Each one's hash prefix, what a box's `approved` names it by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixes: Vec<VersionPrefix>,
+    /// The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub films: Vec<ShotFilm>,
+    /// What a render of it makes. Only of a video whose timeline is made shot by shot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub will_make: Option<WillMake>,
     /// The version that is its state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
@@ -1653,7 +1763,14 @@ pub struct Runs {
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    /// One shot of the box's timeline alone, and before it only those whose picture it needs and that have no film. The video is put together again
+    /// if nothing of it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_shot: Option<String>,
+    /// The shots its asker was told it makes (`WillMake`). If it would make another one, it's refused and nothing is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_makes: Option<Vec<String>>,
+    /// Legacy v1 alias for `video_shot`: render one saved span by stable ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
     /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
@@ -1675,9 +1792,19 @@ pub struct Runs {
     /// This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
+    /// Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downloads: bool,
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+}
+
+impl Runs {
+    /// Target shot ID for single-shot timeline regeneration (`video_shot`, falling back to legacy `video_span`).
+    pub fn target_video_shot(&self) -> Option<&str> {
+        self.video_shot.as_deref().or(self.video_span.as_deref())
+    }
 }
 
 fn one() -> u32 {
@@ -1936,15 +2063,8 @@ pub struct Leftover {
     pub run: String,
 }
 
-/// `POST /v1/projects/{id}/leftovers/delete`: these of them, by their sha256, for good. Answered with the `Leftovers` that went.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct DeleteLeftovers {
-    pub files: Vec<String>,
-}
-
 /// `POST /v1/projects/{id}/reclaim`: lists what it would delete: orphans' versions, and any file nothing else names. With
-/// `yes` it deletes them. Never automatic.
+/// `yes` it's refused for now, as one of them may be a take that its box lost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reclaim {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2233,6 +2353,51 @@ pub struct Undone {
     pub except: Vec<String>,
 }
 
+/// `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Deleted {
+    pub items: Vec<DeletedItem>,
+    /// Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
+}
+
+/// A deleted box, or with `take` one take of a box that's there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DeletedItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noun: Option<String>,
+    pub at_ms: i64,
+    /// When its files go for good; none for a take, which stays until the project's space is freed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_ms: Option<i64>,
+    /// What it shows, by hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// How many takes come back with it.
+    pub takes: u32,
+    /// The start of a box's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+/// `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Restored {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
+}
+
 /// `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -2303,6 +2468,9 @@ pub struct VaultStatus {
     /// next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
+    /// The joined computers that have runs of it, if it isn't encrypted: deleting the project leaves those there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<String>,
 }
 
 /// The default local project unlock window; explicit zero still disables idle expiry.
@@ -2519,4 +2687,107 @@ pub struct VaultCloneResult {
     pub deltas_applied: u64,
     pub blobs_downloaded: u64,
     pub bytes_downloaded: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct TimelineSyncCursor {
+    #[serde(default)]
+    pub last_seen_op_id: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_seen_undone_uids: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_timeline: Option<Value>,
+    #[serde(default)]
+    pub last_seen_etag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorTurnView {
+    pub turn_id: String,
+    pub ord: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<String>,
+    pub at_ms: i64,
+    #[serde(default)]
+    pub user_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
+    #[serde(default)]
+    pub answer_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Called>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended: String,
+    #[serde(default)]
+    pub timeline_committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_tag: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorThread {
+    pub box_id: String,
+    pub box_name: String,
+    #[serde(default)]
+    pub turns: Vec<DirectorTurnView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_cursor: Option<TimelineSyncCursor>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    #[serde(default)]
+    pub timeline_etag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorSend {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed: Option<crate::calcifer::Agreed>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorSendReply {
+    pub box_id: String,
+    pub box_name: String,
+    pub turn: DirectorTurnView,
+    #[serde(default)]
+    pub turns_added: Vec<DirectorTurnView>,
+    #[serde(default)]
+    pub timeline_committed: bool,
+    #[serde(default)]
+    pub retry_exhausted: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub timeline_etag: String,
+    pub sync_cursor: TimelineSyncCursor,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorCleared {
+    pub box_id: String,
+    pub cleared: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorStopped {
+    pub box_id: String,
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }

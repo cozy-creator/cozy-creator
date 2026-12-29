@@ -1829,7 +1829,7 @@ mod tests {
         assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
         // A mixture of experts isn't the model without.
         let refused = import("moe", None, Some(&loads("cozy.qwen3_5.lm/1"))).unwrap_err();
-        assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
+        assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here. A newer Cozy may run it (`cozy update`)."));
         assert!(!warned.load(at));
         let stopped = import("toy", Some("alice/chat/1"), None);
         assert!(warned.load(at), "{stopped:?}");

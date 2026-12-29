@@ -1885,7 +1885,7 @@ fn status(root: &FsPath) -> VaultStatus {
     };
     let elsewhere = view.as_ref().and_then(|_| ELSEWHERE.lock().expect("elsewhere").get(root).cloned()).unwrap_or_default();
     let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).chain(elsewhere).collect();
-    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: if holding == OWN { VIEW } else { holding }.into(), held_by, kept }
+    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: if holding == OWN { VIEW } else { holding }.into(), held_by, kept, joined: vec![] }
 }
 
 fn milliseconds(seconds: u64) -> i64 { i64::try_from(seconds).unwrap_or(i64::MAX).saturating_mul(1000) }
@@ -2161,9 +2161,12 @@ fn end_left_open(root: &FsPath) -> Result<(), Error> {
     let left = left_open(root);
     for view in &left {
         end_left(view).map_err(|why| match why {
-            project_mount::Error::Busy(_) => match own_work(view) {
-                Some(own) => Error::new(Kind::Conflict, "project_busy", format!("{own}.")).remedy("It ends that by itself. Lock the project again in a moment."),
-                None => Error::new(Kind::Conflict, "project_busy", format!("{} still has a file of the project open", using(view))).remedy("Close it, then lock the project again."),
+            project_mount::Error::Busy(_) => {
+                let open = open_in(view);
+                match own_work(&open, view) {
+                    Some(own) => Error::new(Kind::Conflict, "project_busy", format!("{own}.")).remedy("It ends that by itself. Lock the project again in a moment."),
+                    None => Error::new(Kind::Conflict, "project_busy", format!("{} still has a file of the project open", held_by(&open, view))).remedy("Close it, then lock the project again."),
+                }
             }.next("cozy vault lock"),
             other => provider(other),
         })?;
@@ -3006,6 +3009,21 @@ fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resul
     close_marked(api, root, transition)
 }
 
+/// Its view unmounted. One that's in use while no program has a file open in it any more was let go of since (cl-1888): tried again as long as that's so,
+/// at most `until`. In use still, who had it open is said with it: seen in one look, as in a second one it may be let go of.
+fn unmounted(session: &mut Session, until: Instant) -> Result<(), (project_mount::Error, Vec<InUse>)> {
+    loop {
+        match session.mount.try_unmount() {
+            Err(project_mount::Error::Busy(view)) => {
+                let open = open_in(&view);
+                if !cfg!(target_os = "linux") || Instant::now() >= until || !open.is_empty() { return Err((project_mount::Error::Busy(view), open)); }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ended => return ended.map_err(|why| (why, vec![])),
+        }
+    }
+}
+
 /// Another program with a file open in the project's view keeps it from locking, however the view would end: what that hasn't saved is never
 /// lost for a lock. Whether this computer's machine is `silent` too is said with it.
 fn free_of_others(api: &Api, root: &FsPath, silent: bool) -> Result<(), Error> {
@@ -3067,12 +3085,12 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         // Pages ask again what it waits for.
         crate::events::project_vault(session.keybag.project_id(), "locking");
         match &sealed {
-            crate::private_io::Sealed::Closed => session.mount.try_unmount().map_err(|why| match why {
+            crate::private_io::Sealed::Closed => unmounted(&mut session, transition.until).map_err(|(why, open)| match why {
                 // Another program's open file can't be waited for: said once, with who holds it.
                 project_mount::Error::Busy(view) => {
-                    let by = using(&view);
+                    let by = held_by(&open, &view);
                     once(root, "mount busy", "busy", || format!("a project's view can't be unmounted while {by} has a file open in it"));
-                    if let Some(own) = own_work(&view) {
+                    if let Some(own) = own_work(&open, &view) {
                         holds_by(root, OWN, own.clone());
                         return Error::new(Kind::Conflict, "project_busy", format!("{own}.")).remedy("It ends that by itself. Try again in a moment.");
                     }
@@ -3142,12 +3160,17 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
 }
 
 /// The programs with a file open in `view` (or working in it), by name and pid: what a mount still in use is said held by. When none
-/// is found, "another program".
-fn using(view: &FsPath) -> String {
-    let held: BTreeSet<String> = open_in(view).into_iter().map(|(pid, name, open)| {
+/// is found, that it can't be seen (elsewhere than on Linux: "another program").
+fn using(view: &FsPath) -> String { held_by(&open_in(view), view) }
+
+/// The same of those that `open` saw.
+fn held_by(open: &[InUse], view: &FsPath) -> String {
+    // Beside another program Cozy itself isn't named: nobody need close it.
+    let others = open.iter().any(|(pid, ..)| !is_cozy(*pid));
+    let held: BTreeSet<String> = open.iter().filter(|(pid, ..)| !others || !is_cozy(*pid)).map(|(pid, name, open)| {
         // Cozy's own: what of the project it has open, by kind only (Calcifer's own files, else "a project file"). Another program's
         // files are never named: this is said outside the project.
-        let what = if pid == std::process::id() {
+        let what = if *pid == std::process::id() {
             let kinds: BTreeSet<&str> = open.iter().map(|to| match to.strip_prefix(view).ok().map(|rest| rest.components().next().and_then(|part| part.as_os_str().to_str())) {
                 Some(Some(own @ (".vault-calcifer" | ".vault-uploads" | ".vault-journal" | ".vault-inputs" | ".vault-machine" | ".thumbs" | "files" | "project.db" | "project.db-wal" | "project.db-shm" | api::machine::LOCAL_PRIVATE_MARKER))) => own,
                 _ => "a project file",
@@ -3156,15 +3179,16 @@ fn using(view: &FsPath) -> String {
         } else { String::new() };
         format!("{name} ({pid}){what}")
     }).collect();
-    if held.is_empty() { "another program".into() } else { held.into_iter().collect::<Vec<_>>().join(", ") }
+    if held.is_empty() { if cfg!(target_os = "linux") { "a program that Cozy can't see" } else { "another program" }.into() } else { held.into_iter().collect::<Vec<_>>().join(", ") }
 }
 
 /// That only Cozy itself has files open in `view`, and which: it's never the program to close. None: another program has one open, or none is
 /// known to (elsewhere than on Linux).
-fn own_work(view: &FsPath) -> Option<String> {
-    let open = open_in(view);
+fn own_work(open: &[InUse], view: &FsPath) -> Option<String> {
     // What Cozy only started, a person may close.
-    if open.is_empty() || open.iter().any(|(pid, ..)| !is_cozy(*pid)) { return None; }
+    // One that has ended since holds nothing.
+    let there = |pid: u32| fs::exists(format!("/proc/{pid}")).unwrap_or(true);
+    if open.is_empty() || open.iter().any(|(pid, ..)| !is_cozy(*pid) && there(*pid)) { return None; }
     let what = |to: &PathBuf| match to.strip_prefix(view).ok()?.components().next()?.as_os_str().to_str()? {
         ".vault-uploads" => Some("a file that's being uploaded"),
         ".vault-inputs" => Some("a file that a run reads"),
@@ -3192,8 +3216,11 @@ fn others_using(view: &FsPath) -> Vec<String> {
     open.into_iter().filter(|(pid, ..)| !own.contains(pid) && !is_cozy(*pid)).map(|(pid, name, _)| format!("{name} ({pid})")).collect()
 }
 
-/// The processes with a file open in `view`, or working in it, as Linux's `/proc` says (elsewhere none): each one's pid, name and files.
-fn open_in(view: &FsPath) -> Vec<(u32, String, Vec<PathBuf>)> {
+/// A process with files open in a view, or working in it: its pid, its name and those files.
+type InUse = (u32, String, Vec<PathBuf>);
+
+/// The processes with a file open in `view`, or working in it, as Linux's `/proc` says (elsewhere none).
+fn open_in(view: &FsPath) -> Vec<InUse> {
     // A file inside the view, not the view itself: a mount holds a handle on the directory beneath its own mount point (project-mount's
     // `ViewGuard`, the underlay), which `/proc` names by the view's path and which keeps nothing of the view busy. Who works in it does.
     let within = |to: &FsPath| to.starts_with(view) && to != view;
@@ -3695,7 +3722,17 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path(named): Path<String>)
         Err(error) if error.code == "project_locked" => None,
         Err(error) => return Err(Refusal(error)),
     };
-    Ok(private(axum::Json(status(&root)).into_response()))
+    let mut status = status(&root);
+    if status.state == "plain" { status.joined = joined(&api, &named).await.unwrap_or_default(); }
+    Ok(private(axum::Json(status).into_response()))
+}
+
+/// `VaultStatus::joined`, of an ordinary project.
+async fn joined(api: &Arc<Api>, named: &str) -> Option<Vec<String>> {
+    let id = super::known(api, named).ok()?.id;
+    let store = api.projects.store(api, &id).await.ok()?;
+    let computers = crate::elsewhere::computers(&store, |name| api.calcifer.machine_now(name).ok().flatten());
+    computers.inspect_err(|_| tracing::warn!("a project's runs on joined computers can't be told")).ok().map(|names| names.into_iter().collect())
 }
 
 pub(super) async fn write(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
@@ -4333,6 +4370,8 @@ fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
     }
     // First, so each says that it was the lock.
     let mut ended = BTreeSet::from_iter(runs()?);
+    #[cfg(test)]
+    while api.calcifer.unstopped.try_lock().is_err() { std::thread::sleep(Duration::from_millis(5)); }
     let all = [super::format::ALL.to_owned()];
     let why = if locks { super::BY_LOCK } else { "the project was moved to the trash" };
     for project in open() {

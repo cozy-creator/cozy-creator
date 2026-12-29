@@ -45,6 +45,8 @@ pub(crate) struct Hubs {
     listing_now: std::sync::atomic::AtomicBool,
     /// This computer's account at each Hub and where machines read it, for runs' access.
     pub(crate) facts: Mutex<HashMap<config::Origin, crate::access::Facts>>,
+    /// What the Hubs last said of each model.
+    pub(crate) model_tags: crate::hub::ModelTags,
 }
 
 /// A boot its Hub keeps no history for: about this long from its attempt's start to serving (cl-915).
@@ -86,6 +88,7 @@ impl Hubs {
             listings: Mutex::default(),
             listing_now: std::sync::atomic::AtomicBool::new(false),
             facts: Mutex::default(),
+            model_tags: crate::hub::ModelTags::load(&home.cache_dir()),
         }
     }
 
@@ -154,12 +157,18 @@ impl Hubs {
     /// A client for what the Hub tells anyone: its catalog, its stock, its software target.
     pub(crate) fn anonymous(&self, origin: &str) -> Result<Client, Error> {
         config::Origin::parse(origin)?;
-        Ok(Client::connect(origin, self.http.clone(), ::api::hub::Credential::Anonymous))
+        Ok(Client::connect(origin, self.http.clone(), ::api::hub::Credential::Anonymous).at_once(true))
     }
 
     /// A client speaking as this computer's device key at the Hub.
     pub(crate) fn client(&self, origin: &str) -> Result<Client, Error> {
-        Client::signed_in(&config::Origin::parse(origin)?, &self.home, self.http.clone(), || login(origin))
+        Ok(Client::signed_in(&config::Origin::parse(origin)?, &self.home, self.http.clone(), || login(origin))?.at_once(true))
+    }
+
+    /// `client` for what ends a rental, which bills until its Hub hears of it: each call is tried, even if no connection came about a
+    /// moment ago.
+    pub(crate) fn insisting(&self, origin: &str) -> Result<Client, Error> {
+        Ok(self.client(origin)?.at_once(false))
     }
 
     /// Remembers what a Hub said of one rental.
@@ -913,7 +922,7 @@ impl Machines {
         let mut pause = Duration::ZERO;
         let mut ended_pod = false;
         loop {
-            let listed = match self.hubs.client(&ask.hub) {
+            let listed = match self.hubs.insisting(&ask.hub) {
                 Ok(client) => client.list_rentals("live").await.map_err(|e| hub_refusal(&ask.hub, e)),
                 Err(e) => Err(e),
             };
@@ -1813,7 +1822,7 @@ impl Machines {
         let (mut released, mut noted) = (None::<tokio::time::Instant>, false);
         loop {
             pause = (pause * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
-            let client = match self.hubs.client(&ask.hub) {
+            let client = match self.hubs.insisting(&ask.hub) {
                 Ok(client) => client,
                 Err(e) => return settle(Err(said(&e))),
             };

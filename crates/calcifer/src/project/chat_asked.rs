@@ -17,7 +17,7 @@ use super::{
     folder::{self, Folder, Lock, Owed, Target, Version},
     format::{Doc, TEXT},
 };
-use crate::compaction;
+use crate::{compaction, compute_machine::BoxFuture};
 
 /// The most it's shown of the conversation, in bytes, the newest first, and of one message: how it begins and ends.
 const SHOWN: usize = 16 << 10;
@@ -177,17 +177,101 @@ fn names(text: &str, name: &str) -> bool {
     text.match_indices(&name).any(|(at, _)| !text[..at].ends_with(char::is_alphanumeric) && !text[at + name.len()..].starts_with(char::is_alphanumeric))
 }
 
-/// `model` asked for the numbers of what of `takes` the person asks for.
-fn input(model: &Model, said: &[String], takes: &[String]) -> Result<Map<String, Value>, Error> {
-    let accepts = &model.package.maker()?.ok_or_else(gone)?.accepts;
-    let form = if accepts.contains("schema") { "" } else { "\n\nAnswer with JSON alone, like {\"why\": \"They ask for the first.\", \"asked\": [1]}." };
-    let mut asked = compaction::beside(&model.input, Some(&model.prompt), vec![], &(question(said, takes) + form), false);
+/// Whether `own` (user text with `[pasted]` replacing pasted ranges) holds any typed words.
+pub(super) fn has_typed_words(own: &str) -> bool {
+    !own.replace(chat::PASTED, "").trim().is_empty()
+}
+
+/// Build the verification request payload reusing `compaction::beside`, `question`, and the
+/// structured `{ why, asked }` response schema.
+pub(super) fn build_check_input(
+    base_input: &Map<String, Value>,
+    prompt: Option<&str>,
+    accepts_schema: bool,
+    said: &[String],
+    takes: &[String],
+) -> Map<String, Value> {
+    let form = if accepts_schema { "" } else { "\n\nAnswer with JSON alone, like {\"why\": \"They ask for the first.\", \"asked\": [1]}." };
+    let mut asked = compaction::beside(base_input, prompt, vec![], &(question(said, takes) + form), false);
     let numbers = json!({"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": takes.len()}, "maxItems": takes.len()});
     // It says why first: without that it left out more of what was asked for.
     let schema = json!({"type": "object", "properties": {"why": {"type": "string", "maxLength": 160}, "asked": numbers}, "required": ["why", "asked"], "additionalProperties": false});
-    for (field, value) in [("schema", schema), ("temperature", json!(0)), ("max_tokens", json!(256 + 8 * takes.len()))] {
-        if accepts.contains(field) {
-            asked.insert(field.into(), value);
+    if accepts_schema {
+        asked.insert("schema".into(), schema);
+    }
+    asked.insert("temperature".into(), json!(0));
+    asked.insert("max_tokens".into(), json!(256 + 8 * takes.len()));
+    asked
+}
+
+/// Format a node-scoped conversation's typed user turns and Cozy action summaries for `question`,
+/// matching `shown`'s byte cap (`SHOWN`) and per-message truncation (`ends`).
+pub(super) fn conversation_said(turns: &[(Option<String>, Vec<String>)]) -> Vec<String> {
+    let mut said = Vec::new();
+    let mut did = Vec::new();
+    let mut n = 0usize;
+    let then = |did: &mut Vec<String>| -> Option<String> {
+        let all = std::mem::take(did);
+        (!all.is_empty()).then(|| format!("(Then the chat did this: {}.)", all.join("; ")))
+    };
+    for (own_words, actions) in turns {
+        if let Some(words) = own_words {
+            said.extend(then(&mut did));
+            n += 1;
+            said.push(format!("{n}: {}", ends(words)));
+        }
+        did.extend(actions.iter().cloned());
+    }
+    said.extend(then(&mut did));
+    let mut size = 0;
+    let fits = said.iter().rev().take_while(|line| { size += line.len() + 1; size <= SHOWN }).count();
+    said.split_off(said.len() - fits)
+}
+
+/// Check whether the person's own typed words in a node-scoped thread ask for each item in `takes`.
+/// Returns `Asked::No` without invoking `run` when there are no typed words in the current message
+/// or across the conversation.
+pub(super) async fn check_takes<'a>(
+    base_input: &Map<String, Value>,
+    turns: &[(Option<String>, Vec<String>)],
+    current_own: &str,
+    takes: &[&Takes],
+    run: &'a (dyn Fn(Map<String, Value>) -> BoxFuture<'a, Result<Value, Error>> + Send + Sync),
+) -> Result<Vec<Asked>, Error> {
+    if takes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !has_typed_words(current_own) {
+        return Ok(vec![Asked::No; takes.len()]);
+    }
+    let all_own: String = turns
+        .iter()
+        .filter_map(|(own, _)| own.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !has_typed_words(&all_own) {
+        return Ok(vec![Asked::No; takes.len()]);
+    }
+    let said = conversation_said(turns);
+    let takes_lines: Vec<String> = takes
+        .iter()
+        .map(|takes| format!("{} {} ({})", takes.does, takes.name, takes.kind))
+        .collect();
+    let check_input = build_check_input(base_input, None, true, &said, &takes_lines);
+    let result = match run(check_input).await {
+        Ok(result) => result,
+        Err(_) => return Ok(vec![Asked::Unsaid; takes.len()]),
+    };
+    Ok(numbers(&result, takes.len()))
+}
+
+/// `model` asked for the numbers of what of `takes` the person asks for.
+fn input(model: &Model, said: &[String], takes: &[String]) -> Result<Map<String, Value>, Error> {
+    let accepts = &model.package.maker()?.ok_or_else(gone)?.accepts;
+    let mut asked = build_check_input(&model.input, Some(&model.prompt), accepts.contains("schema"), said, takes);
+    for field in ["temperature", "max_tokens"] {
+        if !accepts.contains(field) {
+            asked.remove(field);
         }
     }
     Ok(asked)
@@ -218,8 +302,7 @@ impl Walk {
         let boxes: Vec<String> = doc.assets.iter().map(|asset| asset.name.clone()).collect();
         let line = chat::line(held, last).0;
         let own: String = line.iter().filter_map(|(version, _)| chat::own_words(version)).collect::<Vec<_>>().join("\n");
-        // With nothing but pastes they asked for nothing themselves, whatever a model would make of that (cl-1816).
-        if own.replace(chat::PASTED, "").trim().is_empty() {
+        if !has_typed_words(&own) {
             return Ok(vec![Asked::No; takes.len()]);
         }
         let called = Names::new(&own, &line, history::named_by_chats(self.folder()), &boxes);
@@ -228,7 +311,7 @@ impl Walk {
         let takes: Vec<String> = takes.iter().map(|takes| format!("{} {} ({})", takes.does, called.of(&takes.name), takes.kind)).collect();
         // The machine that answered kept what it read before the conversation, if it's still there.
         let made = last.run.and_then(|run| self.host.numbered(run)?.machine).map(|machine| On::Machine(machine.to_string()));
-        let on = if target.on.is_empty() { self.wider(&Target { any: true, ..target.clone() }) } else { target.on.clone() };
+        let on = if target.on.is_empty() { self.wider(&Target { any: true, ..target.clone() })? } else { target.on.clone() };
         let on = made.filter(|made| on.contains(made)).map_or(on, |made| vec![made]);
         let target = Target { on, any: false, hub: target.hub.clone() };
         let (stand, stands) = (doc.stand(&lock), |owed: &Owed| owed.works.contains_key(answer));
