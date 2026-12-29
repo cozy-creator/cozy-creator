@@ -6,7 +6,7 @@ use api::{calcifer::goes::{FINDER, FOUND, Still}, error::Error, machine::Priorit
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{Shot, ShotRef, Timeline};
 
-use super::{CANCELED, Kind, STOPPING, Target, Walk, cannot, folder, format, vault};
+use super::{CANCELED, GONE, Kind, STOPPING, Target, UNMADE, UNSENT, Walk, cannot, folder, format, vault};
 use crate::vlm;
 
 /// The least of a film that's searched, in seconds: one frame may be blurred or show them from behind.
@@ -109,11 +109,21 @@ impl Walk {
             if *api.stop_signal().borrow() || vault::closes(&self.project).await {
                 return Err(Error::internal(STOPPING, "The project is closing. This goes on once it's open again."));
             }
-            // A search that failed says nothing of who is in the film: the shot isn't made, and paid, without them. The next render looks again.
-            let run = answered.map_err(|why| {
-                let said = format!("{name}: Cozy couldn't look for {names} in another shot: {}", why.message);
-                why.with_message(said)
-            })?;
+            let run = match answered {
+                Ok(run) => run,
+                // No machine took it: the video is still owed and has its turn again, as after a shot that wasn't sent.
+                Err(why) if (why.code == UNSENT && why.metadata.is_some()) || ([UNSENT].iter().chain(&GONE).any(|code| why.code == *code) && self.place_again(job)) => {
+                    if let Some(missed) = why.metadata.clone().and_then(|missed| serde_json::from_value(missed).ok()) {
+                        self.project.walker.lock().expect("walker lock").missed.insert(job.to_owned(), missed);
+                    }
+                    return Err(Error::new(Kind::Unavailable, UNMADE, "Nobody could be looked for."));
+                }
+                // One that failed says nothing of who is in the film: the shot isn't made, and paid, without them. The next render looks again.
+                Err(why) => {
+                    let said = format!("{name}: Cozy couldn't look for {names} in another shot: {}", why.message);
+                    return Err(why.with_message(said));
+                }
+            };
             let access = vault::admit_work(&self.project).await?;
             tokio::task::block_in_place(|| {
                 let _read = access.here();

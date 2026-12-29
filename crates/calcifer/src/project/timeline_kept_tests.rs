@@ -763,6 +763,9 @@ fn whom_a_shot_takes_over_is_cut_out_of_the_other_shots_film() {
         film.lands(1).await;
         assert_eq!((film.runs().await, film.warnings()), (3, Vec::<String>::new()));
         assert!(!film.project.folder.lock().unwrap().files.contains_key(&picture), "the picture stays among the project's files");
+        let doc = super::Doc::load(&film.project.folder).unwrap();
+        let missing = doc.missing_names(doc.find("Movie").unwrap(), &[], &film.project.folder.lock().unwrap());
+        assert!(missing.is_empty(), "whom it takes over counts as a box that isn't there: {missing:?}");
 
         film.changes(|plan| plan["shots"][1]["prompt"] = json!("<Mara> walks back onto the quay, in the rain.")).await;
         film.renders().await;
@@ -867,6 +870,34 @@ fn a_failed_search_makes_no_shot_and_a_picture_goes_with_its_film() {
         let clips = std::fs::read_dir(film.project.folder.dir.join(crate::private_io::OWN).join("clips")).unwrap().flatten();
         let pieces: Vec<_> = clips.filter(|file| crate::runs::clip::is_of(&file.file_name().to_string_lossy(), &of)).map(|file| super::folder::hash(&file.path()).unwrap()).collect();
         assert_eq!(pieces, [super::folder::hash(&still).unwrap()]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The rental that a search was to go to never comes: nothing was made without her, and the video is still owed.
+#[test]
+fn a_search_no_machine_took_leaves_its_video_owed() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(with_mara).await;
+        film.renders().await;
+        film.accepted(1).await;
+        // From here on what's sent there waits.
+        let state = rusqlite::Connection::open(film.api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+        assert_eq!(state.execute("UPDATE machines SET state = 'booting', served = 0 WHERE name = 'rental'", []).unwrap(), 1);
+        film.makes(1).await;
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        let sent = async { while store.run_by_number(2).unwrap().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the search is sent");
+        film.api.calcifer.machine_ended("rental", "no rtx-a4000 x1 is on sale from any provider").unwrap();
+        let ends = async { while store.run_by_number(2).unwrap().unwrap().state != crate::store::State::Settled { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), ends).await.expect("the search is over");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let walk = film.project.folder.walk_now().unwrap();
+        assert_eq!(walk.walk.asks.iter().map(|ask| ask.takes.len()).collect::<Vec<_>>(), [1], "the video is owed: {:?}", film.project.jobs.board().ended);
+        assert!(film.project.folder.lock().unwrap().asset("Movie").is_none_or(|held| held.failed.is_none()) && film.takes() == [1, 0]);
         film.api.down().await.unwrap();
     });
 }

@@ -1058,7 +1058,13 @@ impl Doc {
         if let Some(shots) = timeline.get("shots").and_then(Value::as_array) {
             for (si, shot) in shots.iter().enumerate() {
                 if let Some(prompt) = shot.get("prompt").and_then(Value::as_str) {
+                    let its = out.len();
                     push_text(&mut out, prompt, format!("{VIDEO_TIMELINE}.shots[{si}].prompt"), true);
+                    // Whom it takes over from another shot is no box.
+                    let refs = shot.get("refs").and_then(Value::as_array).into_iter().flatten();
+                    let whom: BTreeSet<String> = refs.filter(|one| one.get("subject").is_some_and(Value::is_string)).filter_map(|one| one.get("label")?.as_str()).map(name_key).collect();
+                    let read: Vec<_> = out.drain(its..).filter(|(raw, _)| !whom.contains(&name_key(raw))).collect();
+                    out.extend(read);
                 }
                 if let Some(refs) = shot.get("refs").and_then(Value::as_array) {
                     for (ri, r) in refs.iter().enumerate() {
