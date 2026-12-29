@@ -19,7 +19,9 @@ def until(what, said, limit=30):
         except Exception as e: got = str(e)[:200]
         p.wait_for_timeout(300)
     return check(said, got is True or (got and not isinstance(got, str)), got)
-p.set_input_files("input.picker", str(at)); until(lambda: "harbour" in nodes(), "the clip is in the project", 90)
+p.wait_for_timeout(4000); p.set_input_files("input.picker", [str(at)]); p.wait_for_timeout(6000)
+if "harbour" not in nodes(): say("not yet:", p.locator(".note").all_inner_texts(), s.errors, s.bad, list(nodes())); s.shot("gone-0-no-clip"); p.set_input_files("input.picker", []); p.set_input_files("input.picker", [str(at)])
+until(lambda: "harbour" in nodes(), "the clip is in the project", 90); p.wait_for_timeout(2500)
 file = (node("harbour").get("takes") or [{}])[0].get("file", ""); sha = "sha256:" + Path(file).stem; say("clip:", file)
 plan = {"version": 2, "fps": {"num": 24, "den": 1}, "frames": 120, "edit_sources": [{"id": "e1", "sha256": sha, "at": 0, "in": 0, "out": 120}], "shots": [{"id": "s1", "label": "Quay", "frames": 120, "prompt": "His face is a mask.", "edit_mode": "head_swap"}], "clips": [{"id": "c1", "shot_id": "s1", "track": "V1", "at": 0, "in": 0, "out": 120}]}
 for name, box in (("plain", {"kind": "video", "rewriter": "off", EDIT: {"plate": "<harbour>", "prompt": "His face is a mask.", "edit": "head_swap"}}), ("movie", {"kind": "video", "rewriter": "off", "minimax-h3/generate": {"prompt": "A quay."}, "video_timeline": plan})):
