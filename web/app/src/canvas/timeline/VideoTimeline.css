@@ -1793,6 +1793,18 @@
   gap: 8px;
 }
 
+.director-loop-switch.on {
+  border-color: var(--mak);
+  background: color-mix(in srgb, var(--mak) 18%, var(--card));
+  color: var(--ink);
+}
+
+.director-loop-slot {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--well);
+}
+
 .director-autonomous-banner {
   display: flex;
   align-items: center;

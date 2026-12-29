@@ -1,17 +1,99 @@
-import { useEffect, useMemo, useState } from "react"
-import type { DirectorLoopView } from "../../api/calcifer"
+import { useEffect, useMemo, useRef, useState } from "react"
+import type { DirectorLoopCandidateFilm, DirectorLoopView } from "../../api/calcifer"
 import type { Client } from "../../api/client"
+import type { Playback } from "../../api/transport"
 import {
   canPauseLoop,
   canResumeLoop,
   canStartLoop,
   canStopLoop,
+  candidateFilmMedia,
   describeApprovalSummary,
   describeBudgetProgress,
   groupCandidateFilmsByShot,
   parseUsdInputToMicros,
 } from "./directorLoop"
 import "./DirectorLoopBar.css"
+
+function CandidateTakePreview({
+  client,
+  projectId,
+  film,
+}: {
+  client: Client
+  projectId: string
+  film: DirectorLoopCandidateFilm
+}) {
+  const media = useMemo(() => candidateFilmMedia(projectId, film), [projectId, film])
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const [posterUrl, setPosterUrl] = useState<string | undefined>(undefined)
+
+  useEffect(() => {
+    let active = true
+    if (!media.thumbUrl) {
+      setPosterUrl(undefined)
+      return
+    }
+    void client.transport
+      .src(media.thumbUrl)
+      .then((src) => {
+        if (active) setPosterUrl(src)
+      })
+      .catch(() => {
+        if (active) setPosterUrl(undefined)
+      })
+    return () => {
+      active = false
+    }
+  }, [client, media.thumbUrl])
+
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el || !media.videoUrl) return
+    let active = true
+    let playback: Playback | null = null
+    void client.transport
+      .play(media.videoUrl, el)
+      .then((opened) => {
+        if (!active) {
+          opened.stop()
+          return
+        }
+        playback = opened
+      })
+      .catch(() => {
+        // Poster thumbnail remains visible if browser/transport cannot open video preview
+      })
+    return () => {
+      active = false
+      playback?.stop()
+    }
+  }, [client, media.videoUrl])
+
+  if (media.videoUrl) {
+    return (
+      <div className="dl-take-media">
+        <video
+          ref={videoRef}
+          className="dl-take-video"
+          controls
+          muted
+          playsInline
+          preload="metadata"
+          poster={posterUrl}
+        />
+      </div>
+    )
+  }
+  if (posterUrl) {
+    return (
+      <div className="dl-take-media">
+        <img className="dl-take-thumb" src={posterUrl} alt={`Attempt ${film.attempt} preview`} />
+      </div>
+    )
+  }
+  return null
+}
 
 export interface DirectorLoopBarProps {
   client: Client
@@ -162,6 +244,9 @@ export function DirectorLoopBar({
             <span className="dl-label">Shots:</span>
             <span data-testid="director-loop-shots">{approval.shotsText}</span>
           </div>
+          <div className="dl-row" data-testid="director-loop-rewrite-disclosure">
+            <span className="dl-note">{approval.mayRewriteScriptsText}</span>
+          </div>
           <div className="dl-row">
             <span className="dl-label">Limit:</span>
             <span data-testid="director-loop-max-renders">{approval.maxRendersText}</span>
@@ -170,6 +255,11 @@ export function DirectorLoopBar({
             <span className="dl-label">Estimated cost:</span>
             <span data-testid="director-loop-estimate">{approval.estimatedCostText}</span>
           </div>
+          {approval.overrunNote && (
+            <div className="dl-row" data-testid="director-loop-overrun-note">
+              <span className="dl-note">{approval.overrunNote}</span>
+            </div>
+          )}
           {approval.editableCap && (
             <div className="dl-row">
               <label className="dl-cap-field">
@@ -244,6 +334,7 @@ export function DirectorLoopBar({
                     key={film.film_id}
                     className={`dl-take-card ${film.plays ? "playing" : ""}`}
                   >
+                    <CandidateTakePreview client={client} projectId={projectId} film={film} />
                     <strong>
                       Attempt {film.attempt} {film.plays ? "(playing)" : ""}
                     </strong>
@@ -254,7 +345,7 @@ export function DirectorLoopBar({
                       disabled={busy || film.plays}
                       onClick={() => handleChooseFilm(shotId, film.film_id)}
                     >
-                      {film.plays ? "Selected" : "Use this take"}
+                      {film.plays ? "Selected" : "Choose this take"}
                     </button>
                   </div>
                 ))}

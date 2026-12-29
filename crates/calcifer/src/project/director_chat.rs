@@ -17,9 +17,9 @@ use api::{
     calcifer::{
         Agreed, On,
         project::{
-            Called, DirectorCleared, DirectorLoopResume, DirectorLoopStart, DirectorLoopView,
-            DirectorSend, DirectorSendReply, DirectorStopped, DirectorThread, DirectorTurnView,
-            TimelineSyncCursor,
+            Called, DirectorCleared, DirectorLoopResume, DirectorLoopStart, DirectorLoopToggle,
+            DirectorLoopToggled, DirectorLoopView, DirectorSend, DirectorSendReply,
+            DirectorStopped, DirectorThread, DirectorTurnView, TimelineSyncCursor,
         },
     },
     error::{Error, Kind},
@@ -125,26 +125,31 @@ pub(super) fn static_system_prompt() -> String {
 }
 
 /// Scoped tool list exposed to the node-focused Director (`list_boxes`, `read_box`, `look_at`,
-/// `edit_video_timeline`, and `propose_director_loop` — strictly NO `write_box`, `delete_box`, or
-/// unasked GPU rendering).
-pub(super) fn director_tool_schemas() -> Vec<Value> {
+/// `edit_video_timeline`, plus `propose_director_loop` ONLY when `loop_enabled` is explicitly
+/// turned ON for this video box — strictly NO `write_box`, `delete_box`, or unasked GPU rendering).
+pub(super) fn director_tool_schemas(loop_enabled: bool) -> Vec<Value> {
     let mut tools = functions::read_only_tool_schemas();
     tools.push(timeline_edit::tool_schema());
-    tools.push(director_loop::propose_tool_schema());
+    if loop_enabled {
+        tools.push(director_loop::propose_tool_schema());
+    }
     tools
 }
 
-pub(super) fn director_function_names() -> BTreeSet<String> {
-    [
+pub(super) fn director_function_names(loop_enabled: bool) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = [
         "list_boxes",
         "read_box",
         "look_at",
         timeline_edit::TOOL_NAME,
-        director_loop::PROPOSE_LOOP_TOOL,
     ]
     .into_iter()
     .map(str::to_owned)
-    .collect()
+    .collect();
+    if loop_enabled {
+        names.insert(director_loop::PROPOSE_LOOP_TOOL.to_owned());
+    }
+    names
 }
 
 /// Request passed to the Director LLM backend (real `qwen4/ask` or deterministic test mock).
@@ -162,6 +167,8 @@ pub(super) struct DirectorModelReply {
     pub thinking: String,
     pub calls: Vec<Called>,
     pub room: Option<Room>,
+    pub run_id: Option<String>,
+    pub metered_usd_micros: Option<u64>,
 }
 
 /// Abstraction over the Director LLM call so deterministic invariant tests can drive real
@@ -185,6 +192,12 @@ pub(super) trait DirectorModel: Send + Sync {
                 "Director backend does not implement raw_ask.",
             ))
         })
+    }
+
+    /// Drain any metered USD cost accumulated by `raw_ask` or failed/canceled Qwen-4 runs since
+    /// the previous check (used by the autonomous director loop budget accountant; `cl-1848`).
+    fn take_side_cost_usd_micros(&self) -> u64 {
+        0
     }
 }
 
@@ -377,6 +390,16 @@ impl DirectorModel for Qwen4DirectorModel {
         req: DirectorModelRequest,
     ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
         Box::pin(async move {
+            let fn_names: BTreeSet<String> = req
+                .tools
+                .get("functions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| f.get("name").and_then(Value::as_str).map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_else(|| director_function_names(false));
             let input = normalize_input_for_ask(build_qwen4_ask_input(req));
             let run = vlm::run_call_with_agreed(
                 &self.api,
@@ -388,7 +411,7 @@ impl DirectorModel for Qwen4DirectorModel {
             .await?;
 
             let mut probe = Turn {
-                functions: director_function_names(),
+                functions: fn_names,
                 ..Turn::default()
             };
             probe.answered(&run);
@@ -399,6 +422,8 @@ impl DirectorModel for Qwen4DirectorModel {
                 thinking: probe.thinking,
                 calls: probe.calls,
                 room: probe.room,
+                run_id: Some(run.id.as_str().to_owned()),
+                metered_usd_micros: None,
             })
         })
     }
@@ -812,6 +837,7 @@ pub(super) fn rendered_shots_of(lock: &super::folder::Lock, box_name: &str) -> B
 struct PreparedTurn {
     box_id: String,
     current_name: String,
+    loop_enabled: bool,
     first_turn_id: String,
     first_ord: i64,
     existing: Vec<(DirectorTurnRow, DirectorTurnRecord)>,
@@ -855,6 +881,7 @@ async fn prepare_director_turn(
     project.require_view()?;
     // Reject unreadable / newer-schema timelines before persisting any turn or invoking the model.
     let _ = current_box_by_id(project, &box_id, &current_name)?;
+    let loop_enabled = director_loop::is_loop_enabled(project, &box_id)?;
     let first_turn_id = new_key();
     let (active_guard, user_cancel) = ActiveGuard::acquire(project, &box_id, &first_turn_id)?;
     let existing = load_turns(project, &box_id)?;
@@ -874,7 +901,7 @@ async fn prepare_director_turn(
         prompt: Value::String(message.to_owned()),
         pasted: pasted.to_vec(),
         told: sync_report.told,
-        functions: director_function_names(),
+        functions: director_function_names(loop_enabled),
         ..Turn::default()
     };
     let initial_record = DirectorTurnRecord {
@@ -906,6 +933,7 @@ async fn prepare_director_turn(
         running: true,
         timeline_etag: initial_etag,
         sync_cursor: initial_cursor,
+        loop_enabled,
         loop_state: None,
     };
     project.folder.act(|| {
@@ -920,6 +948,7 @@ async fn prepare_director_turn(
     Ok(PreparedTurn {
         box_id,
         current_name,
+        loop_enabled,
         first_turn_id,
         first_ord,
         existing,
@@ -1026,12 +1055,13 @@ async fn execute_director_loop(
     let _active_guard = prep.active_guard;
     let box_id = prep.box_id;
     let current_name = prep.current_name;
+    let loop_enabled = prep.loop_enabled;
     let first_turn_id = prep.first_turn_id;
     let message_undo_tag = format!("director_chat:{first_turn_id}");
 
     let system_prompt = static_system_prompt();
-    let base_tools = director_tool_schemas();
-    let fn_names = director_function_names();
+    let base_tools = director_tool_schemas(loop_enabled);
+    let fn_names = director_function_names(loop_enabled);
 
     let mut history_state = build_history_state(&project.id, &prep.existing);
     let current_own = chat::own_words_of(&prep.message, &prep.pasted);
@@ -1731,7 +1761,7 @@ async fn execute_director_loop(
                         }
                     }
                     .await,
-                    director_loop::PROPOSE_LOOP_TOOL => {
+                    director_loop::PROPOSE_LOOP_TOOL if loop_enabled => {
                         director_loop::execute_propose_loop(
                             &api,
                             &project,
@@ -1741,21 +1771,38 @@ async fn execute_director_loop(
                         )
                         .await
                     }
+                    director_loop::PROPOSE_LOOP_TOOL => Ok(Did::failed(
+                        "Autonomous director loop is turned off for this video box. Ask the user to turn on Auto-direct first.",
+                        "Director loop is turned off",
+                    )),
                     director_loop::RENDER_SHOT_TOOL
                     | director_loop::WATCH_SHOT_TOOL
                     | director_loop::ACCEPT_SHOT_TOOL
                     | director_loop::EXTRACT_ANCHOR_TOOL => Ok(Did::failed(
-                        format!(
-                            "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review the scope and USD cap and click Start.",
-                            call.name,
-                            director_loop::PROPOSE_LOOP_TOOL,
-                        ),
+                        if loop_enabled {
+                            format!(
+                                "Tool `{}` requires an explicitly approved director loop grant. Call `{}` first so the user can review the scope and USD cap and click Start.",
+                                call.name,
+                                director_loop::PROPOSE_LOOP_TOOL,
+                            )
+                        } else {
+                            format!(
+                                "Tool `{}` is not available while Auto-direct is turned off for this video box.",
+                                call.name,
+                            )
+                        },
                         "Explicit approval required before rendering",
                     )),
                     other => Ok(Did::failed(
-                        format!(
-                            "Tool `{other}` is not available in node-scoped Director Chat. Allowed tools: list_boxes, read_box, look_at, edit_video_timeline, propose_director_loop."
-                        ),
+                        if loop_enabled {
+                            format!(
+                                "Tool `{other}` is not available in node-scoped Director Chat. Allowed tools: list_boxes, read_box, look_at, edit_video_timeline, propose_director_loop."
+                            )
+                        } else {
+                            format!(
+                                "Tool `{other}` is not available in node-scoped Director Chat. Allowed tools: list_boxes, read_box, look_at, edit_video_timeline."
+                            )
+                        },
                         format!("Tool `{other}` not allowed"),
                     )),
                 };
@@ -1888,7 +1935,7 @@ async fn execute_director_loop(
         persist_row_best_effort(&project, &box_id, &current_name, last_row, last_rec).await;
     }
 
-    let (final_name, final_etag, final_cursor, loop_state) = {
+    let (final_name, final_etag, final_cursor, final_loop_enabled, loop_state) = {
         let _access = vault::admit_root(&project.root).await?;
         project.require_view()?;
         let (final_name, final_etag) =
@@ -1904,10 +1951,15 @@ async fn execute_director_loop(
                 .folder
                 .write_director_turns(vec![last_row.clone()], Vec::new())?;
         }
-        let loop_state = director_loop::read_view(&api, &project, &box_id, &final_name)
-            .ok()
-            .flatten();
-        (final_name, final_etag, final_cursor, loop_state)
+        let final_loop_enabled = director_loop::is_loop_enabled(&project, &box_id).unwrap_or(false);
+        let loop_state = if final_loop_enabled {
+            director_loop::read_view(&api, &project, &box_id, &final_name)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        (final_name, final_etag, final_cursor, final_loop_enabled, loop_state)
     };
     crate::events::project_settled(&project.folder.dir);
 
@@ -1925,6 +1977,7 @@ async fn execute_director_loop(
         running: false,
         timeline_etag: final_etag,
         sync_cursor: final_cursor,
+        loop_enabled: final_loop_enabled,
         loop_state,
     };
     if let Some((key, digest)) = prep.keyed.as_ref()
@@ -2147,13 +2200,18 @@ pub(super) fn refresh_keyed_replay(
         current_box_identity_by_id(project, &stored.box_id, &stored.box_name)
             .unwrap_or((stored.box_name, stored.timeline_etag));
 
-    let loop_state = project
-        .folder
-        .director_loop(&stored.box_id)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<director_loop::DirectorLoopState>(&raw).ok())
-        .map(|s| s.to_view());
+    let loop_enabled = director_loop::is_loop_enabled(project, &stored.box_id).unwrap_or(false);
+    let loop_state = if loop_enabled {
+        project
+            .folder
+            .director_loop(&stored.box_id)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<director_loop::DirectorLoopState>(&raw).ok())
+            .map(|s| s.to_view())
+    } else {
+        None
+    };
 
     let refreshed = DirectorSendReply {
         box_id: stored.box_id,
@@ -2165,6 +2223,7 @@ pub(super) fn refresh_keyed_replay(
         running,
         timeline_etag,
         sync_cursor,
+        loop_enabled,
         loop_state,
     };
     let encoded = serde_json::to_vec(&refreshed).ok()?;
@@ -2202,8 +2261,12 @@ pub(super) async fn read(
     {
         last.ended = CLOSED_BEFORE_DONE.to_owned();
     }
-    let loop_state = director_loop::read_view(&api, &project, &box_id, &box_name)
-        .map_err(Refusal)?;
+    let loop_enabled = director_loop::is_loop_enabled(&project, &box_id).map_err(Refusal)?;
+    let loop_state = if loop_enabled {
+        director_loop::read_view(&api, &project, &box_id, &box_name).map_err(Refusal)?
+    } else {
+        None
+    };
     Ok(Json(DirectorThread {
         box_id,
         box_name,
@@ -2212,6 +2275,7 @@ pub(super) async fn read(
         running,
         active_turn_id,
         timeline_etag,
+        loop_enabled,
         loop_state,
     }))
 }
@@ -2333,9 +2397,9 @@ pub(super) async fn loop_start(
         &project,
         &name,
         req,
-        move |user_cancel, on, hub| {
+        move |user_cancel, on, hub, active_run, on_run_began| {
             let cancel = combined_cancel_signal(&api_m, &proj_m.root, user_cancel);
-            director_loop::qwen4_loop_model(api_m, proj_m, on, hub, cancel)
+            director_loop::qwen4_loop_model(api_m, proj_m, on, hub, cancel, active_run, on_run_began)
         },
         Arc::new(director_loop::CalciferLoopExecutor),
     )
@@ -2378,15 +2442,30 @@ pub(super) async fn loop_resume(
         &project,
         &name,
         req,
-        move |user_cancel, on, hub| {
+        move |user_cancel, on, hub, active_run, on_run_began| {
             let cancel = combined_cancel_signal(&api_m, &proj_m.root, user_cancel);
-            director_loop::qwen4_loop_model(api_m, proj_m, on, hub, cancel)
+            director_loop::qwen4_loop_model(api_m, proj_m, on, hub, cancel, active_run, on_run_began)
         },
         Arc::new(director_loop::CalciferLoopExecutor),
     )
     .await
     .map_err(Refusal)?;
     Ok(Json(view))
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/director/loop/toggle`: enable or disable opt-in
+/// Autonomous Director Loop on a single video box (default OFF; `cl-1848`).
+pub(super) async fn loop_toggle(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<DirectorLoopToggled>, Refusal> {
+    let req: DirectorLoopToggle = parse(&body?)?;
+    let project = api.projects.get(&api, &id)?;
+    let toggled = director_loop::toggle_loop(&api, &project, &name, req.enabled)
+        .await
+        .map_err(Refusal)?;
+    Ok(Json(toggled))
 }
 
 /// `DELETE /v1/projects/{id}/assets/{name}/director`: clear the video node's Director thread.

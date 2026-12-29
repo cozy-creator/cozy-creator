@@ -454,6 +454,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/director/loop/start", post(director_chat::loop_start))
         .route("/v1/projects/{id}/assets/{name}/director/loop/pause", post(director_chat::loop_pause))
         .route("/v1/projects/{id}/assets/{name}/director/loop/resume", post(director_chat::loop_resume))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/toggle", post(director_chat::loop_toggle))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))

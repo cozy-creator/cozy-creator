@@ -26,16 +26,21 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use api::{
     calcifer::{
-        MachineKind, MachineState, On,
+        MachineKind, MachineState, On, Status as RunStatus,
         goes::{FINDER, FOUND, Still},
         project::{
             Called, DirectorLoopCandidateFilm, DirectorLoopResume, DirectorLoopShot,
-            DirectorLoopStart, DirectorLoopStatus, DirectorLoopView, TimelineSyncCursor,
+            DirectorLoopStart, DirectorLoopStatus, DirectorLoopToggled, DirectorLoopView, Runs,
+            TimelineSyncCursor,
         },
     },
     error::{Error, Kind},
@@ -46,13 +51,13 @@ use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    FrameSelector, ShotFramePlan, ShotRef, TIMELINE_V2, Timeline, WatchFrameCrop,
+    FrameSelector, Shot, ShotRef, TIMELINE_V2, Timeline, WatchFrameCrop,
     analyze_audio_diagnostics, extract_watch_frames_png, name_key,
 };
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    Doc, Project, binder,
+    Doc, Project,
     chat::{Did, Turn},
     chat_asked::{self, Asked},
     cutouts,
@@ -61,17 +66,17 @@ use super::{
         self, DirectorModel, DirectorModelReply, DirectorModelRequest, DirectorTurnRecord,
     },
     director_sync,
-    folder::{Folder, Lock, OfShot, Version},
+    folder::{Folder, Lock, Version},
     format::VIDEO_TIMELINE,
     functions,
-    history, host, keyed, new_key, now_ms, timeline_edit, vault, video_timeline,
+    history, keyed, new_key, now_ms, timeline_edit, vault, video_timeline,
 };
 use crate::{
     api::Api,
     compute_machine::BoxFuture,
     enhance::Place,
     placement,
-    store::RunJournal as _,
+    store::{RunFilter, RunJournal as _},
     vlm,
 };
 
@@ -98,15 +103,112 @@ pub(super) const WATCH_DEFAULT_SAMPLES_SHORT: usize = 6;
 pub(super) const WATCH_DEFAULT_SAMPLES_LONG: usize = 8;
 /// Maximum live `watch_shot` images kept in model history at once.
 pub(super) const MAX_LIVE_WATCH_IMAGES: usize = 12;
-/// Fallback per-shot render estimate ($0.15) when rental hourly rate is unknown.
+/// Conservative fallback hourly rate ($6.00/hr) when a remote machine's Hub rate is unavailable.
+const DEFAULT_REMOTE_HOURLY_USD_MICROS: u64 = 6_000_000;
+/// Fallback per-shot render estimate ($0.15) when no machine is ready yet.
 pub(super) const DEFAULT_SHOT_RENDER_ESTIMATE_USD_MICROS: u64 = 150_000;
 /// Fallback per-cutout estimate ($0.03) when rental hourly rate is unknown.
 pub(super) const DEFAULT_CUTOUT_ESTIMATE_USD_MICROS: u64 = 30_000;
-/// Duration assumptions (seconds) used to convert hourly rental rate into per-op estimates.
-const DEFAULT_SHOT_RENDER_ESTIMATE_SECS: u64 = 90;
-const DEFAULT_CUTOUT_ESTIMATE_SECS: u64 = 18;
+/// Fallback per-Qwen-4 check estimate ($0.02) when rental hourly rate is unknown.
+pub(super) const DEFAULT_VLM_TURN_ESTIMATE_USD_MICROS: u64 = 20_000;
+/// Duration assumptions (seconds) used when no historical timing exists for cutout / VLM runs.
+const DEFAULT_CUTOUT_ESTIMATE_SECS: f64 = 18.0;
+const DEFAULT_VLM_TURN_ESTIMATE_SECS: f64 = 12.0;
 /// Minimum non-whitespace character count for a retry diagnosis reason.
 const MIN_DIAGNOSIS_CHARS: usize = 8;
+
+/// Callback invoked the instant a GPU or VLM run is dispatched (before awaiting completion) so
+/// `in_flight_run_id` is durably persisted into SQLite `director_loop` for crash/error metering.
+pub(super) type OnRunBegan = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn config_key(box_id: &str) -> String {
+    format!("cfg:{box_id}")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DirectorLoopConfig {
+    #[serde(default)]
+    enabled: bool,
+}
+
+/// Whether the per-video opt-in Autonomous Director Loop toggle is enabled (default `false`).
+pub(super) fn is_loop_enabled(project: &Project, box_id: &str) -> Result<bool, Error> {
+    let Some(raw) = project.folder.director_loop(&config_key(box_id))? else {
+        return Ok(false);
+    };
+    let cfg: DirectorLoopConfig = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(cfg.enabled)
+}
+
+/// Persist the per-video opt-in Autonomous Director Loop toggle in SQLite `director_loop`.
+pub(super) fn set_loop_enabled(project: &Project, box_id: &str, enabled: bool) -> Result<(), Error> {
+    let encoded = serde_json::to_string(&DirectorLoopConfig { enabled })
+        .map_err(|e| Error::internal("director_loop_cfg_encode", e.to_string()))?;
+    project.folder.save_director_loop(&config_key(box_id), &encoded)
+}
+
+/// Toggle per-video opt-in Autonomous Director Loop (`POST .../director/loop/toggle`).
+/// Turning it OFF immediately stops any active/paused/proposed loop on that video box.
+pub(super) async fn toggle_loop(
+    api: &Arc<Api>,
+    project: &Arc<Project>,
+    box_name: &str,
+    enabled: bool,
+) -> Result<DirectorLoopToggled, Error> {
+    let (box_id, live_name) = {
+        let _access = vault::admit_root(&project.root).await?;
+        project.require_view()?;
+        let (box_id, live_name, _) = director_chat::resolve_video_box(project, box_name)?;
+        (box_id, live_name)
+    };
+    if !enabled {
+        let _ = stop_loop(api, project, &box_id).await?;
+    }
+    let _access = vault::admit_root(&project.root).await?;
+    project.require_view()?;
+    set_loop_enabled(project, &box_id, enabled)?;
+    let loop_state = if enabled {
+        read_view(api, project, &box_id, &live_name)?
+    } else {
+        None
+    };
+    let reply = DirectorLoopToggled {
+        box_id,
+        loop_enabled: enabled,
+        loop_state,
+    };
+    keyed::answering(axum::http::StatusCode::OK, &reply);
+    crate::events::project_changed(&project.folder.dir);
+    Ok(reply)
+}
+
+/// Persist `in_flight_run_id` into SQLite `director_loop` immediately upon dispatch so crash
+/// recovery and post-dispatch error paths meter the exact `RunJournal` run.
+pub(super) fn persist_in_flight_run_id(project: &Project, box_id: &str, run_id: &str) {
+    if let Ok(Some(raw)) = project.folder.director_loop(box_id)
+        && let Ok(mut persisted) = serde_json::from_str::<DirectorLoopState>(&raw)
+    {
+        persisted.in_flight_run_id = Some(run_id.to_owned());
+        let _ = save_state(project, &persisted);
+    }
+}
+
+fn make_run_began_tracker(
+    project: &Arc<Project>,
+    box_id: &str,
+) -> (Arc<Mutex<Option<String>>>, OnRunBegan) {
+    let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap_cb = captured.clone();
+    let proj_cb = project.clone();
+    let box_cb = box_id.to_owned();
+    let cb: OnRunBegan = Arc::new(move |rid: &str| {
+        *cap_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.to_owned());
+        persist_in_flight_run_id(&proj_cb, &box_cb, rid);
+    });
+    (captured, cb)
+}
 
 const AUTONOMOUS_LOOP_RUBRIC: &str = "\
 You are running an APPROVED Autonomous Director Loop for this single video box.\n\
@@ -164,6 +266,10 @@ pub(super) struct DirectorLoopState {
     pub estimated_per_render_usd_micros: u64,
     #[serde(default)]
     pub estimated_per_cutout_usd_micros: u64,
+    #[serde(default)]
+    pub estimated_per_vlm_usd_micros: u64,
+    #[serde(default)]
+    pub max_single_render_overrun_usd_micros: u64,
     #[serde(default)]
     pub is_local_machine: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +336,7 @@ impl DirectorLoopState {
             max_retries_per_shot: self.max_retries_per_shot,
             attempts_by_shot: self.attempts_by_shot.clone(),
             estimated_per_render_usd_micros: self.estimated_per_render_usd_micros,
+            max_single_render_overrun_usd_micros: self.max_single_render_overrun_usd_micros,
             is_local_machine: self.is_local_machine,
             target_machine: self.target_machine.clone(),
             default_max_usd_micros: self.default_max_usd_micros,
@@ -293,12 +400,300 @@ pub(super) struct ReadyMachineQuote {
     pub is_local_machine: bool,
     pub estimated_per_render_usd_micros: u64,
     pub estimated_per_cutout_usd_micros: u64,
+    pub estimated_per_vlm_usd_micros: u64,
+    pub max_single_render_overrun_usd_micros: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ShotQuoteParams {
+    duration_s: f64,
+    quality: Option<String>,
+    turbo: bool,
+    is_edit: bool,
+}
+
+fn quality_multiplier(quality: Option<&str>) -> f64 {
+    match quality.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1080p" | "high" | "ultra" | "full") => 1.6,
+        Some("480p" | "draft" | "fast" | "low") => 0.65,
+        _ => 1.0,
+    }
+}
+
+/// Conservative shot-duration, quality, turbo, and edit-mode scaled runtime estimate (seconds)
+/// used ONLY when neither project `RunJournal` nor machine `frame.times` has H3 history.
+fn fallback_shot_render_secs(params: &ShotQuoteParams) -> f64 {
+    let dur = params.duration_s.clamp(1.0, 15.0);
+    let q_mul = quality_multiplier(params.quality.as_deref());
+    let t_mul = if params.turbo { 0.55 } else { 1.0 };
+    let e_mul = if params.is_edit { 1.15 } else { 1.0 };
+    (12.0 + dur * 16.0 * q_mul * t_mul * e_mul).max(12.0)
+}
+
+fn shot_weight(duration_s: f64, quality: Option<&str>, turbo: bool, is_edit: bool) -> f64 {
+    let dur = duration_s.clamp(1.0, 15.0);
+    let q_mul = quality_multiplier(quality);
+    let t_mul = if turbo { 0.55 } else { 1.0 };
+    let e_mul = if is_edit { 1.15 } else { 1.0 };
+    (dur * q_mul * t_mul * e_mul).max(0.5)
+}
+
+/// Estimate H3 render seconds from real observed history:
+/// 1) settled H3 runs in this project's `RunJournal` on `machine` (scaled by duration/quality/turbo),
+/// 2) `machine`'s live `StatusFrame.times` for `minimax-h3/*`,
+/// returning `None` only when no history exists.
+fn historical_h3_secs_for_shot(
+    api: &Api,
+    project: &Project,
+    machine: &str,
+    params: &ShotQuoteParams,
+) -> Option<f64> {
+    let target_weight = shot_weight(
+        params.duration_s,
+        params.quality.as_deref(),
+        params.turbo,
+        params.is_edit,
+    );
+
+    if let Ok(store) = api.calcifer.project_store(&project.id)
+        && let Ok((rows, _, _)) = store.runs(&RunFilter {
+            status: Some(RunStatus::Completed),
+            machine: Some(machine.to_owned()),
+            limit: 32,
+            ..Default::default()
+        })
+    {
+        let mut unit_rates: Vec<f64> = Vec::new();
+        for row in rows {
+            if !row.target.contains("minimax-h3")
+                || row.outcome.as_ref().is_some_and(|o| o.memoized)
+            {
+                continue;
+            }
+            let Some(started) = row.started_at_ms.or(row.accepted_at_ms) else {
+                continue;
+            };
+            let Some(settled) = row.settled_at_ms else {
+                continue;
+            };
+            let dur_ms = settled - started;
+            if dur_ms < 5_000 {
+                continue;
+            }
+            let payload = row
+                .spec
+                .payload
+                .as_ref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.0.get()).ok());
+            let hist_dur = payload
+                .as_ref()
+                .and_then(|p| {
+                    p.get("duration")
+                        .or_else(|| p.get("duration_s"))
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            p.get("frames")
+                                .and_then(Value::as_f64)
+                                .map(|f| f / 24.0)
+                        })
+                })
+                .unwrap_or(5.0);
+            let hist_quality = payload
+                .as_ref()
+                .and_then(|p| p.get("quality"))
+                .and_then(Value::as_str);
+            let hist_turbo = payload
+                .as_ref()
+                .and_then(|p| p.get("turbo"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let hist_edit = row.target.contains("/edit");
+            let obs_weight = shot_weight(hist_dur, hist_quality, hist_turbo, hist_edit);
+            unit_rates.push((dur_ms as f64 / 1000.0) / obs_weight);
+        }
+        if !unit_rates.is_empty() {
+            unit_rates.sort_by(|a, b| a.total_cmp(b));
+            let median_rate = unit_rates[unit_rates.len() / 2];
+            return Some((median_rate * target_weight).clamp(5.0, 3600.0));
+        }
+    }
+
+    if let Some(frame) = api.machines.frame(machine)
+        && let Some(times) = frame.times.as_deref()
+    {
+        for timed in times {
+            if !timed.function.contains("minimax-h3") {
+                continue;
+            }
+            if let Some(sample) = timed
+                .runs
+                .iter()
+                .rev()
+                .find(|r| !r.cold && r.ms > 0.0)
+                .or_else(|| timed.runs.iter().rev().find(|r| r.ms > 0.0))
+            {
+                let obs_secs = sample.ms / 1000.0;
+                let obs_dur = sample
+                    .size
+                    .values
+                    .get("duration")
+                    .or_else(|| sample.size.values.get("duration_s"))
+                    .copied()
+                    .or_else(|| sample.size.values.get("frames").map(|f| f / 24.0))
+                    .unwrap_or(5.0);
+                let obs_edit = timed.function.contains("/edit");
+                let obs_weight = shot_weight(obs_dur, None, false, obs_edit);
+                return Some(((obs_secs / obs_weight) * target_weight).clamp(5.0, 3600.0));
+            }
+        }
+    }
+
+    None
+}
+
+fn estimate_shot_render_secs(
+    api: &Api,
+    project: &Project,
+    machine: &str,
+    params: &ShotQuoteParams,
+) -> f64 {
+    historical_h3_secs_for_shot(api, project, machine, params)
+        .unwrap_or_else(|| fallback_shot_render_secs(params))
+}
+
+fn estimate_vlm_turn_secs(api: &Api, project: &Project, machine: &str) -> f64 {
+    if let Ok(store) = api.calcifer.project_store(&project.id)
+        && let Ok((rows, _, _)) = store.runs(&RunFilter {
+            status: Some(RunStatus::Completed),
+            machine: Some(machine.to_owned()),
+            limit: 16,
+            ..Default::default()
+        })
+    {
+        let mut secs: Vec<f64> = rows
+            .into_iter()
+            .filter(|r| r.target.contains("qwen4"))
+            .filter_map(|r| {
+                let dur = r.settled_at_ms? - r.started_at_ms.or(r.accepted_at_ms)?;
+                (dur > 0).then_some(dur as f64 / 1000.0)
+            })
+            .collect();
+        if !secs.is_empty() {
+            secs.sort_by(|a, b| a.total_cmp(b));
+            return secs[secs.len() / 2].clamp(1.0, 300.0);
+        }
+    }
+    if let Some(frame) = api.machines.frame(machine)
+        && let Some(times) = frame.times.as_deref()
+        && let Some(sample) = times
+            .iter()
+            .filter(|t| t.function.contains("qwen4"))
+            .flat_map(|t| t.runs.iter().rev())
+            .find(|r| r.ms > 0.0)
+    {
+        return (sample.ms / 1000.0).clamp(1.0, 300.0);
+    }
+    DEFAULT_VLM_TURN_ESTIMATE_SECS
+}
+
+fn secs_to_usd_micros(hourly_usd_micros: u64, secs: f64) -> u64 {
+    let ms = (secs.max(0.0) * 1000.0).round() as u128;
+    ((u128::from(hourly_usd_micros) * ms) / 3_600_000).max(1) as u64
+}
+
+fn shot_quote_params_for(
+    timeline: &Timeline,
+    box_fields: &Map<String, Value>,
+    shot: &Shot,
+) -> ShotQuoteParams {
+    let fps = timeline.fps.as_f64().max(1.0);
+    let duration_s = f64::from(shot.frames) / fps;
+    let quality = shot.quality.clone().or_else(|| {
+        box_fields
+            .get("quality")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let turbo = shot
+        .turbo
+        .or_else(|| box_fields.get("turbo").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let is_edit = shot.edit_mode.is_some()
+        || (!timeline.edit_sources.is_empty()
+            && timeline.clips.iter().any(|c| {
+                name_key(&c.shot_id) == name_key(&shot.id)
+                    && timeline.edit_sources.iter().any(|es| {
+                        c.at < es.end_at() && es.at < c.end_at()
+                    })
+            }));
+    ShotQuoteParams {
+        duration_s,
+        quality,
+        turbo,
+        is_edit,
+    }
+}
+
+fn collect_shot_quote_params(
+    project: &Project,
+    box_id: Option<&str>,
+    box_name: Option<&str>,
+    allowed_shots: &[String],
+) -> Vec<ShotQuoteParams> {
+    let Ok(doc) = Doc::load(&project.folder) else {
+        return Vec::new();
+    };
+    let idx = box_id
+        .filter(|id| !id.is_empty())
+        .and_then(|id| doc.assets.iter().position(|a| a.id == id))
+        .or_else(|| box_name.and_then(|name| doc.find(name)));
+    let Some(i) = idx else {
+        return Vec::new();
+    };
+    let Some(tl) = doc.assets[i]
+        .video_timeline
+        .as_ref()
+        .and_then(|raw| video_timeline::parse(raw).ok().flatten())
+    else {
+        return Vec::new();
+    };
+    let box_fields = doc.inputs_of(i);
+    let target_ids: Vec<String> = if !allowed_shots.is_empty() {
+        allowed_shots.to_vec()
+    } else if let Ok(lock) = project.folder.lock() {
+        let stand = doc.stand(&lock);
+        video_timeline::will_make(&doc, &lock, &stand, i)
+            .map(|w| w.video.shots)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tl.shots.iter().map(|s| s.id.clone()).collect())
+    } else {
+        tl.shots.iter().map(|s| s.id.clone()).collect()
+    };
+
+    target_ids
+        .iter()
+        .filter_map(|sid| tl.shot(sid))
+        .map(|shot| shot_quote_params_for(&tl, &box_fields, shot))
+        .collect()
 }
 
 /// Resolve ONLY ready GPU machines (`allow_rent: false`), never ordering or selecting `On::New`.
 pub(super) fn quote_ready_machine(
     api: &Arc<Api>,
     project: &Project,
+    requested_on: &[On],
+) -> Result<ReadyMachineQuote, Error> {
+    quote_ready_machine_for_box(api, project, None, None, &[], requested_on)
+}
+
+/// Resolve ONLY ready GPU machines (`allow_rent: false`) and quote actual per-shot H3 + VLM costs
+/// using historical `RunJournal` / machine `frame.times` ETA and shot duration/quality/turbo settings.
+pub(super) fn quote_ready_machine_for_box(
+    api: &Arc<Api>,
+    project: &Project,
+    box_id: Option<&str>,
+    box_name: Option<&str>,
+    allowed_shots: &[String],
     requested_on: &[On],
 ) -> Result<ReadyMachineQuote, Error> {
     let filtered: Vec<On> = requested_on
@@ -350,6 +745,9 @@ pub(super) fn quote_ready_machine(
             is_local_machine: false,
             estimated_per_render_usd_micros: DEFAULT_SHOT_RENDER_ESTIMATE_USD_MICROS,
             estimated_per_cutout_usd_micros: DEFAULT_CUTOUT_ESTIMATE_USD_MICROS,
+            estimated_per_vlm_usd_micros: DEFAULT_VLM_TURN_ESTIMATE_USD_MICROS,
+            max_single_render_overrun_usd_micros: DEFAULT_SHOT_RENDER_ESTIMATE_USD_MICROS
+                .saturating_mul(2),
         });
     };
 
@@ -360,6 +758,8 @@ pub(super) fn quote_ready_machine(
             is_local_machine: true,
             estimated_per_render_usd_micros: 0,
             estimated_per_cutout_usd_micros: 0,
+            estimated_per_vlm_usd_micros: 0,
+            max_single_render_overrun_usd_micros: 0,
         });
     }
 
@@ -367,24 +767,69 @@ pub(super) fn quote_ready_machine(
         .machines
         .hourly(&chosen)
         .and_then(|r| u64::try_from(r).ok())
-        .filter(|&r| r > 0);
-    let per_render = match hourly {
-        Some(rate) => ((u128::from(rate) * u128::from(DEFAULT_SHOT_RENDER_ESTIMATE_SECS)) / 3600)
-            .max(1) as u64,
-        None => DEFAULT_SHOT_RENDER_ESTIMATE_USD_MICROS,
+        .filter(|&r| r > 0)
+        .unwrap_or(DEFAULT_REMOTE_HOURLY_USD_MICROS);
+    let shot_params = collect_shot_quote_params(project, box_id, box_name, allowed_shots);
+    let default_params = ShotQuoteParams {
+        duration_s: 5.0,
+        quality: None,
+        turbo: false,
+        is_edit: false,
     };
-    let per_cutout = match hourly {
-        Some(rate) => ((u128::from(rate) * u128::from(DEFAULT_CUTOUT_ESTIMATE_SECS)) / 3600)
-            .max(1) as u64,
-        None => DEFAULT_CUTOUT_ESTIMATE_USD_MICROS,
+    let effective_params: Vec<ShotQuoteParams> = if shot_params.is_empty() {
+        vec![default_params]
+    } else {
+        shot_params
     };
+
+    let mut sum: u128 = 0;
+    let mut max_one: u64 = 0;
+    for params in &effective_params {
+        let secs = estimate_shot_render_secs(api, project, &chosen, params);
+        let usd = secs_to_usd_micros(hourly, secs);
+        sum += u128::from(usd);
+        max_one = max_one.max(usd);
+    }
+    let per_render = (sum / effective_params.len() as u128).max(1) as u64;
+    let max_single_render = max_one.max(per_render);
+    let per_cutout = secs_to_usd_micros(hourly, DEFAULT_CUTOUT_ESTIMATE_SECS);
+    let vlm_secs = estimate_vlm_turn_secs(api, project, &chosen);
+    let per_vlm = secs_to_usd_micros(hourly, vlm_secs);
     Ok(ReadyMachineQuote {
         target_machine: Some(chosen.clone()),
         target_on: vec![On::Machine(chosen)],
         is_local_machine: false,
         estimated_per_render_usd_micros: per_render,
         estimated_per_cutout_usd_micros: per_cutout,
+        estimated_per_vlm_usd_micros: per_vlm,
+        max_single_render_overrun_usd_micros: max_single_render.saturating_mul(2),
     })
+}
+
+/// Estimate the next single-shot render cost for `shot_id` on the loop's target machine.
+fn estimate_next_shot_usd_micros(
+    api: &Arc<Api>,
+    project: &Project,
+    box_id: &str,
+    box_name: &str,
+    shot_id: &str,
+    state: &DirectorLoopState,
+) -> u64 {
+    if state.is_local_machine {
+        return 0;
+    }
+    if let Ok(quote) = quote_ready_machine_for_box(
+        api,
+        project,
+        Some(box_id),
+        Some(box_name),
+        &[shot_id.to_owned()],
+        &state.target_on,
+    ) && quote.target_machine.is_some()
+    {
+        return quote.estimated_per_render_usd_micros;
+    }
+    state.estimated_per_render_usd_micros
 }
 
 /// Compute actual metered micro-USD cost for a dispatched `run_id` by looking up that EXACT run
@@ -486,7 +931,7 @@ pub(super) fn load_and_reconcile(
 }
 
 /// Read the current `DirectorLoopView` for `GET .../director`, refreshing live ready-machine
-/// estimates while in `Proposed` state.
+/// estimates while in `Proposed` state and enriching side-by-side candidate film previews.
 pub(super) fn read_view(
     api: &Arc<Api>,
     project: &Project,
@@ -497,9 +942,19 @@ pub(super) fn read_view(
         return Ok(None);
     };
     if state.status == DirectorLoopStatus::Proposed {
-        if let Ok(quote) = quote_ready_machine(api, project, &[]) {
+        if let Ok(quote) = quote_ready_machine_for_box(
+            api,
+            project,
+            Some(box_id),
+            Some(box_name),
+            &state.allowed_shots,
+            &[],
+        ) {
             state.estimated_per_render_usd_micros = quote.estimated_per_render_usd_micros;
             state.estimated_per_cutout_usd_micros = quote.estimated_per_cutout_usd_micros;
+            state.estimated_per_vlm_usd_micros = quote.estimated_per_vlm_usd_micros;
+            state.max_single_render_overrun_usd_micros =
+                quote.max_single_render_overrun_usd_micros;
             state.is_local_machine = quote.is_local_machine;
             state.target_machine = quote.target_machine;
             state.default_max_usd_micros = if quote.is_local_machine {
@@ -517,6 +972,12 @@ pub(super) fn read_view(
                 }
             }
         }
+    }
+    if !state.candidate_films.is_empty() {
+        let live_name = director_chat::current_box_by_id(project, box_id, box_name)
+            .map(|(n, _, _)| n)
+            .unwrap_or_else(|_| box_name.to_owned());
+        enrich_candidate_films(project, &live_name, &mut state.candidate_films);
     }
     Ok(Some(state.to_view()))
 }
@@ -805,6 +1266,12 @@ pub(super) async fn execute_propose_loop(
 
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
+    if !is_loop_enabled(project, box_id)? {
+        return Ok(Did::failed(
+            "Autonomous director loop is turned off for this video box. Turn on Auto-direct first.",
+            "Director loop is turned off",
+        ));
+    }
     let (live_name, _, current_tl) = director_chat::current_box_by_id(project, box_id, box_name)?;
     let Some(timeline) = current_tl else {
         return Ok(Did::failed(
@@ -848,7 +1315,14 @@ pub(super) async fn execute_propose_loop(
         .unwrap_or(default_renders)
         .clamp(1, MAX_LOOP_RENDERS);
 
-    let quote = quote_ready_machine(api, project, &[])?;
+    let quote = quote_ready_machine_for_box(
+        api,
+        project,
+        Some(box_id),
+        Some(&live_name),
+        &allowed_shots,
+        &[],
+    )?;
     let default_max_usd_micros = if quote.is_local_machine {
         0
     } else {
@@ -870,6 +1344,8 @@ pub(super) async fn execute_propose_loop(
         attempts_by_shot: BTreeMap::new(),
         estimated_per_render_usd_micros: quote.estimated_per_render_usd_micros,
         estimated_per_cutout_usd_micros: quote.estimated_per_cutout_usd_micros,
+        estimated_per_vlm_usd_micros: quote.estimated_per_vlm_usd_micros,
+        max_single_render_overrun_usd_micros: quote.max_single_render_overrun_usd_micros,
         is_local_machine: quote.is_local_machine,
         target_machine: quote.target_machine.clone(),
         target_on: Vec::new(),
@@ -1132,6 +1608,76 @@ pub(super) fn default_watch_timestamps(duration_s: f64, sample_count: Option<usi
         .collect()
 }
 
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn film_media_urls(
+    project_id: &str,
+    lock: &Lock,
+    video_sha256: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(sha) = video_sha256 else {
+        return (None, None, None);
+    };
+    let proj_enc = encode_path_segment(project_id);
+    let hex = sha.strip_prefix("sha256:").unwrap_or(sha);
+    let thumb_url = Some(format!("/v1/projects/{proj_enc}/thumbs/{hex}?w=320"));
+    let video_path = lock.files.get(sha).map(|f| f.path.clone());
+    let video_url = video_path.as_deref().map(|path| {
+        let encoded_path = path
+            .split('/')
+            .map(encode_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("/v1/projects/{proj_enc}/{encoded_path}")
+    });
+    (video_path, thumb_url, video_url)
+}
+
+fn enrich_candidate_films(
+    project: &Project,
+    box_name: &str,
+    candidates: &mut [DirectorLoopCandidateFilm],
+) {
+    let Ok(lock) = project.folder.lock() else {
+        return;
+    };
+    let asset = lock.asset(box_name);
+    for cand in candidates.iter_mut() {
+        if let Some(asset) = asset {
+            let films = asset.films_of(&cand.shot_id);
+            let top_id = films.first().map(|f| f.id.as_str());
+            cand.plays = Some(cand.film_id.as_str()) == top_id;
+            if cand.video_sha256.is_none()
+                && let Some(film) = films.iter().find(|f| f.id == cand.film_id)
+            {
+                cand.video_sha256 = film.files.get("video").cloned();
+            }
+        }
+        let (video_path, thumb_url, video_url) =
+            film_media_urls(&project.id, &lock, cand.video_sha256.as_deref());
+        if cand.video_path.is_none() {
+            cand.video_path = video_path;
+        }
+        if cand.thumb_url.is_none() {
+            cand.thumb_url = thumb_url;
+        }
+        if cand.video_url.is_none() {
+            cand.video_url = video_url;
+        }
+    }
+}
+
 /// Build side-by-side candidate film cards from `Asset.films` for one shot (or all rendered shots).
 pub(super) fn build_candidate_films(
     project: &Project,
@@ -1157,11 +1703,17 @@ pub(super) fn build_candidate_films(
         let mut chronological: Vec<&Version> = films.into_iter().collect();
         chronological.sort_by_key(|f| f.of_shot.as_ref().map_or(0, |of| of.seq));
         for (idx, film) in chronological.into_iter().enumerate() {
+            let video_sha256 = film.files.get("video").cloned();
+            let (video_path, thumb_url, video_url) =
+                film_media_urls(&project.id, &lock, video_sha256.as_deref());
             out.push(DirectorLoopCandidateFilm {
                 shot_id: shot_id.clone(),
                 film_id: film.id.clone(),
                 attempt: (idx + 1) as u32,
-                video_sha256: film.files.get("video").cloned(),
+                video_sha256,
+                video_path,
+                thumb_url,
+                video_url,
                 diagnosis: state.diagnoses_by_film.get(&film.id).cloned(),
                 plays: Some(film.id.as_str()) == top_id,
             });
@@ -1387,6 +1939,7 @@ pub(super) trait LoopExecutor: Send + Sync {
         loop_id: &'a str,
         cancel: watch::Receiver<bool>,
         active_run: Arc<Mutex<Option<RunId>>>,
+        on_run_began: OnRunBegan,
     ) -> BoxFuture<'a, Result<ShotRenderOutcome, Error>>;
 
     #[allow(clippy::too_many_arguments)]
@@ -1406,11 +1959,13 @@ pub(super) trait LoopExecutor: Send + Sync {
         hub: &'a str,
         cancel: watch::Receiver<bool>,
         active_run: Arc<Mutex<Option<RunId>>>,
+        on_run_began: OnRunBegan,
     ) -> BoxFuture<'a, Result<CutoutOutcome, Error>>;
 }
 
-/// Helper: persist a rendered MP4 (+ optional latents) into `project.folder` and append a new
-/// film `Version` with `OfShot` to `Asset.films` (NEVER deleting or overwriting prior takes!).
+/// Helper for deterministic unit tests: persist a rendered MP4 (+ optional latents) into
+/// `project.folder` and append a new film `Version` with `OfShot` to `Asset.films`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_rendered_film(
     project: &Project,
@@ -1426,6 +1981,7 @@ pub(super) fn record_rendered_film(
     run_id: Option<RunId>,
     loop_id: &str,
 ) -> Result<(String, String), Error> {
+    use super::folder::OfShot;
     let video_sha256 = project.folder.keep(video_path)?;
     let latents_sha256 = match latents_path {
         Some(p) => Some(project.folder.keep(p)?),
@@ -1526,8 +2082,71 @@ pub(super) fn record_rendered_film(
     Ok((film_id, video_sha256))
 }
 
-/// Production Calcifer executor: renders single shots via `vlm::run_call_with_rent(..., false)`
-/// (`allow_rent: false`) and stores every film in `Asset.films` + cutouts in `private_io::cache`.
+fn highest_project_run_number(api: &Api, project: &Project) -> u64 {
+    let Ok(store) = api.calcifer.project_store(&project.id) else {
+        return 0;
+    };
+    store
+        .runs(&RunFilter {
+            limit: 1,
+            ..Default::default()
+        })
+        .ok()
+        .and_then(|(rows, _, _)| rows.first().map(|r| r.number))
+        .unwrap_or(0)
+}
+
+fn meter_cutout_runs_since(
+    api: &Api,
+    project: &Project,
+    before_run_num: u64,
+    upstream_films: &BTreeSet<String>,
+    fallback_per_cutout: u64,
+) -> u64 {
+    let Ok(store) = api.calcifer.project_store(&project.id) else {
+        return 0;
+    };
+    let Ok((rows, _, _)) = store.runs(&RunFilter {
+        limit: 32,
+        ..Default::default()
+    }) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for row in rows {
+        if row.number <= before_run_num {
+            break;
+        }
+        if row.target != FINDER {
+            continue;
+        }
+        if !upstream_films.is_empty() {
+            let matches_film = row
+                .spec
+                .payload
+                .as_ref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.0.get()).ok())
+                .and_then(|v| v.get("video").and_then(Value::as_str).map(str::to_owned))
+                .is_some_and(|sha| upstream_films.contains(&sha));
+            if !matches_film {
+                continue;
+            }
+        }
+        total = total.saturating_add(meter_run_usd_micros(
+            api,
+            project,
+            row.id.as_str(),
+            fallback_per_cutout,
+        ));
+    }
+    total
+}
+
+/// Production Calcifer executor: delegates single-shot rendering directly to Calcifer's real
+/// single-shot timeline path (`super::render` with `video_shot` + `video_makes`, pinned to a
+/// ready machine with `allow_rent: false`) so it shares `project.timelines` serialization,
+/// pre-dispatch snapshots, `Walk::cut_out` warnings, `voice_owner`, non-duplicated refs,
+/// `self.cut`, `Asset.films`, and live Machine Queue visibility.
 pub(super) struct CalciferLoopExecutor;
 
 impl LoopExecutor for CalciferLoopExecutor {
@@ -1540,12 +2159,20 @@ impl LoopExecutor for CalciferLoopExecutor {
         shot_id: &'a str,
         target_on: &'a [On],
         hub: &'a str,
-        loop_id: &'a str,
-        cancel: watch::Receiver<bool>,
+        _loop_id: &'a str,
+        mut cancel: watch::Receiver<bool>,
         active_run: Arc<Mutex<Option<RunId>>>,
+        on_run_began: OnRunBegan,
     ) -> BoxFuture<'a, Result<ShotRenderOutcome, Error>> {
         Box::pin(async move {
-            let quote = quote_ready_machine(api, project, target_on)?;
+            let quote = quote_ready_machine_for_box(
+                api,
+                project,
+                Some(box_id),
+                Some(box_name),
+                &[shot_id.to_owned()],
+                target_on,
+            )?;
             if quote.target_machine.is_none() {
                 return Err(Error::new(
                     Kind::Unavailable,
@@ -1554,436 +2181,290 @@ impl LoopExecutor for CalciferLoopExecutor {
                 ));
             }
 
-            // Phase 1: check any uncached `ShotRef::whom` cutouts (run FINDER with `allow_rent: false`
-            // and meter actual cost from RunJournal, strictly outside any vault lease).
-            let mut cutout_metered_total: u64 = 0;
-            let (live_name, uncached_specs, tool_hint) = {
+            let before_run_num = highest_project_run_number(api, project);
+            let (live_name, upstream_films) = {
                 let _access = vault::admit_root(&project.root).await?;
                 project.require_view()?;
-                let (live_name, _, tl_opt) = director_chat::current_box_by_id(project, box_id, box_name)?;
+                let (live_name, _, tl_opt) =
+                    director_chat::current_box_by_id(project, box_id, box_name)?;
                 let mut timeline = tl_opt.ok_or_else(|| {
                     Error::new(Kind::Validation, "no_timeline", "Video node has no saved timeline.")
                 })?;
-                let doc = Doc::load(&project.folder)?;
-                let lock = project.folder.lock()?;
-                let i = doc.find(&live_name).ok_or_else(|| {
-                    Error::new(Kind::NotFound, "asset_unknown", format!("Missing box `{live_name}`."))
-                })?;
-                let stand = doc.stand(&lock);
-                let schedule = timeline.schedule().map_err(|cycle| {
-                    Error::new(
-                        Kind::Validation,
-                        "timeline_cycle",
-                        format!("Cyclic shot dependency: {}.", cycle.cycle_shots.join(" -> ")),
-                    )
-                })?;
-                video_timeline::shots_now(
-                    &timeline,
-                    &schedule.order,
-                    &doc,
-                    &lock,
-                    &stand,
-                    i,
-                    &BTreeSet::new(),
-                    None,
-                )
-                    .put_in(&mut timeline);
-                let goes = video_timeline::h3_goes();
-                let assembly = timeline
-                    .compile_assembly(&goes)
-                    .map_err(|e| Error::new(Kind::Validation, "timeline_compile", e.to_string()))?;
-                let shot = timeline.shot(shot_id).cloned().ok_or_else(|| {
-                    Error::new(
+                if timeline.shot(shot_id).is_none() {
+                    return Err(Error::new(
                         Kind::Validation,
                         "unknown_shot",
                         format!("Timeline on `{live_name}` has no shot `{shot_id}`."),
+                    ));
+                }
+
+                // Deduplicate against any in-flight manual/concurrent render on the same video box
+                // so neither the loop nor manual Render can pay for the same shot twice concurrently.
+                let walk_now = project.folder.walk_now()?;
+                let box_key = name_key(&live_name);
+                let in_flight_for_box = walk_now
+                    .pending
+                    .values()
+                    .any(|p| p.box_id == box_id || name_key(&p.asset) == box_key)
+                    || walk_now
+                        .walk
+                        .asks
+                        .iter()
+                        .any(|ask| ask.takes.iter().any(|t| name_key(&t.asset) == box_key));
+                if in_flight_for_box {
+                    return Ok(ShotRenderOutcome {
+                        run_id: None,
+                        film_id: None,
+                        video_sha256: None,
+                        metered_usd_micros: Some(0),
+                        failed_message: Some(format!(
+                            "A render for `{live_name}` is already in progress; wait for it to finish before rendering `{shot_id}`."
+                        )),
+                        canceled: false,
+                    });
+                }
+
+                let mut upstream_films = BTreeSet::new();
+                if let (Ok(doc), Ok(lock)) = (Doc::load(&project.folder), project.folder.lock())
+                    && let Some(i) = doc.find(&live_name)
+                    && let Ok(schedule) = timeline.schedule()
+                {
+                    let stand = doc.stand(&lock);
+                    video_timeline::shots_now(
+                        &timeline,
+                        &schedule.order,
+                        &doc,
+                        &lock,
+                        &stand,
+                        i,
+                        &BTreeSet::new(),
+                        None,
                     )
-                })?;
-                let tool_hint = if assembly.edit_plates.contains_key(&shot.id) {
-                    "_/minimax-h3/edit"
-                } else {
-                    "_/minimax-h3/generate"
-                };
-                let home = api.machines.hubs.home();
-                let dir = cutouts::cutout_cache_dir(&project.folder, home)?;
-                let mut missing = Vec::new();
-                for spec in cutouts::wanted_for_shot(&live_name, &timeline, &shot)? {
-                    if spec.kept(&dir)?.is_none() {
-                        missing.push(spec);
+                    .put_in(&mut timeline);
+                    if let Some(shot) = timeline.shot(shot_id)
+                        && let Ok(specs) = cutouts::wanted_for_shot(&live_name, &timeline, shot)
+                    {
+                        for spec in specs {
+                            upstream_films.insert(spec.film);
+                        }
                     }
                 }
-                (live_name, missing, tool_hint)
+                (live_name, upstream_films)
             };
 
-            if !uncached_specs.is_empty() {
-                let mut by_film: BTreeMap<String, Vec<cutouts::CutoutSpec>> = BTreeMap::new();
-                for spec in uncached_specs {
-                    by_film.entry(spec.film.clone()).or_default().push(spec);
+            // Delegate strictly to Calcifer's real single-shot timeline path (`video_shot` +
+            // `video_makes`), pinned to the already-ready target machine (`allow_rent: false`).
+            let asked = Runs {
+                names: vec![live_name.clone()],
+                n: 1,
+                on: quote.target_on.clone(),
+                hub: hub.to_owned(),
+                approve: false,
+                join: false,
+                pickup: None,
+                question: None,
+                pasted: vec![],
+                character_look: None,
+                video_shot: Some(shot_id.to_owned()),
+                video_span: None,
+                video_makes: Some(vec![shot_id.to_owned()]),
+                returned: vec![],
+                seeds: vec![],
+                takes: vec![],
+                gpus: None,
+                agreed: None,
+                rewriter: Some("off".to_owned()),
+                no_enhance: true,
+                downloads: false,
+            };
+            let asked_reply = match super::render(api, &project.id, asked).await {
+                Ok(reply) => reply,
+                Err(refusal) => {
+                    return Ok(ShotRenderOutcome {
+                        run_id: None,
+                        film_id: None,
+                        video_sha256: None,
+                        metered_usd_micros: Some(0),
+                        failed_message: Some(refusal.0.message.clone()),
+                        canceled: *cancel.borrow(),
+                    });
                 }
-                let home = api.machines.hubs.home();
-                for (film_sha, specs) in by_film {
-                    let captured_id: Arc<Mutex<Option<RunId>>> = Arc::new(Mutex::new(None));
-                    let captured_cb = captured_id.clone();
-                    let active_cb = active_run.clone();
-                    let place = Place {
-                        project: Some(project.id.clone()),
-                        on: quote.target_on.clone(),
-                        hub: hub.to_owned(),
-                        priority: Priority::Normal,
-                        cancel: Some(cancel.clone()),
-                        began: Some(Box::new(move |rid| {
-                            *captured_cb
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(rid.clone());
-                            *active_cb
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(rid.clone());
-                        })),
-                        ..Default::default()
-                    };
-                    let asks = Map::from_iter([
-                        ("video".to_owned(), json!(film_sha)),
-                        (
-                            "look_for".to_owned(),
-                            specs.iter().map(|s| s.look.clone()).collect(),
-                        ),
-                    ]);
-                    let res =
-                        vlm::run_call_with_rent(api, place, FINDER, asks, None, false).await;
+            };
+            let Some(take_key) = asked_reply.takes.first().cloned() else {
+                let msg = asked_reply
+                    .said
+                    .into_iter()
+                    .map(|s| s.message)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok(ShotRenderOutcome {
+                    run_id: None,
+                    film_id: None,
+                    video_sha256: None,
+                    metered_usd_micros: Some(0),
+                    failed_message: Some(if msg.is_empty() {
+                        format!("Shot `{shot_id}` was not queued for rendering.")
+                    } else {
+                        msg
+                    }),
+                    canceled: *cancel.borrow(),
+                });
+            };
+
+            let mut edits = crate::events::edits();
+            let mut stop_sig = api.stop_signal();
+            let mut captured_run_id: Option<RunId> = None;
+            let mut cancel_sent = false;
+            loop {
+                if *cancel.borrow() && !cancel_sent {
+                    cancel_sent = true;
+                    let _ = super::stop_jobs(
+                        api,
+                        project,
+                        &|_asset, job| job == take_key,
+                        &|_| "Stopped by user.".to_owned(),
+                    );
+                }
+
+                if vault::hidden(&project.root) || *stop_sig.borrow() {
+                    break;
+                }
+                let walk_now = match project.folder.walk_now() {
+                    Ok(w) => w,
+                    Err(_) => break,
+                };
+                if captured_run_id.is_none()
+                    && let Some(pending) = walk_now
+                        .pending
+                        .values()
+                        .find(|p| p.job == take_key && p.run > 0)
+                    && let Ok(store) = api.calcifer.project_store(&project.id)
+                    && let Ok(Some(row)) = store.run_by_number(pending.run)
+                {
+                    captured_run_id = Some(row.id.clone());
                     *active_run
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    let rid = captured_id
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    if let Some(ref r) = rid {
-                        cutout_metered_total = cutout_metered_total.saturating_add(
-                            meter_run_usd_micros(
-                                api,
-                                project,
-                                r.as_str(),
-                                quote.estimated_per_cutout_usd_micros,
-                            ),
-                        );
-                    }
-                    match res {
-                        Ok(run) => {
-                            let _access = vault::admit_root(&project.root).await?;
-                            project.require_view()?;
-                            let dir = cutouts::cutout_cache_dir(&project.folder, home)?;
-                            for (n, still) in Still::of(&run) {
-                                let Some(spec) = specs.get(n) else { continue };
-                                if let Some(file) = run
-                                    .output
-                                    .iter()
-                                    .find(|o| o.name == FOUND && o.index == still.index)
-                                    .and_then(|o| o.path.as_deref())
-                                {
-                                    let file = vault::resolve_path(file)?;
-                                    cutouts::keep_cutout(&dir, &spec.kept_as(), &file).map_err(
-                                        |e| Error::new(Kind::Internal, "cutout_keep", e.to_string()),
-                                    )?;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let canceled = *cancel.borrow() || err.code == "canceled";
-                            return Ok(ShotRenderOutcome {
-                                run_id: rid.map(|r| r.as_str().to_owned()),
-                                film_id: None,
-                                video_sha256: None,
-                                metered_usd_micros: Some(cutout_metered_total),
-                                failed_message: Some(err.message.clone()),
-                                canceled,
-                            });
-                        }
-                    }
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row.id.clone());
+                    on_run_began(row.id.as_str());
+                }
+
+                let in_asks = walk_now
+                    .walk
+                    .asks
+                    .iter()
+                    .any(|a| a.takes.iter().any(|t| t.key == take_key));
+                let in_pending = walk_now.pending.values().any(|p| p.job == take_key);
+                if !in_asks && !in_pending {
+                    break;
+                }
+
+                tokio::select! {
+                    _ = edits.changed() => {}
+                    _ = cancel.changed(), if !cancel_sent => {}
+                    _ = stop_sig.changed() => {}
+                    () = tokio::time::sleep(Duration::from_millis(75)) => {}
                 }
             }
 
-            // Phase 2: Resolve H3 package outside any vault lease (J8).
-            let package = host::Host::for_project(api, &project.id)
-                .package(hub, tool_hint, &project.folder.dir, &quote.target_on, "", None)
-                .await?;
-
-            // Phase 3: Prepare H3 shot inputs and bind under bounded vault lease.
-            let (tool_target, payload, expected_offset, holds_frames, carry_frames, used_seed) = {
-                let _access = vault::admit_root(&project.root).await?;
-                project.require_view()?;
-                let (live_name_now, _, tl_opt) =
-                    director_chat::current_box_by_id(project, box_id, &live_name)?;
-                let mut timeline = tl_opt.ok_or_else(|| {
-                    Error::new(Kind::Validation, "no_timeline", "Video node has no saved timeline.")
-                })?;
-                let doc = Doc::load(&project.folder)?;
-                let lock = project.folder.lock()?;
-                let i = doc.find(&live_name_now).ok_or_else(|| {
-                    Error::new(Kind::NotFound, "asset_unknown", format!("Missing box `{live_name_now}`."))
-                })?;
-                let stand = doc.stand(&lock);
-                let schedule = timeline.schedule().map_err(|cycle| {
-                    Error::new(
-                        Kind::Validation,
-                        "timeline_cycle",
-                        format!("Cyclic shot dependency: {}.", cycle.cycle_shots.join(" -> ")),
-                    )
-                })?;
-                video_timeline::shots_now(
-                    &timeline,
-                    &schedule.order,
-                    &doc,
-                    &lock,
-                    &stand,
-                    i,
-                    &BTreeSet::new(),
-                    None,
-                )
-                    .put_in(&mut timeline);
-
-                let goes = video_timeline::h3_goes();
-                let assembly = timeline
-                    .compile_assembly(&goes)
-                    .map_err(|e| Error::new(Kind::Validation, "timeline_compile", e.to_string()))?;
-                let prepared_assembly = video_timeline::prepare_assembly(&project.folder, &assembly)?;
-                let shot = timeline.shot(shot_id).cloned().ok_or_else(|| {
-                    Error::new(
-                        Kind::Validation,
-                        "unknown_shot",
-                        format!("Timeline on `{live_name_now}` has no shot `{shot_id}`."),
-                    )
-                })?;
-                let is_edit = assembly.edit_plates.contains_key(&shot.id);
-                let frame_plan = assembly
-                    .shot_plans
-                    .get(&shot.id)
-                    .copied()
-                    .map(Ok)
-                    .unwrap_or_else(|| ShotFramePlan::for_shot(&shot, &goes, is_edit))
-                    .map_err(|e| Error::new(Kind::Validation, "shot_frame_plan", e.to_string()))?;
-
-                let home = api.machines.hubs.home();
-                let mut found_cutouts = cutouts::Cutouts::new();
-                if let Ok(wanted) = cutouts::wanted_for_shot(&live_name_now, &timeline, &shot)
-                    && !wanted.is_empty()
-                    && let Ok(dir) = cutouts::cutout_cache_dir(&project.folder, home)
-                {
-                    for spec in wanted {
-                        if let Ok(Some(kept)) = spec.kept(&dir) {
-                            found_cutouts.insert(spec.at, kept);
-                        }
-                    }
-                }
-
-                let base_fields = doc.inputs_of(i);
-                let shot_seed = shot
-                    .seed
-                    .or_else(|| Some(project.take_draft_seed(&format!("{live_name_now}:{}", shot.id))));
-                let prep = video_timeline::prepare_shot_inputs(
-                    &project.folder,
-                    home,
-                    &timeline,
-                    &assembly,
-                    &prepared_assembly,
-                    &shot,
-                    frame_plan,
-                    &base_fields,
-                    &doc,
-                    &lock,
-                    &stand,
-                    shot_seed,
-                    false,
-                    &found_cutouts,
-                )?;
-                let maker = package.maker()?.ok_or_else(|| {
-                    Error::new(Kind::Unavailable, "director_tool_missing", "H3 tool has no callable.")
-                })?;
-                let callable = package.callable(&maker.function).ok_or_else(|| {
-                    Error::new(Kind::Unavailable, "director_tool_missing", "Missing H3 callable.")
-                })?;
-                let reserved = package.reserved();
-                let title = package.title();
-                let gone = BTreeSet::new();
-                let call = binder::Call {
-                    name: &live_name_now,
-                    tool: prep.tool,
-                    package: &package.name,
-                    title: &title,
-                    callable: &callable,
-                    fields: &prep.fields,
-                    reserved: &reserved,
-                    doc: &doc,
-                    own: Some(i),
-                    lock: &lock,
-                    stand: &stand,
-                    gone: &gone,
-                    pickup: None,
-                    inline: &prep.inline,
-                    enhanced: None,
-                };
-                let bound = binder::bind(&call)?;
-                let mut payload = bound.payload;
-                if !prep.extra_prompt_refs.is_empty() {
-                    let prompt_val = payload
-                        .entry("prompt".to_owned())
-                        .or_insert_with(|| json!({ "text": "", "references": [] }));
-                    if let Value::Object(obj) = prompt_val {
-                        let refs = obj.entry("references".to_owned()).or_insert_with(|| json!([]));
-                        if let Some(arr) = refs.as_array_mut() {
-                            arr.extend(prep.extra_prompt_refs);
-                        }
-                    }
-                }
-                if let Some(kfs) = prep.keyframes_payload
-                    && maker.accepts.contains("keyframes")
-                {
-                    payload.insert("keyframes".into(), Value::Array(kfs));
-                }
-                if let Some(ff) = prep.first_frame
-                    && maker.accepts.contains("first_frame")
-                {
-                    payload.insert("first_frame".into(), json!(ff));
-                }
-                if let Some(lf) = prep.last_frame
-                    && maker.accepts.contains("last_frame")
-                {
-                    payload.insert("last_frame".into(), json!(lf));
-                }
-                let expected_offset = if let Some(handoff) = prep.pickup_handoff {
-                    payload.insert("pickup".into(), handoff.wire_pickup);
-                    handoff.expected_content_offset
-                } else {
-                    0
-                };
-                let used_seed = payload.get("seed").and_then(Value::as_u64).or(shot_seed);
-                if let Some(seed) = used_seed
-                    && maker.accepts.contains("seed")
-                {
-                    payload.insert("seed".into(), json!(seed));
-                }
-                let carried_for_latents = payload
-                    .get("carried_frames")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(22);
-
-                (
-                    maker.target(),
-                    payload,
-                    expected_offset,
-                    frame_plan.new_model_frames,
-                    carried_for_latents,
-                    used_seed,
-                )
-            };
-
-            let captured_id: Arc<Mutex<Option<RunId>>> = Arc::new(Mutex::new(None));
-            let captured_for_cb = captured_id.clone();
-            let active_for_cb = active_run.clone();
-            let place = Place {
-                project: Some(project.id.clone()),
-                on: quote.target_on.clone(),
-                hub: hub.to_owned(),
-                priority: Priority::Normal,
-                cancel: Some(cancel.clone()),
-                began: Some(Box::new(move |rid| {
-                    *captured_for_cb
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.clone());
-                    *active_for_cb
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.clone());
-                })),
-                ..Default::default()
-            };
-
-            let run_res =
-                vlm::run_call_with_rent(api, place, &tool_target, payload, None, false).await;
             *active_run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            let dispatched_run_id = captured_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
 
-            match run_res {
-                Ok(run) => {
-                    let rid_str = run.id.as_str().to_owned();
-                    let metered = cutout_metered_total.saturating_add(meter_run_usd_micros(
+            let landed = {
+                let _access = vault::admit_root(&project.root).await?;
+                project.require_view()?;
+                let live_name_now = director_chat::current_box_by_id(project, box_id, &live_name)
+                    .map(|(n, _, _)| n)
+                    .unwrap_or_else(|_| live_name.clone());
+                let lock = project.folder.lock()?;
+                lock.asset(&live_name_now).and_then(|asset| {
+                    asset
+                        .films
+                        .iter()
+                        .find(|f| f.of_shot.as_ref().is_some_and(|of| of.asked == take_key))
+                        .cloned()
+                })
+            };
+
+            let shot_run_id = landed
+                .as_ref()
+                .and_then(|f| f.run_id.as_ref().map(|r| r.as_str().to_owned()))
+                .or_else(|| captured_run_id.as_ref().map(|r| r.as_str().to_owned()));
+            if let Some(ref rid) = shot_run_id
+                && captured_run_id.is_none()
+            {
+                on_run_began(rid);
+            }
+
+            let shot_metered = shot_run_id
+                .as_deref()
+                .map(|rid| {
+                    meter_run_usd_micros(
                         api,
                         project,
-                        &rid_str,
+                        rid,
                         quote.estimated_per_render_usd_micros,
-                    ));
-                    let video_out = run
-                        .output
-                        .iter()
-                        .find(|o| o.name == "video")
-                        .and_then(|o| o.path.as_deref())
-                        .ok_or_else(|| {
-                            Error::new(
-                                Kind::Internal,
-                                "director_missing_video",
-                                format!("Shot `{shot_id}` run completed without a video output."),
-                            )
-                        })?;
-                    let latents_out = run
-                        .output
-                        .iter()
-                        .find(|o| o.name == "latents")
-                        .and_then(|o| o.path.as_deref());
-                    let _access = vault::admit_root(&project.root).await?;
-                    project.require_view()?;
-                    let video_path = vault::resolve_path(video_out)?;
-                    let latents_path = latents_out.map(vault::resolve_path).transpose()?;
-                    let (film_id, video_sha256) = record_rendered_film(
-                        project,
-                        &live_name,
-                        shot_id,
-                        &video_path,
-                        latents_path.as_deref(),
-                        expected_offset,
-                        holds_frames,
-                        carry_frames,
-                        used_seed,
-                        Some(run.number),
-                        Some(run.id.clone()),
-                        loop_id,
-                    )?;
-                    Ok(ShotRenderOutcome {
-                        run_id: Some(rid_str),
-                        film_id: Some(film_id),
-                        video_sha256: Some(video_sha256),
-                        metered_usd_micros: Some(metered),
-                        failed_message: None,
-                        canceled: false,
+                    )
+                })
+                .unwrap_or(0);
+            let cutout_metered = meter_cutout_runs_since(
+                api,
+                project,
+                before_run_num,
+                &upstream_films,
+                quote.estimated_per_cutout_usd_micros,
+            );
+            let total_metered = shot_metered.saturating_add(cutout_metered);
+
+            if let Some(film) = landed {
+                Ok(ShotRenderOutcome {
+                    run_id: shot_run_id,
+                    film_id: Some(film.id),
+                    video_sha256: film.files.get("video").cloned(),
+                    metered_usd_micros: Some(total_metered),
+                    failed_message: None,
+                    canceled: *cancel.borrow(),
+                })
+            } else {
+                let board = project.jobs.board();
+                let mut reason = board
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == take_key)
+                    .and_then(|j| {
+                        j.error
+                            .as_ref()
+                            .map(|e| e.message.clone())
+                            .or_else(|| j.why.clone())
                     })
+                    .or_else(|| {
+                        board
+                            .ended
+                            .as_ref()
+                            .and_then(|e| e.error.as_ref().map(|err| err.message.clone()))
+                    });
+                if reason.is_none()
+                    && let Some(ref rid) = shot_run_id
+                    && let Ok(store) = api.calcifer.project_store(&project.id)
+                    && let Ok(Some(row)) = store.run(rid)
+                {
+                    reason = row.reason.map(|r| r.message);
                 }
-                Err(err) => {
-                    let canceled = *cancel.borrow() || err.code == "canceled";
-                    let metered = dispatched_run_id
-                        .as_ref()
-                        .map(|rid| {
-                            cutout_metered_total.saturating_add(meter_run_usd_micros(
-                                api,
-                                project,
-                                rid.as_str(),
-                                quote.estimated_per_render_usd_micros,
-                            ))
-                        })
-                        .or_else(|| (cutout_metered_total > 0).then_some(cutout_metered_total));
-                    Ok(ShotRenderOutcome {
-                        run_id: dispatched_run_id.map(|r| r.as_str().to_owned()),
-                        film_id: None,
-                        video_sha256: None,
-                        metered_usd_micros: metered,
-                        failed_message: Some(err.message.clone()),
-                        canceled,
-                    })
-                }
+                let canceled = *cancel.borrow() || cancel_sent;
+                Ok(ShotRenderOutcome {
+                    run_id: shot_run_id,
+                    film_id: None,
+                    video_sha256: None,
+                    metered_usd_micros: Some(total_metered),
+                    failed_message: Some(reason.unwrap_or_else(|| {
+                        if canceled {
+                            "Stopped by user.".to_owned()
+                        } else {
+                            format!("Shot `{shot_id}` render did not complete.")
+                        }
+                    })),
+                    canceled,
+                })
             }
         })
     }
@@ -2004,6 +2485,7 @@ impl LoopExecutor for CalciferLoopExecutor {
         hub: &'a str,
         cancel: watch::Receiver<bool>,
         active_run: Arc<Mutex<Option<RunId>>>,
+        on_run_began: OnRunBegan,
     ) -> BoxFuture<'a, Result<CutoutOutcome, Error>> {
         Box::pin(async move {
             let look = json!({
@@ -2041,6 +2523,7 @@ impl LoopExecutor for CalciferLoopExecutor {
             let captured_id: Arc<Mutex<Option<RunId>>> = Arc::new(Mutex::new(None));
             let captured_for_cb = captured_id.clone();
             let active_for_cb = active_run.clone();
+            let began_cb = on_run_began.clone();
             let place = Place {
                 project: Some(project.id.clone()),
                 on: quote.target_on.clone(),
@@ -2054,6 +2537,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                     *active_for_cb
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.clone());
+                    began_cb(rid.as_str());
                 })),
                 ..Default::default()
             };
@@ -2262,6 +2746,13 @@ pub(super) async fn prepare_start(
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     let (box_id, live_name, _) = director_chat::resolve_video_box(project, box_name)?;
+    if !is_loop_enabled(project, &box_id)? {
+        return Err(Error::new(
+            Kind::Conflict,
+            "director_loop_disabled",
+            "Auto-direct is turned off for this video node. Turn it on before starting the loop.",
+        ));
+    }
     let mut state = load_and_reconcile(api, project, &box_id)?.ok_or_else(|| {
         Error::new(
             Kind::Conflict,
@@ -2294,7 +2785,14 @@ pub(super) async fn prepare_start(
         ));
     }
 
-    let quote = quote_ready_machine(api, project, &req.on)?;
+    let quote = quote_ready_machine_for_box(
+        api,
+        project,
+        Some(&box_id),
+        Some(&live_name),
+        &state.allowed_shots,
+        &req.on,
+    )?;
     if quote.target_machine.is_none() {
         state.status = DirectorLoopStatus::Stopped;
         state.status_message = NO_READY_MACHINE_MSG.to_owned();
@@ -2316,6 +2814,8 @@ pub(super) async fn prepare_start(
     }
     state.estimated_per_render_usd_micros = quote.estimated_per_render_usd_micros;
     state.estimated_per_cutout_usd_micros = quote.estimated_per_cutout_usd_micros;
+    state.estimated_per_vlm_usd_micros = quote.estimated_per_vlm_usd_micros;
+    state.max_single_render_overrun_usd_micros = quote.max_single_render_overrun_usd_micros;
     state.is_local_machine = quote.is_local_machine;
     state.target_machine = quote.target_machine;
     state.target_on = quote.target_on;
@@ -2428,6 +2928,13 @@ pub(super) async fn prepare_resume(
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     let (box_id, live_name, _) = director_chat::resolve_video_box(project, box_name)?;
+    if !is_loop_enabled(project, &box_id)? {
+        return Err(Error::new(
+            Kind::Conflict,
+            "director_loop_disabled",
+            "Auto-direct is turned off for this video node. Turn it on before resuming.",
+        ));
+    }
     let mut state = load_and_reconcile(api, project, &box_id)?.ok_or_else(|| {
         Error::new(
             Kind::Conflict,
@@ -2462,7 +2969,14 @@ pub(super) async fn prepare_resume(
     } else {
         &req.on
     };
-    let quote = quote_ready_machine(api, project, requested_on)?;
+    let quote = quote_ready_machine_for_box(
+        api,
+        project,
+        Some(&box_id),
+        Some(&live_name),
+        &state.allowed_shots,
+        requested_on,
+    )?;
     if quote.target_machine.is_none() {
         state.status = DirectorLoopStatus::Stopped;
         state.status_message = NO_READY_MACHINE_MSG.to_owned();
@@ -2481,6 +2995,8 @@ pub(super) async fn prepare_resume(
     state.is_local_machine = quote.is_local_machine;
     state.estimated_per_render_usd_micros = quote.estimated_per_render_usd_micros;
     state.estimated_per_cutout_usd_micros = quote.estimated_per_cutout_usd_micros;
+    state.estimated_per_vlm_usd_micros = quote.estimated_per_vlm_usd_micros;
+    state.max_single_render_overrun_usd_micros = quote.max_single_render_overrun_usd_micros;
     if !req.hub.is_empty() {
         state.hub = req.hub;
     }
@@ -2510,20 +3026,57 @@ pub(super) async fn spawn_start_with<F, E>(
     executor: Arc<E>,
 ) -> Result<(DirectorLoopView, Option<oneshot::Receiver<Result<DirectorLoopView, Error>>>), Error>
 where
-    F: FnOnce(watch::Receiver<bool>, Vec<On>, String) -> Arc<dyn DirectorModel>,
+    F: FnOnce(
+        watch::Receiver<bool>,
+        Vec<On>,
+        String,
+        Arc<Mutex<Option<RunId>>>,
+        OnRunBegan,
+    ) -> Arc<dyn DirectorModel>,
+    E: LoopExecutor + 'static,
+{
+    spawn_start_with_rounds(api, project, box_name, req, make_model, executor, None).await
+}
+
+/// `spawn_start_with` with an optional explicit `max_rounds_override` (used by tests verifying
+/// clean terminal status on `max_rounds`).
+pub(super) async fn spawn_start_with_rounds<F, E>(
+    api: &Arc<Api>,
+    project: &Arc<Project>,
+    box_name: &str,
+    req: DirectorLoopStart,
+    make_model: F,
+    executor: Arc<E>,
+    max_rounds_override: Option<usize>,
+) -> Result<(DirectorLoopView, Option<oneshot::Receiver<Result<DirectorLoopView, Error>>>), Error>
+where
+    F: FnOnce(
+        watch::Receiver<bool>,
+        Vec<On>,
+        String,
+        Arc<Mutex<Option<RunId>>>,
+        OnRunBegan,
+    ) -> Arc<dyn DirectorModel>,
     E: LoopExecutor + 'static,
 {
     let (view, runner) = prepare_start(api, project, box_name, req).await?;
     let Some((box_id, live_name, state, guard, cancel_rx, pause_rx, active_run)) = runner else {
         return Ok((view, None));
     };
-    let model = make_model(cancel_rx.clone(), state.target_on.clone(), state.hub.clone());
+    let (vlm_dispatched, vlm_on_began) = make_run_began_tracker(project, &box_id);
+    let model = make_model(
+        cancel_rx.clone(),
+        state.target_on.clone(),
+        state.hub.clone(),
+        active_run.clone(),
+        vlm_on_began,
+    );
     let (tx, rx) = oneshot::channel();
     let api_bg = api.clone();
     let project_bg = project.clone();
     project.spawn(async move {
         let _activity = api_bg.projects.track_submit(&api_bg, &project_bg.root);
-        let res = execute_autonomous_loop(
+        let res = execute_autonomous_loop_inner(
             api_bg,
             project_bg,
             box_id,
@@ -2533,8 +3086,10 @@ where
             cancel_rx,
             pause_rx,
             active_run,
+            vlm_dispatched,
             model.as_ref(),
             executor.as_ref(),
+            max_rounds_override,
         )
         .await;
         let _ = tx.send(res);
@@ -2552,20 +3107,33 @@ pub(super) async fn spawn_resume_with<F, E>(
     executor: Arc<E>,
 ) -> Result<(DirectorLoopView, Option<oneshot::Receiver<Result<DirectorLoopView, Error>>>), Error>
 where
-    F: FnOnce(watch::Receiver<bool>, Vec<On>, String) -> Arc<dyn DirectorModel>,
+    F: FnOnce(
+        watch::Receiver<bool>,
+        Vec<On>,
+        String,
+        Arc<Mutex<Option<RunId>>>,
+        OnRunBegan,
+    ) -> Arc<dyn DirectorModel>,
     E: LoopExecutor + 'static,
 {
     let (view, runner) = prepare_resume(api, project, box_name, req).await?;
     let Some((box_id, live_name, state, guard, cancel_rx, pause_rx, active_run)) = runner else {
         return Ok((view, None));
     };
-    let model = make_model(cancel_rx.clone(), state.target_on.clone(), state.hub.clone());
+    let (vlm_dispatched, vlm_on_began) = make_run_began_tracker(project, &box_id);
+    let model = make_model(
+        cancel_rx.clone(),
+        state.target_on.clone(),
+        state.hub.clone(),
+        active_run.clone(),
+        vlm_on_began,
+    );
     let (tx, rx) = oneshot::channel();
     let api_bg = api.clone();
     let project_bg = project.clone();
     project.spawn(async move {
         let _activity = api_bg.projects.track_submit(&api_bg, &project_bg.root);
-        let res = execute_autonomous_loop(
+        let res = execute_autonomous_loop_inner(
             api_bg,
             project_bg,
             box_id,
@@ -2575,8 +3143,10 @@ where
             cancel_rx,
             pause_rx,
             active_run,
+            vlm_dispatched,
             model.as_ref(),
             executor.as_ref(),
+            None,
         )
         .await;
         let _ = tx.send(res);
@@ -2689,7 +3259,8 @@ fn compact_watch_history(
 }
 
 /// Verify that `edit_video_timeline` ops stay strictly inside `state.allowed_shots` (never
-/// deleting or modifying unapproved shots).
+/// deleting any shot, never modifying unapproved shots, and never altering `edit_sources`,
+/// `audio_tracks`, or clips outside the approved shots).
 fn check_loop_edit_scope(
     state: &DirectorLoopState,
     current_tl: Option<&Timeline>,
@@ -2698,12 +3269,17 @@ fn check_loop_edit_scope(
     use timeline_edit::TimelineOp;
     for op in ops {
         match op {
-            TimelineOp::UpsertShot { id, .. } | TimelineOp::DeleteShot { id, .. } => {
+            TimelineOp::UpsertShot { id, .. } => {
                 if !state.is_shot_allowed(id) {
                     return Err(format!(
                         "Shot `{id}` is outside this director loop's approved shot scope."
                     ));
                 }
+            }
+            TimelineOp::DeleteShot { id, .. } => {
+                return Err(format!(
+                    "The autonomous director loop cannot delete shot `{id}`."
+                ));
             }
             TimelineOp::SetKeyframes { shot_id, .. } | TimelineOp::SetRefs { shot_id, .. } => {
                 if !state.is_shot_allowed(shot_id) {
@@ -2719,32 +3295,187 @@ fn check_loop_edit_scope(
                         clip.shot_id
                     ));
                 }
+                if let Some(tl) = current_tl
+                    && let Some(existing) = tl
+                        .clips
+                        .iter()
+                        .find(|c| name_key(&c.id) == name_key(&clip.id))
+                    && !state.is_shot_allowed(&existing.shot_id)
+                {
+                    return Err(format!(
+                        "Clip `{}` belongs to unapproved shot `{}` and cannot be modified.",
+                        existing.id, existing.shot_id
+                    ));
+                }
             }
-            TimelineOp::ReplacePlan { shots, .. } => {
-                if let Some(tl) = current_tl {
-                    let incoming: BTreeSet<String> = shots.iter().map(|s| name_key(&s.id)).collect();
-                    for existing in &tl.shots {
-                        if !state.is_shot_allowed(&existing.id)
-                            && !incoming.contains(&name_key(&existing.id))
-                        {
-                            return Err(format!(
-                                "ReplacePlan cannot remove unapproved shot `{}`.",
-                                existing.id
-                            ));
-                        }
+            TimelineOp::DeleteClip { id } => {
+                let allowed_clip = current_tl.and_then(|tl| {
+                    tl.clips
+                        .iter()
+                        .find(|c| name_key(&c.id) == name_key(id))
+                        .map(|c| state.is_shot_allowed(&c.shot_id))
+                });
+                if allowed_clip != Some(true) {
+                    return Err(format!(
+                        "Clip `{id}` is outside this director loop's approved shots and cannot be deleted."
+                    ));
+                }
+            }
+            TimelineOp::SetBoundary { clip_id, .. } => {
+                let allowed_clip = current_tl.and_then(|tl| {
+                    tl.clips
+                        .iter()
+                        .find(|c| name_key(&c.id) == name_key(clip_id))
+                        .map(|c| state.is_shot_allowed(&c.shot_id))
+                });
+                if allowed_clip != Some(true) {
+                    return Err(format!(
+                        "Boundary on clip `{clip_id}` is outside this director loop's approved shots."
+                    ));
+                }
+            }
+            TimelineOp::UpsertEditSource { .. } | TimelineOp::DeleteEditSource { .. } => {
+                return Err(
+                    "The autonomous director loop cannot add, remove, or modify edit_sources."
+                        .to_owned(),
+                );
+            }
+            TimelineOp::UpsertAudioTrack { .. } | TimelineOp::DeleteAudioTrack { .. } => {
+                return Err(
+                    "The autonomous director loop cannot add, remove, or modify audio_tracks."
+                        .to_owned(),
+                );
+            }
+            TimelineOp::ReplacePlan {
+                shots,
+                edit_sources,
+                audio_tracks,
+                ..
+            } => {
+                let Some(tl) = current_tl else {
+                    return Err(
+                        "ReplacePlan cannot create a brand-new timeline during an autonomous director loop."
+                            .to_owned(),
+                    );
+                };
+                if edit_sources.is_some() {
+                    return Err(
+                        "ReplacePlan cannot add, remove, or modify edit_sources during an autonomous director loop."
+                            .to_owned(),
+                    );
+                }
+                if audio_tracks.is_some() {
+                    return Err(
+                        "ReplacePlan cannot add, remove, or modify audio_tracks during an autonomous director loop."
+                            .to_owned(),
+                    );
+                }
+                let incoming: BTreeSet<String> = shots.iter().map(|s| name_key(&s.id)).collect();
+                for existing in &tl.shots {
+                    if !incoming.contains(&name_key(&existing.id)) {
+                        return Err(format!(
+                            "ReplacePlan cannot delete or remove shot `{}`.",
+                            existing.id
+                        ));
+                    }
+                }
+                let existing_keys: BTreeSet<String> =
+                    tl.shots.iter().map(|s| name_key(&s.id)).collect();
+                for spec in shots {
+                    if !existing_keys.contains(&name_key(&spec.id)) {
+                        return Err(format!(
+                            "ReplacePlan cannot add new shot `{}` during an autonomous director loop.",
+                            spec.id
+                        ));
                     }
                 }
             }
-            TimelineOp::DeleteClip { .. }
-            | TimelineOp::SetBoundary { .. }
-            | TimelineOp::UpsertEditSource { .. }
-            | TimelineOp::DeleteEditSource { .. }
-            | TimelineOp::UpsertAudioTrack { .. }
-            | TimelineOp::DeleteAudioTrack { .. }
-            | TimelineOp::UpdateContinuityLedger { .. } => {}
+            TimelineOp::UpdateContinuityLedger { .. } => {}
         }
     }
     Ok(())
+}
+
+/// Post-apply structural diff guard ensuring NO op (including `replace_plan`) altered any field of
+/// an unapproved shot, deleted or added any shot, or altered `edit_sources`, `audio_tracks`, or
+/// clips belonging to unapproved shots.
+fn check_loop_timeline_diff(
+    state: &DirectorLoopState,
+    before_opt: Option<&Timeline>,
+    after: &Timeline,
+) -> Result<(), String> {
+    let Some(before) = before_opt else {
+        return Ok(());
+    };
+    let after_by_key: BTreeMap<String, &Shot> = after
+        .shots
+        .iter()
+        .map(|s| (name_key(&s.id), s))
+        .collect();
+    let before_keys: BTreeSet<String> = before.shots.iter().map(|s| name_key(&s.id)).collect();
+
+    for b_shot in &before.shots {
+        let key = name_key(&b_shot.id);
+        let Some(a_shot) = after_by_key.get(&key) else {
+            return Err(format!(
+                "The autonomous director loop cannot delete or remove shot `{}`.",
+                b_shot.id
+            ));
+        };
+        if !state.is_shot_allowed(&b_shot.id) {
+            let mut b_clean = b_shot.clone();
+            b_clean.take = None;
+            let mut a_clean = (*a_shot).clone();
+            a_clean.take = None;
+            if b_clean != a_clean {
+                return Err(format!(
+                    "Shot `{}` is outside this director loop's approved shot scope and cannot be modified.",
+                    b_shot.id
+                ));
+            }
+        }
+    }
+    for a_shot in &after.shots {
+        if !before_keys.contains(&name_key(&a_shot.id)) {
+            return Err(format!(
+                "The autonomous director loop cannot add shot `{}`.",
+                a_shot.id
+            ));
+        }
+    }
+    if before.edit_sources != after.edit_sources {
+        return Err(
+            "The autonomous director loop cannot add, remove, or modify edit_sources.".to_owned(),
+        );
+    }
+    if before.audio_tracks != after.audio_tracks {
+        return Err(
+            "The autonomous director loop cannot add, remove, or modify audio_tracks.".to_owned(),
+        );
+    }
+    let before_unapproved_clips: Vec<_> = before
+        .clips
+        .iter()
+        .filter(|c| !state.is_shot_allowed(&c.shot_id))
+        .collect();
+    let after_unapproved_clips: Vec<_> = after
+        .clips
+        .iter()
+        .filter(|c| !state.is_shot_allowed(&c.shot_id))
+        .collect();
+    if before_unapproved_clips != after_unapproved_clips {
+        return Err(
+            "The autonomous director loop cannot add, remove, or modify clips outside the approved shots."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+enum LoopEditTxOutcome {
+    Applied(timeline_edit::AppliedTimelineEdit, Option<Timeline>),
+    ValidationErrors(Vec<timeline_edit::TimelineValidationError>),
+    ScopeRejected(String),
 }
 
 /// Apply validated `EditVideoTimelineArgs` inside a loop under the loop's single `message_undo_tag`,
@@ -2835,7 +3566,7 @@ async fn apply_loop_timeline_edit(
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     let edit_tags = vec![message_undo_tag.to_owned()];
-    let outcome: Result<Result<(timeline_edit::AppliedTimelineEdit, Option<Timeline>), Vec<timeline_edit::TimelineValidationError>>, Error> =
+    let outcome: Result<LoopEditTxOutcome, Error> =
         history::as_director(&live_name, edit_tags, None, async {
             project.folder.act(|| {
                 let lock = project.folder.lock()?;
@@ -2861,6 +3592,13 @@ async fn apply_loop_timeline_edit(
                     );
                     match timeline_edit::apply_and_validate(parsed_args, current_tl_now.as_ref(), &ctx) {
                         Ok(applied) => {
+                            if let Err(why) = check_loop_timeline_diff(
+                                state,
+                                current_tl_now.as_ref(),
+                                &applied.timeline,
+                            ) {
+                                return Ok(LoopEditTxOutcome::ScopeRejected(why));
+                            }
                             let tl_value = serde_json::to_value(&applied.timeline).map_err(|e| {
                                 Error::internal(
                                     "timeline_serialize",
@@ -2869,9 +3607,9 @@ async fn apply_loop_timeline_edit(
                             })?;
                             history::set_director_words(&applied.summary);
                             written.boxes[idx].set(VIDEO_TIMELINE, tl_value);
-                            Ok(Ok((applied, current_tl_now)))
+                            Ok(LoopEditTxOutcome::Applied(applied, current_tl_now))
                         }
-                        Err(errs) => Ok(Err(errs)),
+                        Err(errs) => Ok(LoopEditTxOutcome::ValidationErrors(errs)),
                     }
                 })
             })
@@ -2879,7 +3617,7 @@ async fn apply_loop_timeline_edit(
         .await;
 
     match outcome? {
-        Ok((applied, prior_tl)) => {
+        LoopEditTxOutcome::Applied(applied, prior_tl) => {
             let before = timeline_edit::notes(prior_tl.as_ref().and_then(|tl| tl.continuity.as_ref()));
             own_notes.extend(
                 timeline_edit::notes(applied.timeline.continuity.as_ref())
@@ -2893,7 +3631,8 @@ async fn apply_loop_timeline_edit(
                 ..Did::default()
             })
         }
-        Err(errs) => {
+        LoopEditTxOutcome::ScopeRejected(why) => Ok(Did::failed(why.clone(), why)),
+        LoopEditTxOutcome::ValidationErrors(errs) => {
             let body = timeline_edit::format_rejection_json(&errs, 1, 3, false, false);
             Ok(Did::failed(
                 body.to_string(),
@@ -2912,7 +3651,7 @@ async fn wait_flag(rx: &mut watch::Receiver<bool>) {
 
 /// Core Autonomous Director Loop execution engine (runs under `LoopActiveGuard`).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_autonomous_loop(
+async fn execute_autonomous_loop_inner(
     api: Arc<Api>,
     project: Arc<Project>,
     box_id: String,
@@ -2922,8 +3661,10 @@ pub(super) async fn execute_autonomous_loop(
     mut cancel_rx: watch::Receiver<bool>,
     pause_rx: watch::Receiver<bool>,
     active_run: Arc<Mutex<Option<RunId>>>,
+    vlm_dispatched_run: Arc<Mutex<Option<String>>>,
     model: &dyn DirectorModel,
     executor: &dyn LoopExecutor,
+    max_rounds_override: Option<usize>,
 ) -> Result<DirectorLoopView, Error> {
     let message_undo_tag = state
         .message_undo_tag
@@ -2937,7 +3678,9 @@ pub(super) async fn execute_autonomous_loop(
     );
     let tools = loop_tool_schemas();
     let fn_names = loop_function_names();
-    let max_rounds = (state.max_renders as usize).saturating_mul(6).clamp(16, 120);
+    let max_rounds = max_rounds_override
+        .unwrap_or_else(|| (state.max_renders as usize).saturating_mul(6).clamp(16, 120))
+        .max(1);
 
     let (mut messages, mut next_ord, mut last_turn_id) = {
         let _access = vault::admit_root(&project.root).await?;
@@ -2978,7 +3721,8 @@ pub(super) async fn execute_autonomous_loop(
         messages: Vec::new(),
     });
 
-    for _round in 0..max_rounds {
+    for round in 0..max_rounds {
+        let is_last_round = round + 1 == max_rounds;
         if *cancel_rx.borrow() {
             state.status = DirectorLoopStatus::Stopped;
             state.status_message =
@@ -3005,9 +3749,78 @@ pub(super) async fn execute_autonomous_loop(
             break;
         }
 
+        // Check USD budget BEFORE starting each Qwen-4 review/planning step (`cl-1848`).
+        let est_vlm = if state.is_local_machine {
+            0
+        } else {
+            state.estimated_per_vlm_usd_micros
+        };
+        if state.usd_cap_exceeded(est_vlm) {
+            {
+                let _access = vault::admit_root(&project.root).await?;
+                project.require_view()?;
+                let (live_name, _, _) =
+                    director_chat::current_box_by_id(&project, &box_id, &box_name)?;
+                state.candidate_films = build_candidate_films(&project, &live_name, &state, None);
+            }
+            state.status = DirectorLoopStatus::BudgetReached;
+            state.status_message = format!(
+                "USD budget reached (${:.4} spent + ${:.4} estimated Qwen-4 review exceeds ${:.4} cap).",
+                state.spent_usd_micros as f64 / 1_000_000.0,
+                est_vlm as f64 / 1_000_000.0,
+                state.max_usd_micros as f64 / 1_000_000.0,
+            );
+            let after = last_turn_id.clone();
+            let _ = persist_loop_and_turn(
+                &project,
+                &box_id,
+                &box_name,
+                &state,
+                &mut next_ord,
+                &mut last_turn_id,
+                Turn {
+                    after,
+                    ended: state.status_message.clone(),
+                    functions: fn_names.clone(),
+                    ..Turn::default()
+                },
+                String::new(),
+                false,
+                &message_undo_tag,
+            )
+            .await;
+            break;
+        }
+
+        *vlm_dispatched_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if est_vlm > 0 {
+            let _access = vault::admit_root(&project.root).await?;
+            project.require_view()?;
+            state.in_flight_reserved_usd_micros = est_vlm;
+            state.in_flight_run_id = None;
+            save_state(&project, &state)?;
+        }
+
         let reply = tokio::select! {
             biased;
             () = wait_flag(&mut cancel_rx) => {
+                let dispatched = vlm_dispatched_run
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let side_cost = model.take_side_cost_usd_micros();
+                let vlm_cost = if side_cost > 0 {
+                    side_cost
+                } else if let Some(rid) = dispatched.as_deref() {
+                    meter_run_usd_micros(&api, &project, rid, est_vlm)
+                } else {
+                    0
+                };
+                state.spent_usd_micros = state.spent_usd_micros.saturating_add(vlm_cost);
+                state.in_flight_reserved_usd_micros = 0;
+                state.in_flight_run_id = None;
                 state.status = DirectorLoopStatus::Stopped;
                 state.status_message =
                     "Stopped by user. Starting again requires a new approval.".to_owned();
@@ -3018,14 +3831,65 @@ pub(super) async fn execute_autonomous_loop(
                 tools: tools_payload.clone(),
                 messages: messages.clone(),
             }) => match res {
-                Ok(reply) => reply,
+                Ok(reply) => {
+                    let dispatched = vlm_dispatched_run
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let run_id_for_meter = reply.run_id.as_deref().or(dispatched.as_deref());
+                    let step_cost = match reply.metered_usd_micros {
+                        Some(c) => c,
+                        None => match run_id_for_meter {
+                            Some(rid) => meter_run_usd_micros(&api, &project, rid, est_vlm),
+                            None => 0,
+                        },
+                    };
+                    let side_cost = model.take_side_cost_usd_micros();
+                    state.spent_usd_micros = state
+                        .spent_usd_micros
+                        .saturating_add(step_cost)
+                        .saturating_add(side_cost);
+                    state.in_flight_reserved_usd_micros = 0;
+                    state.in_flight_run_id = None;
+                    reply
+                }
                 Err(_) if *cancel_rx.borrow() => {
+                    let dispatched = vlm_dispatched_run
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let side_cost = model.take_side_cost_usd_micros();
+                    let vlm_cost = if side_cost > 0 {
+                        side_cost
+                    } else if let Some(rid) = dispatched.as_deref() {
+                        meter_run_usd_micros(&api, &project, rid, est_vlm)
+                    } else {
+                        0
+                    };
+                    state.spent_usd_micros = state.spent_usd_micros.saturating_add(vlm_cost);
+                    state.in_flight_reserved_usd_micros = 0;
+                    state.in_flight_run_id = None;
                     state.status = DirectorLoopStatus::Stopped;
                     state.status_message =
                         "Stopped by user. Starting again requires a new approval.".to_owned();
                     break;
                 }
                 Err(err) => {
+                    let dispatched = vlm_dispatched_run
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let side_cost = model.take_side_cost_usd_micros();
+                    let vlm_cost = if side_cost > 0 {
+                        side_cost
+                    } else if let Some(rid) = dispatched.as_deref() {
+                        meter_run_usd_micros(&api, &project, rid, est_vlm)
+                    } else {
+                        0
+                    };
+                    state.spent_usd_micros = state.spent_usd_micros.saturating_add(vlm_cost);
+                    state.in_flight_reserved_usd_micros = 0;
+                    state.in_flight_run_id = None;
                     state.status = DirectorLoopStatus::Paused;
                     state.status_message = format!("Director model error: {}", err.message);
                     let after = last_turn_id.clone();
@@ -3278,24 +4142,31 @@ pub(super) async fn execute_autonomous_loop(
                                         "Render budget reached",
                                     )
                                 } else {
-                                    let uncached_cutouts = {
+                                    let (uncached_cutouts, shot_render_est) = {
                                         let _access = vault::admit_root(&project.root).await?;
                                         project.require_view()?;
-                                        count_uncached_cutouts_for_shot(
+                                        let uncached = count_uncached_cutouts_for_shot(
                                             &api,
                                             &project,
                                             &box_id,
                                             &box_name,
                                             &args.shot_id,
-                                        )
-                                    };
-                                    let est_next = state
-                                        .estimated_per_render_usd_micros
-                                        .saturating_add(
-                                            state
-                                                .estimated_per_cutout_usd_micros
-                                                .saturating_mul(uncached_cutouts as u64),
                                         );
+                                        let est = estimate_next_shot_usd_micros(
+                                            &api,
+                                            &project,
+                                            &box_id,
+                                            &box_name,
+                                            &args.shot_id,
+                                            &state,
+                                        );
+                                        (uncached, est)
+                                    };
+                                    let est_next = shot_render_est.saturating_add(
+                                        state
+                                            .estimated_per_cutout_usd_micros
+                                            .saturating_mul(uncached_cutouts as u64),
+                                    );
                                     if state.usd_cap_exceeded(est_next) {
                                         let _access = vault::admit_root(&project.root).await?;
                                         project.require_view()?;
@@ -3340,11 +4211,14 @@ pub(super) async fn execute_autonomous_loop(
                                                 .entry(shot_key.clone())
                                                 .or_insert(0) += 1;
                                             state.in_flight_reserved_usd_micros = est_next;
+                                            state.in_flight_run_id = None;
                                             state.current_shot_id = Some(args.shot_id.clone());
                                             save_state(&project, &state)?;
                                         }
                                         crate::events::project_changed(&project.folder.dir);
 
+                                        let (dispatched_run, on_run_began) =
+                                            make_run_began_tracker(&project, &box_id);
                                         let render_res = executor
                                             .render_shot(
                                                 &api,
@@ -3357,8 +4231,13 @@ pub(super) async fn execute_autonomous_loop(
                                                 &state.proposal_id,
                                                 cancel_rx.clone(),
                                                 active_run.clone(),
+                                                on_run_began,
                                             )
                                             .await;
+                                        let tracked_rid = dispatched_run
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .clone();
 
                                         match render_res {
                                             Err(err) if err.code == "director_loop_no_ready_machine" => {
@@ -3368,6 +4247,7 @@ pub(super) async fn execute_autonomous_loop(
                                                     *c = c.saturating_sub(1);
                                                 }
                                                 state.in_flight_reserved_usd_micros = 0;
+                                                state.in_flight_run_id = None;
                                                 state.current_shot_id = None;
                                                 state.status = DirectorLoopStatus::Stopped;
                                                 state.status_message = NO_READY_MACHINE_MSG.to_owned();
@@ -3388,8 +4268,19 @@ pub(super) async fn execute_autonomous_loop(
                                                 )
                                             }
                                             Err(err) => {
-                                                // Unexpected pre-dispatch failure: keep conservative metering if any run started.
+                                                // Always meter any dispatched run even if a post-dispatch step failed!
+                                                let actual_cost = tracked_rid
+                                                    .as_deref()
+                                                    .map(|rid| {
+                                                        meter_run_usd_micros(
+                                                            &api, &project, rid, est_next,
+                                                        )
+                                                    })
+                                                    .unwrap_or(0);
+                                                state.spent_usd_micros =
+                                                    state.spent_usd_micros.saturating_add(actual_cost);
                                                 state.in_flight_reserved_usd_micros = 0;
+                                                state.in_flight_run_id = None;
                                                 state.current_shot_id = None;
                                                 let _access = vault::admit_root(&project.root).await?;
                                                 if project.require_view().is_ok() {
@@ -3399,6 +4290,9 @@ pub(super) async fn execute_autonomous_loop(
                                                     json!({
                                                         "status": "render_failed",
                                                         "shot_id": args.shot_id,
+                                                        "run_id": tracked_rid,
+                                                        "metered_usd_micros": actual_cost,
+                                                        "spent_usd_micros": state.spent_usd_micros,
                                                         "message": err.message,
                                                     })
                                                     .to_string(),
@@ -3407,9 +4301,13 @@ pub(super) async fn execute_autonomous_loop(
                                             }
                                             Ok(outcome) => {
                                                 // Meter the ACTUAL run that was sent (including failed or stopped runs!).
+                                                let effective_run_id = outcome
+                                                    .run_id
+                                                    .clone()
+                                                    .or(tracked_rid);
                                                 let actual_cost = match outcome.metered_usd_micros {
                                                     Some(c) => c,
-                                                    None => match outcome.run_id.as_deref() {
+                                                    None => match effective_run_id.as_deref() {
                                                         Some(rid) => meter_run_usd_micros(
                                                             &api, &project, rid, est_next,
                                                         ),
@@ -3778,8 +4676,11 @@ pub(super) async fn execute_autonomous_loop(
                                                 let _access = vault::admit_root(&project.root).await?;
                                                 project.require_view()?;
                                                 state.in_flight_reserved_usd_micros = est;
+                                                state.in_flight_run_id = None;
                                                 save_state(&project, &state)?;
                                             }
+                                            let (cut_dispatched, cut_on_began) =
+                                                make_run_began_tracker(&project, &box_id);
                                             let cut_res = executor
                                                 .extract_cutout(
                                                     &api,
@@ -3796,11 +4697,17 @@ pub(super) async fn execute_autonomous_loop(
                                                     &state.hub,
                                                     cancel_rx.clone(),
                                                     active_run.clone(),
+                                                    cut_on_began,
                                                 )
                                                 .await;
+                                            let tracked_cut_rid = cut_dispatched
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .clone();
                                             match cut_res {
                                                 Err(err) if err.code == "director_loop_no_ready_machine" => {
                                                     state.in_flight_reserved_usd_micros = 0;
+                                                    state.in_flight_run_id = None;
                                                     state.status = DirectorLoopStatus::Stopped;
                                                     state.status_message = NO_READY_MACHINE_MSG.to_owned();
                                                     let _access = vault::admit_root(&project.root).await?;
@@ -3811,7 +4718,18 @@ pub(super) async fn execute_autonomous_loop(
                                                     Did::failed(NO_READY_MACHINE_MSG, NO_READY_MACHINE_MSG)
                                                 }
                                                 Err(err) => {
+                                                    let actual = tracked_cut_rid
+                                                        .as_deref()
+                                                        .map(|rid| {
+                                                            meter_run_usd_micros(
+                                                                &api, &project, rid, est,
+                                                            )
+                                                        })
+                                                        .unwrap_or(0);
+                                                    state.spent_usd_micros =
+                                                        state.spent_usd_micros.saturating_add(actual);
                                                     state.in_flight_reserved_usd_micros = 0;
+                                                    state.in_flight_run_id = None;
                                                     let _access = vault::admit_root(&project.root).await?;
                                                     if project.require_view().is_ok() {
                                                         let _ = save_state(&project, &state);
@@ -3819,9 +4737,13 @@ pub(super) async fn execute_autonomous_loop(
                                                     Did::failed(err.message.clone(), "Cutout failed")
                                                 }
                                                 Ok(outcome) => {
+                                                    let effective_rid = outcome
+                                                        .run_id
+                                                        .clone()
+                                                        .or(tracked_cut_rid);
                                                     let actual = match outcome.metered_usd_micros {
                                                         Some(c) => c,
-                                                        None => match outcome.run_id.as_deref() {
+                                                        None => match effective_rid.as_deref() {
                                                             Some(rid) => meter_run_usd_micros(
                                                                 &api, &project, rid, est,
                                                             ),
@@ -3831,6 +4753,7 @@ pub(super) async fn execute_autonomous_loop(
                                                     state.spent_usd_micros =
                                                         state.spent_usd_micros.saturating_add(actual);
                                                     state.in_flight_reserved_usd_micros = 0;
+                                                    state.in_flight_run_id = None;
                                                     if outcome.canceled || *cancel_rx.borrow() {
                                                         state.status = DirectorLoopStatus::Stopped;
                                                         state.status_message =
@@ -3939,6 +4862,48 @@ pub(super) async fn execute_autonomous_loop(
             }
         }
 
+        // Drain any Qwen-4 side-call cost (e.g., `chat_asked` checks during timeline edits).
+        let side_cost = model.take_side_cost_usd_micros();
+        if side_cost > 0 {
+            state.spent_usd_micros = state.spent_usd_micros.saturating_add(side_cost);
+        }
+
+        // Transition terminal state BEFORE persisting the final turn so `turn.ended` and SQLite
+        // `director_loop` are ALWAYS consistent (never leaving `Running` or blank `ended`).
+        if state.status == DirectorLoopStatus::Running && turn.calls.is_empty() {
+            if state.all_shots_accepted() {
+                state.status = DirectorLoopStatus::Completed;
+                state.status_message =
+                    "All approved shots rendered, inspected, and accepted.".to_owned();
+            } else {
+                state.status = DirectorLoopStatus::Paused;
+                if state.status_message.starts_with("Running")
+                    || state.status_message.starts_with("Resumed")
+                {
+                    state.status_message =
+                        "Director stopped calling tools before all shots were accepted. Click Go on to continue or Stop to end."
+                            .to_owned();
+                }
+            }
+        } else if state.status == DirectorLoopStatus::Running && !halt_loop && is_last_round {
+            {
+                let _access = vault::admit_root(&project.root).await?;
+                if project.require_view().is_ok()
+                    && let Ok((live_name, _, _)) =
+                        director_chat::current_box_by_id(&project, &box_id, &box_name)
+                {
+                    state.candidate_films =
+                        build_candidate_films(&project, &live_name, &state, None);
+                }
+            }
+            state.current_shot_id = None;
+            state.in_flight_reserved_usd_micros = 0;
+            state.in_flight_run_id = None;
+            state.status = DirectorLoopStatus::Stopped;
+            state.status_message = "Reached maximum review rounds.".to_owned();
+            halt_loop = true;
+        }
+
         if state.status != DirectorLoopStatus::Running {
             turn.ended = state.status_message.clone();
         }
@@ -3957,24 +4922,17 @@ pub(super) async fn execute_autonomous_loop(
         .await?;
 
         if halt_loop || state.status != DirectorLoopStatus::Running || turn.calls.is_empty() {
-            if state.status == DirectorLoopStatus::Running && turn.calls.is_empty() {
-                if state.all_shots_accepted() {
-                    state.status = DirectorLoopStatus::Completed;
-                    state.status_message =
-                        "All approved shots rendered, inspected, and accepted.".to_owned();
-                } else {
-                    state.status = DirectorLoopStatus::Paused;
-                    if state.status_message.starts_with("Running")
-                        || state.status_message.starts_with("Resumed")
-                    {
-                        state.status_message =
-                            "Director stopped calling tools before all shots were accepted. Click Go on to continue or Stop to end."
-                                .to_owned();
-                    }
-                }
-            }
             break;
         }
+    }
+
+    // Defensive terminal-state guard: never exit while persisted status is still `Running`.
+    if state.status == DirectorLoopStatus::Running {
+        state.current_shot_id = None;
+        state.in_flight_reserved_usd_micros = 0;
+        state.in_flight_run_id = None;
+        state.status = DirectorLoopStatus::Stopped;
+        state.status_message = "Reached maximum review rounds.".to_owned();
     }
 
     // Final durable save of loop state.
@@ -4243,13 +5201,17 @@ async fn persist_loop_and_turn(
     Ok(())
 }
 
-/// Build a production `Qwen4DirectorModel` strictly pinned to `allow_rent: false` for the loop.
+/// Build a production `Qwen4DirectorModel` strictly pinned to `allow_rent: false` for the loop,
+/// tracking `active_run`, persisting `in_flight_run_id`, and metering EVERY Qwen-4 call from
+/// Calcifer's `RunJournal`.
 pub(super) fn qwen4_loop_model(
     api: Arc<Api>,
     project: Arc<Project>,
     on: Vec<On>,
     hub: String,
     cancel: watch::Receiver<bool>,
+    active_run: Arc<Mutex<Option<RunId>>>,
+    on_run_began: OnRunBegan,
 ) -> Arc<dyn DirectorModel> {
     Arc::new(Qwen4LoopModel {
         api,
@@ -4257,6 +5219,9 @@ pub(super) fn qwen4_loop_model(
         on,
         hub,
         cancel,
+        active_run,
+        on_run_began,
+        side_cost_usd_micros: AtomicU64::new(0),
     })
 }
 
@@ -4266,18 +5231,49 @@ struct Qwen4LoopModel {
     on: Vec<On>,
     hub: String,
     cancel: watch::Receiver<bool>,
+    active_run: Arc<Mutex<Option<RunId>>>,
+    on_run_began: OnRunBegan,
+    side_cost_usd_micros: AtomicU64,
 }
 
 impl Qwen4LoopModel {
-    fn place(&self) -> Place {
-        Place {
+    fn place_tracked(&self) -> (Place, Arc<Mutex<Option<RunId>>>) {
+        let captured: Arc<Mutex<Option<RunId>>> = Arc::new(Mutex::new(None));
+        let cap_cb = captured.clone();
+        let active_cb = self.active_run.clone();
+        let began_cb = self.on_run_began.clone();
+        let place = Place {
             project: Some(self.project.id.clone()),
             on: self.on.clone(),
             hub: self.hub.clone(),
             priority: Priority::Interactive,
             cancel: Some(self.cancel.clone()),
+            began: Some(Box::new(move |rid| {
+                *cap_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.clone());
+                *active_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.clone());
+                began_cb(rid.as_str());
+            })),
             ..Default::default()
-        }
+        };
+        (place, captured)
+    }
+
+    fn clear_active(&self) {
+        *self
+            .active_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn meter_dispatched(&self, run_id: &str) -> u64 {
+        let fallback = quote_ready_machine(&self.api, &self.project, &self.on)
+            .map(|q| q.estimated_per_vlm_usd_micros)
+            .unwrap_or(DEFAULT_VLM_TURN_ESTIMATE_USD_MICROS);
+        meter_run_usd_micros(&self.api, &self.project, run_id, fallback)
     }
 }
 
@@ -4288,22 +5284,45 @@ impl DirectorModel for Qwen4LoopModel {
     ) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
         Box::pin(async move {
             let input = director_chat::normalize_input_for_ask(director_chat::build_qwen4_ask_input(req));
-            let run =
-                vlm::run_call_with_rent(&self.api, self.place(), vlm::QWEN4_ASK, input, None, false)
-                    .await?;
-            let mut probe = Turn {
-                functions: loop_function_names(),
-                ..Turn::default()
-            };
-            probe.answered(&run);
-            let raw_text = vlm::extract_qwen_result_text(run.result.as_ref()).unwrap_or_default();
-            let answer_text = vlm::strip_think_blocks(&raw_text).trim().to_owned();
-            Ok(DirectorModelReply {
-                answer_text,
-                thinking: probe.thinking,
-                calls: probe.calls,
-                room: probe.room,
-            })
+            let (place, captured) = self.place_tracked();
+            let res =
+                vlm::run_call_with_rent(&self.api, place, vlm::QWEN4_ASK, input, None, false).await;
+            self.clear_active();
+            let dispatched = captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+
+            match res {
+                Ok(run) => {
+                    let rid = run.id.as_str().to_owned();
+                    let metered = self.meter_dispatched(&rid);
+                    let mut probe = Turn {
+                        functions: loop_function_names(),
+                        ..Turn::default()
+                    };
+                    probe.answered(&run);
+                    let raw_text =
+                        vlm::extract_qwen_result_text(run.result.as_ref()).unwrap_or_default();
+                    let answer_text = vlm::strip_think_blocks(&raw_text).trim().to_owned();
+                    Ok(DirectorModelReply {
+                        answer_text,
+                        thinking: probe.thinking,
+                        calls: probe.calls,
+                        room: probe.room,
+                        run_id: Some(rid),
+                        metered_usd_micros: Some(metered),
+                    })
+                }
+                Err(err) => {
+                    if let Some(rid) = dispatched {
+                        let metered = self.meter_dispatched(rid.as_str());
+                        self.side_cost_usd_micros
+                            .fetch_add(metered, Ordering::Relaxed);
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -4313,12 +5332,36 @@ impl DirectorModel for Qwen4LoopModel {
     ) -> BoxFuture<'a, Result<Value, Error>> {
         Box::pin(async move {
             let input = director_chat::normalize_input_for_ask(input);
-            let run =
-                vlm::run_call_with_rent(&self.api, self.place(), vlm::QWEN4_ASK, input, None, false)
-                    .await?;
-            Ok(director_chat::normalize_ask_result(
-                run.result.unwrap_or_default(),
-            ))
+            let (place, captured) = self.place_tracked();
+            let res =
+                vlm::run_call_with_rent(&self.api, place, vlm::QWEN4_ASK, input, None, false).await;
+            self.clear_active();
+            let dispatched = captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            match res {
+                Ok(run) => {
+                    let metered = self.meter_dispatched(run.id.as_str());
+                    self.side_cost_usd_micros
+                        .fetch_add(metered, Ordering::Relaxed);
+                    Ok(director_chat::normalize_ask_result(
+                        run.result.unwrap_or_default(),
+                    ))
+                }
+                Err(err) => {
+                    if let Some(rid) = dispatched {
+                        let metered = self.meter_dispatched(rid.as_str());
+                        self.side_cost_usd_micros
+                            .fetch_add(metered, Ordering::Relaxed);
+                    }
+                    Err(err)
+                }
+            }
         })
+    }
+
+    fn take_side_cost_usd_micros(&self) -> u64 {
+        self.side_cost_usd_micros.swap(0, Ordering::Relaxed)
     }
 }

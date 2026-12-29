@@ -23,6 +23,8 @@ import type {
   DirectorCleared,
   DirectorLoopResume,
   DirectorLoopStart,
+  DirectorLoopToggle,
+  DirectorLoopToggled,
   DirectorLoopView,
   DirectorSend,
   DirectorSendReply,
@@ -778,14 +780,9 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/resume`, body, undefined, write)
   }
 
-  /** Chooses a specific rendered shot film in `Asset.films` as the playing take (cl-1845/cl-1848). */
-  async chooseShotFilm(id: string, name: string, film: string, write: Write = {}): Promise<void> {
-    const asked = keyOf("POST", `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`, "", undefined, write.action)
-    await this.send(
-      `${project(id)}/assets/${encodeURIComponent(name)}/films/${encodeURIComponent(film)}`,
-      { method: "POST", headers: asked ? { "Idempotency-Key": asked } : undefined },
-      write,
-    )
+  /** Enables or disables the per-video opt-in Autonomous Director Loop toggle (default OFF; cl-1848). */
+  toggleDirectorLoop(id: string, name: string, body: DirectorLoopToggle, write: Write = {}): Promise<DirectorLoopToggled> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/director/loop/toggle`, body, undefined, write)
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */

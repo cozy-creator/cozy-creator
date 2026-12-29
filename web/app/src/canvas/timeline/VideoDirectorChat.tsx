@@ -1,4 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import type { DirectorLoopView } from "../../api/calcifer"
 import { useConnection } from "../../app/Connection"
 import { Icon } from "../../ui/Icon"
 import { Markdown } from "../../ui/Markdown"
@@ -11,6 +12,7 @@ import { framePointToken } from "../ranges"
 import { valueIn } from "../shown"
 import type { NodeRecord } from "../state"
 import { usePastedRanges } from "../usePastedRanges"
+import { DirectorLoopBar } from "./DirectorLoopBar"
 import {
   computeTimelineDiffChips,
   createDirectorClient,
@@ -119,6 +121,9 @@ export function VideoDirectorChat({
   const [turns, setTurns] = useState<DisplayDirectorTurn[]>([])
   const [remoteRunning, setRemoteRunning] = useState(false)
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
+  const [loopEnabled, setLoopEnabled] = useState(false)
+  const [loopState, setLoopState] = useState<DirectorLoopView | null>(null)
+  const [togglingLoop, setTogglingLoop] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
@@ -159,10 +164,16 @@ export function VideoDirectorChat({
       readonly running: boolean
       readonly active_turn_id?: string | null
       readonly timeline_etag: string
+      readonly loop_enabled?: boolean
+      readonly loop_state?: DirectorLoopView | null
     }) => {
       setTurns(hydrateTurns(thread.turns))
       setRemoteRunning(Boolean(thread.running))
       setActiveTurnId(thread.active_turn_id ?? null)
+      if (thread.loop_enabled !== undefined) {
+        setLoopEnabled(Boolean(thread.loop_enabled))
+      }
+      setLoopState(thread.loop_enabled === false ? null : thread.loop_state ?? null)
 
       const prevEtag = lastEtagRef.current
       const etagChanged = Boolean(prevEtag && thread.timeline_etag && prevEtag !== thread.timeline_etag)
@@ -237,6 +248,10 @@ export function VideoDirectorChat({
           const seen = new Set(mapped.map((m) => m.turn_id))
           return [...prev.filter((t) => !seen.has(t.turn_id)), ...mapped]
         })
+        if (active.reply.loop_enabled !== undefined) {
+          setLoopEnabled(Boolean(active.reply.loop_enabled))
+        }
+        setLoopState(active.reply.loop_enabled === false ? null : active.reply.loop_state ?? null)
         setRemoteRunning(false)
         setActiveTurnId(null)
       }
@@ -251,13 +266,16 @@ export function VideoDirectorChat({
     }
   }, [applyThreadSnapshot, trackedFlight])
 
-  // Poll `GET .../director` while Calcifer reports `running === true` (survives tab switches and reloads)
+  // Poll `GET .../director` while Calcifer reports `running === true` or the director loop is active
   const localInFlight = trackedFlight && !trackedFlight.done ? trackedFlight : undefined
   const isLocalSending = Boolean(localInFlight)
-  const isBusy = isLocalSending || remoteRunning
+  const loopActive = Boolean(
+    loopEnabled && loopState && (loopState.status === "running" || loopState.status === "pausing"),
+  )
+  const isBusy = isLocalSending || remoteRunning || loopActive
 
   useEffect(() => {
-    if (!projectId || !remoteRunning) return
+    if (!projectId || (!remoteRunning && !loopActive)) return
     const abort = new AbortController()
     const poll = () => {
       void director
@@ -275,7 +293,7 @@ export function VideoDirectorChat({
       clearInterval(timer)
       abort.abort()
     }
-  }, [applyThreadSnapshot, director, name, projectId, remoteRunning, store])
+  }, [applyThreadSnapshot, director, loopActive, name, projectId, remoteRunning, store])
 
   useEffect(() => {
     if (!entering) {
@@ -483,6 +501,7 @@ export function VideoDirectorChat({
     try {
       const res = await director.clearThread(projectId, store.servedName(name))
       setTurns([])
+      setLoopState(null)
       setSendError(null)
       if (res) say("Director thread cleared")
     } catch (error) {
@@ -491,6 +510,38 @@ export function VideoDirectorChat({
       setClearing(false)
     }
   }
+
+  const toggleAutoDirect = async () => {
+    if (!projectId || togglingLoop) return
+    setTogglingLoop(true)
+    try {
+      const next = await client.toggleDirectorLoop(projectId, store.servedName(name), {
+        enabled: !loopEnabled,
+      })
+      setLoopEnabled(Boolean(next.loop_enabled))
+      setLoopState(next.loop_enabled ? next.loop_state ?? null : null)
+      if (!next.loop_enabled) {
+        const refreshed = await director.readThread(projectId, store.servedName(name))
+        if (refreshed) applyThreadSnapshot(refreshed)
+      }
+    } catch (error) {
+      say("Couldn't update Auto-direct setting", error)
+    } finally {
+      setTogglingLoop(false)
+    }
+  }
+
+  const refreshAfterLoopMutation = useCallback(async () => {
+    if (!projectId) return
+    const served = store.servedName(name)
+    store.ports.readAgain([served], true)
+    try {
+      const thread = await director.readThread(projectId, served)
+      if (thread) applyThreadSnapshot(thread)
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, [applyThreadSnapshot, director, name, projectId, store])
 
   const messageGroups = useMemo(() => groupDirectorMessages(turns), [turns])
   const showPendingFlight = Boolean(
@@ -514,6 +565,18 @@ export function VideoDirectorChat({
           </span>
         </div>
         <div className="director-bar-actions">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={loopEnabled}
+            data-testid="director-loop-toggle"
+            className={`tb director-loop-switch${loopEnabled ? " on" : ""}`}
+            disabled={!projectId || togglingLoop}
+            title="Opt-in per video: lets the Director propose an autonomous render, watch, and revise loop after you approve shots and a USD cap."
+            onClick={() => void toggleAutoDirect()}
+          >
+            Auto-direct: {loopEnabled ? "On" : "Off"}
+          </button>
           {turns.length > 0 && (
             <button
               type="button"
@@ -529,6 +592,31 @@ export function VideoDirectorChat({
           </button>
         </div>
       </div>
+
+      {loopEnabled && loopState && projectId && (
+        <div className="director-loop-slot">
+          <DirectorLoopBar
+            client={client}
+            projectId={projectId}
+            boxName={store.servedName(name)}
+            loop={loopState}
+            onChange={(next) => {
+              setLoopState(next)
+              if (next.status === "running" || next.status === "pausing") {
+                setRemoteRunning(true)
+              } else {
+                void refreshAfterLoopMutation()
+              }
+            }}
+            onStopped={() => {
+              void refreshAfterLoopMutation()
+            }}
+            onChosenFilm={() => {
+              void refreshAfterLoopMutation()
+            }}
+          />
+        </div>
+      )}
 
       <div ref={listRef} className="director-log" role="log" aria-label="Director conversation">
         {messageGroups.length === 0 && !showPendingFlight && !showRemoteRunning && (

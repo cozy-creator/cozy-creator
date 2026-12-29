@@ -25,8 +25,10 @@ export function parseUsdInputToMicros(raw: string): number | null {
 export interface ApprovalSummary {
   shotLabels: string[]
   shotsText: string
+  mayRewriteScriptsText: string
   maxRendersText: string
   estimatedCostText: string
+  overrunNote: string | null
   defaultCapInput: string
   editableCap: boolean
 }
@@ -35,6 +37,10 @@ export interface ApprovalSummary {
 export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary {
   const shotLabels = loop.shots.map((s) => (s.label?.trim() ? `${s.label.trim()} (${s.id})` : s.id))
   const shotsText = shotLabels.length > 0 ? shotLabels.join(", ") : "No shots selected"
+  const mayRewriteScriptsText =
+    shotLabels.length > 0
+      ? `May rewrite scripts of: ${shotsText}`
+      : "No shots selected"
   const retryWord = loop.max_retries_per_shot === 1 ? "retry" : "retries"
   const maxRendersText = `At most ${loop.max_renders} render${loop.max_renders === 1 ? "" : "s"} (up to ${loop.max_retries_per_shot} ${retryWord}/shot)`
   const estimatedCostText = loop.is_local_machine
@@ -42,14 +48,47 @@ export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary
     : loop.target_machine
       ? `~${formatUsdMicros(loop.estimated_per_render_usd_micros)} / render on ${loop.target_machine}`
       : `~${formatUsdMicros(loop.estimated_per_render_usd_micros)} / render (requires a ready GPU machine; never rents)`
+  const overrun = loop.max_single_render_overrun_usd_micros ?? 0
+  const overrunNote = loop.is_local_machine
+    ? null
+    : overrun > 0
+      ? `Each render can take longer than estimated (up to ~${formatUsdMicros(overrun)} per render); loop checks budget before every render, cutout, and Qwen-4 check.`
+      : "Each render can take longer than estimated; loop checks budget before every render, cutout, and Qwen-4 check."
   return {
     shotLabels,
     shotsText,
+    mayRewriteScriptsText,
     maxRendersText,
     estimatedCostText,
+    overrunNote,
     defaultCapInput: usdMicrosToInput(loop.is_local_machine ? 0 : loop.default_max_usd_micros),
     editableCap: !loop.is_local_machine,
   }
+}
+
+export interface CandidateFilmMedia {
+  readonly videoPath: string | null
+  readonly videoUrl: string | null
+  readonly thumbUrl: string | null
+  readonly videoSha256: string | null
+}
+
+/** Resolve playable video path/URL and poster thumbnail URL for a side-by-side candidate take card. */
+export function candidateFilmMedia(
+  projectId: string,
+  film: DirectorLoopCandidateFilm,
+): CandidateFilmMedia {
+  const sha = film.video_sha256 ?? null
+  const hex = sha ? sha.replace(/^sha256:/, "") : null
+  const proj = encodeURIComponent(projectId)
+  const thumbUrl = film.thumb_url ?? (hex ? `/v1/projects/${proj}/thumbs/${hex}?w=320` : null)
+  const videoPath = film.video_path ?? null
+  const videoUrl =
+    film.video_url ??
+    (videoPath
+      ? `/v1/projects/${proj}/${videoPath.split("/").map(encodeURIComponent).join("/")}`
+      : null)
+  return { videoPath, videoUrl, thumbUrl, videoSha256: sha }
 }
 
 /** Plain-sight budget & render progress summary while running, pausing, paused, or finished. */

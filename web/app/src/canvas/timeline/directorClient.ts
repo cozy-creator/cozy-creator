@@ -1,7 +1,7 @@
 // Typed node-scoped Qwen-4 Director API client aligned with `cl-1846` (#6406)
 // HTTP routes (`GET/POST/DELETE /v1/projects/{id}/assets/{name}/director` and `POST .../director/stop`),
 // degrading gracefully on 404/405/501 when `cl-1846` routes are not yet active.
-import type { Agreed, Called, JsonValue, On } from "../../api/calcifer"
+import type { Agreed, Called, DirectorLoopView, JsonValue, On } from "../../api/calcifer"
 import { ApiError, type Client } from "../../api/client"
 import { rateOf, shotById, shotDisplayLabel, type VideoPlanV2 } from "./videoPlan"
 
@@ -46,6 +46,8 @@ export interface DirectorThread {
   readonly running: boolean
   readonly active_turn_id?: string | null
   readonly timeline_etag: string
+  readonly loop_enabled?: boolean
+  readonly loop_state?: DirectorLoopView | null
 }
 
 /** Exact `cl-1846` wire struct (`DirectorSend` for `POST .../director`). */
@@ -67,6 +69,8 @@ export interface DirectorSendReply {
   readonly retry_exhausted: boolean
   readonly timeline_etag: string
   readonly sync_cursor: TimelineSyncCursor
+  readonly loop_enabled?: boolean
+  readonly loop_state?: DirectorLoopView | null
 }
 
 /** Response from `POST .../director/stop`. */
@@ -358,6 +362,16 @@ export function humanizeDirectorCall(call: { readonly name: string; readonly did
       return "Checked project boxes"
     case "read_box":
       return "Checked box details"
+    case "propose_director_loop":
+      return "Proposed director loop"
+    case "render_shot":
+      return "Rendered shot"
+    case "watch_shot":
+      return "Watched rendered shot"
+    case "accept_shot":
+      return "Accepted shot take"
+    case "extract_subject_anchor":
+      return "Extracted subject reference"
     default:
       return call.name
         .replace(/[_-]+/g, " ")

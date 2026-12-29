@@ -2741,6 +2741,8 @@ pub struct DirectorThread {
     pub active_turn_id: Option<String>,
     #[serde(default)]
     pub timeline_etag: String,
+    #[serde(default)]
+    pub loop_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_state: Option<DirectorLoopView>,
 }
@@ -2776,6 +2778,8 @@ pub struct DirectorSendReply {
     #[serde(default)]
     pub timeline_etag: String,
     pub sync_cursor: TimelineSyncCursor,
+    #[serde(default)]
+    pub loop_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_state: Option<DirectorLoopView>,
 }
@@ -2828,6 +2832,12 @@ pub struct DirectorLoopCandidateFilm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<String>,
     #[serde(default)]
     pub plays: bool,
@@ -2847,6 +2857,8 @@ pub struct DirectorLoopView {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attempts_by_shot: BTreeMap<String, u32>,
     pub estimated_per_render_usd_micros: u64,
+    #[serde(default)]
+    pub max_single_render_overrun_usd_micros: u64,
     pub is_local_machine: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_machine: Option<String>,
@@ -2864,6 +2876,21 @@ pub struct DirectorLoopView {
     pub candidate_films: Vec<DirectorLoopCandidateFilm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_shot_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopToggle {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopToggled {
+    pub box_id: String,
+    pub loop_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<DirectorLoopView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

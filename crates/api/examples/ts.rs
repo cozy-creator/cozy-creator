@@ -95,6 +95,8 @@ fn main() {
     v.visit::<project::DirectorLoopView>();
     v.visit::<project::DirectorLoopStart>();
     v.visit::<project::DirectorLoopResume>();
+    v.visit::<project::DirectorLoopToggle>();
+    v.visit::<project::DirectorLoopToggled>();
     v.visit::<project::Fit>();
     v.visit::<project::AssetVersions>();
     v.visit::<project::ReadAssets>();

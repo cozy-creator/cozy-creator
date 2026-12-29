@@ -45,6 +45,7 @@ const {
   canResumeLoop,
   canStartLoop,
   canStopLoop,
+  candidateFilmMedia,
   describeApprovalSummary,
   describeBudgetProgress,
   formatUsdMicros,
@@ -66,6 +67,7 @@ function baseLoop(overrides = {}) {
     renders_used: 0,
     max_retries_per_shot: 1,
     estimated_per_render_usd_micros: 150_000,
+    max_single_render_overrun_usd_micros: 300_000,
     is_local_machine: false,
     target_machine: "gpu-pod-1",
     default_max_usd_micros: 600_000,
@@ -92,11 +94,16 @@ describe("directorLoop view-model helpers", () => {
     assert.equal(parseUsdInputToMicros(""), null)
   })
 
-  it("shows exact scope, max renders, estimated cost, and editable cap on rental", () => {
+  it("shows exact scope, rewrite disclosure, overrun note, max renders, estimated cost, and editable cap on rental", () => {
     const summary = describeApprovalSummary(baseLoop())
     assert.equal(summary.shotsText, "Opening (s1), Harbor (s2)")
+    assert.equal(summary.mayRewriteScriptsText, "May rewrite scripts of: Opening (s1), Harbor (s2)")
     assert.equal(summary.maxRendersText, "At most 4 renders (up to 1 retry/shot)")
     assert.equal(summary.estimatedCostText, "~$0.15 / render on gpu-pod-1")
+    assert.ok(
+      summary.overrunNote?.includes("$0.30") && summary.overrunNote.includes("Qwen-4"),
+      `unexpected overrun note: ${summary.overrunNote}`,
+    )
     assert.equal(summary.defaultCapInput, "0.60")
     assert.equal(summary.editableCap, true)
     assert.equal(canStartLoop(baseLoop(), "0.60"), true)
@@ -109,11 +116,13 @@ describe("directorLoop view-model helpers", () => {
       is_local_machine: true,
       target_machine: "local",
       estimated_per_render_usd_micros: 0,
+      max_single_render_overrun_usd_micros: 0,
       default_max_usd_micros: 0,
       max_usd_micros: 0,
     })
     const summary = describeApprovalSummary(local)
     assert.equal(summary.estimatedCostText, "No cost on this computer ($0 local GPU)")
+    assert.equal(summary.overrunNote, null)
     assert.equal(summary.editableCap, false)
     assert.equal(canStartLoop(local, "0.00"), true)
     assert.equal(
@@ -139,10 +148,28 @@ describe("directorLoop view-model helpers", () => {
     assert.equal(canStopLoop(stopped), false)
   })
 
-  it("groups side-by-side candidate films by shot in attempt order", () => {
+  it("groups side-by-side candidate films by shot in attempt order and resolves media previews", () => {
     const grouped = groupCandidateFilmsByShot([
-      { shot_id: "s1", film_id: "f2", attempt: 2, diagnosis: "Take 2 diagnosis", plays: true },
-      { shot_id: "s1", film_id: "f1", attempt: 1, diagnosis: "Take 1 diagnosis", plays: false },
+      {
+        shot_id: "s1",
+        film_id: "f2",
+        attempt: 2,
+        video_sha256: "sha256:bbbb",
+        video_path: "files/bbbb.mp4",
+        thumb_url: "/v1/projects/p1/thumbs/bbbb?w=320",
+        video_url: "/v1/projects/p1/files/bbbb.mp4",
+        diagnosis: "Take 2 diagnosis",
+        plays: true,
+      },
+      {
+        shot_id: "s1",
+        film_id: "f1",
+        attempt: 1,
+        video_sha256: "sha256:aaaa",
+        video_path: "files/aaaa.mp4",
+        diagnosis: "Take 1 diagnosis",
+        plays: false,
+      },
     ])
     assert.equal(grouped.length, 1)
     assert.equal(grouped[0].shotId, "s1")
@@ -150,5 +177,11 @@ describe("directorLoop view-model helpers", () => {
       grouped[0].films.map((f) => f.film_id),
       ["f1", "f2"],
     )
+    const m1 = candidateFilmMedia("p1", grouped[0].films[0])
+    assert.equal(m1.thumbUrl, "/v1/projects/p1/thumbs/aaaa?w=320")
+    assert.equal(m1.videoUrl, "/v1/projects/p1/files/aaaa.mp4")
+    const m2 = candidateFilmMedia("p1", grouped[0].films[1])
+    assert.equal(m2.thumbUrl, "/v1/projects/p1/thumbs/bbbb?w=320")
+    assert.equal(m2.videoUrl, "/v1/projects/p1/files/bbbb.mp4")
   })
 })
