@@ -6,7 +6,7 @@ import { applyRunsToLists, newerRun, runFullQuery, runQuery } from "../../api/qu
 import { useConnection } from "../../app/Connection"
 import { useTo } from "../../app/Shell"
 import { useProjectHref, useProjectId } from "../../app/project"
-import { Bar, Confirm, Failure, KV, useAsk, useNow } from "../common"
+import { Bar, Failure, KV, useAsk, useNow } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { textOf, typedInput } from "../newrun/fields"
 import { masked, usdAnHour, when } from "../format"
@@ -71,12 +71,12 @@ function NumberedRun() {
       actions={
         <>
           {live && (
-            <Confirm
-              label={canceling ? "Canceling…" : "Cancel"}
+            <button
+              type="button"
+              className="tb danger"
               disabled={canceling}
-              says={`Cancel run ${runName(run)}? Any unfinished work is lost. The machine keeps running.`}
-              yes="Cancel run"
-              onYes={() =>
+              title="Unfinished work is lost. The machine keeps running."
+              onClick={() =>
                 void cancel.run(async () => {
                   if (!project) return
                   const updated = await client.cancelRun({ project, run: run.id })
@@ -85,7 +85,9 @@ function NumberedRun() {
                   return updated
                 })
               }
-            />
+            >
+              {canceling ? "Canceling…" : "Cancel"}
+            </button>
           )}
           {again && asked && (
             <Link className="tb" to={again}>
