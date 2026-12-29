@@ -351,7 +351,7 @@ fn a_script_waits_for_no_room_that_never_comes() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = room_for_10(root.path()).await;
-        for name in ["Mine", "Script", "Next"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        for name in ["Mine", "Script", "Next", "Last"] { makes(&api, &project, name, "p-h3-image/generate").await; }
         let large = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some("500GB".into()) };
         let _ = crate::settings::patch(State(api.clone()), axum::Json(large)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
         let _runs = here(&api, 53, 40);
@@ -393,7 +393,12 @@ fn a_script_waits_for_no_room_that_never_comes() {
         assert!(failed("Script").is_none(), "{:?}", failed("Script"));
         coming(false);
         comes(&project, "the script's end", async { while failed("Script").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
-        assert_eq!(says("Script").iter().filter(|said| said.contains("It waits")).count(), 0);
+        // It said that it waits only while it did: one that nothing comes for ends without that.
+        let waited = |name: &str| says(name).iter().filter(|said| said.contains("It waits")).count();
+        assert_eq!(waited("Script"), 1);
+        render("Last", true).await;
+        comes(&project, "the last one's end", async { while failed("Last").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(waited("Last"), 0);
         // The person's still waits.
         assert_eq!((held(&project).len(), failed("Mine").is_none()), (1, true));
 
