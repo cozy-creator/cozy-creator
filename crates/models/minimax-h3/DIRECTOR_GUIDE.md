@@ -83,7 +83,7 @@ The common case is 1 `Shot` to 1 full-length `Clip` on `track: "V1"`. For **Razo
 
 ### 3.5 Edit Source vs. Loose Ref2VA `<Video>` & Reference Limits
 
-Use time-aligned `edit_sources[]` + `shot.edit_source_id` + `shot.edit_mode` (`vfx_edit`, `character_swap`, `head_swap`, `motion_transfer`, `style_transfer`) ONLY for 1:1 frame-for-frame video editing locked to source footage (`5.0 <= duration_s <= 15.0`, `continue_motion: false`). Use a loose `<Video>` chip in `shot.refs[]` when borrowing motion, style, or subject loosely without 1:1 frame lock.
+Use time-aligned `edit_sources[]` + `shot.edit_source_id` + `shot.edit_mode` (`vfx_edit`, `character_swap`, `motion_transfer`, `style_transfer`) ONLY for 1:1 frame-for-frame video editing locked to source footage (`5.0 <= duration_s <= 15.0`, `continue_motion: false`). Use a loose `<Video>` chip in `shot.refs[]` when borrowing motion, style, or subject loosely without 1:1 frame lock.
 
 MiniMax-H3 enforces strict per-shot Ref2VA caps: at most **9** images, **3** videos (max 1 edit plate), **3** audios, and **12** total references. An audio-only Ref2VA request (audios > 0 with 0 visual refs, 0 keyframes, no edit source, and `continue_motion: false`) is forbidden.
 
@@ -126,7 +126,7 @@ Call `edit_video_timeline` with `{ "summary": "<short Undo label, 1..=120 chars>
 
 ### Record Shapes
 
-- `ShotSpec`: `{ "id": "[A-Za-z0-9_-]{1,48}", "label"?: string, "duration_s": 5.0..=15.0, "prompt": string, "refs"?: RefSpec[], "keyframes"?: KeyframeSpec[], "hear_source_audio"?: bool, "generate_audio"?: bool, "edit_mode"?: "vfx_edit"|"character_swap"|"head_swap"|"motion_transfer"|"style_transfer", "edit_source_id"?: string, "continue_motion"?: bool, "carried_frames"?: 0|22|39|56 }`.
+- `ShotSpec`: `{ "id": "[A-Za-z0-9_-]{1,48}", "label"?: string, "duration_s": 5.0..=15.0, "prompt": string, "refs"?: RefSpec[], "keyframes"?: KeyframeSpec[], "hear_source_audio"?: bool, "generate_audio"?: bool, "edit_mode"?: "vfx_edit"|"character_swap"|"motion_transfer"|"style_transfer", "edit_source_id"?: string, "continue_motion"?: bool, "carried_frames"?: 0|22|39|56 }`.
 - `ClipSpec`: `{ "id": string, "shot_id": string, "track": "V1"|"V2", "at_s": f64, "in_s"?: f64, "out_s"?: f64, "continue_motion"?: bool, "carried_frames"?: 0|22|39|56, "audio_mode"?: "use_shot"|"mute"|"replace"|"mix", "audio_gain_db"?: f64 }`.
 - `RefSpec`: either a bare string shorthand (`"<Paul>"`, `"<shot-master:2.0s>"`, `"<shot-master:last>"`, `"<Video1:48-120>"`) OR `{ "target": string, "role"?: "character"|"prop"|"background"|"subject"|"video"|"audio"|"voice_reference"|"world_state", "voice_owner"?: "<Paul>", "name"?: string, "looks"?: string }`. `name` and `looks` go together and only with a moment of another shot as `target` (3.3): not that frame, but who or what is described.
 - `KeyframeSpec`: `{ "image": "<StartImg>" | "<shot-1:last>" | "<Video1:7.2s>", "at_s": f64 }`.

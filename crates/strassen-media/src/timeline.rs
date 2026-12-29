@@ -74,7 +74,6 @@ pub enum ClipAudioMode {
 #[serde(rename_all = "snake_case")]
 pub enum ShotEditMode {
     CharacterSwap,
-    HeadSwap,
     MotionTransfer,
     StyleTransfer,
     VfxEdit,

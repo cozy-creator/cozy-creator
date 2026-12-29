@@ -2464,7 +2464,7 @@ mod tests {
             "inferable_params": [{
                 "name": "edit",
                 "type": "choice",
-                "choices": ["character_swap", "head_swap", "motion_transfer", "style_transfer"]
+                "choices": ["character_swap", "motion_transfer", "style_transfer"]
             }],
             "available_assets": [
                 {
@@ -3130,13 +3130,13 @@ N/A";
         let dir = tempfile::tempdir().expect("tempdir");
         let ask = |settings: &str| {
             let request = json!({
-                "prompt": "Head swap with <r1>.", "target_model": "minimax-h3/edit", "prompt_form": "h3_sections", "seed": 41,
+                "prompt": "Swap him for <r1>.", "target_model": "minimax-h3/edit", "prompt_form": "h3_sections", "seed": 41,
                 "available_assets": [
                     {"id": "plate", "kind": "video", "role": "edit", "asset": "sha256:1111", "locked_edit": true, "locked_include": true, "slot_only": true},
                     {"id": "r1", "kind": "image", "role": "reference", "asset": "sha256:2222"}
                 ],
                 "inferable_params": [
-                    {"name": "edit", "type": "choice", "choices": ["head_swap", "vfx_edit"], "default": "vfx_edit"},
+                    {"name": "edit", "type": "choice", "choices": ["character_swap", "vfx_edit"], "default": "vfx_edit"},
                     {"name": "hear_source_audio", "type": "bool", "default": true},
                     {"name": "generate_audio", "type": "bool", "default": false}
                 ],
@@ -3144,7 +3144,7 @@ N/A";
             let said = |text: String| json!({"texts": [text], "finish_reason": "stop"});
             // The main part last and out of place: each by its name, and the prompt has them in H3's order.
             let prompt = json!({
-                "subject_definitions": "<Subject 1> is the man in <r1>.", "summary": "[video editing] A head swap.", "retention_analysis": "<Subject 1>: fully_preserved - his head.",
+                "subject_definitions": "<Subject 1> is the man in <r1>.", "summary": "[video editing] A character swap.", "retention_analysis": "<Subject 1>: fully_preserved - his head.",
                 "overall_soundscape": "His voice.", "non_diegetic_music": "N/A", "detailed_description": "[Shot 1] <Subject 1> sings on.",
             });
             let mut answers = said(settings.to_owned());
@@ -3152,18 +3152,18 @@ N/A";
             let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
             (made.map(|made| serde_json::from_value::<EnhanceOutput>(made).unwrap()), calls)
         };
-        let shot = "subject_definitions:\n<Subject 1> is the man in <r1>.\n\nsummary:\n[video editing] A head swap.\n\nretention_analysis:\n<Subject 1>: fully_preserved - his head.\n\ndetailed_description:\n[Shot 1] <Subject 1> sings on.\n\noverall_soundscape:\nHis voice.\n\nnon_diegetic_music:\nN/A";
-        for settings in [r#"{"edit": "head_swap", "generate_audio": "loud", "steps": 4}"#, "```json\n{\"edit\": \"head_swap\"}\n```", "<think>his head</think>It's {\"edit\": \"head_swap\"}"] {
+        let shot = "subject_definitions:\n<Subject 1> is the man in <r1>.\n\nsummary:\n[video editing] A character swap.\n\nretention_analysis:\n<Subject 1>: fully_preserved - his head.\n\ndetailed_description:\n[Shot 1] <Subject 1> sings on.\n\noverall_soundscape:\nHis voice.\n\nnon_diegetic_music:\nN/A";
+        for settings in [r#"{"edit": "character_swap", "generate_audio": "loud", "steps": 4}"#, "```json\n{\"edit\": \"character_swap\"}\n```", "<think>his head</think>It's {\"edit\": \"character_swap\"}"] {
             let (made, calls) = ask(settings);
             let made = made.unwrap();
-            assert_eq!((made.prompt.as_str(), made.params), (shot, BTreeMap::from([("edit".to_owned(), json!("head_swap"))])), "{settings}");
+            assert_eq!((made.prompt.as_str(), made.params), (shot, BTreeMap::from([("edit".to_owned(), json!("character_swap"))])), "{settings}");
             assert_eq!(calls.len(), 2);
             let (first, second) = (&calls[0].payload["payload"], &calls[1].payload["payload"]);
-            assert!(first["system"].as_str().unwrap().contains("- edit (choice, choices: head_swap | vfx_edit"));
+            assert!(first["system"].as_str().unwrap().contains("- edit (choice, choices: character_swap | vfx_edit"));
             assert!(first["schema"]["properties"]["edit"].is_object() && first["schema"]["properties"].get("prompt").is_none());
             let (system, asked) = (second["system"].as_str().unwrap(), second["prompt"].as_str().unwrap());
             assert!(!system.contains("the settings alone") && first["system"].as_str().unwrap().starts_with(system.trim_end()));
-            for given in ["\"edit_mode\": \"head_swap\"", "\"hear_source_audio\": true", "\"generate_audio\": false"] {
+            for given in ["\"edit_mode\": \"character_swap\"", "\"hear_source_audio\": true", "\"generate_audio\": false"] {
                 assert!(asked.contains(given) && !first["prompt"].as_str().unwrap().contains(given), "{given}: {asked}");
             }
             assert_eq!(second["schema"]["properties"]["params"]["properties"], json!({}), "nothing is left to choose");
@@ -3171,7 +3171,7 @@ N/A";
             assert!(asked.contains("- plate (kind: video") && asked.contains("- <r1> (") && !asked.contains("<plate>"), "in brackets stands only what may be cited: {asked}");
         }
         // Nothing to choose, or no answer to it, twice: as the tool does by itself.
-        for (settings, asked) in [("{}", 0), ("I'd say a head swap.", 1)] {
+        for (settings, asked) in [("{}", 0), ("I'd say a character swap.", 1)] {
             let (made, calls) = ask(settings);
             assert_eq!(calls[1..].iter().filter(|call| call.payload["payload"]["system"].as_str().unwrap().contains("the settings alone")).count(), asked, "{settings}");
             assert!(made.unwrap().params.is_empty(), "{settings}");

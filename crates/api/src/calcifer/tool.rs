@@ -1794,7 +1794,7 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
 }
 
 /// What a box asks of a required `field` it has nothing in, in the words the box draws it with: the step (`choose`, `write`, …), its
-/// label, and a choice's options as it shows them, `Character swap, Head swap or Style transfer`.
+/// label, and a choice's options as it shows them, `Character swap, Motion transfer or Style transfer`.
 pub fn asked(field: &Field) -> (&'static str, String, Option<String>) {
     let Some(drawn) = field_of(field, None) else { return ("write", capitalized(&words(&field.name)), None) };
     let step = match drawn.ty {

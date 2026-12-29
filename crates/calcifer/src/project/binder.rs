@@ -524,7 +524,7 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
                 return Err(Error::new(Kind::Usage, "tool_input_missing", format!("{} needs a source video to edit.", call.name))
                     .remedy("Use <Edit:Video1> in the prompt, replacing Video1 with your video’s name."));
             }
-            // As the box asks it: "choose its Edit (Character swap, Head swap or Style transfer)", never its wire name.
+            // As the box asks it: "choose its Edit (Character swap, Motion transfer or Style transfer)", never its wire name.
             let (step, label, options) = api::calcifer::tool::asked(field);
             let options = options.map(|options| format!(" ({options})")).unwrap_or_default();
             let said = format!("{} can't render until you {step} its {label}{options}.", call.name);
@@ -1944,7 +1944,7 @@ impl<'a> Binder<'a> {
             );
 
             // Guard tools/edit modes that cannot run without their required reference(s)
-            // (e.g. `minimax-h3/edit` character_swap/head_swap/motion_transfer — whether
+            // (e.g. `minimax-h3/edit` character_swap/motion_transfer — whether
             // explicit or inferred by Qwen-4 — or `orbit`). A box that names none itself goes as it does without a rewrite.
             if let Some(min) = bundle.ref_limits.as_ref().and_then(|l| l.min_total)
                 && bundle.selectable_asset_ids().len() >= min
@@ -6767,7 +6767,7 @@ mod tests {
         // Built-in MiniMax-H3 `edit` applies hidden inferable `edit` and audio flags, while rejecting non-inferable
         // `composite` / `turbo` / `quality` and honoring explicit `edit`. It's as long as its clip, whatever a rewriter says.
         let h3_edit_inferred = json!({
-            "edit": "head_swap",
+            "edit": "motion_transfer",
             "duration_s": 9.0,
             "hear_source_audio": false,
             "generate_audio": true,
@@ -6777,10 +6777,10 @@ mod tests {
         });
         let h3_edit_unset = bound(
             h3_edit,
-            json!({"prompt": "swap the head, synthesize new sound", "plate": "<clip>"}),
+            json!({"prompt": "make them dance like this, synthesize new sound", "plate": "<clip>"}),
             h3_edit_inferred.clone(),
         );
-        assert_eq!(h3_edit_unset.payload["edit"], json!("head_swap"));
+        assert_eq!(h3_edit_unset.payload["edit"], json!("motion_transfer"));
         assert_eq!(h3_edit_unset.payload["hear_source_audio"], json!(false));
         assert_eq!(h3_edit_unset.payload["generate_audio"], json!(true));
         for non_inferable in ["composite", "turbo", "quality", "duration_s"] {
@@ -6789,7 +6789,7 @@ mod tests {
         assert_eq!(
             h3_edit_unset.inferred_params,
             BTreeMap::from([
-                ("edit".into(), json!("head_swap")),
+                ("edit".into(), json!("motion_transfer")),
                 ("hear_source_audio".into(), json!(false)),
                 ("generate_audio".into(), json!(true)),
             ])
@@ -6804,7 +6804,7 @@ mod tests {
         assert!(!h3_edit_locked.payload.contains_key("duration_s"), "an interval of a video is sent with these fields too");
 
         // A model applies nothing that isn't its own to choose.
-        let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
+        let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "motion_transfer", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
         let qwen_model = api::builtins::find("qwen-image-2").unwrap().interface();
         let qwen_callable = qwen_model.callables.iter().find(|c| c.name == "image").unwrap();
         let qwen_sent = bound(qwen_callable, json!({"prompt": "wide sunset"}), every.clone());

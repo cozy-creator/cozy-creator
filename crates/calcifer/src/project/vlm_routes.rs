@@ -1222,15 +1222,15 @@ mod tests {
         let interface = ::api::builtins::find("minimax-h3").unwrap().interface();
         let callable = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
         let default = |slot: &str| callable.models.iter().find(|own| own.param == slot).unwrap().default.clone().unwrap();
-        let lora = json!({"head_swap": {"lora": [{"ref": "author/look@1.0", "strength": 0.7}]}});
+        let lora = json!({"motion_transfer": {"lora": [{"ref": "author/look@1.0", "strength": 0.7}]}});
         for (fields, kind) in [
-            (json!({"models": lora}), Some("head_swap")),
+            (json!({"models": lora}), Some("motion_transfer")),
             (json!({"models": lora, "edit": "style_transfer"}), Some("style_transfer")),
-            (json!({"models": {"head_swap": {"ref": "author/look@1.0"}}}), Some("head_swap")),
-            (json!({"models": {"head_swap": {"ref": default("head_swap"), "lora": []}}}), None),
-            (json!({"models": {"head_swap": {"ref": default("head_swap").split('@').next()}}}), None),
-            (json!({"models": {"head_swap": {"ref": default("head_swap")}, "vfx_edit": {"lora": [{"ref": default("vfx_edit"), "strength": 0}]}}}), Some("vfx_edit")),
-            (json!({"models": {"head_swap": {"ref": "author/look@1.0"}, "vfx_edit": {"ref": "author/glow@1.0"}}}), None),
+            (json!({"models": {"motion_transfer": {"ref": "author/look@1.0"}}}), Some("motion_transfer")),
+            (json!({"models": {"motion_transfer": {"ref": default("motion_transfer"), "lora": []}}}), None),
+            (json!({"models": {"motion_transfer": {"ref": default("motion_transfer").split('@').next()}}}), None),
+            (json!({"models": {"motion_transfer": {"ref": default("motion_transfer")}, "vfx_edit": {"lora": [{"ref": default("vfx_edit"), "strength": 0}]}}}), Some("vfx_edit")),
+            (json!({"models": {"motion_transfer": {"ref": "author/look@1.0"}, "vfx_edit": {"ref": "author/glow@1.0"}}}), None),
             (json!({}), None),
         ] {
             let shot = json!({"node_kind": "video", "tool": EDIT, "prompt": ASKED}).as_object().unwrap().clone().into_iter().chain(fields.as_object().unwrap().clone());

@@ -335,7 +335,6 @@ impl PickupRequest {
 const fn plate_mode_from_edit(edit: H3EditMode) -> PlateMode {
     match edit {
         H3EditMode::CharacterSwap => PlateMode::CharacterSwap,
-        H3EditMode::HeadSwap => PlateMode::HeadSwap,
         H3EditMode::MotionTransfer => PlateMode::MotionTransfer,
         H3EditMode::StyleTransfer => PlateMode::StyleTransfer,
         H3EditMode::VfxEdit => PlateMode::VfxEdit,

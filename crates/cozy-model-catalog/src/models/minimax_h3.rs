@@ -551,11 +551,6 @@ pub enum H3EditMode {
     )]
     CharacterSwap,
     #[cozy(
-        label = "Head swap",
-        description = "Experimental reference-image head replacement over an aligned source video"
-    )]
-    HeadSwap,
-    #[cozy(
         label = "Motion transfer",
         description = "The character in the reference performs the guide video's motion"
     )]
@@ -841,7 +836,6 @@ const fn h3_plate_slot(
 
 const EDIT_SLOTS: &[SlotSpec] = &[
     h3_plate_slot("character_swap", "alissonerdx/minimax-h3-character-swap@0.1.0", "request.edit == \"character_swap\""),
-    h3_plate_slot("head_swap", "alissonerdx/minimax-h3-head-swap@0.1.0", "request.edit == \"head_swap\""),
     h3_plate_slot("style_transfer", "alissonerdx/minimax-h3-style-transfer@0.1.0", "request.edit == \"style_transfer\""),
     h3_plate_slot("vfx_edit", "alissonerdx/minimax-h3-vfx-edit@0.1.0", "request.edit == \"vfx_edit\""),
     h3_plate_slot("motion_transfer", "alissonerdx/minimax-h3-motion-transfer@0.1.0", "request.edit == \"motion_transfer\""),
