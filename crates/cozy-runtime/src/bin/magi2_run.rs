@@ -33,11 +33,11 @@ use cozy_runtime::plugin_host::native_te_adapter::StrassenNativeTeService;
 use magi_2::{
     Magi2ConvertRequest, Magi2GenerateReport, Magi2GenerateRequest, Magi2GpuBackend,
     Magi2KernelParityItem, Magi2KernelParityReport, Magi2QuantFormat, Magi2Variant,
-    NonCommercialAttestation, UnwiredDitGpuBackend, UnwiredMagi2Converter, run_magi2_convert,
-    run_magi2_generate,
+    NonCommercialAttestation, RealMagi2Converter, RealMagi2GpuBackend, RealMagi2GpuConfig,
+    run_magi2_convert, run_magi2_generate,
 };
 use strassen::author::CheckpointWeightStore;
-use strassen::{Engine, SmArch};
+use strassen::{DitAttentionBackend, Engine, SmArch};
 use strassen_model::native_llm::mount_cozytensors_llm_into_store;
 use strassen_model::{TextEncodeOutput, TextEncodeRequest, TextEncoderService};
 
@@ -116,6 +116,26 @@ impl From<CliQuant> for Magi2QuantFormat {
             CliQuant::Int8 => Self::Int8,
             CliQuant::Bf16 => Self::Bf16,
             CliQuant::Int4 => Self::Int4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliAttentionBackend {
+    #[value(name = "flash-bf16")]
+    FlashBf16,
+    #[value(name = "sage-int8")]
+    SageInt8,
+    #[value(name = "sage-fp8")]
+    SageFp8,
+}
+
+impl From<CliAttentionBackend> for DitAttentionBackend {
+    fn from(b: CliAttentionBackend) -> Self {
+        match b {
+            CliAttentionBackend::FlashBf16 => Self::FlashBf16Lse,
+            CliAttentionBackend::SageInt8 => Self::SageInt8Dense,
+            CliAttentionBackend::SageFp8 => Self::SageFp8Dense,
         }
     }
 }
@@ -277,6 +297,10 @@ struct GenerateArgs {
     #[arg(long)]
     magcache: bool,
 
+    /// Attention kernel backend (`flash-bf16` default, `sage-int8`, or `sage-fp8`).
+    #[arg(long, value_enum, default_value_t = CliAttentionBackend::FlashBf16)]
+    attention_backend: CliAttentionBackend,
+
     /// Optional explicit per-SM kernel sidecar path (`./libstrassen_kernels_sm{arch}.so`).
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
@@ -386,8 +410,7 @@ fn cmd_convert(args: &ConvertArgs) -> Result<(), String> {
         delete_source_shards: args.delete_source_shards,
         attestation,
     };
-    // Merge seam: coordinator plugs Subagent 2's `convert_magi2_checkpoint` adapter here.
-    let converter = UnwiredMagi2Converter;
+    let converter = RealMagi2Converter;
     let report = run_magi2_convert(&req, &converter).map_err(|e| e.to_string())?;
     if args.json {
         println!(
@@ -490,11 +513,16 @@ fn cmd_generate(args: &GenerateArgs) -> Result<(), String> {
         fps: args.fps,
         seed: args.seed,
         magcache: args.magcache,
-        attestation,
+        attestation: attestation.clone(),
     };
 
-    // Merge seam: coordinator plugs Subagent 1's `DitMoeGpuExecutor` adapter here.
-    let mut backend = UnwiredDitGpuBackend;
+    let mut backend = RealMagi2GpuBackend::new(RealMagi2GpuConfig {
+        sidecar_path: args.sidecar.clone(),
+        attention_backend: args.attention_backend.into(),
+        attestation,
+        rank0_engine: Some(Arc::clone(&engine)),
+        host_pinned_budget_bytes: None,
+    });
     let te_ref: Option<&dyn TextEncoderService> = live_te
         .as_ref()
         .map(|svc| svc as &dyn TextEncoderService);
@@ -541,13 +569,32 @@ fn print_generate_summary(r: &Magi2GenerateReport) {
         r.total_ms,
     );
     println!(
-        "  topology: ulysses_seq={:?} ulysses_heads={:?} moe_head_ep={:?} peak_vram={:.1} MiB magcache_skips={}",
+        "  topology: ulysses_seq={:?} ulysses_heads={:?} moe_head_ep={:?} peak_vram={:.2} GiB ({:.1} MiB) magcache_skips={}",
         r.ulysses_seq_counts,
         r.ulysses_head_counts,
         r.moe_head_ep_counts,
+        r.peak_vram_mib / 1024.0,
         r.peak_vram_mib,
         r.magcache_skips,
     );
+    if let Some(ref m) = r.dit_metrics {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        println!(
+            "  dit_gpu: step={:.1}ms attn={:.1}ms moe={:.1}ms comm={:.1}ms | disk={:.2} GiB ({:.2} GB/s) | pcie_h2d={:.2} GiB ({:.2} GB/s) | peak_vram={:.2} GiB | slabs[vram={}, ram={}, disk_streamed={}]",
+            m.step_ms,
+            m.attn_ms,
+            m.moe_ms,
+            m.comm_ms,
+            m.disk_read_bytes as f64 / gib,
+            r.disk_read_gbps,
+            m.h2d_bytes as f64 / gib,
+            r.h2d_pcie_gbps,
+            m.peak_vram_bytes as f64 / gib,
+            m.vram_resident_slabs,
+            m.ram_resident_slabs,
+            m.disk_streamed_slabs,
+        );
+    }
     println!("  output: {}", r.output_mp4.display());
     if let Some(ref sheet) = r.contact_sheet_png {
         println!("  contact_sheet: {}", sheet.display());
@@ -555,7 +602,10 @@ fn print_generate_summary(r: &Magi2GenerateReport) {
 }
 
 fn cmd_kernel_parity(args: &KernelParityArgs) -> Result<(), String> {
-    let backend = UnwiredDitGpuBackend;
+    let backend = RealMagi2GpuBackend::new(RealMagi2GpuConfig {
+        sidecar_path: args.sidecar.clone(),
+        ..RealMagi2GpuConfig::default()
+    });
     let mut report = run_kernel_parity_suite(args.device, args.sidecar.as_deref())?;
     let extra = backend
         .run_extra_kernel_parity(args.device)

@@ -152,7 +152,8 @@ impl Magi2QuantTarget {
 pub enum Magi2SourceFormat {
     /// Unquantized BF16/F32 safetensors (`sand-ai/MAGI-2-preview/{preview,refiner}` or BF16 `MAGI-2`).
     Bf16,
-    /// `mesmertech/MAGI-2-NVFP4` (`high_first` nibbles, `cublas_128x4` scales, `multiply` `scale_2`).
+    /// `mesmertech/MAGI-2-NVFP4` or `colinb83/MAGI-2-preview-NVFP4` (`high_first` nibbles,
+    /// `cublas_128x4` or `row_major` scales, `multiply` `scale_2`).
     MesmertechNvFp4,
     /// `mesmertech/MAGI-2-W4A8-ConvRot` (`asym_w4a8_int8`, `convrot_groupsize=256`, `group_size=16`).
     MesmertechW4a8ConvRot,
@@ -160,14 +161,21 @@ pub enum Magi2SourceFormat {
     MesmertechInt4ConvRot,
     /// `mesmertech/MAGI-2-INT8-ConvRot` (`int8_tensorwise`, `convrot_groupsize=256`).
     MesmertechInt8ConvRot,
+    /// Plain unrotated INT8 (`appmana/MAGI-2-preview-int8`, `i8` weights + F32/BF16 `weight_scale`
+    /// without `H_256` ConvRot rotation). Always decoded to FP32 and re-encoded into the target
+    /// canonical format (`nvfp4`, `int8.convrot`, `w4a8.convrot`, `int4.convrot`, or `bf16`).
+    PlainInt8,
 }
 
 impl Magi2SourceFormat {
     /// Equivalent Cozy [`Magi2QuantTarget`] for lossless passthrough/transcode matching.
+    ///
+    /// [`Self::PlainInt8`] returns [`Magi2QuantTarget::Bf16`] so unrotated INT8 weights are never
+    /// mistakenly passed through as `int8.convrot` without applying the `H_256` Hadamard rotation.
     #[inline]
     pub const fn native_target(self) -> Magi2QuantTarget {
         match self {
-            Self::Bf16 => Magi2QuantTarget::Bf16,
+            Self::Bf16 | Self::PlainInt8 => Magi2QuantTarget::Bf16,
             Self::MesmertechNvFp4 => Magi2QuantTarget::NvFp4,
             Self::MesmertechW4a8ConvRot => Magi2QuantTarget::W4a8ConvRot,
             Self::MesmertechInt4ConvRot => Magi2QuantTarget::Int4ConvRot,
@@ -175,15 +183,33 @@ impl Magi2SourceFormat {
         }
     }
 
-    fn from_comfy_format(fmt: &str) -> Result<Self> {
+    fn from_comfy_json(json: &Json) -> Result<Self> {
+        let fmt = json.get("format").and_then(Json::as_str).ok_or_else(|| {
+            Magi2Error::Convert("comfy_quant JSON missing \"format\" string".into())
+        })?;
+        let has_convrot = json.get("convrot").and_then(Json::as_bool);
+        let has_convrot_gs = json.get("convrot_groupsize").and_then(Json::as_u64).is_some();
         match fmt {
             "bf16" => Ok(Self::Bf16),
             "nvfp4" => Ok(Self::MesmertechNvFp4),
             "asym_w4a8_int8" => Ok(Self::MesmertechW4a8ConvRot),
             "convrot_w4a4" => Ok(Self::MesmertechInt4ConvRot),
-            "int8_tensorwise" => Ok(Self::MesmertechInt8ConvRot),
+            "int8_tensorwise" => {
+                if has_convrot == Some(false) {
+                    Ok(Self::PlainInt8)
+                } else {
+                    Ok(Self::MesmertechInt8ConvRot)
+                }
+            }
+            "int8" | "int8_per_channel" | "int8_weight_only" | "int8_blockwise" => {
+                if has_convrot == Some(true) || has_convrot_gs {
+                    Ok(Self::MesmertechInt8ConvRot)
+                } else {
+                    Ok(Self::PlainInt8)
+                }
+            }
             other => Err(Magi2Error::Convert(format!(
-                "unsupported mesmertech comfy_quant format {other:?}"
+                "unsupported comfy_quant format {other:?}"
             ))),
         }
     }
@@ -1898,9 +1924,6 @@ fn inspect_or_predict_source(
             };
             for cq_key in comfy_keys {
                 let json = reader.read_comfy_quant(&cq_key)?;
-                let fmt_str = json.get("format").and_then(Json::as_str).ok_or_else(|| {
-                    Magi2Error::Convert(format!("comfy_quant {cq_key:?} missing \"format\" string"))
-                })?;
                 if let Some(gs) = json.get("convrot_groupsize").and_then(Json::as_u64)
                     && gs != CONVROT_BLOCK_SIZE
                 {
@@ -1908,7 +1931,7 @@ fn inspect_or_predict_source(
                         "comfy_quant {cq_key:?} has unsupported convrot_groupsize={gs} (expected 256)"
                     )));
                 }
-                let fmt = Magi2SourceFormat::from_comfy_format(fmt_str)?;
+                let fmt = Magi2SourceFormat::from_comfy_json(&json)?;
                 let prefix = cq_key
                     .strip_suffix(".comfy_quant")
                     .expect("checked suffix")
@@ -1920,7 +1943,7 @@ fn inspect_or_predict_source(
 
         let detected = match explicit_format {
             Some(fmt) => fmt,
-            None => infer_source_format_from_map(reader.weight_map(), &comfy_formats),
+            None => infer_source_format_from_map(reader.weight_map(), &specs, &comfy_formats),
         };
         return Ok((detected, specs, comfy_formats));
     }
@@ -1953,9 +1976,22 @@ fn inspect_or_predict_source(
 
 fn infer_source_format_from_map(
     weight_map: &BTreeMap<String, String>,
+    specs: &BTreeMap<String, SourceTensorSpec>,
     comfy_formats: &BTreeMap<String, Magi2SourceFormat>,
 ) -> Magi2SourceFormat {
-    if let Some(&fmt) = comfy_formats.values().next() {
+    // Prefer routed MoE expert format when non-routed layers are kept BF16 (e.g.
+    // `colinb83/MAGI-2-preview-NVFP4` where experts are `nvfp4` and attention/adapters are `bf16`).
+    if let Some(&fmt) = comfy_formats
+        .iter()
+        .find(|(k, v)| k.contains(".moe_mlp.") && **v != Magi2SourceFormat::Bf16)
+        .map(|(_, v)| v)
+    {
+        return fmt;
+    }
+    if let Some(&fmt) = comfy_formats
+        .values()
+        .find(|&&v| v != Magi2SourceFormat::Bf16)
+    {
         return fmt;
     }
     if weight_map.keys().any(|k| k.ends_with(".weight_scale_2")) {
@@ -1963,6 +1999,16 @@ fn infer_source_format_from_map(
     }
     if weight_map.keys().any(|k| k.ends_with(".weight_s_rel")) {
         return Magi2SourceFormat::MesmertechW4a8ConvRot;
+    }
+    // Unrotated INT8 checkpoints (`appmana/MAGI-2-preview-int8`) store `Dtype::I8` `*.weight`
+    // alongside `*.weight_scale` without ConvRot `.comfy_quant` tags.
+    let has_plain_int8 = specs.iter().any(|(k, s)| {
+        s.dtype == Dtype::I8
+            && k.strip_suffix(".weight")
+                .is_some_and(|p| weight_map.contains_key(&format!("{p}.weight_scale")))
+    });
+    if has_plain_int8 {
+        return Magi2SourceFormat::PlainInt8;
     }
     Magi2SourceFormat::Bf16
 }
@@ -2324,11 +2370,16 @@ fn predict_quantized_part_spec(
             dtype: Dtype::F32,
             shape: lead.to_vec(),
         }),
-        (Magi2SourceFormat::MesmertechInt8ConvRot, "weight") => Ok(SourceTensorSpec {
-            dtype: Dtype::I8,
-            shape: logical_shape.to_vec(),
-        }),
-        (Magi2SourceFormat::MesmertechInt8ConvRot, "weight_scale") => Ok(SourceTensorSpec {
+        (Magi2SourceFormat::MesmertechInt8ConvRot | Magi2SourceFormat::PlainInt8, "weight") => {
+            Ok(SourceTensorSpec {
+                dtype: Dtype::I8,
+                shape: logical_shape.to_vec(),
+            })
+        }
+        (
+            Magi2SourceFormat::MesmertechInt8ConvRot | Magi2SourceFormat::PlainInt8,
+            "weight_scale",
+        ) => Ok(SourceTensorSpec {
             dtype: Dtype::F32,
             shape: [lead, &[1]].concat(),
         }),
@@ -2353,6 +2404,8 @@ fn is_routed_moe_source_key(rest: &str) -> bool {
             | "mlp.moe_mlp.W_down"
             | "mlp.moe_mlp.W_gate_up"
     ) || rest.starts_with("mlp.moe_mlp.W_gate_up.")
+        || rest.starts_with("mlp.moe_mlp.W_gate.")
+        || rest.starts_with("mlp.moe_mlp.W_up.")
         || rest.starts_with("mlp.moe_mlp.W_down.")
 }
 
@@ -2597,18 +2650,57 @@ fn plan_conversion(
     let mut bf16_fallback_keys = Vec::new();
     let mut consumed_keys = BTreeSet::new();
 
-    // First handle mesmertech quantized non-routed families (identified by `<prefix>.comfy_quant`).
+    // Collect all pre-quantized non-routed families: both explicit `<prefix>.comfy_quant` entries
+    // AND tagless community checkpoints (`colinb83/MAGI-2-preview-NVFP4`,
+    // `appmana/MAGI-2-preview-int8`) where `*.weight` sits next to `*.weight_scale[_2]`.
+    let mut non_routed_quant_families: BTreeMap<String, Magi2SourceFormat> = BTreeMap::new();
     for (prefix, &src_fmt) in comfy_formats {
         if let Some((_, rest)) = parse_layer_key(prefix)
-            && (rest == "mlp.moe_mlp.W_gate_up" || rest == "mlp.moe_mlp.W_down")
+            && matches!(
+                rest,
+                "mlp.moe_mlp.W_gate_up"
+                    | "mlp.moe_mlp.W_gate"
+                    | "mlp.moe_mlp.W_up"
+                    | "mlp.moe_mlp.W_down"
+            )
         {
             continue;
         }
+        non_routed_quant_families.insert(prefix.clone(), src_fmt);
+    }
+    for key in reader.tensor_names() {
+        let Some(prefix) = key.strip_suffix(".weight") else {
+            continue;
+        };
+        if non_routed_quant_families.contains_key(prefix) {
+            continue;
+        }
+        if let Some((_, rest)) = parse_layer_key(key)
+            && is_routed_moe_source_key(rest)
+        {
+            continue;
+        }
+        let Some(spec) = specs.get(key) else {
+            continue;
+        };
+        if spec.shape.len() != 2 {
+            continue;
+        }
+        let has_scale = reader.contains(&format!("{prefix}.weight_scale"));
+        let has_scale_2 = reader.contains(&format!("{prefix}.weight_scale_2"));
+        if spec.dtype == Dtype::U8 && has_scale && has_scale_2 {
+            non_routed_quant_families.insert(prefix.to_owned(), Magi2SourceFormat::MesmertechNvFp4);
+        } else if spec.dtype == Dtype::I8 && has_scale {
+            non_routed_quant_families.insert(prefix.to_owned(), Magi2SourceFormat::PlainInt8);
+        }
+    }
+
+    for (prefix, src_fmt) in non_routed_quant_families {
         let weight_key = format!("{prefix}.weight");
         let cq_key = format!("{prefix}.comfy_quant");
         let weight_spec = specs.get(&weight_key).ok_or_else(|| {
             Magi2Error::Convert(format!(
-                "comfy_quant {cq_key:?} missing companion weight tensor {weight_key:?}"
+                "quantized prefix {prefix:?} missing companion weight tensor {weight_key:?}"
             ))
         })?;
         let aux_suffixes: &[&str] = match src_fmt {
@@ -2617,7 +2709,8 @@ fn plan_conversion(
                 &["weight_s_rel", "weight_s_channel", "weight_codebook"]
             }
             Magi2SourceFormat::MesmertechInt4ConvRot
-            | Magi2SourceFormat::MesmertechInt8ConvRot => &["weight_scale"],
+            | Magi2SourceFormat::MesmertechInt8ConvRot
+            | Magi2SourceFormat::PlainInt8 => &["weight_scale"],
             Magi2SourceFormat::Bf16 => &[],
         };
         let mut aux_keys = Vec::with_capacity(aux_suffixes.len());
@@ -2650,7 +2743,9 @@ fn plan_conversion(
             Magi2SourceFormat::MesmertechNvFp4
             | Magi2SourceFormat::MesmertechW4a8ConvRot
             | Magi2SourceFormat::MesmertechInt4ConvRot => 2u64,
-            Magi2SourceFormat::MesmertechInt8ConvRot | Magi2SourceFormat::Bf16 => 1u64,
+            Magi2SourceFormat::MesmertechInt8ConvRot
+            | Magi2SourceFormat::PlainInt8
+            | Magi2SourceFormat::Bf16 => 1u64,
         };
         let logical_shape = vec![weight_spec.shape[0], weight_spec.shape[1] * packed_factor];
         let cols = logical_shape[1] as usize;
@@ -2995,6 +3090,26 @@ fn routed_source_keys_for_layer(
 ) -> Result<Vec<String>> {
     let prefix = format!("block.layers.{layer}.mlp.moe_mlp");
     let mut keys = Vec::new();
+    // Detect plain unquantized routed banks first (supports mixed checkpoints where non-routed
+    // weights are quantized while routed experts remain BF16, or vice versa).
+    if reader.contains(&format!("{prefix}.W_gate")) && reader.contains(&format!("{prefix}.W_up")) {
+        for name in ["W_gate", "W_up", "W_down"] {
+            let k = format!("{prefix}.{name}");
+            if !reader.contains(&k) {
+                return Err(Magi2Error::Convert(format!(
+                    "Preview MoE layer {layer} missing required tensor {k:?}"
+                )));
+            }
+            keys.push(k);
+        }
+        return Ok(keys);
+    }
+    if reader.contains(&format!("{prefix}.W_gate_up")) && reader.contains(&format!("{prefix}.W_down"))
+    {
+        keys.push(format!("{prefix}.W_gate_up"));
+        keys.push(format!("{prefix}.W_down"));
+        return Ok(keys);
+    }
     match (expert_layout, source_format) {
         (MoeExpertLayout::SeparateGateUp, Magi2SourceFormat::Bf16) => {
             for name in ["W_gate", "W_up", "W_down"] {
@@ -3025,10 +3140,22 @@ fn routed_source_keys_for_layer(
                     &["weight", "weight_s_rel", "weight_s_channel", "weight_codebook"]
                 }
                 Magi2SourceFormat::MesmertechInt4ConvRot
-                | Magi2SourceFormat::MesmertechInt8ConvRot => &["weight", "weight_scale"],
+                | Magi2SourceFormat::MesmertechInt8ConvRot
+                | Magi2SourceFormat::PlainInt8 => &["weight", "weight_scale"],
                 Magi2SourceFormat::Bf16 => unreachable!("handled above"),
             };
-            for bank in ["W_gate_up", "W_down"] {
+            // Support both packed (`W_gate_up` + `W_down`, Flagship & ComfyUI packed Preview)
+            // and separate pre-quantized Preview (`W_gate` + `W_up` + `W_down`) layouts.
+            let banks: &[&str] = if reader.contains(&format!("{prefix}.W_gate_up.weight")) {
+                &["W_gate_up", "W_down"]
+            } else if reader.contains(&format!("{prefix}.W_gate.weight"))
+                && reader.contains(&format!("{prefix}.W_up.weight"))
+            {
+                &["W_gate", "W_up", "W_down"]
+            } else {
+                &["W_gate_up", "W_down"]
+            };
+            for &bank in banks {
                 for &suf in suffixes {
                     let k = format!("{prefix}.{bank}.{suf}");
                     if !reader.contains(&k) {
@@ -3232,18 +3359,30 @@ fn produce_non_routed_tensor(
             let cols = tensor.logical_shape[1] as usize;
             let raw_w = reader.read_raw_bytes(weight_key)?;
             let mut raw_aux = Vec::with_capacity(aux_keys.len());
+            let mut aux_dtypes = Vec::with_capacity(aux_keys.len());
             for ak in aux_keys {
+                let info = reader.tensor_info(ak)?;
+                aux_dtypes.push(info.dtype);
                 raw_aux.push(reader.read_raw_bytes(ak)?);
             }
 
             // Lossless fast path when source encoding matches target encoding!
-            if tensor.encoding.is_some() && source_format.native_target() == quant_target {
-                let parts = transcode_mesmertech_2d_lossless(*source_format, rows, cols, raw_w, raw_aux)?;
+            if *source_format != Magi2SourceFormat::PlainInt8
+                && tensor.encoding.is_some()
+                && source_format.native_target() == quant_target
+            {
+                let parts =
+                    transcode_mesmertech_2d_lossless(*source_format, rows, cols, raw_w, raw_aux)?;
                 return Ok((parts, None));
             }
 
-            // Cross-format fallback: decode canonical mesmertech matrix to FP32 and re-encode.
-            let f32_vals = decode_mesmertech_2d_to_f32(*source_format, rows, cols, raw_w, raw_aux)?;
+            // Cross-format or unrotated PlainInt8 fallback: decode to FP32 and re-encode.
+            let f32_vals = if *source_format == Magi2SourceFormat::PlainInt8 {
+                let scale_dtype = aux_dtypes.first().unwrap_or(&Dtype::F32);
+                decode_plain_int8_2d_to_f32(&raw_w, &raw_aux[0], scale_dtype, rows, cols)?
+            } else {
+                decode_mesmertech_2d_to_f32(*source_format, rows, cols, raw_w, raw_aux)?
+            };
             if tensor.encoding.is_none() {
                 return Ok((vec![f32_slice_to_bf16_le_bytes(&f32_vals)], None));
             }
@@ -3263,7 +3402,13 @@ fn transcode_mesmertech_2d_lossless(
     match source_format {
         Magi2SourceFormat::MesmertechNvFp4 => {
             transcode_nvfp4_high_to_low_nibbles(&mut raw_w);
-            let scale_rm = untile_nvfp4_cublas_128x4(&raw_aux[0], rows, cols)?;
+            let rm_len = rows * (cols / NVFP4_BLOCK_SIZE);
+            let tiled_len = rows.next_multiple_of(128) * (cols / NVFP4_BLOCK_SIZE).next_multiple_of(4);
+            let scale_rm = if raw_aux[0].len() == rm_len && rm_len < tiled_len {
+                raw_aux[0].clone()
+            } else {
+                untile_nvfp4_cublas_128x4(&raw_aux[0], rows, cols)?
+            };
             let scale_2 = raw_aux[1].clone();
             Ok(vec![raw_w, scale_rm, scale_2])
         }
@@ -3279,8 +3424,76 @@ fn transcode_mesmertech_2d_lossless(
         Magi2SourceFormat::MesmertechInt4ConvRot | Magi2SourceFormat::MesmertechInt8ConvRot => {
             Ok(vec![raw_w, raw_aux[0].clone()])
         }
-        Magi2SourceFormat::Bf16 => Ok(vec![raw_w]),
+        Magi2SourceFormat::Bf16 | Magi2SourceFormat::PlainInt8 => Ok(vec![raw_w]),
     }
+}
+
+/// Decode a plain unrotated INT8 2D matrix `[rows, cols]` (`i8` weights + scalar, per-row, or
+/// per-block F32/BF16/F16 `weight_scale`) to FP32.
+fn decode_plain_int8_2d_to_f32(
+    raw_w: &[u8],
+    raw_scale: &[u8],
+    scale_dtype: &Dtype,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>> {
+    if raw_w.len() != rows * cols {
+        return Err(Magi2Error::Shape(format!(
+            "plain INT8 weight len {} != {rows} * {cols}",
+            raw_w.len()
+        )));
+    }
+    let scales = elem::floats(scale_dtype, raw_scale);
+    let mut out = vec![0.0_f32; rows * cols];
+    if scales.len() == 1 {
+        let s = scales[0];
+        for (dst, &q) in out.iter_mut().zip(raw_w) {
+            *dst = f32::from(q as i8) * s;
+        }
+        return Ok(out);
+    }
+    if scales.len() == rows {
+        for r in 0..rows {
+            let s = scales[r];
+            let src_row = &raw_w[r * cols..(r + 1) * cols];
+            let dst_row = &mut out[r * cols..(r + 1) * cols];
+            for (dst, &q) in dst_row.iter_mut().zip(src_row) {
+                *dst = f32::from(q as i8) * s;
+            }
+        }
+        return Ok(out);
+    }
+    if rows > 0 && scales.len().is_multiple_of(rows) {
+        let blocks = scales.len() / rows;
+        if blocks > 0 && cols.is_multiple_of(blocks) {
+            let blk_w = cols / blocks;
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let s = scales[r * blocks + b];
+                    let base = r * cols + b * blk_w;
+                    for c in 0..blk_w {
+                        out[base + c] = f32::from(raw_w[base + c] as i8) * s;
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
+    Err(Magi2Error::Shape(format!(
+        "plain INT8 scale len {} incompatible with [{rows}, {cols}]",
+        scales.len()
+    )))
+}
+
+fn transpose_f32_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut dst = vec![0.0_f32; rows * cols];
+    for r in 0..rows {
+        let base = r * cols;
+        for c in 0..cols {
+            dst[c * rows + r] = src[base + c];
+        }
+    }
+    dst
 }
 
 fn decode_mesmertech_2d_to_f32(
@@ -3292,6 +3505,9 @@ fn decode_mesmertech_2d_to_f32(
 ) -> Result<Vec<f32>> {
     if source_format == Magi2SourceFormat::Bf16 {
         return Ok(elem::floats(&Dtype::BF16, &raw_w));
+    }
+    if source_format == Magi2SourceFormat::PlainInt8 {
+        return decode_plain_int8_2d_to_f32(&raw_w, &raw_aux[0], &Dtype::F32, rows, cols);
     }
     let canonical_parts = transcode_mesmertech_2d_lossless(source_format, rows, cols, raw_w, raw_aux)?;
     let target = source_format.native_target();
@@ -3333,7 +3549,22 @@ fn produce_routed_slab(
     let count = slab.expert_count;
     let prefix = format!("block.layers.{}.mlp.moe_mlp", slab.layer);
 
-    match (moe.expert_layout, source_format) {
+    let effective_routed_fmt = if reader.contains(&format!("{prefix}.W_gate"))
+        || reader.contains(&format!("{prefix}.W_gate_up"))
+    {
+        Magi2SourceFormat::Bf16
+    } else {
+        source_format
+    };
+    let effective_layout = if reader.contains(&format!("{prefix}.W_gate")) {
+        MoeExpertLayout::SeparateGateUp
+    } else if reader.contains(&format!("{prefix}.W_gate_up")) {
+        MoeExpertLayout::PackedGateUp
+    } else {
+        moe.expert_layout
+    };
+
+    match (effective_layout, effective_routed_fmt) {
         // Preview 114B BF16: separate W_gate [H*E, d_head, d_exp], W_up [H*E, d_head, d_exp],
         // W_down [H*E, d_exp, d_head] -> transpose each expert to [out, in], fuse W_gate^T + W_up^T
         // into SplitHalves [2*d_exp, d_head], and quantize in parallel via Rayon!
@@ -3460,40 +3691,103 @@ fn produce_routed_slab(
             )
         }
 
-        // Pre-quantized Flagship 482B (`mesmertech` NVFP4 / W4A8 / INT4 / INT8).
+        // Pre-quantized Flagship 482B (`mesmertech` NVFP4 / W4A8 / INT4 / INT8) OR community
+        // pre-quantized Preview (`colinb83/MAGI-2-preview-NVFP4`, `appmana/MAGI-2-preview-int8`).
         (_, src_fmt) => {
-            let (gu_parts, gu_stats) = produce_mesmertech_3d_bank_slice(
-                reader,
-                &format!("{prefix}.W_gate_up"),
-                src_fmt,
-                quant_target,
-                slab.gate_up_encoding.is_some(),
-                g0,
-                count,
-                2 * d_exp,
-                d_head,
-                &slab.gate_up_parts,
-            )?;
-            let (dn_parts, dn_stats) = produce_mesmertech_3d_bank_slice(
-                reader,
-                &format!("{prefix}.W_down"),
-                src_fmt,
-                quant_target,
-                slab.down_encoding.is_some(),
-                g0,
-                count,
-                d_head,
-                d_exp,
-                &slab.down_parts,
-            )?;
-            let merged_stats = match (gu_stats, dn_stats) {
-                (Some(mut a), Some(b)) => {
-                    a.merge(&b);
-                    Some(a)
-                }
-                (a, b) => a.or(b),
-            };
-            Ok((gu_parts, dn_parts, merged_stats))
+            if reader.contains(&format!("{prefix}.W_gate_up.weight")) {
+                let (gu_parts, gu_stats) = produce_mesmertech_3d_bank_slice(
+                    reader,
+                    &format!("{prefix}.W_gate_up"),
+                    src_fmt,
+                    quant_target,
+                    slab.gate_up_encoding.is_some(),
+                    g0,
+                    count,
+                    2 * d_exp,
+                    d_head,
+                    &slab.gate_up_parts,
+                )?;
+                let (dn_parts, dn_stats) = produce_mesmertech_3d_bank_slice(
+                    reader,
+                    &format!("{prefix}.W_down"),
+                    src_fmt,
+                    quant_target,
+                    slab.down_encoding.is_some(),
+                    g0,
+                    count,
+                    d_head,
+                    d_exp,
+                    &slab.down_parts,
+                )?;
+                let merged_stats = match (gu_stats, dn_stats) {
+                    (Some(mut a), Some(b)) => {
+                        a.merge(&b);
+                        Some(a)
+                    }
+                    (a, b) => a.or(b),
+                };
+                Ok((gu_parts, dn_parts, merged_stats))
+            } else {
+                // Separate pre-quantized `W_gate.*` + `W_up.*` + `W_down.*` (community Preview).
+                let gate_f32s = decode_3d_bank_slice_to_f32_oriented(
+                    reader,
+                    &format!("{prefix}.W_gate"),
+                    src_fmt,
+                    g0,
+                    count,
+                    d_exp,
+                    d_head,
+                )?;
+                let up_f32s = decode_3d_bank_slice_to_f32_oriented(
+                    reader,
+                    &format!("{prefix}.W_up"),
+                    src_fmt,
+                    g0,
+                    count,
+                    d_exp,
+                    d_head,
+                )?;
+                let dn_f32s = decode_3d_bank_slice_to_f32_oriented(
+                    reader,
+                    &format!("{prefix}.W_down"),
+                    src_fmt,
+                    g0,
+                    count,
+                    d_head,
+                    d_exp,
+                )?;
+                let per_expert: Result<
+                    Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>, Option<QuantizationStats>)>,
+                > = (0..count)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut fused_gu = Vec::with_capacity(2 * d_exp * d_head);
+                        fused_gu.extend_from_slice(&gate_f32s[i]);
+                        fused_gu.extend_from_slice(&up_f32s[i]);
+                        let (gu_p, gu_st) = if slab.gate_up_encoding.is_none() {
+                            (vec![f32_slice_to_bf16_le_bytes(&fused_gu)], None)
+                        } else {
+                            let (p, st) = quantize_2d_f32(&fused_gu, 2 * d_exp, d_head, quant_target)?;
+                            (p, Some(st))
+                        };
+                        let (dn_p, dn_st) = if slab.down_encoding.is_none() {
+                            (vec![f32_slice_to_bf16_le_bytes(&dn_f32s[i])], None)
+                        } else {
+                            let (p, st) = quantize_2d_f32(&dn_f32s[i], d_head, d_exp, quant_target)?;
+                            (p, Some(st))
+                        };
+                        let merged = match (gu_st, dn_st) {
+                            (Some(mut a), Some(b)) => {
+                                a.merge(&b);
+                                Some(a)
+                            }
+                            (a, b) => a.or(b),
+                        };
+                        Ok((gu_p, dn_p, merged))
+                    })
+                    .collect();
+                combine_expert_slab_results(per_expert?, &slab.gate_up_parts, &slab.down_parts)
+            }
         }
     }
 }
@@ -3513,36 +3807,98 @@ fn produce_mesmertech_3d_bank_slice(
 ) -> Result<(Vec<Vec<u8>>, Option<QuantizationStats>)> {
     match source_format {
         Magi2SourceFormat::MesmertechNvFp4 => {
+            let w_key = format!("{bank_prefix}.weight");
+            let s_key = format!("{bank_prefix}.weight_scale");
+            let s2_key = format!("{bank_prefix}.weight_scale_2");
+            let w_info = reader.tensor_info(&w_key)?;
+            // If stored transposed `[total_e, cols, rows/2]` (e.g. Preview layout before
+            // transpose), decode -> transpose -> re-encode cleanly.
+            let is_transposed = w_info.shape.len() == 3
+                && rows != cols
+                && w_info.shape[1] == cols as u64
+                && w_info.shape[2] == (rows / 2) as u64;
+            if is_transposed {
+                let decoded = decode_3d_bank_slice_to_f32_oriented(
+                    reader,
+                    bank_prefix,
+                    source_format,
+                    g0,
+                    count,
+                    rows,
+                    cols,
+                )?;
+                let per_expert: Result<Vec<(Vec<Vec<u8>>, Option<QuantizationStats>)>> = decoded
+                    .into_par_iter()
+                    .map(|f32s| {
+                        if !target_is_encoded {
+                            Ok((vec![f32_slice_to_bf16_le_bytes(&f32s)], None))
+                        } else {
+                            let (p, st) = quantize_2d_f32(&f32s, rows, cols, quant_target)?;
+                            Ok((p, Some(st)))
+                        }
+                    })
+                    .collect();
+                return combine_single_bank_results(per_expert?, planned_parts);
+            }
+
             let w_per_e = rows * (cols / 2);
-            let s_per_e = rows.next_multiple_of(128) * (cols / 16).next_multiple_of(4);
+            let s_tiled_per_e = rows.next_multiple_of(128) * (cols / 16).next_multiple_of(4);
+            let s_rm_per_e = rows * (cols / 16);
+            let s_info = reader.tensor_info(&s_key)?;
+            let total_e = w_info.shape.first().copied().unwrap_or(1).max(1) as usize;
+            let scale_is_unpadded_rm = s_rm_per_e < s_tiled_per_e
+                && s_info.byte_len == (total_e as u64) * (s_rm_per_e as u64);
+            let s_per_e = if scale_is_unpadded_rm {
+                s_rm_per_e
+            } else {
+                s_tiled_per_e
+            };
+
             let raw_w = reader.read_slice_bytes(
-                &format!("{bank_prefix}.weight"),
+                &w_key,
                 (g0 as u64) * (w_per_e as u64),
                 count * w_per_e,
             )?;
             let raw_s = reader.read_slice_bytes(
-                &format!("{bank_prefix}.weight_scale"),
+                &s_key,
                 (g0 as u64) * (s_per_e as u64),
                 count * s_per_e,
             )?;
-            let raw_s2 = reader.read_slice_bytes(
-                &format!("{bank_prefix}.weight_scale_2"),
-                (g0 as u64) * 4,
-                count * 4,
-            )?;
+            let s2_info = reader.tensor_info(&s2_key)?;
+            let raw_s2 = if s2_info.byte_len == 4 {
+                let scalar = reader.read_raw_bytes(&s2_key)?;
+                let mut repeated = Vec::with_capacity(count * 4);
+                for _ in 0..count {
+                    repeated.extend_from_slice(&scalar);
+                }
+                repeated
+            } else {
+                reader.read_slice_bytes(&s2_key, (g0 as u64) * 4, count * 4)?
+            };
 
             if target_is_encoded && quant_target == Magi2QuantTarget::NvFp4 {
                 // Parallel lossless nibble-swap + cublas_128x4 -> row_major untile!
                 let mut w_out = raw_w;
                 w_out.par_chunks_mut(w_per_e).for_each(transcode_nvfp4_high_to_low_nibbles);
-                let scales_per_expert: Result<Vec<Vec<u8>>> = (0..count)
-                    .into_par_iter()
-                    .map(|i| untile_nvfp4_cublas_128x4(&raw_s[i * s_per_e..(i + 1) * s_per_e], rows, cols))
-                    .collect();
-                let mut scale_rm = Vec::with_capacity(count * rows * (cols / 16));
-                for s in scales_per_expert? {
-                    scale_rm.extend_from_slice(&s);
-                }
+                let scale_rm = if scale_is_unpadded_rm {
+                    raw_s
+                } else {
+                    let scales_per_expert: Result<Vec<Vec<u8>>> = (0..count)
+                        .into_par_iter()
+                        .map(|i| {
+                            untile_nvfp4_cublas_128x4(
+                                &raw_s[i * s_per_e..(i + 1) * s_per_e],
+                                rows,
+                                cols,
+                            )
+                        })
+                        .collect();
+                    let mut rm = Vec::with_capacity(count * rows * (cols / 16));
+                    for s in scales_per_expert? {
+                        rm.extend_from_slice(&s);
+                    }
+                    rm
+                };
                 return Ok((vec![w_out, scale_rm, raw_s2], None));
             }
 
@@ -3661,9 +4017,211 @@ fn produce_mesmertech_3d_bank_slice(
                 .collect();
             combine_single_bank_results(per_expert?, planned_parts)
         }
+        Magi2SourceFormat::PlainInt8 => {
+            let decoded = decode_3d_bank_slice_to_f32_oriented(
+                reader,
+                bank_prefix,
+                source_format,
+                g0,
+                count,
+                rows,
+                cols,
+            )?;
+            let per_expert: Result<Vec<(Vec<Vec<u8>>, Option<QuantizationStats>)>> = decoded
+                .into_par_iter()
+                .map(|f32s| {
+                    if !target_is_encoded {
+                        Ok((vec![f32_slice_to_bf16_le_bytes(&f32s)], None))
+                    } else {
+                        let (p, st) = quantize_2d_f32(&f32s, rows, cols, quant_target)?;
+                        Ok((p, Some(st)))
+                    }
+                })
+                .collect();
+            combine_single_bank_results(per_expert?, planned_parts)
+        }
         Magi2SourceFormat::Bf16 => Err(Magi2Error::Convert(
             "internal error: BF16 bank routed to mesmertech path".into(),
         )),
+    }
+}
+
+/// Decode `count` experts starting at `g0` from a pre-quantized 3D bank into FP32 matrices
+/// oriented as `[target_rows, target_cols]` (automatically transposing if stored as
+/// `[total_e, target_cols, target_rows(/2)]`).
+fn decode_3d_bank_slice_to_f32_oriented(
+    reader: &mut ShardedSafetensorsReader,
+    bank_prefix: &str,
+    source_format: Magi2SourceFormat,
+    g0: usize,
+    count: usize,
+    target_rows: usize,
+    target_cols: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let w_key = format!("{bank_prefix}.weight");
+    let w_info = reader.tensor_info(&w_key)?;
+    if w_info.shape.len() != 3 {
+        return Err(Magi2Error::Shape(format!(
+            "3D bank {w_key:?} expected rank 3, got {:?}",
+            w_info.shape
+        )));
+    }
+    let total_e = w_info.shape[0] as usize;
+    let pack = match source_format {
+        Magi2SourceFormat::MesmertechNvFp4
+        | Magi2SourceFormat::MesmertechW4a8ConvRot
+        | Magi2SourceFormat::MesmertechInt4ConvRot => 2usize,
+        Magi2SourceFormat::MesmertechInt8ConvRot
+        | Magi2SourceFormat::PlainInt8
+        | Magi2SourceFormat::Bf16 => 1usize,
+    };
+    let stored_rows = w_info.shape[1] as usize;
+    let stored_cols = (w_info.shape[2] as usize) * pack;
+    let needs_transpose = if stored_rows == target_rows && stored_cols == target_cols {
+        false
+    } else if stored_rows == target_cols && stored_cols == target_rows {
+        true
+    } else {
+        return Err(Magi2Error::Shape(format!(
+            "3D bank {w_key:?} logical slice [{stored_rows}, {stored_cols}] does not match \
+             [{target_rows}, {target_cols}] or its transpose"
+        )));
+    };
+
+    let w_per_e = stored_rows * (stored_cols / pack);
+    let raw_w = reader.read_slice_bytes(&w_key, (g0 as u64) * (w_per_e as u64), count * w_per_e)?;
+
+    let decoded_stored: Vec<Vec<f32>> = match source_format {
+        Magi2SourceFormat::MesmertechNvFp4 => {
+            let s_key = format!("{bank_prefix}.weight_scale");
+            let s2_key = format!("{bank_prefix}.weight_scale_2");
+            let s_info = reader.tensor_info(&s_key)?;
+            let s_per_e = (s_info.byte_len as usize) / total_e.max(1);
+            let raw_s =
+                reader.read_slice_bytes(&s_key, (g0 as u64) * (s_per_e as u64), count * s_per_e)?;
+            let s2_info = reader.tensor_info(&s2_key)?;
+            let raw_s2 = if s2_info.byte_len == 4 {
+                let sc = reader.read_raw_bytes(&s2_key)?;
+                let mut rep = Vec::with_capacity(count * 4);
+                for _ in 0..count {
+                    rep.extend_from_slice(&sc);
+                }
+                rep
+            } else {
+                reader.read_slice_bytes(&s2_key, (g0 as u64) * 4, count * 4)?
+            };
+            (0..count)
+                .into_par_iter()
+                .map(|i| {
+                    decode_mesmertech_2d_to_f32(
+                        source_format,
+                        stored_rows,
+                        stored_cols,
+                        raw_w[i * w_per_e..(i + 1) * w_per_e].to_vec(),
+                        vec![
+                            raw_s[i * s_per_e..(i + 1) * s_per_e].to_vec(),
+                            raw_s2[i * 4..(i + 1) * 4].to_vec(),
+                        ],
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        Magi2SourceFormat::PlainInt8 => {
+            let s_key = format!("{bank_prefix}.weight_scale");
+            let s_info = reader.tensor_info(&s_key)?;
+            let scale_dtype = s_info.dtype.clone();
+            let elem_bytes = scale_dtype.byte_len(&[1]).unwrap_or(4) as usize;
+            let (raw_s, s_per_e) = if s_info.byte_len == elem_bytes as u64 {
+                let sc = reader.read_raw_bytes(&s_key)?;
+                let mut rep = Vec::with_capacity(count * elem_bytes);
+                for _ in 0..count {
+                    rep.extend_from_slice(&sc);
+                }
+                (rep, elem_bytes)
+            } else {
+                let spe = (s_info.byte_len as usize) / total_e.max(1);
+                let bytes = reader.read_slice_bytes(&s_key, (g0 as u64) * (spe as u64), count * spe)?;
+                (bytes, spe)
+            };
+            (0..count)
+                .into_par_iter()
+                .map(|i| {
+                    decode_plain_int8_2d_to_f32(
+                        &raw_w[i * w_per_e..(i + 1) * w_per_e],
+                        &raw_s[i * s_per_e..(i + 1) * s_per_e],
+                        &scale_dtype,
+                        stored_rows,
+                        stored_cols,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        Magi2SourceFormat::MesmertechW4a8ConvRot => {
+            let gs_per_e = stored_rows * (stored_cols / 16);
+            let sc_per_e = stored_rows * 4;
+            let raw_gs = reader.read_slice_bytes(
+                &format!("{bank_prefix}.weight_s_rel"),
+                (g0 as u64) * (gs_per_e as u64),
+                count * gs_per_e,
+            )?;
+            let raw_sc = reader.read_slice_bytes(
+                &format!("{bank_prefix}.weight_s_channel"),
+                (g0 as u64) * (sc_per_e as u64),
+                count * sc_per_e,
+            )?;
+            let raw_cb = reader.read_raw_bytes(&format!("{bank_prefix}.weight_codebook"))?;
+            (0..count)
+                .into_par_iter()
+                .map(|i| {
+                    decode_mesmertech_2d_to_f32(
+                        source_format,
+                        stored_rows,
+                        stored_cols,
+                        raw_w[i * w_per_e..(i + 1) * w_per_e].to_vec(),
+                        vec![
+                            raw_gs[i * gs_per_e..(i + 1) * gs_per_e].to_vec(),
+                            raw_sc[i * sc_per_e..(i + 1) * sc_per_e].to_vec(),
+                            raw_cb.clone(),
+                        ],
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        Magi2SourceFormat::MesmertechInt4ConvRot | Magi2SourceFormat::MesmertechInt8ConvRot => {
+            let sc_per_e = stored_rows * 4;
+            let raw_sc = reader.read_slice_bytes(
+                &format!("{bank_prefix}.weight_scale"),
+                (g0 as u64) * (sc_per_e as u64),
+                count * sc_per_e,
+            )?;
+            (0..count)
+                .into_par_iter()
+                .map(|i| {
+                    decode_mesmertech_2d_to_f32(
+                        source_format,
+                        stored_rows,
+                        stored_cols,
+                        raw_w[i * w_per_e..(i + 1) * w_per_e].to_vec(),
+                        vec![raw_sc[i * sc_per_e..(i + 1) * sc_per_e].to_vec()],
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        Magi2SourceFormat::Bf16 => {
+            (0..count)
+                .into_par_iter()
+                .map(|i| elem::floats(&Dtype::BF16, &raw_w[i * w_per_e..(i + 1) * w_per_e]))
+                .collect()
+        }
+    };
+
+    if needs_transpose {
+        Ok(decoded_stored
+            .into_par_iter()
+            .map(|m| transpose_f32_2d(&m, stored_rows, stored_cols))
+            .collect())
+    } else {
+        Ok(decoded_stored)
     }
 }
 

@@ -67,7 +67,7 @@ pub use delta_net::{
     sigmoid_f32, silu_f32, stable_softplus_f32,
 };
 #[cfg(feature = "cuda")]
-pub use dit_moe_gpu::{DitMoeGpuExecutor, QuantLinearWeight, ThreeTierWeightBank};
+pub use dit_moe_gpu::{DitGpuBuf, DitMoeGpuExecutor, QuantLinearWeight, ThreeTierWeightBank};
 pub use dit_moe_gpu::{
     DitAttentionBackend, DitAttentionConfig, DitQuantFormat, DitStepMetrics, KernelParityEntry,
     KernelParityReport, MoeExpertSlabBatch, MoeExpertSlabLayout, MoeHeadConfig,

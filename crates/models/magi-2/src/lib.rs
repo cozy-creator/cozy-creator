@@ -18,6 +18,7 @@ pub mod config;
 pub mod context;
 pub mod convert;
 pub mod dit;
+pub mod gpu_backend;
 pub mod media;
 pub mod pipeline;
 pub mod prompt;
@@ -69,6 +70,9 @@ pub use dit::{
     record_modality_linear_ops, record_modality_rms_norm_ops, record_refiner_ops,
     record_swiglu7_ops, refiner_3d_block_window_visible, rms_norm_f32, sinkhorn_knopp_f32,
     swiglu7_f32, swiglu7_scalar,
+};
+pub use gpu_backend::{
+    RealMagi2Converter, RealMagi2GpuBackend, RealMagi2GpuConfig, quant_format_to_target,
 };
 pub use media::{
     MAGI2_AUDIO_SAMPLE_RATE, Magi2Mp4MuxConfig, Magi2Mp4MuxSummary, build_contact_sheet_rgb8,

@@ -47,10 +47,10 @@ use crate::dist::UlyssesCrossPlan;
 use crate::engine::{CaptureSegmentError, CudaEngineInner, Engine, GraphSlotKey, NcclProcessRankComm};
 #[cfg(feature = "cuda")]
 use crate::exec::dit_moe_kernels::{
-    attention_apply_sinks_gate_bf16, bf16_to_f32, f32_to_bf16_rn, flash_attention_bf16_lse_ref,
-    int4_convrot_unpack_to_int8_ref, mhc_post_update4_bf16, mhc_pre_mix4_bf16,
-    mhc_sinkhorn20_4x4_f32, moe_gather_bf16_ref, moe_topk_sigmoid_biased_f32, swiglu7_bf16,
-    swiglu7_convrot256_quantize_int8_bf16,
+    attention_apply_sinks_gate_bf16, bf16_to_f32, exact_sigmoid_f32, f32_to_bf16_rn,
+    flash_attention_bf16_lse_ref, int4_convrot_unpack_to_int8_ref, kron_regular_h4_256_f32,
+    mhc_post_update4_bf16, mhc_pre_mix4_bf16, mhc_sinkhorn20_4x4_f32, moe_gather_bf16_ref,
+    moe_topk_sigmoid_biased_f32, swiglu7_bf16, swiglu7_convrot256_quantize_int8_bf16,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::schedule_opt::act_quant_layout;
@@ -261,6 +261,10 @@ pub struct QuantMatrixSlabLayout {
     pub codebook_offset: Option<usize>,
     /// Optional BF16 `[out_features]` bias.
     pub bias_offset: Option<usize>,
+    /// True when `NvFp4` scales stored inside the slab are in canonical `cozytensors/2`
+    /// `row_major` layout rather than pre-tiled `cublas_128x4` layout.
+    #[serde(default)]
+    pub scale_is_row_major: bool,
 }
 
 impl QuantMatrixSlabLayout {
@@ -289,6 +293,7 @@ impl QuantMatrixSlabLayout {
                 Some(off) => Some(slab_base + off as u64),
                 None => None,
             },
+            scale_is_row_major: self.scale_is_row_major,
         }
     }
 }
@@ -340,6 +345,32 @@ impl KernelParityReport {
 // CUDA GPU Implementation (`#[cfg(feature = "cuda")]`)
 // ============================================================================
 
+/// Safe RAII GPU device buffer allocated through [`DitMoeGpuExecutor`] (zero `unsafe`,
+/// zero `strassen::internal` exposure for model crates).
+#[cfg(feature = "cuda")]
+pub struct DitGpuBuf(DeviceBuf);
+
+#[cfg(feature = "cuda")]
+impl DitGpuBuf {
+    /// Raw 64-bit CUDA device virtual address (`CUdeviceptr`).
+    #[inline]
+    pub fn ptr(&self) -> u64 {
+        self.0.ptr()
+    }
+
+    /// Checked byte-offset device pointer inside this buffer.
+    #[inline]
+    pub fn ptr_at(&self, byte_offset: usize) -> Result<u64> {
+        self.0.ptr_at(byte_offset)
+    }
+
+    /// Allocated buffer capacity in bytes.
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
+
 /// Live GPU device-pointer descriptor for one linear weight `[out_features, in_features]`.
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +383,9 @@ pub struct QuantLinearWeight {
     pub aux_ptr: Option<CuDevicePtr>,
     pub codebook_ptr: Option<CuDevicePtr>,
     pub bias_ptr: Option<CuDevicePtr>,
+    /// True when `NvFp4` scales at `scale_ptr` are in canonical `cozytensors/2` `row_major`
+    /// layout rather than pre-tiled `cublas_128x4` layout (auto-tiled on GPU via `copy_strided`).
+    pub scale_is_row_major: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -367,6 +401,7 @@ impl QuantLinearWeight {
             aux_ptr: None,
             codebook_ptr: None,
             bias_ptr: None,
+            scale_is_row_major: false,
         }
     }
 
@@ -381,6 +416,7 @@ impl QuantLinearWeight {
             aux_ptr: None,
             codebook_ptr: None,
             bias_ptr: None,
+            scale_is_row_major: false,
         }
     }
 
@@ -400,6 +436,7 @@ impl QuantLinearWeight {
             aux_ptr: None,
             codebook_ptr: None,
             bias_ptr: None,
+            scale_is_row_major: false,
         }
     }
 
@@ -421,6 +458,7 @@ impl QuantLinearWeight {
             aux_ptr: Some(group_scales_ptr),
             codebook_ptr: Some(codebook_ptr),
             bias_ptr: None,
+            scale_is_row_major: false,
         }
     }
 
@@ -440,6 +478,7 @@ impl QuantLinearWeight {
             aux_ptr: None,
             codebook_ptr: None,
             bias_ptr: None,
+            scale_is_row_major: false,
         }
     }
 
@@ -460,12 +499,19 @@ impl QuantLinearWeight {
             aux_ptr: Some(alpha_ptr),
             codebook_ptr: None,
             bias_ptr: None,
+            scale_is_row_major: false,
         }
     }
 
     #[inline]
     pub const fn with_bias(mut self, bias_ptr: CuDevicePtr) -> Self {
         self.bias_ptr = Some(bias_ptr);
+        self
+    }
+
+    #[inline]
+    pub const fn with_row_major_scales(mut self, row_major: bool) -> Self {
+        self.scale_is_row_major = row_major;
         self
     }
 }
@@ -953,16 +999,23 @@ pub struct DitMoeGpuExecutor {
     // Reusable scratch buffers for `linear_quantized` / `linear_int8_prequantized`:
     act_scratch: Option<DeviceBuf>,
     unpack_scratch: Option<DeviceBuf>,
+    nvfp4_scale_scratch: Option<DeviceBuf>,
     pad_x_scratch: Option<DeviceBuf>,
     pad_y_scratch: Option<DeviceBuf>,
     f32_x_scratch: Option<DeviceBuf>,
     f32_y_scratch: Option<DeviceBuf>,
+    swiglu_deinterleave_scratch: Option<DeviceBuf>,
+    host_xfer_scratch: Option<DeviceBuf>,
+    outlier_q2_scratch: Option<DeviceBuf>,
+    outlier_y_tmp_scratch: Option<DeviceBuf>,
 
-    // Reusable scratch buffers for `attention_with_sinks_gate`:
+    // Reusable scratch buffers for `attention_with_sinks_gate` & block-window attention:
     lse_scratch: Option<DeviceBuf>,
     attn_ws_scratch: Option<DeviceBuf>,
     kv_exp_k_scratch: Option<DeviceBuf>,
     kv_exp_v_scratch: Option<DeviceBuf>,
+    win_k_scratch: Option<DeviceBuf>,
+    win_v_scratch: Option<DeviceBuf>,
 
     // Reusable scratch buffers for `moe_head_forward` (strictly disjoint from linear scratch):
     moe_logits_scratch: Option<DeviceBuf>,
@@ -1000,14 +1053,21 @@ impl DitMoeGpuExecutor {
             ulysses_workspaces: HashMap::new(),
             act_scratch: None,
             unpack_scratch: None,
+            nvfp4_scale_scratch: None,
             pad_x_scratch: None,
             pad_y_scratch: None,
             f32_x_scratch: None,
             f32_y_scratch: None,
+            swiglu_deinterleave_scratch: None,
+            host_xfer_scratch: None,
+            outlier_q2_scratch: None,
+            outlier_y_tmp_scratch: None,
             lse_scratch: None,
             attn_ws_scratch: None,
             kv_exp_k_scratch: None,
             kv_exp_v_scratch: None,
+            win_k_scratch: None,
+            win_v_scratch: None,
             moe_logits_scratch: None,
             moe_router_bf16_scratch: None,
             moe_topk_idx_scratch: None,
@@ -1087,6 +1147,922 @@ impl DitMoeGpuExecutor {
     }
 
     // ------------------------------------------------------------------------
+    // Safe Device Buffer & General DiT-MoE Tensor Operations
+    // ------------------------------------------------------------------------
+
+    /// Allocate a GPU buffer of at least `bytes` on this executor's compute stream.
+    pub fn alloc_buf(&self, bytes: usize) -> Result<DitGpuBuf> {
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        let buf = DeviceBuf::alloc_on_stream(
+            cuda.driver_arc(),
+            cuda.device(),
+            bytes.max(256),
+            cuda.compute_stream(),
+        )?;
+        Ok(DitGpuBuf(buf))
+    }
+
+    /// Allocate a zero-initialized GPU buffer of at least `bytes` on `compute_stream`.
+    pub fn alloc_zero_buf(&self, bytes: usize) -> Result<DitGpuBuf> {
+        let buf = self.alloc_buf(bytes)?;
+        let cuda = self.engine.cuda_inner()?;
+        buf.0.zero_async(cuda.compute_stream())?;
+        Ok(buf)
+    }
+
+    /// Allocate a GPU buffer and synchronously upload `bytes` to it.
+    pub fn upload_buf(&self, bytes: &[u8]) -> Result<DitGpuBuf> {
+        let buf = self.alloc_buf(bytes.len())?;
+        if !bytes.is_empty() {
+            let cuda = self.engine.cuda_inner()?;
+            buf.0.upload_at_sync(0, bytes, cuda.compute_stream())?;
+        }
+        Ok(buf)
+    }
+
+    /// Synchronously upload `bytes` into `dst` at `byte_offset`.
+    pub fn upload_into(&self, dst: &DitGpuBuf, byte_offset: usize, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        dst.0.upload_at_sync(byte_offset, bytes, cuda.compute_stream())
+    }
+
+    /// Synchronously download `out.len()` bytes from `src` at `byte_offset`.
+    pub fn download_from(
+        &self,
+        src: &DitGpuBuf,
+        byte_offset: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        src.0.download_at_sync(byte_offset, out, cuda.compute_stream())
+    }
+
+    /// Async device-to-device byte copy on `compute_stream`.
+    pub fn dtod_copy(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> Result<()> {
+        if bytes == 0 || dst == src {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        self.engine.cuda_inner()?.dtod_async(dst, src, bytes)
+    }
+
+    /// Async 2D strided device-to-device copy on `compute_stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn memcpy_2d_dtod(
+        &self,
+        dst: CuDevicePtr,
+        dst_pitch: usize,
+        src: CuDevicePtr,
+        src_pitch: usize,
+        width_bytes: usize,
+        height: usize,
+    ) -> Result<()> {
+        if width_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        self.engine.cuda_inner()?.memcpy_2d_dtod_async(
+            dst,
+            dst_pitch,
+            0,
+            src,
+            src_pitch,
+            0,
+            width_bytes,
+            height,
+        )
+    }
+
+    /// Async zero-fill of `bytes` starting at `dst` on `compute_stream`.
+    pub fn memset_zero(&self, dst: CuDevicePtr, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.driver_arc()
+            .memset_d8_on_stream(dst, 0, bytes, cuda.compute_stream())
+    }
+
+    /// Warm the attached multi-GPU NCCL communicator on this executor's compute stream.
+    pub fn warm_connect_nccl(&self) -> Result<()> {
+        if let Some(comm) = &self.nccl_comm {
+            self.engine.bind_current_thread_context()?;
+            let stream = self.engine.cuda_inner()?.compute_stream();
+            comm.warm_connect(Some(stream))?;
+        }
+        Ok(())
+    }
+
+    /// BF16 RMSNorm (standard `w * rms_norm(x)` or zero-centered `(1 + w) * rms_norm(x)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_bf16(
+        &self,
+        x: CuDevicePtr,
+        weight_bf16: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        zero_centered: bool,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        let stream = cuda.compute_stream();
+        if zero_centered {
+            cuda.ops()
+                .zero_center_rms_norm_bf16(x, weight_bf16, out, rows as i64, dim as i32, eps, stream)
+        } else {
+            cuda.ops()
+                .rms_norm_bf16(x, weight_bf16, out, rows as i64, dim as i32, eps, stream)
+        }
+    }
+
+    /// Strict-FP32 RMSNorm (standard `w * rms_norm(x)` or zero-centered `(1 + w) * rms_norm(x)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_f32(
+        &self,
+        x: CuDevicePtr,
+        weight_f32: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        zero_centered: bool,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        let stream = cuda.compute_stream();
+        if zero_centered {
+            cuda.ops()
+                .zero_center_rms_norm_f32(x, weight_f32, out, rows as i64, dim as i32, eps, stream)
+        } else {
+            cuda.ops()
+                .rmsnorm_fp32(x, weight_f32, out, rows as i64, dim as i32, eps, stream)
+        }
+    }
+
+    /// In-place partial BF16 RoPE (`rot_dim <= head_dim`, non-interleaved `(i, i + rot_dim/2)`
+    /// leaving channels `rot_dim..head_dim` untouched, matching MAGI-2 `FourierRope`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn partial_rope_bf16(
+        &self,
+        x: CuDevicePtr,
+        cos_f32: CuDevicePtr,
+        sin_f32: CuDevicePtr,
+        batch: usize,
+        seq: usize,
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+    ) -> Result<()> {
+        if batch == 0 || seq == 0 || heads == 0 || rot_dim == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops().vit_rope_nd_f32_bf16(
+            x,
+            None,
+            cos_f32,
+            sin_f32,
+            batch as i32,
+            seq as i32,
+            0,
+            heads as i32,
+            head_dim as i32,
+            rot_dim as i32,
+            0,
+            0,
+            false,
+            false,
+            cuda.compute_stream(),
+        )
+    }
+
+    /// Clamped SwiGLU7 over BF16 `[rows, 2 * inner_dim]` -> `[rows, inner_dim]`, supporting both
+    /// `SplitHalves` (`interleaved = false`, Flagship / MoE slabs) and `Interleaved`
+    /// (`interleaved = true`, Preview / Refiner dense, shared, and modality MLPs).
+    pub fn swiglu7_bf16(
+        &mut self,
+        gate_up: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: usize,
+        inner_dim: usize,
+        interleaved: bool,
+    ) -> Result<()> {
+        if rows == 0 || inner_dim == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        let stream = cuda.compute_stream();
+        let src_split = if interleaved {
+            let tmp = ensure_scratch_buf(
+                &mut self.swiglu_deinterleave_scratch,
+                cuda,
+                rows * 2 * inner_dim * 2,
+            )?;
+            let shape = [rows as i64, 2i64, inner_dim as i64];
+            let strides = [(2 * inner_dim) as i64, 1i64, 2i64];
+            cuda.ops().copy_strided(gate_up, tmp, &shape, &strides, 2, stream)?;
+            tmp
+        } else {
+            gate_up
+        };
+        cuda.ops().swiglu7_bf16(
+            src_split,
+            None,
+            out,
+            rows as i64,
+            inner_dim as i32,
+            (2 * inner_dim) as i64,
+            inner_dim as i64,
+            true,
+            stream,
+        )
+    }
+
+    /// In-place BF16 residual addition `x[rows, dim] += sub[rows, dim]`.
+    pub fn add_residual_bf16(
+        &self,
+        x_inplace: CuDevicePtr,
+        sub: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops().gated_residual_bf16(
+            x_inplace,
+            sub,
+            None,
+            rows as i64,
+            dim as i32,
+            rows as i64,
+            cuda.compute_stream(),
+        )
+    }
+
+    /// In-place BF16 row-broadcast bias add `y[r, c] += bias[c]`.
+    pub fn add_bias_bf16(
+        &self,
+        y_inplace: CuDevicePtr,
+        bias: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops()
+            .add_bias_bf16(y_inplace, bias, rows as i64, dim as i32, cuda.compute_stream())
+    }
+
+    /// In-place FP32 row-broadcast bias add `y[r, c] += bias[c]`.
+    pub fn add_bias_f32(
+        &self,
+        y_inplace: CuDevicePtr,
+        bias: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops()
+            .add_bias_f32(y_inplace, bias, rows as i64, cols as i32, cuda.compute_stream())
+    }
+
+    /// In-place FP32 scalar multiply `x[0..count] *= scale`.
+    pub fn scale_f32_inplace(
+        &self,
+        x_inplace: CuDevicePtr,
+        scale: f32,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops()
+            .scale_f32_inplace(x_inplace, scale, count as i64, cuda.compute_stream())
+    }
+
+    /// Cast `count` elements from BF16 to FP32.
+    pub fn cast_bf16_to_f32(
+        &self,
+        src_bf16: CuDevicePtr,
+        dst_f32: CuDevicePtr,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops()
+            .cast_dtype(src_bf16, dst_f32, count as i64, 1, 0, cuda.compute_stream())
+    }
+
+    /// Cast `count` elements from FP32 to BF16.
+    pub fn cast_f32_to_bf16(
+        &self,
+        src_f32: CuDevicePtr,
+        dst_bf16: CuDevicePtr,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops()
+            .cast_dtype(src_f32, dst_bf16, count as i64, 0, 1, cuda.compute_stream())
+    }
+
+    /// General ND strided-to-contiguous copy on GPU (`elem_bytes` in `{1, 2, 4, 8}`).
+    pub fn copy_strided(
+        &self,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        shape: &[i64],
+        strides: &[i64],
+        elem_bytes: i32,
+    ) -> Result<()> {
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops()
+            .copy_strided(src, dst, shape, strides, elem_bytes, cuda.compute_stream())
+    }
+
+    /// Single-launch BF16 row gather `out[i] = src[indices_i32[i]]`.
+    pub fn gather_rows_bf16(
+        &self,
+        src: CuDevicePtr,
+        indices_i32: CuDevicePtr,
+        out: CuDevicePtr,
+        num_out_rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if num_out_rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.ops().gather_rows_bf16(
+            src,
+            indices_i32,
+            out,
+            num_out_rows as i64,
+            cols as i32,
+            cuda.compute_stream(),
+        )
+    }
+
+    /// BF16 inputs -> FP32 output linear `Y_f32[m, n] = X_bf16[m, k] @ W_bf16[n, k]^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_to_f32(
+        &self,
+        x_bf16: CuDevicePtr,
+        w_bf16: CuDevicePtr,
+        out_f32: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.cublas().linear_bf16_to_f32(
+            x_bf16,
+            w_bf16,
+            out_f32,
+            m,
+            n,
+            k,
+            cuda.cublas_workspace(),
+            cuda.compute_stream(),
+        )
+    }
+
+    /// Strict IEEE FP32 linear `Y_f32[m, n] = X_f32[m, k] @ W_f32[n, k]^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_f32(
+        &self,
+        x_f32: CuDevicePtr,
+        w_f32: CuDevicePtr,
+        out_f32: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        cuda.cublas().linear_f32(
+            x_f32,
+            w_f32,
+            out_f32,
+            m,
+            n,
+            k,
+            cuda.cublas_workspace(),
+            cuda.compute_stream(),
+        )
+    }
+
+    /// FP32 `sigmoid(x)` (or `2 * sigmoid(x)` when `scale_by_two == true`) on `count` elements.
+    /// Uses `conv_vae_ops.unary` on GPU when exported by the sidecar, with an exact safe host
+    /// fallback if `conv_vae_ops` is absent.
+    pub fn sigmoid_f32(
+        &mut self,
+        src_f32: CuDevicePtr,
+        dst_f32: CuDevicePtr,
+        count: usize,
+        scale_by_two: bool,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.engine.bind_current_thread_context()?;
+        let cuda = self.engine.cuda_inner()?;
+        let stream = cuda.compute_stream();
+        let op = if scale_by_two { 3 } else { 2 };
+        if let Some(cv) = cuda.conv_vae_ops()
+            && cv
+                .unary(crate::DType::F32, src_f32, dst_f32, op, 0.0, count, stream)
+                .is_ok()
+        {
+            return Ok(());
+        }
+        // Safe host fallback for small `[S, 4]` mHC gate buffers when `conv_vae` unary is absent.
+        let bytes = count * 4;
+        let xfer_ptr = ensure_scratch_buf(&mut self.host_xfer_scratch, cuda, bytes)?;
+        cuda.dtod_async(xfer_ptr, src_f32, bytes)?;
+        let mut raw = vec![0u8; bytes];
+        self.host_xfer_scratch
+            .as_ref()
+            .expect("host_xfer_scratch allocated")
+            .download_at_sync(0, &mut raw, stream)?;
+        let mult = if scale_by_two { 2.0_f32 } else { 1.0_f32 };
+        for chunk in raw.chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let y = mult * exact_sigmoid_f32(v);
+            chunk.copy_from_slice(&y.to_le_bytes());
+        }
+        self.host_xfer_scratch
+            .as_ref()
+            .expect("host_xfer_scratch allocated")
+            .upload_at_sync(0, &raw, stream)?;
+        cuda.dtod_async(dst_f32, xfer_ptr, bytes)
+    }
+
+    /// Outlier-protected linear projection for tiny Audio/Text slices (`< 0.5%` of tokens):
+    /// - For `Bf16`, `F32`, and block-16 microscaled `NvFp4`: delegates directly to [`Self::linear_quantized`].
+    /// - For ConvRot-INT8 family (`Int8ConvRot`, `W4a8ConvRot`, `Int4ConvRot`): decomposes the
+    ///   exact `H_256`-rotated FP32 activations into two residual INT8 planes (`q1 * s1 + q2 * s2`,
+    ///   16-bit effective dynamic range, `max_err <= amax / 64,516` — 250x better than BF16) and
+    ///   sums both Tensor Core GEMMs so audio activation outliers never clip, with zero extra
+    ///   weight VRAM.
+    pub fn linear_quantized_outlier_protected(
+        &mut self,
+        x_bf16: CuDevicePtr,
+        weight: &QuantLinearWeight,
+        y_bf16: CuDevicePtr,
+        m: usize,
+    ) -> Result<()> {
+        let n = weight.out_features;
+        let k = weight.in_features;
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if !weight.format.is_convrot_int8_family() || !k.is_multiple_of(256) {
+            return self.linear_quantized(x_bf16, weight, y_bf16, m);
+        }
+
+        self.engine.bind_current_thread_context()?;
+        let x_bytes = m * k * 2;
+        let mut raw_x = vec![0u8; x_bytes];
+        {
+            let cuda = self.engine.cuda_inner()?;
+            let xfer_ptr = ensure_scratch_buf(&mut self.host_xfer_scratch, cuda, x_bytes)?;
+            cuda.dtod_async(xfer_ptr, x_bf16, x_bytes)?;
+            self.host_xfer_scratch
+                .as_ref()
+                .expect("host_xfer_scratch allocated")
+                .download_at_sync(0, &mut raw_x, cuda.compute_stream())?;
+        }
+
+        let mut x_rot: Vec<f32> = raw_x
+            .chunks_exact(2)
+            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        kron_regular_h4_256_f32(&mut x_rot)?;
+
+        let (scales_off, total_bytes) = act_quant_layout(WeightEncoding::Int8, m, k)
+            .ok_or_else(|| Error::Config(format!("Int8 act_quant_layout overflow ({m}, {k})")))?;
+        let total = total_bytes as usize;
+        let s_off = scales_off as usize;
+        let mut plane1 = vec![0u8; total];
+        let mut plane2 = vec![0u8; total];
+
+        for row in 0..m {
+            let src = &x_rot[row * k..(row + 1) * k];
+            let amax1 = src.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+            let s1 = (amax1 / 127.0_f32).max(1e-12_f32);
+            let inv1 = 1.0_f32 / s1;
+
+            let mut resid = vec![0.0_f32; k];
+            let mut amax2 = 0.0_f32;
+            let dst1 = &mut plane1[row * k..(row + 1) * k];
+            for j in 0..k {
+                let q1 = (src[j] * inv1).clamp(-127.0_f32, 127.0_f32).round_ties_even() as i8;
+                dst1[j] = q1 as u8;
+                let r = src[j] - (q1 as f32) * s1;
+                resid[j] = r;
+                amax2 = amax2.max(r.abs());
+            }
+            plane1[s_off + row * 4..s_off + (row + 1) * 4].copy_from_slice(&s1.to_le_bytes());
+
+            let s2 = (amax2 / 127.0_f32).max(1e-12_f32);
+            let inv2 = 1.0_f32 / s2;
+            let dst2 = &mut plane2[row * k..(row + 1) * k];
+            for j in 0..k {
+                let q2 = (resid[j] * inv2).clamp(-127.0_f32, 127.0_f32).round_ties_even() as i8;
+                dst2[j] = q2 as u8;
+            }
+            plane2[s_off + row * 4..s_off + (row + 1) * 4].copy_from_slice(&s2.to_le_bytes());
+        }
+
+        let (q1_ptr, q2_ptr, y_tmp_ptr, w_i8, w_scale) = {
+            let cuda = self.engine.cuda_inner()?;
+            let stream = cuda.compute_stream();
+            let q1_p = ensure_scratch_buf(&mut self.act_scratch, cuda, total)?;
+            let q2_p = ensure_scratch_buf(&mut self.outlier_q2_scratch, cuda, total)?;
+            let y_tmp_p = ensure_scratch_buf(&mut self.outlier_y_tmp_scratch, cuda, m * n * 2)?;
+            self.act_scratch
+                .as_ref()
+                .expect("act_scratch allocated")
+                .upload_at_sync(0, &plane1, stream)?;
+            self.outlier_q2_scratch
+                .as_ref()
+                .expect("outlier_q2_scratch allocated")
+                .upload_at_sync(0, &plane2, stream)?;
+
+            let w_scale = weight.scale_ptr.ok_or_else(|| {
+                Error::Config(format!(
+                    "{:?} linear requires scale_ptr (per-row F32 w_scale)",
+                    weight.format
+                ))
+            })?;
+            let sms = self.engine.sm_count();
+            let ops = cuda.ops();
+            let w_i8 = match weight.format {
+                DitQuantFormat::Int8ConvRot => weight.weight_ptr,
+                DitQuantFormat::W4a8ConvRot => {
+                    let group_scales = weight.aux_ptr.ok_or_else(|| {
+                        Error::Config("W4a8ConvRot linear requires aux_ptr (group_scales)".into())
+                    })?;
+                    let codebook = weight.codebook_ptr.ok_or_else(|| {
+                        Error::Config("W4a8ConvRot linear requires codebook_ptr".into())
+                    })?;
+                    let unpack_ptr = ensure_scratch_buf(&mut self.unpack_scratch, cuda, n * k)?;
+                    ops.w4a8_unpack(
+                        weight.weight_ptr,
+                        group_scales,
+                        codebook,
+                        unpack_ptr,
+                        n as i32,
+                        k as i32,
+                        sms,
+                        stream,
+                    )?;
+                    unpack_ptr
+                }
+                DitQuantFormat::Int4ConvRot => {
+                    let unpack_ptr = ensure_scratch_buf(&mut self.unpack_scratch, cuda, n * k)?;
+                    ops.int4_convrot_unpack_to_int8(
+                        weight.weight_ptr,
+                        unpack_ptr,
+                        n as i32,
+                        k as i32,
+                        sms,
+                        stream,
+                    )?;
+                    unpack_ptr
+                }
+                _ => unreachable!("checked is_convrot_int8_family above"),
+            };
+            (q1_p, q2_p, y_tmp_p, w_i8, w_scale)
+        };
+
+        let cuda = self.engine.cuda_inner()?;
+        let stream = cuda.compute_stream();
+        let ops = cuda.ops();
+        let sms = self.engine.sm_count();
+        let ws = cuda.cublas_workspace();
+
+        ops.int8_mma_sync_gemm_with_bias(
+            q1_ptr,
+            w_i8,
+            q1_ptr + scales_off,
+            w_scale,
+            weight.bias_ptr,
+            y_bf16,
+            n as i64,
+            false,
+            m as i32,
+            n as i32,
+            k as i32,
+            sms,
+            -1,
+            ws,
+            stream,
+        )?;
+        ops.int8_mma_sync_gemm_with_bias(
+            q2_ptr,
+            w_i8,
+            q2_ptr + scales_off,
+            w_scale,
+            None,
+            y_tmp_ptr,
+            n as i64,
+            false,
+            m as i32,
+            n as i32,
+            k as i32,
+            sms,
+            -1,
+            ws,
+            stream,
+        )?;
+        ops.gated_residual_bf16(
+            y_bf16,
+            y_tmp_ptr,
+            None,
+            m as i64,
+            n as i32,
+            m as i64,
+            stream,
+        )
+    }
+
+    /// Execute Refiner-7B 3D local block-window FlashAttention (+ optional global text queries and
+    /// sigmoid output gate), supporting both single-GPU (`P = 1`) and multi-GPU Ulysses SP (`P > 1`).
+    ///
+    /// Expects `q`/`k`/`v` with video tokens already grouped in 3D-block order (`0..video_tokens`)
+    /// followed by global text tokens (`text_q_start..text_q_start + text_q_count`), and
+    /// precomputed GPU `i32` neighbor index lists per block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_block_window_bf16(
+        &mut self,
+        q_bf16: CuDevicePtr,
+        k_bf16: CuDevicePtr,
+        v_bf16: CuDevicePtr,
+        out_bf16: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        cfg: DitAttentionConfig,
+        block_q_starts: &[usize],
+        block_q_counts: &[usize],
+        block_kv_indices_i32: &[CuDevicePtr],
+        block_kv_counts: &[usize],
+        text_q_start: usize,
+        text_q_count: usize,
+    ) -> Result<()> {
+        self.engine.bind_current_thread_context()?;
+        let t0 = Instant::now();
+        let distributed = cfg.use_ulysses_sp && self.world_size() > 1;
+
+        let (q_full, k_full, v_full, o_full, eff_hq, eff_hkv, ws_key_opt) = if !distributed {
+            (
+                q_bf16,
+                k_bf16,
+                v_bf16,
+                out_bf16,
+                cfg.heads_q,
+                cfg.heads_kv,
+                None,
+            )
+        } else {
+            let comm = self
+                .nccl_comm
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| Error::Config("Ulysses SP requires attached NcclProcessRankComm".into()))?;
+            let rank = comm.rank();
+            self.ensure_ulysses_workspace(cfg.seq_q, cfg.seq_k, cfg.heads_q, cfg.head_dim, 2)?;
+            let ws_key = (cfg.seq_q, cfg.seq_k, cfg.heads_q, cfg.head_dim, 2usize);
+            let (s_k_local, h_cnt, qh, kh, vh, oh) = {
+                let ws = self
+                    .ulysses_workspaces
+                    .get(&ws_key)
+                    .ok_or_else(|| Error::Kernel("Ulysses workspace missing".into()))?;
+                (
+                    ws.cross_plan().kv_seq_count(rank),
+                    ws.cross_plan().head_count(rank),
+                    ws.q_heads().ptr(),
+                    ws.k_heads().ptr(),
+                    ws.v_heads().ptr(),
+                    ws.o_heads().ptr(),
+                )
+            };
+            let (k_seq_eff, v_seq_eff) = if cfg.heads_kv < cfg.heads_q && s_k_local > 0 {
+                let cuda = self.engine.cuda_inner()?;
+                expand_gqa_kv_into(
+                    &mut self.kv_exp_k_scratch,
+                    &mut self.kv_exp_v_scratch,
+                    cuda,
+                    k_bf16,
+                    v_bf16,
+                    1,
+                    s_k_local,
+                    cfg.heads_q,
+                    cfg.heads_kv,
+                    cfg.head_dim,
+                )?
+            } else {
+                (k_bf16, v_bf16)
+            };
+            let t_comm = Instant::now();
+            {
+                let cuda = self.engine.cuda_inner()?;
+                let rank_comm = comm.as_rank_comm()?;
+                let ws = self
+                    .ulysses_workspaces
+                    .get(&ws_key)
+                    .ok_or_else(|| Error::Kernel("Ulysses workspace missing".into()))?;
+                cuda.with_runtime(|rt| {
+                    ws.all_to_all_qkv_seq_to_heads(rt, Some(&rank_comm), q_bf16, k_seq_eff, v_seq_eff)
+                })?;
+            }
+            self.metrics.comm_ms += t_comm.elapsed().as_secs_f64() * 1e3;
+            (qh, kh, vh, oh, h_cnt, h_cnt, Some((ws_key, comm)))
+        };
+
+        if eff_hq > 0 {
+            let max_kv = block_kv_counts.iter().copied().max().unwrap_or(0);
+            let kv_cols = eff_hkv * cfg.head_dim;
+            let q_row_bytes = eff_hq * cfg.head_dim * 2;
+            let (k_win_ptr, v_win_ptr) = if max_kv > 0 {
+                let cuda = self.engine.cuda_inner()?;
+                let bytes = max_kv * kv_cols * 2;
+                (
+                    ensure_scratch_buf(&mut self.win_k_scratch, cuda, bytes)?,
+                    ensure_scratch_buf(&mut self.win_v_scratch, cuda, bytes)?,
+                )
+            } else {
+                (0, 0)
+            };
+
+            let cuda = self.engine.cuda_inner()?;
+            let stream = cuda.compute_stream();
+            let ops = cuda.ops();
+
+            for i in 0..block_q_starts.len() {
+                let q_cnt = block_q_counts[i];
+                let kv_cnt = block_kv_counts[i];
+                if q_cnt == 0 || kv_cnt == 0 {
+                    continue;
+                }
+                let q_off = (block_q_starts[i] * q_row_bytes) as u64;
+                ops.gather_rows_bf16(
+                    k_full,
+                    block_kv_indices_i32[i],
+                    k_win_ptr,
+                    kv_cnt as i64,
+                    kv_cols as i32,
+                    stream,
+                )?;
+                ops.gather_rows_bf16(
+                    v_full,
+                    block_kv_indices_i32[i],
+                    v_win_ptr,
+                    kv_cnt as i64,
+                    kv_cols as i32,
+                    stream,
+                )?;
+                ops.flash_sdpa_bf16_lse(
+                    q_full + q_off,
+                    k_win_ptr,
+                    v_win_ptr,
+                    o_full + q_off,
+                    None,
+                    1,
+                    eff_hq as i32,
+                    eff_hkv as i32,
+                    q_cnt as i32,
+                    kv_cnt as i32,
+                    cfg.head_dim as i32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    cfg.scale,
+                    false,
+                    stream,
+                )?;
+            }
+
+            if text_q_count > 0 {
+                let q_off = (text_q_start * q_row_bytes) as u64;
+                ops.flash_sdpa_bf16_lse(
+                    q_full + q_off,
+                    k_full,
+                    v_full,
+                    o_full + q_off,
+                    None,
+                    1,
+                    eff_hq as i32,
+                    eff_hkv as i32,
+                    text_q_count as i32,
+                    cfg.seq_k as i32,
+                    cfg.head_dim as i32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    cfg.scale,
+                    false,
+                    stream,
+                )?;
+            }
+        }
+
+        let s_q_local = if let Some((ws_key, comm)) = ws_key_opt {
+            let t_comm = Instant::now();
+            let sq_r = {
+                let cuda = self.engine.cuda_inner()?;
+                let rank_comm = comm.as_rank_comm()?;
+                let ws = self
+                    .ulysses_workspaces
+                    .get(&ws_key)
+                    .ok_or_else(|| Error::Kernel("Ulysses workspace missing".into()))?;
+                let sq = ws.cross_plan().q_seq_count(comm.rank());
+                cuda.with_runtime(|rt| {
+                    ws.all_to_all_heads_to_seq(rt, Some(&rank_comm), o_full, out_bf16)
+                })?;
+                sq
+            };
+            self.metrics.comm_ms += t_comm.elapsed().as_secs_f64() * 1e3;
+            sq_r
+        } else {
+            cfg.seq_q
+        };
+
+        if let Some(gate_ptr) = gate
+            && s_q_local > 0
+        {
+            let cuda = self.engine.cuda_inner()?;
+            cuda.ops().attention_apply_sinks_gate(
+                out_bf16,
+                None,
+                None,
+                Some(gate_ptr),
+                cfg.gate_is_f32,
+                cfg.gate_per_head,
+                true,
+                1,
+                s_q_local as i32,
+                cfg.heads_q as i32,
+                cfg.head_dim as i32,
+                0,
+                cuda.compute_stream(),
+            )?;
+        }
+
+        self.metrics.attn_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
     // Quantized & Dense Linear Projections
     // ------------------------------------------------------------------------
 
@@ -1150,12 +2126,32 @@ impl DitMoeGpuExecutor {
                 }
             }
             DitQuantFormat::NvFp4 => {
-                let w_scales = weight.scale_ptr.ok_or_else(|| {
+                let w_scales_raw = weight.scale_ptr.ok_or_else(|| {
                     Error::Config("NvFp4 linear requires scale_ptr (w_scales)".into())
                 })?;
                 let alpha = weight.aux_ptr.ok_or_else(|| {
                     Error::Config("NvFp4 linear requires aux_ptr (device F32 alpha / scale_2)".into())
                 })?;
+                // Canonical `cozytensors/2` stores NVFP4 scales in `row_major`; cuBLASLt requires
+                // `cublas_128x4` tile order. Tile on GPU via 4D `copy_strided` when streaming raw
+                // `DirectDisk` slabs (`n % 128 == 0 && (k / 16) % 4 == 0`).
+                let w_scales = if weight.scale_is_row_major {
+                    let blocks = k / 16;
+                    if !n.is_multiple_of(128) || !blocks.is_multiple_of(4) {
+                        return Err(Error::Config(format!(
+                            "NvFp4 GPU row_major->cublas_128x4 tiling requires n ({n}) % 128 == 0 \
+                             and (k/16) ({blocks}) % 4 == 0; pre-tile scales on host instead"
+                        )));
+                    }
+                    let tiled = ensure_scratch_buf(&mut self.nvfp4_scale_scratch, cuda, n * blocks)?;
+                    let w4 = (blocks / 4) as i64;
+                    let shape = [(n / 128) as i64, w4, 32, 4];
+                    let strides = [128 * w4, 1, w4, 32 * w4];
+                    ops.copy_strided(w_scales_raw, tiled, &shape, &strides, 4, stream)?;
+                    tiled
+                } else {
+                    w_scales_raw
+                };
                 let m_pad = m.next_multiple_of(16);
                 let (x_eff, y_eff) = if m == m_pad {
                     (x_bf16, y_bf16)

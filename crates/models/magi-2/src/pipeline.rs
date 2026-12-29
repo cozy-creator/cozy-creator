@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::Engine;
 use strassen::dist::UlyssesPlan;
+use strassen::{DitStepMetrics, Engine};
 use strassen_model::{DitMoeTierPlan, TextEncoderService};
 
 use crate::audio_vae::{
@@ -265,6 +265,9 @@ pub struct Magi2StepInput<'a> {
     pub audio_shape: [usize; 2],
     pub video_t: f32,
     pub audio_t: f32,
+    /// Video frame rate for this stage (`req.fps` for base, `req.fps * 2.0` for Refiner 7B), used
+    /// by `MagiClock` to compute exact physical-second RoPE coordinates.
+    pub fps: f64,
     pub prompt_embeds: &'a [f32],
     pub prompt_seq_len: usize,
     pub null_prompt_embeds: Option<&'a [f32]>,
@@ -291,6 +294,9 @@ pub struct Magi2StepOutput {
     pub moe_skipped: bool,
     pub step_ms: f64,
     pub peak_vram_mib: f64,
+    /// Per-step hardware breakdown (attention / MoE / NCCL comm ms, DirectDisk & PCIe H2D bytes
+    /// and times, peak VRAM, and VRAM/RAM/Disk slab hit counts) reported by real GPU backends.
+    pub dit_metrics: Option<DitStepMetrics>,
 }
 
 /// Merge seam trait connecting [`run_magi2_generate`] and `magi2_run` to Subagent 1's
@@ -547,6 +553,13 @@ pub struct Magi2GenerateReport {
     pub mux_ms: f64,
     pub total_ms: f64,
     pub peak_vram_mib: f64,
+    /// Aggregated DiT GPU hardware telemetry across all base & refiner steps (`None` for mock/CPU
+    /// backends that do not report [`DitStepMetrics`]).
+    pub dit_metrics: Option<DitStepMetrics>,
+    /// Measured aggregate DirectDisk streaming throughput (`GB/s`, `0.0` if no disk reads).
+    pub disk_read_gbps: f64,
+    /// Measured aggregate PCIe Host-to-Device streaming throughput (`GB/s`, `0.0` if no H2D).
+    pub h2d_pcie_gbps: f64,
     pub output_mp4: PathBuf,
     pub wav_output: Option<PathBuf>,
     pub contact_sheet_png: Option<PathBuf>,
@@ -679,6 +692,7 @@ pub fn run_magi2_generate(
 
     let t_base = Instant::now();
     let mut peak_vram_mib = backend.peak_vram_mib();
+    let mut agg_dit_metrics: Option<DitStepMetrics> = None;
     for step_idx in 0..schedule.steps {
         let vt = schedule.video_sigmas[step_idx];
         let vt_next = schedule.video_sigmas[step_idx + 1];
@@ -695,6 +709,7 @@ pub fn run_magi2_generate(
             audio_shape,
             video_t: vt,
             audio_t: at,
+            fps: req.fps,
             prompt_embeds: &prompt_embeds.prompt_embeds,
             prompt_seq_len: prompt_embeds.seq_len,
             null_prompt_embeds: prompt_embeds.null_prompt_embeds.as_deref(),
@@ -710,6 +725,9 @@ pub fn run_magi2_generate(
         };
         let out = backend.denoise_step(&step_in)?;
         peak_vram_mib = peak_vram_mib.max(out.peak_vram_mib);
+        if let Some(ref m) = out.dit_metrics {
+            accumulate_dit_metrics(&mut agg_dit_metrics, m);
+        }
 
         if let Some(ref probe) = out.layer1_residual_probe {
             let decision = magcache.decide_after_layer1(step_idx, probe)?;
@@ -800,6 +818,7 @@ pub fn run_magi2_generate(
                 audio_shape: [0, ref_cfg.audio_in_channels],
                 video_t: vt,
                 audio_t: 0.0,
+                fps: req.fps * 2.0,
                 prompt_embeds: &prompt_embeds.prompt_embeds,
                 prompt_seq_len: prompt_embeds.seq_len,
                 null_prompt_embeds: prompt_embeds.null_prompt_embeds.as_deref(),
@@ -815,6 +834,9 @@ pub fn run_magi2_generate(
             };
             let out = backend.denoise_step(&step_in)?;
             peak_vram_mib = peak_vram_mib.max(out.peak_vram_mib);
+            if let Some(ref m) = out.dit_metrics {
+                accumulate_dit_metrics(&mut agg_dit_metrics, m);
+            }
             euler_step_f32(&mut video_latent, &out.video_velocity, vt, vt_next)?;
         }
         refiner_denoise_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
@@ -943,6 +965,22 @@ pub fn run_magi2_generate(
     }
     let mux_ms = t_mux.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let (disk_read_gbps, h2d_pcie_gbps) = match &agg_dit_metrics {
+        Some(m) => {
+            let disk = if m.disk_read_ms > 0.0 {
+                (m.disk_read_bytes as f64 / 1e9) / (m.disk_read_ms / 1e3)
+            } else {
+                0.0
+            };
+            let h2d = if m.h2d_ms > 0.0 {
+                (m.h2d_bytes as f64 / 1e9) / (m.h2d_ms / 1e3)
+            } else {
+                0.0
+            };
+            (disk, h2d)
+        }
+        None => (0.0, 0.0),
+    };
 
     Ok(Magi2GenerateReport {
         variant: req.variant,
@@ -974,6 +1012,9 @@ pub fn run_magi2_generate(
         mux_ms,
         total_ms,
         peak_vram_mib,
+        dit_metrics: agg_dit_metrics,
+        disk_read_gbps,
+        h2d_pcie_gbps,
         output_mp4: req.output_mp4.clone(),
         wav_output: req.wav_output.clone(),
         contact_sheet_png: req.contact_sheet_png.clone(),
@@ -981,6 +1022,10 @@ pub fn run_magi2_generate(
         audio_samples,
         sample_rate,
     })
+}
+
+fn accumulate_dit_metrics(acc: &mut Option<DitStepMetrics>, step: &DitStepMetrics) {
+    acc.get_or_insert_with(DitStepMetrics::default).accumulate(step);
 }
 
 /// Helper for CFG backends that compute `(cond_v, uncond_v)` and `(cond_a, uncond_a)` in one

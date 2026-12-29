@@ -39,6 +39,12 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 use crate::nccl_ffi::{NcclDataType, NcclRankComm};
 #[cfg(feature = "cuda")]
 pub use crate::nccl_ffi::{NcclProcessRankComm, NcclUniqueId};
+
+/// Generate a fresh NCCL clique identifier via dynamically loaded `libnccl.so.2`.
+#[cfg(feature = "cuda")]
+pub fn nccl_generate_unique_id() -> Result<NcclUniqueId> {
+    crate::nccl_ffi::NcclLib::load()?.get_unique_id()
+}
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalContext, map_metal_err};
 #[cfg(feature = "metal")]
