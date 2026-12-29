@@ -2337,7 +2337,7 @@
 .causal-status-pill {
   margin-left: auto;
   flex: none;
-  max-width: 112px;
+  max-width: 142px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -835,7 +835,8 @@ fn publish(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()>
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let temp = tempfile::NamedTempFile::new_in(dir)?;
+    // As Calcifer names a clip that's being cut: one that a crash leaves is cleared away by that.
+    let temp = tempfile::NamedTempFile::with_prefix_in(".cut-", dir)?;
     write(temp.path())?;
     temp.persist_noclobber(output).map_err(|e| e.error)?;
     Ok(())
