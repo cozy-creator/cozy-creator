@@ -128,7 +128,11 @@ export function Stage(props: StageProps) {
         runContext.refreshMachines()
         const hidden = new Set<string>()
         const focus = store.focusedName.get()
-        if (focus && !store.focusEntering.get()) hidden.add(focus)
+        if (focus && !store.focusEntering.get()) {
+          hidden.add(focus)
+          // Once Focus has settled, no canvas box should ever shine through behind it (including after external deletes).
+          for (const node of board.getNodes()) hidden.add(node.data.name)
+        }
         const result = scene!.update({
           moving: board.camera.isMoving,
           camera: board.camera.getViewport(),

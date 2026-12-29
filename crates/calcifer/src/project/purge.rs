@@ -33,7 +33,7 @@ static WAKE: Notify = Notify::const_new();
 /// and loaded its document, 5 s on Paul's laptop, each request for a project waiting on its load). An encrypted project's is held only
 /// while it's unlocked: of a locked one Calcifer keeps only its folder (Paul's no-traces rule), a start finds every one locked, and
 /// its unlock's open reads it again from its own project.db. An open looks again, in memory only.
-static DUE: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+pub(super) static DUE: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
 /// Calcifer, whose store keeps the due times.
 static KEPT: OnceLock<std::sync::Weak<crate::Calcifer>> = OnceLock::new();
 /// What state.db holds of them: a keep of what's there already writes nothing (a purge of a project with nothing deleted keeps none).
@@ -133,24 +133,23 @@ pub(crate) fn due(id: &str, at_ms: i64) {
     WAKE.notify_one();
 }
 
-/// `id` purged as it was due at `was_ms`, next due at `next` if any: a delete since, due sooner, stands.
-fn settled(id: &str, was_ms: i64, next: Option<i64>) {
-    let mut due = DUE.lock().expect("purge due lock");
-    let kept = match due.get(id).copied() {
-        Some(at) if at != was_ms => Some(next.map_or(at, |next| at.min(next))),
-        _ => next,
-    };
-    match kept {
-        Some(at) => due.insert(id.to_owned(), at),
-        None => due.remove(id),
-    };
-    drop(due);
+/// `id` is looked at now. What's deleted in it from here on is due anew.
+pub(super) fn begun(id: &str) { DUE.lock().expect("purge due lock").remove(id); }
+
+/// `id` was looked at, next due at `next` if any: a delete meanwhile, due sooner, stands.
+pub(super) fn settled(id: &str, next: Option<i64>) {
+    if let Some(next) = next {
+        let mut due = DUE.lock().expect("purge due lock");
+        let at = due.entry(id.to_owned()).or_insert(next);
+        *at = (*at).min(next);
+    }
     keep(id);
 }
 
 /// Calcifer's purger: each project whose deleted boxes' windows have ended, purged, in the background, then asleep until the next is due.
 /// A Calcifer that was stopped catches up as it starts.
 pub(crate) fn start(api: Arc<Api>) {
+    started_ms();
     let _ = KEPT.set(Arc::downgrade(&api.calcifer));
     match api.calcifer.store().purge_due() {
         Ok(kept) => {
@@ -162,17 +161,15 @@ pub(crate) fn start(api: Arc<Api>) {
     tokio::spawn(async move {
         loop {
             let now = now_ms();
-            let ready: Vec<(String, i64)> = DUE.lock().expect("purge due lock").iter().filter(|(_, at)| **at <= now).map(|(id, at)| (id.clone(), *at)).collect();
+            let ready: Vec<String> = DUE.lock().expect("purge due lock").iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
             let took = crate::took::Took::new("purge");
-            for (id, was) in ready {
+            for id in ready {
+                begun(&id);
                 let again = Some(now + AGAIN.as_millis() as i64);
                 let next = match api.calcifer.store().known_project(&id) {
                     // Its folder away (moved, its drive unmounted): not looked at again here until it opens, and its kept due time
                     // stays for the next start, so what it deleted is purged once it's back, opened or not.
-                    Ok(Some(project)) if !vault::logical(&project.path).exists() => {
-                        DUE.lock().expect("purge due lock").remove(&id);
-                        continue;
-                    }
+                    Ok(Some(project)) if !vault::logical(&project.path).exists() => continue,
                     // Locked: nothing can read it, and nothing of it is held until its unlock's open looks again.
                     Ok(Some(project)) if vault::locked_now(&project.path) => None,
                     // Held as any reader's: a lock or a move of the project waits for it. Now or not at all: the one purge pass goes on
@@ -208,7 +205,7 @@ pub(crate) fn start(api: Arc<Api>) {
                     Ok(None) => None,
                     Err(_) => again,
                 };
-                settled(&id, was, next);
+                settled(&id, next);
             }
             drop(took);
             let next = DUE.lock().expect("purge due lock").values().min().copied();
@@ -216,6 +213,12 @@ pub(crate) fn start(api: Arc<Api>) {
             let _ = tokio::time::timeout(wait, WAKE.notified()).await;
         }
     });
+}
+
+/// When this Calcifer started.
+pub(super) fn started_ms() -> i64 {
+    static STARTED: std::sync::LazyLock<i64> = std::sync::LazyLock::new(now_ms);
+    *STARTED
 }
 
 /// Where Calcifer's clips are that are in no project.

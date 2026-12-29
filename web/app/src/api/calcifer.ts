@@ -2246,7 +2246,11 @@ releases: Array<ModelRelease>,
 /**
  * Newest first; empty to anyone but the model's members.
  */
-checkpoints: Array<ModelCheckpoint>, };
+checkpoints: Array<ModelCheckpoint>,
+/**
+ * The Hub isn't answering: this is what this computer keeps of its card, without its releases.
+ */
+kept?: boolean, };
 
 /**
  * `PATCH /v1/models/{org}/{name}`: the fields its owner sets, each absent one kept. An empty or `none` family
@@ -2336,7 +2340,11 @@ total: number,
 /**
  * How many matched beyond those shown.
  */
-older: number, };
+older: number,
+/**
+ * The Hub isn't answering: these are the models that this computer keeps the cards of. There may be newer versions, and others.
+ */
+kept?: boolean, };
 
 /**
  * A retained model release whose public availability was withdrawn.
@@ -4348,6 +4356,10 @@ prose?: boolean,
  */
 hidden?: boolean,
 /**
+ * Opts into LLM invocation-parameter inference when left unset (`#[cozy(inferable)]`).
+ */
+inferable?: boolean,
+/**
  * A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
  */
 presets?: boolean,
@@ -4924,7 +4936,11 @@ export type Warning = { code: string, message: string, };
 /**
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
-export type When = { field: string, values?: Array<JsonValue>, };
+export type When = { field: string, values?: Array<JsonValue>,
+/**
+ * Only the prompt's rewriter goes by it: a value that somebody set counts all the same.
+ */
+for_rewriter?: boolean, };
 
 /**
  * What a render of a video's timeline makes, and pays for.

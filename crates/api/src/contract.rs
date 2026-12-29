@@ -237,7 +237,7 @@ fn fields(
             None if field.wire == Wire::Omissible => out.push_str(" (optional; model default)"),
             None => {}
         }
-        if let Some(when) = field.when() {
+        if let Some(when) = field.when().filter(|when| !when.for_rewriter) {
             let toggle = fields.iter().any(|peer| peer.name == when.field && *peer.ty.plain() == Type::Bool);
             let _ = write!(out, " ({})", when.words(toggle));
         }

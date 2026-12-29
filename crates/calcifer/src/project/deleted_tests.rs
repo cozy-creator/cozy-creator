@@ -320,6 +320,12 @@ async fn the_copies_of_a_deleted_picture_go_with_it() {
         assert_eq!(its.each_ref().map(|copy| copy.exists()), [how == "marked by mistake"; 2], "{how}");
         assert!(own.iter().all(|copy| !copy.exists()), "{how}: the one it showed");
         assert!(others.iter().all(|copy| copy.exists()), "{how}: another's stay");
+        // Uploaded again while something of the first is still owed, it stays there for the box that will have it.
+        if how == "told now" {
+            let again = copies(&picture);
+            assert!(matches!(copies::clear(&page.api, folder).unwrap(), copies::Left::Machine { waits: false, .. }));
+            assert!(again[0].exists());
+        }
         folder.copies_gone().unwrap();
         assert_eq!(copies::clear(&page.api, folder).unwrap(), copies::Left::Nothing, "{how}: once");
     }
@@ -360,10 +366,22 @@ async fn the_pieces_of_a_deleted_film_go_with_it() {
     let take = Version { number: 1, files: Files::from([("video".into(), its.clone())]), ..Default::default() };
     folder.update_lock(|lock| lock.asset_mut("Poster", "video").versions.push(take)).unwrap();
 
+    // No clip but named like one, and one that an earlier Calcifer was cutting.
+    let (folder_of, broken) = (clips.join(format!("{}.frames", super::folder::hex_of(&film))), clips.join(".cut-abc.mp4"));
+    std::fs::create_dir(&folder_of).unwrap();
+    std::fs::write(&broken, b"the start of a piece").unwrap();
+    std::fs::File::options().write(true).open(&broken).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    purge::started_ms();
+    // Begun before the deletion, FFmpeg has written nothing yet.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let going = clips.join(".cut-def.mp4");
+    std::fs::write(&going, b"").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
     page.ask("DELETE", "assets/Performer", Value::Null).await;
     purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
     assert!(file.exists() && at.iter().chain(&of_piece).all(|copy| copy.exists()));
     assert!(matches!(copies::clear(&page.api, folder).unwrap(), copies::Left::Machine { waits: false, .. }));
+    assert!(!folder_of.exists() && !broken.exists() && going.exists());
     let left: Vec<_> = std::iter::once(&file).chain(&at).chain(&of_piece).filter(|copy| copy.exists()).collect();
     assert!(left.is_empty(), "{left:?}");
     assert!(!folder.lock().unwrap().files.contains_key(&piece));

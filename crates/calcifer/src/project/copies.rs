@@ -51,7 +51,8 @@ pub(super) fn clear(api: &Api, folder: &Folder) -> Result<Left, Error> {
         purge::forget_derived(&folder.dir, &gone);
     }
     let digests: BTreeSet<Digest> = gone.iter().filter_map(|sha256| sha256.parse().ok()).collect();
-    files::forget(&folder.dir, &digests)?;
+    // Uploaded since the last deletion, it's being added again: a file like any other, which the next deletion looks at.
+    files::forget(&folder.dir, &digests, if let Copies::Owed { since_ms } = owed { since_ms } else { i64::MAX })?;
     let staged = |digest: &Digest| folder.dir.join(files::STAGED).join(hex::encode(digest.bytes()));
     let _staging = api.calcifer.staging();
     let (goes, reads) = folder.journal_read(|conn| crate::store::staged_for_gone(conn, &digests)).map_err(|why| Error::internal("project_journal", why.to_string()))?;
@@ -67,18 +68,26 @@ pub(super) fn clear(api: &Api, folder: &Folder) -> Result<Left, Error> {
 }
 
 /// The clips cut from the films `gone`, and from those clips, each with its hash, which joins `gone`. But for one that's a file of the project that something
-/// still needs; and whether that can't be told now.
+/// still needs; and whether that can't be told now. What a cut of an earlier Calcifer's left as that was killed goes, as nothing tells of which film it is.
 fn pieces(api: &Api, folder: &Folder, lock: &Lock, gone: &mut BTreeSet<String>) -> Result<(BTreeMap<PathBuf, String>, bool), Error> {
     let own = folder.dir.join(private_io::OWN).join("clips");
     let clips: Vec<(String, PathBuf)> = purge::caches(api).into_iter().chain([own])
         .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
         .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).collect();
-    let (mut pieces, mut waits, mut needed) = (BTreeMap::new(), false, None);
+    let earlier = |path: &Path| files::changed_ms(path).is_some_and(|at| at < purge::started_ms());
+    clips.iter().filter(|(name, path)| name.starts_with(clip::UNFINISHED) && earlier(path)).for_each(|(_, path)| purge::remove(path));
+    let (mut pieces, mut unread, mut waits, mut needed) = (BTreeMap::new(), BTreeSet::new(), false, None);
     loop {
-        let cut: Vec<&PathBuf> = clips.iter().filter(|(name, path)| !pieces.contains_key(path) && gone.iter().any(|film| clip::is_of(name, film))).map(|(_, path)| path).collect();
+        let cut: Vec<&PathBuf> = clips.iter().filter(|(name, path)| !pieces.contains_key(path) && !unread.contains(path) && gone.iter().any(|film| clip::is_of(name, film))).map(|(_, path)| path).collect();
         if cut.is_empty() { return Ok((pieces, waits)); }
         for path in cut {
-            let sha256 = folder::hash(path)?;
+            let Ok(sha256) = folder::hash(path) else {
+                // No clip, or one that can't be read now. The rest goes all the same.
+                if std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir()) { let _ = std::fs::remove_dir_all(path); }
+                waits |= path.exists();
+                unread.insert(path.clone());
+                continue;
+            };
             if lock.files.contains_key(&sha256) {
                 if needed.is_none() { needed = Some(Needed::of(folder, lock)?); }
                 match needed.as_ref().expect("told above") {
@@ -128,6 +137,7 @@ pub(super) async fn clear_machine(api: &Arc<Api>, id: &str, root: &Path, gone: V
 pub(super) enum Copies {
     /// It's from a Cozy that left them.
     NeverLooked,
-    Owed,
+    /// The last one's file went at `since_ms`.
+    Owed { since_ms: i64 },
     Gone,
 }

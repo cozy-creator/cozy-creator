@@ -1,4 +1,4 @@
-import { type ClipboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
@@ -11,26 +11,19 @@ import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
-import { selectionOffsets } from "./caret"
+import { type Pasted, pastedOf } from "./pasted"
+import { usePastedRanges } from "./usePastedRanges"
 import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
 import { Asks, Changed, Did } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords, useWriting } from "./Media"
 import { MentionText } from "./MentionText"
-import { type Coming, pastedAfter, type Pasted, pastedIn, pastedOf } from "./pasted"
 import { RunFace } from "./RunFace"
 import { streamedWords } from "./streamed"
 import { type NodeRecord, suppressedTakesOf } from "./state"
 import { chipWords, withMentions } from "./text"
 import { ToolLine } from "./ToolLine"
 import "./ChatCard.css"
-
-/** What a copy made in a chat's composer carries besides its words. A page can only learn it once those words are pasted there, so both count. */
-const COPIED = "application/x-cozy-words"
-/** The last such copy: its words, and what of them was pasted. */
-let copied: { id: string; words: string; parts: Pasted } | undefined
-/** Words as a clipboard may give them back: Windows ends lines its own way. */
-const clip = (words: string) => words.replace(/\r\n?/g, "\n").trimEnd()
 
 const CUT: Record<string, string> = {
   stopped: "You stopped this answer here.",
@@ -318,53 +311,16 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   // What was pasted is told by where it came from (cl-1745), never by comparing words: whatever a paste or a drop brings, but for what was cut,
   // copied or dragged in here, which is what it was.
   const pastedNow = () => store.get(name)?.ui.chat?.pasted ?? []
-  const coming = useRef<(Coming & { drops?: boolean }) | undefined>(undefined)
-  const dragged = useRef<Pasted | undefined>(undefined)
-  const selected = () => {
-    const held = element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")
-    const at = held && selectionOffsets(held)
-    return at && ([Math.min(at.anchor, at.focus), Math.max(at.anchor, at.focus)] as const)
-  }
-  const taken = () => {
-    const at = selected()
-    return at && at[0] < at[1] ? { words: inComposer().slice(...at), parts: pastedIn(pastedNow(), ...at) } : undefined
-  }
-  const copies = (event: ClipboardEvent) => {
-    const what = taken()
-    if (!what) return
-    copied = { id: crypto.randomUUID(), ...what }
-    event.clipboardData.setData(COPIED, copied.id)
-  }
-  const pastes = (event: ClipboardEvent) => {
-    const at = selected()
-    const own = copied && event.clipboardData.getData(COPIED) === copied.id && clip(event.clipboardData.getData("text/plain")) === clip(copied.words)
-    if (at) coming.current = { at: at[0], cut: at[1] - at[0], parts: own ? copied?.parts : undefined }
-  }
-  const comes = (was: string, text: string): Coming | undefined => {
-    const next = coming.current
-    if (!next?.drops) return next
-    // What's dragged from here goes from there first. Once dropped, it's what is selected.
-    const at = selected()
-    if (text.length <= was.length) return undefined
-    return { at: at && at[1] - at[0] === text.length - was.length ? at[0] : undefined, cut: 0, parts: next.parts }
-  }
-  // Words that are dropped say so just before they're put in. A file or a box dropped here never does: the canvas takes those.
-  const write = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const held = write.current
-    const drops = (event: InputEvent) => {
-      if (event.inputType === "insertFromDrop") coming.current = { cut: 0, parts: dragged.current, drops: true }
-    }
-    held?.addEventListener("beforeinput", drops, true)
-    return () => held?.removeEventListener("beforeinput", drops, true)
-  }, [])
-  const compose = (text: string, pasted?: Pasted) => {
-    const was = inComposer()
-    const parts = pasted ?? pastedAfter(pastedNow(), was, text, comes(was, text))
+  const applyComposed = (text: string, parts: Pasted) => {
     store.setDraft(name, field.field, text)
     const now = store.get(name)?.ui.chat
     if (parts.length || now?.pasted?.length) store.patchUi(name, { chat: { ...now, pasted: parts } })
   }
+  const { containerProps: writeProps, onDraft: compose } = usePastedRanges({
+    getText: inComposer,
+    getPasted: pastedNow,
+    onChange: applyComposed,
+  })
   /** The turn that what's said next goes on from. */
   const from = last && !answered(last) ? turns.find((turn) => turn.id === last.after) : last
   const send = () => {
@@ -564,19 +520,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             <button type="button" className="tb" onClick={leaveEdit}>Cancel</button>
           </p>
         )}
-        <div
-          ref={write}
-          className="chat-write"
-          onCopyCapture={copies}
-          onCutCapture={copies}
-          onPasteCapture={pastes}
-          onPaste={() => void (coming.current = undefined)}
-          onDragStartCapture={() => void (dragged.current = taken()?.parts)}
-          onDragEndCapture={() => void (dragged.current = undefined)}
-          onInput={(event) => {
-            if ((event.nativeEvent as InputEvent).inputType === "insertFromDrop") coming.current = undefined
-          }}
-        >
+        <div className="chat-write" {...writeProps}>
           <MentionText
             asset={name}
             place={field.field}
