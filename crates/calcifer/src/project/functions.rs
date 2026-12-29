@@ -504,7 +504,7 @@ pub(super) fn timeline_takes(
     use super::timeline_edit::{
         DEFAULT_FPS, TimelineOp, audio_track_display, clip_display, edit_source_display,
         removed_or_replaced_clips, removed_shot_keyframes, removed_shot_refs, same_media_source,
-        sec_to_frames,
+        sec_to_frames, shows_less,
     };
 
     let current = current.filter(|tl| {
@@ -582,6 +582,34 @@ pub(super) fn timeline_takes(
                     && is_user_shot_key(&clip.shot_id)
                 {
                     let display = clip_display(clip);
+                    if !removed_clips.contains(&display) {
+                        removed_clips.push(display);
+                    }
+                }
+            }
+            // One that takes the place of a person's, by its id.
+            TimelineOp::UpsertEditSource { edit_source: new } => {
+                let held = current.edit_sources.iter().find(|held| held.id == new.id);
+                if let Some(held) = held.filter(|held| !same_media_source(&held.sha256, held.source_mention.as_deref(), &new.source)) {
+                    let display = edit_source_display(held);
+                    if !removed_sources.contains(&display) {
+                        removed_sources.push(display);
+                    }
+                }
+            }
+            TimelineOp::UpsertAudioTrack { audio_track: new } => {
+                let held = current.audio_tracks.iter().find(|held| held.id == new.id);
+                if let Some(held) = held.filter(|held| !same_media_source(&held.sha256, held.source_mention.as_deref(), &new.source)) {
+                    let display = audio_track_display(held);
+                    if !removed_audio.contains(&display) {
+                        removed_audio.push(display);
+                    }
+                }
+            }
+            TimelineOp::UpsertClip { clip: new } => {
+                let held = current.clips.iter().find(|held| held.id == new.id && is_user_shot_key(&held.shot_id));
+                if let Some(held) = held.filter(|held| shows_less(held, new, current.fps)) {
+                    let display = clip_display(held);
                     if !removed_clips.contains(&display) {
                         removed_clips.push(display);
                     }
