@@ -2550,7 +2550,8 @@ fn asset_doc_value(
     map.insert("held".into(), json!(asset.held));
     put_media(&mut map, asset);
     if let Some(previous) = previous {
-        let held = files_in(previous, "held_media").into_iter().filter(|file| asset.deleted_ms.is_some() && !asset.held_media.contains(file));
+        let own = files_in(previous, "held_media").into_iter().chain(previous["held"].as_str().map(str::to_owned));
+        let held = own.filter(|file| asset.deleted_ms.is_some() && !asset.held_media.contains(file) && asset.held.as_ref() != Some(file));
         put_purged(&mut map, files_in(previous, PURGED_MEDIA).into_iter().chain(held).collect());
     }
     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
@@ -2602,8 +2603,8 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         let row_mut = Arc::make_mut(row);
         row_mut["present"] = Value::Bool(false);
         row_mut["deleted_ms"] = Value::Null;
-        row_mut["held"] = Value::Null;
-        let purged = files_in(row_mut, PURGED_MEDIA).into_iter().chain(files_in(row_mut, "held_media")).collect();
+        let showed = row_mut["held"].take().as_str().map(str::to_owned);
+        let purged = files_in(row_mut, PURGED_MEDIA).into_iter().chain(files_in(row_mut, "held_media")).chain(showed).collect();
         let map = row_mut.as_object_mut().expect("asset map");
         map.remove("held_media");
         put_purged(map, purged);

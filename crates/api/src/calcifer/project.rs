@@ -2414,6 +2414,9 @@ pub struct VaultStatus {
     /// next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
+    /// The joined computers that have runs of it, if it isn't encrypted: deleting the project leaves those there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<String>,
 }
 
 /// The default local project unlock window; explicit zero still disables idle expiry.

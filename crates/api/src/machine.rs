@@ -1030,6 +1030,13 @@ pub struct HubAccess {
     /// jwt-bearer grant). Empty for runs that read only public releases.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub capability: String,
+    /// What its sender calls this Hub, whatever address it's read at: what's kept of its models goes by that. Only to this computer's own
+    /// machine; empty: its origin.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// It carries no capability, and its sender sends one if a model isn't on the machine: the run waits for it, `needs_access`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub signs: bool,
 }
 
 impl std::fmt::Debug for HubAccess {

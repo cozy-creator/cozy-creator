@@ -180,7 +180,11 @@ rewriter?: string | null,
 /**
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
-inferred_params?: { [key in string]: JsonValue }, };
+inferred_params?: { [key in string]: JsonValue },
+/**
+ * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+ */
+shot?: string | null, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -4676,7 +4680,11 @@ held_by?: string,
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
  * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
-kept?: Array<string>, };
+kept?: Array<string>,
+/**
+ * The joined computers that have runs of it, if it isn't encrypted: deleting the project leaves those there.
+ */
+joined?: Array<string>, };
 
 /**
  * One version (a take, if it holds a video).

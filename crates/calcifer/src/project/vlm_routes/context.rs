@@ -83,7 +83,7 @@ pub(in crate::project) async fn read(
         &project.folder,
         &doc,
         &snapshot.lock,
-        &api.model_tags,
+        &api.machines.hubs.model_tags,
         &hub,
         i,
         schema.as_ref(),
