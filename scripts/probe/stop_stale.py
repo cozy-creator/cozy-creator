@@ -45,7 +45,7 @@ def once(n, side, first):
         for l in open(f, errors="replace"):
             if "a download may take" in l or "slow request" in l and "director" in l or "held models" in l: print("   L", re.sub(r"\x1b\[[0-9;]*m", "", l).strip()[:230], flush=True)
     h.kill(); shutil.rmtree(store, ignore_errors=True); subprocess.run(["sync"]); time.sleep(2)
-for n, (side, first) in enumerate((("mine", 5), ("rc", 5), ("mine", 5), ("mine", 5), ("rc", 5), ("mine", 5)), 1):
+for n, (side, first) in enumerate((("mine", 5), ("mine", 5), ("rc", 5), ("mine", 5), ("mine", 5)), 1):
     try: once(n, side, first)
     except BaseException: import traceback; traceback.print_exc(); sys.stderr.flush(); os._exit(1)
 for side in ("rc", "mine"): say(f"R. all of {side}, first asked at, right at:", [(f, r and round(r)) for s, f, r in rows if s == side])
