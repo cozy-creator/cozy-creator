@@ -59,6 +59,8 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     await page.keyboard.press("Enter")
     const panel = page.getByRole("dialog", { name: "Remove background: lamp v1" })
     await expect(panel).toBeVisible()
+    await expect(panel.getByRole("combobox", { name: "Background" }).locator("option:checked")).toHaveText("Transparent")
+    await expect(panel.getByRole("button", { name: /^Reset/ })).toHaveCount(0)
     await shots.snap(page, "remove_background")
     const asked = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
     await panel.getByRole("button", { name: "Render" }).click()

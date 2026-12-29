@@ -32,17 +32,18 @@ function Panel({ name, number, action, x, y }: Acting) {
   const store = useCanvasStore()
   const view = useElement(name)
   const own = useRef<HTMLDivElement>(null)
-  const [typed, setTyped] = useState<Record<string, unknown>>(action.sets)
+  const [typed, setTyped] = useState<Record<string, unknown>>({})
   const [estimate, setEstimate] = useState<BoxEstimate>()
   const [at, setAt] = useState({ left: x, top: y })
   const { tool, field: takes } = action
   const main = versionIn(view?.asset, number)?.main
   const frames = Math.round(((main?.duration_ms ?? 0) / 1000) * FPS)
   const part = frames > 0 && PART.every((name) => tool.fields.some((field) => field.field === name))
-  const fields = takeIn(tool, takes, `<self.${number}>`, { ...(part && { start_s: 0, end_s: frames / FPS }), ...typed })
+  const fields = takeIn(tool, takes, `<self.${number}>`, { ...(part && { start_s: 0, end_s: frames / FPS }), ...action.sets, ...typed })
   const drawn = tool.fields.filter((field) =>
     DRAWN.includes(field.type) && !field.hidden && field.field !== "seed" && !(part && PART.includes(field.field)) &&
     (field.field !== takes || field.type === "prompt") && isFieldRelevant(field, tool.fields, fields))
+    .map((field) => (field.field in action.sets ? { ...field, default: action.sets[field.field] as ToolField["default"] } : field))
   const missing = tool.fields.find((field) => field.required && field.default == null && fields[field.field] == null)
   const close = () => store.acting.set(null)
   useClosesInPlace(true, (element) => Boolean(own.current?.contains(element) || element.closest(".mention-menu, .choice-menu, .media-picker")), close)
