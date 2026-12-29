@@ -6,6 +6,7 @@ import { useSignal } from "../../ui/signal"
 import { AssetEdit } from "../AssetEdit"
 import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "../cardViewModel"
 import { carryOnMove } from "../carry"
+import { ClipLine } from "../ClipLine"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
 import { AsksNotice, NoRoomNotice } from "../NoRoom"
@@ -272,6 +273,7 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
                 {/* Looking at a take an image tool made, hide its tool and words: they belong to the next take. */}
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
                 {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} />}
+                {vm.showAssetEdit && <ClipLine name={name} view={view} />}
                 {vm.showTakeName && <TakeName view={view} />}
                 {vm.showStatus && <Status view={view} name={name} />}
               </>
