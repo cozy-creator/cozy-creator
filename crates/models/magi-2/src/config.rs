@@ -52,6 +52,10 @@ pub enum Magi2Error {
     Prompt(String),
     #[error("MAGI-2 sampler error: {0}")]
     Sampler(String),
+    #[error("MAGI-2 checkpoint I/O error: {0}")]
+    Io(String),
+    #[error("MAGI-2 conversion error: {0}")]
+    Convert(String),
     #[error("MAGI-2 strassen error: {0}")]
     Strassen(#[from] strassen::AuthorError),
     #[error("MAGI-2 model error: {0}")]

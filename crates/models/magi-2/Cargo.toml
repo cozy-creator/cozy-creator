@@ -16,7 +16,9 @@ default = []
 cuda = ["strassen/cuda", "strassen-model/cuda", "qwen-lm/cuda"]
 
 [dependencies]
+cozytensors.workspace = true
 qwen-lm = { path = "../qwen-lm" }
+rayon = "1.12.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,7 +26,11 @@ strassen = { path = "../../strassen" }
 strassen-media.workspace = true
 strassen-model.workspace = true
 tensorfs = { workspace = true, default-features = false }
+tensorfs-tools.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
