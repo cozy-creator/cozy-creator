@@ -339,6 +339,10 @@ pub(in crate::durable) fn space(path: &Path) -> Result<Space> {
     })
 }
 
+pub(in crate::durable) fn symlink_dated(_: &Path, _: &Path, _: SystemTime) -> Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
+}
+
 pub(in crate::durable) fn symlink(target: &Path, link: &Path) -> Result<()> {
     if link
         .parent()

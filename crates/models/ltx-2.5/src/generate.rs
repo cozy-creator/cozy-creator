@@ -2,20 +2,24 @@
 //! in height and width, three steps at the full size. Picture and sound are refined together in all of them.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use cozy_model_catalog::models::ltx_2_5::GenerateInput;
 use strassen::prelude::*;
+use strassen_media::MediaError;
+use strassen_media::fit::FrameFit;
 use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriterConfig, VideoColorRange};
 use strassen_media::tiling::CausalTemporalDecodePlan;
+use strassen_media::video::decode_video_file_resampled_rgb8;
 use strassen_model::tiled_vae::{DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES, DistributedMp4Sink, SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed_to_mp4};
 use strassen_model::{emit_mp4_video, resolve_work_dir};
 
 use crate::config::{ConnectorsConfig, FRAMES, LATENT_CHANNELS, PIXELS, TransformerConfig};
 use crate::model::{Part, Side, TEXT_ROWS, connectors, transformer};
-use crate::package::{AUDIO_VAE, CONNECTORS, Clip, Plan, TEXT_ENCODER, TRANSFORMER, UPSAMPLER, VAE, VOCODER, Voices};
-use crate::positions::{Tables, audio_places, video_places};
+use crate::package::{AUDIO_VAE, CONNECTORS, Clip, GUIDE_SCALE, OWN_LORA, Plan, TEXT_ENCODER, TRANSFORMER, UPSAMPLER, VAE, VOCODER, VideoVae, Voices};
+use crate::positions::{Place, Tables, audio_places, video_places};
 use crate::sound::{self, SpectrogramConfig};
-use crate::video_vae::{self, DecoderConfig, UpsamplerConfig};
+use crate::video_vae::{self, UpsamplerConfig};
 
 pub const FPS: usize = 24;
 /// How much noise is left before each step, and after the last.
@@ -34,13 +38,18 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     let half = Clip { rows: full.rows / 2, columns: full.columns / 2, ..full };
 
     let text = read(req, &input.prompt.text).await?;
+    let guide = match &plan.guide {
+        Some(guide) => Some(followed(req, half, guide).await?),
+        None => None,
+    };
     req.stage("denoising");
     // One row of random numbers for the noise that both sizes begin with, and one for each size's steps.
     let mut noise = NoiseStream::new(Rng::TorchCpu, seed, 0);
-    let small = refined(req, &text, half, None, &HALF_SIZE, 0, &mut noise, seed.wrapping_add(10_000)).await?;
+    let small = refined(req, &text, half, None, guide.as_ref(), false, &HALF_SIZE, 0, &mut noise, seed.wrapping_add(10_000)).await?;
+    drop(guide);
     let larger = doubled(req, half, &small).await?;
     drop(small);
-    let made = refined(req, &text, full, Some(larger), &FULL_SIZE, HALF_SIZE.len() - 1, &mut noise, seed.wrapping_add(20_000)).await?;
+    let made = refined(req, &text, full, Some(larger), None, plan.guide.is_some(), &FULL_SIZE, HALF_SIZE.len() - 1, &mut noise, seed.wrapping_add(20_000)).await?;
     drop(text);
 
     req.stage("decoding");
@@ -79,10 +88,54 @@ async fn read<'r>(req: &mut Request<'r>, prompt: &str) -> Result<Vec<Tensor<'r>>
     .await
 }
 
+/// What the transformer reads of a guide clip.
+struct Followed<'r> {
+    /// `[1, tokens, 128]`
+    latents: Tensor<'r>,
+    places: Vec<Place>,
+}
+
+/// A guide clip as tokens that follow the video's own. As the makers do it, it's as much smaller than the first video as its
+/// adapter was trained on, lies on the same places, and only the first size reads it.
+async fn followed<'r>(req: &mut Request<'r>, clip: Clip, guide: &Path) -> Result<Followed<'r>> {
+    req.stage("reading the guide clip");
+    let scale = *req.host_resource::<usize>(GUIDE_SCALE).ok_or_else(|| wrong("its guide adapter didn't come"))?;
+    let (rows, columns) = (clip.rows / scale, clip.columns / scale);
+    if rows * scale != clip.rows || columns * scale != clip.columns {
+        let side = 2 * PIXELS * scale;
+        return Err(wrong(format!("this adapter wants a guide clip {scale} times smaller, so the video's sides have to be multiples of {side}; ask for another size or shape")));
+    }
+    let (width, height) = (columns * PIXELS, rows * PIXELS);
+    let found = decode_video_file_resampled_rgb8(guide, FPS as u32, 0.0, clip.pictures(), None, FrameFit::CoverNearestFour, |_, _| Ok::<_, MediaError>((width as u32, height as u32))).map_err(wrong)?;
+    // A shorter clip guides the beginning. One frame, then eight at a time.
+    let frames = found.num_frames.checked_sub(1).ok_or_else(|| wrong("the guide clip has no frames"))? / FRAMES + 1;
+    let (pictures, tokens) = ((frames - 1) * FRAMES + 1, frames * rows * columns);
+    let rgb = &found.rgb_frames[..pictures * width * height * 3];
+    if req.host_resource::<()>(OWN_LORA).is_some() {
+        req.warn("loras", "Your LoRA acts only on the first pass, at half the size, because a guide clip is used.");
+    }
+
+    let VideoVae { encoder, .. } = req.config(VAE)?;
+    let [mean, spread] = statistics(req, VAE).await?;
+    let values: Vec<f32> = rgb.iter().map(|value| f32::from(*value) / 127.5 - 1.0).collect();
+    let video = req.import(HostTensor::from_f32_as(&values, [1, pictures, height, width, 3], DType::Bf16)?).await?;
+    let made = req.compute(&video, |ops, x| {
+        let made = video_vae::encode(&ops.slot(VAE)?, &encoder, x)?;
+        ops.reshape(made, [1, tokens, LATENT_CHANNELS])
+    });
+    let mut latents = req.readback(&made.await?).await?.to_f32()?;
+    for row in latents.chunks_mut(LATENT_CHANNELS) {
+        row.iter_mut().zip(&mean).zip(&spread).for_each(|((x, m), s)| *x = (*x - m) / s);
+    }
+    tracing::info!(tokens, scale, "LTX 2.5 reads a guide clip");
+    Ok(Followed { latents: req.import(HostTensor::from_f32(&latents, [1, tokens, LATENT_CHANNELS])?).await?, places: video_places(frames, rows, columns, FPS as f64, scale) })
+}
+
 /// The latents of picture and sound, `[1, tokens + sounds, 128]`, after the steps through `noises`: from nothing, or from `start`
-/// with noise put on it.
+/// with noise put on it. A `guide` is read in every step as it is, at time 0. `bare` takes the transformer without any adapter, as
+/// the makers do it for the full size after a guide.
 #[allow(clippy::too_many_arguments)]
-async fn refined<'r>(req: &mut Request<'r>, text: &[Tensor<'r>], clip: Clip, start: Option<Tensor<'r>>, noises: &[f32], done: usize, noise: &mut NoiseStream, seed: u64) -> Result<Tensor<'r>> {
+async fn refined<'r>(req: &mut Request<'r>, text: &[Tensor<'r>], clip: Clip, start: Option<Tensor<'r>>, guide: Option<&Followed<'r>>, bare: bool, noises: &[f32], done: usize, noise: &mut NoiseStream, seed: u64) -> Result<Tensor<'r>> {
     let c: TransformerConfig = req.config(TRANSFORMER)?;
     let kernel = req.dense_attention();
     let (tokens, sounds) = (clip.tokens(), clip.sounds);
@@ -92,7 +145,9 @@ async fn refined<'r>(req: &mut Request<'r>, text: &[Tensor<'r>], clip: Clip, sta
         Some(start) => req.compute(&(&start, &drawn), |ops, (made, drawn)| ops.add(ops.scale(made, 1.0 - noises[0])?, ops.scale(drawn, noises[0])?)).await?,
     };
 
-    let places = video_places(clip.frames, clip.rows, clip.columns, FPS as f64, 1);
+    let mut places = video_places(clip.frames, clip.rows, clip.columns, FPS as f64, 1);
+    let behind = guide.map_or(0, |guide| guide.places.len());
+    places.extend(guide.iter().flat_map(|guide| &guide.places));
     let times: Vec<f32> = places.iter().map(|place| place[0]).collect();
     let of_sound = Tables::along_one_axis(&audio_places(sounds), c.longest[0], c.rope_theta, c.audio)?;
     let of_times = Tables::along_one_axis(&times, c.longest[0], c.rope_theta, c.audio)?;
@@ -102,24 +157,35 @@ async fn refined<'r>(req: &mut Request<'r>, text: &[Tensor<'r>], clip: Clip, sta
         inputs.push(req.import(table.clone()).await?);
     }
 
-    let stripes = req.memory_phase(MemoryPhase::PreDenoise { rows: tokens, ffn_dim: 4 * c.video.width() }).ffn_row_stripes;
+    inputs.extend(guide.map(|guide| guide.latents.clone()));
+    let stripes = req.memory_phase(MemoryPhase::PreDenoise { rows: tokens + behind, ffn_dim: 4 * c.video.width() }).ffn_row_stripes;
+    let no_adapters = req.adapter_set(TRANSFORMER, &[])?;
+
     let grid = Grid::sigmas(noises.to_vec(), SigmaSpace::Flow)?;
     let sampler = Sampler::new(SamplerKind::EulerAncestral { eta: 1.0 }, grid, PredictionKind::Velocity)?
         .with_noise(NoiseStream::new(Rng::TorchCpu, seed, 0))
         .with_step_window(done, STEPS)?;
-    let (whole, one) = ([Part { tokens, noise: 1.0 }], [Part { tokens: sounds, noise: 1.0 }]);
+    let one = [Part { tokens: sounds, noise: 1.0 }];
+    let parts = [Part { tokens, noise: 1.0 }, Part { tokens: behind, noise: 0.0 }];
+    let parts = if behind > 0 { &parts[..] } else { &parts[..1] };
     req.sample(x, &sampler, &inputs, |ops, x, step, i| {
-        let o = ops.slot(TRANSFORMER)?;
+        let o = if bare { ops.slot_with(TRANSFORMER, &no_adapters)? } else { ops.slot(TRANSFORMER)? };
         let x = o.cast(x, DType::Bf16)?;
         let mut rest = i[2..].iter().copied();
         // In parts, each takes its rows when it needs them.
         let sound = of_sound.on_card(&o, &mut rest, true)?;
         let time_turns = of_times.on_card(&o, &mut rest, stripes < 2)?;
         let turns = of_places.on_card(&o, &mut rest, stripes < 2)?;
-        let video = Side { latents: o.slice(x, 1, 0, tokens)?, text: i[0], parts: &whole, turns, time_turns };
+        let own = o.slice(x, 1, 0, tokens)?;
+        let latents = match rest.next() {
+            Some(guide) => o.concat(&[own, o.cast(guide, DType::Bf16)?], 1)?,
+            None => own,
+        };
+        let video = Side { latents, text: i[0], parts, turns, time_turns };
         let audio = Side { latents: o.slice(x, 1, tokens, sounds)?, text: i[1], parts: &one, turns: sound, time_turns: sound };
         let noise = o.reshape(step.sigma(), [1])?;
-        o.concat(&transformer(&o, &c, [video, audio], noise, clip.rows * clip.columns, &kernel, stripes)?, 1)
+        let [picture, sound] = transformer(&o, &c, [video, audio], noise, clip.rows * clip.columns, &kernel, stripes)?;
+        o.concat(&[if behind > 0 { o.slice(picture, 1, 0, tokens)? } else { picture }, sound], 1)
     })
     .await
 }
@@ -210,7 +276,7 @@ async fn heard<'r>(req: &mut Request<'r>, clip: Clip, made: &Tensor<'r>) -> Resu
 }
 
 async fn shown<'r>(req: &mut Request<'r>, clip: Clip, made: &Tensor<'r>, [left, right]: &[Vec<f32>; 2], seed: u64) -> Result<Video> {
-    let c: DecoderConfig = req.config(VAE)?;
+    let VideoVae { decoder: c, .. } = req.config(VAE)?;
     let [mean, spread] = statistics(req, VAE).await?;
     let mut inputs = vec![made.clone()];
     for numbers in [&spread, &mean] {

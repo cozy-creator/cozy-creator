@@ -2449,7 +2449,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn rented(dir: &std::path::Path, name: &str, state: ::api::calcifer::MachineState) -> crate::store::MachineRow {
+    pub(crate) fn rented(dir: &std::path::Path, name: &str, state: ::api::calcifer::MachineState) -> crate::store::MachineRow {
         crate::store::MachineRow {
             name: name.into(), kind: ::api::calcifer::MachineKind::Rental, trust: crate::store::Trust::Own, hub: String::new(),
             rental_id: None, endpoint: None, key: dir.join("pod.key"), state, served: true, reason: None, tier: None,

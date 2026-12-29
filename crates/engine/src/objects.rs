@@ -849,7 +849,7 @@ impl Objects {
             return Ok(Some(stat.length));
         }
 
-        let src = self.store()?.path(&object).map_err(storage::io_error)?;
+        let src = self.store()?.own(&object).map_err(storage::io_error)?;
         if !src.is_file() {
             return Ok(None);
         }

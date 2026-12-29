@@ -344,6 +344,96 @@ fn a_person_agrees_once_to_what_models_take_of_their_computer() {
     });
 }
 
+/// Without room for its model a person's render waits, and says that it goes on by itself. One that nobody is there for ends with why. Not
+/// while a model in use there takes the room, which Cozy clears once it's over: several boxes rendered in one go come one after the other.
+#[test]
+fn a_script_waits_for_no_room_that_never_comes() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        for name in ["Mine", "Script", "Next", "Last"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        let large = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some("500GB".into()) };
+        let _ = crate::settings::patch(State(api.clone()), axum::Json(large)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let _runs = here(&api, 53, 40);
+        let has = |model: &str| {
+            let mut frame = api.machines.frame("local").unwrap();
+            frame.models = vec![v1::Model { model: model.into(), total_bytes: 40 * GB, unique_bytes: 40 * GB, ..Default::default() }];
+            api.machines.stream_test_frame("local", frame);
+            api.calcifer.machine_changed();
+        };
+        let render = async |name: &str, unattended: bool| renders(&api, &project, json!({"names": [name], "on": ["local"], "no_enhance": true, "downloads": true, "unattended": unattended})).await;
+        let failed = |name: &str| project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone()).map(|failed| failed.error);
+        let says = |name: &str| project.jobs.board().said.iter().filter(|said| said.names == [name]).map(|said| said.message.clone()).collect::<Vec<_>>();
+        let waits = async |n: usize| comes(&project, "its wait", async { while held(&project).len() != n { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+
+        // Another run uses it: it goes by itself after that.
+        has("prunaai/another");
+        render("Mine", false).await;
+        waits(1).await;
+        render("Next", true).await;
+        waits(2).await;
+        assert!(says("Mine")[0].ends_with("It waits, and goes on by itself once there's room."), "{:?}", says("Mine"));
+        // Qwen4 never does.
+        has(QWEN4);
+        comes(&project, "its end", async { while failed("Next").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        let why = failed("Next").unwrap();
+        assert_eq!((&*why.code, why.message.contains("This needs 6 GB of models, and this computer has room for 3 GB. 53 GB is free, and Cozy leaves 50 GB free.")), ("machine_disk_full", true), "{why:?}");
+        // Another's model is coming and has taken some of the room: nothing is decided before that's over.
+        let coming = |comes: bool| {
+            let mut frame = api.machines.frame("local").unwrap();
+            let download = v1::Operation { id: "one".into(), kind: "download".into(), subject: "prunaai/another".into(), bytes_done: GB, bytes_total: 9 * GB, ..Default::default() };
+            frame.activity = if comes { vec![download] } else { vec![] };
+            api.machines.stream_test_frame("local", frame);
+            api.calcifer.machine_changed();
+        };
+        coming(true);
+        render("Script", true).await;
+        waits(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(failed("Script").is_none(), "{:?}", failed("Script"));
+        coming(false);
+        comes(&project, "the script's end", async { while failed("Script").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // It said that it waits only while it did: one that nothing comes for ends without that.
+        let waited = |name: &str| says(name).iter().filter(|said| said.contains("It waits")).count();
+        assert_eq!(waited("Script"), 1);
+        render("Last", true).await;
+        comes(&project, "the last one's end", async { while failed("Last").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(waited("Last"), 0);
+        // The person's still waits.
+        assert_eq!((held(&project).len(), failed("Mine").is_none()), (1, true));
+
+        // It may go to a rental too, which has no room either: as long as somebody's run goes on there, it waits.
+        let on_rental = |runs: bool| {
+            let mut frame = api.machines.frame("rental").unwrap();
+            frame.queue = Some(if runs { vec![v1::Queued { run: "theirs".into(), function: "org/video/generate".into(), running: true, ..Default::default() }] } else { vec![] });
+            frame.disk = Some(v1::Disk { total_bytes: 1000 * GB, free_bytes: 13 * GB, reserve_bytes: 10 * GB, ..Default::default() });
+            api.machines.stream_test_frame("rental", frame);
+            api.calcifer.machine_changed();
+        };
+        makes(&api, &project, "Either", "p-h3-image/generate").await;
+        on_rental(true);
+        renders(&api, &project, json!({"names": ["Either"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        waits(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(failed("Either").is_none(), "{:?}", failed("Either"));
+        on_rental(false);
+        comes(&project, "its end with both idle", async { while failed("Either").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // Nor while a machine that could take it is still on its way, and goes there once it's up.
+        api.calcifer.maintenance_store().put_machine(&crate::runs::tests::rented(root.path(), "late", api::calcifer::MachineState::Booting)).unwrap();
+        makes(&api, &project, "Late", "p-h3-image/generate").await;
+        renders(&api, &project, json!({"names": ["Late"], "on": ["local", "late"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(failed("Late").is_none(), "{:?}", failed("Late"));
+        // With room there it goes there.
+        free(&api, 60);
+        makes(&api, &project, "There", "p-h3-image/generate").await;
+        renders(&api, &project, json!({"names": ["There"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        goes(&project, "There").await;
+        assert!(failed("There").is_none_or(|why| why.code != "machine_disk_full"), "{:?}", failed("There"));
+        api.down().await.unwrap();
+    });
+}
+
 /// Models may take 60 GB of this computer, which has 26 of them.
 async fn little(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, platform::lock::Held) {
     let (api, project) = room_for_10(root).await;
@@ -1092,12 +1182,11 @@ async fn two_long_shots(root: &std::path::Path, cut: bool) -> (Arc<Api>, Arc<Pro
     (api, project, told)
 }
 
-/// Which segment of which shot `told`'s machine was asked for, in their order, and the id each went under. One that's asked for once more under its
-/// id is the same run to a machine: until it's recorded here that the machine took a run, the next admission takes it along. Words that are no
+/// Which segment of which shot each request of H3's was that `told`'s machine got, in their order, and the id it went under. Words that are no
 /// segment's stand as they are.
 fn segments_sent(told: &crate::compute_machine::tests::Told) -> Vec<(String, String)> {
     let asked = told.asked.lock().unwrap();
-    let words = asked.iter().filter_map(|run| {
+    let words = asked.iter().flatten().filter_map(|run| {
         let sent: Value = serde_json::from_str(run.spec.payload.as_ref()?.get()).unwrap();
         sent.get("duration_s")?;
         Some((sent["prompt"]["text"].as_str().or(sent["prompt"].as_str())?.to_owned(), run.id.clone()))
@@ -1105,11 +1194,7 @@ fn segments_sent(told: &crate::compute_machine::tests::Told) -> Vec<(String, Str
     let named = |text: String| ["Cat", "Dog"].iter().flat_map(|name| (1..4).map(move |n| format!("{name} part {n}"))).find(|part| {
         text.contains(part.as_str())
     }).unwrap_or(text);
-    let mut sent: Vec<(String, String)> = vec![];
-    for one in words.map(|(text, id)| (named(text), id)) {
-        if !sent.contains(&one) { sent.push(one); }
-    }
-    sent
+    words.map(|(text, id)| (named(text), id)).collect()
 }
 
 /// The words of `name`'s shot are divided, once Qwen4 was asked on the machine.
@@ -1127,8 +1212,7 @@ async fn divides(api: &Arc<Api>, project: &Project, name: &str) {
     api.calcifer.ended_here(&run.id, Ok(json!({"same": same, "segments": segments, "warnings": []})));
 }
 
-/// The machine has made what it was sent as `id`. Not before it's recorded that it took it, with nothing on its way there: from then on, no request
-/// may ask for that again (`Told::again`).
+/// The machine has made what it was sent as `id`, once it's recorded that it took it.
 async fn made(api: &Arc<Api>, project: &Project, told: &crate::compute_machine::tests::Told, id: &str) {
     use sha2::Digest as _;
     let store = api.projects.store(api, &project.id).await.unwrap();
@@ -1137,8 +1221,6 @@ async fn made(api: &Arc<Api>, project: &Project, told: &crate::compute_machine::
         if let Some(run) = taken() { break run }
         tokio::time::sleep(Duration::from_millis(20)).await;
     } }).await;
-    let (.., sending) = api.calcifer.machine("rental").unwrap();
-    let _none_goes = sending.lock().await;
     let goes = api.calcifer.prompt(&run).unwrap().goes.unwrap();
     let film = Bytes::from(format!("the film of {id}"));
     let video = v1::Product { output: "video".into(), digest: format!("sha256:{}", hex::encode(sha2::Sha256::digest(&film))), rev: 1, length: film.len() as u64, media_type: "video/mp4".into(), ..Default::default() };
@@ -1152,7 +1234,7 @@ async fn sent_so_far(project: &Project, told: &crate::compute_machine::tests::To
     segments_sent(told)
 }
 
-/// Both shots are made to their ends: each segment in its order, and none was asked for again once it was made.
+/// Both shots are made to their ends, and each segment was sent once, in its order.
 async fn to_their_ends(api: &Arc<Api>, project: &Project, told: &crate::compute_machine::tests::Told) {
     let store = api.projects.store(api, &project.id).await.unwrap();
     let mut done = std::collections::BTreeSet::new();
@@ -1166,7 +1248,6 @@ async fn to_their_ends(api: &Arc<Api>, project: &Project, told: &crate::compute_
     } };
     let ended = comes(project, "their ends", ends).await;
     assert!(ended.len() == 2 && ended.iter().all(|status| *status == Some(api::calcifer::Status::Completed)), "{ended:?}");
-    assert!(told.again.lock().unwrap().is_empty(), "{:?}", told.again.lock().unwrap());
     let sent = segments_sent(told);
     for name in ["Cat", "Dog"] {
         let of: Vec<&str> = sent.iter().map(|(words, _)| words.as_str()).filter(|words| words.starts_with(name)).collect();
@@ -1192,27 +1273,55 @@ fn a_long_shot_is_sent_once_its_words_are_divided() {
     });
 }
 
-/// A long shot whose first segment is made waits for that film to come here before its next is written. Another run of its batch that's
+/// A long shot whose segment is made waits for that film to come here, before its next is written or it's done. Another run of its batch that's
 /// sent meanwhile doesn't take the old segment along again.
 #[test]
 fn a_segment_that_is_made_isnt_sent_again_with_another_run() {
     deep(async {
+        for held in [1, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, told) = two_long_shots(root.path(), true).await;
+            let sent = sent_so_far(&project, &told, 2).await;
+            let id = |name: &str| sent.iter().find(|(words, _)| words.starts_with(name)).unwrap_or_else(|| panic!("{sent:?}")).1.clone();
+            let (cat, first) = (id("Cat"), id("Dog"));
+            let dog = |n: usize| if n == 1 { first.clone() } else { format!("{first}~{n}") };
+            for n in 1..held {
+                made(&api, &project, &told, &dog(n)).await;
+                sent_so_far(&project, &told, 2 + n).await;
+            }
+            told.slow.send_modify(|slow| drop(slow.insert((dog(held), "video".into()))));
+            made(&api, &project, &told, &dog(held)).await;
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            let waits = || store.run(&first).unwrap().is_some_and(|run| run.state == crate::store::State::Queued && api.calcifer.prompt(&run).unwrap().goes.unwrap().made.len() == held);
+            comes(&project, "the wait for its film", async { while !waits() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            made(&api, &project, &told, &cat).await;
+            let sent = sent_so_far(&project, &told, 2 + held).await;
+            assert_eq!(sent[1 + held..].iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 2"], "{held}: {sent:?}");
+            assert!(waits());
+            told.slow.send_modify(|slow| slow.clear());
+            to_their_ends(&api, &project, &told).await;
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// A short one that's ready at once goes by itself, and takes no long one along whose words aren't divided.
+#[test]
+fn a_short_video_takes_no_long_one_along() {
+    deep(async {
         let root = tempfile::tempdir().unwrap();
-        let (api, project, told) = two_long_shots(root.path(), true).await;
-        let sent = sent_so_far(&project, &told, 2).await;
-        let id = |name: &str| sent.iter().find(|(words, _)| words.starts_with(name)).unwrap_or_else(|| panic!("{sent:?}")).1.clone();
-        let (cat, dog) = (id("Cat"), id("Dog"));
-        told.slow.send_modify(|slow| drop(slow.insert((dog.clone(), "video".into()))));
-        made(&api, &project, &told, &dog).await;
-        let store = api.projects.store(&api, &project.id).await.unwrap();
-        let waits = || store.run(&dog).unwrap().is_some_and(|run| run.state == crate::store::State::Queued);
-        comes(&project, "the wait for its film", async { while !waits() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
-        made(&api, &project, &told, &cat).await;
-        let sent = sent_so_far(&project, &told, 3).await;
-        assert_eq!(sent[2..].iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Cat part 2"], "{sent:?}");
-        assert!(waits() && told.again.lock().unwrap().is_empty(), "{:?}", told.again.lock().unwrap());
-        told.slow.send_modify(|slow| slow.clear());
-        to_their_ends(&api, &project, &told).await;
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 300);
+        let told = crate::runs::tests::up(&api, root.path(), "rental");
+        for (name, fields) in [("Cat", json!({"prompt": "Cat: a walk of half a minute.", "duration_s": 30})), ("Boat", json!({"prompt": "A boat leaves.", "duration_s": 5, "rewriter": "off"}))] {
+            let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": fields});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        renders(&api, &project, json!({"names": ["Cat", "Boat"], "on": ["rental"]})).await;
+        let words = |sent: Vec<(String, String)>| sent.into_iter().map(|(words, _)| words).collect::<Vec<_>>();
+        assert_eq!(words(sent_so_far(&project, &told, 1).await), ["A boat leaves."]);
+        divides(&api, &project, "Cat").await;
+        assert_eq!(words(sent_so_far(&project, &told, 2).await), ["A boat leaves.", "Cat part 1"]);
         api.down().await.unwrap();
     });
 }

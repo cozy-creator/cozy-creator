@@ -3954,6 +3954,10 @@ rewriter?: string | null,
  */
 downloads?: boolean,
 /**
+ * Nobody is there to make room for it: where none of its machines can run it and no room comes by itself, it ends with why instead of waiting.
+ */
+unattended?: boolean,
+/**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean, };
