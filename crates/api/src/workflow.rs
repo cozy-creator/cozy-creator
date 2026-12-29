@@ -350,10 +350,11 @@ impl Workflows {
         spelled(prefix) == FACE || self.files.iter().any(|name| spelled(name) == spelled(prefix))
     }
 
-    /// Whether `prefix` is a word in a box of this model, or one that every model reads: what it's put before has to be there.
+    /// Whether `prefix` is a word in a box of this model: what it's put before has to be there. `<edit:Gone>` is one only where the model declares
+    /// an edit; elsewhere it's said and left out, like any mention of nothing.
     pub fn knows(&self, installed: &[Flow], prefix: &str) -> bool {
         let mut flows = self.flows.iter().chain(FINISHING.iter()).chain(installed.iter().filter(|flow| flow.counts_elsewhere()));
-        prefix.eq_ignore_ascii_case(EDIT) || !self.has_file(prefix) && flows.any(|flow| flow.is(prefix))
+        !self.has_file(prefix) && flows.any(|flow| flow.is(prefix))
     }
 
     /// What was kept of a package, without the words that no package may declare.

@@ -82,6 +82,7 @@
     "reads_it, with what it reads": {"box": "reads_it", "names": ["unmade", "reads_it"]},
     "qwen_image": {},
     "qwen_image_edit": {},
+    "qwen_image_edit_of_nothing": {},
     "klein": {},
     "ltx": {},
     "chat": {}
@@ -89,6 +90,7 @@
   "others": {
     "qwen_image": {"qwen-image-2/image": {"prompt": "A lighthouse in fog", "seed": 7, "aspect_ratio": "3:2"}},
     "qwen_image_edit": {"qwen-image-2/image": {"prompt": "<edit:Quay> at night, with <Performer>", "seed": 7}},
+    "qwen_image_edit_of_nothing": {"qwen-image-2/image": {"prompt": "<edit:Gone> at night, with <Performer>", "seed": 7}},
     "klein": {"flux.3-klein/image": {"prompt": "<Performer> mends a net on <Quay>", "seed": 7}},
     "ltx": {"ltx-2.5/generate": {"prompt": "A trawler comes in", "seed": 7}},
     "chat": {"qwen4/write": {"prompt": "What is on <Quay>?", "seed": 7}}

@@ -122,6 +122,25 @@ async fn not_rendered(film: &Film, name: &str, why: &str) {
     assert!(status.is_success() && !said.contains("run_ms"), "{status} {said}");
 }
 
+/// An edit of something that isn't there: a model that declares an edit refuses it, and another leaves it out, says so and renders.
+#[test]
+fn an_edit_of_nothing_is_refused_where_the_model_declares_one() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let made = async |name: &str, tool: &str| film.asks(Method::POST, "assets", json!({"name": name, "exact": true, "tool": tool, "fields": {"prompt": "make <Edit:Gone> winter", "rewriter": "off"}})).await;
+        made("clip", "minimax-h3").await;
+        not_rendered(&film, "clip", "clip: There's no Gone here.").await;
+        made("picture", "qwen-image-2").await;
+        film.asks(Method::POST, "runs", json!({"names": ["picture"], "on": ["rental"]})).await;
+        let run = next(&film, "qwen-image-2/image", 0).await;
+        let said: Vec<String> = film.project.folder.walk_now().unwrap().pending.values().flat_map(|pending| pending.version.warnings.clone()).collect();
+        assert!(said.iter().any(|said| said.contains("Gone") && said.contains("continued without it")), "{said:?}");
+        assert!(!sent(&run)["prompt"].to_string().contains("Gone"), "{}", sent(&run));
+    });
+}
+
 /// Another maker's edit gets the clip in the field it declares, whatever that's called. A clip that isn't there is said, and nothing is made without it.
 #[test]
 fn another_makers_edit_gets_its_clip() {
