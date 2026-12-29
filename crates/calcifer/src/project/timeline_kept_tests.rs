@@ -769,15 +769,41 @@ pub(super) fn still_at(root: &std::path::Path) -> PathBuf {
 #[test]
 fn a_shots_words_name_somebody() {
     use super::video_timeline::{Said, says};
-    let plainly = |text: &str, before: &str| assert_eq!(says(text, "Mara"), Said::Plainly(before.len()..before.len() + 4), "{text}");
+    let plainly = |text: &str, before: &str| assert_eq!(says(text, "Mara", &["Mara", "Mara Lind"]), Said::Plainly(before.len()..before.len() + 4), "{text}");
     plainly("[Shot 1] [0:00] MARA's coat is wet.", "[Shot 1] [0:00] ");
     plainly("Über die Brücke geht Mara", "Über die Brücke geht ");
     plainly("<Mara Portrait> hangs on the wall as Mara comes in.", "<Mara Portrait> hangs on the wall as ");
     plainly("As in <mara:1.2s>, Mara sits. <d>[English] Mara!</d>", "As in <mara:1.2s>, ");
-    for never in ["Marathon runners, and Tamara.", "He calls: <d>[English] Mara!</d> Nobody comes.", "<Mara Portrait> hangs on the wall."] {
-        assert_eq!(says(never, "Mara"), Said::Never, "{never}");
+    plainly("Mara Lind comes in. MARA LIND sits, and Mara waves.", "Mara Lind comes in. MARA LIND sits, and ");
+    for never in ["Mara Lind comes in.", "Marathon runners, and Tamara.", "He calls: <d>[English] Mara!</d> Nobody comes.", "<Mara Portrait> hangs on the wall."] {
+        assert_eq!(says(never, "Mara", &["Mara Lind"]), Said::Never, "{never}");
     }
-    assert_eq!(says("Rain. <mara> runs, and Mara falls.", "Mara"), Said::Mentioned);
+    assert_eq!(says("Rain. <mara> runs, and Mara falls.", "Mara", &[]), Said::Mentioned);
+    assert_eq!(says("Mara Lind comes in.", "Mara Lind", &["Mara"]), Said::Plainly(0..9));
+}
+
+/// Mara was found and Mara Lind wasn't: her words don't get Mara's picture.
+#[test]
+fn nobody_gets_the_picture_of_another_whose_name_theirs_holds() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let from = |name: &str| json!({"kind": "shot_frame", "shot_id": "s1", "selector": {"by": "seconds", "at_s": 1.0}, "label": name, "subject": MARA});
+        film.changes(|plan| {
+            plan["shots"][1]["prompt"] = json!("Mara Lind walks in as Mara waves.");
+            plan["shots"][1]["refs"] = json!([from("Mara"), from("Mara Lind")]);
+        }).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.searched(2, Ok(Some(&still_at(root.path())))).await;
+        let sent = film.sent(3).await;
+        assert!(sent["prompt"]["text"].as_str().unwrap().starts_with("Mara Lind walks in as <Mara> waves."), "{}", sent["prompt"]);
+        assert_eq!(sent["prompt"]["references"].as_array().unwrap().len(), 1);
+        film.makes(3).await;
+        film.lands(1).await;
+        film.api.down().await.unwrap();
+    });
 }
 
 /// Whom a shot takes over is looked for in the film of the shot they were in, shown to H3 by their name, and not looked for again while neither changed.
