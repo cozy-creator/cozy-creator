@@ -2057,7 +2057,7 @@ mod tests {
         assert!(crate::builtins::tool_of("seedvr2").is_none(), "it only works on something finished");
         let h3 = crate::builtins::tool_of("minimax-h3").unwrap();
         let has = |field: &str| h3.fields.iter().any(|held| held.field == field);
-        assert_eq!((h3.function.as_str(), h3.makes.as_str(), h3.name.as_str()), ("", "video", "shot"));
+        assert_eq!((h3.function.as_str(), h3.makes.as_str(), h3.name.as_str()), ("", "video", "shot_1"));
         assert!(has("first_frame") && has("edit") && !has("plate") && !has("video"), "what a new video or an edit asks for, but no file that a word is for");
         assert!(h3.models.iter().any(|slot| slot.slot == "turbo_lora") && h3.models.iter().filter(|slot| slot.slot == "base_model").count() == 1);
         assert!(
