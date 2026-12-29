@@ -36,7 +36,6 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
-  With,
   MessageNow,
   WorkNow,
   WorkSay,
@@ -504,8 +503,6 @@ export class CanvasStore {
   readonly menu = signal<{ name: string; x: number; y: number; number?: number } | null>(null)
   /** What's being asked for of one finished take, before it's rendered. */
   readonly acting = signal<Acting | null>(null)
-  /** What makes each take that was asked for here with another tool than its box's, by its id: asked again if its cancel is undone. */
-  private withs = new Map<string, With>()
   readonly focusedName = signal<string | null>(null)
   readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   readonly servedRevision = signal(0)
@@ -973,7 +970,6 @@ export class CanvasStore {
     this.landings.clear()
     this.unsettled.clear()
     this.notifiedFailedTakes.clear()
-    this.withs.clear()
     this.acting.set(null)
     this.estimating.clear()
     this.estimates.set(new Map())
@@ -3674,7 +3670,6 @@ export class CanvasStore {
     const take = also.take ?? newTakeId()
     if (!targetedTimeline && !also.take) this.aims.set(id, take)
     also = { ...also, take }
-    if (also.with) this.withs.set(take, also.with)
 
     const local = !targetedTimeline && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
@@ -3704,7 +3699,7 @@ export class CanvasStore {
     const askedAt = Date.now()
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: addOptimisticTake(cur.render, take, also.characterLook, askedAt),
+      render: addOptimisticTake(cur.render, take, also.characterLook, askedAt, also.with),
     }))
 
     const aimed = this.aims.get(id) === take
@@ -4860,7 +4855,10 @@ export class CanvasStore {
     const canceledLook = rec.asset?.fields?.character
       ? (takingOf(rec)[0]?.characterLook ?? takeScope(rec).look?.id ?? "default")
       : undefined
-    const canceledWith = takingOf(rec).map((take) => this.withs.get(take.id)).find(Boolean)
+    // Undone, each comes back as it was asked: another tool's by that tool, and the box's own once.
+    const going = takingOf(rec)
+    const apart = going.flatMap((take) => take.with ?? [])
+    const own = !going.length || going.some((take) => !take.with)
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -4900,10 +4898,11 @@ export class CanvasStore {
         this.note(`Canceled ${name}'s render`, undefined, {
           action: {
             label: "Undo",
-            run: () =>
-              asked
-                ? this.askAgain(currentName, asked)
-                : this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : { with: canceledWith }),
+            run: () => {
+              if (asked) return this.askAgain(currentName, asked)
+              if (own) this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : undefined)
+              for (const made of apart) this.run(currentName, { with: made })
+            },
           },
         })
       },
