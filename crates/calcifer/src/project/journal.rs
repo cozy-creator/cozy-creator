@@ -407,7 +407,7 @@ impl ProjectStore {
     pub(crate) fn owner(&self) -> RunOwner { RunOwner { project: self.project.clone(), controller: self.controller.clone() } }
     pub(crate) fn input_root(&self) -> store::Result<PathBuf> {
         self.validate()?;
-        let path=self.project.folder.dir.join(".vault-inputs");
+        let path=self.project.folder.dir.join(crate::runs::files::STAGED);
         std::fs::create_dir_all(&path).map_err(|_| StoreError::Protected("project_input_storage".into()))?;
         platform::durable::set_mode(&path,0o700).map_err(|_| StoreError::Protected("project_input_storage".into()))?;
         Ok(path)

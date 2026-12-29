@@ -9,6 +9,7 @@ mod actions;
 mod apply;
 mod assets;
 mod canvas;
+mod copies;
 mod chat;
 mod chat_asked;
 mod chat_fit;
@@ -986,8 +987,8 @@ pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
     store.project_roots().is_ok_and(|known| known.iter().all(|(its, path)| its != id && another(path)))
 }
 
-/// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps only
-/// where each was, its runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
+/// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps
+/// nothing of them, their runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db. Each of `gone` is a
 /// project's id and the folder that isn't there; one opened somewhere else meanwhile stays. Whether all of them left.
 fn let_go(api: &Api, gone: &[(String, PathBuf)]) -> Result<bool, Error> {

@@ -4690,7 +4690,11 @@ held_by?: string,
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
  * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
-kept?: Array<string>, };
+kept?: Array<string>,
+/**
+ * The joined computers that have runs of it, if it isn't encrypted: deleting the project leaves those there.
+ */
+joined?: Array<string>, };
 
 /**
  * One version (a take, if it holds a video).
