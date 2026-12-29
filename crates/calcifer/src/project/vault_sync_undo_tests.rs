@@ -285,14 +285,14 @@ async fn a_take_beside_the_emptied_row_of_its_box_is_kept() {
         drop(folder);
         let hash = format!("sha256:{}", write_media(&f.a, "png", b"a new picture"));
         let conn = db::open(&at).unwrap();
-        conn.execute_batch("CREATE TABLE was_document AS SELECT * FROM crdt_document; CREATE TABLE was_changes AS SELECT * FROM crdt_changes; CREATE TABLE was_rows AS SELECT * FROM lock_assets; CREATE TABLE was_at AS SELECT * FROM meta WHERE key = 'rows_at';").unwrap();
+        conn.execute_batch("CREATE TABLE was_document AS SELECT * FROM crdt_document; CREATE TABLE was_tail AS SELECT * FROM crdt_tail; CREATE TABLE was_rows AS SELECT * FROM lock_assets; CREATE TABLE was_at AS SELECT * FROM meta WHERE key = 'rows_at';").unwrap();
         edit(&f.a, |lock, _| {
             lock.assets.retain(|key, _| !key.contains(folder::TOMBSTONE));
             let take = folder::Version { id: crate::project::new_key(), number: 1, files: [("image".into(), hash.clone())].into(), imported: true, ..Default::default() };
             lock.asset_mut("one", "image").list(take);
             lock.asset_mut("one", "image").id = id.clone();
         });
-        conn.execute_batch("DELETE FROM crdt_document; INSERT INTO crdt_document SELECT * FROM was_document; DELETE FROM crdt_changes; INSERT INTO crdt_changes SELECT * FROM was_changes; INSERT INTO lock_assets SELECT * FROM was_rows WHERE key LIKE '%#%'; INSERT OR REPLACE INTO meta SELECT * FROM was_at; DROP TABLE was_document; DROP TABLE was_changes; DROP TABLE was_rows; DROP TABLE was_at;").unwrap();
+        conn.execute_batch("DELETE FROM crdt_document; INSERT INTO crdt_document SELECT * FROM was_document; DELETE FROM crdt_tail; INSERT INTO crdt_tail SELECT * FROM was_tail; INSERT INTO lock_assets SELECT * FROM was_rows WHERE key LIKE '%#%'; INSERT OR REPLACE INTO meta SELECT * FROM was_at; DROP TABLE was_document; DROP TABLE was_tail; DROP TABLE was_rows; DROP TABLE was_at;").unwrap();
         let rows: u32 = conn.query_row("SELECT count(*) FROM lock_assets WHERE json_extract(record, '$.id') = ?1", [&id], |row| row.get(0)).unwrap();
         assert_eq!(rows, 2);
         drop(conn);
