@@ -659,19 +659,16 @@ fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
 }
 
 /// Whether each chosen Character has a line and a number of its own, as Cozy needs it to say to H3 who is who: it would send the prompt as
-/// typed otherwise (`ground_six_section_rewrite`).
-fn tells_people_apart(prompt: &PromptBody, chosen: &[&AvailableAsset]) -> bool {
-    let mut people: Vec<(&str, Vec<String>)> = Vec::new();
+/// typed otherwise (`ground_six_section_rewrite`). Read as it is there, with the pictures' labels for their names.
+fn tells_people_apart(prompt: &PromptBody, bundle: &PromptBundle, chosen: &[&AvailableAsset]) -> bool {
+    let labels: HashMap<String, String> = chosen.iter().enumerate().map(|(i, asset)| (asset.id.clone(), format!("<Picture {}>", i + 1))).collect();
+    let mut people: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for asset in chosen.iter().filter(|asset| matches!(asset.role, AssetRole::CharacterBody | AssetRole::CharacterFace)) {
-        let group = asset.group.as_deref().unwrap_or(&asset.id);
-        let at = people.iter().position(|(name, _)| *name == group).unwrap_or_else(|| {
-            people.push((group, vec![format!("<{group}>")]));
-            people.len() - 1
-        });
-        people[at].1.push(format!("<{}>", asset.id));
+        people.entry(asset.group.as_deref().unwrap_or(&asset.id)).or_default().push(labels[&asset.id].clone());
     }
-    let people: Vec<Vec<String>> = people.into_iter().map(|(_, tags)| tags).collect();
-    people.is_empty() || cozy_model_catalog::models::minimax_h3::subjects::numbers(&prompt.to_rendered_string(), &people).is_some()
+    let mut prompt = prompt.clone();
+    expand_semantic_tags(&mut prompt, bundle, chosen, &labels);
+    people.is_empty() || cozy_model_catalog::models::minimax_h3::subjects::numbers(&prompt.to_rendered_string(), &people.into_values().collect::<Vec<_>>()).is_some()
 }
 
 /// Parse and validate Qwen-4's `InvocationPlan` JSON (`{ references, params, prompt }`) against
@@ -822,7 +819,7 @@ fn read_qwen4_plan(
             &bundle.human_prompt,
             &bundle.available_assets,
         )?;
-        if form == PromptForm::H3Sections && !tells_people_apart(&validated_body, &selected_assets) {
+        if form == PromptForm::H3Sections && !tells_people_apart(&validated_body, bundle, &selected_assets) {
             return Err(Unused::from("it isn't clear who is who: `subject_definitions` needs one entry for each person, which begins with their own <Subject N> and names all their pictures and nobody else's"));
         }
     }
@@ -2958,11 +2955,11 @@ N/A";
         let dir = tempfile::tempdir().expect("tempdir");
         let sheet = |id: &str, group: &str, role: &str| json!({"id": id, "group": group, "kind": "image", "role": role, "asset": "sha256:1111"});
         let request = json!({
-            "prompt": "<ilse> gives <dario> a letter.", "target_model": "minimax-h3/generate", "prompt_form": "h3_sections",
-            "available_assets": [sheet("ilse.face", "ilse", "character_face"), sheet("ilse.body", "ilse", "character_body"), sheet("dario.body", "dario", "character_body")],
+            "prompt": "<Aunt Ilse> gives <dario> a letter.", "target_model": "minimax-h3/generate", "prompt_form": "h3_sections",
+            "available_assets": [sheet("Aunt Ilse.face", "Aunt Ilse", "character_face"), sheet("Aunt Ilse.body", "Aunt Ilse", "character_body"), sheet("dario.body", "dario", "character_body")],
         });
-        let (ilse, dario) = ("<Subject 1> is the woman in <ilse.face> and <ilse.body>.", "<Subject 2> is the man in <dario.body>.");
-        let answer = |people: Value| json!({"references": ["ilse.face", "ilse.body", "dario.body"], "params": {}, "prompt": {
+        let (ilse, dario) = ("<Subject 1> is the woman in <Aunt Ilse.face> and <aunt_ilse.body>.", "<Subject 2> is the man in <dario.body>.");
+        let answer = |people: Value| json!({"references": ["Aunt Ilse.face", "Aunt Ilse.body", "dario.body"], "params": {}, "prompt": {
             "subject_definitions": people, "summary": "[reference generation] A letter.", "retention_analysis": ["<Subject 1>: fully_preserved", "<Subject 2>: fully_preserved"],
             "detailed_description": "[Shot 1] <Subject 1> gives <Subject 2> a letter.", "overall_soundscape": "Paper.", "non_diegetic_music": "N/A",
         }}).to_string();
