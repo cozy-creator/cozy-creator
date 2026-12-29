@@ -49,6 +49,11 @@ impl Wanted<'_> {
         let file = ["png", "webp", "jpg"].iter().map(|ext| dir.join(self.kept_as()).with_extension(ext)).find(|file| file.is_file());
         file.map(|file| Ok((folder::hash(&file)?, file))).transpose()
     }
+
+    /// Is there once they were looked for and weren't found. It says that to a person; the next render looks again.
+    fn unfound(&self, dir: &Path) -> PathBuf {
+        dir.join(self.kept_as()).with_extension("unfound")
+    }
 }
 
 fn wanted_for<'a>(at: usize, one: &'a ShotRef, timeline: &'a Timeline, name: &str) -> Result<Option<Wanted<'a>>, Error> {
@@ -71,8 +76,10 @@ fn wanted<'a>(name: &str, timeline: &'a Timeline, shot: &'a Shot) -> Result<Vec<
 
 /// `GET /v1/projects/{id}/assets/{name}/shots/{shot}/refs/{index}/picture`: the picture of one of a
 /// shot's references — its cached cutout when one was cut out of the source shot's film, else the
-/// referenced frame extracted into `clips/<film-64-hex>-...`. Returns 404 without starting any GPU
-/// work when the source shot has no playing film yet.
+/// referenced frame extracted into `clips/<film-64-hex>-...`. Its header `Cozy-Picture` says which:
+/// `cutout`, `frame`, or the whole frame of somebody who's `unsought` (not looked for yet) or
+/// `unfound` (looked for, and H3 gets no picture of them). Returns 404 without starting any GPU work
+/// when the source shot has no playing film yet.
 pub(super) async fn picture(
     State(api): State<Arc<Api>>,
     RoutePath((id, name, shot_id, index)): RoutePath<(String, String, String, usize)>,
@@ -81,15 +88,15 @@ pub(super) async fn picture(
     let project = api.projects.get(&api, &id)?;
     let access = vault::admit_work(&project).await.map_err(Refusal)?;
     let home = api.machines.hubs.home().clone();
-    let (opened, len, mime, digest) = tokio::task::spawn_blocking(move || {
+    let (opened, len, mime, digest, shows) = tokio::task::spawn_blocking(move || {
         let _read = access.here();
-        let (digest, path) = resolve_ref_picture(&project.folder, &home, &name, &shot_id, index)?;
+        let ((digest, path), shows) = resolve_ref_picture(&project.folder, &home, &name, &shot_id, index)?;
         let missing = |e: std::io::Error| {
             Refusal(Error::new(Kind::NotFound, "file_missing", format!("{} is missing: {e}.", path.display())))
         };
         let opened = folder::open_regular(&path).map_err(missing)?;
         let len = opened.metadata().map_err(missing)?.len();
-        Ok::<_, Refusal>((opened, len, media_type(&path), digest))
+        Ok::<_, Refusal>((opened, len, media_type(&path), digest, shows))
     })
     .await
     .map_err(|e| Refusal(Error::internal("ref_picture", e.to_string())))??;
@@ -97,6 +104,7 @@ pub(super) async fn picture(
     let mut response = crate::files::send(opened, len, mime, &format!("\"{hex}\""), &headers, false)
         .map_err(|e| Refusal(Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't read reference picture: {e}."))))?;
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response.headers_mut().insert("cozy-picture", HeaderValue::from_static(shows));
     Ok(response)
 }
 
@@ -106,7 +114,7 @@ fn resolve_ref_picture(
     name: &str,
     shot_id: &str,
     index: usize,
-) -> Result<(String, PathBuf), Refusal> {
+) -> Result<((String, PathBuf), &'static str), Refusal> {
     let (doc, lock) = (Doc::load(folder).map_err(Refusal)?, folder.lock().map_err(Refusal)?);
     let i = doc
         .find(name)
@@ -122,6 +130,7 @@ fn resolve_ref_picture(
     video_timeline::shots_now(&plan, &order, &doc, &lock, &stand, i, &BTreeSet::new(), None).put_in(&mut plan);
     let Some(shot) = plan.shot(shot_id) else { return Err(missing()) };
     let Some(one) = shot.refs.get(index) else { return Err(missing()) };
+    let mut shows = "frame";
     let (target_id, selector) = match one {
         ShotRef::ShotFrame { shot_id: target_id, selector, .. } => {
             if let Ok(Some(wanted)) = wanted_for(index, one, &plan, &doc.assets[i].name) {
@@ -132,8 +141,9 @@ fn resolve_ref_picture(
                 )
                 .map_err(Refusal)?;
                 if let Some(kept) = wanted.kept(&clips_dir).map_err(Refusal)? {
-                    return Ok(kept);
+                    return Ok((kept, "cutout"));
                 }
+                shows = if wanted.unfound(&clips_dir).is_file() { "unfound" } else { "unsought" };
             }
             (target_id.as_str(), *selector)
         }
@@ -158,7 +168,7 @@ fn resolve_ref_picture(
     };
     let file_frame = (film.content_offset_frames + local_frame) as usize;
     match video_timeline::extract_frame_ref(folder, home, &video_path, &film.video_sha256, file_frame) {
-        Ok(kept) => Ok(kept),
+        Ok(kept) => Ok((kept, shows)),
         Err(err) if err.kind == Kind::Validation => Err(missing()),
         Err(err) => Err(Refusal(err)),
     }
@@ -250,6 +260,9 @@ impl Walk {
                     let file = vault::resolve_path(file.ok_or_else(|| lost("it didn't arrive here".into()))?)?;
                     keep(&dir, &one.kept_as(), &file).map_err(|why| lost(why.to_string()))?;
                     cut.extend(one.kept(&dir)?.map(|kept| (one.at, kept)));
+                }
+                for one in whom.iter().filter(|one| !cut.contains_key(&one.at)) {
+                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(one.unfound(&dir), "")).map_err(|why| cannot(name, why.to_string()))?;
                 }
                 drop(taking);
                 Ok::<_, Error>(())

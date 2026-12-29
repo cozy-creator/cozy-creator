@@ -103,6 +103,7 @@ import {
   shotColorIndex,
   shotDisplayLabel,
   shotNameKey,
+  shotRefIndex,
   trimClip,
   updateShotRefSelector,
   type EditSourceClip,
@@ -913,47 +914,20 @@ function TimelineWorkspace({
     }
   }
 
-  const handleUpdateRefSelector = useCallback(
-    (shotId: string, idx: number, selector: FrameSelector) => {
-      const current = store.getById(view.id)
-      if (!current || !store.active) return
-      const currentPersisted = valueIn(current, FIELD)
-      const liveSeconds =
-        [valueIn(current, "duration_s"), valueIn(current, "duration")]
-          .map(Number)
-          .find((n) => n > 0 && Number.isFinite(n)) ?? 15
-      const parsedLive = parseVideoPlan(currentPersisted, take, liveSeconds)
-      if (parsedLive.invalid) return
-      const nextPlan = updateShotRefSelector(parsedLive.plan, shotId, idx, selector)
-      if (canonicalPlanJson(nextPlan) === canonicalPlanJson(currentPersisted ?? null)) return
-      setRefSaveCount((n) => n + 1)
-      void store.setField(current.localName, FIELD, nextPlan).finally(() => {
-        setRefSaveCount((n) => Math.max(0, n - 1))
-      })
-    },
-    [store, view.id, take],
-  )
-
-  const handleSwapRefWithPicture = useCallback(
-    (shotId: string, idx: number, pictureMention: string) => {
-      const current = store.getById(view.id)
-      if (!current || !store.active) return
-      const currentPersisted = valueIn(current, FIELD)
-      const liveSeconds =
-        [valueIn(current, "duration_s"), valueIn(current, "duration")]
-          .map(Number)
-          .find((n) => n > 0 && Number.isFinite(n)) ?? 15
-      const parsedLive = parseVideoPlan(currentPersisted, take, liveSeconds)
-      if (parsedLive.invalid) return
-      const nextPlan = replaceShotRefWithPicture(parsedLive.plan, shotId, idx, pictureMention)
-      if (canonicalPlanJson(nextPlan) === canonicalPlanJson(currentPersisted ?? null)) return
-      setRefSaveCount((n) => n + 1)
-      void store.setField(current.localName, FIELD, nextPlan).finally(() => {
-        setRefSaveCount((n) => Math.max(0, n - 1))
-      })
-    },
-    [store, view.id, take],
-  )
+  /** Changes one reference in the plan as it is now: an upload takes its time, and others may be taken out meanwhile. */
+  const changeRef = (shotId: string, ref: ShotRef, change: (plan: VideoPlanV2, at: number) => VideoPlanV2) => {
+    const current = store.getById(view.id)
+    if (!current || !store.active) return
+    const parsed = parseVideoPlan(valueIn(current, FIELD), take)
+    if (parsed.invalid) return
+    const live = parsed.plan
+    const at = shotRefIndex(live, shotId, ref)
+    if (at < 0) return void say("That reference was changed or taken out meanwhile, so nothing was put in its place.")
+    const next = change(live, at)
+    if (canonicalPlanJson(next) === canonicalPlanJson(live)) return
+    setRefSaveCount((n) => n + 1)
+    void store.setField(current.localName, FIELD, next).finally(() => setRefSaveCount((n) => Math.max(0, n - 1)))
+  }
 
   const handlePinAsRef = (targetShotId: string, frame: ActivePinFrame) => {
     if (frame.shotId && wouldCreateCycle(plan, { fromShot: frame.shotId, toShot: targetShotId })) {
@@ -2395,8 +2369,8 @@ function TimelineWorkspace({
             }}
             onAddRef={(ref) => commitPlan(addShotRef(plan, selectedShot.id, ref))}
             onRemoveRef={(idx) => commitPlan(removeShotRef(plan, selectedShot.id, idx))}
-            onUpdateRefSelector={(idx, selector) => handleUpdateRefSelector(selectedShot.id, idx, selector)}
-            onSwapRefWithPicture={(idx, pictureMention) => handleSwapRefWithPicture(selectedShot.id, idx, pictureMention)}
+            onUpdateRefSelector={(ref, selector) => changeRef(selectedShot.id, ref, (plan, at) => updateShotRefSelector(plan, selectedShot.id, at, selector))}
+            onSwapRefWithPicture={(ref, picture) => changeRef(selectedShot.id, ref, (plan, at) => replaceShotRefWithPicture(plan, selectedShot.id, at, picture))}
             refSaving={refSaveCount > 0}
             onPinKeyframeImage={(imageMention, atS) => handlePinImageKeyframe(selectedShot.id, imageMention, atS)}
             onUpdateKeyframeTime={(idx, atS) => {

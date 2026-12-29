@@ -49,8 +49,8 @@ export interface ReferenceTrayProps {
   readonly store: CanvasStore
   readonly onAddRef: (ref: ShotRef) => void
   readonly onRemoveRef: (index: number) => void
-  readonly onUpdateRefSelector: (index: number, selector: FrameSelector) => void
-  readonly onSwapRefWithPicture: (index: number, pictureMention: string) => void
+  readonly onUpdateRefSelector: (ref: ShotRef, selector: FrameSelector) => void
+  readonly onSwapRefWithPicture: (ref: ShotRef, pictureMention: string) => void
   readonly onJumpToShotFrame: (shotId: string, selector: FrameSelector) => void
 }
 
@@ -64,6 +64,12 @@ interface ResolvedChip {
 }
 
 const POPOVER_WIDTH = 316
+
+/** Whom H3 gets no picture of, though the frame they'd be in is shown. */
+const NOT_CUT: Record<string, { readonly badge: string; readonly why: string }> = {
+  unsought: { badge: "Not cut out yet", why: "This is the whole frame. They're cut out of it when this shot is rendered." },
+  unfound: { badge: "Not found", why: "They weren't found in that shot, so H3 gets no picture of them." },
+}
 
 function resolveRefChip(plan: VideoPlanV2, assetName: string, store: CanvasStore, ref: ShotRef): ResolvedChip {
   if (ref.kind === "shot_frame") {
@@ -134,9 +140,9 @@ function useRefPicture(
   projectId: string | null,
   url: string | undefined,
   paused: boolean,
-): { readonly src?: string; readonly onError: () => void } {
+): { readonly src?: string; readonly shows?: string; readonly onError: () => void } {
   const { client, bridge, privateViewEpoch, signedOut } = useConnection()
-  const [shown, setShown] = useState<{ readonly url: string; readonly src: string } | null>(null)
+  const [shown, setShown] = useState<{ readonly url: string; readonly src: string; readonly shows?: string } | null>(null)
   const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const blobRef = useRef<string | null>(null)
 
@@ -204,7 +210,7 @@ function useRefPicture(
         if (blobRef.current) URL.revokeObjectURL(blobRef.current)
         blobRef.current = nextBlobUrl
         setFailedUrl(null)
-        setShown({ url, src: nextBlobUrl })
+        setShown({ url, src: nextBlobUrl, shows: response.headers.get("cozy-picture") ?? undefined })
       } catch {
         if (!current()) return
         clearBlob()
@@ -221,7 +227,7 @@ function useRefPicture(
   }, [client, bridge, privateViewEpoch, signedOut, projectId, url, paused])
 
   return {
-    src: shown && failedUrl !== url ? shown.src : undefined,
+    ...(shown && failedUrl !== url ? { src: shown.src, shows: shown.shows } : {}),
     onError: () => {
       if (url) setFailedUrl(url)
       setShown(null)
@@ -291,6 +297,7 @@ function ShotFrameChip({
       ? client.shotRefPicture(projectId, store.servedName(assetName), shot.id, index, version)
       : undefined
   const picture = useRefPicture(projectId, pictureUrl, refSaving)
+  const notCut = picture.shows ? NOT_CUT[picture.shows] : undefined
 
   const maxS = targetShot ? maxKeyframeSeconds(targetShot.frames, fps) : 0
   const midS = targetShot ? Math.min(maxS, Math.round((targetShot.frames / 2 / fps) * 10) / 10) : 0
@@ -432,6 +439,7 @@ function ShotFrameChip({
                 <span className="ref-frame-sub">
                   From {targetLabel} · {formatFramePoint(selector)}
                 </span>
+                {notCut && <span className="ref-frame-sub">{notCut.why}</span>}
                 {targetHasClip && (
                   <button
                     type="button"
@@ -608,7 +616,7 @@ function ShotFrameChip({
             <span className="ref-chip-dot" aria-hidden />
           )}
           <span className="ref-chip-name">{chip.label}</span>
-          <span className="ref-chip-badge">{chip.badge}</span>
+          <span className="ref-chip-badge">{notCut?.badge ?? chip.badge}</span>
         </button>
         <button
           type="button"
@@ -741,8 +749,8 @@ export function ReferenceTray({
                   setOpenChipIndex((cur) => (cur === idx ? null : cur))
                   onRemoveRef(idx)
                 }}
-                onUpdateSelector={(selector) => onUpdateRefSelector(idx, selector)}
-                onSwapPicture={(mention) => onSwapRefWithPicture(idx, mention)}
+                onUpdateSelector={(selector) => onUpdateRefSelector(ref, selector)}
+                onSwapPicture={(mention) => onSwapRefWithPicture(ref, mention)}
                 onJumpToShotFrame={onJumpToShotFrame}
               />
             )

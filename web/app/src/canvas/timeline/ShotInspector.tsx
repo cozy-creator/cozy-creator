@@ -60,8 +60,8 @@ export interface ShotInspectorProps {
   readonly onClearContinueFrom?: (shotId: string) => void
   readonly onAddRef: (ref: ShotRef) => void
   readonly onRemoveRef: (index: number) => void
-  readonly onUpdateRefSelector: (index: number, selector: FrameSelector) => void
-  readonly onSwapRefWithPicture: (index: number, pictureMention: string) => void
+  readonly onUpdateRefSelector: (ref: ShotRef, selector: FrameSelector) => void
+  readonly onSwapRefWithPicture: (ref: ShotRef, pictureMention: string) => void
   readonly refSaving?: boolean
   readonly onPinKeyframeImage: (imageMention: string, atS: number) => void
   readonly onUpdateKeyframeTime: (index: number, atS: number) => void

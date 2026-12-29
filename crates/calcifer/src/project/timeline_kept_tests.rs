@@ -862,6 +862,8 @@ fn a_shot_is_made_without_whom_nobody_finds() {
         assert!(sent["prompt"].to_string().contains("Mara walks back") && !sent["prompt"].to_string().contains("<Mara>"), "{sent}");
         film.makes(3).await;
         film.lands(1).await;
+        let picture = reqwest::get(format!("{}/assets/Movie/shots/s2/refs/0/picture", film.at)).await.unwrap();
+        assert_eq!((picture.status(), shows(&picture)), (reqwest::StatusCode::OK, "unfound"), "a frame that H3 never got is told as one");
         assert!(film.warnings().iter().any(|said| said.starts_with("No picture of Mara was found in the shot they were in")), "{:?}", film.warnings());
         film.api.down().await.unwrap();
     });
@@ -1029,6 +1031,9 @@ fn both_shots_are_told_how_many_frames_go_on() {
     });
 }
 
+/// What a reference's picture is, by the route's own word.
+fn shows(answer: &reqwest::Response) -> &str { answer.headers().get("cozy-picture").and_then(|shows| shows.to_str().ok()).unwrap_or_default() }
+
 /// A shot reference's picture route serves the cached cutout once cut out, else the referenced frame from the source shot's playing film (cached
 /// under `clips/<film-64-hex>-...`), and returns 404 without starting any GPU work when no film exists yet.
 #[test]
@@ -1065,6 +1070,7 @@ fn a_shot_references_picture_shows_its_cutout_or_frame_and_follows_its_second() 
         assert_eq!(res0.status(), reqwest::StatusCode::OK);
         assert_eq!(res0.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
         assert_eq!(res0.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(shows(&res0), "unsought", "the whole frame, as nobody has been cut out yet");
         let etag0 = res0.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).unwrap().to_owned();
         let frame_1s = res0.bytes().await.unwrap();
         assert!(frame_1s.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG bytes");
@@ -1076,6 +1082,7 @@ fn a_shot_references_picture_shows_its_cutout_or_frame_and_follows_its_second() 
         // Plain frame ref (refs[1], `last`) serves a different frame from the same film.
         let res1 = http.get(pic_url("s2", 1)).send().await.unwrap();
         assert_eq!(res1.status(), reqwest::StatusCode::OK);
+        assert_eq!(shows(&res1), "frame");
         let frame_last = res1.bytes().await.unwrap();
         assert!(frame_last.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_ne!(frame_1s, frame_last, "1.0s and last frame should differ");
@@ -1089,6 +1096,7 @@ fn a_shot_references_picture_shows_its_cutout_or_frame_and_follows_its_second() 
         let res_cutout = http.get(pic_url("S2", 0)).send().await.unwrap();
         assert_eq!(res_cutout.status(), reqwest::StatusCode::OK);
         assert_eq!(res_cutout.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-store"));
+        assert_eq!(shows(&res_cutout), "cutout");
         assert_eq!(res_cutout.bytes().await.unwrap().as_ref(), cutout_bytes.as_slice());
 
         // Picking another second (3.0s) immediately serves that second's frame under `clips/<film-64-hex>-...`.
@@ -1189,6 +1197,7 @@ fn a_shot_references_picture_stays_in_an_encrypted_project_and_stops_when_locked
         api.down().await.unwrap();
     });
 }
+
 /// An old box that's only a file, with one shot on its timeline: Render makes nothing of it, as before, and its buttons say why until it's changed.
 #[test]
 fn an_old_shot_without_a_model_says_what_helps() {

@@ -78,8 +78,10 @@ const {
   removeEditSource,
   removeKeyframe,
   removeShot,
+  removeShotRef,
   replaceShotRefWithPicture,
   shotDisplayLabel,
+  shotRefIndex,
   shotRefPictureVersion,
   shotsNeedingRender,
   sourceFrames,
@@ -1375,6 +1377,18 @@ describe("cl-1848: Shot reference cutout thumbnail URL, timestamp swap & custom 
     // Picking a picture already present in refs deduplicates cleanly
     const deduped = replaceShotRefWithPicture(swappedPlain, "s2", 1, "<MaraPortrait>")
     assert.deepEqual(deduped.shots[1].refs, [{ kind: "mention", mention: "<MaraPortrait>" }])
+  })
+
+  it("finds a reference by itself, not by the place it had as an upload for it began", () => {
+    const from = (shot_id, at_s) => ({ kind: "shot_frame", shot_id, selector: { by: "seconds", at_s } })
+    const [a, b, c] = [from("s1", 1), from("s1", 2), from("s1", 3)]
+    const plan = (refs) => ({ shots: [{ id: "s1", frames: 120, prompt: "" }, { id: "s2", frames: 120, prompt: "", refs }] })
+    assert.equal(shotRefIndex(plan([a, b, c]), "s2", b), 1)
+    const left = removeShotRef(plan([a, b, c]), "s2", 0)
+    const at = shotRefIndex(left, "s2", b)
+    assert.deepEqual(replaceShotRefWithPicture(left, "s2", at, "<Own>").shots[1].refs, [{ kind: "mention", mention: "<Own>" }, c])
+    assert.equal(shotRefIndex(plan([a, c]), "s2", b), -1, "taken out")
+    assert.equal(shotRefIndex(plan([a, from("s1", 4), c]), "s2", b), -1, "of another second by now")
   })
 
   it("builds opaque versioned shotRefPicture URLs that bust cache on film/selector/cutout changes without leaking private text", () => {

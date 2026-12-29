@@ -1006,6 +1006,12 @@ function normalizeSelectorForShot(selector: FrameSelector, maxFrames: number, fp
   return { by: "seconds", at_s: Math.min(maxS, rounded) }
 }
 
+/** Where `ref` stands among `shotId`'s references now; -1 once it was changed or taken out. A place noted earlier may be another one's by now. */
+export function shotRefIndex(plan: VideoPlanV2, shotId: string, ref: ShotRef): number {
+  const same = canonicalPlanJson(ref)
+  return (shotById(plan, shotId)?.refs ?? []).findIndex((other) => canonicalPlanJson(other) === same)
+}
+
 /** Update the frame/timestamp selector on `shot.refs[index]` (either `ShotFrame` or inline `<shot:t>` `Mention`), preserving `label`/`subject`/`place`. */
 export function updateShotRefSelector(
   plan: VideoPlanV2,
