@@ -1189,6 +1189,46 @@ fn a_render_for_several_machines_waits_for_no_rewrite_made_ahead() {
     });
 }
 
+/// A render that may go to one machine only takes the next turn there: another that may go elsewhere too isn't sent there beside it (cl-1855).
+#[test]
+fn a_render_for_one_machine_takes_its_turn_there() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        for (name, n) in [("rental", 1), ("other", 2)] { super::files_room_tests::rental(&api, name, n, Some(1 << 40)); }
+        for name in ["Either", "Only"] {
+            let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": format!("A lit street, {name}.")}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        let does = |name: &str, jobs: &[Priority]| {
+            let mut frame = api.machines.live_frame(name).unwrap();
+            let now = super::now_ms() as i64;
+            frame.queue = Some(jobs.iter().enumerate().map(|(i, priority)| v1::Queued {
+                run: format!("{name}-{i}"), function: "_/minimax-h3/generate".into(), widths: vec![1], running: i == 0, width: u32::from(i == 0),
+                started_at_unix_ms: if i == 0 { now } else { 0 }, gpu_at_unix_ms: if i == 0 { now } else { 0 }, priority: *priority, ..Default::default()
+            }).collect());
+            api.machines.stream_test_frame(name, frame);
+        };
+        does("other", &[Priority::Normal; 4]);
+        does("rental", &[Priority::Normal]);
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter()
+            .filter(|row| row.target.contains("minimax-h3/generate")).map(|row| row.machine.unwrap_or_default()).collect::<Vec<_>>();
+        let renders = async |name: &str, on: Value| {
+            super::render(&api, &project.id, serde_json::from_value(json!({"names": [name], "on": on, "no_enhance": true, "downloads": true})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        renders("Either", json!(["rental", "other"])).await;
+        let plan = || project.walker.lock().unwrap().placed.values().map(|placed| placed.soonest.machine.to_string()).collect::<Vec<_>>();
+        assert_eq!((sent(), plan()), (vec![], vec!["rental".to_owned()]), "it waits, for the rental as things are");
+        // Nobody is told of it: the next render's pass sees it with both renders there.
+        does("rental", &[Priority::Batch; 2]);
+        renders("Only", json!(["rental"])).await;
+        assert_eq!(sent(), ["rental"], "both went there");
+        api.down().await.unwrap();
+    });
+}
+
 /// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
 #[test]
 fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {
