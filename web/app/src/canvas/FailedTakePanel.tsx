@@ -8,6 +8,8 @@ import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { whyFailed } from "./shown"
 import { took } from "./text"
+import { videoButton } from "./timeline/renderButtons"
+import { parseVideoPlan } from "./timeline/videoPlan"
 
 export type FailedVersionPrefix = VersionPrefix & { failure: ErrorBody }
 
@@ -73,6 +75,10 @@ function FailureCard({
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const formatted = formatRenderFailure(name, failure)
+  // On a timeline that's made shot by shot, its own button: how many shots it makes, and those alone.
+  const plan = parseVideoPlan(asset.fields?.video_timeline)
+  const whole = asset.will_make && !plan.invalid ? videoButton(plan.plan, asset.will_make) : undefined
+  const again = { videoMakes: whole?.makes }
   const meta = bodyDiagnostics(failure.metadata)
   const runLabel = version?.run != null ? store.runName(version.run) : meta.run !== undefined ? String(meta.run) : undefined
   const showCause = Boolean(failure.cause && failure.cause !== failure.code)
@@ -107,12 +113,12 @@ function FailureCard({
 
       <div className="failed-take-actions">
         {Boolean(asset.tool || asset.fields?.character) && formatted.retryable && (
-          <button type="button" className="tb primary" onClick={() => store.retry(name)}>
-            Retry
+          <button type="button" className="tb primary" disabled={Boolean(whole?.refused)} title={whole?.title} onClick={() => store.retry(name, again)}>
+            {whole?.label ?? "Retry"}
           </button>
         )}
         {failure.code === UNWRITTEN && (
-          <button type="button" className="tb" onClick={() => store.retry(name, { asWritten: true })}>
+          <button type="button" className="tb" disabled={Boolean(whole?.refused)} title={whole?.title} onClick={() => store.retry(name, { ...again, asWritten: true })}>
             {AS_WRITTEN}
           </button>
         )}

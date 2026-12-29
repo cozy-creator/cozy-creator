@@ -28,7 +28,7 @@ pub use self::host_budget::{
     SharedWeightSlabEntry,
 };
 pub use self::types::{
-    CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobSpec,
-    PairwiseTopology, PausedJob, Priority, Tick,
+    CommKey, CommState, Command, Event, ExternalGpuLease, GpuDeviceInfo, GpuState,
+    GpuStatusOverlay, JobSpec, PairwiseTopology, PausedJob, Priority, Tick,
 };
 pub use executor_api::{AttemptId, JobId, PhysicalGpuId, ScopeId, StagePhase};

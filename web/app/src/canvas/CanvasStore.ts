@@ -1,3 +1,4 @@
+import { onTimeline } from "./timeline/opens"
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
@@ -25,6 +26,7 @@ import type {
   MainFile,
   ModelDetail,
   NoMachine,
+  Asks,
   NoRoom,
   Returned,
   Run,
@@ -876,7 +878,10 @@ export class CanvasStore {
         this.patchUiById(id, {
           here: undefined,
           hereWords: undefined,
-          timelineOpen: undefined,
+          focusTab: undefined,
+          newTimeline: undefined,
+          tabBadge: undefined,
+          focusedShotId: undefined,
           characterLook: undefined,
           characterDraft: undefined,
           characterPreview: undefined,
@@ -1675,7 +1680,7 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({
         ...cur,
         render: clearWatchOverlay(cur.render),
-        ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+        ui: { ...cur.ui, hereWords: true },
       }))
       return created.draft
     }
@@ -1711,7 +1716,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+      ui: { ...cur.ui, hereWords: true },
     }))
     return created.draft
   }
@@ -1729,7 +1734,6 @@ export class CanvasStore {
     if (!target) return
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     if (onDraft && curState.activeDraftId === draftId) {
-      if (rec.ui.timelineOpen) this.patchUiById(id, { timelineOpen: undefined })
       this.focusing = key
       return
     }
@@ -1747,7 +1751,7 @@ export class CanvasStore {
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: clearWatchOverlay(cur.render),
-      ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+      ui: { ...cur.ui, hereWords: true },
     }))
   }
 
@@ -1777,7 +1781,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: true, timelineOpen: undefined },
+            ui: { ...cur.ui, hereWords: true },
           }))
         } else {
           this.notify(key)
@@ -1797,7 +1801,7 @@ export class CanvasStore {
           this.updateRecord(id, (cur) => ({
             ...cur,
             render: clearWatchOverlay(cur.render),
-            ui: { ...cur.ui, hereWords: undefined, timelineOpen: undefined, viewed: undefined },
+            ui: { ...cur.ui, hereWords: undefined, viewed: undefined },
           }))
         } else {
           this.notify(key)
@@ -1822,7 +1826,6 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
-        timelineOpen: undefined,
       },
     }))
   }
@@ -2271,6 +2274,7 @@ export class CanvasStore {
     const rewriting = new Set((state.queue ?? []).filter((item) => item.rewriting).map((item) => item.name))
     const fetching = new Map((state.queue ?? []).flatMap((item) => (item.fetching ? [[item.name, item.fetching] as const] : [])))
     const noMachine = new Map((state.queue ?? []).flatMap((item) => (item.no_machine ? [[item.name, item.no_machine] as const] : [])))
+    const asks = new Map((state.queue ?? []).flatMap((item) => (item.asks ? [[item.name, item.asks] as const] : [])))
     const warnings = warningsOf(state).byElement
     const standing = new Map(state.assets.map((asset) => [asset.name, asset.failure ? ("failed" as const) : asset.standing]))
     const entityLinked = new Map(entities.map((entity) => [entity.name, worst(linksOf(entity).map((n) => standing.get(n)))]))
@@ -2283,6 +2287,7 @@ export class CanvasStore {
       queued,
       noRoom,
       noMachine,
+      asks,
       rewriting,
       fetching,
       warnings,
@@ -2371,7 +2376,7 @@ export class CanvasStore {
     }
 
     // Spawn genuinely fresh server assets & entities.
-    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noMachine?: NoMachine; rewriting?: boolean; fetching?: string; warnings?: string[] }> = [
+    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noMachine?: NoMachine; asks?: Asks; rewriting?: boolean; fetching?: string; warnings?: string[] }> = [
       // One whose file has just come from here is a box of this page's, whatever Calcifer called it: the answer says which.
       ...result.freshAssets.filter((asset) => !this.arriving.has(hexOf(asset.sha256 ?? ""))).map((asset) => ({
         name: asset.name,
@@ -2379,6 +2384,7 @@ export class CanvasStore {
         queued: snapshot.queued.has(asset.name),
         noRoom: snapshot.noRoom.get(asset.name),
         noMachine: snapshot.noMachine.get(asset.name),
+        asks: snapshot.asks.get(asset.name),
         rewriting: snapshot.rewriting.has(asset.name),
         fetching: snapshot.fetching.get(asset.name),
         warnings: snapshot.warnings.get(asset.name),
@@ -2568,20 +2574,53 @@ export class CanvasStore {
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoMachine = snapshot.noMachine.get(asset.name)
+    const nextAsks = snapshot.asks.get(asset.name)
     const nextRewriting = snapshot.rewriting.has(asset.name)
     const nextFetching = snapshot.fetching.get(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
+    let nextTabBadge = cur.ui.tabBadge
+    if (cur.ui.here && cur.ui.focusTab) {
+      const currentTab = cur.ui.focusTab ?? "video"
+      let videoBadge = nextTabBadge?.video
+      let chatBadge = nextTabBadge?.chat
+      if (currentTab === "chat") {
+        if (asset.standing === "making" || nextQueued) {
+          videoBadge = "working"
+        } else if (
+          assetChanged &&
+          (JSON.stringify(prevAsset?.fields?.video_timeline) !== JSON.stringify(asset.fields?.video_timeline) ||
+            prevLatest?.number !== latest?.number)
+        ) {
+          videoBadge = "updated"
+        } else if (videoBadge === "working") {
+          videoBadge = undefined
+        }
+      } else {
+        if (asset.work?.some((w) => Boolean(w.asks))) {
+          chatBadge = "asks"
+        } else if (asset.work?.length) {
+          chatBadge = "working"
+        } else if (chatBadge === "working") {
+          chatBadge = undefined
+        }
+      }
+      if (videoBadge !== nextTabBadge?.video || chatBadge !== nextTabBadge?.chat) {
+        nextTabBadge = videoBadge || chatBadge ? { ...(videoBadge ? { video: videoBadge } : {}), ...(chatBadge ? { chat: chatBadge } : {}) } : undefined
+      }
+    }
     const uiChanged =
       Boolean(cur.ui.queued) !== nextQueued ||
       cur.ui.noRoom !== nextNoRoom ||
       cur.ui.noMachine !== nextNoMachine ||
+      cur.ui.asks !== nextAsks ||
       Boolean(cur.ui.rewriting) !== nextRewriting ||
       cur.ui.fetching !== nextFetching ||
       warningsChanged ||
       cur.ui.viewed !== nextViewed ||
       cur.ui.hereWords !== nextHereWords ||
-      cur.ui.slid !== nextSlid
+      cur.ui.slid !== nextSlid ||
+      cur.ui.tabBadge !== nextTabBadge
     const nextRun = renderRes.updateRun ? renderRes.nextRun : cur.run
     const recordChanged =
       uiChanged ||
@@ -2597,12 +2636,14 @@ export class CanvasStore {
             queued: nextQueued,
             noRoom: nextNoRoom,
             noMachine: nextNoMachine,
+            asks: nextAsks,
             rewriting: nextRewriting,
             fetching: nextFetching,
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
             viewed: nextViewed,
             hereWords: nextHereWords,
             slid: nextSlid,
+            tabBadge: nextTabBadge,
           }
         : cur.ui
 
@@ -2678,6 +2719,7 @@ export class CanvasStore {
       queued?: boolean
       noRoom?: NoRoom
       noMachine?: NoMachine
+      asks?: Asks
       rewriting?: boolean
       fetching?: string
       warnings?: string[]
@@ -2785,6 +2827,7 @@ export class CanvasStore {
         queued?: boolean
         noRoom?: NoRoom
         noMachine?: NoMachine
+        asks?: Asks
         rewriting?: boolean
         fetching?: string
         warnings?: string[]
@@ -2836,6 +2879,7 @@ export class CanvasStore {
           queued: item.queued,
           noRoom: item.noRoom,
           noMachine: item.noMachine,
+          asks: item.asks,
           rewriting: item.rewriting,
           fetching: item.fetching,
           warnings: item.warnings,
@@ -3255,6 +3299,52 @@ export class CanvasStore {
     return held
   }
 
+  /** Switch Focus tab between `Video` and `Chat`, clearing the newly active tab's badge (`cl-1847`). */
+  setFocusTab(name: string, tab: "video" | "chat", shotId?: string) {
+    const rec = this.get(name)
+    if (!rec) return
+    const curBadge = rec.ui.tabBadge
+    const nextVideo = tab === "video" ? undefined : curBadge?.video
+    const nextChat = tab === "chat" ? undefined : curBadge?.chat
+    const nextBadge = nextVideo || nextChat ? { ...(nextVideo ? { video: nextVideo } : {}), ...(nextChat ? { chat: nextChat } : {}) } : undefined
+    this.patchUiById(rec.id, {
+      focusTab: tab,
+      tabBadge: nextBadge,
+      ...(shotId !== undefined ? { focusedShotId: shotId } : {}),
+    })
+  }
+
+  /** Set or clear live inactive-tab status pills on a video node. */
+  setTabBadge(name: string, patch: Partial<NonNullable<NodeUiState["tabBadge"]>>) {
+    const rec = this.get(name)
+    if (!rec) return
+    const merged = { ...rec.ui.tabBadge, ...patch }
+    const cleaned =
+      merged.video || merged.chat
+        ? { ...(merged.video ? { video: merged.video } : {}), ...(merged.chat ? { chat: merged.chat } : {}) }
+        : undefined
+    this.patchUiById(rec.id, { tabBadge: cleaned })
+  }
+
+  /** Persist composer draft and tracked pasted ranges across empty-timeline quick-prompt bar and the `Chat` tab. */
+  setDirectorDraft(name: string, text: string, pasted?: Pasted) {
+    const rec = this.get(name)
+    const was = rec?.ui.directorDraft ?? ""
+    const prevPasted = rec?.ui.directorDraftPasted ?? []
+    const nextPasted = !text
+      ? undefined
+      : pasted !== undefined
+        ? pasted.length
+          ? pasted
+          : undefined
+        : prevPasted.length
+          ? (() => {
+              const updated = pastedAfter(prevPasted, was, text)
+              return updated.length ? updated : undefined
+            })()
+          : undefined
+    this.patchUi(name, { directorDraft: text || undefined, directorDraftPasted: nextPasted })
+  }
   videoTakes(besides: string): Array<{ name: string; number: number }> {
     const out: Array<{ name: string; number: number }> = []
     for (const rec of this.activeRecords()) {
@@ -3282,7 +3372,6 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: words || undefined,
-        timelineOpen: undefined,
         viewed: undefined,
         ...(asset.fields?.character ? { characterDraft: false } : {}),
       },
@@ -3531,17 +3620,18 @@ export class CanvasStore {
     if (!rec || !asset) return
     const key = rec.localName
     const id = rec.id
-    // A timeline render owns the selected interval, independently of a draft prompt or pickup.
-    if (!also.videoSpan && !also.take) this.sayLeftOut(key, asset)
-    const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
+    // A timeline render owns the selected shot/interval, independently of a draft prompt or pickup.
+    const targetedTimeline = Boolean(also.videoShot || also.videoSpan)
+    if (!targetedTimeline && !also.take) this.sayLeftOut(key, asset)
+    const wasEditingDraft = !targetedTimeline && Boolean(rec.ui.hereWords) && !watched(rec)
     if (wasEditingDraft) this.syncActiveDraftFromLive(id)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
 
     const take = also.take ?? newTakeId()
-    if (!also.videoSpan && !also.take) this.aims.set(id, take)
+    if (!targetedTimeline && !also.take) this.aims.set(id, take)
     also = { ...also, take }
 
-    const local = !also.videoSpan && madeHere(asset.tool)
+    const local = !targetedTimeline && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
     const saved = this.ready(key)
     if (!on.length) {
@@ -3612,7 +3702,9 @@ export class CanvasStore {
             pickup: asks.pickup,
             takes: [take],
             character_look: also.characterLook,
+            video_shot: also.videoShot,
             video_span: also.videoSpan,
+            video_makes: also.videoMakes,
             gpus: also.gpus,
             ...(also.asWritten ? { no_enhance: true } : {}),
             ...(also.agreed ? { agreed: also.agreed } : {}),
@@ -3642,7 +3734,7 @@ export class CanvasStore {
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.ready(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
@@ -3685,15 +3777,16 @@ export class CanvasStore {
       const rec = this.getById(id)
       if (rec) this.retry(rec.localName)
     }
+    const timeline = Boolean(this.getById(id)?.asset?.will_make)
     const action =
       versionNumber !== undefined
         ? { label: `View v${versionNumber}`, run: jump }
-        : formatted.retryable
+        : formatted.retryable && !timeline
           ? { label: "Retry", run: retryTarget }
           : { label: "View", run: jump }
     this.note(formatted.headline, undefined, {
       action,
-      other: failure.code === UNWRITTEN && versionNumber === undefined ? { label: AS_WRITTEN, run: () => this.retryAsWritten(id) } : undefined,
+      other: failure.code === UNWRITTEN && versionNumber === undefined && !timeline ? { label: AS_WRITTEN, run: () => this.retryAsWritten(id) } : undefined,
       remedy: formatted.remedy,
       technical: formatted.technical,
       copy: formatted.copy,
@@ -3706,9 +3799,11 @@ export class CanvasStore {
     if (rec) this.retry(rec.localName, { asWritten: true })
   }
 
-  retry(name: string, how: Pick<Also, "asWritten"> = {}) {
+  retry(name: string, how: Pick<Also, "asWritten" | "videoMakes"> = {}) {
     const rec = this.get(name)
     if (!rec?.asset) return
+    // Nothing says whether its timeline failed, one shot of it, or the box's own render: what's made next is the timeline's button to say.
+    if (rec.asset.will_make && !how.videoMakes) return this.ports.openHere(rec.localName)
     if (this.chatOf(name)) {
       const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
       return failed ? this.askAgain(name, failed) : undefined
@@ -3988,7 +4083,7 @@ export class CanvasStore {
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
-      ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
+      ...(backToDraft && !onTimeline(rec) ? { hereWords: true } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
       this.ensureDraftForId(rec.id, true)
@@ -4582,6 +4677,18 @@ export class CanvasStore {
       changes: [],
       atOnce: true,
       send: (served, write) => this.client.asWritten(this.projectId!, served, write.once),
+      refused: (error) => this.note(`Couldn't render ${name}`, error),
+    })
+  }
+
+  /** Box `name`'s waiting render may download to this computer; with `budget`, Cozy's models may take that many bytes of it from now on. */
+  agreeToDownloads(name: string, budget?: number) {
+    const rec = this.get(name)
+    if (!rec) return
+    this.act(rec.id, {
+      changes: [],
+      atOnce: true,
+      send: (served, write) => this.client.agreeToDownloads(this.projectId!, served, budget, write.once),
       refused: (error) => this.note(`Couldn't render ${name}`, error),
     })
   }

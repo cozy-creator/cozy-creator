@@ -192,7 +192,9 @@ export class PageHealthGuard {
     })
     page.on("console", (msg) => {
       if (msg.type() === "error") {
-        const text = msg.text()
+        // What Chromium says of a refused request doesn't name it.
+        const { url } = msg.location()
+        const text = msg.text().startsWith("Failed to load resource") ? `${msg.text()} ${url}` : msg.text()
         if (![...this.expected].some((expected) => text.includes(expected))) {
           this.consoleErrors.push(text)
           if (

@@ -1394,6 +1394,7 @@ pub(crate) async fn route_with_api(
     hub: &str,
     input: RouteInput,
     refresh_catalog: bool,
+    downloads: ::api::machine::Allowed,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<AutoRoutePlan, Error> {
     route_with_api_options(
@@ -1407,6 +1408,7 @@ pub(crate) async fn route_with_api(
         input,
         refresh_catalog,
         ::api::machine::Priority::Normal,
+        downloads,
         cancel,
     )
     .await
@@ -1443,7 +1445,7 @@ pub(crate) async fn scoped_candidates_with_api(
 ) -> Result<Vec<CatalogTool>, Error> {
     let resolved_hub = crate::runs::hub(api, hub);
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
-    let entries = api.model_tags.entries_for_hub(&resolved_hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&resolved_hub);
     let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(node_kind));
     Ok(filter_candidate_tools(&catalog, node_kind, original_prompt, mentions))
 }
@@ -1471,13 +1473,17 @@ pub(crate) async fn prepare_route_with_api(
     let resolved_hub = crate::runs::hub(api, hub);
     let _ = (capability, style, max_vram_gb);
 
-    // At most one Hub call (when stale) — zero prompt text sent to TensorHub (`th-447`).
+    // It chooses by what the Hub last said, and waits for it only as the person wants it read again (cr-798). Zero prompt text is sent to it
+    // (`th-447`).
     if let Ok(origin) = Origin::parse(&resolved_hub) {
-        let _ = crate::hub::models::sync_expert_catalog(api, &origin, refresh_catalog).await;
+        match refresh_catalog {
+            true => drop(crate::hub::models::sync_expert_catalog(api, &origin, true).await),
+            false => crate::hub::models::catch_up(api, &origin).await,
+        }
     }
 
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
-    let entries = api.model_tags.entries_for_hub(&resolved_hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&resolved_hub);
     let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
 
     let candidates = filter_candidate_tools(
@@ -1530,6 +1536,7 @@ pub(crate) async fn route_with_api_options(
     input: RouteInput,
     refresh_catalog: bool,
     priority: ::api::machine::Priority,
+    downloads: ::api::machine::Allowed,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<(AutoRoutePlan, vlm::ChatExecution), Error> {
     let prepared = prepare_route_with_api(
@@ -1558,6 +1565,7 @@ pub(crate) async fn route_with_api_options(
         stop: Vec::new(),
         priority,
         allow_rent: true,
+        downloads,
         cancel,
     };
     let (raw_output, execution) = vlm::complete_chat_with_execution(backend, chat_req).await?;
@@ -1581,6 +1589,7 @@ mod tests {
     fn sample_entries() -> Vec<CatalogModelEntry> {
         vec![
             CatalogModelEntry {
+                whole: true,
                 model: "studio/anime-klein".into(),
                 role: Some("model".into()),
                 family: Some("flux-3-klein".into()),
@@ -1605,6 +1614,7 @@ mod tests {
                 }),
             },
             CatalogModelEntry {
+                whole: true,
                 model: "studio/cinematic-video-ckpt".into(),
                 role: Some("model".into()),
                 family: Some("minimax-h3".into()),
@@ -1619,6 +1629,7 @@ mod tests {
                 }),
             },
             CatalogModelEntry {
+                whole: true,
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
                 family: Some("flux-3-klein".into()),
@@ -1632,6 +1643,7 @@ mod tests {
                 }),
             },
             CatalogModelEntry {
+                whole: true,
                 model: "studio/qwen-neon-lora".into(),
                 role: Some("lora".into()),
                 family: Some("qwen-image-2".into()),

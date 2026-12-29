@@ -547,11 +547,14 @@ impl IsolatedHome {
         let dir = tempfile::Builder::new()
             .prefix("_journey_home_")
             .tempdir()?;
-        if let Some(cfg) = config_toml {
-            let cozy_dir = dir.path().join(".cozy");
-            std::fs::create_dir_all(&cozy_dir)?;
-            std::fs::write(cozy_dir.join("config.toml"), cfg)?;
-        }
+        // Nobody is there to say how much of this computer models may take.
+        const BUDGET: &str = "[machine]\nmodels_budget = \"500GB\"\n";
+        let config = match config_toml.unwrap_or_default() {
+            config if config.contains("[machine]\n") => config.replacen("[machine]\n", BUDGET, 1),
+            config => format!("{config}{BUDGET}"),
+        };
+        std::fs::create_dir_all(dir.path().join(".cozy"))?;
+        std::fs::write(dir.path().join(".cozy/config.toml"), config)?;
         prepare(dir.path())?;
         let port = free_loopback_port()?;
         let env = CozyEnv {

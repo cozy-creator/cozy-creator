@@ -1997,6 +1997,38 @@ mod tests {
         assert!(cache.get(&key(1)).is_some());
     }
 
+    /// The RAM is full of weights with a LoRA worked in: a step whose values have to wait there gets what it needs from those that
+    /// nobody reads, and no more of them go than that takes (cr-732).
+    #[test]
+    fn a_step_gets_ram_from_merged_weights_that_nobody_reads() {
+        struct Merged(BakedWeightCache);
+        impl crate::exec::cuda_backend::WeightByteSource for Merged {
+            fn load_weight_bytes(&self, _: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+                Err(ExecError::Backend { context: "test".into(), detail: key.into() })
+            }
+            fn give_ram(&self, bytes: u64) -> u64 {
+                self.0.give_ram(bytes)
+            }
+        }
+        const RAM: usize = 64;
+        let merged = Merged(BakedWeightCache::new(RAM));
+        let read = Arc::new(vec![0; 16]);
+        for n in 0..4 {
+            let bytes = if n == 0 { Arc::clone(&read) } else { Arc::new(vec![0; 16]) };
+            merged.0.insert(BakedWeightKey::new(n, 1, "model", "proj", 0, [0; 32], WeightEncoding::Int8, 0), bytes);
+        }
+        let held = || merged.0.stats().current_bytes;
+        let step = |bytes: usize| {
+            let budget = varena::PinnedHostBudget::with_limit(RAM);
+            let short = || (bytes + held()).saturating_sub(RAM) as u64;
+            crate::exec::cuda_backend::ram_for_a_step(&budget, bytes, Some(&merged), short, || (bytes + held() <= RAM).then_some(())).is_some()
+        };
+        assert_eq!(held(), RAM);
+        assert!(step(24) && held() == 32);
+        assert!(step(32) && held() == 32, "there was room already");
+        assert!(!step(56) && held() == 16, "the one that is read stays");
+    }
+
     #[test]
     fn nvfp4_scales_lie_in_cublaslts_order() {
         use crate::exec::graph::{nvfp4_scale_bytes, nvfp4_scales_in_order};

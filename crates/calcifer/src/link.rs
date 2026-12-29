@@ -167,6 +167,10 @@ impl Link {
         self.machine.close_private().await.map_err(LinkError::from)
     }
 
+    pub(crate) async fn clear_private(&self, since_ms: i64, gone: Vec<String>) -> Result<bool, LinkError> {
+        self.machine.clear_private(since_ms, gone).await.map_err(LinkError::from)
+    }
+
     /// Gives the output `digest` a second name, `dest`, where its machine can (`ComputeMachine::link_output`).
     pub(crate) async fn link_output(&self, target: &OutputAt, digest: &str, dest: &std::path::Path) -> bool {
         self.machine.link_output(target, digest, dest).await.unwrap_or(false)

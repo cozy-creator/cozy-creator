@@ -1532,6 +1532,8 @@ pub enum OpTag {
     Slice,
     SliceAt,
     WriteSlice,
+    ToRam,
+    FromRam,
     Concat,
     Pad,
     UpsampleNearest2x,
@@ -1604,6 +1606,8 @@ impl OpTag {
         Self::Slice,
         Self::SliceAt,
         Self::WriteSlice,
+        Self::ToRam,
+        Self::FromRam,
         Self::Concat,
         Self::Pad,
         Self::UpsampleNearest2x,
@@ -1676,6 +1680,8 @@ impl OpTag {
             Self::Slice => "slice",
             Self::SliceAt => "slice_at",
             Self::WriteSlice => "write_slice",
+            Self::ToRam => "to_ram",
+            Self::FromRam => "from_ram",
             Self::Concat => "concat",
             Self::Pad => "pad",
             Self::UpsampleNearest2x => "upsample_nearest_2x",
@@ -1947,6 +1953,16 @@ pub enum OpKind {
     /// Contiguous slice along `axis` starting at a runtime-bound `i64` scalar `inputs[1]` (`A5`).
     SliceAt {
         axis: usize,
+        len: usize,
+    },
+    /// Copies a value of the step to page-locked RAM. Its output is that copy: it lies there and nowhere else, neither on the
+    /// card nor in a file, and only [`Self::FromRam`] reads it.
+    ToRam,
+    /// The rows `start..start + len` along `axis` of what [`Self::ToRam`] left in RAM. In front of the axis all lengths are 1, so
+    /// they're one piece.
+    FromRam {
+        axis: usize,
+        start: usize,
         len: usize,
     },
     /// Update a sub-region of `inputs[0]` (`base`) with `inputs[1]` (`update`) at `(axis, start)`
@@ -2311,6 +2327,8 @@ impl OpKind {
             Self::Slice { .. } => OpTag::Slice,
             Self::SliceAt { .. } => OpTag::SliceAt,
             Self::WriteSlice { .. } => OpTag::WriteSlice,
+            Self::ToRam => OpTag::ToRam,
+            Self::FromRam { .. } => OpTag::FromRam,
             Self::Concat { .. } => OpTag::Concat,
             Self::Pad { .. } => OpTag::Pad,
             Self::UpsampleNearest2x => OpTag::UpsampleNearest2x,
@@ -2408,6 +2426,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2593,6 +2613,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -2682,6 +2704,8 @@ impl OpKind {
             | Self::Slice { .. }
             | Self::SliceAt { .. }
             | Self::WriteSlice { .. }
+            | Self::ToRam
+            | Self::FromRam { .. }
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
@@ -3281,6 +3305,12 @@ impl CanonicalHasher {
                 }
             }
             OpKind::Slice { axis, start, len } => {
+                self.write_usize(*axis);
+                self.write_usize(*start);
+                self.write_usize(*len);
+            }
+            OpKind::ToRam => {}
+            OpKind::FromRam { axis, start, len } => {
                 self.write_usize(*axis);
                 self.write_usize(*start);
                 self.write_usize(*len);
@@ -3890,9 +3920,15 @@ impl OpGraph {
         Ok(cloned)
     }
 
+    /// Whether `val` is what [`OpKind::ToRam`] left in RAM.
+    pub fn in_ram(&self, val: ValId) -> bool {
+        let maker = self.values.get(val.index()).and_then(|value| value.producer).and_then(|maker| self.nodes.get(maker.index()));
+        maker.is_some_and(|maker| matches!(maker.op, OpKind::ToRam))
+    }
+
     /// Whether a plan for `target` gives `val` no room.
     pub fn has_no_room(&self, val: ValId, target: ExecTarget) -> bool {
-        self.in_place.contains(&val) || (target != ExecTarget::CpuRef && self.unwritten.contains(&val))
+        self.in_place.contains(&val) || self.in_ram(val) || (target != ExecTarget::CpuRef && self.unwritten.contains(&val))
     }
 
     /// This graph with `inputs` read and written in place.

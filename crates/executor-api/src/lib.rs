@@ -629,6 +629,9 @@ pub struct Invoke {
     /// opens from the store itself.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, String>,
+    /// How strongly those of them that are LoRAs are applied, where the request says it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strengths: BTreeMap<String, f64>,
     /// Each on-demand model parameter that bound no checkpoint, and what reading it fails with:
     /// a code, and one line naming the slot, its model and why (xs-186).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

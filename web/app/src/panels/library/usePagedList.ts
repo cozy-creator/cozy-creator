@@ -61,6 +61,7 @@ export function useOffsetList<TPage, TItem>({
 
   return {
     items,
+    pages: query.data?.pages,
     loaded: Boolean(query.data),
     updating: query.isPlaceholderData,
     error: query.error,

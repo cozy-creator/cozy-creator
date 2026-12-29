@@ -41,6 +41,9 @@ pub(crate) struct Invocation {
     /// Dev-only: the Runtime's attention capture spec, passed to the executor verbatim.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attention_capture: String,
+    /// What of models its person agreed to download for it and what it calls to their own computer (`RunSpec::downloads`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub downloads: api::machine::Allowed,
     /// An explicit run GPU group; zero selects the package's widest supported group.
     #[serde(default)]
     pub gpus: u32,
@@ -568,6 +571,9 @@ pub(crate) struct Account {
     /// The disk had no room for its needs, and none of them came for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// Its person hasn't agreed to download so much to their own computer (`reclaim::agreed`): for a root, what it calls counts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unagreed: bool,
 }
 
 /// Weights arriving for a run (`access::meter`): their repositories, and the bytes here of their
@@ -1121,7 +1127,6 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
     connection.execute_batch(plans::TABLES).map_err(db_error)?;
-    connection.execute_batch(plans::PUBLIC_TABLE).map_err(db_error)?;
     crate::project_objects::ensure_objects_client_sealed_column(connection)?;
     ensure_root_times_memory_limit_column(connection)?;
     let existing: Option<String> = connection
@@ -1968,12 +1973,6 @@ impl Journal {
             .optional()
             .map_err(db_error)?;
         Ok(catalog.and_then(|c| c.parse().ok()).unwrap_or(0))
-    }
-    pub(crate) fn is_public(&self, tree: &str) -> io::Result<bool> {
-        self.connection.prepare("SELECT 1 FROM public_checkpoints WHERE tree=?1").and_then(|mut read| read.exists([tree])).map_err(db_error)
-    }
-    pub(crate) fn keep_public(&mut self, tree: &str) -> io::Result<()> {
-        self.connection.execute("INSERT OR IGNORE INTO public_checkpoints(tree) VALUES(?1)", [tree]).map(drop).map_err(db_error)
     }
     pub(crate) fn move_catalog(&mut self) -> io::Result<()> {
         let next = (self.catalog()? + 1).to_string();
@@ -4366,7 +4365,7 @@ impl Journal {
     /// was fetched for it too.
     pub(crate) fn needs(&mut self, id: &str, account: Account) -> io::Result<()> {
         self.update(id, |record| {
-            if record.state.terminal() || record.needs.is_some() {
+            if record.state.terminal() || record.needs.is_some() && !account.unagreed {
                 return Ok(false);
             }
             record.needs = Some(account);
@@ -4763,6 +4762,10 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
@@ -5031,6 +5034,7 @@ mod tests {
                 lane: "bf16".into(),
                 precision: "bf16".into(),
                 components: vec!["transformer".into()],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,
