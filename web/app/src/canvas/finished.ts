@@ -11,6 +11,8 @@ export interface TakeAction {
   field: string
   /** It makes another take of the same box; else a box of its own. */
   same: boolean
+  /** The settings that its package gives it. */
+  sets: Record<string, unknown>
 }
 
 /** What's being asked for of take `number` of a box, and where on the screen. */
@@ -45,7 +47,7 @@ export function takeActions(kind: string, tools: Iterable<Tool>, own?: string): 
     if (!field || (!flow && tool.hidden_in_palette)) continue
     const label = flow ? tool.label : toolName(tool)
     const key = flow ? flow.keyword.toLowerCase() : tool.id
-    found.set(key, [...(found.get(key) ?? []), { label, does: flow?.does || tool.description || label, tool, field, same: tool.makes === kind }])
+    found.set(key, [...(found.get(key) ?? []), { label, does: flow?.does || tool.description || label, tool, field, same: tool.makes === kind, sets: flow?.sets ?? {} }])
   }
   const rank = better(own)
   const best = [...found.values()].map((actions) => actions.sort((a, b) => rank(a.tool, b.tool))[0])
