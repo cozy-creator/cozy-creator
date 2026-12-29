@@ -9,6 +9,7 @@ use super::{
     new_key,
     vault::locking_tests::{VAULT_TEST_SERIAL, locked_and_opened, open_test_vault},
 };
+use crate::store::RunJournal as _;
 
 impl Chat {
     /// `text` in line after turn `after`: its take.
@@ -274,10 +275,8 @@ fn a_lock_keeps_what_was_not_sent() {
         let vault = open_test_vault(&api, root.path(), "chats", "a passphrase");
         let project = api.projects.open(&api, &vault.root).unwrap();
         let mut chat = Chat::with(root, api, project, SMALL, 8_192).await;
-        // No machine is up for it, so it has no run.
-        chat.project.folder.set_machines(&["elsewhere".into()]).unwrap();
-        let asked = json!({"names": ["chat"], "on": ["elsewhere"], "question": "Remember FACT-marigold."});
-        chat.http.post(format!("{}/runs", chat.at)).json(&asked).send().await.unwrap();
+        // Neither has a GPU for it, so it has no run.
+        chat.post("runs", json!({"names": ["chat"], "on": ["rental", "local"], "question": "Remember FACT-marigold."})).await;
         let take = chat.row("chat").await.takes.pop().map(|take| take.id);
         chat.lines("RECALL", take.as_deref()).await;
 
@@ -303,6 +302,42 @@ fn a_lock_keeps_what_was_not_sent() {
             super::chat_line::locked(&chat.api, &chat.project).unwrap();
         }
         assert_eq!(texts(&chat.line().await), [("HOLD Go on.", true), ("and then", false)]);
+        chat.down().await;
+    });
+}
+
+/// The machine its project prefers may write its memory to a disk, which an encrypted project's words never go to: no person named it, so a
+/// message in line goes to one that keeps them, and its render says why. A lock keeps it without a machine, as it was written.
+#[test]
+fn a_message_in_line_passes_over_the_projects_machine() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = open_test_vault(&api, root.path(), "chats", "a passphrase");
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let chat = Chat::with(root, api, project, SMALL, 8_192).await;
+        super::files_room_tests::rental(&chat.api, "rental", 1, Some(1 << 40));
+        super::files_room_tests::rental(&chat.api, "swaps", 2, Some(1 << 40));
+        let frame = chat.api.machines.frame("swaps").unwrap();
+        chat.api.machines.stream_test_frame("swaps", ::api::machine::StatusFrame { swap: Some(::api::machine::Swap::Disk), ..frame });
+        chat.project.folder.set_machines(&["swaps".into()]).unwrap();
+
+        // Its run stays as it was sent: where it goes is what counts here.
+        chat.answering.abort();
+        let take = new_key();
+        chat.post("assets/chat/messages", json!({"take": take, "text": "Remember FACT-marigold.", "on": []})).await;
+        let walk = || chat.project.folder.walk_now().unwrap();
+        chat.till("its run, or why not", |_| walk().pending.get(&take).is_some_and(|pending| pending.run > 0) || walk().walk.messages.iter().any(|message| message.failure.is_some())).await;
+        let line = chat.line().await;
+        assert!(line.is_empty(), "{line:?}");
+        let run = chat.api.calcifer.project_store(&chat.project.id).unwrap().run_by_number(walk().pending[&take].run).unwrap().unwrap();
+        assert_eq!(run.machine.as_deref(), Some("rental"));
+        chat.till("why it passed the other over", |chat| chat.project.jobs.board().said.iter().any(|said| said.message.starts_with("swaps "))).await;
+
+        super::chat_line::locked(&chat.api, &chat.project).unwrap();
+        let kept = walk().walk.messages.pop().unwrap();
+        assert!(kept.target.any && kept.target.on.is_empty(), "{:?}", kept.target);
         chat.down().await;
     });
 }

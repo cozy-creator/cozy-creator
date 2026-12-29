@@ -1975,11 +1975,14 @@ pub struct Unpinned {
 }
 
 /// `PUT /v1/projects/{id}/machines` (cl-873): the machines the project's runs and renders go to, each to the one of them that finishes
-/// it soonest, unless a run names its own; none: any machine. Answered as kept: each by its name, once.
+/// it soonest, unless a run names its own, which is binding; none: any machine. Answered as kept: each by its name, once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "ProjectMachines"))]
 pub struct Machines {
     pub machines: Vec<String>,
+    /// Answered: which of them takes nothing of this project, and why, as it's passed over then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
 }
 
 /// `PUT /v1/projects/{id}/appearance` (cl-1097): how the page looks with this project open; none: as everywhere. Kept in its

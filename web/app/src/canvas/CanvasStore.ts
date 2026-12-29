@@ -3499,7 +3499,7 @@ export class CanvasStore {
     const said = { take, text: words, pasted: counted(pasted, words), after }
     line((all) => [...all, said])
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.lineUp(project, served, { ...said, on: this.ports.machines() }, write),
+      send: (served, write) => this.client.lineUp(project, served, { ...said, on: [] }, write),
       gone,
       refused: (error) => {
         gone()
@@ -3524,7 +3524,7 @@ export class CanvasStore {
       this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end } })
     }
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, pasted: counted(change.pasted ?? [], change.text ?? ""), send: change.send && { ...change.send, on: this.ports.machines() } }, write),
+      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, pasted: counted(change.pasted ?? [], change.text ?? ""), send: change.send && { ...change.send, on: [] } }, write),
       refused: (error) => {
         if (error === CANCELED) return
         if (change.text) this.writeAgain(id, change.text, change.pasted)

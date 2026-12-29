@@ -226,7 +226,7 @@ fn takes_no_encrypted(m: &api::calcifer::Machine) -> Option<&str> {
 async fn use_machines(ctx: &Context, machines: Vec<String>) -> Result<ExitCode, Error> {
     let project = crate::project::identity(ctx).await?;
     let path = crate::calcifer_client::path(&["v1", "projects", &project.id, "machines"]);
-    let kept: api::calcifer::project::Machines = ctx.calcifer().await?.put(&path, &api::calcifer::project::Machines { machines }).await?;
+    let kept: api::calcifer::project::Machines = ctx.calcifer().await?.put(&path, &api::calcifer::project::Machines { machines, ..Default::default() }).await?;
     if ctx.json {
         output::json(&kept);
         return Ok(ExitCode::SUCCESS);
@@ -237,6 +237,7 @@ async fn use_machines(ctx: &Context, machines: Vec<String>) -> Result<ExitCode, 
         names => format!("This project's runs go to {}, each to whichever finishes first.", names.join(", ")),
     };
     output::say(ctx, &said);
+    kept.said.iter().for_each(|passed_over| output::warn(passed_over));
     output::next(ctx, &["cozy run <[org/]package/function>", "cozy status"]);
     Ok(ExitCode::SUCCESS)
 }
