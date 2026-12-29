@@ -230,7 +230,11 @@ impl Written {
                     Some(Start::Slot(field)) if !held.contains_key(&field) => drop(fields.insert(field, json!(plain))),
                     Some(Start::Prompt(field)) => {
                         let existing = held.get(&field).and_then(Value::as_str);
-                        if existing.is_none_or(|words| !words.contains(&edit) && !words.contains(&plain)) {
+                        // Whole or trimmed, to change or only mentioned; one frame of it, or it in a slot, is something else.
+                        let own_file = |inner: &String| mention(inner).is_some_and(|read| {
+                            read.name.eq_ignore_ascii_case("self") && read.version == Some(number) && read.part.is_none() && read.slot_key().is_none() && !read.span.is_some_and(|span| span.is_single_frame())
+                        });
+                        if !held.get(&field).is_some_and(|words| super::graph::mentions_in(words).iter().any(own_file)) {
                             let next = existing.filter(|words| !words.is_empty()).map_or_else(|| own.clone(), |words| format!("{own} {words}"));
                             fields.insert(field, json!(next));
                         }
@@ -544,6 +548,18 @@ mod tests {
         let mut kept_edit = Map::new();
         written.with_tool("photo_already_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut kept_edit).unwrap();
         assert!(!kept_edit.contains_key("prompt"));
+
+        for (words, next) in [
+            ("<Edit:self.1:0-48> make it winter", None),
+            ("<self.1:0-48> make it winter", None),
+            ("sails on from <self.1:last>", Some("<edit:self.1> sails on from <self.1:last>")),
+            ("<edit:self.2> make it winter", Some("<self.1> <edit:self.2> make it winter")),
+        ] {
+            let left = Written { head: vec![], boxes: vec![Boxed { id: "f".into(), name: "left".into(), fields: vec![(NODE_KIND.into(), json!("video")), ("prompt".into(), json!(words))], at: None }] };
+            let mut fields = Map::new();
+            left.with_tool("left", "ltx-2.5/generate", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut fields).unwrap();
+            assert_eq!(fields.get("prompt").and_then(Value::as_str), next, "{words}");
+        }
 
         let mut other_edit = Map::new();
         written.with_tool("photo_has_other_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut other_edit).unwrap();

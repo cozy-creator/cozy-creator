@@ -48,6 +48,7 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
+import { modelLabel } from "./palette"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -66,8 +67,10 @@ import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls
 import {
   angleOf,
   baseOf,
+  FPS,
   isEditMention,
   mentionRoleOf,
+  rangeOf,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
@@ -139,6 +142,9 @@ import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
+  type Clips,
+  clipEditor,
+  clipsIn,
   comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
@@ -149,6 +155,7 @@ import {
   startsFrom,
   type ToolStep,
   wontGoOn,
+  wordsMoved,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
@@ -4347,8 +4354,10 @@ export class CanvasStore {
     if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
     void this.save(key)
-    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
-    this.retool(
+    const clips = this.clipsFor(rec, tool)
+    const editor = !rec.asset.tool && rec.asset.kind === "video" && holdsPictures(rec.asset) ? clips.editor : undefined
+    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed, clips)
+    const note = this.retool(
       rec.id,
       key,
       step,
@@ -4356,6 +4365,50 @@ export class CanvasStore {
     )
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
+    if (editor) this.changesClip(rec.id, editor, note)
+  }
+
+  private clipsFor(rec: NodeRecord, tool: Tool | undefined): Clips {
+    return {
+      isVideo: (mention) => this.kindOf(mention, rec.localName) === "video",
+      // One with shots of its own makes those.
+      editor: rec.asset?.timeline || valuesOf(rec).video_timeline != null ? undefined : clipEditor(this.tools.get().values(), tool),
+    }
+  }
+
+  /** `editor` goes on clip `id` right after the tool that was picked, which only makes new videos: a step of its own, so Undo gives back the one picked.
+   *  Not where the words mention another clip too: that one may be what's meant, or a reference for something new. `picked`: the first step's note. */
+  private changesClip(id: NodeId, editor: Tool, picked: number) {
+    const name = this.nameOfId(id)
+    const own = name && this.clipEditorOf(name)
+    if (!own) return
+    let note = 0
+    const edit = this.setTool(name, editor.id, () => removePast(note))
+    if (!edit) return
+    dismiss(picked)
+    const [label, first] = [modelLabel(editor), own.first]
+    note = this.offer(edit, first ? `${label} changes your clip's first ${first} s` : `This changes your clip, so it's ${label}`)
+  }
+
+  /** What changes the one clip that `name` mentions, where its own tool only makes a new video from it, and how much of the clip that takes if not all of
+   *  it. Null: it mentions none, or several. */
+  clipEditorOf(name: string): { tool: Tool; first?: number } | null {
+    const rec = this.get(name)
+    if (!rec?.asset?.tool) return null
+    const { isVideo, editor: tool } = this.clipsFor(rec, lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind))
+    if (!tool) return null
+    const words = valuesOf(rec)[this.promptOf(rec.asset.tool, rec.asset.kind)]
+    const clips = (["edit", "reference"] as const).flatMap((role) => clipsIn(words, role, isVideo))
+    return new Set(clips.map(baseOf)).size === 1 ? { tool, first: this.firstOf(tool, clips[0], name) } : null
+  }
+
+  /** How many seconds `editor` takes of `clip`, mentioned in box `name`, where that's not all of it. */
+  private firstOf(editor: Tool, clip: string, name: string): number | undefined {
+    const most = editor.fields.find((field) => field.field === "duration_s")?.max
+    const range = rangeOf(clip)
+    const whole = this.fileOf(clip, name)?.duration_ms
+    const to = range?.to !== undefined ? range.to / FPS : whole && whole / 1000
+    return most && to && to - (range?.from ?? 0) / FPS > most + 0.5 ? most : undefined
   }
 
   private madeFrom(from: string, asset: Asset, tool: Tool) {
@@ -4429,7 +4482,7 @@ export class CanvasStore {
     this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}. ${words}`)
   }
 
-  private retool(id: NodeId, key: string, step: ToolStep, said: string) {
+  private retool(id: NodeId, key: string, step: ToolStep, said: string): number {
     const edit = this.stepNode(key, said)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
     const pruneTyped = this.pruneTouchedFields(id, touched)
@@ -4451,6 +4504,7 @@ export class CanvasStore {
     if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
     note = this.offer(edit, said)
+    return note
   }
 
   pin(name: string, number: number, edit?: string) {
@@ -5647,7 +5701,8 @@ export class CanvasStore {
     return pruneTyped
   }
 
-  setTool(name: string, tool: string) {
+  /** Puts `tool` on box `name`: the step it is, none if it has it already. `refused` runs if Calcifer doesn't take it. */
+  setTool(name: string, tool: string, refused?: () => void): string | undefined {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
@@ -5665,7 +5720,8 @@ export class CanvasStore {
       for (const [field, value] of Object.entries(startingFields(toTool))) {
         if (currentFields[field] == null) sendFields[field] = value as JsonValue
       }
-      for (const [field, value] of Object.entries(migratePromptField(currentFields, fromTool, toTool))) {
+      const moved = isAutoTool(tool) ? migratePromptField(currentFields, fromTool, toTool) : wordsMoved(currentFields, fromTool, toTool, this.clipsFor(rec, toTool))
+      for (const [field, value] of Object.entries(moved)) {
         sendFields[field] = value as JsonValue
       }
       if (!isAutoTool(tool)) {
@@ -5695,10 +5751,12 @@ export class CanvasStore {
           pruneTyped()
           answer.warnings?.forEach((line) => this.note(line))
         },
+        refused,
       },
     )
     this.syncActiveDraftFromLive(rec.id)
     this.reshape(key)
+    return edit
   }
 
   pinAutoSetup(name: string, patch: PinSetupPatch) {

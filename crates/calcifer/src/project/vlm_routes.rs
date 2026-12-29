@@ -1238,7 +1238,7 @@ mod tests {
             assert_eq!(asked.iter().any(|field| field.name == "edit"), kind.is_none(), "{fields}");
             let shown = super::super::chosen_of(&super::super::Reading { doc: &doc, folder: &folder, lock: &lock, stand: &doc.stand(&lock), known: &known }, 0).unwrap();
             let kinds: Vec<_> = shown.iter().map(|chosen| chosen.slot.as_str()).filter(|slot| slot.ends_with("_swap") || slot.ends_with("_transfer") || *slot == "vfx_edit").collect();
-            assert_eq!(kinds, [kind.unwrap_or("vfx_edit")], "{fields}");
+            assert_eq!(kinds, kind.into_iter().collect::<Vec<_>>(), "none while the kind is open: {fields}");
         }
     }
 
