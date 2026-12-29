@@ -4191,7 +4191,7 @@ async fn run_approved_loop(
                                                             "message": msg,
                                                         })
                                                         .to_string(),
-                                                        format!("Shot `{}` failed", args.shot_id),
+                                                        format!("Shot `{}` {}", args.shot_id, if outcome.canceled { "was stopped" } else { "failed" }),
                                                     )
                                                 }
                                             }
