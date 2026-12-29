@@ -1,5 +1,11 @@
 """cl-1896: a yes to a download is one to what was shown, a video's chat asks in the page, and nothing is offered that the disk has no room for."""
 from floor_page import *
+import traceback
+def hook(kind, why, at):
+    traceback.print_exception(kind, why, at)
+    try: s.shot("broken"); say("shown", p.inner_text("body")[:600].replace("\n", " "))
+    except Exception as e: say("no picture", str(e)[:100])
+sys.excepthook = hook
 s = Page(300, boat=FLUX, film={"kind": "video", "rewriter": "off", "minimax-h3/generate": PROMPT}); p, h = s.page, s.h
 def gone(): return sum(f.stat().st_blocks for f in (s.vol.at / "store").rglob("*") if f.is_file()) * 512 / 1e9
 budget = lambda: h.cozy("config", "get", "machine.models_budget").out.strip()
@@ -24,9 +30,10 @@ def old_yes(name, button):
     check(f"{name}: a yes to another figure is refused and says so", "changed since you agreed" in words, words[-500:].replace("\n", " ")); check(f"{name}: the page sends what it showed", bool(sent) and sent[-1]["bytes"] > 7e9 and bool(sent[-1]["models"]), sent[-1:])
     check(f"{name}: nothing is set or fetched, and it still asks", budget() == had and gone() < was + 0.3 and note().count() == 1, (budget(), gone()))
 # The chat of a video, with no Qwen4 here and no budget.
-p.goto(f"{s.base}/nodes/film", timeout=120000); p.locator("#tab-chat").click(timeout=60000); type_in = p.locator(".director-composer [contenteditable]").first; type_in.click(); type_in.type("Make it rain in the second half."); s.shot("chat-0-typed")
+p.goto(f"{s.base}/nodes/film", timeout=120000); p.get_by_role("button", name="Timeline", exact=True).first.click(timeout=60000); p.locator("#tab-chat").click(timeout=60000); type_in = p.locator(".director-composer [contenteditable]").first; type_in.click(); type_in.type("Make it rain in the second half."); s.shot("chat-0-typed")
 p.locator(".director-send").first.click(); words = asks("chat-1-asks")
-check("the chat asks with its figure", "Qwen4" in words and "always stays free" in words and "OK, go on" in words, words); check("no rental is offered for a message", "rental" not in words, words); check("nothing came before the word", gone() < 0.3, f"{gone():.2f} GB")
+check("the chat asks with its figure", "Qwen4" in words and "always stays free" in words and "OK, go on" in words, words); p.locator("#tab-video").click(); p.wait_for_timeout(500); check("the Video tab says that a question waits", p.locator("#tab-chat .tab-badge-asks").count() == 1, p.locator("#tab-chat").inner_text()); s.shot("chat-1-badge"); p.locator("#tab-chat").click(); asks("chat-1-asks-again", 20)
+check("no rental is offered for a message", "rental" not in words, words); check("nothing came before the word", gone() < 0.3, f"{gone():.2f} GB")
 p.get_by_label("GB for Cozy's models").first.fill("60"); old_yes("chat-2", p.get_by_role("button", name="OK, go on"))
 p.get_by_label("GB for Cozy's models").first.fill("60"); p.get_by_role("button", name="OK, go on").click()
 if until("it goes on by itself after the yes", lambda: gone() > 0.8): check("Qwen4 comes, with nothing typed again", any("wen" in str(c[0]) for c in s.coming()), s.coming())
