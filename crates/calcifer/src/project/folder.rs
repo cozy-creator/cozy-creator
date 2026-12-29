@@ -1110,6 +1110,9 @@ pub(crate) struct Ask {
     /// `Runs::downloads`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub downloads: bool,
+    /// `Runs::unattended`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unattended: bool,
     /// How much a person let each of its jobs download to their own computer (`downloads`), by key; what they let a job only ask for on its
     /// way, by `beside` it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
