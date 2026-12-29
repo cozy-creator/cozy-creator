@@ -2938,7 +2938,7 @@ fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     let Some((heard, callable)) = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none()).and_then(|heard| Some((heard, heard.callable.as_ref()?))) else {
         return vec![];
     };
-    let fields = doc.inputs_of(i);
+    let fields = doc.inputs_for(i, callable);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     binder::unused(&call)
@@ -2958,7 +2958,7 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     if !slots.iter().any(ruled) {
         return Some(vec![]);
     }
-    let fields = doc.inputs_of(i);
+    let fields = doc.inputs_for(i, callable);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     let answers = heard.package.admitted().answers(&callable.name, &Value::Object(binder::foreseen(&call)));
@@ -5696,7 +5696,7 @@ impl Asking {
     fn with_call<T>(&self, name: &str, package: &Package, function: &str, inspect: impl FnOnce(binder::Call<'_>) -> T) -> Option<T> {
         let i = find(&self.doc, name).ok()?;
         let callable = package.callable(function)?;
-        let (fields, reserved, title, tool) = (self.doc.inputs_of(i), package.reserved(), package.title(), self.doc.target(i));
+        let (fields, reserved, title, tool) = (self.doc.inputs_for(i, &callable), package.reserved(), package.title(), self.doc.target(i));
         let gone = BTreeSet::new();
         let call = binder::Call {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
@@ -8423,7 +8423,7 @@ impl Walk {
                     plan,
                     &auto_original_prompt,
                 ),
-                None => base_fields,
+                None => doc.inputs_for(i, &callable),
             };
             let (reserved, title) = (package.reserved(), package.title());
             // What its package won't make ends here, before its prompt is rewritten, a machine chosen or anything downloaded (cr-760).
@@ -9727,6 +9727,11 @@ impl Walk {
             message: format!("{name}: {replaced}"),
         }));
         let models = choices::wire(&choices.into_choices()).map_err(named)?;
+        if let Some(callable) = package.callable(&renderer.function) {
+            let chosen = choices::only_for(&callable, format::slots_chosen(made, &callable));
+            let unused = chosen.iter().filter_map(|choice| choice.unused(&payload));
+            warnings.extend(unused.map(|unused| Warning { code: "model_choice_unused".into(), message: format!("{name}: {unused}") }));
+        }
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);
