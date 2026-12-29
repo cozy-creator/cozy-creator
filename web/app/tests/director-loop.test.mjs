@@ -75,7 +75,7 @@ function baseLoop(overrides = {}) {
     spent_usd_micros: 0,
     in_flight_reserved_usd_micros: 0,
     rationale: "Render and verify opening shots.",
-    status_message: "Awaiting explicit approval click to start rendering.",
+    status_message: "",
     candidate_films: [],
     ...overrides,
   }

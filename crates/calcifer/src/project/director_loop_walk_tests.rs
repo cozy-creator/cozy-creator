@@ -298,6 +298,46 @@ fn a_film_of_other_words_is_nothing_to_watch_first() {
     });
 }
 
+/// A second try of the same words: without a seed of the person's it's another film.
+#[test]
+fn a_second_try_of_the_same_words_draws_another_seed() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1), render(S1), watch(S1), accept(S1)])).await;
+        let first = film.sent(1).await["seed"].clone();
+        film.makes(1).await;
+        let seeds = [first, film.sent(2).await["seed"].clone()];
+        assert!(seeds[0].is_u64() && seeds[1].is_u64() && seeds[0] != seeds[1], "{seeds:?}");
+        film.makes(2).await;
+        assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Completed);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The person has set the shot's seed: the same film isn't paid again. Qwen4 has to change something first.
+#[test]
+fn a_set_seed_isnt_paid_twice_for_the_same_film() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][0]["seed"] = json!(41)).await;
+        proposes(&film, &[S1]).await;
+        let night = calls("edit_video_timeline", json!({"summary": "At night.", "ops": [{"op": "upsert_shot", "id": S1, "prompt": "A ferry leaves the quay at night."}]}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), render(S1), night, render(S1), watch(S1), accept(S1)]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        let second = film.sent(2).await;
+        assert!(second["seed"] == 41 && second["prompt"]["text"].as_str().unwrap().contains("at night"), "the same film was asked for again: {second}");
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("the very same film would come out"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, done.renders_used, done.attempts_by_shot[S1]), (DirectorLoopStatus::Completed, 2, 2, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Qwen4 changes a shot's words without having looked at its film: another isn't paid before it has. Then the first film has what was wrong with it beside it.
 #[test]
 fn changed_words_dont_save_the_look_at_a_film() {
