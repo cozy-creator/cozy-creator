@@ -37,7 +37,7 @@ pub struct Mentioned<'a> {
 
 /// What decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "DecidedBy"))]
 #[serde(rename_all = "snake_case")]
 pub enum By {
     /// Its caller names the function.
@@ -179,10 +179,10 @@ impl Workflows {
         let public = interface.public();
         let named = || public.iter().filter_map(|name| interface.callables.iter().find(|callable| callable.name == **name));
         let mut ordinary: BTreeMap<String, String> = BTreeMap::new();
-        // The one declared so, else the first that generates it, else the first that makes it and isn't made of something finished.
-        let generates = |callable: &&Callable| callable.role.unwrap_or_default() == ToolRole::Generate;
-        let finishes = |callable: &&Callable| callable.workflows.iter().any(|flow| flow.on_take);
-        for callable in named().filter(|one| one.ordinary).chain(named().filter(generates).filter(|one| !finishes(one))).chain(named()) {
+        // The one declared so, else the first tool that generates it, else the first function that does, else the first that makes it.
+        let generates = |callable: &&Callable| callable.role.unwrap_or_default() == ToolRole::Generate && !callable.workflows.iter().any(|flow| flow.on_take);
+        let tools = || named().filter(generates).filter(|callable| callable.tool.is_some());
+        for callable in named().filter(|one| one.ordinary).chain(tools()).chain(named().filter(generates)).chain(named()) {
             if let Some(kind) = makes(callable) {
                 ordinary.entry(kind.to_owned()).or_insert_with(|| callable.name.clone());
             }
@@ -236,6 +236,15 @@ impl Workflows {
             Some(Runs { function: flow.function.clone(), by: By::Chosen, flow: Some((flow.clone(), on.to_owned())) })
         });
         Ok(kept.or_else(|| Some(Runs { function: self.ordinary.get(kind)?.clone(), by: By::Ordinary, flow: None })))
+    }
+
+    /// Whether the words of a box of the model can lead to `function`: they ask for it, or for nothing else.
+    pub fn leads(&self, function: &str) -> bool {
+        let mut its = self.flows.iter().filter(|flow| flow.function == function).peekable();
+        match its.peek() {
+            Some(_) => its.any(|flow| !flow.workflow.on_take),
+            None => self.ordinary.values().any(|ordinary| ordinary == function),
+        }
     }
 
     /// What the words might ask for besides the ordinary function, though they don't say it: each workflow with each mention it takes.

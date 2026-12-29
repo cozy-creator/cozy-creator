@@ -137,7 +137,7 @@ mod edits;
 mod values;
 mod vlm_routes;
 mod walker;
-mod workflows;
+pub(crate) mod workflows;
 mod written;
 pub(crate) mod vault;
 pub(crate) mod vault_operation;

@@ -1260,6 +1260,7 @@ export function MentionText({
     const query = open ? (trailing ? `${open[1]}${trailing[1]}` : open[1]) : ""
     const roleKey = (mention: string) => nameKey(stripRolePrefix(normalizeAngleMention(mention)))
     const toolFields = store.toolFieldsOf(asset)
+    const keywords = new Set(store.keywordsOf(asset).map((flow) => flow.keyword.toLowerCase()))
     const plate = toolFields.find(isEditPlate)
     const currentMentions = mentionsIn(read(el))
     const existingEdit = currentMentions.find(isEditMention) ?? store.editTargetOf(asset)
@@ -1290,6 +1291,7 @@ export function MentionText({
               return !existingEditKey || roleKey(name) === existingEditKey
             }
             const slot = slotFieldFor(toolFields, role.key)
+            if (!slot && keywords.has(role.raw.toLowerCase())) return true
             if (role.key === "face" && !slot) return usable(field, "image")
             if (!slot) return false
             if (!kind || kind === "text") return false

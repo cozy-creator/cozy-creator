@@ -192,7 +192,7 @@ impl Doc {
 }
 
 /// `inputs` as `flow`'s function reads them: the mention `on` where it has it, and the settings that come with the word.
-fn takes(inputs: &mut Map<String, Value>, flow: &Flow, on: &str, chosen: bool) {
+pub(crate) fn takes(inputs: &mut Map<String, Value>, flow: &Flow, on: &str, chosen: bool) {
     let keyword = &flow.workflow.keyword;
     let mut put = |raw: &str| {
         let (role, name) = graph::strip_role(raw);

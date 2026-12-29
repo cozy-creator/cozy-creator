@@ -33,6 +33,7 @@ pub(crate) mod goes;
 pub(crate) mod report;
 pub(crate) mod spec;
 pub(crate) mod target;
+mod words;
 
 use bind::Terms;
 use target::Resolved;
@@ -1503,8 +1504,14 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             card.interface_document(),
         )
     };
+    // A model named alone: its words say which function.
+    let worded = match function.or(target::only_function(interface)) {
+        None if given => words::asked(interface, ask, direct_enhancer_mode == ::api::canonical_prompt::EnhancerMode::Off)?,
+        _ => None,
+    };
+    let ask = worded.as_ref().map_or(ask, |(_, ask)| ask);
     // Refused or listed before anything starts or installs.
-    let Some(function) = function.or(target::only_function(interface).filter(|_| given)) else {
+    let Some(function) = function.or(target::only_function(interface).filter(|_| given)).or(worded.as_ref().map(|(function, _)| function.as_str())) else {
         let release = match &resolved {
             Resolved::Release { release: Some(release), .. } => Some(release.as_str()),
             _ => None,

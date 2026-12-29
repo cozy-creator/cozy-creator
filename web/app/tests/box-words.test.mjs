@@ -1,0 +1,92 @@
+import assert from "node:assert/strict"
+import { after, before, describe, it } from "node:test"
+import { fileURLToPath } from "node:url"
+
+import { createServer } from "vite"
+
+globalThis.window = globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+
+const prompt = { field: "prompt", type: "prompt", label: "Prompt", takes: ["image", "video", "audio"] }
+const flow = (of, keyword, kinds, more) => ({ function: of, makes: "video", gets: "marked", keyword, does: keyword, field: "plate", kinds, ...more })
+const EDIT = flow("edit", "Edit", ["video"], { bare: true })
+const MOTION = flow("edit", "Motion", ["video"], { beside: ["image", "character"] })
+const UPSCALE = flow("upscale", "Upscale", ["video"], { on_take: true, gets: "field", field: "video" })
+const RETAKE = flow("retake", "Retake", ["video"], { on_take: true, gets: "field", field: "video" })
+const tool = (id, fields, more) => ({ id, package: id.split("/")[0], package_title: "MiniMax H3", function: id.split("/")[1] ?? "", name: "shot", label: "Shot", makes: "video", fields, workflows: [], ...more })
+const slot = (field) => ({ field, type: "slot", label: field, required: true, accept: "video" })
+const H3 = tool("minimax-h3", [prompt], { workflows: [EDIT, MOTION] })
+const LTX = tool("ltx-2.5", [prompt], { package_title: "LTX 2.5" })
+const SHARP = tool("seedvr2/upscale", [slot("video")], { package_title: "SeedVR2", hidden_in_palette: true, workflows: [UPSCALE] })
+const AGAIN = tool("minimax-h3/retake", [slot("video"), { field: "start_s", type: "number", label: "Start", required: true }], { hidden_in_palette: true, workflows: [RETAKE] })
+
+const take = (field = "video") => ({ number: 1, id: "take-1", prefix: "aa", main: { output: field, path: `files/aa.${field}`, sha256: "a".repeat(64), field, width: 1280, height: 720, duration_ms: 8000 } })
+const box = (name, more) => ({ id: `id-${name}`, name, kind: "video", etag: "e1", versions: 0, prefixes: [], takes: [], making: [], fields: {}, ...more })
+
+describe("a box's words say what its model does", () => {
+  let vite, CanvasStore
+  before(async () => {
+    const root = fileURLToPath(new URL("..", import.meta.url))
+    vite = await createServer({ root, configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
+    ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
+  })
+  after(() => vite.close())
+
+  const project = (shot) => {
+    const queue = []
+    const store = new CanvasStore({ patchAsset: async (_project, name) => ({ name, etag: "e2", was: "e1", heads: [], fields: {} }), history: async () => ({ entries: [], undo: null, redo: null }) }, { add: (action) => queue.push(action), edits: () => [] }, "p")
+    store.attach(new Proxy({}, { get: () => () => undefined }))
+    store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }
+    store.tools.set(new Map([H3, LTX, SHARP, AGAIN].map((one) => [one.id, one])))
+    store.applyCanvas({ shot: { x: 0, y: 0 }, Clip: { x: 500, y: 0 }, Second: { x: 900, y: 0 }, Photo: { x: 0, y: 500 } })
+    store.applyState({
+      id: "p", name: "p", queue: [], entities: [], heads: ["h1"], seq: 1,
+      assets: [box("shot", shot), ...["Clip", "Second"].map((name) => box(name, { prefixes: [take()], versions: 1 })), box("Photo", { kind: "image", prefixes: [take("image")], versions: 1 })],
+    })
+    return { store, queue, words: () => store.valueOf("shot", "prompt"), tool: () => store.get("shot").asset.tool }
+  }
+  const of = (text, model = H3) => project({ tool: model.id, fields: { prompt: text } })
+
+  it("a clip that only gets a model is the one to change, in one step", () => {
+    const { store, words, tool, queue } = project({ prefixes: [take()], versions: 1 })
+    store.putTool("shot", H3)
+    assert.deepEqual([tool(), words(), queue.length], [H3.id, "<edit:self.1>", 1])
+  })
+
+  it("another model leaves the words as they are", () => {
+    for (const text of ["<Edit:Clip> in the rain", "a film like <Clip>, but on the moon"]) for (const [from, to] of [[H3, LTX], [LTX, H3]]) {
+      const { store, words, tool } = of(text, from)
+      store.setTool("shot", to.id)
+      assert.deepEqual([tool(), words()], [to.id, text])
+    }
+  })
+
+  it("clips that are only mentioned are said to be references, and one can be changed itself", () => {
+    const taken = (text, model) => of(text, model).store.wordsTakenFor("shot")
+    assert.deepEqual(taken("<Clip:0-48> in the rain, as in <Photo>"), { clips: ["Clip"], change: "Edit" })
+    assert.deepEqual(taken("<Clip> then <Second>"), { clips: ["Clip", "Second"], change: undefined })
+    for (const text of ["a boat", "<Photo> in the rain", "it sails on from <Clip:last>", "<Edit:Clip> in the rain", "<Motion:Clip> <Photo>"]) assert.equal(taken(text), null, text)
+    assert.deepEqual(taken("<Clip> in the rain", LTX), { clips: ["Clip"], change: undefined })
+
+    const { store, words, queue } = of("<Clip:0-48> in the rain, as in <Photo>")
+    store.changeClip("shot")
+    assert.deepEqual([words(), queue.length, store.wordsTakenFor("shot")], ["<Edit:Clip:0-48> in the rain, as in <Photo>", 1, null])
+    store.focusedName.set("shot")
+    store.undo()
+    assert.equal(words(), "<Clip:0-48> in the rain, as in <Photo>")
+  })
+
+  it("an upscale of another package says whose it is", () => {
+    assert.deepEqual(of("<Upscale:Clip>").store.wordsTakenFor("shot"), { clips: [], keyword: "Upscale", by: "SeedVR2" })
+  })
+
+  it("the model's keywords are offered for what they take, and one that needs more than the file isn't", () => {
+    const { store } = of("")
+    assert.deepEqual(store.namesLike("Mo", "shot"), ["Motion:Clip", "Motion:Second"])
+    assert.deepEqual(store.namesLike("Motion:S", "shot"), ["Motion:Second"])
+    assert.deepEqual(store.namesLike("upscale:", "shot"), ["Upscale:Clip", "Upscale:Second"])
+    assert.deepEqual(store.namesLike("Ret", "shot"), [])
+    assert.ok(store.namesLike("Cl", "shot").includes("Edit:Clip"))
+    assert.deepEqual(of("", LTX).store.namesLike("Mo", "shot"), [])
+    assert.ok(!store.namesLike("Pho", "shot").includes("Motion:Photo"))
+  })
+})
