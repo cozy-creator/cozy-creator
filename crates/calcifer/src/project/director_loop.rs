@@ -2335,7 +2335,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                 ("look_for".to_owned(), json!([look])),
             ]);
             let run_res = match vlm::run_call_with_rent(api, place, FINDER, asks, None, false).await {
-                Ok(run) => Host::new(api).wait(&run.id).await,
+                Ok(run) => Host::for_project(api, &project.id).wait(&run.id).await,
                 Err(err) => Err(err),
             };
             *active_run
