@@ -47,6 +47,8 @@ registerHooks({
 const { shotButton, videoButton } = await import("../src/canvas/timeline/renderButtons.ts")
 const { addShotRef, pinKeyframe, removeShot, trimClip, validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
 const { toggleSeamContinuity, tooLong } = await import("../src/canvas/timeline/timelineGraph.ts")
+const { ackRenderOverlay, reconcileRenderFromSnapshot, startRenderOverlay, watchTakeOverlay } = await import("../src/canvas/state/renderOverlay.ts")
+const { QUIET_RENDER, watchTakeOf } = await import("../src/canvas/state/types.ts")
 
 const shot = (id, label, more = {}) => ({ id, label, frames: 120, prompt: `${label} in fog`, ...more })
 const plan = {
@@ -112,5 +114,18 @@ describe("What a render makes, said before it's paid (cl-1847)", () => {
     assert.deepEqual(wrong.map((one) => tooLong(one)?.id), ["seg1", "seg2", "seg1", "seg1", "seg1", "seg2"])
     const pinned = pinKeyframe(old, "seg1", { image: "<Pier>", at_s: 1 })
     assert.equal(tooLong(pinned.plan)?.id, "seg1")
+  })
+})
+
+describe("A render that had nothing to make (cl-1847)", () => {
+  // Its take came and went between two looks, so the box is the very same as before: the page shows its video again, and doesn't wait for the take.
+  it("lets go of its take though nothing about the box changed", () => {
+    const asset = { name: "Film", kind: "video", standing: "current", version: 1, prefixes: [{ number: 1, id: "first" }] }
+    const seen = (render, rowSeq) => reconcileRenderFromSnapshot(render, asset, { rowSeq, queued: false, here: true, madeHere: false, prevAsset: asset }).render
+    const asked = watchTakeOverlay(startRenderOverlay(QUIET_RENDER, { takeId: "second" }), "second")
+    assert.equal(watchTakeOf({ render: seen(asked, 7) }), "second", "nobody has answered yet")
+    const answered = ackRenderOverlay(asked, { takeId: "second", ackSeq: 8 })
+    assert.equal(watchTakeOf({ render: seen(answered, 7) }), "second", "the box is from before the ask")
+    assert.equal(watchTakeOf({ render: seen(answered, 8) }), undefined)
   })
 })
