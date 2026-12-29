@@ -15,6 +15,7 @@ export const IMAGE_TOOL = process.env.COZY_JOURNEY_IMAGE_TOOL ?? TOOLS.image
 /** What a box holds of it. */
 export const IMAGE_MODEL = IMAGE_TOOL.replace(/\/[^/]+$/, "")
 export const VIDEO_TOOL = process.env.COZY_JOURNEY_VIDEO_TOOL ?? TOOLS.video
+export const VIDEO_MODEL = VIDEO_TOOL.replace(/\/[^/]+$/, "")
 export const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? TOOLS.chat
 export const VIDEO_EDIT_TOOL = TOOLS.videoEdit
 export const ASK_TOOL = TOOLS.ask

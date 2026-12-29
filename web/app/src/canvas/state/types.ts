@@ -42,6 +42,8 @@ export interface Also {
   readonly agreed?: Agreed
   /** Made with this tool and these fields in place of the box's own. */
   readonly with?: With
+  /** Where what was typed for it is kept till Calcifer has it (`CanvasStore.asking`). */
+  readonly asking?: string
   /** Its prompt isn't rewritten first. */
   readonly asWritten?: boolean
   /** What a chat is asked: its prompt field is only the composer. */

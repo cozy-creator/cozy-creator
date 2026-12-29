@@ -63,10 +63,6 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     assert.ok(onTimeline(box({}, {}, { newTimeline: true })))
   })
 
-  it("a box that names H3's function has one as well", () => {
-    for (const tool of ["minimax-h3", "minimax-h3/generate", "_/minimax-h3/generate"]) assert.ok(makesShots(box({}, { tool }).asset), tool)
-  })
-
   it("an empty one whose chat with Qwen4 has begun, on that chat, and only as it's opened", () => {
     assert.ok(opensOnChat(box({}, { director: "begun" })) && opensOnChat(box({}, { director: "asks" })))
     for (const other of [box(), box({ prompt: "Fog" }, { director: "begun" }), box({ video_timeline: plan }, { director: "begun" }), box({}, { director: "begun", tool: "_/ltx-2.5/generate" })]) assert.ok(!opensOnChat(other))

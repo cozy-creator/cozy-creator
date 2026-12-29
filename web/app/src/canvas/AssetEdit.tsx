@@ -1,6 +1,6 @@
 import { createContext, type Dispatch, type DragEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import type { ToolField } from "../api/calcifer"
+import type { Tool, ToolField } from "../api/calcifer"
 import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
@@ -36,7 +36,8 @@ export interface Bound {
   write(next: unknown): void
   unset(): void
   save(): void
-  /** What Ctrl+Enter in its words asks for, where that isn't the box's render. */
+  /** Another tool's than the box's: what Ctrl+Enter in its words asks for. */
+  tool?: Tool
   submit?(): void
 }
 
@@ -126,6 +127,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         asset={name}
         place={place}
         field={field}
+        tool={bound.tool}
         value={value}
         label={label}
         missing={missing}

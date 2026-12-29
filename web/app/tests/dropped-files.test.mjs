@@ -115,7 +115,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return { etag: etags.get(name) ?? "none", was, fields: said, heads: [`h${made}`] }
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
-      render: async (_, names, __, ___, { question, pickup, video_makes, with: made }) => (gone(), sent.push(`render ${names}${made ? ` with ${made.tool} ${made.fields.video}` : ""}${video_makes ? ` making ${video_makes.join()}` : ""}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
+      render: async (_, names, __, ___, { question, pickup, video_makes, with: made }) => (gone(), sent.push(`render ${names}${made ? ` with ${made.tool} ${Object.values(made.fields).join(" ")}` : ""}${video_makes ? ` making ${video_makes.join()}` : ""}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
       chatWork: async (_, name, { say, answer }) => (gone(), await worked?.promise, sent.push(`${name}: ${say} ${answer}`), asked),
       refuseWork: async (_, name, { answer }) => (sent.push(`${name}: refuse ${answer}`), []),
       cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
@@ -321,6 +321,41 @@ describe("While a dropped file is on its way to Calcifer", () => {
     store.remove(["shot"])
     await landed()
     assert.deepEqual(sent, ["import ref", "import ref_2"], "nor one whose card is gone")
+  })
+
+  it("asks another tool for a take by the name a picture has then, and not without it", async () => {
+    const retake = (prompt) => ({ with: { tool: "minimax-h3/retake", fields: { video: "<self.1>", prompt } }, asking: store.askingOf("shot", 1, "minimax-h3/retake") })
+    called = (name) => `${name}_2`
+    await drop()
+    store.setAsking(store.askingOf("shot", 1, "minimax-h3/retake"), "shot", { prompt: "as in <ref>" })
+    const typed = () => store.asking.get().get(store.askingOf("shot", 1, "minimax-h3/retake"))?.fields.prompt
+    store.run("shot", retake("as in <ref>"))
+    await settled()
+    assert.deepEqual([sent, typed()], [[], "as in <ref>"], "it waits, and what's typed is kept")
+    await landed()
+    assert.deepEqual([sent, typed()], [["import ref", "render shot with minimax-h3/retake <self.1> as in <ref_2>"], undefined])
+    // Its file can't be saved: nothing goes out without it, and the words are there to be asked with again.
+    sent = []
+    await drop()
+    store.setAsking(store.askingOf("shot", 1, "minimax-h3/retake"), "shot", { prompt: "as in <ref> at night" })
+    store.run("shot", retake("as in <ref> at night"))
+    refusal = new ApiError(507, { kind: "capacity", code: "disk_full", message: "The disk is full" })
+    await landed()
+    assert.deepEqual([sent.filter((line) => line.startsWith("render")), String(typed()).includes("at night")], [[], true])
+  })
+
+  it("keeps what's typed for a take that Calcifer refuses, and lets it go with the box", async () => {
+    const at = store.askingOf("shot", 1, "minimax-h3/retake")
+    const typed = () => store.asking.get().get(at)?.fields.prompt
+    store.setAsking(at, "shot", { prompt: "The lantern goes out" })
+    assets = undefined
+    client.render = async () => { throw new ApiError(409, { kind: "conflict", code: "render_plan_changed", message: "Changed" }) }
+    store.run("shot", { with: { tool: "minimax-h3/retake", fields: { prompt: typed() } }, asking: at })
+    await settled()
+    assert.equal(typed(), "The lantern goes out")
+    store.remove(["shot"])
+    await settled()
+    assert.equal(typed(), undefined)
   })
 
   it("brings back what a cancel ended, each as it was asked, whichever window asked for it", async () => {
