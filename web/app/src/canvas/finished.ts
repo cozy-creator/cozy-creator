@@ -1,0 +1,78 @@
+import type { Tool, ToolField } from "../api/calcifer"
+import { shownOf, toolName } from "./shown"
+import type { NodeRecord } from "./state"
+
+/** What can be done with a finished picture, clip or sound: one button, whatever tool does it (cl-1912). */
+export interface TakeAction {
+  label: string
+  does: string
+  tool: Tool
+  /** Where that take goes. */
+  field: string
+  /** It makes another take of the same box; else a box of its own. */
+  same: boolean
+}
+
+/** What's being asked for of take `number` of a box, and where on the screen. */
+export interface Acting {
+  name: string
+  number: number
+  action: TakeAction
+  x: number
+  y: number
+}
+
+const MEDIA = ["image", "video", "audio"]
+
+/** A tool that can't begin without a file: it works on something finished. */
+const needsFile = (fields: ToolField[]): ToolField | undefined => fields.find((field) => field.type === "slot" && field.required && MEDIA.includes(field.accept ?? ""))
+
+/** Whether `tool` only works on something finished: it's a button there, no model of a box. */
+export const finishes = (tool: Tool): boolean =>
+  Boolean(tool.function) && (tool.workflows?.length ? tool.workflows.some((flow) => flow.on_take) : Boolean(needsFile(tool.fields)))
+
+/** The best of several tools that do the same: the box's own model's, else the best ranked, else the first listed. */
+const better = (own: string | undefined) => (a: Tool, b: Tool) =>
+  Number(b.package === own) - Number(a.package === own) || (b.router_priority ?? 0) - (a.router_priority ?? 0)
+
+/** The buttons on something finished of `kind` (`character` too), in a box whose model is `own`'s. Upscales come with the list that holds them (cl-1912). */
+export function takeActions(kind: string, tools: Iterable<Tool>, own?: string): TakeAction[] {
+  const found = new Map<string, TakeAction[]>()
+  for (const tool of tools) {
+    if (!finishes(tool) || tool.role === "upscale") continue
+    const flow = tool.workflows?.find((held) => held.on_take)
+    const field = flow ? (flow.kinds.includes(kind) ? flow.field : undefined) : tool.fields.find((held) => held.type === "slot" && held.required && held.accept === kind)?.field
+    if (!field || (!flow && tool.hidden_in_palette)) continue
+    const label = flow ? tool.label : toolName(tool)
+    const key = flow ? flow.keyword.toLowerCase() : tool.id
+    found.set(key, [...(found.get(key) ?? []), { label, does: flow?.does || tool.description || label, tool, field, same: tool.makes === kind }])
+  }
+  const rank = better(own)
+  const best = [...found.values()].map((actions) => actions.sort((a, b) => rank(a.tool, b.tool))[0])
+  return best.sort((a, b) => Number(b.same) - Number(a.same) || a.label.localeCompare(b.label))
+}
+
+const known = new WeakMap<ReadonlyMap<string, Tool>, Map<string, TakeAction[]>>()
+
+/** The buttons on the finished take that `view` shows, or on its take `number`: none while it shows something unfinished. */
+export function actionsOn(view: NodeRecord, tools: ReadonlyMap<string, Tool>, number?: number): TakeAction[] {
+  const { asset } = view
+  if (!asset || asset.kind === "text") return []
+  const shown = number === undefined ? shownOf(view, Boolean(asset.fields?.character)) : asset.prefixes?.find((take) => take.number === number && !take.failure)?.main
+  if (!shown) return []
+  const kind = asset.fields?.character ? "character" : asset.kind
+  const own = asset.tool?.split("/").slice(0, -1).join("/") || asset.tool || undefined
+  const kept = known.get(tools) ?? new Map<string, TakeAction[]>()
+  known.set(tools, kept)
+  const key = `${kind} ${own ?? ""}`
+  const found = kept.get(key) ?? takeActions(kind, tools.values(), own)
+  kept.set(key, found)
+  return found
+}
+
+/** `take` in `field` of `tool`, with what was typed there: a mention before the words of a prompt. */
+export function takeIn(tool: Tool, field: string, take: string, typed: Record<string, unknown> = {}): Record<string, unknown> {
+  const prompt = tool.fields.find((held) => held.field === field)?.type === "prompt"
+  const words = prompt && typeof typed[field] === "string" ? typed[field].trim() : ""
+  return { ...typed, [field]: words ? `${take} ${words}` : take }
+}

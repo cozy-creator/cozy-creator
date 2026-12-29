@@ -1,5 +1,6 @@
 import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useRef } from "react"
+import type { BoxEstimate } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
@@ -14,7 +15,7 @@ import { valuesOf } from "./shown"
 /** A render this long or longer shows how long it takes; a shorter one needs no estimate (Paul, 11-15). */
 const SHOWN_MS = 15_000
 /** What's typed settles this long before the estimate is asked again. */
-const SETTLE_MS = 600
+export const SETTLE_MS = 600
 
 /** `about 40 s`, `about 6 min`, `about 1.5 h`: as Calcifer says a time. */
 export function about(ms: number): string {
@@ -22,6 +23,26 @@ export function about(ms: number): string {
   if (seconds < 90) return `about ${Math.max(1, Math.round(seconds))} s`
   if (seconds < 90 * 60) return `about ${Math.round(seconds / 60)} min`
   return `about ${(seconds / 3600).toFixed(1)} h`
+}
+
+/** An estimate's time, from 15 s, or that nothing says. `length`: for a video of how many seconds, where that isn't chosen yet. */
+export function TimeNote({ estimate, length }: { estimate?: BoxEstimate; length?: number }) {
+  if (!estimate) return null
+  const machine = estimate.machine === "local" ? "this computer" : estimate.machine
+  const where = estimate.card ? `${machine}'s ${estimate.card}` : machine
+  if (estimate.run_ms == null) {
+    return estimate.faster ? null : (
+      <span className="render-time" role="note" aria-label="Render time" title={`Nothing has timed it on ${where} yet`}>
+        No time known yet
+      </span>
+    )
+  }
+  if (estimate.run_ms < SHOWN_MS) return null
+  return (
+    <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts${length === undefined ? "" : `. The length is chosen from your prompt as it's rewritten, and a longer video takes longer`}`}>
+      {about(estimate.run_ms)}{length !== undefined && ` for ${length} s`}
+    </span>
+  )
 }
 
 /** Beside Render: how long a render of it runs where it would go now, from 15 s, and Slow here when a rented GPU runs it far faster
@@ -45,26 +66,13 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
     return () => clearTimeout(later)
   }, [store, name, asked, machines])
   const estimate = estimates.get(name)
-  const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
   const faster = Boolean(estimate?.faster)
-  const unknown = estimate != null && estimate.run_ms == null && !faster
-  if (runMs === undefined && !faster && !unknown) return null
-  const machine = estimate?.machine === "local" ? "this computer" : estimate?.machine
+  if (!estimate || (estimate.run_ms != null && estimate.run_ms < SHOWN_MS && !faster)) return null
   // Its length comes from its prompt as it's rewritten: until then the time holds for the length named beside it (cl-1844).
   const length = enhancerMode === "off" ? undefined : lengthNotChosen(lookupTool(tools, view.asset?.tool, view.asset?.kind)?.fields ?? [], valuesOf(view), entry?.inferred_params)
-  const where = estimate?.card ? `${machine}'s ${estimate.card}` : machine
   return (
     <span className="render-notes">
-      {runMs !== undefined && (
-        <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts${length === undefined ? "" : `. The length is chosen from your prompt as it's rewritten, and a longer video takes longer`}`}>
-          {about(runMs)}{length !== undefined && ` for ${length} s`}
-        </span>
-      )}
-      {unknown && (
-        <span className="render-time" role="note" aria-label="Render time" title={`Nothing has timed it on ${where} yet`}>
-          No time known yet
-        </span>
-      )}
+      <TimeNote estimate={estimate} length={length} />
       {faster && (
         <button
           type="button"

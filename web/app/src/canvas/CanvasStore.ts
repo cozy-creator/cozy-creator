@@ -36,6 +36,7 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  With,
   MessageNow,
   WorkNow,
   WorkSay,
@@ -48,6 +49,7 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
+import { type Acting, type TakeAction, takeIn } from "./finished"
 import { modelLabel } from "./palette"
 import {
   DETACH_NUDGE_X,
@@ -501,6 +503,10 @@ export class CanvasStore {
   readonly names = signal(0)
   readonly ahead = signal<Map<number, Ahead>>(new Map())
   readonly menu = signal<{ name: string; x: number; y: number; number?: number } | null>(null)
+  /** What's being asked for of one finished take, before it's rendered. */
+  readonly acting = signal<Acting | null>(null)
+  /** What makes each take that was asked for here with another tool than its box's, by its id: asked again if its cancel is undone. */
+  private withs = new Map<string, With>()
   readonly focusedName = signal<string | null>(null)
   readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   readonly servedRevision = signal(0)
@@ -836,6 +842,11 @@ export class CanvasStore {
     return out[Symbol.iterator]()
   }
 
+  /** The project's boxes, the newest last. */
+  boxes(): Asset[] {
+    return [...this.records.values()].flatMap((rec) => (rec.overlay.kind !== "deleting" && rec.asset) || [])
+  }
+
   private activeRecordByName(name: string): NodeRecord | undefined {
     const id = this.byLocalName.get(name)
     return id ? this.records.get(id) : undefined
@@ -963,6 +974,8 @@ export class CanvasStore {
     this.landings.clear()
     this.unsettled.clear()
     this.notifiedFailedTakes.clear()
+    this.withs.clear()
+    this.acting.set(null)
     this.estimating.clear()
     this.estimates.set(new Map())
     this.typedFrom.clear()
@@ -1545,8 +1558,10 @@ export class CanvasStore {
       .asset(projectId, served)
       .then((detail) => {
         const byNumber = new Map<number, { made_by?: string | null; fields?: Record<string, unknown> | null }>()
+        // Another tool's take says nothing of what the box makes.
+        const apart = new Set(asset.prefixes?.filter((take) => take.with).map((take) => take.number))
         for (const version of detail.versions ?? []) {
-          byNumber.set(version.number, { made_by: version.made_by, fields: version.fields })
+          if (!apart.has(version.number)) byNumber.set(version.number, { made_by: version.made_by, fields: version.fields })
         }
         if (this.active && this.getById(id)) {
           this.versionInputsCache.set(id, { versionsCount, byNumber })
@@ -2524,6 +2539,12 @@ export class CanvasStore {
           notifiedPrefixFailure = true
           this.failed(id, cur.localName, version.failure, version.number)
         }
+      }
+      for (const version of asset.prefixes ?? []) {
+        if (!version.with || version.failure || !asset.pinned || asset.approved === version.number || prevAsset?.prefixes?.some((held) => held.number === version.number)) continue
+        this.note(`${asset.noun === "take" ? "Take" : "Version"} ${version.number} of ${cur.localName} is ready`, undefined, {
+          action: { label: `Use this ${asset.noun}`, run: () => this.pin(this.getById(id)?.localName ?? cur.localName, version.number) },
+        })
       }
       if (asset.failure) {
         const key = assetFailureKey(asset.failure)
@@ -3644,8 +3665,8 @@ export class CanvasStore {
     if (!rec || !asset) return
     const key = rec.localName
     const id = rec.id
-    // A timeline render owns the selected shot/interval, independently of a draft prompt or pickup.
-    const targetedTimeline = Boolean(also.videoShot || also.videoSpan)
+    // A timeline render owns the selected shot/interval, and another tool's take its own fields, independently of a draft prompt or pickup.
+    const targetedTimeline = Boolean(also.videoShot || also.videoSpan || also.with)
     if (!targetedTimeline && !also.take) this.sayLeftOut(key, asset)
     const wasEditingDraft = !targetedTimeline && Boolean(rec.ui.hereWords) && !watched(rec)
     if (wasEditingDraft) this.syncActiveDraftFromLive(id)
@@ -3654,6 +3675,7 @@ export class CanvasStore {
     const take = also.take ?? newTakeId()
     if (!targetedTimeline && !also.take) this.aims.set(id, take)
     also = { ...also, take }
+    if (also.with) this.withs.set(take, also.with)
 
     const local = !targetedTimeline && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
@@ -3688,8 +3710,8 @@ export class CanvasStore {
 
     const aimed = this.aims.get(id) === take
     if (aimed) this.aims.delete(id)
-    if (aimed || wasEditingDraft || Boolean(also.characterLook)) {
-      this.watchTake(key, take, false, true)
+    if (aimed || wasEditingDraft || Boolean(also.characterLook) || also.with) {
+      this.watchTake(key, take, false, !also.with)
     }
     this.clearAssetLevelFailures(id, asset)
     this.updateRecord(id, (cur) => ({
@@ -3729,6 +3751,7 @@ export class CanvasStore {
             video_shot: also.videoShot,
             video_span: also.videoSpan,
             video_makes: also.videoMakes,
+            with: also.with,
             gpus: also.gpus,
             ...(also.asWritten ? { no_enhance: true } : {}),
             ...(also.agreed ? { agreed: also.agreed } : {}),
@@ -3832,6 +3855,9 @@ export class CanvasStore {
       const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
       return failed ? this.askAgain(name, failed) : undefined
     }
+    const failed = viewedFailedVersion(rec)
+    // Asked again by its run, which holds what it was made with.
+    if (failed?.with && failed.run != null) return this.retryRun(rec.id, name, failed.run)
     const also: Also = rec.asset.fields?.character
       ? {
           characterLook: viewedFailedVersion(rec)?.character_look ?? takeScope(rec).look?.id ?? "default",
@@ -3846,6 +3872,16 @@ export class CanvasStore {
       return
     }
     this.run(rec.localName, also)
+  }
+
+  private retryRun(id: NodeId, name: string, run: number) {
+    this.act(id, {
+      changes: [],
+      atOnce: true,
+      send: (_, write) => this.client.retryRun(this.projectId!, run, write.once),
+      done: () => this.readAfter([id]),
+      refused: (error) => this.note(`Couldn't render ${name}`, error),
+    })
   }
 
   join(name: string) {
@@ -4421,12 +4457,21 @@ export class CanvasStore {
     this.setFields(rec.localName, { [field]: words })
   }
 
-  private madeFrom(from: string, asset: Asset, tool: Tool) {
+  /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. */
+  makeFromTake(name: string, number: number | undefined, action: TakeAction) {
+    const rec = this.get(name)
+    if (!rec?.asset) return
+    const take = number === undefined ? `<${rec.localName}>` : `<${rec.localName}.${number}>`
+    this.madeFrom(rec.localName, rec.asset, action.tool, { fields: takeIn(action.tool, action.field, take), name: asName(`${rec.localName} ${action.label.toLowerCase()}`) })
+  }
+
+  private madeFrom(from: string, asset: Asset, tool: Tool, exact?: { fields: Fields; name: string }) {
     const pose = this.poseOf(from)
     const project = this.projectId
     if (!pose || !project) return
     const starting = { ...startingFields(tool), node_kind: tool.makes }
-    const linked = startsFrom(tool, asset.kind, starting, `<${from}>`, true)
+    const linked = exact?.fields ?? startsFrom(tool, asset.kind, starting, `<${from}>`, true)
+    const called = exact?.name ?? asName(tool.name || tool.label)
     const fields = { ...starting, ...linked }
     const row: Asset = {
       name: "",
@@ -4451,7 +4496,7 @@ export class CanvasStore {
     const source = this.idOf(from)!
     let reads: { name?: string } | undefined
     const name = this.place(
-      asName(tool.name || tool.label),
+      called,
       { asset: row },
       at,
       (clear, write, pushes, fields) =>
@@ -4460,10 +4505,10 @@ export class CanvasStore {
           once,
           {
             tool: tool.id,
-            name: asName(tool.name || tool.label),
+            name: called,
             fields,
             kind: tool.makes,
-            reads: (reads ??= { name: this.getById(source)?.serverName ?? undefined }).name,
+            reads: exact ? undefined : (reads ??= { name: this.getById(source)?.serverName ?? undefined }).name,
             at: clear,
             moves: pushes.moves,
             placed: pushes.placed,
@@ -4795,6 +4840,7 @@ export class CanvasStore {
     const canceledLook = rec.asset?.fields?.character
       ? (takingOf(rec)[0]?.characterLook ?? takeScope(rec).look?.id ?? "default")
       : undefined
+    const canceledWith = takingOf(rec).map((take) => this.withs.get(take.id)).find(Boolean)
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -4837,7 +4883,7 @@ export class CanvasStore {
             run: () =>
               asked
                 ? this.askAgain(currentName, asked)
-                : this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : undefined),
+                : this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : { with: canceledWith }),
           },
         })
       },

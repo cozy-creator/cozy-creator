@@ -103,6 +103,7 @@ import type {
   VaultStatus,
   VaultChanged,
   VaultEvent,
+  With,
   WorkNow,
   WorkSay,
   Deleted,
@@ -716,10 +717,15 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
+    also: Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "with" | "pickup" | "takes" | "gpus" | "no_enhance" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
+  }
+
+  /** A run that ended without its result, asked again as it was. */
+  retryRun(id: string, run: number, key: string): Promise<unknown> {
+    return this.write("POST", `${project(id)}/runs/${run}/retry`, {}, key)
   }
 
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
@@ -824,8 +830,8 @@ export class Client {
   }
 
   /** What a render of `names` on this computer alone would do poorly, a line a tool. */
-  fit(id: string, names: string[]): Promise<Fit> {
-    return this.write("POST", `${project(id)}/fit`, { names })
+  fit(id: string, names: string[], made?: With): Promise<Fit> {
+    return this.write("POST", `${project(id)}/fit`, { names, with: made })
   }
 
   /** A tool dropped on the canvas. */

@@ -63,7 +63,7 @@ fn a_part_made_anew_leaves_its_box_as_it_was() {
         // Free too, but not the one named.
         silent_machine(&film.api, "other", root.path().join("other.key")).await;
         has_a_clip(&film);
-        let before = boxes(&film);
+        let (before, draft) = (boxes(&film), film.project.draft_seed("Movie"));
 
         film.asks(Method::POST, "runs", json!({"names": ["Movie"], "on": ["rental"], "with": retake()})).await;
         let rewrite = next(&film, "prompt-enhancer", 0).await;
@@ -73,7 +73,8 @@ fn a_part_made_anew_leaves_its_box_as_it_was() {
         assert!(asked["prompt"].to_string().contains(REWRITTEN) && !asked.to_string().contains("ferry"), "{asked}");
         assert_eq!((&asked["start_s"], &asked["end_s"], first.machine.as_deref()), (&json!(1.0), &json!(3.0), Some("rental")), "{asked}");
         assert!(asked["video"].to_string().contains(film.project.folder.keep(&film.clip).unwrap().trim_start_matches("sha256:")), "{asked}");
-        assert_eq!(boxes(&film), before, "on its way");
+        assert_eq!(boxes(&film), before, "on its way: its words and their rewrite are no box's");
+        assert!(film.project.draft_seed("Movie") == draft && asked["seed"].as_u64().is_some_and(|seed| seed != draft), "it took the seed that the box's next render was made ready with");
 
         film.loses(first.number).await;
         film.is_over().await;
