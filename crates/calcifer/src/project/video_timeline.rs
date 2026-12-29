@@ -668,26 +668,32 @@ pub(super) enum Said {
     Never,
 }
 
-/// How `text` names `name`, in any case. What's spoken (`<d>…</d>`) names nobody, nor does another mention that holds the name.
-pub(super) fn says(text: &str, name: &str) -> Said {
+/// How `text` names `name`, in any case. What's spoken (`<d>…</d>`) names nobody, nor does another mention that holds the name, nor the longer name of one
+/// of `others`: "Mara Lind" isn't Mara.
+pub(super) fn says(text: &str, name: &str, others: &[&str]) -> Said {
     if extract_bracketed_mentions(text).iter().any(|inner| name_key(inner) == name_key(name)) {
         return Said::Mentioned;
     }
-    let (long, wanted) = (name.chars().count(), name.to_lowercase());
     let alone = |next: Option<char>| next.is_none_or(|next| !next.is_alphanumeric());
+    // Where `who` ends if it stands at `at` as words of its own.
+    let ends = |at: usize, who: &str| {
+        let rest = &text[at..];
+        let end = at + rest.char_indices().nth(who.chars().count()).map_or(rest.len(), |(end, _)| end);
+        (!who.is_empty() && text[at..end].to_lowercase() == who.to_lowercase() && alone(text[..at].chars().next_back()) && alone(text[end..].chars().next())).then_some(end)
+    };
     let (mut at, mut spoken) = (0, false);
     while let Some(first) = text[at..].chars().next() {
         let rest = &text[at..];
         if first == '<' && let Some(end) = rest[1..].find(['<', '>', '\n']).filter(|end| rest[1 + end..].starts_with('>')) {
             spoken = match &rest[1..1 + end] { "d" => true, "/d" => false, _ => spoken };
             at += end + 2;
-            continue;
-        }
-        let end = at + rest.char_indices().nth(long).map_or(rest.len(), |(end, _)| end);
-        if !spoken && long > 0 && text[at..end].to_lowercase() == wanted && alone(text[..at].chars().next_back()) && alone(text[end..].chars().next()) {
+        } else if let Some(end) = others.iter().filter(|other| other.len() > name.len()).filter_map(|other| ends(at, other)).max() {
+            at = end;
+        } else if !spoken && let Some(end) = ends(at, name) {
             return Said::Plainly(at..end);
+        } else {
+            at += first.len_utf8();
         }
-        at += first.len_utf8();
     }
     Said::Never
 }
@@ -1184,10 +1190,11 @@ pub(super) fn prepare_shot_inputs(
     // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
     let mut expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
     // H3 only looks at a picture whose name stands in angle brackets. Whoever is taken over is meant by their plain name too, the longer name first.
+    let names: Vec<&str> = whom.values().map(|(name, _)| *name).collect();
     let mut seen: Vec<&str> = whom.values().filter(|(_, key)| key.is_some()).map(|(name, _)| *name).collect();
     seen.sort_by_key(|name| std::cmp::Reverse(name.len()));
     for name in seen {
-        if let Said::Plainly(said) = says(&expanded_prompt, name) {
+        if let Said::Plainly(said) = says(&expanded_prompt, name, &names) {
             expanded_prompt.replace_range(said, &format!("<{name}>"));
         }
     }
