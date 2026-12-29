@@ -590,6 +590,7 @@ pub fn segment_call(
     }
 
     let slot_of = |name: &str, k: &'static str| format_media_tag(k, child[&(name.to_owned(), k)]);
+    let defined = parse_sections(&work).get("subject_definitions").map_or_else(String::new, |s| work[s.body_start..s.body_end].to_owned());
 
     for r in used.iter().filter(|r| r.kind != K::AnchorVideo) {
         let slot = slot_of(&r.name, r.kind.slot_kind());
@@ -659,7 +660,9 @@ pub fn segment_call(
                 _ => format!("<{}> is the {} shown in {slot}.", r.name, r.kind.role_name()),
             }
         };
-        if !r.description.trim().is_empty() {
+        // What its own definition says of a clip or a sound already isn't said again.
+        let said = r.kind.ref_kind() != RefKind::Image && defined.contains(r.description.trim());
+        if !r.description.trim().is_empty() && !said {
             def.push_str(&format!(" {}\n", r.description.trim()));
         }
         definitions.push(def);
@@ -971,7 +974,9 @@ fn apply_author_subject_def_edits(
                     }
                 }
             }
+            // H3 knows a clip or a sound by its label alone, so a definition that only names it leaves the line with the label to be added (cr-812).
             if let Some((first, _)) = leading_mention(trimmed)
+                && parse_media_label(&name_key(first)).is_some()
                 && let Some(ref_idx) = index.lookup(first)
             {
                 let r = &index.pool[ref_idx];

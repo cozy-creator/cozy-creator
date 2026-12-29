@@ -752,5 +752,320 @@
       "overall_soundscape: Soft piano notes that stop, a wooden floor creaking, a clock far away.",
       "non_diegetic_music: N/A"
     ]
+  },
+  {
+    "name": "a video that the text defines by its name alone",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<r1> is the source video.\n\nsummary:\n[reference generation] The street of <r1> at night, in the same order and at the same pace.\n\ndetailed_description:\n[Shot 1] The street of <r1> at night, in the same order and at the same pace.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "r1",
+            "type": "video",
+            "file": "r1_file"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<r1> is the source video.",
+      "<r1> is the video reference in <Video 1>.",
+      "",
+      "summary:",
+      "[reference generation] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "detailed_description:",
+      "[Shot 1] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a video that the text defines with its label",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<r1> is the source video in <Video 1>.\n\nsummary:\n[reference generation] The street of <r1> at night, in the same order and at the same pace.\n\ndetailed_description:\n[Shot 1] The street of <r1> at night, in the same order and at the same pace.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "r1",
+            "type": "video",
+            "file": "r1_file"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<r1> is the source video in <Video 1>.",
+      "",
+      "summary:",
+      "[reference generation] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "detailed_description:",
+      "[Shot 1] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a video that the text calls by its label alone",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<Video 1> is the source video.\n\nsummary:\n[reference generation] The street of <Video 1> at night.\n\ndetailed_description:\n[Shot 1] The street of <Video 1> at night.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "r1",
+            "type": "video",
+            "file": "r1_file"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Video 1> is the source video.",
+      "",
+      "summary:",
+      "[reference generation] The street of <Video 1> at night.",
+      "",
+      "detailed_description:",
+      "[Shot 1] The street of <Video 1> at night.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a described video that the text defines by its name alone",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<r1> is the source video.\n\nsummary:\n[reference generation] The street of <r1> at night, in the same order and at the same pace.\n\ndetailed_description:\n[Shot 1] The street of <r1> at night, in the same order and at the same pace.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "r1",
+            "type": "video",
+            "file": "r1_file",
+            "description": "A wet street with two trams."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<r1> is the source video.",
+      "<r1> is the video reference in <Video 1>. A wet street with two trams.",
+      "",
+      "",
+      "summary:",
+      "[reference generation] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "detailed_description:",
+      "[Shot 1] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "two videos and a picture that the text defines by their names",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<hero> is the man in the red coat.\n<walk> gives the way he walks.\n<street> is the place.\n\nsummary:\n[reference generation] <hero> walks like <walk> down <street>.\n\ndetailed_description:\n[Shot 1] <hero> walks like <walk> down <street>.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "street",
+            "type": "video",
+            "file": "street_file"
+          },
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          },
+          {
+            "key": "walk",
+            "type": "video",
+            "file": "walk_file"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the man in the red coat.",
+      "<walk> gives the way he walks.",
+      "<street> is the place.",
+      "<street> is the video reference in <Video 1>.",
+      "<hero> is the subject shown in <Picture 1>.",
+      "<walk> is the video reference in <Video 2>.",
+      "",
+      "summary:",
+      "[reference generation] <hero> walks like <walk> down <street>.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <hero> walks like <walk> down <street>.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a sound that the text defines by its name alone",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<Subject 1> is the man in <hero>.\n<song> is the voice-timbre reference for <Subject 1> (S1).\n\nsummary:\n[reference generation] <Subject 1> (S1) sings.\n\ndetailed_description:\n[Shot 1] <Subject 1> (S1) sings.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          },
+          {
+            "key": "song",
+            "type": "audio",
+            "file": "song_file"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<Subject 1> is the man in <hero>.",
+      "<song> is the voice-timbre reference for <Subject 1> (S1).",
+      "<hero> is the subject shown in <Picture 1>.",
+      "<Audio 1> is the supplied audio reference for <song>.",
+      "",
+      "summary:",
+      "[reference generation] <Subject 1> (S1) sings.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <Subject 1> (S1) sings.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a described video whose definition says the same",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<r1> is the source video. A wet street with two trams.\n\nsummary:\n[reference generation] The street of <r1> at night, in the same order and at the same pace.\n\ndetailed_description:\n[Shot 1] The street of <r1> at night, in the same order and at the same pace.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "r1",
+            "type": "video",
+            "file": "r1_file",
+            "description": "A wet street with two trams."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<r1> is the source video. A wet street with two trams.",
+      "<r1> is the video reference in <Video 1>.",
+      "",
+      "summary:",
+      "[reference generation] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "detailed_description:",
+      "[Shot 1] The street of <r1> at night, in the same order and at the same pace.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate that the text defines by its name, which H3 isn't shown",
+    "request": {
+      "plate": "plate_file",
+      "edit": "character_swap",
+      "hear_source_audio": false,
+      "duration_s": 5,
+      "prompt": {
+        "text": "subject_definitions:\n<hero> is the man in the red coat.\n<clip> is the source video.\n\nsummary:\n[reference generation] <hero> takes the place of the man in <clip>.\n\ndetailed_description:\n[Shot 1] <hero> takes the place of the man in <clip>.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          }
+        ]
+      }
+    },
+    "told": [
+      "body_swap:",
+      "",
+      "subject_definitions:",
+      "<hero> is the man in the red coat.",
+      "<clip> is the source video.",
+      "<hero> is the subject shown in <Picture 1>.",
+      "",
+      "summary:",
+      "[reference generation] <hero> takes the place of the man in <clip>.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <hero> takes the place of the man in <clip>.",
+      "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate, and a video that the text defines by its name alone",
+    "request": {
+      "plate": "plate_file",
+      "edit": "vfx_edit",
+      "hear_source_audio": false,
+      "duration_s": 5,
+      "prompt": {
+        "text": "subject_definitions:\n<walk> is how he walks.\n\nsummary:\n[reference generation] He walks like in <walk>.\n\ndetailed_description:\n[Shot 1] He walks like in <walk>.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "walk",
+            "type": "video",
+            "file": "walk_file"
+          }
+        ]
+      }
+    },
+    "told": [
+      "vfx_edit:",
+      "",
+      "subject_definitions:",
+      "<walk> is how he walks.",
+      "<walk> is the video reference in <Video 1>.",
+      "<Plate opening> is the world state shown in <Picture 1>: how the set is arranged and where everything in it stands.",
+      "",
+      "summary:",
+      "[reference generation] He walks like in <walk>.",
+      "",
+      "retention_analysis:",
+      "<Plate opening>: attribute_transfer - use the layout of the set in <Picture 1> as a starting point, not its exact frame, framing or moment.",
+      "",
+      "detailed_description:",
+      "[Shot 1] He walks like in <walk>.",
+      "",
+      "overall_soundscape:",
+      "N/A",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
   }
 ]
