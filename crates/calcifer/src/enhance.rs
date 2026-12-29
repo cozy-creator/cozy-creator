@@ -211,6 +211,11 @@ pub(crate) struct Rewriting {
 pub(crate) const UNWRITTEN: &str = "prompt_unwritten";
 
 impl Rewriting {
+    /// What its model is called.
+    pub(crate) fn reads(&self) -> String {
+        if self.mode == EnhancerMode::Qwen4 { "Qwen4".into() } else { self.label.clone() }
+    }
+
     /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
     pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
 
@@ -582,9 +587,8 @@ impl EnhancerService {
 
     /// What `rewriting` comes to ([`Self::enhance`]).
     ///
-    /// Returns a type-erased [`BoxFuture`] to break the async `Send` auto-trait cycle between
-    /// `runs::prepare_scoped` (pre-placement synchronous rewrite for `needs`-referenced inferable
-    /// fields) and `vlm::submit_internal_run` -> `runs::request_vlm`.
+    /// Returns a type-erased [`BoxFuture`] to break the async `Send` auto-trait cycle with
+    /// `vlm::submit_internal_run` -> `runs::request_vlm`.
     pub(crate) fn rewritten<'a>(
         &'a self,
         api: &Arc<Api>,
