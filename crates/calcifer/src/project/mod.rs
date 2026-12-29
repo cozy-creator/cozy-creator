@@ -9281,11 +9281,10 @@ impl Walk {
                 None => None,
             },
         };
-        // Written down before it leaves the walk: whoever follows it finds it in one or the other.
-        let ended = |why: &str| keep_job(self.folder(), self.project.jobs.ended(Job { id: key.clone(), asset: name.clone(), state: JobState::Done, noun: "version".into(), why: Some(why.into()), ..Job::default() }));
         let Some((assembly, prepared_assembly)) = whole else {
             self.say(Told::Said { message: format!("{name}: the shot is made. The video is put together once all of its shots are."), name: Some(name.clone()) });
-            ended("the shot is made");
+            // Written down before it leaves the walk: whoever follows it finds it in one or the other. So below.
+            keep_job(self.folder(), self.project.jobs.ended(Job { id: key.clone(), asset: name.clone(), state: JobState::Done, noun: "shot".into(), why: Some("the shot is made".into()), ..Job::default() }));
             return self.folder().update_walk(|walk| walk.leaves(&key, Left::Made));
         };
         let mut shot_media = BTreeMap::new();
@@ -9322,9 +9321,9 @@ impl Walk {
         let films: Vec<&str> = assembly.required_shots.iter().filter_map(|shot| Some(timeline.shot(shot)?.take.as_ref()?.take_id.as_str())).collect();
         let inputs_key = format::digest(&json!([doc.key_with_enhanced(i, &stand[i].reads, None), asset.video_timeline, films]));
         // The same films in the same order are the video there is.
-        if latest_lock.asset(&name).and_then(folder::Asset::latest_succeeded).is_some_and(|take| take.inputs == inputs_key) {
+        if let Some(take) = latest_lock.asset(&name).and_then(folder::Asset::latest_succeeded).filter(|take| take.inputs == inputs_key) {
             self.say(Told::Said { message: format!("{name}: nothing has changed since its last take, so there's nothing to make."), name: Some(name.clone()) });
-            ended("nothing to do");
+            self.stands(&key, &name, "take", take.number, "nothing to do".into());
             return self.folder().update_walk(|walk| walk.leaves(&key, Left::Stands));
         }
 

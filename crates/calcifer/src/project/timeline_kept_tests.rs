@@ -423,6 +423,8 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         assert_eq!((film.runs().await, film.takes(), film.films("s3").len(), film.versions().len()), (2, [1, 0], 1, 0));
         assert!(film.project.folder.lock().unwrap().asset("Movie").unwrap().films.iter().all(|film| film.seed.is_some()), "nobody can make a film again without its seed");
         assert_eq!(film.told(), [(JobState::Done, "the shot is made".to_owned())]);
+        let job = film.project.jobs.board().jobs.remove(0);
+        assert_eq!((job.number, job.run, job.noun.as_str()), (None, None, "shot"), "told as a take, it's one that stands, and somebody pays for it again");
 
         // The gap closed: two renders asked one after the other make the one shot that's missing once.
         film.changes(|plan| {
@@ -440,6 +442,12 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         film.lands(1).await;
         film.is_over().await;
         assert_eq!((film.runs().await, film.takes(), film.versions().len()), (3, [1, 1], 1), "made and paid twice, or the same video taken twice");
+        // Once more, there's nothing to make: its take is said to stand.
+        render(json!({"names": ["Movie"], "video_makes": [], "on": ["rental"]})).await.unwrap();
+        film.is_over().await;
+        let last = film.project.jobs.board().jobs.pop().unwrap();
+        assert_eq!((last.state, last.why.as_deref(), last.number), (JobState::Done, Some("nothing to do"), Some(film.versions()[0].0)));
+        assert_eq!((film.runs().await, film.versions().len()), (3, 1));
         // Several at once would be the same film several times.
         let several = render(json!({"names": ["Movie"], "n": 3, "on": ["rental"]})).await.map(|_| ()).unwrap_err();
         assert!(several.message.contains("once at a time"), "{several:?}");
