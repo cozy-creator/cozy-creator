@@ -25,6 +25,10 @@ import { onlyHere, type PageFiles } from "./pageFiles"
 import type { NodeRecord } from "./state"
 import { isVideoTimelineNode } from "./timeline/opens"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
+import { holdsPictures } from "./toolchange"
+
+/** An empty box for a picture, a video or a sound whose model was taken off: it asks for one. */
+const wantsModel = (asset: Asset) => ["image", "video", "audio"].includes(asset.kind) && !asset.fields?.character && !holdsPictures(asset)
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 export const HERE_THUMB = 960
@@ -448,7 +452,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     inFrameMode,
     showCorner,
     showFocusActions: !cut && !isTimeline,
-    showToolLine: Boolean(here && !isCropping && !isTimeline && asset?.tool && (isEditingWords || cut)),
+    showToolLine: Boolean(here && !isCropping && !isTimeline && asset && (asset.tool ? isEditingWords || cut : wantsModel(asset))),
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
     showShapeLine: Boolean(here && !isCropping && !isTimeline && asset && asset.kind !== "image" && !isEditingWords && !looking),

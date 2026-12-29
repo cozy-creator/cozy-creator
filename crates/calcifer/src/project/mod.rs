@@ -85,6 +85,9 @@ mod keyed;
 mod media_refs;
 mod character;
 mod video_timeline;
+mod take_with;
+#[cfg(test)]
+mod take_with_tests;
 #[cfg(test)]
 mod character_tests;
 mod view;
@@ -3461,6 +3464,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     run: version.run,
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
+                    with: version.with.clone(),
                     face: character_face(folder, lock, asset, version),
                     said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
@@ -4353,6 +4357,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     }
     let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
     let target_shot = asked.target_video_shot().map(str::to_owned);
+    if let Some(with) = &asked.with {
+        take_with::alone(&asked).map_err(Refusal)?;
+        take_with::put(&api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
+    }
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
         (None, None) if target_shot.is_some() => {
             video_timeline::prepare_snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, target_shot.as_deref()).map_err(Refusal)?;
@@ -4520,6 +4528,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             pickup: pickup.clone(),
             chat: chat.clone(),
             character_look: asked.character_look.clone(),
+            with: asked.with.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
             seed: asked.seeds.get(idx as usize).copied(),
@@ -4732,6 +4741,14 @@ async fn retry(
     if prompt.asked.shot.is_some() {
         return Err(shot_again());
     }
+    // Another tool's take of a box: with that tool again, whatever the box is made with. One canceled left no version to read it from.
+    let seed = crate::runs::asked(&row, &prompt).and_then(|sent| sent.input.get("seed")?.as_u64());
+    if let Some(asked) = prompt.asked.with {
+        let gone = || Refusal(Error::new(Kind::NotFound, "asset_unknown", format!("The box {name} was for isn't in this project any more.")));
+        let named = project.folder.written().map_err(Refusal)?.boxes.into_iter().find(|held| held.id == asked.box_id).ok_or_else(gone)?.name;
+        let again = Runs { seeds: seed.into_iter().collect(), rewriter: prompt.asked.rewriter, with: Some(asked.with), ..chat_work::runs(vec![named], 1, vec![]) };
+        return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, again).await?)).into_response());
+    }
     let lock = project.folder.lock().map_err(Refusal)?;
     let made = lock.assets.values().find_map(|held| {
         let version = held.versions.iter().find(|version| (version.is_failed() || version.stopped()) && version.run == Some(row.number));
@@ -4758,7 +4775,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false, with: None };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -5748,8 +5765,12 @@ pub(super) struct Asking {
 impl Asking {
     /// `folder` as it stands, each box as a render of it would be asked. None: it can't be read.
     pub(super) fn of(api: &Api, folder: &Folder) -> Option<Self> {
+        Self::of_written(api, folder, folder.written().ok()?)
+    }
+
+    /// The same, `folder`'s boxes being `written`.
+    pub(super) fn of_written(api: &Api, folder: &Folder, mut written: written::Written) -> Option<Self> {
         let lock = folder.lock().ok()?;
-        let mut written = folder.written().ok()?;
         for held in &mut written.boxes {
             // A timeline that can't be rendered yet leaves its box as it is.
             let _ = video_timeline::shoot(api, held);
@@ -8772,7 +8793,7 @@ impl Walk {
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
-                                    if !pickup_adds_inferable {
+                                    if !pickup_adds_inferable && next.take.as_ref().is_none_or(|take| take.with.is_none()) {
                                         let _ = vlm_routes::persist_enhanced_prompt(
                                             self.folder(),
                                             &name,
@@ -8863,6 +8884,7 @@ impl Walk {
                 selected_references: selected_references.clone(),
                 omitted_references: omitted_references.clone(),
                 shot: None,
+                with: take_with::kept(doc, i, next.take.as_ref(), &model_key, active_enhanced.as_ref()),
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -9023,7 +9045,7 @@ impl Walk {
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
             let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
-            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), with: next.take.as_ref().and_then(|take| Some(take.with.as_ref()?.tool.clone())), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -9040,6 +9062,7 @@ impl Walk {
                 // Else the seed its draft was predicted with (cl-1123): the request its machine made ready is the one it is sent, and
                 // that item stays listed for it, whatever the box is guessed as before it is sent.
                 version.seed = Some(tried.unwrap_or_else(|| {
+                    if version.with.is_some() { return new_seed() }
                     self.host.api().machines.lists.taking(&self.folder().dir.to_string_lossy(), &name);
                     self.project.take_draft_seed(&name)
                 }));

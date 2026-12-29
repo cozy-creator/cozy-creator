@@ -36,6 +36,8 @@ export interface Bound {
   write(next: unknown): void
   unset(): void
   save(): void
+  /** What Ctrl+Enter in its words asks for, where that isn't the box's render. */
+  submit?(): void
 }
 
 /** A field of the box itself. */
@@ -116,7 +118,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
       view.asset.kind !== "text" &&
       !tool?.no_enhance,
   )
-  const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
+  const submit = bound.submit ?? (field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined)
   const text = (
     <>
       <MentionText

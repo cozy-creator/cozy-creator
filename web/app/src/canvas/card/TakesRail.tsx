@@ -135,7 +135,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   const { drafts, activeDraftId } = useDraftTakes(name)
   const { items, hasTakes } = projectNodeTakes(view, look ? [] : drafts, drafts.length)
-  const canDraft = newTake !== undefined || canDraftNewTake(asset)
+  const canDraft = newTake !== undefined || store.startsTakes(name)
   if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
@@ -186,7 +186,7 @@ export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; na
             data-new-take-btn="true"
             aria-label="New Take"
             title="Create a new draft take copying the newest take"
-            onClick={() => newTake ? newTake() : void store.newDraftTake(name)}
+            onClick={() => newTake ? newTake() : store.startTake(name)}
           >
             <Icon name="plus" />
             <span>New Take</span>

@@ -2,26 +2,21 @@ import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { AUTO_TOOL, AUTO_TOOL_HINT, AUTO_TOOL_LABEL, findAutoTool, isAutoEligibleKind, isAutoTool } from "./autoRoute"
 import { CHARACTER_TOOL, EDIT, TEXT_TOOL } from "./controls"
 import { chatField } from "./chat"
+import { finishes } from "./finished"
 import { madeHere, namesItsPackage, toolName } from "./shown"
 
-// A picture, a video or a sound comes in as a file dropped, or a tool that makes it; words come in as Text. There's no list of blank
-// boxes (Paul, 11-16: "if you want an image node, just drag an image on there, or drag an image tool on there").
+/** What a box can be. Its model is picked in it (cl-1912). */
 export const OPERATIONS = [
   { key: "image", label: "Image", makes: "image" },
-  { key: "upscale_image", label: "Upscale Image", makes: "image" },
-  { key: "character", label: "Character", makes: "image" },
   { key: "video", label: "Video", makes: "video" },
-  { key: "upscale_video", label: "Upscale Video", makes: "video" },
   { key: "audio", label: "Audio", makes: "audio" },
-  { key: "timeline", label: "Video Timeline", makes: "video" },
+  { key: "character", label: "Character", makes: "image" },
   { key: "chat", label: "Chat", makes: "text" },
   { key: "text", label: "Text", makes: "text" },
-  { key: "text_tool", label: "Text Tools", makes: "text" },
+  { key: "timeline", label: "Timeline", makes: "video" },
 ] as const
 
-const OPERATION_KEYS = new Set<string>(OPERATIONS.map((operation) => operation.key))
-
-/** The tools listed, the Video Timeline among them, with Text, which is the page's. */
+/** The tools listed, the Timeline among them, with Text, which is the page's. */
 export const withBuiltIns = (tools: Tool[]): Tool[] => [TEXT_TOOL, CHARACTER_TOOL, ...tools.filter((tool) => tool.id !== TEXT_TOOL.id && tool.id !== CHARACTER_TOOL.id)]
 
 export type Operation = typeof OPERATIONS[number]["key"]
@@ -29,10 +24,8 @@ export interface PaletteEntry {
   key: Operation
   label: string
   makes: string
-  tool?: Tool
-  variants: Tool[]
-  /** Each variant's row, by its id (`labelsOf`). */
-  labels: Map<string, string>
+  /** What can make a new box of it, the first in a project that has none yet. */
+  models: Tool[]
 }
 
 const hasSource = (fields: ToolField[], kind: string): boolean => fields.some((field) =>
@@ -44,29 +37,19 @@ const hasSource = (fields: ToolField[], kind: string): boolean => fields.some((f
 const changes = (tool: Tool) =>
   tool.role === "edit" || tool.role === "post_process" || hasSource(tool.fields, tool.makes)
 
-/** Operations describe the result, driven declaratively by Calcifer's `Tool.category`, `Tool.hidden_in_palette`, and `Tool.role`. */
-export function operationOf(tool: Tool): Operation | null {
-  if (tool.id === EDIT) return "timeline"
-  if (tool.id === CHARACTER_TOOL.id) return "character"
-  if (tool.id === TEXT_TOOL.id) return "text"
-  if (tool.hidden_in_palette || isAutoTool(tool.id) || madeHere(tool.id)) return null
-  if (tool.category && OPERATION_KEYS.has(tool.category)) return tool.category as Operation
-  if (tool.makes === "text") return chatField(tool) ? "chat" : "text_tool"
-  if (tool.makes === "audio") return "audio"
-  if (tool.makes === "image") return tool.role === "upscale" ? "upscale_image" : "image"
-  if (tool.makes === "video") return tool.role === "upscale" ? "upscale_video" : "video"
-  return null
-}
+/** Whether a box of `kind` can hold `tool` as its model. */
+const models = (tool: Tool, kind: string): boolean =>
+  !tool.hidden_in_palette && !isAutoTool(tool.id) && !madeHere(tool.id) && !finishes(tool) && (tool.makes === kind || Boolean(tool.kind_fields?.[kind]))
 
 /** A tool's row in its group: its model, its package's title as its description writes it (Calcifer's `title`: MiniMax H3, Qwen-Image-2.1),
  *  and for a video edit what it does too, its model said once: MiniMax H3 Edit beside MiniMax H3. */
 export const modelLabel = (tool: Tool) => {
-  if (tool.id === EDIT) return "Video Timeline"
+  if (tool.id === EDIT) return "Timeline"
   if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
   // Its package's title says nothing of what it makes of the words: its box calls itself by both, too.
-  if (operationOf(tool) === "text_tool") return toolName(tool)
+  if (tool.makes === "text" && tool.function && !chatField(tool)) return toolName(tool)
   const title = tool.package_title || tool.label
-  if (operationOf(tool) !== "video" || !changes(tool) || !tool.label || title.toLowerCase().endsWith(tool.label.toLowerCase())) return title
+  if (tool.makes !== "video" || !changes(tool) || !tool.label || title.toLowerCase().endsWith(tool.label.toLowerCase())) return title
   return namesItsPackage(tool) ? tool.label : `${title} ${tool.label}`
 }
 
@@ -93,28 +76,33 @@ function inGroup(tools: Tool[]): { variants: Tool[]; labels: Map<string, string>
   return { variants: keyed.map(({ tool }) => tool), labels }
 }
 
-/** Listed only while there is a tool for them. */
-const ONLY_WITH_TOOLS = new Set<Operation>(["audio", "text_tool"])
-
-/** Stable operation rows; executable choices live in the node's model control. */
+/** The kinds of boxes there are: audio only while something makes it, and none names a model. */
 export function paletteEntries(tools: Tool[]): PaletteEntry[] {
-  const available = withBuiltIns(tools)
-  const operations = new Map(available.map((tool) => [tool, operationOf(tool)]))
   return OPERATIONS.flatMap((operation) => {
-    const { variants, labels } = inGroup(available.filter((tool) => operations.get(tool) === operation.key))
-    if (ONLY_WITH_TOOLS.has(operation.key) && !variants.length) return []
-    // A single tool that makes text says its own name: nobody knows what "Text Tools" would do.
-    const label = operation.key === "text_tool" && variants.length === 1 ? (labels.get(variants[0].id) ?? operation.label) : operation.label
-    return [{ ...operation, label, tool: variants[0], variants, labels }]
+    const own = { character: CHARACTER_TOOL.id, text: TEXT_TOOL.id, timeline: EDIT }[operation.key as string]
+    const held = own ? withBuiltIns(tools).filter((tool) => tool.id === own) : tools.filter((tool) => models(tool, operation.makes))
+    if (operation.key === "audio" && !held.length) return []
+    const first = (tool: Tool) => (operation.key === "chat" && !chatField(tool) ? 1 : 0)
+    const best = [...held].sort((a, b) => first(a) - first(b) || (b.router_priority ?? 0) - (a.router_priority ?? 0))
+    return [{ ...operation, models: best }]
   })
+}
+
+/** The model a new box of `entry` holds: what the project's newest such box has, so nothing of it is remembered outside the project. */
+export function modelFor(entry: PaletteEntry, boxes: Iterable<Pick<Asset, "tool" | "kind">>): Tool | undefined {
+  let last: Tool | undefined
+  for (const box of boxes) {
+    const held = box.tool && box.kind === entry.makes && entry.models.find((tool) => box.tool === tool.id || box.tool?.startsWith(`${tool.id}/`) || box.tool?.startsWith(`${tool.id}@`))
+    if (held) last = held
+  }
+  return last ?? entry.models[0]
 }
 
 /** A tool attaches to the kind it produces. Timeline is a removable video tool; `cozy/auto` fits image, video, and audio nodes. */
 export function toolFitsNode(tool: Tool, asset: Pick<Asset, "kind">): boolean {
   if (tool.id === TEXT_TOOL.id || tool.id === CHARACTER_TOOL.id) return false
   if (isAutoTool(tool.id)) return isAutoEligibleKind(asset.kind)
-  if (tool.hidden_in_palette) return false
-  return (!madeHere(tool.id) || tool.id === EDIT) && tool.makes === asset.kind
+  return tool.id === EDIT ? asset.kind === tool.makes : models(tool, asset.kind)
 }
 
 export interface ModelSwitcherOption {

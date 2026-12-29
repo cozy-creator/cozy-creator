@@ -18,6 +18,7 @@ import { type Ask, asked, giveUp } from "../app/making"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
+import { TakeActionPanel } from "./TakeActionPanel"
 import { CARD_WIDTH, CanvasStore, type ElementNode } from "./CanvasStore"
 import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { TEXT_TOOL } from "./controls"
@@ -528,6 +529,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       )}
       {opened && <Addressed name={opened} enter={camera.enterAddressed} leave={camera.leaveHere} pendingRenameTo={camera.pendingRenameTo} />}
       {active && <AssetMenu />}
+      {active && <TakeActionPanel />}
       {comparing && readable && read?.assets && (
         <Suspense fallback={null}>
           <CompareTakes project={readable} assets={read.assets} />

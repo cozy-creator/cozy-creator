@@ -29,10 +29,10 @@ function ToolName({ name }: { name: string }) {
     (element) => Boolean(wrapRef.current?.contains(element)),
     () => setOpen(false),
   )
-  if (!asset?.tool) return null
+  if (!asset) return null
   const auto = isAutoTool(asset.tool)
   const tool = lookupTool(tools, asset.tool, asset.kind)
-  const displayName = auto ? AUTO_TOOL_LABEL : tool ? toolName(tool) : asset.tool
+  const displayName = auto ? AUTO_TOOL_LABEL : tool ? toolName(tool) : (asset.tool ?? "Choose a model")
   const options = asset.timeline ? [] : modelSwitcherOptions(asset, tools)
   const canSwitch = !asset.timeline && options.length > 0
   const tooltip = auto
@@ -44,7 +44,9 @@ function ToolName({ name }: { name: string }) {
   const selectTool = (nextToolId: string) => {
     setOpen(false)
     if ((isAutoTool(nextToolId) && auto) || nextToolId === asset.tool) return
-    store.setTool(name, nextToolId)
+    const next = asset.tool ? undefined : options.find((option) => option.id === nextToolId)?.tool
+    if (next) store.putTool(name, next)
+    else store.setTool(name, nextToolId)
   }
 
   return (
@@ -84,7 +86,7 @@ function ToolName({ name }: { name: string }) {
           )}
         </>
       )}
-      <button
+      {asset.tool && <button
         type="button"
         title={`Take ${displayName} off`}
         aria-label={`Remove ${asset.kind} tool`}
@@ -94,7 +96,7 @@ function ToolName({ name }: { name: string }) {
         }}
       >
         <Icon name="close" />
-      </button>
+      </button>}
       {canSwitch && open && (
         <div
           className="tool-switcher-menu canvas-control"
@@ -171,7 +173,7 @@ export function ToolLine({ name, view, width }: { name: string; view: NodeRecord
   useEffect(() => {
     if (auto) setPicking(false)
   }, [auto])
-  if (!view.asset?.tool) return null
+  if (!view.asset) return null
   return (
     <div className="image-controls tool-line canvas-control" style={{ "--image-control-width": `${width}px` } as CSSProperties}>
       <div className="image-version-row">

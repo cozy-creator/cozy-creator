@@ -1,7 +1,7 @@
 import type { ChatUi } from "../chat"
 import type { Pasted } from "../pasted"
 import { same } from "../words"
-import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing, With } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -40,6 +40,8 @@ export interface Also {
   readonly on?: string
   readonly gpus?: number
   readonly agreed?: Agreed
+  /** Made with this tool and these fields in place of the box's own. */
+  readonly with?: With
   /** Its prompt isn't rewritten first. */
   readonly asWritten?: boolean
   /** What a chat is asked: its prompt field is only the composer. */

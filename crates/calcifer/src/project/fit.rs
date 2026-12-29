@@ -97,8 +97,12 @@ async fn judged(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refusal
 
 async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refusal> {
     let project = api.projects.get(api, id)?;
+    let mut written = project.folder.written().map_err(Refusal)?;
+    if let Some(with) = &asked.with {
+        super::take_with::put(api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
+    }
     let (targets, boxes, dir) = {
-        let doc = Doc::load(&project.folder).map_err(Refusal)?;
+        let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
         let mut targets: BTreeMap<String, Vec<(String, String, Map<String, Value>)>> = BTreeMap::new();
         let mut boxes = vec![];
         for i in rendered(&doc, asked) {
@@ -111,7 +115,7 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     };
     let hub = api.machines.hubs.default_origin();
     // What each box's render would send, which its function's needs rules read (cl-1103).
-    let asking = (!boxes.is_empty()).then(|| super::Asking::of(api, &project.folder)).flatten();
+    let asking = (!boxes.is_empty()).then(|| super::Asking::of_written(api, &project.folder, written)).flatten();
     let estimating = estimates(api, &project.id, &dir, &hub, boxes, asking.as_ref());
     // A machine that hasn't said what it has can't be judged: nothing is said of it.
     let Some(gpus) = gpus(api) else { return Ok(Fit { estimates: estimating.await, ..Fit::default() }) };
@@ -869,7 +873,7 @@ mod tests {
             }});
             let applied = crate::project::apply::apply(State(api.clone()), Path(film.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
             assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
-            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()] }).await.map_err(|refused| refused.0.into_message()).unwrap();
+            let fit = judged(&api, &film, &FitAsk { names: vec!["line".into(), "picture".into()], with: None }).await.map_err(|refused| refused.0.into_message()).unwrap();
             let said: Vec<_> = fit.estimates.iter().map(|one| (one.name.as_str(), one.machine.as_str(), one.run_ms)).collect();
             assert_eq!(said, [("picture", "card", None)]);
             api.down().await.unwrap();

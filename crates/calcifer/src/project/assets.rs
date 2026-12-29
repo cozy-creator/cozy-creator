@@ -42,7 +42,7 @@ fn own_lines(name: &str) -> Error {
 }
 
 /// What `tool` makes, as the project last read it, else as reading it now says: none when it can't be read, which refuses nothing.
-async fn made_by(api: &Arc<Api>, folder: &folder::Folder, tool: &str) -> Option<String> {
+pub(super) async fn made_by(api: &Arc<Api>, folder: &folder::Folder, tool: &str) -> Option<String> {
     let plain = format::plain_tool(tool, folder);
     if tool::is_auto(&plain) {
         return None;

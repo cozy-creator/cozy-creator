@@ -1703,7 +1703,7 @@ fn watch_shot_diagnosis_retry_limit_candidate_films_single_undo_and_note_protect
     });
 }
 
-fn snapshot_tree_files(dir: &Path) -> BTreeSet<PathBuf> {
+pub(super) fn snapshot_tree_files(dir: &Path) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;

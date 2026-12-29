@@ -10,6 +10,7 @@ import {
   type NodeRecord,
 } from "../CanvasStore"
 import { compactAutoWords, shapeFallback } from "../cardViewModel"
+import { actionsOn } from "../finished"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
 import { onlyHere } from "../pageFiles"
@@ -101,6 +102,8 @@ export interface Presentation {
   duration: string
   /** Its file says it turns, not plays (xs-180): marked at rest, as before the board (cl-1131). */
   orbit: boolean
+  /** What it shows is finished, and something can be done with it. */
+  more: boolean
   /** Plain un-tooled Text note: receives subtle note styling on canvas. */
   plainNote: boolean
   /** Host node name when attached to another node's right edge. */
@@ -256,6 +259,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     shape: shapeOf(view, tools), from, progress,
     duration: shown?.duration_ms ? clock(shown.duration_ms) : "",
     orbit: shown?.field === "video" && !shown.absent && orbitOf(shown) !== null,
+    more: !onItsWay && actionsOn(view, tools).length > 0,
     plainNote: isPlainTextNode(asset),
     attachedTo: view.ui.attachedTo,
     collapsed: Boolean(view.ui.collapsed && asset?.kind === "text"),
