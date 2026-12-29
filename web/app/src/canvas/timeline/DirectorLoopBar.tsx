@@ -271,6 +271,7 @@ export function DirectorLoopBar({
               </label>
             </div>
           )}
+          {loop.status_message && <div className="dl-msg" role="status">{loop.status_message}</div>}
           <div className="dl-actions">
             <button
               type="button"

@@ -1155,7 +1155,7 @@ fn never_rents_rejects_on_new_and_stops_cleanly_when_no_ready_machine() {
         .expect("On::New must be rejected");
         assert_eq!(rent_err.code, "director_loop_no_rent");
 
-        // Starting with no ready machine stops cleanly with exact NO_READY_MACHINE_MSG!
+        // Without a ready machine nothing starts, and the proposal stays (cl-1910): the person can start it once one is there.
         let (view, runner) = director_loop::prepare_start(
             &api,
             &project,
@@ -1168,8 +1168,9 @@ fn never_rents_rejects_on_new_and_stops_cleanly_when_no_ready_machine() {
         .await
         .unwrap();
         assert!(runner.is_none(), "must not spawn runner when no ready machine");
-        assert_eq!(view.status, DirectorLoopStatus::Stopped);
-        assert_eq!(view.status_message, NO_READY_MACHINE_MSG);
+        assert_eq!(view.status, DirectorLoopStatus::Proposed);
+        assert!(view.status_message.contains(NO_READY_MACHINE_MSG) || view.status_message.contains("is starting"), "{}", view.status_message);
+        assert_eq!(view.renders_used, 0);
 
         api.down().await.unwrap();
     });

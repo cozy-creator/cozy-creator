@@ -861,6 +861,11 @@ pub(super) async fn requote(api: &Arc<Api>, project: &Project, name: &str) -> Re
     project.require_view()?;
     if let Some(mut state) = load_and_reconcile(api, project, &asked.box_id)?.filter(|state| *state == asked) {
         let renders = state.max_renders;
+        if quote.target_machine.is_some() {
+            state.status_message.clear();
+        } else if state.status_message.contains(IS_STARTING) && own_is_up(api) {
+            state.status_message = format!("{NO_READY_MACHINE_MSG} Start it once one is.");
+        }
         state.quoted(quote, renders);
         if state != asked {
             save_state(project, &state)?;
@@ -1259,7 +1264,7 @@ pub(super) async fn execute_propose_loop(
         in_flight_shot: None,
         uncounted_runs: Vec::new(),
         rationale: args.rationale.trim().to_owned(),
-        status_message: "Awaiting explicit approval click to start rendering.".to_owned(),
+        status_message: String::new(),
         message_undo_tag: Some(format!("director_loop:{proposal_id}")),
         current_shot_id: None,
         latest_film_by_shot: BTreeMap::new(),
@@ -2601,13 +2606,16 @@ pub(super) async fn prepare_start(
     }
 
     if quote.target_machine.is_none() {
-        state.status = DirectorLoopStatus::Stopped;
-        state.status_message = NO_READY_MACHINE_MSG.to_owned();
-        save_state(project, &state)?;
-        let view = state.to_view();
-        keyed::answering(axum::http::StatusCode::OK, &view);
-        crate::events::project_changed(&project.folder.dir);
-        return Ok((view, None));
+        let own = comes_up(api, project, &req.on);
+        state.status_message = match own {
+            true => format!("{IS_STARTING}. Start the loop once it's up."),
+            false => format!("{NO_READY_MACHINE_MSG} Start it once one is."),
+        };
+        let answer = waits(project, state);
+        if own {
+            starts_own(api, project, box_id);
+        }
+        return answer;
     }
     known_price(&quote)?;
 
@@ -2798,8 +2806,17 @@ pub(super) async fn prepare_resume(
     }
     if quote.target_machine.is_none() {
         state.other_machine = None;
-        state.status_message = format!("{} isn't ready any more, and neither is another. The loop doesn't rent any: Go on once one is, or Stop to end it.", state.target_machine.as_deref().unwrap_or("Its machine"));
-        return waits(project, state);
+        let was = state.target_machine.as_deref().unwrap_or("Its machine");
+        let own = comes_up(api, project, &[]);
+        state.status_message = match own {
+            true => format!("{was} isn't ready any more. {IS_STARTING}: Go on once it's up, or Stop to end it."),
+            false => format!("{was} isn't ready any more, and neither is another. The loop doesn't rent any: Go on once one is, or Stop to end it."),
+        };
+        let answer = waits(project, state);
+        if own {
+            starts_own(api, project, box_id);
+        }
+        return answer;
     }
     known_price(&quote)?;
     if let Some(sum) = req.max_usd_micros {
@@ -2833,7 +2850,45 @@ pub(super) async fn prepare_resume(
 /// Whether a machine costs what was shown for it.
 fn price_is(quote: &ReadyMachineQuote, shown: Option<u64>) -> bool { quote.is_local_machine && shown.is_none() || quote.hourly_usd_micros.is_some() && quote.hourly_usd_micros == shown }
 
-/// It stays paused, and says why.
+pub(super) const IS_STARTING: &str = "This computer's machine is starting";
+
+/// Whether this computer's own machine, which sleeps until it's used, isn't up yet and the loop may go there.
+fn comes_up(api: &Arc<Api>, project: &Project, on: &[On]) -> bool {
+    let own = On::Machine("local".to_owned());
+    let may = placement::candidates(api, &placement::Work::named(Some(&project.id), on)).is_ok_and(|found| found.machines.contains(&own));
+    may && !own_is_up(api) && api::calcifer::local_usable("local").is_ok() && platform::Os::CURRENT.local_inference()
+}
+
+/// Whether it runs and has said what it has.
+fn own_is_up(api: &Api) -> bool { api.machines.local_runs() && api.machines.frame("local").is_some_and(|frame| frame.booting.is_none()) }
+
+/// Starts it. If it can't, box `box_id`'s loop says why.
+fn starts_own(api: &Arc<Api>, project: &Arc<Project>, box_id: String) {
+    let (machines, project) = (api.machines.clone(), project.clone());
+    tokio::spawn(async move {
+        let Err(why) = machines.local_up().await else { return };
+        tracing::warn!("the director loop's start of this computer's machine: {}", why.message);
+        if let Err(untold) = didnt_start(&project, &box_id, &why.message).await {
+            tracing::warn!("the director loop couldn't say so: {}", untold.message);
+        }
+    });
+}
+
+/// Where box `box_id`'s loop says that this computer's machine is starting, it says now why it didn't.
+pub(super) async fn didnt_start(project: &Project, box_id: &str, why: &str) -> Result<(), Error> {
+    let _access = vault::admit_root(&project.root).await?;
+    project.require_view()?;
+    let Some(raw) = project.folder.director_loop(box_id)? else { return Ok(()) };
+    let mut state: DirectorLoopState = serde_json::from_str(&raw).map_err(|e| Error::internal("director_loop_decode", e.to_string()))?;
+    if state.status_message.contains(IS_STARTING) {
+        state.status_message = format!("This computer's machine couldn't start: {why}");
+        save_state(project, &state)?;
+        crate::events::project_changed(&project.folder.dir);
+    }
+    Ok(())
+}
+
+/// It stays as it is, proposed or paused, and says why.
 fn waits<T>(project: &Arc<Project>, state: DirectorLoopState) -> Result<(DirectorLoopView, Option<T>), Error> {
     save_state(project, &state)?;
     let view = state.to_view();
@@ -3951,6 +4006,12 @@ async fn run_approved_loop(
                             } else {
                                 let attempts = state.attempts_for(&args.shot_id);
                                 let max_attempts = state.max_attempts_per_shot();
+                                let same_again = {
+                                    let _access = vault::admit_root(&project.root).await?;
+                                    project.require_view()?;
+                                    let (live_name, _, _) = director_chat::current_box_by_id(&project, &box_id, &box_name)?;
+                                    would_be_the_same(&project, &live_name, &args.shot_id)?.filter(|(film, _)| state.latest_film_by_shot.get(&shot_key) == Some(film))
+                                };
                                 // The last film is judged before another is paid, whatever Qwen4 has changed since: it's in view, and what's wrong is said.
                                 let mut retry_reject: Option<Did> = None;
                                 {
@@ -4011,6 +4072,17 @@ async fn run_approved_loop(
 
                                 if let Some(rej) = retry_reject {
                                     rej
+                                } else if let Some((film_id, seed)) = same_again {
+                                    Did::failed(
+                                        json!({
+                                            "status": "same_film_again",
+                                            "shot_id": args.shot_id,
+                                            "film_id": film_id,
+                                            "message": format!("The user has set seed {seed} for shot `{}`, and nothing about it has changed since film `{film_id}`: the very same film would come out. Nothing was rendered. Change its words or its references so that what was wrong comes out right, then render it again.", args.shot_id),
+                                        })
+                                        .to_string(),
+                                        "Nothing changed since that film",
+                                    )
                                 } else if let Some(film) = there {
                                     state.made(&args.shot_id, &film.id);
                                     save_state(&project, state)?;
@@ -5016,6 +5088,18 @@ fn plays_now(project: &Project, name: &str, shot_id: &str) -> Result<Option<Stri
     Ok(shot_now(project, name, shot_id)?.and_then(|(shot, says, films)| {
         films.into_iter().find(|film| film.of_shot.as_ref().is_some_and(|of| of.suits(&says, shot.frames))).map(|film| film.id)
     }))
+}
+
+/// The film of shot `shot_id` that a render would only make once more, and its seed: the person has set that seed, and the film was made for just what the shot
+/// says now. Without a seed of theirs each render draws a new one.
+fn would_be_the_same(project: &Project, name: &str, shot_id: &str) -> Result<Option<(String, u64)>, Error> {
+    let Some((shot, says, films)) = shot_now(project, name, shot_id)? else { return Ok(None) };
+    let doc = Doc::load(&project.folder)?;
+    let of_box = || doc.find(name).and_then(|i| doc.inputs_of(i).get("seed").and_then(Value::as_u64));
+    let Some(seed) = shot.seed.or_else(of_box) else { return Ok(None) };
+    // One that was chosen for other words than its own was made for more than one thing.
+    let same = |film: &&Version| film.seed == Some(seed) && film.of_shot.as_ref().is_some_and(|of| of.made_for.len() == 1 && of.frames == shot.frames && of.suits(&says, shot.frames));
+    Ok(films.first().filter(same).map(|film| (film.id.clone(), seed)))
 }
 
 /// Takes the acceptance back of each shot that doesn't play its accepted film any more, and says of each what's to be done. A shot that plays another film

@@ -445,8 +445,11 @@ impl Machines {
     /// `record_test_frame` of a machine whose Status stream is open. What this computer says itself is no longer followed.
     #[cfg(test)]
     pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
-        if name == "local" && let Some((_, _, task)) = lock(&self.watching).remove(name) {
+        let followed = (name == "local").then(|| lock(&self.watching).remove(name)).flatten();
+        if let Some((_, _, task)) = followed {
             task.abort();
+            // It ends at its next pause only: what it's just writing down would come after this frame.
+            tokio::task::block_in_place(|| while !task.is_finished() { std::thread::sleep(Duration::from_millis(1)) });
         }
         self.record_test_frame(name, frame);
         let mut seen = lock(&self.seen);
