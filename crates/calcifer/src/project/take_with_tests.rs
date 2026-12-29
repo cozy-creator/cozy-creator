@@ -56,7 +56,7 @@ async fn rewritten(film: &Film) -> RunRow {
     next(film, "minimax-h3/generate", 0).await
 }
 
-async fn retried(film: &Film, run: &RunRow) {
+pub(super) async fn retried(film: &Film, run: &RunRow) {
     let said = reqwest::Client::new().post(format!("{}/runs/{}/retry", film.at, run.number)).header("Idempotency-Key", format!("again-{}", run.number)).send().await.unwrap();
     assert!(said.status().is_success(), "{}", said.text().await.unwrap());
 }

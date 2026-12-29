@@ -4569,7 +4569,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             with: asked.with.clone(),
             video_shot: asked.video_shot.clone(),
             video_span: asked.video_span.clone(),
-            seed: asked.seeds.get(idx as usize).copied(),
+            // Each upscale is a run of its own, a retried one too.
+            seed: asked.seeds.get(idx as usize).copied().filter(|_| asked.with.as_ref().is_none_or(|with| with.of.is_none())),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance
                 || asked.character_look.is_some()

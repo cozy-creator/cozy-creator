@@ -138,9 +138,12 @@ fn a_takes_upscales_are_beside_it_and_no_takes() {
             assert_eq!(refused.code, code, "{refused:?}");
         }
         assert_eq!(failed().await, why, "a refused ask changes nothing");
-        film.asks(Method::POST, "runs", upscale()).await;
+        super::take_with_tests::retried(&film, &lost).await;
         assert_eq!(failed().await, Value::Null, "asked again");
-        film.loses(next(&film, "seedvr2/upscale", lost.number).await.number).await;
+        let again = next(&film, "seedvr2/upscale", lost.number).await;
+        assert_eq!(take(&film, 1).await["upscaling"][0]["upscale_of"], ORIGINAL, "of the same take");
+        assert_ne!(sent(&again)["seed"], sent(&lost)["seed"], "a run of its own");
+        film.loses(again.number).await;
         film.is_over().await;
         assert_ne!(failed().await["id"], why["id"]);
         film.api.down().await.unwrap();

@@ -9,7 +9,7 @@ use serde_json::Map;
 use super::{Doc, films::changed, find, folder::{self, Folder, Lock, UPSCALE, Version}, history::{self, Took}, keyed};
 use crate::api::{Api, Refusal, parse};
 
-fn unknown(name: &str) -> Error {
+pub(super) fn unknown(name: &str) -> Error {
     Error::new(Kind::NotFound, "upscale_unknown", format!("{name} has no such upscale any more."))
 }
 
