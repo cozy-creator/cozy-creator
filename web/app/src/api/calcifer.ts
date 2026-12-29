@@ -967,7 +967,7 @@ export type DirectorLoopToggle = { enabled: boolean, };
 
 export type DirectorLoopToggled = { box_id: string, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
 
-export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number }, 
+export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number },
 /**
  * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
  */
