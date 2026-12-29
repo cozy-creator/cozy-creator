@@ -344,6 +344,49 @@ fn a_person_agrees_once_to_what_models_take_of_their_computer() {
     });
 }
 
+/// Without room for its model a person's render waits, and says that it goes on by itself. One that nobody is there for ends with why. Not
+/// while a model in use there takes the room, which Cozy clears once it's over: several boxes rendered in one go come one after the other.
+#[test]
+fn a_script_waits_for_no_room_that_never_comes() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        for name in ["Mine", "Script", "Next"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        let large = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some("500GB".into()) };
+        let _ = crate::settings::patch(State(api.clone()), axum::Json(large)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let _runs = here(&api, 53, 40);
+        let has = |model: &str| {
+            let mut frame = api.machines.frame("local").unwrap();
+            frame.models = vec![v1::Model { model: model.into(), total_bytes: 40 * GB, unique_bytes: 40 * GB, ..Default::default() }];
+            api.machines.stream_test_frame("local", frame);
+            api.calcifer.machine_changed();
+        };
+        let render = async |name: &str, unattended: bool| renders(&api, &project, json!({"names": [name], "on": ["local"], "no_enhance": true, "downloads": true, "unattended": unattended})).await;
+        let failed = |name: &str| project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone()).map(|failed| failed.error);
+        let says = |name: &str| project.jobs.board().said.iter().filter(|said| said.names == [name]).map(|said| said.message.clone()).collect::<Vec<_>>();
+        let waits = async |n: usize| comes(&project, "its wait", async { while held(&project).len() != n { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+
+        // Another run uses it: it goes by itself after that.
+        has("prunaai/another");
+        render("Mine", false).await;
+        waits(1).await;
+        render("Next", true).await;
+        waits(2).await;
+        assert!(says("Mine")[0].ends_with("It waits, and goes on by itself once there's room."), "{:?}", says("Mine"));
+        // Qwen4 never does.
+        has(QWEN4);
+        comes(&project, "its end", async { while failed("Next").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        let why = failed("Next").unwrap();
+        assert_eq!((&*why.code, why.message.contains("This needs 6 GB of models, and this computer has room for 3 GB. 53 GB is free, and Cozy leaves 50 GB free.")), ("machine_disk_full", true), "{why:?}");
+        render("Script", true).await;
+        comes(&project, "the script's end", async { while failed("Script").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(says("Script").iter().filter(|said| said.contains("It waits")).count(), 0);
+        // The person's still waits.
+        assert_eq!((held(&project).len(), failed("Mine").is_none()), (1, true));
+        api.down().await.unwrap();
+    });
+}
+
 /// Models may take 60 GB of this computer, which has 26 of them.
 async fn little(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, platform::lock::Held) {
     let (api, project) = room_for_10(root).await;

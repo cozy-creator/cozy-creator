@@ -4493,7 +4493,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
-    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes: takes.into(), order: None, downloads: asked.downloads, agreed: BTreeMap::new() };
+    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes: takes.into(), order: None, downloads: asked.downloads, unattended: asked.unattended, agreed: BTreeMap::new() };
     actions::answers(&mut ask, &doc, &lock, vec![]);
     Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join && asked.target_video_shot().is_none(), lines: lines.into_inner() })
 }
@@ -4703,7 +4703,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -5855,10 +5855,14 @@ const QUOTE_ATTEMPTS: u32 = 5;
 /// A quote going longer than this says so, and what it's waiting on, in the project's walk log.
 const LONG_QUOTE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The code of a job that no machine gave a quote.
+const UNQUOTED: &str = "quote_unavailable";
+
 /// Why a job has no quote; `gave_up`: its reads didn't answer after every attempt, so the job fails at its turn, never waits on.
 /// `silent`: the machines of its that didn't answer, which its failure names.
 #[derive(Clone)]
 struct Unquoted {
+    code: &'static str,
     why: String,
     gave_up: bool,
     silent: Vec<String>,
@@ -5924,7 +5928,7 @@ enum Act {
     /// Its quote is being read: it has its turn once that is in (`Done::Quoted`).
     Quoting { id: usize },
     /// Its quote's reads didn't answer after every attempt: it fails, in one line, and never waits on them (xs-199).
-    Unquoted { id: usize, ask: Arc<Ask>, key: String, asset: String, kind: String, inputs: Option<String>, message: String, silent: Vec<String> },
+    Unquoted { id: usize, ask: Arc<Ask>, key: String, asset: String, kind: String, inputs: Option<String>, code: &'static str, message: String, silent: Vec<String> },
     Tool { id: usize, ask: Arc<Ask>, doc: Arc<Doc>, stand: Arc<Vec<Standing>>, lock: Arc<Lock>, i: usize },
 }
 
@@ -6738,8 +6742,8 @@ impl Walk {
                         attempt += 1;
                         tokio::time::sleep(wait).await;
                     }
-                    Err(Unquotable::Again(why)) => break Err(Unquoted { why: format!("Cozy couldn't get an estimate from its machines after {QUOTE_ATTEMPTS} tries: {}", inner(&why)), gave_up: true, silent: vec![] }),
-                    Err(Unquotable::Not(why)) => break Err(Unquoted { why, gave_up: false, silent: vec![] }),
+                    Err(Unquotable::Again(why)) => break Err(Unquoted { code: UNQUOTED, why: format!("Cozy couldn't get an estimate from its machines after {QUOTE_ATTEMPTS} tries: {}", inner(&why)), gave_up: true, silent: vec![] }),
+                    Err(Unquotable::Not(why)) => break Err(Unquoted { code: UNQUOTED, why, gave_up: false, silent: vec![] }),
                     Ok((mut job, package)) => {
                         // Asked of a person only where it goes to their own computer, and its models have less than Cozy needs.
                         let asks = self.host.api().machines.models_budget().is_none_or(|within| within < ::api::room::ENOUGH);
@@ -7124,7 +7128,8 @@ impl Walk {
                             if named {
                                 info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(rewrite.as_ref().map_or(&placement.offers[..], std::slice::from_ref)));
                             }
-                            roomless.push(Told::Warning { message: format!("{}: {}{}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
+                            let waits = if held.offer.roomless.as_ref().is_some_and(|disk| !disk.waits && !disk.never()) { " It waits, and goes on by itself once there's room." } else { "" };
+                            roomless.push(Told::Warning { message: format!("{}: {}{}{waits}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
                         }
                     }
                     walker.unable.insert(unsent.key.clone(), held);
@@ -7145,7 +7150,7 @@ impl Walk {
                             true => {
                                 walker.waiting.remove(&unsent.key);
                                 let silent = silent.into_iter().map(|(name, ..)| name).collect();
-                                walker.unquoted.insert(unsent.key.clone(), Unquoted { why: format!("none of the machines it can use is answering ({said})"), gave_up: true, silent });
+                                walker.unquoted.insert(unsent.key.clone(), Unquoted { code: UNQUOTED, why: format!("none of the machines it can use is answering ({said})"), gave_up: true, silent });
                             }
                             false => drop(walker.waiting.insert(unsent.key.clone())),
                         }
@@ -7183,7 +7188,7 @@ impl Walk {
                     if asks_nobody {
                         let why = format!("{} {} To agree: `{}`, and render it again", asks.line, asks.detail, asks.budget.as_ref().map(::api::room::sets).unwrap_or_default());
                         walker.placed.remove(&unsent.key);
-                        walker.unquoted.insert(unsent.key.clone(), Unquoted { why, gave_up: true, silent: vec![] });
+                        walker.unquoted.insert(unsent.key.clone(), Unquoted { code: UNQUOTED, why, gave_up: true, silent: vec![] });
                         continue;
                     }
                     let held = HeldBack { offer: chosen, asks: Some(asks), on: job.on.clone(), said: unsent.ready || said_already };
@@ -7225,6 +7230,24 @@ impl Walk {
             walker.unplanned.remove(&unsent.key);
             walker.missed.remove(&unsent.key);
             walker.placed.insert(unsent.key.clone(), Placed { offers: placement.offers, soonest: chosen });
+        }
+        // Nobody is there who could make room for it, and none comes by itself: it ends with why, said once.
+        let ended: Vec<(String, String, &'static str, String)> = (unsent.iter().filter(|unsent| unsent.ready))
+            .filter(|unsent| walk.walk.asks.iter().any(|ask| ask.id == unsent.ask && ask.unattended))
+            .filter_map(|unsent| {
+                let held = walker.unable.get(&unsent.key).filter(|held| held.asks.is_none())?;
+                let waited_for = walker.unable.keys().filter(|key| **key != unsent.key).filter_map(|key| walker.reads.get(key)).flatten().collect();
+                let here = held.offer.machine.is_local();
+                let comes = held.offer.roomless.as_ref().is_some_and(|disk| disk.comes(here, !here || api.machines.models_budget().is_some(), &waited_for));
+                let code = if held.offer.short_bytes > 0 { "machine_disk_full" } else { "machine_unable" };
+                (!comes).then(|| (unsent.key.clone(), unsent.asset.clone(), code, format!("{}{}", held.line(), held.ways())))
+            })
+            .collect();
+        for (key, asset, code, why) in ended {
+            walker.unable.remove(&key);
+            walker.unquoted.insert(key, Unquoted { code, why, gave_up: true, silent: vec![] });
+            roomless.retain(|told| !matches!(told, Told::Warning { name: Some(name), .. } if *name == asset));
+            rooms = true;
         }
         for unsent in unsent.iter().filter(|unsent| unsent.ready) {
             if let Some(Unquoted { why, gave_up: false, .. }) = walker.unquoted.get(&unsent.key).cloned() {
@@ -7283,7 +7306,7 @@ impl Walk {
                         // What it needs is all there only once it's ready.
                         placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
                     }),
-                    Err(why) => Err(Unquoted { why: why.into_message(), gave_up: false, silent: vec![] }),
+                    Err(why) => Err(Unquoted { code: UNQUOTED, why: why.into_message(), gave_up: false, silent: vec![] }),
                 };
                 match unsent.ready {
                     true => Done::Quoted { key: unsent.key, quotable },
@@ -7674,7 +7697,7 @@ impl Walk {
                     let id = *id;
                     *act = Act::Held { id };
                 } else if let Act::Send { id, key, ask, doc, stand, next, .. } = act
-                    && let Some(Unquoted { why, gave_up: true, silent }) = walker.unquoted.get(key.as_str())
+                    && let Some(Unquoted { code, why, gave_up: true, silent }) = walker.unquoted.get(key.as_str())
                 {
                     let asset = doc.assets[next.i].name.clone();
                     let message = format!("{asset}: {}.", inner(why));
@@ -7685,6 +7708,7 @@ impl Walk {
                         kind: doc.assets[next.i].kind.clone(),
                         inputs: stand[next.i].inputs.clone(),
                         asset,
+                        code,
                         message,
                         silent: silent.clone(),
                     };
@@ -7742,8 +7766,8 @@ impl Walk {
                 }
                 end(id, End::Failed);
             }
-            Act::Unquoted { id, ask, key, asset, kind, inputs, message, silent } => {
-                let mut error = Error::new(Kind::Unavailable, "quote_unavailable", message);
+            Act::Unquoted { id, ask, key, asset, kind, inputs, code, message, silent } => {
+                let mut error = Error::new(Kind::Unavailable, code, message);
                 if let Some(first) = silent.first() {
                     error = error.remedy(format!("Check what {first} is doing, end it and rent another machine, or render on other machines.")).next(format!("cozy machine show {first}"));
                 }

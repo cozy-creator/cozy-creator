@@ -1795,6 +1795,9 @@ pub struct Runs {
     /// Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloads: bool,
+    /// Nobody is there to make room for it: where none of its machines can run it and no room comes by itself, it ends with why instead of waiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,

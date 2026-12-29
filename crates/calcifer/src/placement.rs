@@ -430,6 +430,8 @@ pub(crate) struct Roomless {
     pub waits: bool,
     /// Least recently used first, and last those Cozy never removes by itself (`api::builtins::stays`).
     pub models: Vec<Removable>,
+    /// What each model has that Cozy doesn't clear now, as something uses it.
+    pub used: Vec<(String, u64)>,
     /// Those here that aren't offered as the job needs them itself, by their labels.
     pub own: Vec<String>,
     /// The job's prompt rewriter by its name, where it's that which has no room and not a model of its own.
@@ -456,7 +458,7 @@ impl Roomless {
             total: disk.total_bytes,
             disk: room::Disk { free: disk.free_bytes, clears: disk.reclaimable_bytes, taken, leaves },
             budget, short,
-            needs, waits: alone == 0, models: vec![], own: vec![], rewriter: None, kept: None, divider: None,
+            needs, waits: alone == 0, models: vec![], used: vec![], own: vec![], rewriter: None, kept: None, divider: None,
         };
         if held.never() {
             return Some(held);
@@ -467,6 +469,8 @@ impl Roomless {
         // What makes way within a budget by itself is counted as gone already: removing it helps nobody.
         let helps = |model: &&v1::Model| budget.is_none() || model.checkpoints.iter().all(|held| held.going_bytes == 0);
         held.models = removable(frame.models.iter().filter(goes).filter(helps));
+        let going = |model: &v1::Model| model.checkpoints.iter().map(|held| held.going_bytes).sum::<u64>();
+        held.used = frame.models.iter().filter(goes).map(|model| (model.model.clone(), model.unique_bytes.saturating_sub(going(model)))).collect();
         held.keep(reads.iter().map(|read| read.model.as_str()));
         Some(held)
     }
@@ -480,6 +484,13 @@ impl Roomless {
         }
     }
 
+    /// Whether the room comes by itself: other downloads take it now, or models that Cozy clears `here` once nothing uses them, but for those
+    /// `waited_for`, which others without room read. `clears`: Cozy clears there what was used lately.
+    pub(crate) fn comes(&self, here: bool, clears: bool, waited_for: &HashSet<&String>) -> bool {
+        let goes = |name: &String| self.models.iter().any(|model| model.model == *name) && !(here && api::builtins::stays(name)) && !waited_for.contains(name);
+        self.waits || clears && self.used.iter().filter(|(name, _)| goes(name)).map(|(_, bytes)| bytes).sum::<u64>() >= self.short
+    }
+
     /// The budget that would have the room.
     pub(crate) fn raises(&self) -> Option<Budget> {
         self.budget.filter(|_| !self.waits).map(|(most, take)| room::budget(most + self.short, 0, self.disk.free, take))
@@ -491,7 +502,7 @@ impl Roomless {
     }
 
     /// Even empty it couldn't hold them.
-    fn never(&self) -> bool {
+    pub(crate) fn never(&self) -> bool {
         self.budget.is_none() && self.total < self.disk.leaves.saturating_add(self.needs)
     }
 }
