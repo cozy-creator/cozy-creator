@@ -145,9 +145,10 @@ impl Film {
         self.project.jobs.board().jobs.iter().filter(|job| job.asset == "Movie").map(|job| (job.state, job.why.clone().or(job.error.as_ref().map(|error| error.message.clone())).unwrap_or_default())).collect()
     }
 
-    /// Every render asked is done.
+    /// Every render asked is done, and the board says so too: an ending is written there first, beside the job that's still in the walk.
     async fn is_over(&self) {
-        let over = async { while !self.project.folder.walk_now().unwrap().walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        let open = || !self.project.folder.walk_now().unwrap().walk.asks.is_empty() || self.project.jobs.board().jobs.iter().any(|job| matches!(job.state, JobState::Waiting | JobState::Running));
+        let over = async { while open() { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::time::timeout(Duration::from_secs(60), over).await.unwrap_or_else(|_| panic!("it isn't over: {:?}", self.project.jobs.board().ended));
     }
 
