@@ -2567,7 +2567,7 @@ impl Folder {
         }
         extra.answer = said;
         extra.packages = self.shared.packages.get().cloned();
-        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
+        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.director_turns.is_empty() && extra.director_turns_gone.is_empty() && extra.director_turn_ids_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
@@ -2668,6 +2668,27 @@ impl Folder {
             extra.ops_gone.extend(gone);
             Ok(())
         })
+    }
+
+    /// Director chat turns this act upserts, and any `box_id` threads cleared (`cl-1846`).
+    pub(super) fn write_director_turns(
+        &self,
+        turns: Vec<db::DirectorTurnRow>,
+        gone_boxes: Vec<String>,
+    ) -> Result<(), Error> {
+        self.act(|| {
+            let act = acting(self.id()).expect("in its act");
+            let mut extra = act.extra.borrow_mut();
+            extra.director_turns.extend(turns);
+            extra.director_turns_gone.extend(gone_boxes);
+            Ok(())
+        })
+    }
+
+    /// Read all persisted Director Chat turns for `box_id`, ordered oldest-first.
+    pub(super) fn director_turns(&self, box_id: &str) -> Result<Vec<db::DirectorTurnRow>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
     }
 
     /// The connection that writes, opened at the first write, once the project's first open has made `project.db`.

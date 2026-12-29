@@ -745,7 +745,7 @@ fn a_long_shot_waits_for_room_for_what_divides_it() {
         renders(&api, &project, json!({"names": ["Cut"], "on": ["rental"]})).await;
         soon(plain_tests::first_run(&api, &project)).await;
         let store = api.projects.store(&api, &project.id).await.unwrap();
-        let divides = |number: u64| store.run_by_number(number).unwrap().map(|run| api.calcifer.prompt(&run).unwrap().goes.unwrap().divide);
+        let divides = |number: u64| store.run_by_number(number).unwrap().map(|run| api.calcifer.prompt(&run).unwrap().goes.is_some_and(|g| g.divide));
         assert_eq!((divides(1), held(&project).len()), (Some(false), 1));
 
         free(&api, 93);

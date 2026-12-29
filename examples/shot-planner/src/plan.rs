@@ -1578,6 +1578,7 @@ pub(crate) fn build_timeline_plan(
             retain_audio: true,
         }],
         audio_tracks: Vec::new(),
+        continuity: None,
     };
     video_timeline
         .validate()

@@ -87,6 +87,11 @@ fn main() {
     v.visit::<project::WorkSay>();
     v.visit::<project::MessageSay>();
     v.visit::<project::MessageChange>();
+    v.visit::<project::DirectorThread>();
+    v.visit::<project::DirectorSend>();
+    v.visit::<project::DirectorSendReply>();
+    v.visit::<project::DirectorCleared>();
+    v.visit::<project::DirectorStopped>();
     v.visit::<project::Fit>();
     v.visit::<project::AssetVersions>();
     v.visit::<project::ReadAssets>();

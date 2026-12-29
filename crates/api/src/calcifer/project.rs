@@ -2634,3 +2634,106 @@ pub struct VaultCloneResult {
     pub blobs_downloaded: u64,
     pub bytes_downloaded: u64,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct TimelineSyncCursor {
+    #[serde(default)]
+    pub last_seen_op_id: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_seen_undone_uids: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_timeline: Option<Value>,
+    #[serde(default)]
+    pub last_seen_etag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorTurnView {
+    pub turn_id: String,
+    pub ord: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<String>,
+    pub at_ms: i64,
+    #[serde(default)]
+    pub user_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
+    #[serde(default)]
+    pub answer_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Called>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended: String,
+    #[serde(default)]
+    pub timeline_committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_tag: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorThread {
+    pub box_id: String,
+    pub box_name: String,
+    #[serde(default)]
+    pub turns: Vec<DirectorTurnView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_cursor: Option<TimelineSyncCursor>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    #[serde(default)]
+    pub timeline_etag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorSend {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed: Option<crate::calcifer::Agreed>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorSendReply {
+    pub box_id: String,
+    pub box_name: String,
+    pub turn: DirectorTurnView,
+    #[serde(default)]
+    pub turns_added: Vec<DirectorTurnView>,
+    #[serde(default)]
+    pub timeline_committed: bool,
+    #[serde(default)]
+    pub retry_exhausted: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub timeline_etag: String,
+    pub sync_cursor: TimelineSyncCursor,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorCleared {
+    pub box_id: String,
+    pub cleared: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorStopped {
+    pub box_id: String,
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}

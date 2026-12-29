@@ -22,7 +22,10 @@ mod db;
 mod deleted;
 mod crdt;
 mod crop;
-mod divide;
+mod director_chat;
+mod director_sync;
+mod timeline_diff;
+mod timeline_edit;
 mod benchmarks;
 pub(crate) mod fit;
 mod films;
@@ -56,6 +59,8 @@ mod picture_size_tests;
 mod timeline_kept_tests;
 #[cfg(test)]
 mod video_timeline_tests;
+#[cfg(test)]
+mod director_tests;
 #[cfg(test)]
 mod old_boxes_tests;
 #[cfg(test)]
@@ -319,6 +324,8 @@ pub(crate) struct Project {
     /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
     /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
+    /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
+    director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
     /// The summaries of its chats under way (`chat_fit`).
     sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
@@ -436,7 +443,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
         .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
-        .route("/v1/projects/{id}/assets/{name}/shots/{shot}/segments", post(divide::divide_shot))
+        .route("/v1/projects/{id}/assets/{name}/director", get(director_chat::read).post(director_chat::send).delete(director_chat::clear))
+        .route("/v1/projects/{id}/assets/{name}/director/stop", post(director_chat::stop))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
@@ -751,6 +759,7 @@ impl Projects {
                     making_up: Mutex::default(),
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
+                    director_active: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
@@ -1912,6 +1921,16 @@ impl Project {
 
     /// Stops what goes on for it, each task at its next wait, and all that would still begin.
     fn stops(&self) {
+        let active: Vec<_> = self
+            .director_active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|a| a.cancel.clone())
+            .collect();
+        for cancel in active {
+            let _ = cancel.send(true);
+        }
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.stopped = true;
         std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);

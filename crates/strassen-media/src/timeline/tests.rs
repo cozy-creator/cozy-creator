@@ -285,6 +285,7 @@ fn validation_catches_all_structural_invariants_with_exact_codes() {
             retain_audio: true,
         }],
         audio_tracks: vec![],
+        continuity: None,
     };
 
     let codes: Vec<&str> = tl.validate_detailed().iter().map(|i| i.code).collect();
@@ -358,6 +359,7 @@ fn dag_topological_wave_sort_renders_forward_referenced_master_before_opening_cl
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
 
     tl.validate().expect("forward-ref DAG is valid");
@@ -391,6 +393,7 @@ fn cycle_detection_reports_exact_elementary_cycle_and_suggested_break() {
         clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let err = self_loop.schedule().unwrap_err();
     assert_eq!(err.cycle_shots, vec!["s1", "s1"]);
@@ -415,6 +418,7 @@ fn cycle_detection_reports_exact_elementary_cycle_and_suggested_break() {
         ],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let err = multi.schedule().unwrap_err();
     assert_eq!(err.cycle_shots.len(), 3, "{:?}", err.cycle_shots);
@@ -482,6 +486,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
         clips: vec![clip("c1", "s1", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let exact_codes: Vec<&str> = exact_dup.validate_detailed().iter().map(|i| i.code).collect();
     assert!(exact_codes.contains(&"duplicate_shot_id"), "{exact_codes:?}");
@@ -506,6 +511,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
         clips: vec![clip("c1", "Hero_Shot", VideoTrack::V1, 0, 0, 120)],
         edit_sources: vec![],
         audio_tracks: vec![],
+        continuity: None,
     };
     let case_codes: Vec<&str> = case_dup.validate_detailed().iter().map(|i| i.code).collect();
     assert!(case_codes.contains(&"duplicate_shot_id"), "{case_codes:?}");
@@ -536,6 +542,7 @@ fn duplicate_shot_ids_and_edit_shot_constraints_are_validated_without_panicking(
             retain_audio: true,
         }],
         audio_tracks: vec![],
+        continuity: None,
     };
     let edit_codes: Vec<&str> = bad_edit.validate_detailed().iter().map(|i| i.code).collect();
     assert!(
@@ -581,6 +588,7 @@ fn assembly_plan_suppresses_double_audio_only_when_unmuted_audio_track_overlaps_
             gain_db: 0.0,
             muted: false,
         }],
+        continuity: None,
     };
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
     // [0..120) suppressed to Silence because s_copy has hear_source_audio=true && generate_audio=false.
@@ -684,6 +692,7 @@ fn assembly_plan_double_audio_suppression_matches_h3_generate_and_edit_defaults(
             gain_db: 0.0,
             muted: false,
         }],
+        continuity: None,
     };
     let plan = tl.compile_assembly(&H3_DEFAULT_GOES).unwrap();
     let sources: Vec<AudioPieceSource> = plan.bed_audio.iter().map(|p| p.source.clone()).collect();
@@ -716,4 +725,123 @@ fn assembly_plan_double_audio_suppression_matches_h3_generate_and_edit_defaults(
             AudioPieceSource::Shot { shot_id: "edit_no_hear".into() },
         ]
     );
+}
+
+#[test]
+fn continuity_ledger_defaults_to_v1_rejects_unknown_origin_fields_and_prunes_deleted_shots() {
+    let default_ledger = ContinuityLedger::default();
+    assert_eq!(default_ledger.version, CONTINUITY_LEDGER_VERSION);
+
+    let from_empty: ContinuityLedger = serde_json::from_str("{}").expect("empty JSON defaults cleanly");
+    assert_eq!(from_empty.version, CONTINUITY_LEDGER_VERSION);
+
+    let bad_origin = serde_json::from_str::<EntityOrigin>(
+        r#"{"kind":"user_referenced","mention":"<Paul>","unexpected":"boom"}"#,
+    );
+    assert!(bad_origin.is_err(), "EntityOrigin struct variants must enforce deny_unknown_fields");
+    let bad_invented = serde_json::from_str::<EntityOrigin>(
+        r#"{"kind":"invented_in_shot","shot_id":"s1","take_id":"t1","unexpected":"boom"}"#,
+    );
+    assert!(bad_invented.is_err(), "EntityOrigin::InventedInShot must enforce deny_unknown_fields");
+
+    let mut ledger = ContinuityLedger {
+        version: CONTINUITY_LEDGER_VERSION,
+        setting: SettingState {
+            props: vec![
+                PropState {
+                    id: "mug".into(),
+                    name: "Ceramic Mug".into(),
+                    position: "counter".into(),
+                    state: "steaming".into(),
+                    last_updated_shot_id: Some("old-shot".into()),
+                },
+                PropState {
+                    id: "lamp".into(),
+                    name: "Desk Lamp".into(),
+                    position: "corner".into(),
+                    state: "lit".into(),
+                    last_updated_shot_id: Some("kept-shot".into()),
+                },
+            ],
+            ..SettingState::default()
+        },
+        entities: vec![
+            EntityState {
+                id: "paul".into(),
+                name: "Paul".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::Planned,
+                appearance: "wet coat".into(),
+                blocking: BlockingState::default(),
+                last_seen_shot_id: Some("old-shot".into()),
+                best_anchor_key: None,
+                user_locked: false,
+            },
+            EntityState {
+                id: "john".into(),
+                name: "John".into(),
+                kind: EntityKind::Character,
+                origin: EntityOrigin::Planned,
+                appearance: "hoodie".into(),
+                blocking: BlockingState::default(),
+                last_seen_shot_id: Some("kept-shot".into()),
+                best_anchor_key: None,
+                user_locked: false,
+            },
+        ],
+        state_log: vec![
+            StateLogEntry {
+                shot_id: "old-shot".into(),
+                take_id: "t1".into(),
+                observed_at_ms: 1000,
+                summary: "Old opener".into(),
+                deltas: vec![],
+                visible_entities: vec!["paul".into()],
+                ending_entities: vec!["paul".into()],
+                setting_changed: false,
+                source: EntrySource::VlmObserved,
+            },
+            StateLogEntry {
+                shot_id: "kept-shot".into(),
+                take_id: "t2".into(),
+                observed_at_ms: 2000,
+                summary: "Kept beat".into(),
+                deltas: vec![],
+                visible_entities: vec!["john".into()],
+                ending_entities: vec!["john".into()],
+                setting_changed: false,
+                source: EntrySource::VlmObserved,
+            },
+        ],
+        manual_notes: "Keep neon reflections.".into(),
+        revision: 3,
+    };
+
+    let valid: BTreeSet<String> = [name_key("kept-shot")].into_iter().collect();
+    ledger.prune_deleted_shots(&valid);
+
+    assert_eq!(ledger.state_log.len(), 1);
+    assert_eq!(ledger.state_log[0].shot_id, "kept-shot");
+    assert_eq!(ledger.setting.props[0].last_updated_shot_id, None);
+    assert_eq!(
+        ledger.setting.props[1].last_updated_shot_id.as_deref(),
+        Some("kept-shot")
+    );
+    assert_eq!(ledger.entities[0].last_seen_shot_id, None);
+    assert_eq!(
+        ledger.entities[1].last_seen_shot_id.as_deref(),
+        Some("kept-shot")
+    );
+
+    let tl = Timeline {
+        version: TIMELINE_V2,
+        fps: fps24(),
+        frames: 120,
+        shots: vec![shot("kept-shot", 120, "Kept shot")],
+        clips: vec![clip("c1", "kept-shot", VideoTrack::V1, 0, 0, 120)],
+        edit_sources: vec![],
+        audio_tracks: vec![],
+        continuity: Some(ledger),
+    };
+    tl.validate().expect("pruned continuity ledger validates cleanly");
 }

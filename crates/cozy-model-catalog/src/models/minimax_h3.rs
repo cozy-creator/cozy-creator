@@ -1162,6 +1162,10 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     },
 ];
 
+/// Canonical Qwen-4 MiniMax-H3 Director & Timeline Guide (`cl-1846`), embedded once here and
+/// re-exported to Calcifer and prompt-enhancer consumers.
+pub const DIRECTOR_GUIDE: &str = include_str!("../../../models/minimax-h3/DIRECTOR_GUIDE.md");
+
 /// Canonical specification for `_/minimax-h3`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/minimax-h3",

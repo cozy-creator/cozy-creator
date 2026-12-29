@@ -17,6 +17,12 @@ pub const MAX_SHOT_KEYFRAMES: usize = 16;
 pub const MAX_ASSEMBLY_PIECES: usize = 64;
 pub const MAX_AUDIO_LANES: u8 = 4;
 pub const VALID_CARRIED_FRAMES: [u32; 3] = [22, 39, 56];
+pub const CONTINUITY_LEDGER_VERSION: u32 = 1;
+pub const MAX_CONTINUITY_ENTITIES: usize = 32;
+pub const MAX_CONTINUITY_PROPS: usize = 32;
+pub const MAX_CONTINUITY_STATE_LOG: usize = 128;
+pub const MAX_STATE_LOG_DELTAS: usize = 12;
+pub const MAX_CONTINUITY_JSON_BYTES: usize = 32 * 1024;
 
 /// Default MiniMax-H3 go cadence: 24 fps, `17n + 5` grid in `124..=362`, carrying 22 frames.
 pub const H3_DEFAULT_GOES: Goes = Goes {
@@ -413,6 +419,184 @@ impl AudioTrackClip {
     }
 }
 
+fn default_ledger_version() -> u32 {
+    CONTINUITY_LEDGER_VERSION
+}
+
+/// VLM-observed & human-editable spatial/state continuity ledger for a video timeline (`cl-1846`/`cl-1848`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContinuityLedger {
+    /// Schema version (must be `1`).
+    #[serde(default = "default_ledger_version")]
+    pub version: u32,
+    /// Persistent environment, room geometry, lighting, and prop placement.
+    pub setting: SettingState,
+    /// Tracked characters, animals, and hero props across shots (max 32).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<EntityState>,
+    /// Chronological / topological post-render state deltas observed in actual pixels (max 128).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_log: Vec<StateLogEntry>,
+    /// Freeform director/user continuity notes; Qwen-4 treats these as authoritative and never overwrites them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manual_notes: String,
+    /// Monotonic revision bumped on every ledger commit.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+impl Default for ContinuityLedger {
+    fn default() -> Self {
+        Self {
+            version: CONTINUITY_LEDGER_VERSION,
+            setting: SettingState::default(),
+            entities: Vec::new(),
+            state_log: Vec::new(),
+            manual_notes: String::new(),
+            revision: 0,
+        }
+    }
+}
+
+impl ContinuityLedger {
+    /// Prune `state_log` and shot provenance entries pointing to deleted shots (`cl-1848`).
+    pub fn prune_deleted_shots(&mut self, valid_shot_keys: &BTreeSet<String>) {
+        self.state_log
+            .retain(|entry| valid_shot_keys.contains(&name_key(&entry.shot_id)));
+        for prop in &mut self.setting.props {
+            if prop
+                .last_updated_shot_id
+                .as_deref()
+                .is_some_and(|id| !valid_shot_keys.contains(&name_key(id)))
+            {
+                prop.last_updated_shot_id = None;
+            }
+        }
+        for entity in &mut self.entities {
+            if entity
+                .last_seen_shot_id
+                .as_deref()
+                .is_some_and(|id| !valid_shot_keys.contains(&name_key(id)))
+            {
+                entity.last_seen_shot_id = None;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SettingState {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_geometry: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lighting: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub palette: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audio_ambience: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<PropState>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub user_locked: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PropState {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub position: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_shot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityState {
+    pub id: String,
+    pub name: String,
+    pub kind: EntityKind,
+    pub origin: EntityOrigin,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub appearance: String,
+    #[serde(default)]
+    pub blocking: BlockingState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_shot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_anchor_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_locked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    Character,
+    Animal,
+    Prop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EntityOrigin {
+    UserReferenced { mention: String },
+    InventedInShot { shot_id: String, take_id: String },
+    Planned,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BlockingState {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub position: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_side: Option<ScreenSide>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub facing: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenSide {
+    Left,
+    Center,
+    Right,
+    Offscreen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateLogEntry {
+    pub shot_id: String,
+    pub take_id: String,
+    pub observed_at_ms: u64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_entities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ending_entities: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setting_changed: bool,
+    pub source: EntrySource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntrySource {
+    VlmObserved,
+    UserEdited,
+}
+
 /// Canonical `video_timeline` v2 document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -428,6 +612,8 @@ pub struct Timeline {
     pub edit_sources: Vec<EditSourceClip>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_tracks: Vec<AudioTrackClip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<ContinuityLedger>,
 }
 
 /// Structured field-level diagnostic returned by `Timeline::validate_detailed`.
@@ -1006,6 +1192,7 @@ impl TimelineV1 {
             clips,
             edit_sources,
             audio_tracks: Vec::new(),
+            continuity: None,
         })
     }
 }
@@ -2076,7 +2263,12 @@ impl Timeline {
             }
         }
 
-        // 7. DAG acyclicity (skip when duplicate shot IDs exist to avoid aliasing distinct shots)
+        // 7. Continuity ledger validation (`cl-1846`/`cl-1848`)
+        if let Some(ledger) = &self.continuity {
+            validate_continuity_ledger(ledger, &shot_by_key, &mut issues);
+        }
+
+        // 8. DAG acyclicity (skip when duplicate shot IDs exist to avoid aliasing distinct shots)
         let has_duplicate_shot_ids = issues.iter().any(|i| i.code == "duplicate_shot_id");
         if !has_duplicate_shot_ids && let Err(cycle) = self.schedule() {
             let chain = cycle.cycle_shots.join(" -> ");
@@ -2108,6 +2300,130 @@ impl Timeline {
             return Err(MediaError::Config(first.message));
         }
         Ok(())
+    }
+}
+
+fn is_valid_continuity_slug(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn validate_continuity_ledger(
+    ledger: &ContinuityLedger,
+    shot_by_key: &BTreeMap<String, (usize, &Shot)>,
+    issues: &mut Vec<TimelineIssue>,
+) {
+    if ledger.version != CONTINUITY_LEDGER_VERSION {
+        issues.push(TimelineIssue::new(
+            "continuity.version",
+            "invalid_continuity_version",
+            format!(
+                "Continuity ledger version must be {CONTINUITY_LEDGER_VERSION}, got {}.",
+                ledger.version
+            ),
+            Some(format!("Set `continuity.version` to {CONTINUITY_LEDGER_VERSION}.")),
+        ));
+    }
+    if ledger.entities.len() > MAX_CONTINUITY_ENTITIES {
+        issues.push(TimelineIssue::new(
+            "continuity.entities",
+            "too_many_continuity_entities",
+            format!(
+                "Continuity ledger holds {} entities (max {MAX_CONTINUITY_ENTITIES}).",
+                ledger.entities.len()
+            ),
+            None,
+        ));
+    }
+    if ledger.setting.props.len() > MAX_CONTINUITY_PROPS {
+        issues.push(TimelineIssue::new(
+            "continuity.setting.props",
+            "too_many_continuity_props",
+            format!(
+                "Continuity ledger holds {} props (max {MAX_CONTINUITY_PROPS}).",
+                ledger.setting.props.len()
+            ),
+            None,
+        ));
+    }
+    if ledger.state_log.len() > MAX_CONTINUITY_STATE_LOG {
+        issues.push(TimelineIssue::new(
+            "continuity.state_log",
+            "too_many_continuity_state_log",
+            format!(
+                "Continuity ledger holds {} state_log entries (max {MAX_CONTINUITY_STATE_LOG}).",
+                ledger.state_log.len()
+            ),
+            None,
+        ));
+    }
+    let mut seen_props = BTreeSet::new();
+    for (pi, prop) in ledger.setting.props.iter().enumerate() {
+        if !is_valid_continuity_slug(&prop.id) || !seen_props.insert(prop.id.as_str()) {
+            issues.push(TimelineIssue::new(
+                format!("continuity.setting.props[{pi}].id"),
+                "invalid_continuity_prop_id",
+                format!(
+                    "Continuity prop id `{}` must be unique and match [a-z0-9_-]{{1,48}}.",
+                    prop.id
+                ),
+                None,
+            ));
+        }
+    }
+    let mut seen_entities = BTreeSet::new();
+    for (ei, entity) in ledger.entities.iter().enumerate() {
+        if !is_valid_continuity_slug(&entity.id) || !seen_entities.insert(entity.id.as_str()) {
+            issues.push(TimelineIssue::new(
+                format!("continuity.entities[{ei}].id"),
+                "invalid_continuity_entity_id",
+                format!(
+                    "Continuity entity id `{}` must be unique and match [a-z0-9_-]{{1,48}}.",
+                    entity.id
+                ),
+                None,
+            ));
+        }
+    }
+    for (li, entry) in ledger.state_log.iter().enumerate() {
+        if !shot_by_key.contains_key(&name_key(&entry.shot_id)) {
+            issues.push(TimelineIssue::new(
+                format!("continuity.state_log[{li}].shot_id"),
+                "unknown_continuity_shot_id",
+                format!(
+                    "Continuity state_log[{li}] references unknown shot `{}`.",
+                    entry.shot_id
+                ),
+                None,
+            ));
+        }
+        if entry.deltas.len() > MAX_STATE_LOG_DELTAS {
+            issues.push(TimelineIssue::new(
+                format!("continuity.state_log[{li}].deltas"),
+                "too_many_continuity_deltas",
+                format!(
+                    "Continuity state_log[{li}] has {} deltas (max {MAX_STATE_LOG_DELTAS}).",
+                    entry.deltas.len()
+                ),
+                None,
+            ));
+        }
+    }
+    if let Ok(encoded) = serde_json::to_vec(ledger)
+        && encoded.len() > MAX_CONTINUITY_JSON_BYTES
+    {
+        issues.push(TimelineIssue::new(
+            "continuity",
+            "continuity_ledger_too_large",
+            format!(
+                "Continuity ledger serialized size is {} bytes (max {MAX_CONTINUITY_JSON_BYTES}).",
+                encoded.len()
+            ),
+            Some("Keep continuity notes concise and prune stale state_log entries.".into()),
+        ));
     }
 }
 

@@ -347,7 +347,7 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
             before: Some(Card { x: f64::from(i * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
             after: Some(Card { x: f64::from((i + 1) * 10), y: 0.0, w: None, attached_to: None, collapsed: false }),
         };
-        let _ = add(&mut entries, by.clone(), vec![], vec![change], &written, None);
+        let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
 
     // Record 215 edits inside NodeA (> KEPT_PER_SCOPE = 200).
@@ -356,7 +356,7 @@ fn per_scope_retention_keeps_canvas_entries_when_one_node_exceeds_200_edits() {
             name: "NodeA".into(),
             fields: BTreeMap::from([("prompt".into(), (json!(format!("p{i}")), json!(format!("p{}", i + 1))))]),
         };
-        let _ = add(&mut entries, by.clone(), vec![], vec![change], &written, None);
+        let _ = add(&mut entries, by.clone(), vec![], None, vec![change], &written, None);
     }
 
     let canvas_count = entries.iter().filter(|e| e.scope == SCOPE_CANVAS).count();
@@ -376,7 +376,7 @@ fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
     let typed = |n: usize| Change::Fields { name: format!("Box{n}"), fields: BTreeMap::from([("prompt".into(), (json!("a"), json!("b")))]) };
     for (over, stays) in [(false, true), (true, false)] {
         let mut entries = vec![];
-        let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], vec![change], &written, None));
+        let did = |change: Change, entries: &mut Vec<Entry>| drop(add(entries, by.clone(), vec![], None, vec![change], &written, None));
         did(gone(0), &mut entries);
         if over {
             entries[0].at_ms -= super::super::purge::window_ms() + 1000;
@@ -389,8 +389,8 @@ fn a_deletion_outstays_the_others_only_while_its_box_can_come_back() {
     }
     // As many deletions as are kept, and one more edit.
     let mut entries = vec![];
-    (0..KEPT_PER_SCOPE).for_each(|n| drop(add(&mut entries, by.clone(), vec![], vec![gone(n)], &written, None)));
-    drop(add(&mut entries, by.clone(), vec![], vec![moved()], &written, None));
+    (0..KEPT_PER_SCOPE).for_each(|n| drop(add(&mut entries, by.clone(), vec![], None, vec![gone(n)], &written, None)));
+    drop(add(&mut entries, by.clone(), vec![], None, vec![moved()], &written, None));
     assert_eq!((entries.len(), &entries[KEPT_PER_SCOPE].changes[..]), (KEPT_PER_SCOPE + 1, &[moved()][..]));
 }
 
@@ -430,13 +430,13 @@ fn scope_classification_handles_take_metadata_inplace_asset_and_cozy_edit_merges
     let mut entries = Vec::new();
     let f1 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("prompt".into(), (Value::Null, json!("a")))]) };
     let f2 = Change::Fields { name: "NodeA".into(), fields: BTreeMap::from([("seed".into(), (Value::Null, json!(1)))]) };
-    add(&mut entries, by.clone(), vec!["e1".into()], vec![f1], &written, None);
+    add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f1], &written, None);
     assert_eq!(entries[0].scope, "node:id-a");
-    add(&mut entries, by.clone(), vec!["e1".into()], vec![f2], &written, None);
+    add(&mut entries, by.clone(), vec!["e1".into()], None, vec![f2], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, "node:id-a");
     let card = Change::Card { name: "NodeA".into(), before: None, after: Some(Card { x: 1.0, y: 2.0, w: None, attached_to: None, collapsed: false }) };
-    add(&mut entries, by, vec!["e1".into()], vec![card], &written, None);
+    add(&mut entries, by, vec!["e1".into()], None, vec![card], &written, None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].scope, SCOPE_CANVAS);
 }
@@ -874,7 +874,7 @@ async fn canvas_undo_takes_back_a_box_that_was_brought_back_unless_it_was_worked
     page.delete("assets/Performer").await;
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let by = By { via: "page".into(), client: None };
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![], quiet: false }), async {
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![], words: None, quiet: false }), async {
         super::super::assets::put_back_box(&project, &project.id, held, None).map_err(|refused| refused.0).unwrap();
     }).await;
     assert!(is_there(&project, "Performer") && takes_of(&project, "Performer") == 1);
