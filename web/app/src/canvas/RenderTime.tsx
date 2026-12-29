@@ -2,6 +2,7 @@ import { AnimatePresence, m } from "framer-motion"
 import { useEffect, useRef } from "react"
 import type { BoxEstimate } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
+import { about } from "../panels/format"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
@@ -16,14 +17,6 @@ import { valuesOf } from "./shown"
 const SHOWN_MS = 15_000
 /** What's typed settles this long before the estimate is asked again. */
 export const SETTLE_MS = 600
-
-/** `about 40 s`, `about 6 min`, `about 1.5 h`: as Calcifer says a time. */
-export function about(ms: number): string {
-  const seconds = ms / 1000
-  if (seconds < 90) return `about ${Math.max(1, Math.round(seconds))} s`
-  if (seconds < 90 * 60) return `about ${Math.round(seconds / 60)} min`
-  return `about ${(seconds / 3600).toFixed(1)} h`
-}
 
 /** An estimate's time, from 15 s, or that nothing says. `length`: for a video of how many seconds, where that isn't chosen yet. */
 export function TimeNote({ estimate, length }: { estimate?: BoxEstimate; length?: number }) {

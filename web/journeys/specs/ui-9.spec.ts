@@ -125,17 +125,66 @@ test("UI-9: in Focus a part of a clip is picked on the clip and made anew", asyn
     await expect(panel).toBeVisible()
     await panel.getByRole("slider", { name: /in$/ }).focus()
     for (let i = 0; i < 24; i++) await page.keyboard.press("ArrowRight")
-    await panel.locator("[contenteditable]").first().click()
-    await page.keyboard.type("The lantern goes out.")
+    const words = panel.locator("[contenteditable]").first()
+    await words.click()
+    // Nothing typed yet: Undo is the words' alone, and the box's own last change stays.
+    const before = said(scratch, "harbour")
+    await page.keyboard.press("ControlOrMeta+z")
+    await page.keyboard.type("The lantern goes out")
+    // A click outside, and Escape: what was typed and picked is there again as it's opened again.
+    for (const leave of [() => focus.locator(".focus-heading .focus-title").click({ position: { x: 2, y: 2 } }), () => page.keyboard.press("Escape")]) {
+      await leave()
+      await expect(panel).toBeHidden()
+      await expect(focus).toBeVisible()
+      await more.click()
+      await page.getByRole("menuitem", { name: "Retake" }).click()
+      await expect(words).toHaveText("The lantern goes out")
+    }
+    await words.click()
+    await page.keyboard.press("End")
+    // It takes no word of the box's model.
+    await page.keyboard.type(" <")
+    await expect(page.locator(".name-menu [role=option]").first()).toBeVisible()
+    expect((await page.locator(".name-menu [role=option]").allTextContents()).filter((name) => /^<?(motion|edit|style|swap):/i.test(name))).toEqual([])
+    // Escape is the list's, and a click on a name is no click outside.
+    await page.keyboard.press("Escape")
+    await expect(page.locator(".name-menu")).toBeHidden()
+    await expect(panel).toBeVisible()
+    await page.keyboard.press("Backspace")
+    await page.keyboard.type("<la")
+    await page.locator(".name-menu [role=option]").filter({ hasText: /lamp/i }).first().click()
+    await expect(panel).toBeVisible()
+    await expect(words).toContainText(/lamp/i)
+    expect(said(scratch, "harbour")).toBe(before)
     await shots.snap(page, "retake")
     const asked = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
     await page.keyboard.press("ControlOrMeta+Enter")
     const { with: made } = (await asked).postDataJSON()
-    expect(made).toMatchObject({ tool: expect.stringMatching(/minimax-h3\/retake/), fields: { video: "<self.1>", start_s: 1, prompt: "The lantern goes out." } })
+    expect(made).toMatchObject({ tool: expect.stringMatching(/minimax-h3\/retake/), fields: { video: "<self.1>", start_s: 1, prompt: expect.stringMatching(/^The lantern goes out <lamp>\s*$/i) } })
     await page.waitForTimeout(1_000)
     expect(said(scratch, "harbour")).not.toContain("lantern")
     await shots.snap(page, "asked")
     health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("UI-9: the time beside Render names a length only where the prompt still chooses one", async ({ page }) => {
+  const scratch = createScratchProject("ui9_time")
+  try {
+    const box = (name: string, words: string) => `${name}:\n  kind: video\n  minimax-h3:\n    prompt: ${JSON.stringify(words)}\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "harbour", "video", "testsrc2=size=640x360:rate=24") + box("quay", "A quay at noon.") + box("rain", "<Edit:harbour> in the rain"))
+    // Nothing is timed on a runner: the time is given, the words beside it are the page's.
+    await page.route("**/fit", async (route) => {
+      const { names } = route.request().postDataJSON() as { names: string[] }
+      await route.fulfill({ json: { tools: [], estimates: names.map((name) => ({ name, machine: "local", card: "", run_ms: 120_000, basis: "measured" })) } })
+    })
+    for (const [name, says] of [["quay", /^about 2 min for \d+ s$/], ["rain", /^about 2 min$/]] as const) {
+      await page.goto(`${scratch.url}/nodes/${name}`)
+      await expect(page.locator(".focus-viewport .render-time")).toHaveText(says)
+    }
   } finally {
     await page.close()
     scratch.cleanup()
@@ -158,6 +207,16 @@ test("UI-9: a finger gets the same menu by selecting the box", async ({ browser,
     await expect(menu(page)).toBeVisible()
     await page.waitForTimeout(400)
     await shots.snap(page, "touch")
+    // And the panel, by finger alone.
+    await menu(page).getByRole("menuitem", { name: "Remove background" }).tap()
+    const panel = page.getByRole("dialog", { name: "Remove background: lamp v1" })
+    await expect(panel).toBeVisible()
+    await page.waitForTimeout(400)
+    await shots.snap(page, "touch_panel")
+    const asked = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
+    await panel.getByRole("button", { name: "Render" }).tap()
+    expect((await asked).postDataJSON()).toMatchObject({ names: ["lamp"], with: { fields: { image: "<self.1>" } } })
+    await expect(panel).toBeHidden()
   } finally {
     await context.close()
     scratch.cleanup()

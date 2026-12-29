@@ -43,6 +43,8 @@ pub(super) struct Document {
     heads: Arc<Vec<ChangeHash>>,
     /// The installed packages, whose tools say which of their fields are prose; none where only Cozy's own are known.
     pub(super) packages: Option<Arc<PackagesStore>>,
+    /// How much was added to it since it was written whole, as it was read from its file; 0 once an edit had the chance to (`db::commit`).
+    pub(super) added: i64,
 }
 
 /// A single value that a merge took, and what the others were: where, what stands, and those that say something else.
@@ -256,6 +258,10 @@ fn conflict_at(doc: &AutoCommit, object: &ObjId, property: Prop, path: &str, chi
     }
 }
 
+fn head_ids(heads: &[ChangeHash]) -> BTreeSet<ChangeHash> {
+    heads.iter().copied().collect()
+}
+
 pub(super) fn head_set(heads: &str) -> Result<BTreeSet<ChangeHash>, Error> {
     let heads: Vec<String> = serde_json::from_str(heads).map_err(invalid)?;
     heads.into_iter().map(|head| head.parse().map_err(invalid)).collect()
@@ -301,6 +307,7 @@ impl Document {
             beside: Arc::new(OnceLock::from(found)),
             heads,
             packages: None,
+            added: 0,
         })
     }
 
@@ -311,6 +318,7 @@ impl Document {
             beside: Arc::new(OnceLock::new()),
             heads: Arc::default(),
             packages: None,
+            added: 0,
         }
     }
 
@@ -331,6 +339,7 @@ impl Document {
             beside: Arc::new(OnceLock::from(found)),
             heads,
             packages: None,
+            added: 0,
         })
     }
 
@@ -843,6 +852,11 @@ impl Document {
         }
         self.beside = Arc::new(beside);
         Ok(())
+    }
+
+    /// Whether `other` stands where it does and says the same, alternatives included.
+    pub(super) fn says_the_same(&self, other: &Self) -> bool {
+        head_ids(&self.heads) == head_ids(&other.heads) && self.projection == other.projection && self.conflicts() == other.conflicts()
     }
 
     /// Whether it has all that was written up to `heads`.

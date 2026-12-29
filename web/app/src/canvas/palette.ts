@@ -89,6 +89,9 @@ export function paletteEntries(tools: Tool[]): PaletteEntry[] {
   })
 }
 
+/** `tool` as a box of `kind` holds it: one that makes several has other fields for each. */
+export const asKind = (tool: Tool, kind: string): Tool => ({ ...tool, makes: kind, fields: tool.kind_fields?.[kind] ?? tool.fields })
+
 /** The model a new box of `entry` holds: what the project's newest such box has, so nothing of it is remembered outside the project. */
 export function modelFor(entry: PaletteEntry, boxes: Iterable<Pick<Asset, "tool" | "kind">>): Tool | undefined {
   let last: Tool | undefined

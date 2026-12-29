@@ -13,7 +13,7 @@ use super::{
     written::Written,
 };
 use crate::api::Api;
-use ::api::error::Error;
+use ::api::error::{Error, Kind};
 
 /// What a box says itself, where its call isn't just that.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,16 +58,20 @@ pub(super) fn asked(api: &Arc<Api>, folder: &Folder, written: &Written) -> Resul
     if learns(api, folder, &doc) { Doc::asked(folder, written) } else { Ok(doc) }
 }
 
-/// Keeps in the project the installed packages that do what its boxes ask for and nothing it knows does, `<Enhance:Photo>`: the best ranked for each
-/// word. Every computer that has the project then reads the words alike. Whether there was one.
+/// Keeps in the project what its installed packages declare: those it knows already, as the release here has them, and for a word that nothing it knows
+/// does, `<Enhance:Photo>`, the best ranked package that does it. It's kept on this computer, like all that a project has read of a package. Whether
+/// there was anything new.
 pub(super) fn learns(api: &Arc<Api>, folder: &Folder, doc: &Doc) -> bool {
-    let mut found = std::collections::BTreeMap::new();
+    let installed = api.packages.installed_manifests();
+    // What it holds of a package is that of the release installed here.
+    let named: std::collections::HashSet<&str> = doc.assets.iter().filter_map(Asset::holds).collect();
+    let held = installed.iter().filter(|(package, _)| ::api::builtins::find(package).is_none() && (doc.workflows.contains_key(*package) || named.contains(package.as_str())));
+    let mut found: std::collections::BTreeMap<String, Workflows> = held.map(|(package, (_, interface))| (package.clone(), Workflows::of(interface))).filter(|(package, its)| doc.workflows.get(package) != Some(its)).collect();
     for (i, asset) in doc.assets.iter().enumerate().filter(|(_, asset)| asset.refused.is_some()) {
         let raw = graph::mentions_in(&Value::Object(asset.inputs.clone()));
         for word in raw.iter().filter_map(|raw| doc.word(i, raw)) {
-            let installed = api.packages.installed_manifests();
             let does = installed.iter().filter(|(package, _)| !doc.workflows.contains_key(*package)).flat_map(|(package, (_, interface))| {
-                let its = workflow::finishing_of(package, interface).into_iter().filter(|(_, flow)| flow.asked(&word, &asset.kind));
+                let its = workflow::finishing_of(package, interface).into_iter().filter(|(_, flow)| flow.counts_elsewhere() && flow.asked(&word, &asset.kind));
                 its.map(move |(rank, _)| (rank, package, interface))
             });
             if let Some((_, package, interface)) = does.min_by_key(|(rank, package, _)| (std::cmp::Reverse(*rank), *package)) {
@@ -87,6 +91,13 @@ impl Asset {
     /// What makes it, as its box says it: a model, or one function.
     pub(crate) fn named(&self) -> &str {
         self.said.as_ref().map_or(&self.target, |said| &said.target)
+    }
+
+    /// Why its words can't be made, before anything is planned for them.
+    pub(crate) fn refusal(&self) -> Option<Error> {
+        let (message, remedy) = self.refused.as_ref()?;
+        let why = Error::new(Kind::Validation, "workflow_refused", format!("{}: {message}", self.name));
+        Some(match remedy { Some(remedy) => why.remedy(remedy), None => why })
     }
 
     /// What a page is told of the function that runs.
@@ -132,11 +143,16 @@ impl Doc {
         let raw = if shots { vec![] } else { graph::mentions_in(&Value::Object(said.inputs.clone())) };
         let words: Vec<Mentioned> = raw.iter().filter_map(|raw| self.word(i, raw)).collect();
         // A clip put into the field that only an edit has asks for the edit.
-        let filled = |flow: &&Flow| flow.workflow.bare && flow.gets == Gets::Marked && said.inputs.get(&flow.workflow.field).is_some_and(|value| !value.is_null());
+        let filled = |flow: &&Flow| flow.workflow.bare && flow.gets != Gets::Mentioned && said.inputs.get(&flow.workflow.field).is_some_and(|value| !value.is_null());
         let named = named.or_else(|| flows.flows.iter().find(filled).map(|flow| flow.function.as_str()));
         let installed: Vec<Flow> = self.workflows.iter().flat_map(|(package, its)| {
             its.flows.iter().filter(|flow| flow.workflow.on_take).map(move |flow| Flow { function: format!("{package}/{}", flow.function), ..flow.clone() })
         }).collect();
+        if named.is_none() && kind != super::format::TEXT
+            && let Some((prefix, name)) = raw.iter().find_map(|raw| self.names_nothing(i, raw).filter(|(prefix, _)| flows.knows(&installed, prefix)))
+        {
+            return Err(Error::new(Kind::Validation, "workflow_refused", format!("There's no {name} here.")).remedy(format!("Put a box of this project after {prefix}, or take it out.")));
+        }
         let Some(runs) = flows.runs_among(&installed, kind, named, &words, chosen)? else { return Ok(None) };
         let own = !runs.function.contains('/');
         let mut called = Called {
@@ -212,6 +228,13 @@ impl Doc {
         fields
     }
 
+    /// The word and the name in `raw`, a mention in box `i`, where the project has nothing of that name.
+    fn names_nothing<'a>(&self, i: usize, raw: &'a str) -> Option<(&'a str, &'a str)> {
+        let (role, name) = graph::strip_role(raw);
+        let gone = !role.is_reference() && graph::mention(raw).is_some() && self.mentioned(i, raw).is_none();
+        gone.then(|| (&raw[..raw.len() - name.len() - 1], name))
+    }
+
     /// `raw`, a mention in box `i`, with what it names. None: nothing here, or words.
     fn word<'a>(&'a self, i: usize, raw: &'a str) -> Option<Mentioned<'a>> {
         let (role, name) = graph::strip_role(raw);
@@ -233,18 +256,18 @@ pub(crate) fn takes(inputs: &mut Map<String, Value>, flow: &Flow, on: &str, chos
     let mut put = |raw: &str| {
         let (role, name) = graph::strip_role(raw);
         let prefix = &raw[..raw.len() - name.len()];
-        let its = name == on && (prefix.trim_end_matches(':').eq_ignore_ascii_case(keyword) || chosen && role.is_reference());
+        let its = name.eq_ignore_ascii_case(on) && (prefix.trim_end_matches(':').eq_ignore_ascii_case(keyword) || chosen && role.is_reference());
         // `<edit:…>` stays as it's written: every model reads it so.
         (its && !(role.is_edit() && flow.gets == Gets::Marked)).then(|| match flow.gets {
             Gets::Marked => format!("<edit:{on}>"),
             Gets::Mentioned => format!("<{on}>"),
-            Gets::Field => String::new(),
+            Gets::Field => flow.workflow.called.clone(),
         })
     };
     inputs.values_mut().for_each(|value| super::format::each_text(value, &mut |text| *text = graph::mentions_replaced(text, &mut put)));
     if flow.gets == Gets::Field {
         inputs.insert(flow.workflow.field.clone(), json!(format!("<{on}>")));
-        if inputs.get(PROMPT).and_then(Value::as_str).is_some_and(|text| text.trim().is_empty()) {
+        if inputs.get(PROMPT).and_then(Value::as_str).is_some_and(|text| text.trim() == flow.workflow.called) {
             inputs.remove(PROMPT);
         }
     }

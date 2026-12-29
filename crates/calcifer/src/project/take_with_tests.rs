@@ -75,18 +75,11 @@ fn an_installed_packages_word_runs_it_in_any_models_box() {
         let model = async || { super::model::of(&film.api, &film.project).await.unwrap(); };
         model().await;
         assert_eq!(runs().await["refused"], "Nothing here knows Enhance. Write <Movie> to mention it.");
-        let said = reqwest::Client::new().post(format!("{}/runs", film.at)).json(&json!({"names": ["clean"], "on": ["rental"]})).send().await.unwrap().text().await.unwrap();
-        film.is_over().await;
-        assert!(film.project.jobs.board().jobs.iter().all(|job| job.run.is_none()), "{said}");
+        not_rendered(&film, "clean", "clean: Nothing here knows Enhance.").await;
 
         for (package, rank) in [("acme/a-plain", 1), ("acme/clean", 9)] {
-            let function = json!({"name": "sharpen", "module": "clean", "export": "sharpen", "tool": {"label": "Enhance", "router_priority": rank},
-                "workflows": [{"keyword": "Enhance", "does": "sharper", "field": "video", "kinds": ["video"], "on_take": true}],
-                "request": {"fields": [{"name": "video", "type": {"asset": "video"}, "required": true}]}, "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]}});
-            film.api.packages.install(crate::packages_store::InstallInput { package: package.into(), version: "1.0.0".into(), summary: "Clean".into(), wasm_bytes: b"\0asm\x01\0\0\0".to_vec(),
-                expected_sha256: None, interface_doc: json!({"format": "cozy.package/1", "package": package, "release": "1.0.0", "functions": [function]}), wit_version: None, signature: None, origin: None }).unwrap();
+            installed(&film, package, "1.0.0", json!([sharpens("Enhance", rank)]));
         }
-        super::package_came(&film.api);
         model().await;
         let known = runs().await;
         assert_eq!((&known["tool"], &known["by"], &known["keyword"], &known["on"]), (&json!("acme/clean/sharpen"), &json!("keyword"), &json!("Enhance"), &json!("Movie")), "{known}");
@@ -94,6 +87,72 @@ fn an_installed_packages_word_runs_it_in_any_models_box() {
         let clean = &doc.assets[doc.find("clean").unwrap()];
         assert_eq!((clean.named(), &clean.inputs["video"], clean.inputs.get("prompt")), ("minimax-h3", &json!("<Movie>"), None));
         assert_eq!(doc.workflows.keys().collect::<Vec<_>>(), ["acme/clean"]);
+
+        // Its next release calls it something else.
+        installed(&film, "acme/clean", "1.1.0", json!([sharpens("Polish", 9)]));
+        film.asks(Method::PATCH, "assets/clean", json!({"fields": {"prompt": "<Polish:Movie>"}})).await;
+        model().await;
+        assert_eq!(runs().await["keyword"], "Polish");
+    });
+}
+
+/// `package`'s `release` with `functions`, installed as a person would.
+fn installed(film: &Film, package: &str, release: &str, functions: Value) {
+    film.api.packages.install(crate::packages_store::InstallInput { package: package.into(), version: release.into(), summary: "Clean".into(), wasm_bytes: b"\0asm\x01\0\0\0".to_vec(),
+        expected_sha256: None, interface_doc: json!({"format": "cozy.package/1", "package": package, "release": release, "functions": functions}), wit_version: None, signature: None, origin: None }).unwrap();
+    super::package_came(&film.api);
+}
+
+fn sharpens(word: &str, rank: i32) -> Value {
+    json!({"name": "sharpen", "module": "clean", "export": "sharpen", "tool": {"label": word, "router_priority": rank},
+        "workflows": [{"keyword": word, "does": "sharper", "field": "video", "kinds": ["video"], "on_take": true}],
+        "request": {"fields": [{"name": "video", "type": {"asset": "video"}, "wire": "required"}]}, "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]}})
+}
+
+/// Box `name`'s words are refused before anything is planned: no run, no time.
+async fn not_rendered(film: &Film, name: &str, why: &str) {
+    let ask = async |what: &str, body: Value| {
+        let said = reqwest::Client::new().post(format!("{}/{what}", film.at)).json(&body).send().await.unwrap();
+        (said.status(), said.text().await.unwrap())
+    };
+    let (status, said) = ask("runs", json!({"names": [name], "on": ["rental"]})).await;
+    assert!(status.is_client_error() && said.contains(why), "{status} {said}");
+    assert!(film.project.folder.walk_now().unwrap().walk.asks.is_empty());
+    let (status, said) = ask("fit", json!({"names": [name]})).await;
+    assert!(status.is_success() && !said.contains("run_ms"), "{status} {said}");
+}
+
+/// Another maker's edit gets the clip in the field it declares, whatever that's called. A clip that isn't there is said, and nothing is made without it.
+#[test]
+fn another_makers_edit_gets_its_clip() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        has_a_clip(&film);
+        let makes = |name: &str, more: Value| {
+            let mut function = json!({"name": name, "module": "reel", "export": name, "tool": {"label": name}, "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]},
+                "request": {"fields": [{"name": "prompt", "type": {"prompt": {"kinds": ["image"]}}, "wire": "required"}]}});
+            function.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            function
+        };
+        installed(&film, "acme/reel", "1.0.0", json!([
+            makes("film", json!({"ordinary": true})),
+            makes("rework", json!({"supports_edit": true, "workflows": [{"keyword": "Edit", "does": "Changes it", "field": "clip", "kinds": ["video"], "called": "the clip", "bare": true}],
+                "request": {"fields": [{"name": "clip", "type": {"asset": "video"}, "wire": "required"}, {"name": "prompt", "type": {"prompt": {"kinds": ["image"]}}, "wire": "required"}]}})),
+        ]));
+        let calls = async |words: &str| {
+            film.asks(Method::PATCH, "assets/reel", json!({"fields": {"prompt": words}})).await;
+            super::model::of(&film.api, &film.project).await.unwrap();
+            let doc = super::Doc::load(&film.project.folder).unwrap();
+            let asset = &doc.assets[doc.find("reel").unwrap()];
+            (asset.tool.clone().unwrap(), asset.inputs.get("clip").cloned(), asset.inputs["prompt"].clone())
+        };
+        film.asks(Method::POST, "assets", json!({"name": "reel", "exact": true, "tool": "acme/reel", "fields": {"node_kind": "video", "prompt": "a harbour"}})).await;
+        assert_eq!(calls("a harbour").await, ("acme/reel/film".into(), None, json!("a harbour")));
+        assert_eq!(calls("make <Edit:Movie> winter").await, ("acme/reel/rework".into(), Some(json!("<Movie>")), json!("make the clip winter")));
+        assert_eq!(calls("make <Edit:Movei> winter").await.0, "acme/reel");
+        not_rendered(&film, "reel", "reel: There's no Movei here.").await;
     });
 }
 

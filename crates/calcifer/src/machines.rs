@@ -398,11 +398,6 @@ impl Machines {
         }
     }
 
-    /// What `name` costs an hour, as its Hub last said.
-    pub(crate) fn hourly(&self, name: &str) -> Option<i64> {
-        self.hubs.hourly(&self.store().machine(name).ok()??)
-    }
-
     /// The machine's latest Status, once one has arrived.
     pub(crate) fn frame(&self, name: &str) -> Option<v1::StatusFrame> {
         lock(&self.seen)

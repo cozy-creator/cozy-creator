@@ -21,7 +21,7 @@ function TakeActions({ name, number, x, y, close }: { name: string; number?: num
     <>
       {actions.map((action) => (
         <button
-          key={action.label}
+          key={action.tool.id}
           type="button"
           role="menuitem"
           title={action.does}

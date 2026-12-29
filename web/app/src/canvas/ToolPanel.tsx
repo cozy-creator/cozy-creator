@@ -7,7 +7,7 @@ import { useTo } from "../app/Shell"
 import type { Tool } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { useCanvasStore } from "./context"
-import { modelFor, paletteEntries, withBuiltIns, type PaletteEntry } from "./palette"
+import { asKind, modelFor, paletteEntries, withBuiltIns, type PaletteEntry } from "./palette"
 import { useDragScroll } from "./dragScroll"
 import "./ToolPanel.css"
 
@@ -53,7 +53,7 @@ export function ToolPanel({ project, shut, setShut, onPlace }: { project: string
   const entries = useMemo(() => paletteEntries(tools ?? []), [tools])
   const toolOf = (entry: PaletteEntry) => {
     const tool = modelFor(entry, store.boxes())
-    return tool && { ...tool, makes: entry.makes, fields: tool.kind_fields?.[entry.makes] ?? tool.fields }
+    return tool && asKind(tool, entry.makes)
   }
   const list = useDragScroll({
     lift(pressed) {

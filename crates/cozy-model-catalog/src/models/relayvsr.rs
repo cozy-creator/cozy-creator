@@ -51,6 +51,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_tool("Upscale", "video")
         .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "video", &["video"], "Makes this clip larger and sharper") }])
         .with_role(ToolRole::Upscale)
+        .with_router_priority(10)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":34359738368,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"},\"wire\":\"optional\"}]}"),
     quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
 ];

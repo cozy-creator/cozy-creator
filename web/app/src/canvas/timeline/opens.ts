@@ -7,7 +7,7 @@ import type { NodeRecord } from "../state"
 import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
 export const FIELD = "video_timeline"
-/** The model, and its function where a box names that. */
+/** The model, and its function where a box names that: from a file or `cozy apply`. */
 const TOOLS = ["minimax-h3", "minimax-h3/generate"]
 
 /** Whether `tool` makes shots of a timeline out of words. */
@@ -27,7 +27,11 @@ export function isNewVideo(view: NodeRecord): boolean {
 
 export const hasTimeline = (view: NodeRecord | undefined): boolean => view?.asset?.kind === "video" && !view.asset.timeline && valueIn(view, FIELD) != null
 
-/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out. */
+/** An empty box somebody has written to Qwen4 in: as it's opened it shows that chat, or nobody would see what Qwen4 asks. */
+export const opensOnChat = (view: NodeRecord): boolean => Boolean(view.asset?.director) && !hasTimeline(view) && isNewVideo(view)
+
+/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out, or it opened on its chat. false:
+ * its person goes back to the words. */
 export const onTimeline = (view: NodeRecord | undefined): boolean => hasTimeline(view) || Boolean(view?.ui.newTimeline && makesShots(view.asset))
 
 /** Whether Focus shows `view`'s timeline or its chat, and not a failed take or an orbit of it. */

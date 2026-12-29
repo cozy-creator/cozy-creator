@@ -3060,7 +3060,7 @@ pub(crate) fn package_came(api: &Api) {
 }
 
 /// Keeps `package`'s tags, and what its function outputs, in the lock for what reads the project. Whether that says what asset `i` is for the first time.
-fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package) -> bool {
+fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package, installed: bool) -> bool {
     let (key, tags, makes) = (doc.assets[i].tool.clone().unwrap_or_default(), package.reserved(), package.named_kind());
     let same = lock.reserved.get(&key) == Some(&tags) && (makes.is_none() || lock.makes.get(&key) == makes.as_ref());
     if !same
@@ -3071,8 +3071,14 @@ fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Packag
     {
         crate::private_io::warn_of(&folder.dir, "what a box makes isn't kept", || format!("{key}: {error}"));
     }
-    // A box that names a package alone: which function its words ask for is what the package declares. A built-in's are known.
-    let flows = package.named.is_none().then(|| ::api::workflow::Workflows::of(&package.interface())).filter(|_| ::api::builtins::find(&package.name).is_none());
+    // A box that holds a package, or runs one by a word: which function that is is what the package declares, as it's read now. A built-in's are
+    // known, and an installed one's are read with the project (`workflows::learns`).
+    let key = match &package.named {
+        Some(function) => key.strip_suffix(function.as_str()).and_then(|held| held.strip_suffix('/')).unwrap_or_default().to_owned(),
+        None => key,
+    };
+    let reads = package.named.is_none() || lock.workflows.contains_key(&key);
+    let flows = (reads && !installed && ::api::builtins::find(&package.name).is_none()).then(|| ::api::workflow::Workflows::of(&package.interface()));
     let learned = flows.filter(|flows| lock.workflows.get(&key) != Some(flows)).is_some_and(|flows| folder.update_lock(|lock| drop(lock.workflows.insert(key.clone(), flows.clone()))).is_ok());
     learned || !doc.assets[i].tool_makes && makes.is_some()
 }
@@ -3554,6 +3560,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         unseen: vec![],
         drafts: None,
         enhancing: None,
+        director: None,
     }
 }
 
@@ -4509,6 +4516,11 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         }
         if asset.hollow {
             say(doc.nothing_to_make(i));
+            continue;
+        }
+        if let Some(why) = asset.refusal() {
+            say(why.message.clone());
+            first.get_or_insert(why);
             continue;
         }
         if n > 1 && asked.seeds.is_empty()
@@ -6798,7 +6810,7 @@ impl Walk {
             // With `any`, or none placed yet, where isn't known.
             let Some(machine @ On::Machine(_)) = machine else { continue };
             let with = reading.doc.target(job.node);
-            if api::calcifer::tool::is_auto(&with) {
+            if api::calcifer::tool::is_auto(&with) || asset.refused.is_some() {
                 continue;
             }
             let wanted = Wanted { machine, hub: target.hub.clone(), with, kind: asset.kind.clone(), made: asset.made.clone(), ask: ask.id.clone(), asset: asset.name.clone() };
@@ -8455,9 +8467,8 @@ impl Walk {
                         .remedy(format!("{again}, take {of} out of {name}, or bring the file back from a computer that still has it.")));
                 }
             }
-            if let Some((message, remedy)) = &doc.assets[i].refused {
-                let why = Error::new(Kind::Validation, "workflow_refused", format!("{name}: {message}"));
-                return Err(match remedy { Some(remedy) => why.remedy(remedy), None => why });
+            if let Some(why) = doc.assets[i].refusal() {
+                return Err(why);
             }
             let with = doc.target(i);
             let is_auto = api::calcifer::tool::is_auto(&with);
@@ -8564,7 +8575,7 @@ impl Walk {
             }
             // What it outputs says what `defaults` fill, and so its key: planned again knowing that.
             // Never record a concrete routed tool's tags/makes under multi-kind `cozy/auto`.
-            if !is_auto && read_tags(doc, self.folder(), lock, i, &package) {
+            if !is_auto && read_tags(doc, self.folder(), lock, i, &package, self.host.installed(&package.name)) {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
