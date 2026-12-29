@@ -4739,6 +4739,8 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
         let rows = |ids: &[usize]| ids.iter().map(|&id| walker.graph.jobs[id].clone()).collect::<Vec<walker::Job>>();
         (rows(&dropped), rows(&going), going.iter().map(|&id| walker.graph.jobs[id].key.clone()).collect::<Vec<_>>())
     };
+    #[cfg(test)]
+    while api.calcifer.unsaved.try_lock().is_err() { std::thread::sleep(std::time::Duration::from_millis(5)); }
     // In the walk's own write, so a send can't come between: one being sent that has no run yet sends nothing, its run being made is
     // the sender's to cancel, and what has a run is canceled here.
     let (mut dropped, mut running, mut orders) = (waiting, vec![], vec![]);
