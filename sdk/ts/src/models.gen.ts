@@ -917,7 +917,6 @@ export interface Ltx25GenerateRequest {
   seed?: number | null;
   /** Read through an adapter that was trained for it, and that says how much smaller the clip has to be. */
   guide?: ModelMediaInput | null;
-  thin_guide?: boolean;
 }
 
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */

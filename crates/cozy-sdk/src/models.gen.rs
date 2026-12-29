@@ -546,8 +546,6 @@ pub struct Ltx25GenerateRequest {
     /// Read through an adapter that was trained for it, and that says how much smaller the clip has to be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<MediaInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thin_guide: Option<bool>,
 }
 
 impl ModelRequest for Ltx25GenerateRequest {

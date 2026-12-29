@@ -1018,7 +1018,6 @@ class Ltx25GenerateRequest(TypedDict, total=False):
     resolution: Literal["540p", "720p", "1080p"]
     seed: int | None
     guide: MediaInput | None
-    thin_guide: bool
 
 
 class MinimaxH3EditRequest(TypedDict, total=False):

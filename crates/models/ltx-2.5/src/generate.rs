@@ -2,6 +2,7 @@
 //! in height and width, three steps at the full size. Picture and sound are refined together in all of them.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use cozy_model_catalog::models::ltx_2_5::GenerateInput;
 use strassen::prelude::*;
@@ -15,7 +16,7 @@ use strassen_model::{emit_mp4_video, resolve_work_dir};
 
 use crate::config::{ConnectorsConfig, FRAMES, LATENT_CHANNELS, PIXELS, TransformerConfig};
 use crate::model::{Part, Side, TEXT_ROWS, connectors, transformer};
-use crate::package::{AUDIO_VAE, CONNECTORS, Clip, GUIDE_SCALE, Guide, Plan, TEXT_ENCODER, TRANSFORMER, UPSAMPLER, VAE, VOCODER, VideoVae, Voices};
+use crate::package::{AUDIO_VAE, CONNECTORS, Clip, GUIDE_SCALE, OWN_LORA, Plan, TEXT_ENCODER, TRANSFORMER, UPSAMPLER, VAE, VOCODER, VideoVae, Voices};
 use crate::positions::{Place, Tables, audio_places, video_places};
 use crate::sound::{self, SpectrogramConfig};
 use crate::video_vae::{self, UpsamplerConfig};
@@ -96,7 +97,7 @@ struct Followed<'r> {
 
 /// A guide clip as tokens that follow the video's own. As the makers do it, it's as much smaller than the first video as its
 /// adapter was trained on, lies on the same places, and only the first size reads it.
-async fn followed<'r>(req: &mut Request<'r>, clip: Clip, guide: &Guide) -> Result<Followed<'r>> {
+async fn followed<'r>(req: &mut Request<'r>, clip: Clip, guide: &Path) -> Result<Followed<'r>> {
     req.stage("reading the guide clip");
     let scale = *req.host_resource::<usize>(GUIDE_SCALE).ok_or_else(|| wrong("its guide adapter didn't come"))?;
     let (rows, columns) = (clip.rows / scale, clip.columns / scale);
@@ -105,18 +106,14 @@ async fn followed<'r>(req: &mut Request<'r>, clip: Clip, guide: &Guide) -> Resul
         return Err(wrong(format!("this adapter wants a guide clip {scale} times smaller, so the video's sides have to be multiples of {side}; ask for another size or shape")));
     }
     let (width, height) = (columns * PIXELS, rows * PIXELS);
-    let found = decode_video_file_resampled_rgb8(&guide.path, FPS as u32, 0.0, clip.pictures(), None, FrameFit::CoverNearestFour, |_, _| Ok::<_, MediaError>((width as u32, height as u32))).map_err(wrong)?;
+    let found = decode_video_file_resampled_rgb8(guide, FPS as u32, 0.0, clip.pictures(), None, FrameFit::CoverNearestFour, |_, _| Ok::<_, MediaError>((width as u32, height as u32))).map_err(wrong)?;
     // A shorter clip guides the beginning. One frame, then eight at a time.
     let frames = found.num_frames.checked_sub(1).ok_or_else(|| wrong("the guide clip has no frames"))? / FRAMES + 1;
-    let pictures = (frames - 1) * FRAMES + 1;
+    let (pictures, tokens) = ((frames - 1) * FRAMES + 1, frames * rows * columns);
     let rgb = &found.rgb_frames[..pictures * width * height * 3];
-    let kept = match guide.thin {
-        true => {
-            let encoded_from: Vec<_> = (0..frames).map(|frame| if frame == 0 { 0..1 } else { FRAMES * (frame - 1) + 1..FRAMES * frame + 1 }).collect();
-            thin_clip(&ClipGrid { rows, columns, encoded_from: &encoded_from }, rgb, width, height)?
-        }
-        false => KeptTokens::all(frames * rows * columns),
-    };
+    if req.host_resource::<()>(OWN_LORA).is_some() {
+        req.warn("loras", "Your LoRA acts only on the first pass, at half the size, because a guide clip is used.");
+    }
 
     let VideoVae { encoder, .. } = req.config(VAE)?;
     let [mean, spread] = statistics(req, VAE).await?;
@@ -124,16 +121,14 @@ async fn followed<'r>(req: &mut Request<'r>, clip: Clip, guide: &Guide) -> Resul
     let video = req.import(HostTensor::from_f32_as(&values, [1, pictures, height, width, 3], DType::Bf16)?).await?;
     let made = req.compute(&video, |ops, x| {
         let made = video_vae::encode(&ops.slot(VAE)?, &encoder, x)?;
-        ops.reshape(made, [1, frames * rows * columns, LATENT_CHANNELS])
+        ops.reshape(made, [1, tokens, LATENT_CHANNELS])
     });
     let mut latents = req.readback(&made.await?).await?.to_f32()?;
     for row in latents.chunks_mut(LATENT_CHANNELS) {
         row.iter_mut().zip(&mean).zip(&spread).for_each(|((x, m), s)| *x = (*x - m) / s);
     }
-    let latents = kept.rows(&latents, LATENT_CHANNELS)?;
-    let places = kept.rows(&video_places(frames, rows, columns, FPS as f64, scale), 1)?;
-    tracing::info!(kept = kept.len(), of = kept.of(), scale, "LTX 2.5 reads a guide clip");
-    Ok(Followed { latents: req.import(HostTensor::from_f32(&latents, [1, kept.len(), LATENT_CHANNELS])?).await?, places })
+    tracing::info!(tokens, scale, "LTX 2.5 reads a guide clip");
+    Ok(Followed { latents: req.import(HostTensor::from_f32(&latents, [1, tokens, LATENT_CHANNELS])?).await?, places: video_places(frames, rows, columns, FPS as f64, scale) })
 }
 
 /// The latents of picture and sound, `[1, tokens + sounds, 128]`, after the steps through `noises`: from nothing, or from `start`

@@ -11,6 +11,7 @@ use serde_json::Value as Json;
 use strassen::DenoiseGeometry;
 use strassen::adapter::{LoraSet, ModelWorkload};
 use strassen::author::CheckpointMount;
+use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen_media::fit::FrameGrid;
 use strassen_media::mux::Mp4Reader;
 use strassen_model::adapters::load_peft_lora_from_checkpoint;
@@ -36,6 +37,8 @@ pub(crate) const VOCODER: &str = "vocoder";
 const GUIDE_LORA: &str = "guide_lora";
 /// How much smaller than the video a guide clip is, `usize`, with the request's adapters.
 pub(crate) const GUIDE_SCALE: &str = "guide_scale";
+/// With the request's adapters if the person brought a LoRA of their own.
+pub(crate) const OWN_LORA: &str = "own_lora";
 
 /// A video in latents: frames, lines and columns of its picture, and rows of its sound, 25 a second.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,15 +75,8 @@ impl Clip {
 pub(crate) struct Plan {
     pub(crate) clip: Clip,
     pub(crate) seed: u64,
-    pub(crate) guide: Option<Guide>,
-}
-
-/// A clip that the video follows.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Guide {
-    pub(crate) path: PathBuf,
-    /// Leave out what stays still in it.
-    pub(crate) thin: bool,
+    /// A clip that the video follows.
+    pub(crate) guide: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,8 +127,8 @@ fn prepare_generate(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> ModelRe
         return Err(ModelError::InvalidInput(format!("LTX 2.5 makes videos of up to {LONGEST_AT_1080P} seconds at 1080p, and of up to 20 at 720p and 540p")));
     }
     // Its file isn't there yet when the request is only looked at.
-    let guide = input.guide.as_ref().and_then(|guide| guide.resolved()).and_then(|guide| guide.path()).map(|path| Guide { path: path.to_owned(), thin: input.thin_guide });
-    let own = guide.as_ref().and_then(|guide| Mp4Reader::probe(&guide.path).ok()).filter(|found| found.width > 0 && found.height > 0);
+    let guide = input.guide.as_ref().and_then(|guide| guide.resolved()).and_then(|guide| guide.path()).map(PathBuf::from);
+    let own = guide.as_ref().and_then(|guide| Mp4Reader::probe(guide).ok()).filter(|found| found.width > 0 && found.height > 0);
     let ratio = match (&input.aspect_ratio, own) {
         (Some(ratio), _) => ratio.ratio(),
         (None, Some(own)) => f64::from(own.width) / f64::from(own.height),
@@ -236,8 +232,16 @@ fn guide_adapter(hints: &EntrypointPrepareHints, weights: &WeightSlots, held: &m
         let lora = load_peft_lora_from_checkpoint(&name, adapter, 1.0, str::to_owned)?;
         loras.push(lora.ok_or_else(|| ModelError::Weights("the guide adapter has no LoRA in it".into()))?);
         resources.insert(GUIDE_SCALE.to_owned(), Arc::new(scale) as Arc<dyn Any + Send + Sync>);
+        // One of the person's own comes with the checkpoint, and is put on top of these.
+        if brings_own_lora(weights) {
+            resources.insert(OWN_LORA.to_owned(), Arc::new(()));
+        }
     }
     Ok(Some(ResolvedRequestAdapters { fingerprint, loras: Arc::new(loras), resources }))
+}
+
+fn brings_own_lora(weights: &WeightSlots) -> bool {
+    weights.checkpoints().flat_map(|(_, checkpoint)| checkpoint.components()).any(|part| part.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
 }
 
 fn whole_number(value: &Json) -> Option<usize> {
