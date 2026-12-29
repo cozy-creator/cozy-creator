@@ -182,6 +182,14 @@ rewriter?: string | null,
  */
 inferred_params?: { [key in string]: JsonValue },
 /**
+ * Semantic reference IDs selected for the model invocation (`cl-1851`).
+ */
+selected_references?: Array<string>,
+/**
+ * Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+ */
+omitted_references?: Array<string>,
+/**
  * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
  */
 shot?: string | null, };
@@ -4815,6 +4823,14 @@ routed?: AutoRouteProvenance | null,
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
 inferred_params?: { [key in string]: JsonValue },
+/**
+ * Semantic reference IDs selected for the model invocation (`cl-1851`).
+ */
+selected_references?: Array<string>,
+/**
+ * Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+ */
+omitted_references?: Array<string>,
 /**
  * Why this attempt failed, when its run ended with an error rather than a file.
  */

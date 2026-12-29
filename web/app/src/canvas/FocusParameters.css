@@ -717,6 +717,66 @@
   border: 1px solid var(--line);
   color: var(--mute);
 }
+.enhanced-drawer-badge.is-skipped {
+  border-color: color-mix(in srgb, var(--ood) 45%, var(--line));
+  background: color-mix(in srgb, var(--ood) 16%, transparent);
+  color: var(--ood);
+}
+.enhanced-drawer-omitted {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.enhanced-drawer-omitted-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--mute);
+}
+.enhanced-drawer-omitted-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.enhanced-drawer-omitted-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--ood) 40%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ood) 10%, var(--well));
+}
+.enhanced-drawer-omitted-id {
+  font: 500 11px / 1.2 var(--mono);
+  color: var(--ink);
+}
+.enhanced-drawer-include,
+.enhanced-drawer-unpin {
+  padding: 1px 7px;
+  font-size: 11px;
+  border-radius: 999px;
+}
+.enhanced-drawer-pinned {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.enhanced-drawer-pinned-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--ember) 40%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ember) 10%, var(--well));
+}
 .enhanced-drawer-body {
   display: flex;
   flex-direction: column;

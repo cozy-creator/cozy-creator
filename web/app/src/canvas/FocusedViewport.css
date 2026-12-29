@@ -677,6 +677,10 @@ button.focus-ref-card:focus-visible {
   background: color-mix(in srgb, var(--ood) 18%, var(--well));
   color: var(--ood);
 }
+.focus-ref-badge.state.skipped {
+  background: color-mix(in srgb, var(--ood) 14%, var(--well));
+  color: var(--ood);
+}
 .focus-card .here-all .slide,
 .focus-card .here-all .ctl-name {
   font-size: 18px;

@@ -551,6 +551,8 @@ pub fn schema(tools: &[Tool]) -> Value {
             "tool": {"type": "string", "readOnly": true},
             "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
+            "selected_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs included in the model invocation"},
+            "omitted_references": {"type": "array", "items": {"type": "string"}, "readOnly": true, "description": "Semantic reference IDs omitted by the prompt enhancer"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},

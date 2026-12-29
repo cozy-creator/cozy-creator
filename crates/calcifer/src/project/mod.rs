@@ -1224,7 +1224,7 @@ impl Holding {
     /// names, each where the call reads it (a box's `video.file`, cl-1183): the run's own (`given`, as attached), the project's (fetched
     /// here if a machine keeps them); what was said, and what it left out.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn bound(&self, target: &str, package: &str, title: &str, callable: &api::interface::Callable, written: Map<String, Value>, clips: &crate::runs::clip::Clips, inline: &[(binder::Inline, PathBuf)], given: &[crate::runs::bind::InputFile]) -> Result<(Map<String, Value>, Vec<crate::runs::bind::InputFile>, Vec<String>, Vec<Unused>), Error> {
+    pub(crate) async fn bound(&self, target: &str, package: &str, title: &str, callable: &api::interface::Callable, written: Map<String, Value>, clips: &crate::runs::clip::Clips, inline: &[(binder::Inline, PathBuf)], given: &[crate::runs::bind::InputFile]) -> Result<(Map<String, Value>, Vec<crate::runs::bind::InputFile>, Vec<String>, Vec<Unused>, Option<String>), Error> {
         let _access = vault::admit_root(&self.dir).await?;
         let physical = vault::resolve_path(&self.dir)?;
         let folder = Folder::at(&physical);
@@ -1257,7 +1257,7 @@ impl Holding {
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
         let mut gone = BTreeSet::new();
-        let mut bound = loop {
+        let (mut bound, semantic_prompt) = loop {
             let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &gone, pickup: None, inline: &own, enhanced: None };
             let mut bound = binder::bind(&call)?;
             // What a machine kept of a take, and can't hand over any more: the run does without it, as Render does.
@@ -1273,7 +1273,8 @@ impl Holding {
                 bound.warnings.extend(gone.iter().filter_map(|sha256| lock.files.get(sha256)).map(|file: &folder::File| {
                     format!("{target}: {} no longer has what this take left there, so it works from the video.", file.machine)
                 }));
-                break bound;
+                let semantic_prompt = binder::semantic_human_prompt(&call);
+                break (bound, semantic_prompt);
             }
             gone.extend(left.into_iter().map(|(sha256, _)| sha256));
         };
@@ -1331,7 +1332,7 @@ impl Holding {
             }
         }
         files.sort_by(|a, b| a.field.cmp(&b.field));
-        Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused))
+        Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused, semantic_prompt))
     }
 }
 
@@ -8554,7 +8555,14 @@ impl Walk {
                             inline: &[],
                             enhanced: None,
                         };
-                        if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
+                        let existing_pinned: Vec<String> = asset
+                            .enhanced
+                            .get(&model_key)
+                            .map(|ep| ep.pinned_references.clone())
+                            .unwrap_or_default();
+                        if let Ok(Some((bundle, canonical))) =
+                            crate::enhance::compile_project_bundle(&raw_call, &existing_pinned)
+                        {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
                             let prompt_inputs =
                                 crate::enhance::prompt_inputs_with_pickup(&fields, pickup.is_some());
@@ -8566,6 +8574,8 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
+                                bundle: Some(&bundle),
+                                pinned_references: &existing_pinned,
                                 explicit_inputs: prompt_inputs.as_ref(),
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode.clone(),
@@ -8670,6 +8680,8 @@ impl Walk {
             let mut bound = binder::bind(&call)?;
             if let Some(why) = bound.unchosen.take() { return Err(why) }
             let inferred_params = std::mem::take(&mut bound.inferred_params);
+            let selected_references = std::mem::take(&mut bound.selected_references);
+            let omitted_references = std::mem::take(&mut bound.omitted_references);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
@@ -8677,6 +8689,8 @@ impl Walk {
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
                 inferred_params: inferred_params.clone(),
+                selected_references: selected_references.clone(),
+                omitted_references: omitted_references.clone(),
                 shot: None,
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
@@ -8838,7 +8852,7 @@ impl Walk {
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
             let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
-            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -9447,10 +9461,9 @@ impl Walk {
                         )
                         .await?;
                     submit.prompt = AskedPrompt {
-                        typed: Default::default(),
                         rewriter: Some("off".into()),
-                        inferred_params: Default::default(),
                         shot: Some(shot.id.clone()),
+                        ..Default::default()
                     };
 
                     // Keep `_on_the_way` held on `shot_key` (distinct from `key`) so `Walk::run`

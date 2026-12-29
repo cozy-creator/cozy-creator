@@ -15,6 +15,15 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            }
+          ],
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
           ],
@@ -37,29 +46,27 @@
               "default": true
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
           "mode": "qwen4",
           "prompt": "<Performer> walks along the harbour wall.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [
           {
-            "field": "images.0",
+            "field": "available_assets.0.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 0
           },
           {
-            "field": "media.0.asset",
+            "field": "images.0",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
@@ -157,6 +164,15 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            }
+          ],
           "duration_s": 8.0,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
@@ -173,29 +189,30 @@
               "default": true
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
+          "locked_params": {
+            "duration_s": 8.0
+          },
           "mode": "qwen4",
           "prompt": "<Performer> walks along the harbour wall.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [
           {
-            "field": "images.0",
+            "field": "available_assets.0.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 0
           },
           {
-            "field": "media.0.asset",
+            "field": "images.0",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
@@ -687,6 +704,15 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            }
+          ],
           "duration_s": 5.0,
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
@@ -703,29 +729,30 @@
               "default": true
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
+          "locked_params": {
+            "duration_s": 5.0
+          },
           "mode": "qwen4",
           "prompt": "<Performer> ties up a boat.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [
           {
-            "field": "images.0",
+            "field": "available_assets.0.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 0
           },
           {
-            "field": "media.0.asset",
+            "field": "images.0",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
@@ -837,8 +864,18 @@
               "default": true
             }
           ],
+          "locked_params": {
+            "duration_s": 10.0
+          },
           "mode": "qwen4",
           "prompt": "Fog rolls over the quay.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [],
@@ -964,6 +1001,24 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "first_frame",
+              "kind": "image",
+              "role": "first_frame",
+              "asset": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+              "mentioned": true,
+              "slot_only": true
+            },
+            {
+              "id": "last_frame",
+              "kind": "image",
+              "role": "last_frame",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true,
+              "slot_only": true
+            }
+          ],
           "duration_s": 5.0,
           "images": [
             "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
@@ -981,27 +1036,35 @@
               "default": true
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "first_frame",
-              "kind": "image",
-              "label": "",
-              "asset": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3"
-            },
-            {
-              "slot": 2,
-              "role": "last_frame",
-              "kind": "image",
-              "label": "",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
+          "locked_params": {
+            "duration_s": 5.0
+          },
           "mode": "qwen4",
           "prompt": "Somebody comes to stand on the empty quay.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [
+          {
+            "field": "available_assets.0.asset",
+            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+            "length": 241,
+            "media_type": "image/png",
+            "order": 0
+          },
+          {
+            "field": "available_assets.1.asset",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 1
+          },
           {
             "field": "images.0",
             "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
@@ -1011,20 +1074,6 @@
           },
           {
             "field": "images.1",
-            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
-            "length": 198,
-            "media_type": "image/png",
-            "order": 1
-          },
-          {
-            "field": "media.0.asset",
-            "digest": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
-            "length": 241,
-            "media_type": "image/png",
-            "order": 0
-          },
-          {
-            "field": "media.1.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
@@ -1139,8 +1188,18 @@
               "default": true
             }
           ],
+          "locked_params": {
+            "duration_s": 5.0
+          },
           "mode": "qwen4",
           "prompt": "Gulls circle a trawler.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [],
@@ -2503,6 +2562,26 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "plate",
+              "kind": "video",
+              "role": "edit",
+              "asset": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+              "mentioned": true,
+              "locked_edit": true,
+              "locked_include": true,
+              "slot_only": true
+            },
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true,
+              "locked_include": true
+            }
+          ],
           "edit_mode": "character_swap",
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
@@ -2519,47 +2598,42 @@
               "default": false
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "edit",
-              "kind": "video",
-              "label": "",
-              "asset": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
-            },
-            {
-              "slot": 2,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
+          "locked_params": {
+            "edit": "character_swap"
+          },
           "mode": "qwen4",
           "prompt": "The man becomes <Performer>",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "min_total": 1,
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/edit"
         },
         "inputs": [
           {
-            "field": "images.0",
-            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
-            "length": 198,
-            "media_type": "image/png",
-            "order": 0
-          },
-          {
-            "field": "media.0.asset",
+            "field": "available_assets.0.asset",
             "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
             "length": 50938,
             "media_type": "video/mp4",
             "order": 0
           },
           {
-            "field": "media.1.asset",
+            "field": "available_assets.1.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 1
+          },
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
           }
         ],
         "models": [],
@@ -2664,6 +2738,26 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "plate",
+              "kind": "video",
+              "role": "edit",
+              "asset": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
+              "mentioned": true,
+              "locked_edit": true,
+              "locked_include": true,
+              "slot_only": true
+            },
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true,
+              "locked_include": true
+            }
+          ],
           "edit_mode": "character_swap",
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
@@ -2680,47 +2774,42 @@
               "default": false
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "edit",
-              "kind": "video",
-              "label": "",
-              "asset": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85"
-            },
-            {
-              "slot": 2,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
+          "locked_params": {
+            "edit": "character_swap"
+          },
           "mode": "qwen4",
           "prompt": "The man becomes <Performer>",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "min_total": 1,
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/edit"
         },
         "inputs": [
           {
-            "field": "images.0",
-            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
-            "length": 198,
-            "media_type": "image/png",
-            "order": 0
-          },
-          {
-            "field": "media.0.asset",
+            "field": "available_assets.0.asset",
             "digest": "sha256:c712d7b9e16378489419bbf39c721a04513402b12a332be42a7ec88b7223af85",
             "length": 50938,
             "media_type": "video/mp4",
             "order": 0
           },
           {
-            "field": "media.1.asset",
+            "field": "available_assets.1.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 1
+          },
+          {
+            "field": "images.0",
+            "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+            "length": 198,
+            "media_type": "image/png",
+            "order": 0
           }
         ],
         "models": [],
@@ -2925,6 +3014,15 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            }
+          ],
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
           ],
@@ -2947,29 +3045,27 @@
               "default": true
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
           "mode": "qwen4",
           "prompt": "<Performer> walks along the harbour wall.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [
           {
-            "field": "images.0",
+            "field": "available_assets.0.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 0
           },
           {
-            "field": "media.0.asset",
+            "field": "images.0",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
@@ -3067,6 +3163,15 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            }
+          ],
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
           ],
@@ -3089,29 +3194,27 @@
               "default": true
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
           "mode": "qwen4",
           "prompt": "<Performer> walks along the harbour wall.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [
           {
-            "field": "images.0",
+            "field": "available_assets.0.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 0
           },
           {
-            "field": "media.0.asset",
+            "field": "images.0",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
@@ -3428,6 +3531,15 @@
         },
         "entrypoint": "enhance",
         "payload": {
+          "available_assets": [
+            {
+              "id": "Performer",
+              "kind": "image",
+              "role": "reference",
+              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+              "mentioned": true
+            }
+          ],
           "images": [
             "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
           ],
@@ -3460,29 +3572,27 @@
               "default": 22
             }
           ],
-          "media": [
-            {
-              "slot": 1,
-              "role": "reference",
-              "kind": "image",
-              "label": "<Performer>",
-              "asset": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a"
-            }
-          ],
           "mode": "qwen4",
           "prompt": "<Performer> goes on along the wall.",
+          "prompt_form": "h3_sections",
+          "ref_limits": {
+            "max_images": 9,
+            "max_videos": 3,
+            "max_audios": 3,
+            "max_total": 12
+          },
           "target_model": "minimax-h3/generate"
         },
         "inputs": [
           {
-            "field": "images.0",
+            "field": "available_assets.0.asset",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",
             "order": 0
           },
           {
-            "field": "media.0.asset",
+            "field": "images.0",
             "digest": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
             "length": 198,
             "media_type": "image/png",

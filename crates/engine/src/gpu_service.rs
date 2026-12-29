@@ -11383,9 +11383,8 @@ mod option_b_pool_tests {
             pool.waits_for_vram(engine, id, &own(), 8 * GIB, &[0], 0, &Frame { ok: true, quiescent: true, outcome: Some(outcome(short.code())), short: Some(short), ..Default::default() }).unwrap()
         };
         // The scheduler takes its time over what a worker says.
-        pool.scheduler().inject_next_wal_failure_when(|event| {
+        pool.scheduler().before_each_event(|event| {
             if matches!(event, crate::scheduler::types::Event::ResidencyReport { .. }) { std::thread::sleep(std::time::Duration::from_millis(100)) }
-            false
         });
         // Its worker reports what is free, and 5 GiB that it can give back.
         let after = |id: &str, free: u64| {
