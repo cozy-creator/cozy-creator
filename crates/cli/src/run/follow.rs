@@ -1091,7 +1091,7 @@ impl View {
 
 /// `text` less how far its download is: off a terminal that's said as it begins, not at each step.
 fn begins(text: &str) -> &str {
-    let counted = text.find(", downloading ").and_then(|at| text[at..].find(": ").map(|end| at + end));
+    let counted = text.strip_prefix("downloading ").and_then(|_| text.find(": "));
     counted.map_or(text, |end| &text[..end])
 }
 
@@ -1185,9 +1185,9 @@ mod tests {
 
     #[test]
     fn a_wait_is_the_same_while_its_download_goes_on() {
-        let at = |bytes: &str| format!("waiting for its prompt to be rewritten, downloading qwen4: {bytes} of 40GB");
+        let at = |bytes: &str| format!("downloading qwen4 to rewrite your prompt: {bytes} of 40GB");
         assert_eq!(super::begins(&at("1GB")), super::begins(&at("12GB")));
-        assert_ne!(super::begins("waiting for its prompt to be rewritten"), super::begins(&at("1GB")));
+        assert_ne!(super::begins("waiting for Qwen4 to rewrite your prompt"), super::begins(&at("1GB")));
         assert_eq!(super::begins("queued: 2nd in line"), "queued: 2nd in line");
     }
 

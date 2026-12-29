@@ -856,3 +856,43 @@ fn a_render_that_comes_after_the_plan_waits_for_the_next() {
         api.down().await.unwrap();
     });
 }
+
+/// `cozy run minimax-h3/edit` is there at once, and waits for its prompt's rewrite as any run does; the kind of edit that this chooses decides
+/// which adapter its machine reads.
+#[test]
+fn an_edits_run_is_there_while_its_kind_is_chosen() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 300);
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let edit = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+        for slot in edit.models.iter().chain(interface.call_slots(edit)).filter_map(|slot| slot.default.as_deref()) {
+            fit::weighs(&api.machines.hubs.default_origin(), slot, 6 * GB);
+        }
+        let plate = super::files_room_tests::made(&project, "Clip", "video", &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(vec![0; 1 << 20])), 1 << 20, true);
+        let routes = super::routes(&api).with_state(api.clone());
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/projects/{}/runs/submit", listen.local_addr().unwrap(), project.id);
+        tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        let body = json!({"target": "minimax-h3/edit", "on": ["rental"], "rewriter": "qwen4", "input": {"plate": plate, "prompt": "Replace the person with a clown"}});
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let said = soon(async { reqwest::Client::new().post(&at).header("idempotency-key", "edit").json(&body).send().await.unwrap().json::<Value>().await.unwrap() }).await;
+        assert_eq!((said["run"]["status"].as_str(), said["preparing"].as_bool().unwrap_or_default()), (Some("queued"), false), "{said}");
+        let id = said["run"]["id"].as_str().unwrap().to_owned();
+        let rewrite = soon(async { loop {
+            let runs = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+            if let Some(rewrite) = runs.into_iter().find(|run| run.target.contains("prompt-enhancer") && run.machine.as_deref() == Some("rental")) { break rewrite }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } }).await;
+        let edit = || store.run(&id).unwrap().unwrap();
+        assert_eq!(api.calcifer.record(&edit()).unwrap().waiting.as_deref(), Some("waiting for Qwen4 to rewrite your prompt"));
+        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "She is a clown.", "params": {"edit": "character_swap"}})));
+        soon(async { loop {
+            let sent: Value = serde_json::from_str(edit().spec.payload.unwrap().get()).unwrap();
+            if sent["edit"] == "character_swap" { break }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } }).await;
+        soon(api.down()).await.unwrap();
+    });
+}

@@ -248,6 +248,29 @@ enum WaitKind {
     Gpus,
     /// A rental ordered for it, until its machine is named.
     Renting,
+    /// Its prompt's rewrite (`Live::rewriting`).
+    Rewriting,
+}
+
+/// The rewrite of a run's prompt that it waits for.
+struct Rewrite {
+    machine: String,
+    /// `Rewriting::key`.
+    key: String,
+    /// What rewrites it, as a person reads it.
+    by: String,
+}
+
+impl Rewrite {
+    /// What its run says, with the rewrite's own run in `stage`.
+    fn said(&self, stage: &str) -> String {
+        let by = &self.by;
+        match stage.rsplit(" / ").next().unwrap_or_default() {
+            "answering" | "thinking" => format!("{by} is rewriting your prompt"),
+            stage if stage.starts_with("loading ") => format!("loading {by} to rewrite your prompt"),
+            _ => format!("waiting for {by} to rewrite your prompt"),
+        }
+    }
 }
 
 /// What a run is doing now, never stored: the latest of each live event, the stage moving
@@ -257,8 +280,8 @@ struct Live {
     waiting: Option<String>,
     /// What `waiting` is a wait for, which what acts on it reads: its words are only shown (xs-215).
     waits_for: WaitKind,
-    /// The machine its prompt is rewritten on and that rewrite's key (`Rewriting::key`), while `waiting` is that wait (`REWRITTEN`).
-    rewriting: Option<(String, String)>,
+    /// The rewrite of its prompt, while `waiting` is that wait (`WaitKind::Rewriting`).
+    rewriting: Option<Rewrite>,
     /// The GPUs it waits for, while `waiting` is that wait, as its machine said it (cl-1247).
     gpus: Option<::api::calcifer::GpuWait>,
     /// Its place in its machine's line while it waits there, as the machine says it (1 next).
@@ -551,8 +574,6 @@ const ANOTHER_RUN: &str = "another project's run";
 /// How often a run waiting behind other runs' downloads says its progress moved with theirs: well inside the
 /// minute a follower waits before it says "no progress".
 const LINE_MOVED_MS: i64 = 30_000;
-/// What a run waits for whose prompt isn't rewritten yet; what the rewriter downloads for it follows (`observe_downloads`).
-const REWRITTEN: &str = "waiting for its prompt to be rewritten";
 
 /// What `downloads` have fetched of what they have to, together, in steps of a hundredth: so often it's said anew. None: nobody knows yet.
 fn fetched<'a>(downloads: impl IntoIterator<Item = &'a v1::Operation>) -> Option<(u64, u64)> {
@@ -2408,12 +2429,11 @@ impl Calcifer {
     }
 
     /// How much of what they wait for has come: the runs in `waiting` say it in their progress, and those whose prompt is rewritten on
-    /// `machine` in their wait, by the very run that rewrites it. Reads no project's store: one that's being locked holds up no machine.
+    /// `machine` in their wait (`rewrites_said`). Reads no project's store: one that's being locked holds up no machine.
     fn observe_fetched(&self, machine: &str, downloads: &[&v1::Operation], waiting: &HashSet<&String>) {
         let of = |id: &str| -> Vec<&v1::Operation> {
             downloads.iter().copied().filter(|op| op.runs.iter().any(|run| store::calcifer_id(run) == id)).collect()
         };
-        let rewrites = self.api().map(|api| api.enhancer.runs()).unwrap_or_default();
         let mut said = vec![];
         {
             let mut live = lock(&self.live);
@@ -2425,23 +2445,43 @@ impl Calcifer {
                     said.push((id, Event::Progress { progress: progress.clone() }));
                 }
             }
-            for (id, live) in live.iter_mut() {
-                let (Some((on, key)), Some(was)) = (&live.rewriting, &live.waiting) else { continue };
-                if on != machine || !was.starts_with(REWRITTEN) {
-                    continue;
-                }
-                let ops = rewrites.get(key).map(|run| of(run.as_str())).unwrap_or_default();
+        }
+        for event in said {
+            let _ = self.events.send(event);
+        }
+        self.rewrites_said(Some((machine, downloads)));
+    }
+
+    /// Each run whose prompt is being rewritten says where that is, by the very run that rewrites it: what of `downloads`, its machine's, that
+    /// one waits for, else its stage. None: a run entered a stage, and those that still download stay as they are.
+    fn rewrites_said(&self, downloads: Option<(&str, &[&v1::Operation])>) {
+        let rewrites = self.api().map(|api| api.enhancer.runs()).unwrap_or_default();
+        let mut said = vec![];
+        {
+            let mut live = lock(&self.live);
+            let waiting = live.iter().filter(|(_, live)| live.waits_for == WaitKind::Rewriting);
+            let now: Vec<(RunId, String)> = waiting.filter_map(|(id, waits)| {
+                let rewrite = waits.rewriting.as_ref()?;
+                let run = rewrites.get(&rewrite.key);
+                let progress = run.and_then(|run| live.get(run)).and_then(|run| run.progress.as_ref());
+                let ops: Vec<&v1::Operation> = match downloads {
+                    Some((machine, _)) if machine != rewrite.machine => return None,
+                    Some((_, downloads)) => downloads.iter().copied().filter(|op| op.runs.iter().any(|by| run.is_some_and(|run| store::calcifer_id(by) == run.as_str()))).collect(),
+                    None if progress.is_none_or(|progress| !progress.waiting_on.is_empty()) => return None,
+                    None => vec![],
+                };
                 let reason = match fetched(ops.iter().copied()) {
                     Some((done, total)) => {
                         let names: Vec<&str> = ops.iter().map(|op| op.subject.rsplit('/').next().unwrap_or(&op.subject)).collect();
-                        format!("{REWRITTEN}, downloading {}: {} of {}", names.join(" and "), bytes(done as f64), bytes(total as f64))
+                        format!("downloading {} to rewrite your prompt: {} of {}", names.join(" and "), bytes(done as f64), bytes(total as f64))
                     }
-                    None => REWRITTEN.to_owned(),
+                    None => rewrite.said(progress.map_or("", |progress| &progress.stage)),
                 };
-                if *was != reason {
-                    live.waiting = Some(reason.clone());
-                    said.push((id.clone(), Event::Waiting { reason, gpus: None }));
-                }
+                (waits.waiting.as_ref() != Some(&reason)).then(|| (id.clone(), reason))
+            }).collect();
+            for (id, reason) in now {
+                if let Some(live) = live.get_mut(&id) { live.waiting = Some(reason.clone()); }
+                said.push((id, Event::Waiting { reason, gpus: None }));
             }
         }
         for event in said {
@@ -2746,6 +2786,9 @@ impl Calcifer {
             !progress.stage.is_empty() && was.as_deref() != Some(progress.stage.as_str())
         };
         let _ = self.events.send((id.clone(), Event::Progress { progress }));
+        if entered {
+            self.rewrites_said(None);
+        }
         entered
     }
 
@@ -3109,8 +3152,10 @@ impl Calcifer {
             wake.notified().await;
             return Ok(true);
         };
-        lock(&self.live).entry(id.clone()).or_default().rewriting = Some((machine.to_owned(), unwritten.rewriting.key(&run.owner)));
-        self.waiting(id, REWRITTEN.into());
+        let rewrite = Rewrite { machine: machine.to_owned(), key: unwritten.rewriting.key(&run.owner), by: unwritten.rewriting.reads() };
+        let said = rewrite.said("");
+        lock(&self.live).entry(id.clone()).or_default().rewriting = Some(rewrite);
+        self.waits(id, said, WaitKind::Rewriting, None);
         let project = Some(run.owner.clone()).filter(|owner| !owner.is_empty());
         unwritten.hold_pictures(&api, project.as_deref(), self.run_input_root(run)?).await;
         let place = Place {
@@ -3132,6 +3177,7 @@ impl Calcifer {
                 }
             }
         };
+        self.not_waiting(id);
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
                 let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
