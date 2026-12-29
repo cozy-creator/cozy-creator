@@ -2574,12 +2574,20 @@ impl AuthorSession {
         let nearly = needs < room.saturating_add(ladder.largest_block());
         tracing::info!(needs_mib = needs >> 20, room_mib = room >> 20, nearly, "room for all of it beside the smallest plan");
         // With room for one slot the card waits for each block it copies. If blocks that bring their own along leave room for two, that
-        // is faster. A block of leeway, as less may be free than was counted (cr-808).
-        let ahead = |ladder: &PlanLadder, taken: u64| ladder.copies_ahead(ladder.start(room.saturating_sub(taken), None));
-        if graph.leaving.is_empty() && !graph.travels.is_empty() && !ahead(ladder, kept.saturating_add(ladder.largest_block())) {
+        // is faster. A block of leeway, as less may be free than was counted, and nobody's RAM is taken for it (cr-808).
+        let ahead = |ladder: &PlanLadder, taken: u64| Some(ladder.start(room.saturating_sub(taken), None)).filter(|&at| ladder.copies_ahead(at));
+        if graph.leaving.is_empty() && !graph.travels.is_empty() && ahead(ladder, kept.saturating_add(ladder.largest_block())).is_none() {
             let beside = self.backend.kept_bytes(&tensors_of(inputs), &planned_tensors(graph, inputs)).saturating_add(surviving_bytes(graph, output_bindings));
-            if self.resolve_beside(graph, self.steps_own(graph, inputs)).is_ok_and(|(with_blocks, ..)| ahead(&with_blocks.ladder, beside)) {
-                return Ok((false, 0));
+            if let Ok((with_blocks, ..)) = self.resolve_beside(graph, self.steps_own(graph, inputs))
+                && let Some(at) = ahead(&with_blocks.ladder, beside)
+            {
+                let plan = with_blocks.ladder.plan(at)?;
+                let away = graph.travels.keys().filter(|&&val| plan.away(graph, val)).filter_map(|&val| graph.value_desc(val)?.byte_len().ok()).sum();
+                let has_ram = self.backend.tensor_store().has_free_ram_for(away);
+                tracing::info!(away_mib = away >> 20, has_ram, "beside all of it a step has room for one slot, and with its blocks for two");
+                if has_ram {
+                    return Ok((false, 0));
+                }
             }
         }
         Ok((needs <= room || nearly && self.backend.refused_beside.is_none_or(|refused| kept < refused), kept))
@@ -3047,12 +3055,16 @@ mod tests {
     }
 
     /// All keys and values stay on the card only if the step still copies a block while it computes the one before: with room for one
-    /// slot beside them they go with their blocks, which leaves room for two (cr-808).
+    /// slot beside them they go with their blocks, which leaves room for two (cr-808). Not if an idle model had to give its RAM for that.
     #[test]
     fn keys_and_values_dont_take_the_second_slot() {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (graph, kept, store) = blocks_that_read_kept_rows(6);
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
         session.rebind_weights(store);
+        let ram = varena::PinnedHostBudget::with_limit(48 << 20);
+        ram.asks_idle(|_, _| _ = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        session.backend_mut().tensor_store_and_engine_mut().0.set_host_ram_budget(Arc::clone(&ram));
         let tensors = [(); 12].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
         let inputs: BTreeMap<_, _> = graph.inputs[1..].iter().copied().zip(tensors.map(ExecInput::DeviceDirect)).collect();
         let on_card = graph.clone().with_all_beside();
@@ -3067,6 +3079,10 @@ mod tests {
         };
         assert!(!stays(one_slot) && !stays(two_slots - 1), "one slot beside them");
         assert!(stays(two_slots + ladder.largest_block()), "two, and a block of leeway");
+        let idle = ram.try_reserve(48 << 20).unwrap();
+        assert!(stays(one_slot) && ASKED.load(std::sync::atomic::Ordering::Relaxed) == 0, "an idle model has the RAM, and keeps it");
+        drop(idle);
+        assert!(!stays(one_slot));
     }
 
     /// With all it reads on the card a step finds no room: it goes whole with its blocks taking their own along, and only if
