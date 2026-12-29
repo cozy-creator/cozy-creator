@@ -163,7 +163,7 @@ fn full(dir: &Path) {
     let lock = Lock {
         files: BTreeMap::from(['1', '2', '3', '4', '5'].map(file)), assets: BTreeMap::from([(BOX.into(), asset)]),
         runs: vec![RunFile { id: "row-1".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') }],
-        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), workflows: BTreeMap::from([("painter".into(), api::workflow::Workflows { ordinary: BTreeMap::from([("image".into(), "image".into())]), flows: vec![] })]), ..Lock::default()
+        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), workflows: BTreeMap::from([("painter".into(), api::workflow::Workflows { ordinary: BTreeMap::from([("image".into(), "image".into())]), flows: vec![], slots: BTreeMap::new() })]), ..Lock::default()
     };
     let card = Card { x: 1.0, y: 2.0, w: Some(3.0), attached_to: Some("pier".into()), collapsed: true };
     let written = Written { head: vec![("defaults".into(), json!({"image": {"tone-1": "warm"}}))], boxes: boxes() };

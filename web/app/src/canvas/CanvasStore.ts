@@ -48,7 +48,6 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
-import { modelLabel } from "./palette"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -67,10 +66,9 @@ import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls
 import {
   angleOf,
   baseOf,
-  FPS,
+  framePointOf,
   isEditMention,
   mentionRoleOf,
-  rangeOf,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
