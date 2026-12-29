@@ -48,8 +48,8 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
-import { type Acting, type TakeAction, takeIn } from "./finished"
-import { modelFor, paletteEntries } from "./palette"
+import { type Acting, type TakeAction, takeActions, takeIn } from "./finished"
+import { asKind, modelFor, paletteEntries, toolFitsNode } from "./palette"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -147,11 +147,8 @@ import {
   hiddenFieldsClearedOnSwitch,
   holdsPictures,
   migratePromptField,
-  readsBox,
   readsFrom,
-  startsFrom,
   type ToolStep,
-  wontGoOn,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
@@ -503,6 +500,8 @@ export class CanvasStore {
   readonly menu = signal<{ name: string; x: number; y: number; number?: number } | null>(null)
   /** What's being asked for of one finished take, before it's rendered. */
   readonly acting = signal<Acting | null>(null)
+  /** What's typed for a finished take's action, by box, take and tool, till Calcifer has it: here alone, as the project may be encrypted. */
+  readonly asking = signal<ReadonlyMap<string, Saying>>(new Map())
   readonly focusedName = signal<string | null>(null)
   readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   readonly servedRevision = signal(0)
@@ -971,6 +970,7 @@ export class CanvasStore {
     this.unsettled.clear()
     this.notifiedFailedTakes.clear()
     this.acting.set(null)
+    this.asking.set(new Map())
     this.estimating.clear()
     this.estimates.set(new Map())
     this.typedFrom.clear()
@@ -3648,6 +3648,38 @@ export class CanvasStore {
     return Promise.all([flush, ...inflight, ...this.owed.values()]).then((all) => all.every(Boolean))
   }
 
+  /** Where what's typed for take `number` of box `name` with `tool` is kept. */
+  askingOf(name: string, number: number, tool: string): string {
+    return `${this.get(name)?.id} ${number} ${tool}`
+  }
+
+  /** Keeps `fields` as what's typed there; none: it's done with. */
+  setAsking(key: string, name: string, fields?: Record<string, unknown>) {
+    const id = this.get(name)?.id
+    const next = new Map(this.asking.get())
+    const held = next.get(key)
+    if (held) this.sayings.delete(held)
+    if (fields && id) next.set(key, this.saying(id, fields))
+    else next.delete(key)
+    this.asking.set(next)
+  }
+
+  /** The panel that take `version`, made by another tool than its box's, was asked for in, with what was typed there. */
+  async askAnew(name: string, version: VersionPrefix, at: { x: number; y: number }) {
+    const rec = this.get(name)
+    if (!rec?.asset || !rec.serverName || !this.projectId || !version.with) return
+    const detail = await this.client.asset(this.projectId, rec.serverName).catch(() => null)
+    const made = detail?.versions?.find((held) => held.number === version.number)?.fields
+    const tool = this.tools.get().get(version.with)
+    const action = tool && takeActions(rec.asset.kind, [tool])[0]
+    const of = action && mentionsIn(String(made?.[action.field] ?? ""))[0]
+    const number = of && versionOf(of)?.number
+    if (!action || !made || !number || !versionIn(rec.asset, number)) return this.note(`${name}'s take isn't here any more, so this can't be asked again`)
+    const own = new Set(action.tool.fields.map((field) => field.field).filter((field) => field !== action.field && field !== "seed"))
+    this.setAsking(this.askingOf(name, number, action.tool.id), name, Object.fromEntries(Object.entries(made).filter(([field]) => own.has(field))))
+    this.acting.set({ name: rec.localName, number, action, ...at })
+  }
+
   /** What a person pressed Render for. */
   run(name: string, also: Also = {}) {
     this.acceptNames()
@@ -3728,8 +3760,9 @@ export class CanvasStore {
       this.settleDrafts(id)
     }
     const once = `take-${crypto.randomUUID()}`
-    const saying = this.saying(id, { pickup: also.pickup, question: also.question })
-    let asks: Pick<Also, "pickup" | "question"> | undefined
+    const saying = this.saying(id, { pickup: also.pickup, question: also.question, with: also.with })
+    const typed = also.asking === undefined ? undefined : this.asking.get().get(also.asking)
+    let asks: Pick<Also, "pickup" | "question" | "with"> | undefined
     this.start(id, [id, take], {
       send: (served, write) => {
         asks ??= this.goingOut(saying)
@@ -3745,7 +3778,7 @@ export class CanvasStore {
             video_shot: also.videoShot,
             video_span: also.videoSpan,
             video_makes: also.videoMakes,
-            with: also.with,
+            with: asks.with,
             gpus: also.gpus,
             ...(also.asWritten ? { no_enhance: true } : {}),
             ...(also.agreed ? { agreed: also.agreed } : {}),
@@ -3759,6 +3792,7 @@ export class CanvasStore {
       done: (_, at) => {
         settle(this.since(id, at))
         this.readAfter([id])
+        if (typed && this.asking.get().get(also.asking!) === typed) this.setAsking(also.asking!, name)
       },
       refused: (error) => {
         settle()
@@ -3843,15 +3877,15 @@ export class CanvasStore {
   retry(name: string, how: Pick<Also, "asWritten" | "videoMakes"> = {}) {
     const rec = this.get(name)
     if (!rec?.asset) return
+    const failed = viewedFailedVersion(rec)
+    // Asked again by its run, which holds what it was made with.
+    if (failed?.with && failed.run != null) return this.retryRun(rec.id, name, failed.run)
     // Nothing says whether its timeline failed, one shot of it, or the box's own render: what's made next is the timeline's button to say.
     if (rec.asset.will_make && !how.videoMakes) return this.ports.openHere(rec.localName)
     if (this.chatOf(name)) {
       const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
       return failed ? this.askAgain(name, failed) : undefined
     }
-    const failed = viewedFailedVersion(rec)
-    // Asked again by its run, which holds what it was made with.
-    if (failed?.with && failed.run != null) return this.retryRun(rec.id, name, failed.run)
     const also: Also = rec.asset.fields?.character
       ? {
           characterLook: viewedFailedVersion(rec)?.character_look ?? takeScope(rec).look?.id ?? "default",
@@ -4391,14 +4425,12 @@ export class CanvasStore {
     return entry && modelFor(entry, this.boxes())
   }
 
-  putTool(name: string, tool: Tool) {
+  /** `model` on box `name`, as what makes a box of its kind. */
+  putTool(name: string, model: Tool) {
     const rec = this.get(name)
-    if (!rec?.asset) return
+    if (!rec?.asset || rec.asset.tool === model.id || !toolFitsNode(model, rec.asset)) return
     const key = rec.localName
-    if (rec.asset.tool === tool.id) return
-    const wont = wontGoOn(tool, rec.asset, key)
-    if (wont) return void this.note(wont)
-    if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
+    const tool = asKind(model, rec.asset.kind)
     void this.save(key)
     const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
     this.retool(
@@ -4471,23 +4503,17 @@ export class CanvasStore {
     this.setFields(rec.localName, { [field]: words })
   }
 
-  /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. */
+  /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. It opens, as it's what comes next. */
   makeFromTake(name: string, number: number | undefined, action: TakeAction) {
     const rec = this.get(name)
-    if (!rec?.asset) return
-    // A Character is meant by its name, whichever of its sheets is shown.
-    const take = number === undefined || rec.asset.fields?.character ? `<${rec.localName}>` : `<${rec.localName}.${number}>`
-    this.madeFrom(rec.localName, rec.asset, action.tool, { fields: takeIn(action.tool, action.field, take, action.sets), name: asName(`${rec.localName} ${action.label.toLowerCase()}`) })
-  }
-
-  private madeFrom(from: string, asset: Asset, tool: Tool, exact?: { fields: Record<string, unknown>; name: string }) {
+    const from = rec?.localName ?? name
     const pose = this.poseOf(from)
     const project = this.projectId
-    if (!pose || !project) return
-    const starting = { ...startingFields(tool), node_kind: tool.makes }
-    const linked = exact?.fields ?? startsFrom(tool, asset.kind, starting, `<${from}>`, true)
-    const called = exact?.name ?? asName(tool.name || tool.label)
-    const fields = { ...starting, ...linked }
+    if (!rec?.asset || !pose || !project) return
+    const { tool } = action
+    // A Character is meant by its name, whichever of its sheets is shown.
+    const take = number === undefined || rec.asset.fields?.character ? `<${from}>` : `<${from}.${number}>`
+    const called = asName(`${from} ${action.label.toLowerCase()}`)
     const row: Asset = {
       name: "",
       standing: "missing",
@@ -4497,43 +4523,20 @@ export class CanvasStore {
       versions: 0,
       last_number: 0,
       status: "",
-      fields,
+      fields: { ...startingFields(tool), ...takeIn(tool, action.field, take, action.sets), node_kind: tool.makes },
       chosen: [],
     }
-    const tempRec = { asset: row } as NodeRecord
-    const bounded = clampCardBox({
-      x: Math.round(pose.x + pose.w + GAP_BESIDE),
-      y: Math.round(pose.y),
-      w: widthFor(tempRec),
-    })
-    const at = { x: bounded.x, y: bounded.y }
+    const bounded = clampCardBox({ x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y), w: widthFor({ asset: row } as NodeRecord) })
     const once = `asset-${crypto.randomUUID()}`
-    const source = this.idOf(from)!
-    let reads: { name?: string } | undefined
-    const name = this.place(
+    const made = this.place(
       called,
       { asset: row },
-      at,
+      { x: bounded.x, y: bounded.y },
       (clear, write, pushes, fields) =>
-        this.client.newAsset(
-          project,
-          once,
-          {
-            tool: tool.id,
-            name: called,
-            fields,
-            kind: tool.makes,
-            reads: exact ? undefined : (reads ??= { name: this.getById(source)?.serverName ?? undefined }).name,
-            at: clear,
-            moves: pushes.moves,
-            placed: pushes.placed,
-          },
-          write,
-        ),
+        this.client.newAsset(project, once, { tool: tool.id, name: called, fields, kind: tool.makes, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
       (error) => this.note(`Couldn't make a box from ${from}`, error),
     )
-    if (this.focusedName.get()) this.note(`Made ${name} from ${from}`)
-    else this.ports.openHere(name)
+    this.ports.openHere(made)
   }
 
   takeToolOff(name: string) {
@@ -4965,6 +4968,7 @@ export class CanvasStore {
     this.typedFrom.delete(id)
     this.unsaid.delete(id)
     for (const saying of this.sayings) if (saying.id === id) this.sayings.delete(saying)
+    this.asking.set(new Map([...this.asking.get()].filter(([, saying]) => saying.id !== id)))
     for (const key of this.owed.keys()) if (key.startsWith(`${id} `)) this.owed.delete(key)
     this.aims.delete(id)
     this.setDrafts(id, EMPTY_NODE_DRAFTS, [])
@@ -5344,6 +5348,7 @@ export class CanvasStore {
       }
       for (const left of this.unsaid.get(id)?.values() ?? []) left.full = change(left.full)
       for (const saying of this.sayings) if (saying.id === id) Object.assign(saying, { fields: all(saying.fields), drawn: all(saying.drawn) })
+      if ([...this.asking.get().values()].some((saying) => saying.id === id)) this.asking.set(new Map(this.asking.get()))
     }
     renamed()
     for (const keep of then) keep()
@@ -5881,12 +5886,13 @@ export class CanvasStore {
 
   // ─── Names & Mentions ─────────────────────────────────────────────────────
 
-  namesLike(typed: string, besides: string): string[] {
-    return this.mentionable(typed, besides)
+  /** `tool`: the field is this one's, and not the box's model's. */
+  namesLike(typed: string, besides: string, tool?: Tool): string[] {
+    return this.mentionable(typed, besides, tool)
   }
 
-  private mentionable(typed: string, besides: string): string[] {
-    const slots = toolSlotsOf(this.toolFieldsOf(besides))
+  private mentionable(typed: string, besides: string, tool?: Tool): string[] {
+    const slots = toolSlotsOf(tool?.fields ?? this.toolFieldsOf(besides))
     const { role, rest } = splitRolePrefix(typed)
     const editMode = role.kind === "edit"
     const plate = slots.find(isEditPlate)
@@ -5900,7 +5906,7 @@ export class CanvasStore {
         const file = this.fileOf(role.raw, besides)
         return Boolean(file?.field === "video" && orbitOf(file))
       })()
-    const keywords = this.keywordsOf(besides)
+    const keywords = tool ? [] : this.keywordsOf(besides)
     const asked = role.kind === "reference" || slotMode ? [] : keywords.filter((flow) => flow.keyword.toLowerCase() === (role.kind === "edit" ? "edit" : role.raw.toLowerCase()))
     // `<Motion:last>` is a frame of a box called Motion.
     const takes = (flow: (typeof keywords)[number], name: string) => flow.kinds.includes(this.wordKindOf(name, besides) ?? "") && mentionRoleOf(`${flow.keyword}:${name}`).kind !== "reference"

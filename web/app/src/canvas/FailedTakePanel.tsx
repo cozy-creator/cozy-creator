@@ -77,7 +77,9 @@ function FailureCard({
   const formatted = formatRenderFailure(name, failure)
   // On a timeline that's made shot by shot, its own button: how many shots it makes, and those alone.
   const plan = parseVideoPlan(asset.fields?.video_timeline)
-  const whole = asset.will_make && !plan.invalid ? videoButton(plan.plan, asset.will_make) : undefined
+  // Another tool's take is asked again as itself.
+  const apart = Boolean(version?.with)
+  const whole = !apart && asset.will_make && !plan.invalid ? videoButton(plan.plan, asset.will_make) : undefined
   const again = { videoMakes: whole?.makes }
   const meta = bodyDiagnostics(failure.metadata)
   const runLabel = version?.run != null ? store.runName(version.run) : meta.run !== undefined ? String(meta.run) : undefined
@@ -112,7 +114,7 @@ function FailureCard({
       {formatted.remedy && <p className="failed-take-remedy">{formatted.remedy}</p>}
 
       <div className="failed-take-actions">
-        {Boolean(asset.tool || asset.fields?.character) && formatted.retryable && (
+        {Boolean(apart || asset.tool || asset.fields?.character) && formatted.retryable && (
           <button type="button" className="tb primary" disabled={Boolean(whole?.refused)} title={whole?.title} onClick={() => store.retry(name, again)}>
             {whole?.label ?? "Retry"}
           </button>
@@ -122,7 +124,18 @@ function FailureCard({
             {AS_WRITTEN}
           </button>
         )}
-        {onEditDraft && (
+        {apart ? (
+          <button
+            type="button"
+            className="tb"
+            onClick={(event) => {
+              const at = event.currentTarget.getBoundingClientRect()
+              void store.askAnew(name, version!, { x: at.left, y: at.bottom + 6 })
+            }}
+          >
+            Edit prompt
+          </button>
+        ) : onEditDraft && (
           <button type="button" className="tb" onClick={onEditDraft}>
             {editLabel}
           </button>

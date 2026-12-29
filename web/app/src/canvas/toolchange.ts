@@ -1,10 +1,8 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { addOnsOf, modelsOf, takenOff, wordOf } from "./checkpoints"
-import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
+import { fromFields, mainText, OWN, startingFields } from "./controls"
 import { angleOf, baseOf, framePointOf, isEditMention, mentionRoleOf } from "./ranges"
-import { madeHere, toolName } from "./shown"
-import { indefiniteArticle, mentionsIn, rowsIn, textsIn } from "./text"
-import { toolFitsNode } from "./palette"
+import { mentionsIn, rowsIn, textsIn } from "./text"
 import { isAutoTool } from "./autoRoute"
 import { FIELD, timelineTool } from "./timeline/opens"
 
@@ -239,17 +237,16 @@ export function addOnsOn(fields: Fields, from: Tool | undefined, next: Tool): { 
   return { kept: { lora: lora ?? null, models: models ?? null }, lost }
 }
 
-/** Where a box of `tool` reads a box of `kind`, as Calcifer's `reads_kind`: its first required slot of that kind, else its first prompt. `able`:
- *  only a prompt that takes that kind, and any prompt takes words. */
-export function readsFrom(tool: Tool, kind: string, able = false): ToolField | undefined {
+/** Where a box of `tool` reads a box of `kind`, as Calcifer's `reads_kind`: its first required slot of that kind, else its first prompt. */
+export function readsFrom(tool: Tool, kind: string): ToolField | undefined {
   const slot = tool.fields.find((field) => field.required && field.type === "slot" && field.accept === kind)
-  return slot ?? tool.fields.find((field) => field.type === "prompt" && (!able || kind === "text" || !field.takes || field.takes.includes(kind)))
+  return slot ?? tool.fields.find((field) => field.type === "prompt")
 }
 
 /** Where a tool going on a picture or a video reads it, as Calcifer writes it (`with_tool`): its first required slot of that kind, else the start of its first
- *  prompt. `able`: a new box made from it, which reads it only where it can (`readsBox`). */
-export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string, able = false): Fields {
-  const field = readsFrom(tool, kind, able)
+ *  prompt. */
+export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string): Fields {
+  const field = readsFrom(tool, kind)
   if (field?.type === "slot") return fields[field.field] === undefined ? { [field.field]: own } : {}
   if (!field) return {}
   const existing = fields[field.field]
@@ -261,11 +258,6 @@ export function startsFrom(tool: Tool, kind: string, fields: Fields, own: string
   const nextText = words ? `${own} ${words}` : own
   return { [field.field]: refs.length > 0 ? { text: nextText, references: refs } : nextText }
 }
-
-/** Whether `tool`, let go on a box of another kind, makes a new box of its own kind beside it that reads it (Calcifer's `reads`, xs-204): an LLM on a
- *  picture, an image-to-video tool on an image. Words another tool wrote aren't words a mention reads yet. */
-export const readsBox = (tool: Tool, asset: Asset): boolean =>
-  tool.id !== TEXT_TOOL.id && !madeHere(tool.id) && tool.makes !== asset.kind && !(asset.kind === "text" && asset.tool) && Boolean(readsFrom(tool, asset.kind, true))
 
 /** `tool` going on `asset`, whatever it holds now. `fields` is what it says, what's typed included, and `looked` the version being looked at. */
 export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, tool: Tool, looked?: number): ToolStep {
@@ -371,19 +363,3 @@ export function comingOff(asset: Asset, fields: Fields, from: Tool | undefined):
   }
 }
 
-/** What a tool can't use, in words. */
-const KIND_WORDS: Record<string, string> = { image: "images", video: "videos", audio: "audio", text: "text" }
-
-/** Why `tool` can't go on `asset`, or null when it can: a tool goes on any box of the kind it makes (tools §9). One that can't read the picture
- *  goes on all the same, and what it can't use is struck through, saying why (Paul, 11-16: "you can attach an image tool to any image"). On a box
- *  of another kind it reads, it makes a new box from it (`readsBox`); only where it can't read it at all does nothing change. */
-export function wontGoOn(tool: Tool, asset: Asset, name: string): string | null {
-  if (tool.id === CHARACTER_TOOL.id) return "Place a Character on open canvas"
-  if (asset.fields?.character) return "Open the Character to add references or create a Look"
-  if (tool.id === TEXT_TOOL.id) return "Text is a box of its own: let it go on open canvas"
-  if (toolFitsNode(tool, asset) || readsBox(tool, asset)) return null
-  if (tool.makes === asset.kind) return `${toolName(tool)} can't go on ${name}`
-  if (madeHere(tool.id)) return `${toolName(tool)} makes ${KIND_WORDS[tool.makes] ?? tool.makes}. Drop it on ${indefiniteArticle(tool.makes)} ${tool.makes} box or on open canvas`
-  if (asset.kind === "text" && asset.tool && readsFrom(tool, "text", true)) return `${toolName(tool)} can't read what ${name}'s tool writes yet`
-  return `${toolName(tool)} can't use ${KIND_WORDS[asset.kind] ?? asset.kind}, so it can't go on ${name}`
-}

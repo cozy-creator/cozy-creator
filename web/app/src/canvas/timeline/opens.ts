@@ -7,11 +7,10 @@ import type { NodeRecord } from "../state"
 import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
 export const FIELD = "video_timeline"
-/** The model, and its function where a box names that. */
-const TOOLS = ["minimax-h3", "minimax-h3/generate"]
+const MODEL = "minimax-h3"
 
 /** Whether `tool` makes shots of a timeline out of words. */
-export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && TOOLS.includes(canonicalToolId(tool))
+export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && canonicalToolId(tool) === MODEL
 export const makesShots = (asset: Asset | null | undefined): boolean => asset?.kind === "video" && !asset.timeline && timelineTool(asset.tool)
 
 /** What the timeline's page shows of the box itself, and what kind of box it is: set, nothing is lost there. */
