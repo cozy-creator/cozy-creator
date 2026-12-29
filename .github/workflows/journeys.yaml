@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       ref: {required: true}
+      cargo: {required: false, default: ''}
 permissions: {contents: read}
 jobs:
   page:
@@ -20,3 +21,14 @@ jobs:
           install: false
       - run: bash web/build.sh
       - run: pnpm --dir web/app test
+  cargo:
+    name: "cargo test ${{ inputs.cargo }}"
+    if: inputs.cargo != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {ref: "${{ inputs.ref }}"}
+      - run: (sudo apt-get update; sudo apt-get install -y ffmpeg) > /dev/null 2>&1; cargo test --locked $ARGS
+        env:
+          ARGS: ${{ inputs.cargo }}
+          CARGO_PROFILE_TEST_DEBUG: 0
