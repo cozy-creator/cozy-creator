@@ -2902,9 +2902,6 @@ pub struct DirectorLoopView {
     pub max_retries_per_shot: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attempts_by_shot: BTreeMap<String, u32>,
-    /// How often it may look for somebody whom a shot takes over from another.
-    #[serde(default)]
-    pub max_searches: u32,
     /// How long what's left takes, if each shot succeeds at its next render. None: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_ms: Option<u64>,

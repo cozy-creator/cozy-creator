@@ -14,12 +14,13 @@ const machineName = (name: string) => (name === "local" ? "this computer" : name
 /** Build the plain-sight approval summary shown BEFORE clicking Start (never hidden in a tooltip). */
 export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary {
   const shotsText = loop.shots.map((s) => (s.label?.trim() ? `${s.label.trim()} (${s.id})` : s.id)).join(", ") || "No shots selected"
-  const retryWord = loop.max_retries_per_shot === 1 ? "retry" : "retries"
+  const tries = loop.max_retries_per_shot
+  const again = tries === 0 ? "no second tries" : tries === 1 ? "one second try per shot" : `${tries} more tries per shot`
   const each = loop.shots.map((s) => `${s.label?.trim() || s.id} ${about(s.render_ms ?? 0)}`).join(", ")
   return {
     shotsText,
-    mayRewriteScriptsText: loop.shots.length > 0 ? `May rewrite scripts of: ${shotsText}` : shotsText,
-    limitText: `At most ${loop.max_renders} render${loop.max_renders === 1 ? "" : "s"} (up to ${loop.max_retries_per_shot} ${retryWord}/shot), and ${loop.max_searches} searches for whom a shot takes over`,
+    mayRewriteScriptsText: loop.shots.length > 0 ? `Qwen4 may change the words of: ${shotsText}` : shotsText,
+    limitText: `${loop.max_renders} render${loop.max_renders === 1 ? "" : "s"} (${again})`,
     timeText: !loop.target_machine
       ? "Not known yet: no GPU machine is ready, and this never rents one"
       : loop.left_ms == null

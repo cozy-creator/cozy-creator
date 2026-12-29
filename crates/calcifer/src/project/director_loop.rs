@@ -375,7 +375,6 @@ impl DirectorLoopState {
             renders_used: self.renders_used,
             max_retries_per_shot: self.max_retries_per_shot,
             attempts_by_shot: self.attempts_by_shot.clone(),
-            max_searches: self.max_searches(),
             left_ms: self.left_ms(&self.times),
             answers_counted: self.times.answer_ms.is_some(),
             target_machine: self.target_machine.clone(),
@@ -813,7 +812,7 @@ pub(super) fn propose_tool_schema() -> Value {
                 },
                 "rationale": {
                     "type": "string",
-                    "description": "Plain-English explanation of what the loop will render and check."
+                    "description": "What the loop will make and look for, for the user: one plain sentence, no jargon."
                 }
             }
         }

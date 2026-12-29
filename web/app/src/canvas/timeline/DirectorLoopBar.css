@@ -7,8 +7,12 @@
   border: 1px solid var(--line, rgba(128, 128, 128, 0.25));
   background: var(--card2, rgba(128, 128, 128, 0.08));
   color: var(--ink, inherit);
-  font-size: 12px;
   line-height: 1.4;
+}
+
+/* What's to be decided is as large as the chat below it. */
+.dl-bar:not([data-director-loop-status="proposed"]) {
+  font-size: 12px;
 }
 
 .dl-head {
@@ -87,7 +91,6 @@
 
 .dl-note {
   color: var(--mute, inherit);
-  font-size: 11px;
 }
 
 .dl-compare {

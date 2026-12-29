@@ -227,7 +227,7 @@ export function DirectorLoopBar({
             <span className="dl-note">{approval.mayRewriteScriptsText}</span>
           </div>
           <div className="dl-row">
-            <span className="dl-label">Limit:</span>
+            <span className="dl-label">At most:</span>
             <span data-testid="director-loop-max-renders">{approval.limitText}</span>
           </div>
           <div className="dl-row">

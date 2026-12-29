@@ -64,7 +64,6 @@ function baseLoop(overrides = {}) {
     max_renders: 4,
     renders_used: 0,
     max_retries_per_shot: 1,
-    max_searches: 8,
     left_ms: 180_000,
     target_machine: "gpu-pod-1",
     rationale: "Render and verify opening shots.",
@@ -78,8 +77,10 @@ describe("directorLoop view-model helpers", () => {
   it("shows the scope, the limits and how long each shot takes, and no price anywhere", () => {
     const summary = describeApprovalSummary(baseLoop())
     assert.equal(summary.shotsText, "Opening (s1), Harbor (s2)")
-    assert.equal(summary.mayRewriteScriptsText, "May rewrite scripts of: Opening (s1), Harbor (s2)")
-    assert.equal(summary.limitText, "At most 4 renders (up to 1 retry/shot), and 8 searches for whom a shot takes over")
+    assert.equal(summary.mayRewriteScriptsText, "Qwen4 may change the words of: Opening (s1), Harbor (s2)")
+    assert.equal(summary.limitText, "4 renders (one second try per shot)")
+    assert.equal(describeApprovalSummary(baseLoop({ max_renders: 1, max_retries_per_shot: 0 })).limitText, "1 render (no second tries)")
+    assert.equal(describeApprovalSummary(baseLoop({ max_retries_per_shot: 2 })).limitText, "4 renders (2 more tries per shot)")
     assert.equal(summary.timeText, "Opening about 60 s, Harbor about 2 min; about 3 min in all on gpu-pod-1, without second tries and Qwen4's looks")
     const one = describeApprovalSummary(baseLoop({ shots: [{ id: "s1", render_ms: 60_000 }], left_ms: 60_000, target_machine: "local" }))
     assert.equal(one.timeText, "about 60 s on this computer, without second tries and Qwen4's looks")

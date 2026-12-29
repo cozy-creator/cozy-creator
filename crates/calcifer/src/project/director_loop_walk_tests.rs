@@ -763,7 +763,7 @@ fn searches_have_a_bound_of_their_own() {
         film.searched(3, Ok(Some(&still))).await;
         let done = ends(&film, end).await;
         assert!(told.was_told("All 2 searches of this loop are used"), "{}", told.told.lock().unwrap());
-        assert_eq!((done.max_searches, film.runs().await), (2, 3), "a third search was sent: {}", done.status_message);
+        assert_eq!(film.runs().await, 3, "a third search was sent: {}", done.status_message);
         film.api.down().await.unwrap();
     });
 }
