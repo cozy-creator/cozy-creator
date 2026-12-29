@@ -740,46 +740,37 @@ fn steps_over_ground(lab: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
     (0..hw).map(|i| [step(i, i % w + 1 < w, i + 1), step(i, i + w < hw, i + w)]).collect()
 }
 
-/// Where a frame takes the drift out of the generated picture (`u8` per place): 0 where all of it is new, so that it keeps the
-/// colour that was asked for; else 1, and up to 254 more as far as the ground beside the edit goes on there without an edge, such
-/// as the wall behind a thing that was taken away. A way over the ground costs each step in colour on it, so a little noise changes
-/// it a little. What else is still the source's, its pixels tell ([`composite_single_frame_native_roi`]).
+/// How far a frame takes the drift out of the generated picture at each place, from 0 to 255: in full around the edit, and from there on
+/// as far as the picture is still the source's or the ground goes on without an edge, such as the wall behind a thing that was taken
+/// away. The rest was painted anew and keeps the colour that was asked for. A way costs each step in colour on it, so a little noise
+/// changes it a little.
 fn drift_map(frame: &PerFrameRaw, alpha: &[u8], w: usize, h: usize) -> Vec<u8> {
     let hw = w * h;
     let reach = VIDEO_COMPOSITE_CHANGED_DELTA_E - SAME_DELTA_E;
-    let mut far: Vec<f32> = (0..hw)
-        .map(|i| match frame.de_corr[i] {
-            // Beyond what was decoded there's nothing of the model's to go on from.
-            off if alpha[i] < 255 && off < VIDEO_COMPOSITE_CHANGED_DELTA_E && frame.safe_roi.contains(i % w, i / w) => (off - SAME_DELTA_E).max(0.0),
-            _ => f32::INFINITY,
-        })
-        .collect();
+    let changed = |i: usize| (frame.de_corr[i] - SAME_DELTA_E).max(0.0);
+    // Beyond what was decoded there's nothing of the model's to go on from.
+    let beside = |i: usize| alpha[i] < 255 && changed(i) < reach && frame.safe_roi.contains(i % w, i / w);
+    let mut far: Vec<f32> = (0..hw).map(|i| if beside(i) { changed(i) } else { f32::INFINITY }).collect();
+    let step = |i: usize, k: usize, over: f32| over.min(changed(i).max(changed(k)));
     for _ in 0..2 {
         for i in 0..hw {
-            if i % w > 0 { far[i] = far[i].min(far[i - 1] + frame.steps[i - 1][0]); }
-            if i >= w { far[i] = far[i].min(far[i - w] + frame.steps[i - w][1]); }
+            if i % w > 0 { far[i] = far[i].min(far[i - 1] + step(i - 1, i, frame.steps[i - 1][0])); }
+            if i >= w { far[i] = far[i].min(far[i - w] + step(i - w, i, frame.steps[i - w][1])); }
         }
         for i in (0..hw).rev() {
-            if i % w + 1 < w { far[i] = far[i].min(far[i + 1] + frame.steps[i][0]); }
-            if i + w < hw { far[i] = far[i].min(far[i + w] + frame.steps[i][1]); }
+            if i % w + 1 < w { far[i] = far[i].min(far[i + 1] + step(i, i + 1, frame.steps[i][0])); }
+            if i + w < hw { far[i] = far[i].min(far[i + w] + step(i, i + w, frame.steps[i][1])); }
         }
     }
-    let map: Vec<u8> = far
-        .iter()
-        .zip(&frame.de_corr)
-        .map(|(&far, &off)| {
-            let ground = (fades(far, 0.0, reach) * 254.0 + 0.5) as u8;
-            if ground > 0 || off < NEW_DELTA_E { 1 + ground } else { 0 }
-        })
-        .collect();
-    // An outline is softer here than in the full picture: its neighbours are looked at pixel by pixel too.
-    (0..hw)
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            let beside = || (y.saturating_sub(1)..(y + 2).min(h)).any(|y| map[y * w + x.saturating_sub(1)..y * w + (x + 2).min(w)].iter().any(|&m| m > 0));
-            if map[i] == 0 && beside() { 1 } else { map[i] }
-        })
-        .collect()
+    (0..hw).map(|i| if beside(i) { 255 } else { (fades(far[i], 0.0, reach) * 255.0 + 0.5) as u8 }).collect()
+}
+
+/// The most of `map` within two places of each. An outline is softer in `map` than in the full picture, so that near ground each pixel
+/// is asked by itself. Farther off none is: the source's own picture would show in what was painted over it.
+fn most_nearby(map: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let most = |of: &[u8], at: usize, n: usize, first: usize, by: usize| (at.saturating_sub(2)..(at + 3).min(n)).map(|k| of[first + k * by]).max().unwrap_or(0);
+    let across: Vec<u8> = (0..w * h).map(|i| most(map, i % w, w, i / w * w, 1)).collect();
+    (0..w * h).map(|i| most(&across, i / w, h, i % w, w)).collect()
 }
 
 #[inline]
@@ -2258,6 +2249,8 @@ fn composite_single_frame_native_roi(
     let identity_color = grade.is_near_identity() && lab_shift.is_none();
     let inv_255 = 1.0_f32 / 255.0_f32;
 
+    let near_small = if identity_color { Vec::new() } else { most_nearby(drift_small, mw, geom.mh) };
+
     let max_rx = r.width - 1;
     let max_ry = r.height - 1;
 
@@ -2276,7 +2269,6 @@ fn composite_single_frame_native_roi(
             continue;
         }
 
-        let (d_row0, d_row1) = (&drift_small[my0 * mw..(my0 + 1) * mw], &drift_small[my1 * mw..(my1 + 1) * mw]);
         let wy = luts.y_lut.w[ry];
         let orig_row = &orig_rgb[y * src_row_bytes..y * src_row_bytes + out_row_bytes];
         let out_row = &mut out_rgb[y * out_row_bytes..(y + 1) * out_row_bytes];
@@ -2314,8 +2306,8 @@ fn composite_single_frame_native_roi(
 
             let op = x * 3;
             let in_x = x >= r.x && x < rx_end;
-            let drift = [d_row0[mx0], d_row0[mx1], d_row1[mx0], d_row1[mx1]];
-            let has_drift = !identity_color && drift != [0; 4];
+            let corners = [my0 * mw + mx0, my0 * mw + mx1, my1 * mw + mx0, my1 * mw + mx1];
+            let has_drift = !identity_color && corners.iter().any(|&i| near_small[i] > 0);
             // The model's own colour in linear light, and the same without the grade's part of the drift.
             let (mut gen_lin, graded) = if in_x && in_y {
                 let gp = (rx - gen_x_off) * 3;
@@ -2356,14 +2348,17 @@ fn composite_single_frame_native_roi(
             // The drift goes out of what is still the source's and of the ground that goes on from it. What was painted anew keeps
             // the model's colour: it's the one that was asked for.
             if has_drift {
-                let [d00, d01, d10, d11] = drift.map(|d| f32::from(d.saturating_sub(1)) / 254.0);
-                let (top, bot) = (d00 + (d01 - d00) * wx, d10 + (d11 - d10) * wx);
+                let here = |of: &[u8]| {
+                    let [v00, v01, v10, v11] = corners.map(|i| f32::from(of[i]) * inv_255);
+                    let (top, bot) = (v00 + (v01 - v00) * wx, v10 + (v11 - v10) * wx);
+                    top + (bot - top) * wy
+                };
                 let mut without = linear_rgb_to_lab(graded);
                 if let Some(shift) = lab_shift {
                     for c in 0..3 { without[c] += shift[c]; }
                 }
                 let source = linear_rgb_to_lab(std::array::from_fn(|c| srgb_lin[usize::from(orig_row[op + c])]));
-                let part = (top + (bot - top) * wy).max(fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, NEW_DELTA_E));
+                let part = here(drift_small).max(here(&near_small) * fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, NEW_DELTA_E));
                 if part >= 1.0 {
                     gen_lin = lab_to_linear_rgb(without);
                 } else if part > 0.0 {
@@ -4156,6 +4151,29 @@ mod tests {
         for (x, y) in [(56, 115), (134, 115), (244, 74), (270, 115), (296, 156)] {
             assert!(off(x, y, ground(x, y)) <= 3, "the ground at {x}, {y} is {} off", off(x, y, ground(x, y)));
         }
+    }
+
+    #[test]
+    fn the_sources_picture_doesnt_show_in_what_was_painted_over_it() {
+        let (w, h, frames) = (768usize, 448usize, 5usize);
+        let within = |x: usize, y: usize, [x0, x1, y0, y1]: [usize; 4]| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+        let ground = |x: usize, y: usize| [150 + (x * 30 / w) as u8, 140 + (y * 20 / h) as u8, 120];
+        // Grey shorts with a stripe and a light print, 10 to 60 dE from the dark red trousers over them.
+        let source_at = |x: usize, y: usize| match (within(x, y, [260, 500, 120, 340]), within(x, y, [300, 460, 160, 280]), (x / 12 + y / 20) % 3 == 0) {
+            (false, ..) => ground(x, y),
+            (_, false, _) => [58, 40, 44],
+            (.., true) => [150, 150, 148],
+            _ => [66, 62, 56],
+        };
+        let red = [64, 14, 20];
+        let picture = |of: &dyn Fn(usize, usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(|i| of(i % w, i / w)).collect() };
+        let source = picture(&source_at);
+        let made = picture(&|x, y| if within(x, y, [240, 520, 100, 360]) { red } else { ground(x, y).map(|v| (f32::from(v) * 1.05 - 18.0) as u8) });
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&vec![source.as_slice(); frames], dims, &vec![made.as_slice(); frames], dims, &VideoCompositeConfig::forced()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let inside = (120..340).flat_map(|y| (260..500).map(move |x| (y * w + x) * 3));
+        assert_eq!(inside.filter(|&at| out[2][at..at + 3] != red).count(), 0, "pixels of the red that aren't");
     }
 
     #[test]
