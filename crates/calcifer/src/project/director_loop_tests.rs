@@ -618,7 +618,9 @@ fn never_starts_by_itself_and_requires_explicit_http_approval_with_idempotency_k
             })
             .unwrap();
         let _local = silent_machine(&api, "local", root.path().join("local.key")).await;
-        api.machines.record_test_frame(
+        // Use `stream_test_frame` (not `record_test_frame`) so `local_up()`'s real-host Status
+        // watcher is aborted and cannot overwrite this GPU frame with `gpus: []` on CPU-only CI.
+        api.machines.stream_test_frame(
             "local",
             v1::StatusFrame {
                 gpus: vec![v1::Gpu {

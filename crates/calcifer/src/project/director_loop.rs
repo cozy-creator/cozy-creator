@@ -561,7 +561,13 @@ fn estimate_shot_render_secs(
         .unwrap_or_else(|| fallback_shot_render_secs(params))
 }
 
-fn estimate_vlm_turn_secs(api: &Api, project: &Project, machine: &str) -> f64 {
+fn estimate_vlm_turn_usd_micros(
+    api: &Api,
+    project: &Project,
+    machine: &str,
+    live_hourly: Option<u64>,
+    fallback_hourly: u64,
+) -> u64 {
     if let Ok(store) = api.calcifer.project_store(&project.id)
         && let Ok((rows, _, _)) = store.runs(&RunFilter {
             status: Some(RunStatus::Completed),
@@ -570,30 +576,48 @@ fn estimate_vlm_turn_secs(api: &Api, project: &Project, machine: &str) -> f64 {
             ..Default::default()
         })
     {
-        let mut secs: Vec<f64> = rows
+        let mut costs: Vec<u64> = rows
             .into_iter()
             .filter(|r| r.target.contains("qwen4"))
             .filter_map(|r| {
                 let dur = r.settled_at_ms? - r.started_at_ms.or(r.accepted_at_ms)?;
-                (dur > 0).then_some(dur as f64 / 1000.0)
+                if dur <= 0 {
+                    return None;
+                }
+                let secs = (dur as f64 / 1000.0).clamp(1.0, 300.0);
+                // When live Hub pricing is unavailable, pair each historical Qwen-4 run's duration
+                // with its own `agreed.usd_micros_per_hour` (matching `meter_run_usd_micros`) so a
+                // run metered at e.g. $3.60/hr is never misquoted at the $6.00/hr fallback rate.
+                let rate = live_hourly
+                    .or_else(|| {
+                        r.agreed
+                            .and_then(|a| u64::try_from(a.usd_micros_per_hour).ok())
+                            .filter(|&v| v > 0)
+                    })
+                    .unwrap_or(fallback_hourly);
+                Some(secs_to_usd_micros(rate, secs))
             })
             .collect();
-        if !secs.is_empty() {
-            secs.sort_by(|a, b| a.total_cmp(b));
-            return secs[secs.len() / 2].clamp(1.0, 300.0);
+        if !costs.is_empty() {
+            costs.sort_unstable();
+            return costs[costs.len() / 2];
         }
     }
-    if let Some(frame) = api.machines.frame(machine)
-        && let Some(times) = frame.times.as_deref()
-        && let Some(sample) = times
-            .iter()
-            .filter(|t| t.function.contains("qwen4"))
-            .flat_map(|t| t.runs.iter().rev())
-            .find(|r| r.ms > 0.0)
-    {
-        return (sample.ms / 1000.0).clamp(1.0, 300.0);
-    }
-    DEFAULT_VLM_TURN_ESTIMATE_SECS
+    let secs = api
+        .machines
+        .frame(machine)
+        .and_then(|frame| {
+            frame
+                .times
+                .as_deref()?
+                .iter()
+                .filter(|t| t.function.contains("qwen4"))
+                .flat_map(|t| t.runs.iter().rev())
+                .find(|r| r.ms > 0.0)
+                .map(|r| (r.ms / 1000.0).clamp(1.0, 300.0))
+        })
+        .unwrap_or(DEFAULT_VLM_TURN_ESTIMATE_SECS);
+    secs_to_usd_micros(live_hourly.unwrap_or(fallback_hourly), secs)
 }
 
 fn secs_to_usd_micros(hourly_usd_micros: u64, secs: f64) -> u64 {
@@ -727,11 +751,10 @@ pub(super) fn quote_ready_machine_for_box(
             if !platform::Os::CURRENT.local_inference() {
                 continue;
             }
-            if api
-                .machines
-                .frame(&name)
-                .is_none_or(|frame| frame.gpus.is_empty())
-            {
+            if api.machines.frame(&name).is_none_or(|frame| {
+                frame.gpus.is_empty()
+                    || frame.gpus.iter().all(|g| !g.out_of_service.is_empty())
+            }) {
                 continue;
             }
         }
@@ -763,12 +786,12 @@ pub(super) fn quote_ready_machine_for_box(
         });
     }
 
-    let hourly = api
+    let live_hourly = api
         .machines
         .hourly(&chosen)
         .and_then(|r| u64::try_from(r).ok())
-        .filter(|&r| r > 0)
-        .unwrap_or(DEFAULT_REMOTE_HOURLY_USD_MICROS);
+        .filter(|&r| r > 0);
+    let hourly = live_hourly.unwrap_or(DEFAULT_REMOTE_HOURLY_USD_MICROS);
     let shot_params = collect_shot_quote_params(project, box_id, box_name, allowed_shots);
     let default_params = ShotQuoteParams {
         duration_s: 5.0,
@@ -793,8 +816,7 @@ pub(super) fn quote_ready_machine_for_box(
     let per_render = (sum / effective_params.len() as u128).max(1) as u64;
     let max_single_render = max_one.max(per_render);
     let per_cutout = secs_to_usd_micros(hourly, DEFAULT_CUTOUT_ESTIMATE_SECS);
-    let vlm_secs = estimate_vlm_turn_secs(api, project, &chosen);
-    let per_vlm = secs_to_usd_micros(hourly, vlm_secs);
+    let per_vlm = estimate_vlm_turn_usd_micros(api, project, &chosen, live_hourly, hourly);
     Ok(ReadyMachineQuote {
         target_machine: Some(chosen.clone()),
         target_on: vec![On::Machine(chosen)],
@@ -3381,49 +3403,11 @@ fn check_loop_edit_scope(
                         .to_owned(),
                 );
             }
-            TimelineOp::ReplacePlan {
-                shots,
-                edit_sources,
-                audio_tracks,
-                ..
-            } => {
-                let Some(tl) = current_tl else {
-                    return Err(
-                        "ReplacePlan cannot create a brand-new timeline during an autonomous director loop."
-                            .to_owned(),
-                    );
-                };
-                if edit_sources.is_some() {
-                    return Err(
-                        "ReplacePlan cannot add, remove, or modify edit_sources during an autonomous director loop."
-                            .to_owned(),
-                    );
-                }
-                if audio_tracks.is_some() {
-                    return Err(
-                        "ReplacePlan cannot add, remove, or modify audio_tracks during an autonomous director loop."
-                            .to_owned(),
-                    );
-                }
-                let incoming: BTreeSet<String> = shots.iter().map(|s| name_key(&s.id)).collect();
-                for existing in &tl.shots {
-                    if !incoming.contains(&name_key(&existing.id)) {
-                        return Err(format!(
-                            "ReplacePlan cannot delete or remove shot `{}`.",
-                            existing.id
-                        ));
-                    }
-                }
-                let existing_keys: BTreeSet<String> =
-                    tl.shots.iter().map(|s| name_key(&s.id)).collect();
-                for spec in shots {
-                    if !existing_keys.contains(&name_key(&spec.id)) {
-                        return Err(format!(
-                            "ReplacePlan cannot add new shot `{}` during an autonomous director loop.",
-                            spec.id
-                        ));
-                    }
-                }
+            TimelineOp::ReplacePlan { .. } => {
+                return Err(
+                    "The autonomous director loop cannot use `replace_plan`; use targeted ops (`upsert_shot`, `set_refs`, `set_keyframes`, `upsert_clip`, `set_boundary`, `update_continuity_ledger`) on approved shots only."
+                        .to_owned(),
+                );
             }
             TimelineOp::UpdateContinuityLedger { .. } => {}
         }
