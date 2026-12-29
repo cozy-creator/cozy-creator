@@ -23,10 +23,6 @@ pub(crate) fn bind_named(at: &Connection, name: &str, named: &str) -> Result<()>
     at.execute("INSERT OR REPLACE INTO held_names(name,named,read_ms) VALUES(?1,?2,?3)", params![name, named, now]).map(drop)
 }
 
-/// The checkpoints a Hub served here to no sign-in, by the checksums of their trees alone, as the model store has them anyway. It's the
-/// machine's, for an encrypted project's runs too: it says nothing of who read one or when, and has no order of its own that would.
-pub(crate) const PUBLIC_TABLE: &str = "CREATE TABLE IF NOT EXISTS public_checkpoints(tree TEXT PRIMARY KEY) WITHOUT ROWID;";
-
 /// The plan that `actor`'s request `key` came to.
 pub(crate) fn resolution(at: &Connection, actor: &str, key: &str) -> Result<Option<String>> {
     at.query_row("SELECT preparation FROM resolutions WHERE actor=?1 AND key=?2", [actor, key], |row| row.get(0)).optional()

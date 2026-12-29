@@ -506,6 +506,26 @@ pub(crate) fn drop_naming(conn: &Connection, sha256: &str) -> io::Result<usize> 
     Ok(dropped)
 }
 
+/// Nothing of the project's objects is noted but what its `live` runs name, what's leased and what may have been used since `since_ms`: no more what runs that
+/// are over read, made or left for reuse. Of those `gone` for good (by hash) not even that. Whether a use kept anything.
+pub(crate) fn forget(conn: &mut Connection, since_ms: i64, gone: &[String], live: &HashSet<i64>) -> io::Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+    let (gone, live) = (serde_json::to_string(gone)?, serde_json::to_string(live)?);
+    tx.execute("DELETE FROM run_objects WHERE execution NOT IN (SELECT value FROM json_each(?1))", [&live]).map_err(failed)?;
+    let named = "SELECT sha256 FROM run_objects UNION SELECT sha256 FROM artifact_leases";
+    // A use may be up to `USE_MS` later than it's noted (`touch`).
+    tx.execute(
+        &format!("DELETE FROM object_uses WHERE sha256 NOT IN ({named}) AND (used_ms<?1 OR sha256 IN (SELECT value FROM json_each(?2)))"),
+        params![since_ms.saturating_sub(USE_MS), gone],
+    )
+    .map_err(failed)?;
+    tx.execute(&format!("DELETE FROM objects WHERE sha256 NOT IN ({named} UNION SELECT sha256 FROM object_uses)"), []).map_err(failed)?;
+    tx.execute_batch("DELETE FROM held_memos; DELETE FROM held_memo_objects;").map_err(failed)?;
+    let kept = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM object_uses WHERE sha256 NOT IN ({named}))"), [], |row| row.get(0)).map_err(failed)?;
+    tx.commit().map_err(failed)?;
+    Ok(kept)
+}
+
 /// What the project needs now: objects used since `since_ms`, those its `live` runs name, and
 /// those held by unexpired per-project artifact leases.
 pub(crate) fn needed(

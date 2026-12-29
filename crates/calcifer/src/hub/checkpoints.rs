@@ -118,6 +118,50 @@ pub(super) async fn said(api: &Api, hub: &Origin, cards: &[types::ModelCard], mo
     facts
 }
 
+/// The family and kind of each model that Cozy's own tools read by default. Each names its release, so what it is never changes and the Hub isn't
+/// asked for it as the tools are listed. `a_box_and_the_tools_ask_nothing_that_is_known_here` fails for one that's missing; the Hub's answer to it is in
+/// `kept-families.json` in Cozy's cache once a page has listed the tools.
+const OURS: &[(&str, Option<&str>, ModelKind)] = &[
+    ("alibaba-pai/minimax-h3-turbo-lora@1.0.1", Some("minimax-h3"), ModelKind::Lora),
+    ("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1", Some("qwen-image-2"), ModelKind::Lora),
+    ("alissonerdx/minimax-h3-character-swap@0.1.0", Some("minimax-h3"), ModelKind::Lora),
+    ("alissonerdx/minimax-h3-head-swap@0.1.0", Some("minimax-h3"), ModelKind::Lora),
+    ("alissonerdx/minimax-h3-motion-transfer@0.1.0", Some("minimax-h3"), ModelKind::Lora),
+    ("alissonerdx/minimax-h3-style-transfer@0.1.0", Some("minimax-h3"), ModelKind::Lora),
+    ("alissonerdx/minimax-h3-vfx-edit@0.1.0", Some("minimax-h3"), ModelKind::Lora),
+    ("atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1", Some("qwen-image-2"), ModelKind::Base),
+    ("ausboss/restore@0.1.0", Some("qwen-image-2"), ModelKind::Lora),
+    ("black-forest-labs/flux-3-klein-base@0.1.0", Some("flux-3-klein"), ModelKind::Base),
+    ("black-forest-labs/flux-3-klein-upsampler@0.2.0", Some("flux-3-klein-upsampler"), ModelKind::Base),
+    ("black-forest-labs/flux-3-klein@0.1.0", Some("flux-3-klein"), ModelKind::Base),
+    ("bytedance-seed/seedvr2-7b@0.1.1", Some("seedvr2"), ModelKind::Base),
+    ("darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0", Some("qwen-image-2-pe-i2i"), ModelKind::Base),
+    ("dreamfast/qwen3-vl-4b-heretic-klein@0.2.0", Some("flux-3-klein"), ModelKind::Base),
+    ("efficient-large-model/open-h3-regenerate-2k@0.1.0", Some("minimax-h3"), ModelKind::Lora),
+    ("ideogram-ai/ideogram-4-6-dev@0.1.0", Some("ideogram-4-6"), ModelKind::Base),
+    ("kopper/relayvsr@0.2.1", Some("relayvsr"), ModelKind::Base),
+    ("lbh-123-ai/h3-latent-upscaler@0.1.2", Some("h3-latent-upscaler"), ModelKind::Base),
+    ("lightricks/ltx-2.5@0.2.0", Some("ltx-2-5"), ModelKind::Base),
+    ("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1", Some("minimax-h3"), ModelKind::Base),
+    ("llmfan46/qwen3.8-27b-uncensored-heretic-native-mtp-preserved@0.1.0", Some("qwen3"), ModelKind::Base),
+    ("madebyollin/texture-fix-vae@0.3.0", Some("qwen-image-2"), ModelKind::Base),
+    ("matlowai/orb360@0.1.1", Some("minimax-h3"), ModelKind::Lora),
+    ("minimaxai/minimax-h3-image-pe@0.1.0", Some("minimax-h3-image-pe"), ModelKind::Base),
+    ("minimaxai/minimax-h3-image@0.1.1", Some("minimax-h3-image"), ModelKind::Base),
+    ("minimaxai/minimax-h3@1.0.0-rc.8", Some("minimax-h3"), ModelKind::Base),
+    ("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1", Some("qwen4"), ModelKind::Base),
+    ("pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0", Some("qwen-image-2-pe-t2i"), ModelKind::Base),
+    ("prunaai/p-h3-image@0.2.1", Some("p-h3-image"), ModelKind::Base),
+    ("qwen/qwen-image-2.1@0.1.0", Some("qwen-image-2"), ModelKind::Base),
+    ("qwen/qwen3-vl-8b-instruct@0.1.1", Some("qwen3-vl-8b"), ModelKind::Base),
+    ("qwen/qwen3.5-9b@0.2.2", None, ModelKind::Base),
+    ("zhengpeng7/birefnet@0.1.0", Some("birefnet"), ModelKind::Base),
+];
+
+fn ours(reference: &str) -> Option<DefaultModel> {
+    OURS.iter().find(|(held, ..)| *held == reference).map(|(_, family, kind)| DefaultModel { family: family.map(str::to_owned), kind: Some(*kind) })
+}
+
 /// How long the family a package's model is named by stands: its owner can change the label.
 const NAMED_FOR: Duration = Duration::from_secs(600);
 
@@ -207,7 +251,7 @@ async fn held(api: &Api, client: &Client, endpoint: Option<&Endpoint>, hub: &Ori
         _ => return None,
     };
     let card = client.get_model(&model.org, &model.name).await.inspect_err(|why| tracing::debug!("{reference}: {why}")).ok()?;
-    api.model_tags.record_card(hub.as_str(), &card);
+    api.machines.hubs.model_tags.record_card(hub.as_str(), &card);
     let parsed = match parsed {
         ModelRef::Hub { model, release: Some(release) } => ModelRef::Hub { release: Some(newest_fix(&release, &card).to_owned()), model },
         other => other,
@@ -310,9 +354,10 @@ pub(crate) fn families(api: &std::sync::Arc<Api>, hub: &str, tools: &mut [Tool])
     let Ok(origin) = Origin::parse(hub) else { return };
     let (found, unread): (HashMap<String, DefaultModel>, Vec<String>) = {
         let held = named_so_far(api).lock().expect("named lock");
-        let found = defaults.iter().filter_map(|default| Some((default.clone(), held.get(&format!("{origin} {default}"))?.1.clone()))).collect();
+        let known = |default: &String| ours(default).or_else(|| Some(held.get(&format!("{origin} {default}"))?.1.clone()));
+        let found = defaults.iter().filter_map(|default| Some((default.clone(), known(default)?))).collect();
         let fresh = |default: &&String| held.get(&format!("{origin} {default}")).is_some_and(|(at, _)| at.elapsed() < NAMED_FOR);
-        (found, defaults.iter().filter(|default| !fresh(default)).cloned().collect())
+        (found, defaults.iter().filter(|default| ours(default).is_none() && !fresh(default)).cloned().collect())
     };
     if !unread.is_empty() && !READING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let api = api.clone();
@@ -344,7 +389,7 @@ pub(crate) fn families(api: &std::sync::Arc<Api>, hub: &str, tools: &mut [Tool])
                     changed
                 };
                 if !cards.is_empty() {
-                    api.model_tags.record_cards(origin.as_str(), &cards);
+                    api.machines.hubs.model_tags.record_cards(origin.as_str(), &cards);
                 }
                 keep_families(api);
                 if changed {

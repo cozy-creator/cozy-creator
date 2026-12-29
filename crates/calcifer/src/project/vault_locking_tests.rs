@@ -405,6 +405,23 @@ async fn unlock_preempts_lock_lapsed_without_waiting_for_lock_force() {
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
 }
 
+/// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_goes_on_once_nobody_has_a_file_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "let-go", "secret-passphrase-let-go");
+    clocks_off(&vault.root);
+    vault.mount.busy_unmount.store(true, Ordering::Release);
+    let busy = vault.mount.busy_unmount.clone();
+    let letting_go = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); busy.store(false, Ordering::Release); });
+    let locked = operated(&api, &vault, "lock", None);
+    letting_go.join().unwrap();
+    assert_eq!(locked.unwrap().vault.state, "locked");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -2482,6 +2499,29 @@ impl Desk {
     }
 }
 
+/// Before an ordinary project is deleted, its settings can name the joined computers that have runs of it, left ones too: those stay there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_names_the_joined_computers_with_its_runs() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let named = async || {
+        let answer = super::read(axum::extract::State(api.clone()), axum::extract::Path(project.id.clone())).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<VaultStatus>(&body).unwrap().joined
+    };
+    let (desk, other) = (Desk::start("desk").await, Desk::start("other").await);
+    for one in [&desk, &other] { one.join(&api, one.server.address(), temp.path()).await; }
+    assert_eq!(named().await, Vec::<String>::new());
+    desk.made(&api, &project.root, None, "");
+    assert_eq!(named().await, ["desk"]);
+    let ended = crate::store::MachineRow { state: api::calcifer::MachineState::Ended, ..api.calcifer.store().machine("desk").unwrap().unwrap() };
+    api.calcifer.store().put_machine(&ended).unwrap();
+    assert_eq!(named().await, ["desk"], "left since");
+    api.machines.close();
+}
+
 /// The way to `machine`, silent for good once `most` bytes came from there: every connection stays open.
 async fn silent_after(machine: &str, most: i64) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2864,7 +2904,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     // One this computer sent before, and the first since Calcifer's start.
     let (_, run) = (warm(1, "draw"), warm(2, "paint"));
     api.calcifer.known_warm(&run, "rental-warm", &link).await.unwrap();
-    let sent = api.calcifer.sent_spec(&run, "rental-warm").await.unwrap();
+    let sent = api.calcifer.sent_spec(&run, "rental-warm", None).await.unwrap();
     assert_eq!(sent.set.unwrap().items, [item("draw"), item("paint")]);
     api.machines.close();
 }

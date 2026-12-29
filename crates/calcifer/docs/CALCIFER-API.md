@@ -196,14 +196,7 @@ media-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; fo
 - `GET /v1/status`: `{version, os, local_usable, signed_in, heap_bytes, home, os_user}`. `os_user` is the OS account Calcifer runs as (uid, or SID on Windows). `home` is this person's home folder, where the page suggests a first project's folder. `heap_bytes` is what Calcifer's code has allocated and not freed: what it holds, without what its allocator keeps of what was freed, which its resident memory counts too. `os` is `linux`, `macos` or `windows`; `local_usable` is
   whether this computer runs models itself; `signed_in` is whether it holds a valid ML-DSA-65 device key for its Hub, which it answers
   without asking the Hub (`GET /v1/account` does).
-- `GET /v1/settings`: `{send_performance_data}`, this computer's settings Calcifer holds (config.toml's `[calcifer]`); `PUT` sends them
-  whole, written to config.toml first. `send_performance_data` (default true, cl-1006): each published function's run on any
-  machine is reported to the Hub (`POST /v1/run-reports`) with no credential, for troubleshooting and usage, never estimates: its
-  function, release, lane, models, versions, OS and its release, host memory, GPU, size, times, memory pressure, kernels, outcome,
-  error and warning codes, the stage a failed run was in and whether it was slow, under a random install ID this computer made
-  (`calcifer/report-id`); never its inputs, outputs, names, paths, keys or messages. Reports wait in memory and go 64 at once or 10 min
-  after the first; a batch the Hub doesn't take is dropped. Off: nothing waits or goes, and the install ID is deleted, so on again
-  makes a new one.
+- `GET /v1/settings`: `{dev, use_ssh, prompt_enhancer, entries}`, this computer's settings Calcifer holds (`config.toml`). `PATCH` `{key, value}` sets one, or removes it with no `value`; it's written to `config.toml` first.
 
 ### Runs
 A run is asked for unbound (`RunRequest`); Calcifer resolves its target, binds it against the function's
@@ -368,8 +361,7 @@ The machine owns its GPU width (cl-816): a lone job runs wide, several queued jo
   `boot.expected_ready_at`, from its provider and card's recent boots and the phase it's in; else 4 min from its attempt's start; not before
   its image's pull can end; once overdue, as long again as it's late, at least 30 s; an order its Hub has had no pod for a minute isn't
   quoted), then quoted as a machine that holds nothing (`placement::Picture`), the runs already sent to it ahead of the jobs asked, each
-  timed by this computer's runs on its card, else its release's benchmarks, else untimed; run reports never time anything
-  (cl-1006). Its quote's `ready_ms` says when.
+  timed by this computer's runs on its card, else its release's benchmarks, else untimed. Its quote's `ready_ms` says when.
   A job held for one says so on the board: `why` `waits for pluto, ready in about 2 min`, `machine` pluto.
 - A machine that can't run it at all (`fits: false`: its weights too big for the disk, its GPUs out of service) has no finish
   and is never chosen. Of the rest the soonest finish wins; within 2% (or 1 s), a machine that serves before one on its way, one whose
@@ -543,7 +535,7 @@ sends it back. A code lives 10 minutes, and a wrong answer leaves it waiting.
   replaces the org's own; an org that does not exist yet is parked.
 
 **Models.** A root model's org is `_`.
-- `GET /v1/models?q=&family=&tag=&no_tag=&limit=&offset=&role=` (limit 1–100, default 20; offset defaults to 0): `ModelSearch {models, total, older}`, each
+- `GET /v1/models?q=&family=&tag=&no_tag=&limit=&offset=&role=` (limit 1–100, default 20; offset defaults to 0): `ModelSearch {models, total, older, kept}`, each
   model's newest release, lanes and `tags`; signed in, also the caller's private ones. `q` matches names
   and tags, and exactly `org/name` is that model. `role=model|lora` uses the Hub's indexed header-derived repository role; an older Hub without role metadata is refused rather than guessed. `tag=` and `no_tag=` (comma-separated) keep models with
   every one, and with none (`no_tag=nsfw` leaves out models that make sexual or nude images). Each says
@@ -554,9 +546,11 @@ sends it back. A code lives 10 minutes, and a wrong answer leaves it waiting.
   as it). `family=` lists every model the Hub labels so, page by page (`limit` of them), and the others
   (up to 1000 read) whose header alone says it. With `role=`, both are the Hub's own listing by its label: no header is read,
   and `kind` is absent (Models & LoRAs' path, Paul 11-12).
-- `GET /v1/models/{org}/{name}?release=`: `ModelDetail`, its releases (the one named) and, to its
+- `GET /v1/models/{org}/{name}?release=&kept=`: `ModelDetail`, its releases (the one named) and, to its
   org's members, every commit; `family`, `family_from`, `weights_family` (what its header verifies as),
   `kind` and `tags` as above.
+  `?kept=true` answers with what this computer keeps of its card (family, tags, triggers, strength), without its releases; the Hub is asked only where nothing is kept.
+- Where the Hub isn't answering, both say what this computer keeps, with `kept: true`: a search the models it has seen, without their releases and lanes, a model its card without its releases. The Hub's error comes where nothing is kept, or a `release` is asked for.
 - `GET /v1/models/{org}/{name}/headers?release=|checkpoint=&lane=&full=`: `ModelHeaders`, what each lane of a release (none
   named: the newest; `checkpoint=sha256:…`: that one) holds, read from its header alone, never a weight: each component's
   class, config keys (`full`: the config), run data with sizes, tensor count and a LoRA's modules with their α; and the

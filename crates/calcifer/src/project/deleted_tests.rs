@@ -5,7 +5,7 @@ use api::calcifer::project::{Deleted, Restored};
 use serde_json::{Value, json};
 
 use super::{
-    Project,
+    Project, copies,
     folder::{Ask, Files, TOMBSTONE, Take, Version},
     now_ms, plain_tests, purge,
 };
@@ -14,6 +14,7 @@ struct Page {
     http: reqwest::Client,
     at: String,
     project: Arc<Project>,
+    api: Arc<crate::api::Api>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -33,7 +34,7 @@ impl Page {
         let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
         let routes = super::routes(&api).with_state(api.clone());
         let server = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
-        (Self { http: reqwest::Client::new(), at, project, server }, face)
+        (Self { http: reqwest::Client::new(), at, project, api, server }, face)
     }
 
     async fn ask(&self, method: &str, path: &str, body: Value) -> String {
@@ -52,7 +53,7 @@ impl Page {
     /// Whether the files of what's gone for good are off the disk now, by `file`'s; purged twice, as the second forgets the rows the first emptied.
     fn purged(&self, file: &std::path::Path) -> bool {
         for _ in 0..2 {
-            purge::purge(&self.project.folder, now_ms(), &[]).unwrap();
+            purge::purge(&self.project.folder, now_ms()).unwrap();
         }
         !file.exists()
     }
@@ -129,7 +130,7 @@ async fn a_take_comes_back_and_goes_for_good_when_told() {
     let (page, face) = Page::open(root.path()).await;
     let folder = &page.project.folder;
     let file = folder.path(&folder.lock().unwrap().files[&face].path).unwrap();
-    let purged = || purge::purge(folder, now_ms(), &[]).unwrap();
+    let purged = || purge::purge(folder, now_ms()).unwrap();
     page.ask("DELETE", "assets/Performer/versions/1", Value::Null).await;
     let listed = page.deleted().await.items;
     assert_eq!((listed.len(), listed[0].name.as_str(), listed[0].take, listed[0].gone_ms), (1, "Performer", Some(1), None));
@@ -268,7 +269,7 @@ async fn a_box_that_came_back_without_its_files_is_listed_as_it_goes_again() {
     page.ask("PATCH", "canvas", json!({"cards": {"Slogan": {"x": 40.0, "y": 60.0}}})).await;
     page.ask("DELETE", "assets/Performer", Value::Null).await;
     let folder = &page.project.folder;
-    purge::purge(folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
     assert!(!file.exists());
     page.ask("POST", "history/undo", json!({})).await;
     page.ask("DELETE", "assets/Performer", Value::Null).await;
@@ -276,4 +277,113 @@ async fn a_box_that_came_back_without_its_files_is_listed_as_it_goes_again() {
     assert_eq!(listed.iter().map(|item| (item.name.as_str(), item.takes)).collect::<Vec<_>>(), [("Performer", 0)]);
     page.restore(&listed[0].id).await;
     assert!(page.sees("Performer").is_some());
+}
+
+/// Performer's picture is deleted for good, by the button or as its time ends, or was by a Cozy that left its copies: those go too, the uploaded one and the
+/// one a run had staged. Another picture keeps its own, as does a take that the document has as gone while its file is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_copies_of_a_deleted_picture_go_with_it() {
+    use crate::runs::files;
+    for how in ["told now", "its time ended", "by an earlier Cozy", "marked by mistake"] {
+        let root = tempfile::tempdir().unwrap();
+        let (page, face) = Page::open(root.path()).await;
+        let folder = &page.project.folder;
+        let picture = std::fs::read(page.file(&face)).unwrap();
+        let copies = |bytes: &[u8]| {
+            let digest = api::ids::Digest::of(bytes);
+            let staged = folder.dir.join(files::STAGED).join(hex::encode(digest.bytes()));
+            std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            std::fs::write(&staged, bytes).unwrap();
+            [files::uploaded(&folder.dir, bytes), staged]
+        };
+        let (its, own, others) = (copies(&picture), copies(b"its own picture"), copies(b"another picture"));
+        assert_eq!(copies::clear(&page.api, folder).unwrap(), copies::Left::Nothing, "{how}: nothing is deleted");
+        page.ask("DELETE", "assets/Performer", Value::Null).await;
+        // It showed one of its own, too, which no take has.
+        folder.update_lock(|lock| {
+            let held = lock.assets.iter_mut().find(|(key, _)| key.contains(TOMBSTONE)).unwrap().1;
+            held.held = Some(api::ids::Digest::of(b"its own picture").to_string());
+        }).unwrap();
+        let later = if how == "told now" {
+            page.ask("DELETE", &format!("deleted/{}", page.deleted().await.items[0].id), Value::Null).await;
+            0
+        } else { purge::window_ms() + 1 };
+        purge::purge(folder, now_ms() + later).unwrap();
+        if how == "by an earlier Cozy" { folder.copies_unknown(); }
+        if how == "marked by mistake" {
+            let file = root.path().join("picture.png");
+            std::fs::write(&file, &picture).unwrap();
+            assert_eq!(folder.keep(&file).unwrap(), face);
+        }
+        assert!(its.iter().chain(&own).chain(&others).all(|copy| copy.exists()), "{how}");
+        copies::clear(&page.api, folder).unwrap();
+        assert_eq!(its.each_ref().map(|copy| copy.exists()), [how == "marked by mistake"; 2], "{how}");
+        assert!(own.iter().all(|copy| !copy.exists()), "{how}: the one it showed");
+        assert!(others.iter().all(|copy| copy.exists()), "{how}: another's stay");
+        // Uploaded again while something of the first is still owed, it stays there for the box that will have it.
+        if how == "told now" {
+            let again = copies(&picture);
+            assert!(matches!(copies::clear(&page.api, folder).unwrap(), copies::Left::Machine { waits: false, .. }));
+            assert!(again[0].exists());
+        }
+        folder.copies_gone().unwrap();
+        assert_eq!(copies::clear(&page.api, folder).unwrap(), copies::Left::Nothing, "{how}: once");
+    }
+}
+
+/// A film is deleted for good. The pieces that were cut from it for a run go with it, and what was cut from those: the clip, the one staged, and the one kept
+/// among the project's files. A piece that a box shows stays, as does one that a run still reads, until that's over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pieces_of_a_deleted_film_go_with_it() {
+    use crate::runs::files;
+    let root = tempfile::tempdir().unwrap();
+    let (page, film) = Page::open(root.path()).await;
+    let folder = &page.project.folder;
+    let clips = folder.dir.join(crate::private_io::OWN).join("clips");
+    let staged = folder.dir.join(files::STAGED);
+    for dir in [&clips, &staged] { std::fs::create_dir_all(dir).unwrap(); }
+    // As `Clips::cut` names them, by the first of its source's hash.
+    let cut = |of: &str, bytes: &[u8]| {
+        let digest = api::ids::Digest::of(bytes);
+        let at = [clips.join(format!("{}.0123456789abcdef.mp4", &super::folder::hex_of(of)[..48])), staged.join(hex::encode(digest.bytes()))];
+        for path in &at { std::fs::write(path, bytes).unwrap(); }
+        (digest.to_string(), at)
+    };
+    let (piece, at) = cut(&film, b"a piece of it");
+    let (_, of_piece) = cut(&piece, b"a piece of the piece");
+    let (_, another) = cut(&"5".repeat(64), b"a piece of another film");
+    let kept = |bytes: &[u8]| {
+        let from = root.path().join("kept.mp4");
+        std::fs::write(&from, bytes).unwrap();
+        folder.keep(&from).unwrap()
+    };
+    assert_eq!(kept(b"a piece of it"), piece);
+    let file = page.file(&piece);
+    let shown = clips.join(format!("{}.fedcba9876543210.mp4", &super::folder::hex_of(&film)[..48]));
+    std::fs::write(&shown, b"a piece that a box shows").unwrap();
+    let its = kept(b"a piece that a box shows");
+    page.ask("POST", "assets", json!({"name": "Poster", "exact": true, "kind": "video"})).await;
+    let take = Version { number: 1, files: Files::from([("video".into(), its.clone())]), ..Default::default() };
+    folder.update_lock(|lock| lock.asset_mut("Poster", "video").versions.push(take)).unwrap();
+
+    // No clip but named like one, and one that an earlier Calcifer was cutting.
+    let (folder_of, broken) = (clips.join(format!("{}.frames", super::folder::hex_of(&film))), clips.join(".cut-abc.mp4"));
+    std::fs::create_dir(&folder_of).unwrap();
+    std::fs::write(&broken, b"the start of a piece").unwrap();
+    std::fs::File::options().write(true).open(&broken).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    purge::started_ms();
+    // Begun before the deletion, FFmpeg has written nothing yet.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let going = clips.join(".cut-def.mp4");
+    std::fs::write(&going, b"").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
+    purge::purge(folder, now_ms() + purge::window_ms() + 1).unwrap();
+    assert!(file.exists() && at.iter().chain(&of_piece).all(|copy| copy.exists()));
+    assert!(matches!(copies::clear(&page.api, folder).unwrap(), copies::Left::Machine { waits: false, .. }));
+    assert!(!folder_of.exists() && !broken.exists() && going.exists());
+    let left: Vec<_> = std::iter::once(&file).chain(&at).chain(&of_piece).filter(|copy| copy.exists()).collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!folder.lock().unwrap().files.contains_key(&piece));
+    assert!(page.file(&its).exists() && another.iter().all(|copy| copy.exists()));
 }

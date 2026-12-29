@@ -990,7 +990,7 @@ impl Runs {
     #[allow(clippy::too_many_arguments)]
     fn needs(
         &self, id: &str, installation: &Installation, hub: Option<hub::Source>, asker: &Asker,
-        entrypoint: &str, wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
+        (entrypoint, input): (&str, &Value), wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
         stop: Option<&Stop>,
     ) -> Result<crate::access::Needs, Refused> {
         let predicted = |named: &str| -> Result<Option<Plan>, Refused> {
@@ -998,7 +998,9 @@ impl Runs {
                 return Err(refused("child_undeclared", format!("this environment holds no package {distribution}")));
             }
             let own = predicted_choices(installation, entrypoint, named, models)?;
-            let request = self.request(id, Some(installation.clone()), None, hub.clone(), asker, named, &own, lane, &Value::Null);
+            // Of what it calls nobody knows yet what they'll be asked.
+            let input = if named == entrypoint { input } else { &Value::Null };
+            let request = self.request(id, Some(installation.clone()), None, hub.clone(), asker, named, &own, lane, input);
             let report = observe.cloned().map(|report| Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total)) as crate::published::Observer);
             self.publisher.predicted(&self.service, &request, report, stop).map_err(|(code, message)| refused(code, message))
         };
@@ -1306,6 +1308,10 @@ impl Runs {
                 // What the machine's stop may have cut short counts for nothing. A removal reads no Hub, and removes nothing a second time.
                 _ if stoppable.interrupted() && !removes => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
+                Err(Refused { code: crate::published::NEEDS_SIGN_IN, .. }) => this.service.engine.park(&run).or_else(|error| {
+                    let why = format!("This run lacks a model, and the machine couldn't write down that it waits for it ({}). Run it again.", crate::private_io::kind(&error));
+                    this.service.engine.end_preparation(&run, Outcome::Failed(Failure::machine("preparation_failed", why))).map(drop)
+                }),
                 Err(Refused { code, message, .. }) => {
                     let origin = if code.starts_with("invalid")
                         || code.ends_with("_absent")
@@ -1702,7 +1708,7 @@ impl Runs {
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, caller.sent_as());
-            let made = publisher.make_source(source, choice, &spec.providers, &stoppable.stop, &|stage, done, total| {
+            let made = publisher.make_source(source, choice, &spec.providers, &self.service.engine, &stoppable.stop, &|stage, done, total| {
                 // Said before the model is downloaded, so that who reads it can still stop.
                 if let Some(warning) = stage.strip_prefix("warning: ") {
                     if let Err(error) = self.service.engine.append_warning(id, warning) {
@@ -2221,7 +2227,7 @@ impl Runs {
                 own => {
                     let observer: Report = observe.clone();
                     let chosen = (spec.models.as_slice(), spec.lane.as_str());
-                    self.needs(id, &installation, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
+                    self.needs(id, &installation, hub.clone(), &self.asker(id, &spec), (&spec.entrypoint, asked(&spec)), &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
                 }
             };
             let mut moved = tensorfs::fetch::Landed::default();
@@ -2328,7 +2334,7 @@ impl Runs {
                     .native_executor
                     .as_ref()
                     .is_some_and(crate::native_executor::NativeExecutor::is_wasm),
-                hub,
+                hub: hub.map(hub::Source::for_calls),
                 providers: spec.providers.clone(),
                 tensorfs: spec.tensorfs.clone(),
                 weights_destination: spec.weights_destination.clone(),
@@ -2486,7 +2492,7 @@ impl Runs {
             let interface: Value = serde_json::from_slice(&installation.interface)
                 .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
             // Its static reading: other packages' functions come once its environment, which holds them, is built (`fetch_internal`).
-            let reads = self.needs(id, &installation, hub, &asker, &spec.entrypoint, &wants_of(&interface, spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
+            let reads = self.needs(id, &installation, hub, &asker, (&spec.entrypoint, asked(spec)), &wants_of(&interface, spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
             self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
         })();
         match wanted {
@@ -2553,7 +2559,7 @@ impl Runs {
         let (private, wants, own) = (spec.local_private.clone(), wants_of(&interface, spec), own.cloned());
         let vault_scope = crate::sealed_vault::current_scope();
         let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
-            let wanted = runs.needs(&id, &installation, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
+            let wanted = runs.needs(&id, &installation, hub, &asker, (&entrypoint, &Value::Null), &wants, (&models, &lane), own.as_ref(), None, None)
                 .and_then(|reads| runs.want_reads(&id, false, &held, &reads, true));
             if let Err(refusal) = wanted {
                 crate::private_io::warning(&runs.service.engine, &id, format_args!("its functions' weights aren't fetched ahead: {}", refusal.message));
@@ -4327,7 +4333,7 @@ mod model_need_tests {
         use std::io::{Read as _, Write as _};
         let dir = tempfile::tempdir().unwrap();
         let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let source = hub::Source { origin: format!("http://{}", hub.local_addr().unwrap()), ca_der: None, capability: None };
+        let source = hub::Source { origin: format!("http://{}", hub.local_addr().unwrap()), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
         let (ask, asked) = std::sync::mpsc::channel();
         std::thread::spawn(move || for (nth, socket) in hub.incoming().enumerate() {
             let (mut socket, ask) = (socket.unwrap(), ask.clone());
@@ -4345,7 +4351,7 @@ mod model_need_tests {
         let spec = |runs: &Arc<Runs>| {
             let store = runs.publisher.store();
             let look = crate::storage::local(store, "local/look").unwrap().unwrap();
-            crate::held_models::Pulled { model: "author/look".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: look.tree.clone() }.record(store).unwrap();
+            crate::held_models::Pulled { model: "author/look".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: look.tree.clone() }.record(store, "https://hub.example", true).unwrap();
             let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
             models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
             models[2].adapters = vec![stored::DownloadAdapterRef { manifest: look.header.id(), ..Default::default() }];
@@ -4424,7 +4430,7 @@ mod model_need_tests {
         let runs = local_package(dir.path(), "_/minimax-h3");
         let store = runs.publisher.store();
         let base = crate::storage::local(store, "local/base").unwrap().unwrap();
-        crate::held_models::Pulled { model: "author/first".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: base.tree }.record(store).unwrap();
+        crate::held_models::Pulled { model: "author/first".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: base.tree }.record(store, "https://hub.example", true).unwrap();
         let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [
             {"name": "make", "models": [{"path": "make.models.first", "class": "Model", "components": ["transformer"]}], "calls": [{"package": "acme/two", "function": "draw"}]},
             {"name": "draw", "internal": true, "models": [{"path": "draw.models.second", "class": "Model", "default": "author/second@0.1.0"}]},
@@ -4499,7 +4505,7 @@ mod model_need_tests {
             }).unwrap();
             tree
         });
-        Arc::get_mut(&mut runs).unwrap().own_hub = Some(hub::Source { origin: at.to_string_lossy().into_owned(), ca_der: None, capability: None });
+        Arc::get_mut(&mut runs).unwrap().own_hub = Some(hub::Source { origin: at.to_string_lossy().into_owned(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() });
         let engine = runs.service.engine.clone();
         let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
         let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
@@ -4932,7 +4938,7 @@ mod model_need_tests {
             (header, weights)
         });
         hub.update_ref("acme/encoder", |_| Some(model)).unwrap();
-        let source = || hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+        let source = || hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
         let chosen = |lane: &str| stored::ModelChoice { release: "1.0".into(), lane: lane.into(), model: "acme/encoder".into(), ..local_choice("text_encoder", "", &[]) };
         let ask = |lane: &str| prepare(&runs, Spec { hub: Some(source()), ..asked_of("generate", json!({}), &with_encoder(chosen(lane)), (true, "")) });
 
@@ -4996,7 +5002,7 @@ mod model_need_tests {
         let ask_of = |runs: &Arc<Runs>, release: &str, parts: &[&str]| {
             let components = parts.iter().map(|part| part.to_string()).collect();
             let chosen = stored::ModelChoice { release: release.into(), lane: "bf16".into(), model: "acme/chat".into(), components, ..local_choice("model", "", &[]) };
-            let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+            let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
             let said = json!({"messages": [{"role": "user", "content": "Hello"}]});
             prepare(runs, Spec { hub: Some(source), ..asked_of("write", said, &[chosen], (true, "")) })
         };
@@ -5070,7 +5076,7 @@ mod model_need_tests {
             let runs = local_package(dir.path(), "_/qwen4");
             let store = runs.publisher.store();
             let ask = |choice: &stored::ModelChoice| {
-                let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+                let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None, local: Default::default(), known_as: String::new() };
                 let spec = Spec { hub: Some(source), ..asked_of(function, input.clone(), std::slice::from_ref(choice), (true, "")) };
                 prepare(&runs, spec).map(drop).map_err(|refused| (refused.code, refused.message))
             };
@@ -5219,6 +5225,38 @@ mod model_need_tests {
         assert_eq!(refused(&[local_choice("base_model", "base", &["look"]), grain.clone()]).code, "model_choice_conflict");
         let both = local_choice("fl2va_segment.models.base_model", "base", &["grain", "look"]);
         assert!(refused(&[grain, both]).message.contains("LoRA local/look"));
+    }
+
+    /// Nobody can look up another edit's LoRA here: there's no Hub.
+    #[test]
+    fn an_h3_edit_asks_only_for_its_own_lora() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let shared = [("base_model", "base"), ("text_encoder", "other"), ("turbo_lora", "other")].map(|(slot, model)| local_choice(slot, model, &[]));
+        let kinds = ["character_swap", "head_swap", "style_transfer", "vfx_edit", "motion_transfer"];
+        let installation = runs.service.engine.installation("actor", "held").unwrap().unwrap();
+        let interface: Value = serde_json::from_slice(&installation.interface).unwrap();
+        let ahead = |input: Value, models: &[stored::ModelChoice]| {
+            let spec = asked_of("edit", input, models, (true, ""));
+            runs.needs("ahead", &installation, None, &runs.asker("ahead", &spec), ("edit", asked(&spec)), &wants_of(&interface, &spec), (&spec.models, ""), None, None, None)
+                .map_err(|refused| refused.message)
+        };
+        for edit in kinds {
+            let plan = prepared(&runs, "edit", json!({"edit": edit}), &[&shared[..], &[local_choice(edit, "other", &[])]].concat()).unwrap().0;
+            assert_eq!(plan.sources.iter().map(|source| source.parameter.as_str()).collect::<Vec<_>>(), [edit]);
+            // Nor does what's looked up before its package is installed: there it would wait for the others.
+            let models = [&shared[..], &[local_choice(edit, "other", &[])]].concat();
+            assert!(!ahead(json!({"edit": edit}), &models).unwrap().needed.is_empty());
+            // A warm run with no request is for any kind.
+            assert!(ahead(json!({}), &models).is_err());
+            // Its own is still asked for, by name, though every other one is here.
+            let others: Vec<_> = kinds.iter().filter(|other| **other != edit).map(|other| local_choice(other, "other", &[])).collect();
+            let refused = prepared(&runs, "edit", json!({"edit": edit}), &[&shared[..], &others].concat()).unwrap_err().message;
+            assert!(refused.contains(edit), "{edit}: {refused}");
+        }
+        // Without a word of the kind, that of `vfx_edit`.
+        let refused = prepared(&runs, "edit", json!({"seed": 1}), &shared).unwrap_err().message;
+        assert!(refused.contains("vfx_edit"), "{refused}");
     }
 
     #[test]
@@ -5962,6 +6000,9 @@ mod model_need_tests {
         };
 
         let root_a = accept_exec("alice", "req-a", "", "acme/parent-wf", &gen_parent, "orchestrate", "inst-parent");
+        // What's here serves the calls of its owner's run too, which nobody sends again with a sign-in (cr-798).
+        let owners = hub::Source { local: hub::Local::Signs, ..hub::Source::new("https://hub.example", None, None).unwrap() };
+        runs.contexts.lock().unwrap().get_mut(&service.engine.run_key(&root_a.id)).unwrap().hub = Some(owners.for_calls());
 
         // 1. `.wasm` parent calling another installed `.wasm` child succeeds via `Runs::child_spec`!
         let child_target = ChildTarget {
@@ -5979,6 +6020,7 @@ mod model_need_tests {
         );
         assert_eq!(spec.entrypoint, "apply");
         assert_eq!(spec.parent, root_a.id);
+        assert_eq!(spec.hub.unwrap().local, hub::Local::Serves);
         assert_eq!(spec.priority, api::machine::Priority::Interactive, "a call has its caller's priority");
 
         // 2. `.wasm` parent calling declared remote release resolves uniformly to `Source::Release` with pins!

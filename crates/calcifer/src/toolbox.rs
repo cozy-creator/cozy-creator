@@ -194,7 +194,7 @@ async fn list_catalog(
         },
     )
     .await?;
-    let entries = api.model_tags.entries_for_hub(&hub);
+    let entries = api.machines.hubs.model_tags.entries_for_hub(&hub);
     Ok(Json(build_tool_catalog(&tools, &entries, kind.as_deref())))
 }
 
@@ -1143,7 +1143,7 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use serde_json::json;
@@ -1160,11 +1160,11 @@ mod tests {
         (root, api)
     }
 
-    fn sample_wasm() -> Vec<u8> {
+    pub(crate) fn sample_wasm() -> Vec<u8> {
         vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     }
 
-    fn sample_interface() -> Value {
+    pub(crate) fn sample_interface() -> Value {
         json!({
             "format": "cozy.package.interface/1",
             "application": "acme_filter:app",
@@ -1463,8 +1463,10 @@ mod tests {
                 triggers: vec![],
                 strength: None,
                 expert: Some(klein_expert.clone()),
+                whole: true,
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/anime-klein".into(),
                 role: Some("model".into()),
                 family: Some("flux-3-klein".into()),
@@ -1479,6 +1481,7 @@ mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/cinematic-motion".into(),
                 role: Some("model".into()),
                 family: Some("minimax-h3".into()),
@@ -1492,6 +1495,7 @@ mod tests {
                 }),
             },
             crate::hub::models::CatalogModelEntry {
+                whole: true,
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
                 family: Some("flux-3-klein".into()),

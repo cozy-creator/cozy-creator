@@ -1267,7 +1267,9 @@ components:
             signer's runs here read and write at this Hub. Engine redeems it at the Hub (AuthKit's jwt-bearer grant)
             and again before each token expires while those runs live; no executor sees it. A capability bound to
             another key is refused 409 `workload_key_changed`.
+        name: {type: string, description: What its sender calls this Hub whatever address it is read at. Empty means its origin.}
         origin: {type: string}
+        signs: {type: boolean, description: 'It carries no capability, and its sender sends one if a model is not here: the run waits for it, `needs_access`.'}
     InputFile:
       type: object
       properties:

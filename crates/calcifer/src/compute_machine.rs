@@ -143,6 +143,12 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// The selected project's files that this computer's machine holds go, but for those a run may use since `since_ms`, as those `gone` (by hash) were
+    /// deleted for good; whether any of what's over was kept.
+    fn clear_private(&self, _since_ms: i64, _gone: Vec<String>) -> BoxFuture<'_, Result<bool, MachineError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Marks exported outputs as durably saved on the client (`POST /v1/outputs/saved`) so
     /// disk-pressure reclaim may evict saved outputs while never evicting unsaved ones.
     fn mark_outputs_saved<'a>(
@@ -667,6 +673,10 @@ impl ComputeMachine for InProcessMachine {
 
     fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
         Box::pin(async move { self.inner.close_private().await.map_err(map_in_process_error) })
+    }
+
+    fn clear_private(&self, since_ms: i64, gone: Vec<String>) -> BoxFuture<'_, Result<bool, MachineError>> {
+        Box::pin(async move { self.inner.clear_private(since_ms, gone).await.map_err(map_in_process_error) })
     }
 
     fn submit_batch<'a>(

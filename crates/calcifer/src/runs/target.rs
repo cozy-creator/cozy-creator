@@ -414,6 +414,12 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                 wasm: Some(installed),
             });
         }
+        // Of a person's own there's no other version anywhere.
+        if let (Some(asked), Some(has)) = (&release, api.packages.own_version(&installed.package)) {
+            let own = &installed.package;
+            return Err(Error::not_found("release_not_found", format!("{own} is here in version {has}, which you installed from a file, not in {asked}."))
+                .remedy(format!("Use {own}@{has}, or install that version's file.")));
+        }
     }
     if let Some(builtin) = api::builtins::find(&package) {
         return Ok(Resolved::builtin(builtin, function, release));
@@ -455,6 +461,8 @@ struct Held {
     machine: String,
     environments: Vec<api::machine::Environment>,
     hub: String,
+    /// It's asked for an install, which takes the newest.
+    installs: bool,
 }
 
 impl Held {
@@ -466,7 +474,7 @@ impl Held {
             Some(scope) => api.machines.project_holds(scope).await,
             None => environments,
         };
-        Self { machine, environments, hub: canonical(hub) }
+        Self { machine, environments, hub: canonical(hub), installs: false }
     }
 
     /// The releases of `package` from this run's Hub.
@@ -555,7 +563,7 @@ pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, 
     if let Some(builtin) = api::builtins::find(package) {
         return Ok((api::RELEASE.to_owned(), moved_to_own(api, builtin, release, on)));
     }
-    let held = Held::read(api, hub, on, true).await;
+    let held = Held { installs: true, ..Held::read(api, hub, on, true).await };
     let Found { card, moved, .. } = release_of(api, hub, package, release, Some(&held)).await?;
     crate::packages_store::fits_this_cozy(package, &card.release, card.interface_document())?;
     Ok((card.release, moved))
@@ -581,10 +589,13 @@ struct Unversioned {
 /// An unversioned run's releases on the machine that holds `held`: the Hub's finals, or with none its prereleases, never a
 /// yanked one (`api::release::candidates`, cl-1109), read at most a minute ago unless the Hub is slow or away (`Releases::fresh`), for
 /// `choose` to pick from; installed there if it holds another, and the run says so ("minimax-h3 0.12.0, newer than the 0.11.1 on rabou"). Unversioned means newest, so a fix
-/// reaches machines that already hold a release (se-128, cl-952). With the Hub unanswering, what the machine holds runs (`Ok`), else the
+/// reaches machines that already hold a release (se-128, cl-952). On this computer what's installed runs, and nobody is asked for a newer one: an install takes that (cr-798). With the Hub unanswering, what the machine holds runs (`Ok`), else the
 /// newest this computer holds (`hub::held`).
 async fn unversioned(api: &Arc<Api>, hub: &str, package: &str, held: &Held) -> Result<Result<String, Unversioned>, Error> {
     let holds = held.releases(package);
+    if let Some(top) = api::release::newest(holds.iter().copied()).filter(|_| held.machine == "local" && !held.installs) {
+        return Ok(Ok(top.to_owned()));
+    }
     let read = match api.releases.fresh(api, hub, package).await {
         Ok(read) => read,
         Err(why) => {
@@ -995,7 +1006,7 @@ mod releases_tests {
         let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &api::config::Config::default(), false);
         let api = crate::api::Api::new(calcifer, machines, "newer-release-test");
         let holds = |release: &str| Held {
-            machine: "away".into(), hub: canonical(&hub),
+            machine: "away".into(), hub: canonical(&hub), installs: false,
             environments: vec![api::machine::Environment { package: "acme/tool".into(), release: release.into(), hub: hub.clone(), ..Default::default() }],
         };
         let taken = async |name: &str, held: &str| release_of(&api, &hub, name, None, Some(&holds(held))).await.map(|found| (found.card.release, found.moved.map(|note| note.message)));

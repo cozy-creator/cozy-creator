@@ -211,6 +211,10 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement:
     if !cpu && run_ms.is_none() {
         return None;
     }
+    // As fast as this, no card for rent is said, so none is asked for.
+    if run_ms.is_some_and(|ms| ms as f64 <= LONGER_S * 1e3) && !cpu {
+        return None;
+    }
     let offers = offers(api, hub).await;
     let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
@@ -351,7 +355,11 @@ async fn need_of(api: &Arc<Api>, hub: &str, dir: &FsPath, target: &str, tool: &s
     let took_s = (api.calcifer.here_ms(base, made).map(|ms| ms / 1e3))
         .or_else(|| Host::new(api).last_took(&measured, "local"))
         .or_else(|| typical_here(api, &full, made));
-    let away = away(api, &full, made, &offers(api, hub).await, took_s);
+    let offers = match took_s.is_some_and(|took| took > LONGER_S) {
+        true => offers(api, hub).await,
+        false => offers_now(hub),
+    };
+    let away = away(api, &full, made, &offers, took_s);
     Some(Need { tool: tool.to_owned(), label, bytes, took_s, away })
 }
 
@@ -514,9 +522,40 @@ fn repository(written: &str) -> String {
     }
 }
 
-/// The checkpoint, bytes and header of a checkpoint in `lane`, else its least: a Hub model's release or checkpoint, by its card, kept a
-/// while. None: the Hub doesn't say.
+/// `written` as this computer holds it and its run takes it: the newest of its release's series, in `lane` if that's named.
+async fn here(api: &Api, written: &str, lane: Option<&str>) -> Option<Lane> {
+    let (model, release, checkpoint) = match ModelRef::parse(written).ok()? {
+        ModelRef::Hub { model, release } => (model, release, None),
+        ModelRef::Checkpoint { model, checkpoint } => (model, None, Some(checkpoint.to_string())),
+        _ => return None,
+    };
+    let held = api.machines.models_here().await.into_iter().find(|held| held.model == model.to_string())?.checkpoints;
+    let held: Vec<_> = held.into_iter().filter(|held| held.held_bytes > 0 && lane.is_none_or(|lane| held.lane == lane)).collect();
+    let releases = || held.iter().map(|held| held.release.as_str()).filter(|release| !release.is_empty());
+    let release = match &release {
+        Some(release) => api::release::newest_fix(release, releases()).unwrap_or(release),
+        None => api::release::newest(releases()).unwrap_or_default(),
+    };
+    let taken = held.iter().filter(|held| checkpoint.as_ref().map_or(held.release == release, |checkpoint| held.tree == *checkpoint));
+    let held = taken.min_by_key(|held| (held.complete != Some(true), held.bytes))?;
+    let header = ::api::hub::types::ObjectRef { sha256: held.manifest.trim_start_matches("sha256:").to_owned(), ..Default::default() };
+    Some(Lane { name: lane.unwrap_or_default().to_owned(), checkpoint: held.tree.clone(), bytes: held.bytes, header: Some(header) })
+}
+
+/// The checkpoint, bytes and header of a checkpoint in `lane`, else its least. On a person's only machine it's the one that's here, and
+/// its Hub isn't asked (cr-798). Else it's as the Hub's card says, kept a while. None: neither says.
 async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> Option<Lane> {
+    if api.machines.only_here() && let Some(held) = here(api, written, lane).await {
+        return Some(held);
+    }
+    if let Some(held) = listed(api, hub, written, lane).await {
+        return Some(held);
+    }
+    here(api, written, lane).await
+}
+
+/// The same as the Hub's card says it.
+async fn listed(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> Option<Lane> {
     let key = format!("{hub}\n{written}\n{}", lane.unwrap_or_default());
     if let Some((_, held)) = SIZED.lock().expect("sized lock").get(&key).filter(|(at, _)| at.elapsed() < KEPT) {
         return held.clone();
@@ -528,7 +567,7 @@ async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> 
     };
     let reader = api.machines.hubs.reader(hub).ok()?;
     let card = tokio::time::timeout(HUB_LATE, reader.get_model(&model_id.org, &model_id.name)).await.ok()?.ok()?;
-    api.model_tags.record_card(hub, &card);
+    api.machines.hubs.model_tags.record_card(hub, &card);
     let found = match (&checkpoint, &release) {
         (Some(checkpoint), _) => (card.releases.iter().flat_map(|release| release.lanes.iter()))
             .find(|(_, held)| &held.checkpoint == checkpoint)

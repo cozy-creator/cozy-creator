@@ -2613,6 +2613,8 @@ impl RequestHost for SessionRequestHost<'_> {
         if let Some(cb) = self.memory_phase_observer.as_mut() {
             cb(phase);
         }
+        // A large card of which other programs hold most is a small one (cr-800).
+        let there = |host: &Self| host.session.backend().memory_there().filter(|&b| b > 0);
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
             MemoryPhase::NeedsRam { bytes } => {
@@ -2627,11 +2629,11 @@ impl RequestHost for SessionRequestHost<'_> {
                 self.session.may_go_in_parts = yes;
                 1
             }
-            MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
-                &self.session.request_spec().hw_budget,
-                rows,
-                ffn_dim,
-            ),
+            MemoryPhase::PreDenoise { rows, ffn_dim } => {
+                let mut budget = self.session.request_spec().hw_budget;
+                budget.vram_cap_bytes = [budget.vram_cap_bytes, there(self)].into_iter().flatten().min();
+                crate::exec::recommend_ffn_row_stripes(&budget, rows, ffn_dim)
+            }
             MemoryPhase::ReleaseEphemera => {
                 self.session.drain_ephemeral_keep_pinned();
                 let _ = self.session.backend().engine().trim_device_graph_mempool();
@@ -2664,20 +2666,17 @@ impl RequestHost for SessionRequestHost<'_> {
             .hw_budget
             .vram_cap_bytes
             .filter(|&b| b > 0);
-        let vram_budget_bytes = match (cap_from_eng, cap_from_hw) {
-            (Some(a), Some(b)) => a.min(b),
-            (a, b) => a.or(b).unwrap_or(0),
-        };
+        let cap = [cap_from_eng, cap_from_hw].into_iter().flatten().min().unwrap_or(0);
         let free_vram_bytes = eng.mem_info_for_run().map_or(0, |(used, total)| {
-            let ceiling = if vram_budget_bytes > 0 {
-                total.min(vram_budget_bytes)
+            let ceiling = if cap > 0 {
+                total.min(cap)
             } else {
                 total
             };
             ceiling.saturating_sub(used)
         });
         MemorySnapshot {
-            vram_budget_bytes,
+            vram_budget_bytes: [Some(cap).filter(|&cap| cap > 0), there(self)].into_iter().flatten().min().unwrap_or(0),
             free_vram_bytes,
             ffn_row_stripes,
         }

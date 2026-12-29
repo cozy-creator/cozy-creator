@@ -45,6 +45,8 @@ fn package_plan_names_this_machines_cpu() {
         origin: origin.clone(),
         ca_der: None,
         capability: None,
+        local: Default::default(),
+            known_as: String::new(),
     };
     let catalog = Catalog::new(&source, &crate::stop::Stop::default()).unwrap();
     assert_eq!(

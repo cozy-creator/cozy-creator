@@ -9,6 +9,7 @@ mod actions;
 mod apply;
 mod assets;
 mod canvas;
+mod copies;
 mod chat;
 mod chat_asked;
 mod chat_fit;
@@ -36,6 +37,8 @@ pub(crate) mod purge;
 #[cfg(test)]
 #[path = "retired_storage_tests.rs"]
 mod retired_storage_tests;
+#[cfg(test)]
+mod film_tests;
 #[cfg(test)]
 mod plain_tests;
 #[cfg(test)]
@@ -966,8 +969,8 @@ pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
     store.project_roots().is_ok_and(|known| known.iter().all(|(its, path)| its != id && another(path)))
 }
 
-/// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps only
-/// where each was, its runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
+/// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps
+/// nothing of them, their runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db. Each of `gone` is a
 /// project's id and the folder that isn't there; one opened somewhere else meanwhile stays. Whether all of them left.
 fn let_go(api: &Api, gone: &[(String, PathBuf)]) -> Result<bool, Error> {
@@ -4731,12 +4734,16 @@ fn deleted_why(name: &str) -> String {
 /// it still waits for (`Walk::send`), and a run it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None
 /// of it is asked again, a restart too. Answers what left and the runs canceled.
 fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
+    // The renders with something to make, from before any of it ends: the walk may finish one in between.
+    let had: Vec<Ask> = project.folder.walk_now()?.walk.asks.iter().filter(|ask| !ask.takes.is_empty()).cloned().collect();
     let (waiting, going, stopped) = {
         let mut walker = project.walker.lock().expect("walker lock");
         let (dropped, going) = walker.graph.cancel(wanted);
         let rows = |ids: &[usize]| ids.iter().map(|&id| walker.graph.jobs[id].clone()).collect::<Vec<walker::Job>>();
         (rows(&dropped), rows(&going), going.iter().map(|&id| walker.graph.jobs[id].key.clone()).collect::<Vec<_>>())
     };
+    #[cfg(test)]
+    while api.calcifer.unsaved.try_lock().is_err() { std::thread::sleep(std::time::Duration::from_millis(5)); }
     // In the walk's own write, so a send can't come between: one being sent that has no run yet sends nothing, its run being made is
     // the sender's to cancel, and what has a run is canceled here.
     let (mut dropped, mut running, mut orders) = (waiting, vec![], vec![]);
@@ -4751,14 +4758,14 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
             dropped.push(job);
         }
         let owed: Vec<String> = dropped.iter().map(|job| name_key(&job.asset)).collect();
-        let had: BTreeSet<String> = walk.walk.asks.iter().filter(|ask| !ask.takes.is_empty()).map(|ask| ask.id.clone()).collect();
         let gone: Vec<String> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| wanted(&take.asset, &take.key)).map(|take| take.key.clone()).collect();
         gone.iter().for_each(|key| walk.leaves(key, Left::Canceled));
         for ask in &mut walk.walk.asks {
-            let had = had.contains(&ask.id);
             ask.sent.extend(owed.iter().cloned());
-            // A render on `new` with nothing left to make stops its order (cl-1066).
-            if had && ask.takes.is_empty() && ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)]) {
+        }
+        // A render on `new` with nothing left to make stops its order (cl-1066).
+        for ask in had.iter().filter(|ask| ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)])) {
+            if walk.walk.asks.iter().find(|now| now.id == ask.id).is_none_or(|now| now.takes.is_empty()) {
                 orders.push(order_key(&project.id, &ask.id));
             }
         }
@@ -5134,7 +5141,7 @@ async fn approve(
         keyed::answering(StatusCode::OK, &approved);
         Ok(approved)
     }).map_err(Refusal)?;
-    let warnings = settle(&api, &project).await;
+    let warnings = settle(&api, &project, &[&name]).await;
     let etag = folder.reading_boxes(|written| written.get(&name).map(written::Boxed::etag)).map_err(Refusal)?;
     Ok(Json(Approved { warnings, etag, ..approved }))
 }
@@ -5187,14 +5194,14 @@ async fn unpin(
         keyed::answering(StatusCode::OK, &Unpinned { name: name.clone(), version, warnings: vec![], etag });
         Ok(())
     }).map_err(Refusal)?;
-    let warnings = settle(&api, &project).await;
+    let warnings = settle(&api, &project, &[&name]).await;
     let etag = folder.reading_boxes(|written| written.get(&name).map(written::Boxed::etag)).map_err(Refusal)?;
     Ok(Json(Unpinned { name, version, warnings, etag }))
 }
 
-/// What an approval moves at the root: each cut's film and timeline, as it stands now. Nothing is made again (cl-1192): a box is rendered
-/// by name. What fails is answered.
-async fn settle(api: &Arc<Api>, project: &Arc<Project>) -> Vec<String> {
+/// What an approval of `names` moves at the root: the film and timeline of each that's a cut, as it stands now. It changes no other box's, and
+/// looking at one reads the whole film (cl-1883). Nothing is made again (cl-1192): a box is rendered by name. What fails is answered.
+async fn settle(api: &Arc<Api>, project: &Arc<Project>, names: &[&str]) -> Vec<String> {
     let walker = Walk::new(api, project);
     let read = || -> Result<_, Error> {
         let (doc, lock) = (Doc::load(walker.folder())?, walker.folder().lock()?);
@@ -5205,7 +5212,7 @@ async fn settle(api: &Arc<Api>, project: &Arc<Project>) -> Vec<String> {
         Ok(read) => read,
         Err(error) => return vec![error.into_message()],
     };
-    for i in (0..doc.assets.len()).filter(|&i| doc.tool(i) == Some(Tool::Cut)) {
+    for i in names.iter().filter_map(|name| doc.find(name)).filter(|&i| doc.tool(i) == Some(Tool::Cut)) {
         walker.film_follows(&doc, &stand, &lock, i).await;
     }
     if lock.files.values().any(folder::File::unmeasured) {
@@ -6098,11 +6105,19 @@ impl Walk {
                 self.project.walker.lock().expect("walker lock").readings.remove(digest);
                 self.folder().drop_snapshot(digest);
             }
-            // What of it nobody ended can't be made any more, and says so.
-            let left: Vec<String> = asks.iter().filter(|ask| ask.id == id).flat_map(|ask| &ask.takes).map(|take| take.key.clone()).collect();
+            // What of it nobody ended can't be made any more, and says so. What was canceled a moment ago needn't: whoever did says it (`stop_jobs`).
+            let left: Vec<(String, bool)> = {
+                let walker = self.project.walker.lock().expect("walker lock");
+                asks.iter().filter(|ask| ask.id == id).flat_map(|ask| &ask.takes).map(|take| (take.key.clone(), walker.graph.canceled(&take.key))).collect()
+            };
             let boxes = self.folder().reading_boxes(written::Written::names)?;
             self.folder().update_lock(|lock| {
-                for key in &left { lock.fails(key, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))); }
+                for (key, canceled) in &left {
+                    match canceled {
+                        true => lock.leaves(key, Left::Canceled),
+                        false => _ = lock.fails(key, "", Failed::of(lost_sight()), |name| boxes.contains(&name_key(name))),
+                    }
+                }
                 lock.finishes(id);
             })
         })?;
@@ -6413,7 +6428,7 @@ impl Walk {
         let request = asking.as_ref().and_then(|asking| asking.request(asset, &package, &renderer.function));
         let mut spec = predicted(&renderer, made, request, self.project.draft_seed(asset), source)?;
         // Its LoRAs at the strengths its render's record gives them (cl-1281).
-        let _ = crate::hub::models::recommended(&self.host.api().machines.hubs, hub, &mut spec.models).await;
+        let _ = crate::hub::models::recommended(&self.host.api().machines, hub, &mut [&mut spec.models]).await;
         // Its files as its run lists them, which that run writes there: the item is its request to the byte (cl-1123).
         if let Some(asking) = &asking {
             spec.inputs = predicted_inputs(self.folder(), &asking.lock, &spec).0;

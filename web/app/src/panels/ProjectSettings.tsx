@@ -85,7 +85,7 @@ function Apps({ id }: { id: string }) {
 }
 
 /** Its folder moved to the trash, whole, after an in-place confirm that names it (cl-1097). A locked one needs no passphrase. */
-function Delete({ id, path }: { id: string; path: string }) {
+function Delete({ id, path, joined = [] }: { id: string; path: string; joined?: string[] }) {
   const { client, status } = useConnection()
   const queries = useQueryClient()
   const navigate = useNavigate()
@@ -101,7 +101,7 @@ function Delete({ id, path }: { id: string; path: string }) {
   })
   return (
     <Section title="Delete">
-      <Confirm label="Delete project" disabled={ask.busy} says={<>Delete this project? Its folder <code>{path}</code> moves to the {trash}.</>} yes="Delete project" onYes={remove} />
+      <Confirm label="Delete project" disabled={ask.busy} says={<>Delete this project? Its folder <code>{path}</code> moves to the {trash}.{joined.length > 0 && <> Its runs on {joined.join(", ")} stay there, with their prompts and files.</>}</>} yes="Delete project" onYes={remove} />
       {ask.busy && <p role="status">Moving it to the {trash}…</p>}
       <Failure error={ask.error} plain />
     </Section>
@@ -130,7 +130,7 @@ export function ProjectSettings() {
       <Section title="Encryption"><VaultBody key={id} id={id} /></Section>
       <Apps id={id} />
       {!locked && <LeftoverFiles key={`leftovers-${id}`} id={id} />}
-      <Delete id={id} path={vault.path} />
+      <Delete id={id} path={vault.path} joined={vault.joined} />
     </DrawerFrame>
   )
 }

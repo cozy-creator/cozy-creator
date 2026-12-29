@@ -434,8 +434,10 @@ export class Client {
     return this.json("/v1/settings", { signal })
   }
 
-  changeSettings(settings: Settings): Promise<Settings> {
-    return this.write("PUT", "/v1/settings", settings)
+  /** Changes one of this computer's settings and answers all: the others stay as they are, whatever this page read before. */
+  async changeSetting(key: string, value: string): Promise<Settings> {
+    await this.write("PATCH", "/v1/settings", { key, value })
+    return this.settings()
   }
 
   /** How the page looks everywhere (cl-1097); none: never set here. */
@@ -1140,6 +1142,11 @@ export class Client {
 
   model(name: string, signal?: AbortSignal): Promise<ModelDetail> {
     return this.json(model(name), { signal })
+  }
+
+  /** What a box shows of a model: its triggers, strength, tags and family, as this computer keeps them; without its releases. */
+  keptModel(name: string, signal?: AbortSignal): Promise<ModelDetail> {
+    return this.json(`${model(name)}?kept=true`, { signal })
   }
 
   /** The families a model's weights can verify as, for its owner to pick from. */

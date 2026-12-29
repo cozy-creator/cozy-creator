@@ -227,6 +227,9 @@ pub struct ModelSearch {
     pub total: i64,
     /// How many matched beyond those shown.
     pub older: i64,
+    /// The Hub isn't answering: these are the models that this computer keeps the cards of. There may be newer versions, and others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// One model a search found, with its newest release, lanes, author and kind.
@@ -404,6 +407,9 @@ pub struct ModelDetail {
     pub releases: Vec<ModelRelease>,
     /// Newest first; empty to anyone but the model's members.
     pub checkpoints: Vec<ModelCheckpoint>,
+    /// The Hub isn't answering: this is what this computer keeps of its card, without its releases.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// One release of a model: its version, each lane's checkpoint, and whether it is a mirror.

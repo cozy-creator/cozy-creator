@@ -424,6 +424,17 @@ impl Local {
         Ok(StartedLocal::InProcess { endpoint, machine })
     }
 
+    /// The models in this computer's store, its machine running or not.
+    pub(crate) fn models(&self) -> Vec<api::machine::Model> {
+        engine::in_process::local_store(&self.home, &self.config).map(|store| engine::in_process::held_models(&store)).unwrap_or_default()
+    }
+
+    /// What this computer's store holds as `sha256`.
+    pub(crate) fn model_object(&self, sha256: &str) -> Option<Vec<u8>> {
+        let key = tensorfs::format::ObjectRef { sha256: sha256.to_owned(), length: 0 }.try_key().ok()?;
+        std::fs::read(engine::in_process::local_store(&self.home, &self.config).ok()?.join(key)).ok()
+    }
+
     /// This computer's disk while it has no room for its machine to start, by what's free on it or as a write was `refused`; with the
     /// models that can go for it.
     pub(crate) fn disk_full(&self, refused: bool) -> Option<DiskFull> {

@@ -2230,7 +2230,11 @@ releases: Array<ModelRelease>,
 /**
  * Newest first; empty to anyone but the model's members.
  */
-checkpoints: Array<ModelCheckpoint>, };
+checkpoints: Array<ModelCheckpoint>,
+/**
+ * The Hub isn't answering: this is what this computer keeps of its card, without its releases.
+ */
+kept?: boolean, };
 
 /**
  * `PATCH /v1/models/{org}/{name}`: the fields its owner sets, each absent one kept. An empty or `none` family
@@ -2320,7 +2324,11 @@ total: number,
 /**
  * How many matched beyond those shown.
  */
-older: number, };
+older: number,
+/**
+ * The Hub isn't answering: these are the models that this computer keeps the cards of. There may be newer versions, and others.
+ */
+kept?: boolean, };
 
 /**
  * A retained model release whose public availability was withdrawn.
@@ -3863,14 +3871,9 @@ export type Said = { level: NoteLevel, message: string, names?: Array<string>, }
 export type Sent = { "file": Digest } | { "tree": Digest };
 
 /**
- * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+ * `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
  */
 export type Settings = {
-/**
- * Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
- * outputs or names, and nothing that says who ran it (cl-1006).
- */
-send_performance_data: boolean,
 /**
  * Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
  */
@@ -4637,7 +4640,11 @@ held_by?: string,
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
  * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
-kept?: Array<string>, };
+kept?: Array<string>,
+/**
+ * The joined computers that have runs of it, if it isn't encrypted: deleting the project leaves those there.
+ */
+joined?: Array<string>, };
 
 /**
  * One version (a take, if it holds a video).

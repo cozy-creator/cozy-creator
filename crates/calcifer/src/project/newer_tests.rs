@@ -541,7 +541,7 @@ async fn a_box_of_takes_this_cozy_cant_read_comes_back() {
         super::assets::put_back_box(&project, &project.id, boxed, None).map_err(|error| error.0).unwrap();
         assert_eq!((purged(), folder.lock().unwrap().asset(BOX).unwrap().unread.len()), ([false, false], 2), "approved: {approved}");
         super::assets::deleted(&api, &project, &project.id, BOX).map_err(|error| error.0).unwrap();
-        super::purge::purge(folder, i64::MAX / 2, &[]).unwrap();
+        super::purge::purge(folder, i64::MAX / 2).unwrap();
         assert_eq!(purged(), [true, true], "approved: {approved}");
     }
 }
