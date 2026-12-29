@@ -990,27 +990,8 @@ pub(crate) async fn tool_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<To
             format!("{tool}: {why}"),
         )
     })?;
-    let Some(function) = found
-        .function
-        .as_deref()
-        .or(target::only_function(&interface))
-        .map(str::to_owned)
-    else {
-        let functions = interface
-            .public()
-            .iter()
-            .map(|name| format!("{}/{name}", shown(&found.package)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Error::new(
-            Kind::Usage,
-            "tool_names_no_function",
-            format!("{tool} is a package, not a tool. Pick one of its functions: {functions}."),
-        ));
-    };
-    tool::tools_of(&found.package, &found.release, &interface, &found.summary)
-        .into_iter()
-        .find(|held| held.function == function)
+    let tools = tool::tools_of(&found.package, &found.release, &interface, &found.summary);
+    tool::named_in(tools, found.function.as_deref())
         .ok_or_else(|| {
             Error::new(
                 Kind::Usage,
@@ -1103,6 +1084,11 @@ pub(crate) async fn read(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<(Stri
         )
     })?;
     let package = shown(&found.package);
+    if found.function.is_none()
+        && let Some(model) = tool::named_in(tool::tools_of(&found.package, &found.release, &interface, &found.summary), None)
+    {
+        return Ok((model.makes, model.name));
+    }
     let name = found
         .function
         .as_deref()

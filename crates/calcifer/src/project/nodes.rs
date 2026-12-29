@@ -76,8 +76,8 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
     // As the reader says it (`Doc::declare`): what its tool makes here, its kind, its approved file, its newest take, what its tool made.
     let newest = lock.asset(&boxed.name).and_then(folder::Asset::latest_succeeded).and_then(|version| format::KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
     let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
-    let makes = plain.as_ref().and_then(|plain| lock.makes.get(plain)).and_then(|kind| format::KINDS.iter().copied().find(|known| known == kind));
     let kinded = format::node_kind(held.get(NODE_KIND)).ok().flatten();
+    let makes = plain.as_ref().and_then(|plain| format::tool_kind(lock, plain, kinded));
     let words = tool.is_none() && pin.is_none() && !lock.asset(&boxed.name).is_some_and(folder::Asset::has_succeeded) && kinded.is_none_or(|kind| kind == TEXT);
     let media = plain.as_deref().and_then(format::kind_made_here).or(kinded).or(of_file).or(newest).or(makes)
         .or(words.then_some(TEXT)).unwrap_or("image");

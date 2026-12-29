@@ -196,6 +196,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
             && prev.doc.assets.len() == doc.assets.len()
             && prev.lock.reserved == lock.reserved
             && prev.lock.makes == lock.makes
+            && prev.lock.workflows == lock.workflows
             && prev.doc.assets.iter().zip(doc.assets.iter()).all(|(a, b)| a.name == b.name)
     });
     let changed_assets: Vec<bool> = match reuse {

@@ -752,6 +752,7 @@ pub struct Callable {
 
 /// A word before a mention that asks for a function (`cozy_plugin_spec::WorkflowSpec`): `<Motion:Video1>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Workflow {
     pub keyword: String,
     #[serde(default)]
@@ -765,6 +766,7 @@ pub struct Workflow {
     pub beside: Vec<String>,
     /// The settings that come with it.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, JsonValue>"))]
     pub sets: serde_json::Map<String, Value>,
     /// What the function is told where no language model writes it (`WorkflowSpec::text`). Empty: the person's words as they are.
     #[serde(default, skip_serializing_if = "String::is_empty")]

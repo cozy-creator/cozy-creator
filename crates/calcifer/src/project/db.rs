@@ -427,6 +427,7 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(e)? {
         match row.map_err(e)? {
             (kind, name, value) if kind == "reserved" => lock.reserved.extend(unknown::read(&value).map(|tags| (name, tags))),
+            (kind, name, value) if kind == "workflows" => lock.workflows.extend(unknown::read(&value).map(|flows| (name, flows))),
             (kind, name, value) if kind == "makes" => drop(lock.makes.insert(name, value)),
             (kind, name, value) if kind == "release" => drop(lock.releases.insert(name, value)),
             _ => {}
@@ -1535,13 +1536,16 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
             tx.execute("INSERT INTO lock_runs (ord, record) VALUES (?1, ?2)", params![(after.runs.len() + at) as i64, record])?;
         }
     }
-    if before.reserved != after.reserved || before.makes != after.makes || before.releases != after.releases {
-        tx.execute("DELETE FROM facts WHERE kind IN ('reserved', 'makes', 'release')", [])?;
+    if before.reserved != after.reserved || before.makes != after.makes || before.workflows != after.workflows || before.releases != after.releases {
+        tx.execute("DELETE FROM facts WHERE kind IN ('reserved', 'makes', 'workflows', 'release')", [])?;
         for (name, tags) in &after.reserved {
             tx.execute("INSERT INTO facts (kind, name, value) VALUES ('reserved', ?1, ?2)", params![name, json(tags)])?;
         }
         for (tool, kind) in &after.makes {
             tx.execute("INSERT INTO facts (kind, name, value) VALUES ('makes', ?1, ?2)", params![tool, kind])?;
+        }
+        for (package, flows) in &after.workflows {
+            tx.execute("INSERT INTO facts (kind, name, value) VALUES ('workflows', ?1, ?2)", params![package, json(flows)])?;
         }
         for (release, digest) in &after.releases {
             tx.execute("INSERT INTO facts (kind, name, value) VALUES ('release', ?1, ?2)", params![release, digest])?;

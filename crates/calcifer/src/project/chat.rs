@@ -372,7 +372,7 @@ pub(crate) struct Marked {
 /// are their words.
 pub(crate) fn marked(project: &str, doc: &Doc, i: usize, prompt: &str, pasted: &[(u32, u32)], tags: &[String]) -> Option<Marked> {
     let asset = &doc.assets[i];
-    let written = asset.written.as_ref().unwrap_or(&asset.inputs).get(prompt)?.as_str()?;
+    let written = asset.typed().get(prompt)?.as_str()?;
     let key = super::new_key();
     let borders = ["(", ")"].map(|side| format!("\u{E0F1}{key}{side}"));
     let around = |words: &str| format!("{}{words}{}", borders[0], borders[1]);

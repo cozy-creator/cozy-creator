@@ -137,6 +137,7 @@ mod edits;
 mod values;
 mod vlm_routes;
 mod walker;
+mod workflows;
 mod written;
 pub(crate) mod vault;
 pub(crate) mod vault_operation;
@@ -3057,7 +3058,10 @@ fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Packag
     {
         crate::private_io::warn_of(&folder.dir, "what a box makes isn't kept", || format!("{key}: {error}"));
     }
-    !doc.assets[i].tool_makes && makes.is_some()
+    // A box that names a package alone: which function its words ask for is what the package declares. A built-in's are known.
+    let flows = package.named.is_none().then(|| ::api::workflow::Workflows::of(&package.interface())).filter(|_| ::api::builtins::find(&package.name).is_none());
+    let learned = flows.filter(|flows| lock.workflows.get(&key) != Some(flows)).is_some_and(|flows| folder.update_lock(|lock| drop(lock.workflows.insert(key.clone(), flows.clone()))).is_ok());
+    learned || !doc.assets[i].tool_makes && makes.is_some()
 }
 
 /// The line that says an asset's tool names a package and no function.
@@ -3427,7 +3431,8 @@ fn row(reading: &Reading, i: usize) -> Row {
         takes: vec![],
         kind: asset.kind.clone(),
         noun: noun.into(),
-        tool: doc.makes(i).then(|| doc.target(i)),
+        tool: doc.makes(i).then(|| asset.named().to_owned()),
+        runs: asset.box_runs(),
         versions: held.map_or(0, |held| held.versions.len() as u32),
         last_number: held.map_or(0, folder::Asset::last_number),
         prefixes: (held.into_iter().flat_map(|held| &held.versions))
@@ -5786,12 +5791,16 @@ impl Asking {
     fn with_call<T>(&self, name: &str, package: &Package, function: &str, inspect: impl FnOnce(binder::Call<'_>) -> T) -> Option<T> {
         let i = find(&self.doc, name).ok()?;
         let callable = package.callable(function)?;
-        let (fields, reserved, title, tool) = (self.doc.inputs_for(i, &callable), package.reserved(), package.title(), self.doc.target(i));
+        let enhanced = self.doc.enhanced_in_force(i, &self.stand);
+        let mut fields = self.doc.inputs_for(i, &callable);
+        if enhanced.is_none() {
+            fields = self.doc.told_fields(i, fields);
+        }
+        let (reserved, title, tool) = (package.reserved(), package.title(), self.doc.target(i));
         let gone = BTreeSet::new();
         let call = binder::Call {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
-            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[],
-            enhanced: self.doc.enhanced_in_force(i, &self.stand),
+            own: Some(i), lock: &self.lock, stand: &self.stand, gone: &gone, pickup: None, inline: &[], enhanced,
         };
         Some(inspect(call))
     }
@@ -8413,6 +8422,10 @@ impl Walk {
                         .remedy(format!("{again}, take {of} out of {name}, or bring the file back from a computer that still has it.")));
                 }
             }
+            if let Some((message, remedy)) = &doc.assets[i].refused {
+                let why = Error::new(Kind::Validation, "workflow_refused", format!("{name}: {message}"));
+                return Err(match remedy { Some(remedy) => why.remedy(remedy), None => why });
+            }
             let with = doc.target(i);
             let is_auto = api::calcifer::tool::is_auto(&with);
             let mut auto_plan: Option<crate::router::AutoRoutePlan> = None;
@@ -8820,6 +8833,9 @@ impl Walk {
             let pasted = next.take.as_ref().and_then(|take| take.chat.as_ref()).map_or(&[][..], |asked| &asked.pasted);
             let marked = chat.and_then(|prompt| Some((prompt, chat::marked(&self.project.id, doc, i, prompt, pasted, &reserved)?)));
             let mut fields = std::borrow::Cow::Borrowed(&fields);
+            if active_enhanced.is_none() {
+                fields = std::borrow::Cow::Owned(doc.told_fields(i, fields.into_owned()));
+            }
             if let Some((prompt, marked)) = &marked {
                 fields.to_mut().insert((*prompt).to_owned(), marked.text.clone().into());
             }

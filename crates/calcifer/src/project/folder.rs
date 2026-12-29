@@ -818,6 +818,9 @@ pub(crate) struct Lock {
     /// What each tool outputs, `image`, `video` or `audio`, as its interface last said, for what `defaults` fill before it has a version.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub makes: BTreeMap<String, String>,
+    /// What each package of others declares of its boxes' words, by the name a box holds it by (`api::workflow`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, api::workflow::Workflows>,
     /// Each published release the project ran, `org/pkg@release <hub>`, and its digest at its first run (xs-196): every later run of it
     /// installs exactly those files, on any computer the project goes to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -853,7 +856,7 @@ impl RunFile {
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
+        Self { format: FORMAT, files: BTreeMap::new(), assets: BTreeMap::new(), pending: OnItsWay::default(), runs: vec![], reserved: BTreeMap::new(), makes: BTreeMap::new(), workflows: BTreeMap::new(), releases: BTreeMap::new(), walk: Owed::default() }
     }
 }
 

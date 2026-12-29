@@ -37,6 +37,7 @@ pub struct Mentioned<'a> {
 
 /// What decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum By {
     /// Its caller names the function.
@@ -51,6 +52,7 @@ pub enum By {
 
 /// How a function gets the file its keyword stands before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum Gets {
     /// Its words mark it: `<edit:Video1>`.
@@ -63,6 +65,7 @@ pub enum Gets {
 
 /// A workflow with the function that declares it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Flow {
     /// Its own package's, or another's as `package/function`.
     pub function: String,
@@ -167,9 +170,9 @@ static FINISHING: LazyLock<Vec<Flow>> = LazyLock::new(|| {
 });
 
 impl Workflows {
-    /// The built-in `package`'s, by its name.
+    /// The built-in `package`'s, by any of its names.
     pub fn builtin(package: &str) -> Option<&'static Self> {
-        BUILTINS.get(display_package(package))
+        BUILTINS.get(display_package(builtins::find(package)?.package))
     }
 
     pub fn of(interface: &Interface) -> Self {
@@ -212,12 +215,9 @@ impl Workflows {
         }
         if let Some((flow, word)) = asked {
             let keyword = &flow.workflow.keyword;
+            // A function that's named runs, whatever the words say: an upscale asked for on a take stays one.
             if let Some(named) = named.filter(|named| *named != flow.function) {
-                // Any function may be given a file marked to edit.
-                return match flow.is(EDIT) {
-                    true => Ok(Some(Runs { function: named.to_owned(), by: By::Named, flow: None })),
-                    false => Err(refused(format!("{keyword} is made by {}, and this names {named}.", flow.function)).remedy(format!("Name the model alone, or take {keyword} out."))),
-                };
+                return Ok(Some(Runs { function: named.to_owned(), by: By::Named, flow: None }));
             }
             if !flow.has_beside(words, word.name) {
                 let needs: Vec<&str> = flow.workflow.beside.iter().map(|kind| article(kind)).collect();
@@ -366,7 +366,8 @@ mod tests {
             (Some("edit"), vec![word("Motion:Video1", "video"), mia], None, r#"edit Named Video1 Marked {"edit":"motion_transfer"}"#),
             // An old box: a clip marked in a new video.
             (Some("generate"), vec![word("edit:Video1", "video")], None, "generate Named"),
-            (Some("generate"), vec![word("Motion:Video1", "video"), mia], None, "Motion is made by edit, and this names generate."),
+            (Some("upscale"), vec![word("Motion:Video1", "video"), mia], None, "upscale Named"),
+            (None, vec![word("Edit:Video1.3:0-240", "video")], None, "edit Keyword Video1.3:0-240 Marked {}"),
             (None, vec![word("Motion:Video1", "video")], None, "Motion also needs a picture or a character."),
             (None, vec![word("Motion:Mia", "character")], None, "Motion takes a video, and Mia is a character."),
             (None, vec![word("Motion:Video1", "video"), word("Style:Video1", "video"), mia], None, "Motion and Style can't go together in one prompt."),

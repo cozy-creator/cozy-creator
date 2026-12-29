@@ -779,11 +779,7 @@ impl PackagesStore {
         let record = index.packages.get(&canonical)?;
         let interface = self.load_interface(record)?;
         let tools = tool::tools_of(&record.package, &record.version, &interface, &record.summary);
-        match parsed.function.as_deref() {
-            Some(function) => tools.into_iter().find(|t| t.function == function),
-            None if tools.len() == 1 => tools.into_iter().next(),
-            None => None,
-        }
+        tool::named_in(tools, parsed.function.as_deref())
     }
 
     /// Look up an installed `.wasm` package's parsed [`Interface`] and canonical package name.
