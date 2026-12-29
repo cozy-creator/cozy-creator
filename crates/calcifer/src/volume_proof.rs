@@ -494,6 +494,10 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
     if let Some(mapped_v4) = v6.to_ipv4_mapped() {
         return is_public_unicast_v4(mapped_v4);
     }
+    // Reject deprecated IPv4-compatible IPv6 addresses (`::a.b.c.d`, RFC 4291).
+    if v6.to_ipv4().is_some() {
+        return false;
+    }
     let seg = v6.segments();
     let is_unspecified = v6.is_unspecified();
     let is_loopback = v6.is_loopback();
@@ -503,6 +507,8 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
     let is_site_local = (seg[0] & 0xFFC0) == 0xFEC0;
     let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
     let is_doc = seg[0] == 0x2001 && seg[1] == 0x0DB8;
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_6to4 = seg[0] == 0x2002;
     let is_nat64 = seg[0] == 0x0064 && seg[1] == 0xFF9B;
     !(is_unspecified
         || is_loopback
@@ -512,6 +518,8 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
         || is_site_local
         || is_discard
         || is_doc
+        || is_teredo
+        || is_6to4
         || is_nat64)
 }
 
@@ -791,6 +799,10 @@ pub(crate) mod tests {
             "https://[fc00::1]:8444/v1/host/key-proof",
             "https://[fe80::1]:8444/v1/host/key-proof",
             "https://[::ffff:169.254.169.254]:8444/v1/host/key-proof",
+            "https://[::127.0.0.1]:8444/v1/host/key-proof",
+            "https://[::169.254.169.254]:8444/v1/host/key-proof",
+            "https://[2002:7f00:1::1]:8444/v1/host/key-proof",
+            "https://[2001:0000::1]:8444/v1/host/key-proof",
             "https://[::]:8444/v1/host/key-proof",
         ] {
             assert_eq!(
@@ -800,9 +812,20 @@ pub(crate) mod tests {
             );
         }
 
-        // Strict public unicast helper MUST block loopback too (used outside #[cfg(test)]).
-        assert!(!is_public_unicast_ip("127.0.0.1".parse().unwrap()));
-        assert!(!is_public_unicast_ip("::1".parse().unwrap()));
+        // Strict public unicast helper MUST block loopback and IPv4-compatible / 6to4 / Teredo too.
+        for bad_ip in [
+            "127.0.0.1",
+            "::1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "2002:7f00:1::1",
+            "2001:0000::1",
+        ] {
+            assert!(
+                !is_public_unicast_ip(bad_ip.parse().unwrap()),
+                "expected non-public IP rejection for {bad_ip}"
+            );
+        }
         assert!(is_public_unicast_ip("93.184.216.34".parse().unwrap()));
         assert!(is_public_unicast_ip("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()));
         assert!(validate_endpoint("https://93.184.216.34:8444/v1/host/key-proof").is_ok());

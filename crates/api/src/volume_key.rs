@@ -1235,14 +1235,25 @@ fn parse_x509_time(tag: u8, bytes: &[u8]) -> Result<i64, Error> {
             "malformed X.509 certificate validity timestamp",
         )
     };
+    let expected_len = match tag {
+        0x17 => 13,
+        0x18 => 15,
+        _ => return Err(bad()),
+    };
+    if bytes.len() != expected_len
+        || bytes[expected_len - 1] != b'Z'
+        || !bytes[..expected_len - 1].iter().all(u8::is_ascii_digit)
+    {
+        return Err(bad());
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
     let (year, rest) = match tag {
-        0x17 if text.len() == 13 && text.ends_with('Z') => {
+        0x17 => {
             let yy: i64 = text[0..2].parse().map_err(|_| bad())?;
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
             (year, &text[2..12])
         }
-        0x18 if text.len() == 15 && text.ends_with('Z') => {
+        0x18 => {
             let yyyy: i64 = text[0..4].parse().map_err(|_| bad())?;
             (yyyy, &text[4..14])
         }
@@ -1427,11 +1438,15 @@ pub fn verify_leaf_against_fleet_ca(
         .map_err(|_| bad("Fleet Root CA self-signature verification failed"))?;
 
     let now = now_unix_s() as i64;
-    if now < ca.not_before_unix || now > ca.not_after_unix {
+    if ca.not_before_unix > ca.not_after_unix || now < ca.not_before_unix || now > ca.not_after_unix
+    {
         return Err(bad("Fleet Root CA certificate is not currently valid"));
     }
 
     let leaf = parse_pq_cert(leaf_cert_der).map_err(|_| bad("malformed pure-PQ leaf cert"))?;
+    if cert_is_ca(&leaf) {
+        return Err(bad("host leaf certificate must not have basicConstraints cA=TRUE"));
+    }
     if leaf.spki_alg != PqDsaAlg::MlDsa65 {
         return Err(bad("host leaf certificate SPKI must be ML-DSA-65"));
     }
@@ -1441,7 +1456,10 @@ pub fn verify_leaf_against_fleet_ca(
     if leaf.issuer_tlv != ca.subject_tlv {
         return Err(bad("leaf issuer does not match Fleet Root CA subject"));
     }
-    if now < leaf.not_before_unix || now > leaf.not_after_unix {
+    if leaf.not_before_unix > leaf.not_after_unix
+        || now < leaf.not_before_unix
+        || now > leaf.not_after_unix
+    {
         return Err(bad("host leaf certificate is not currently valid"));
     }
     ca.spki_alg
@@ -2744,5 +2762,88 @@ mod tests {
         let der = STANDARD.decode(b64).unwrap();
         let pk = extract_mldsa65_spki_public_key(&der).unwrap();
         assert_eq!(pk.len(), ML_DSA_65_PUBLIC_KEY_BYTES);
+    }
+
+    #[test]
+    fn parse_x509_time_rejects_multibyte_utf8_and_signed_digits_without_panicking() {
+        // Malformed multi-byte UTF-8 UTCTime (13 bytes, non-char-boundary at index 2): MUST NOT panic!
+        assert!(parse_x509_time(0x17, b"2\xc3\xa9234567890Z").is_err());
+        assert!(parse_x509_time(0x18, b"202\xc3\xa9010100000Z").is_err());
+        // Signed digits MUST be rejected even though Rust's `str::parse::<i64>` accepts leading +/-.
+        assert!(parse_x509_time(0x17, b"-12345678901Z").is_err());
+        assert!(parse_x509_time(0x17, b"+12345678901Z").is_err());
+        assert!(parse_x509_time(0x18, b"-0260101000000Z").is_err());
+        assert!(parse_x509_time(0x18, b"2026+101000000Z").is_err());
+        // Valid UTCTime & GeneralizedTime still succeed.
+        assert!(parse_x509_time(0x17, b"261229000000Z").is_ok());
+        assert!(parse_x509_time(0x18, b"20261229000000Z").is_ok());
+    }
+
+    #[test]
+    fn verify_leaf_against_fleet_ca_rejects_ca_true_leaf_cert() {
+        let ca_kp = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let alg_id = der_seq(&[&der_oid(OID_ML_DSA_65)]);
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[2]));
+        let validity = der_seq(&[
+            &der_tlv(0x18, b"20250101000000Z"),
+            &der_tlv(0x18, b"99991231235959Z"),
+        ]);
+        let ca_name = der_seq(&[&der_tlv(
+            0x31,
+            &der_seq(&[&der_oid(OID_COMMON_NAME), &der_tlv(0x0C, b"Cozy PQ Fleet Root")]),
+        )]);
+        let ca_spki = der_seq(&[&alg_id, &der_bit_string(ca_kp.public_key().as_ref())]);
+        let ca_bc = der_ext(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &der_seq(&[&der_tlv(0x01, &[0xFF])]),
+        );
+        let ca_exts = der_tlv(0xA3, &der_seq(&[&ca_bc]));
+        let ca_tbs = der_seq(&[
+            &version,
+            &der_tlv(0x02, &[1]),
+            &alg_id,
+            &ca_name,
+            &validity,
+            &ca_name,
+            &ca_spki,
+            &ca_exts,
+        ]);
+        let mut ca_sig = vec![0u8; ML_DSA_65_SIGNATURE_BYTES];
+        let n = ca_kp.sign(&ca_tbs, &mut ca_sig).unwrap();
+        ca_sig.truncate(n);
+        let ca_der = der_seq(&[&ca_tbs, &alg_id, &der_bit_string(&ca_sig)]);
+
+        // Leaf cert signed by Fleet Root CA with matching SAN, but illegally carrying cA=TRUE!
+        let leaf_kp = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let leaf_subject = der_seq(&[&der_tlv(
+            0x31,
+            &der_seq(&[&der_oid(OID_COMMON_NAME), &der_tlv(0x0C, b"host-subca")]),
+        )]);
+        let leaf_spki = der_seq(&[&alg_id, &der_bit_string(leaf_kp.public_key().as_ref())]);
+        let san = der_ext(
+            OID_SUBJECT_ALT_NAME,
+            false,
+            &der_seq(&[&der_tlv(0x82, b"host-subca")]),
+        );
+        let leaf_exts = der_tlv(0xA3, &der_seq(&[&ca_bc, &san]));
+        let leaf_tbs = der_seq(&[
+            &version,
+            &der_tlv(0x02, &[2]),
+            &alg_id,
+            &ca_name,
+            &validity,
+            &leaf_subject,
+            &leaf_spki,
+            &leaf_exts,
+        ]);
+        let mut leaf_sig = vec![0u8; ML_DSA_65_SIGNATURE_BYTES];
+        let n = ca_kp.sign(&leaf_tbs, &mut leaf_sig).unwrap();
+        leaf_sig.truncate(n);
+        let leaf_der = der_seq(&[&leaf_tbs, &alg_id, &der_bit_string(&leaf_sig)]);
+
+        let err = verify_leaf_against_fleet_ca(&leaf_der, &ca_der, "host-subca").unwrap_err();
+        assert_eq!(err.code, "fleet_ca_verification_failed");
+        assert!(err.message.contains("cA=TRUE"));
     }
 }

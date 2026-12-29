@@ -1011,7 +1011,6 @@ pub(crate) fn digest(ask: &RunRequest) -> String {
     let asked = RunRequest {
         agreed: None,
         acknowledge_volume_key_loss: false,
-        trusted_host_fingerprints: Default::default(),
         ..ask.clone()
     };
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))

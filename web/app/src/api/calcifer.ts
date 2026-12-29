@@ -3980,10 +3980,6 @@ agreed?: Agreed | null,
  */
 acknowledge_volume_key_loss?: boolean,
 /**
- * Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins for portable volume sealing.
- */
-trusted_host_fingerprints?: { [key in string]: string },
-/**
  * Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
  */
 stays?: boolean,

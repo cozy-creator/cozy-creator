@@ -219,9 +219,6 @@ pub struct RunRequest {
     /// Explicit user acknowledgement of first-use portable volume key loss disclosure (`--on new:<sku>`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acknowledge_volume_key_loss: bool,
-    /// Explicitly approved `(host_id -> sha256_identity_fingerprint)` pins for portable volume sealing.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub trusted_host_fingerprints: BTreeMap<String, String>,
     /// Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
