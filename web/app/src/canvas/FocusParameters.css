@@ -760,6 +760,13 @@
   white-space: nowrap;
 }
 
+.gone-choice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 6px;
+}
 .manual-overrides-pill {
   display: inline-flex;
   align-items: center;

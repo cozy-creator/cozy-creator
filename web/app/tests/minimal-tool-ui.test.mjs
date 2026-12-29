@@ -75,6 +75,8 @@ registerHooks({
 
 const {
   collectHiddenInferableOverrides,
+  goneChoices,
+  goneSaid,
   formatInferredParamChips,
   isHiddenInferableField,
   lengthNotChosen,
@@ -262,9 +264,11 @@ describe("cl-1844: legacy/CLI sticky hidden-inferable override detection", () =>
     // An edit's length isn't chosen by Qwen4, and one that was set is still said.
     assert.deepEqual(collectHiddenInferableOverrides(H3_EDIT.fields, { duration_s: 8 }).map((o) => o.label), ["8 s"])
 
-    // A kind of edit that was saved while its tool had it is said to be gone (cl-1901).
+    // A kind of edit that was saved while its tool had it is no setting any more, but one to choose (cl-1901).
     const kind = { field: "edit", type: "choice", label: "Edit", hidden: true, inferable: true, options: ["character_swap", "vfx_edit"], words: { vfx_edit: "VFX edit" } }
-    assert.deepEqual(["head_swap", "vfx_edit"].map((edit) => collectHiddenInferableOverrides([kind], { edit })[0].label), ["Head swap (no longer available)", "VFX edit"])
+    assert.deepEqual(["head_swap", "vfx_edit"].map((edit) => collectHiddenInferableOverrides([kind], { edit }).map((o) => o.label)), [[], ["VFX edit"]])
+    assert.deepEqual(["head_swap", "vfx_edit", null].map((edit) => goneChoices([kind], { edit }).length), [1, 0, 0])
+    assert.equal(goneSaid(kind, "head_swap"), "Head swap is no longer available. Choose another:")
 
     // Visible duration_s (e.g. LTX 2.5 before Phase 2) never triggers the hidden override pill.
     assert.deepEqual(collectHiddenInferableOverrides(LTX_GENERATE.fields, { duration_s: 12 }), [])

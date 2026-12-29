@@ -12,7 +12,8 @@ import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
-import { collectHiddenInferableOverrides } from "./inferredParams"
+import { GoneChoice } from "./GoneChoice"
+import { collectHiddenInferableOverrides, goneChoices } from "./inferredParams"
 import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, mediaRefKey, projectMediaCandidates } from "./mediaPicker"
 import { sortChoiceOptions } from "./fieldOptions"
 import { Answer, Thumb, useWords } from "./Media"
@@ -936,7 +937,8 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
   // The box's own shape is its shape: its corner sets it; megapixels lives in the Focus model bar when composing.
   const { beyond, folded, parameters, shown, hasContent } = partitionAssetEditFields(view, fields, inFrame, values, editing)
   const hiddenOverrides = editing ? collectHiddenInferableOverrides(fields, values) : []
-  if (!hasContent && hiddenOverrides.length === 0 && !children) return null
+  const gone = editing ? goneChoices(fields, values) : []
+  if (!hasContent && hiddenOverrides.length === 0 && gone.length === 0 && !children) return null
   const onResetHiddenOverrides = () => {
     void resetHiddenOverrides(store, name, hiddenOverrides)
   }
@@ -949,6 +951,9 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
     <div className="edit-face focused">
       {editing && shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}
       {parameters.length > 0 && <div className="edit-parameters">{parameters.map(cell)}</div>}
+      {gone.map((field) => (
+        <GoneChoice key={field.field} field={field} was={values[field.field]} onChoose={(option) => void store.setFields(name, { [field.field]: option })} />
+      ))}
       {hiddenOverrides.length > 0 && (
         <div className="manual-overrides-pill canvas-control" role="status" data-manual-overrides="true">
           <span className="manual-overrides-label">

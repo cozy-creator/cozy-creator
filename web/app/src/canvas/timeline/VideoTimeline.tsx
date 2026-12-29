@@ -2326,6 +2326,7 @@ function TimelineWorkspace({
                 shots: plan.shots.map((s) => (s.id === selectedShot.id ? { ...s, label } : s)),
               })
             }}
+            onChooseEdit={(edit_mode) => commitPlan({ ...plan, shots: plan.shots.map((s) => (s.id === selectedShot.id ? { ...s, edit_mode } : s)) })}
             onSelectSlice={(clipId) => {
               selectClipAndShot(clipId)
               setFocusPromptOnSelect(false)

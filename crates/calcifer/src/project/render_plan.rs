@@ -591,6 +591,13 @@ fn preview(
             Ok::<_, Error>(bound)
         })
         .ok_or_else(missing)??;
+    if let Some(why) = bound.unchosen {
+        if asset.rewriter.as_deref() == Some("off") {
+            out.blockers.push(why.into_message());
+            return Ok(());
+        }
+        out.warnings.push(format!("{} With rewriting on, the rewriter chooses.", why.message));
+    }
     out.warnings.extend(bound.warnings);
     out.warnings
         .extend(bound.unused.iter().map(|unused| unused.line(&asset.name)));

@@ -4,6 +4,9 @@ import type { ShotFilm, WillMake } from "../../api/calcifer"
 import { useSignal } from "../../ui/signal"
 import type { CanvasStore } from "../CanvasStore"
 import { MentionText, type ExtraMentionOption } from "../MentionText"
+import { lookupTool } from "../autoRoute"
+import { GoneChoice } from "../GoneChoice"
+import { goneChoices } from "../inferredParams"
 import { baseOf, formatFramePoint, framePointOf, framePointToken, stripRolePrefix } from "../ranges"
 import { shownOf } from "../shown"
 import { Thumb } from "../Media"
@@ -27,6 +30,7 @@ import {
   shotNameKey,
   type FrameSelector,
   type Shot,
+  type ShotEditMode,
   type ShotBuildStatus,
   type ShotRef,
   type TimelineClip,
@@ -54,6 +58,7 @@ export interface ShotInspectorProps {
   readonly onPromptDraft: (prompt: string) => void
   readonly onPromptSave: () => void
   readonly onRenameLabel: (label: string) => void
+  readonly onChooseEdit: (kind: ShotEditMode) => void
   readonly onSelectSlice: (clipId: string) => void
   readonly onMakeIndependent: (clipId: string) => void
   readonly onToggleSeam: (prevClipId: string, nextClipId: string) => void
@@ -130,6 +135,7 @@ export function ShotInspector({
   onPromptDraft,
   onPromptSave,
   onRenameLabel,
+  onChooseEdit,
   onSelectSlice,
   onMakeIndependent,
   onToggleSeam,
@@ -254,6 +260,10 @@ export function ShotInspector({
 
   const render = shotButton(plan, shot.id, willMake, films, [...blast.direct, ...blast.transitive])
   const renders = canRender && !render.refused
+  // The shot's kind of edit, else its box's, where Cozy no longer has it (cl-1901).
+  const tools = useSignal(store.tools)
+  const savedEdit = shot.edit_mode ?? store.valueOf(assetName, "edit")
+  const goneEdit = goneChoices(lookupTool(tools, "minimax-h3/edit", "video")?.fields ?? [], { edit: savedEdit })[0]
 
   const extraOptions = useMemo<ExtraMentionOption[]>(() => {
     const out: ExtraMentionOption[] = []
@@ -695,6 +705,7 @@ export function ShotInspector({
               ))}
             </div>
           )}
+          {editSources.length > 0 && goneEdit && <GoneChoice field={goneEdit} was={savedEdit} onChoose={(kind) => onChooseEdit(kind as ShotEditMode)} />}
         </div>
       )}
 

@@ -8648,6 +8648,7 @@ impl Walk {
             }
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
+            if let Some(why) = bound.unchosen.take() { return Err(why) }
             let inferred_params = std::mem::take(&mut bound.inferred_params);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
@@ -9118,6 +9119,9 @@ impl Walk {
             None => timeline.compile_assembly(&goes),
         }
         .map_err(|e| cannot(&name, e.to_string()))?;
+        // Before the first of them is made: a shot's run asks no rewriter.
+        let makes = |id: &&String| if one.is_some() { forced.contains(*id) || !now.shows.contains_key(*id) } else { !now.plays.contains_key(*id) };
+        if let Some(why) = video_timeline::unchosen(&timeline, &base_fields, assembly.required_shots.iter().filter(makes)) { return Err(why) }
 
         // Ensure all locally required edit sources and audio tracks are present locally.
         let mut local_needed: BTreeSet<String> = BTreeSet::new();

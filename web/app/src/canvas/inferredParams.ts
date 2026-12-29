@@ -155,6 +155,16 @@ export function formatInferredParamChips(
   return chips
 }
 
+/** The fields whose saved choice their tool no longer has, such as H3's head swap: one is to be chosen, by a rewriter or here (cl-1901). */
+export const goneChoices = (fields: readonly ToolField[], values: Readonly<Record<string, unknown>>): ToolField[] =>
+  fields.filter((field) => {
+    const value = values[field.field]
+    return isHiddenInferableField(field) && field.type === "choice" && typeof value === "string" && Boolean(field.options?.length) && !field.options!.includes(value)
+  })
+
+/** What's said beside the control of a `goneChoices` field. */
+export const goneSaid = (field: ToolField, value: unknown): string => `${field.words?.[String(value)] ?? fieldWords(String(value))} is no longer available. Choose another:`
+
 /**
  * Finds non-null draft values currently stored on hidden-inferable fields so `AssetEdit`
  * can surface a single compact read-only escape-hatch pill (`Manual overrides: ... [Reset to Auto]`)
@@ -165,7 +175,9 @@ export function collectHiddenInferableOverrides(
   values: Readonly<Record<string, unknown>>,
 ): InferredParamChip[] {
   // A length that was set counts where nobody chooses one, too: an edit is as long as its clip otherwise.
+  const gone = goneChoices(fields, values)
   const hiddenInferable = fields
+    .filter((field) => !gone.includes(field))
     .filter((field) => isHiddenInferableField(field) || (field.hidden && LENGTH.test(field.field)))
     .sort((a, b) => compareParamKeys(a.field, b.field))
   const overrides: InferredParamChip[] = []
@@ -176,11 +188,9 @@ export function collectHiddenInferableOverrides(
     }
     const label = formatParamLabel(field.field, value, field)
     if (!label) continue
-    // Saved while its tool had it: it isn't used any more (cl-1901).
-    const gone = field.type === "choice" && typeof value === "string" && field.options?.length && !field.options.includes(value)
     overrides.push({
       key: field.field,
-      label: gone ? `${label} (no longer available)` : label,
+      label,
       title: `${field.label}: ${String(value)}`,
     })
   }

@@ -45,10 +45,28 @@ async fn edits(api: &Arc<Api>, project: &Project, name: &str) -> (RunRow, Option
     (run, asked)
 }
 
+/// Why `name`, asked to render, isn't made.
+async fn refused(api: &Arc<Api>, project: &Project, name: &str) -> String {
+    let ask = json!({"names": [name], "on": ["rental"]});
+    if let Err(refused) = super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await { return refused.0.message.clone() }
+    let failed = async {
+        loop {
+            if let Some(failed) = project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone()) { return failed.error.message.clone() }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), failed).await.unwrap_or_else(|_| panic!("{name} isn't refused: {:?}", project.jobs.board().ended))
+}
+
+async fn patched(api: &Arc<Api>, project: &Project, name: &str, fields: Value) {
+    let body = axum::body::Bytes::from(json!({"fields": fields}).to_string());
+    let _ = super::assets::patch(State(api.clone()), Path((project.id.clone(), name.to_owned())), Ok(body)).await.map_err(|refused| refused.0).unwrap();
+}
+
 fn said(run: &RunRow) -> String { run.warnings.iter().map(|warning| warning.message.as_str()).collect::<Vec<_>>().join("\n") }
 
 #[test]
-fn what_was_saved_with_the_head_swap_opens_and_nobody_is_given_another_unsaid() {
+fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_itself() {
     assert!(strassen_media::ffmpeg_available() && strassen_media::ffprobe_available(), "an edit's part of its film is cut with ffmpeg");
     deep(async {
         let root = tempfile::tempdir().unwrap();
@@ -72,12 +90,15 @@ fn what_was_saved_with_the_head_swap_opens_and_nobody_is_given_another_unsaid() 
         let films: Vec<_> = model.row(&project, model.doc.find("Movie").unwrap()).films.into_iter().map(|film| (film.shot, film.plays, film.suits)).collect();
         assert_eq!(films, [("s1".to_owned(), true, true), ("s2".to_owned(), true, true)]);
 
-        // Without a rewriter the default is used, and that's said.
-        let gone = |name: &str| format!("{name}'s Edit was Head swap, which MiniMax H3 no longer has.");
+        // Without a rewriter nobody has chosen another: nothing is sent, and it says what there is. Once somebody has, it goes.
+        let kinds = "(Character swap, Motion transfer, Style transfer or VFX edit). It was Head swap, which MiniMax H3 no longer has.";
         for name in ["Plain", "Own"] {
+            let (before, why) = (runs(&api, &project).await.len(), refused(&api, &project, name).await);
+            assert_eq!(why, format!("{name} can't render until you choose its Edit {kinds}"));
+            assert_eq!(runs(&api, &project).await.len(), before, "{name} was sent");
+            patched(&api, &project, name, json!({"edit": "style_transfer"})).await;
             let (run, asked) = edits(&api, &project, name).await;
-            assert!(asked.is_none() && payload(&run).get("edit").is_none(), "{name}: {asked:?}, {}", payload(&run));
-            assert!(said(&run).contains(&format!("{} Nothing else was chosen, so Cozy used VFX edit.", gone(name))), "{name}: {}", said(&run));
+            assert!(asked.is_none() && payload(&run)["edit"] == "style_transfer", "{name}: {}", payload(&run));
             assert_eq!(said(&run).contains("Cozy ignored models.head_swap"), name == "Own", "{}", said(&run));
         }
         // With one it's Qwen4's to choose, also where a rewrite was made for a head swap or had chosen it.
@@ -87,17 +108,34 @@ fn what_was_saved_with_the_head_swap_opens_and_nobody_is_given_another_unsaid() 
             let kinds = asked["inferable_params"].as_array().unwrap().iter().find(|one| one["name"] == "edit").unwrap()["choices"].clone();
             assert_eq!((kinds, asked.get("edit_mode")), (json!(["character_swap", "motion_transfer", "style_transfer", "vfx_edit"]), None), "{name}");
             assert_eq!(payload(&run)["edit"], "character_swap", "{name}");
-            let says = said(&run).contains(&format!("{} The prompt rewriter chose Character swap.", gone(name)));
+            let says = said(&run).contains(&format!("{name}'s Edit was Head swap, which MiniMax H3 no longer has. The prompt rewriter chose Character swap."));
             assert_eq!(says, name == "Rewritten", "{name}, whose person never chose: {}", said(&run));
         }
-        // A shot that's changed is made anew: as a default edit, and that's said.
+        // Both shots are changed, so both are to be made: none is before the first one's edit is chosen, and the page's button says so.
         let mut plan = node(&api, &project, "Movie").await["video_timeline"].clone();
-        plan["shots"][0]["prompt"] = json!("His face is <Performer>'s, in the rain.");
-        let body = axum::body::Bytes::from(json!({"fields": {"video_timeline": plan}}).to_string());
-        let _ = super::assets::patch(State(api.clone()), Path((project.id.clone(), "Movie".to_owned())), Ok(body)).await.map_err(|refused| refused.0).unwrap();
-        let (run, _) = edits(&api, &project, "Movie").await;
-        assert!(run.target.contains("minimax-h3/edit") && payload(&run).get("edit").is_none(), "{} {}", run.target, payload(&run));
-        assert!(said(&run).contains(&gone("Movie")), "{}", said(&run));
+        for shot in 0..2 { plan["shots"][shot]["prompt"] = json!("In the rain, by <Performer>.") }
+        patched(&api, &project, "Movie", json!({"video_timeline": plan})).await;
+        let says = format!("s1 can't render until you choose its Edit {kinds}");
+        let model = super::model::of(&api, &project).await.unwrap();
+        let will = model.row(&project, model.doc.find("Movie").unwrap()).will_make.unwrap();
+        assert_eq!((will.video.refused.as_deref(), will.shots["s1"].refused.as_deref(), &will.shots["s2"].refused), (Some(says.as_str()), Some(says.as_str()), &None));
+        let before = runs(&api, &project).await.len();
+        assert_eq!(refused(&api, &project, "Movie").await, says);
+        assert_eq!(runs(&api, &project).await.len(), before, "a shot was sent");
+        plan["shots"][0]["edit_mode"] = json!("character_swap");
+        patched(&api, &project, "Movie", json!({"video_timeline": plan})).await;
+        let before: BTreeSet<u64> = runs(&api, &project).await.iter().map(|run| run.number).collect();
+        edits(&api, &project, "Movie").await;
+        let both = async {
+            loop {
+                let new: Vec<_> = runs(&api, &project).await.into_iter().filter(|run| !before.contains(&run.number)).collect();
+                if new.len() == 2 { return new }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let both = tokio::time::timeout(Duration::from_secs(60), both).await.expect("both shots are sent");
+        let edit = both.iter().find(|run| run.target.contains("minimax-h3/edit")).expect("one is an edit");
+        assert_eq!(payload(edit)["edit"], "character_swap");
         api.down().await.unwrap();
     });
 }

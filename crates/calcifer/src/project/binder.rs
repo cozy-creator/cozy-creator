@@ -91,6 +91,16 @@ pub(crate) struct Bound {
     /// Invocation parameters actually applied from `enhanced.inferred_params` for user-unset
     /// inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
+    /// Why this isn't to be sent yet: a choice that was saved is gone, and no rewriter was asked for another (cl-1901). Whoever sends it refuses.
+    pub unchosen: Option<Error>,
+}
+
+/// `who` was saved with the choice `was` of `field`, which `tool` no longer has: it isn't made as another before somebody chooses that.
+pub(crate) fn unchosen(who: &str, tool: &str, field: &Field, was: &Value) -> Error {
+    let (step, label, options) = api::calcifer::tool::asked(field);
+    let (was, options) = (api::calcifer::tool::option_word(field, was), options.unwrap_or_default());
+    Error::new(Kind::Usage, "tool_input_missing", format!("{who} can't render until you {step} its {label} ({options}). It was {was}, which {tool} no longer has."))
+        .remedy(format!("Choose {who}'s {label}."))
 }
 
 /// How many references a prompt takes, in words.
@@ -585,15 +595,15 @@ impl<'a> Binder<'a> {
         self.call.own.is_some() && api::param_inference::gone_choice(field, value)
     }
 
-    /// Says that the choice `was`, saved for `field`, is gone, and what `inferred` or the default put in its place.
+    /// The choice `was`, saved for `field`, is gone: says what the rewriter chose, `inferred` or by leaving it out. Without one, nobody has.
     fn says_gone(&mut self, field: &Field, was: &Value, inferred: Option<&Value>) {
-        let (label, was) = (api::calcifer::tool::asked(field).1, api::calcifer::tool::option_word(field, was));
-        let instead = match (inferred, &field.default) {
-            (Some(chosen), _) => format!(" The prompt rewriter chose {}.", api::calcifer::tool::option_word(field, chosen)),
-            (None, Some(default)) => format!(" Nothing else was chosen, so Cozy used {}.", api::calcifer::tool::option_word(field, default)),
-            (None, None) => String::new(),
+        let word = |value| api::calcifer::tool::option_word(field, value);
+        let Some(chosen) = inferred.or(field.default.as_ref()).filter(|_| self.call.enhanced.is_some()) else {
+            self.bound.unchosen = Some(unchosen(self.call.name, self.call.title, field, was));
+            return;
         };
-        self.warn(format!("{}'s {label} was {was}, which {} no longer has.{instead}", self.call.name, self.call.title));
+        let label = api::calcifer::tool::asked(field).1;
+        self.warn(format!("{}'s {label} was {}, which {} no longer has. The prompt rewriter chose {}.", self.call.name, word(was), self.call.title, word(chosen)));
     }
 
     /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`

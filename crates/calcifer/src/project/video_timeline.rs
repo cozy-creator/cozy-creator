@@ -669,6 +669,21 @@ pub(super) fn called(doc: &Doc, i: usize, shots: &[String]) -> Vec<String> {
     shots.iter().map(|id| plan.as_ref().and_then(|plan| plan.shot(id)).map_or_else(|| id.clone(), Shot::called)).collect()
 }
 
+/// Why the first of the shots `makes` whose saved kind of edit is gone can't be made yet. `node_fields`: its box's, which goes where the shot says none.
+pub(super) fn unchosen<'a>(timeline: &Timeline, node_fields: &Map<String, Value>, makes: impl IntoIterator<Item = &'a String>) -> Option<Error> {
+    let kinds = std::cell::OnceCell::new();
+    makes.into_iter().filter_map(|id| timeline.shot(id)).find_map(|shot| {
+        edit_plate(timeline, shot)?;
+        let was = shot.edit_mode.map(|kind| json!(kind)).or_else(|| node_fields.get("edit").filter(|kind| !kind.is_null()).cloned())?;
+        let field = kinds.get_or_init(|| {
+            let interface = api::builtins::find("_/minimax-h3")?.interface();
+            interface.callables.iter().find(|callable| callable.name == "edit")?.field("edit").cloned()
+        });
+        let field = field.as_ref().filter(|field| api::param_inference::gone_choice(field, &was))?;
+        Some(super::binder::unchosen(&shot.called(), "MiniMax H3", field, &was))
+    })
+}
+
 /// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
 pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Option<api::calcifer::project::WillMake> {
     use api::calcifer::project::{ToMake, WillMake};
@@ -680,8 +695,12 @@ pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: u
     let order = match plan.schedule() { Ok(schedule) => schedule.order, Err(_) => return whole("Some shots wait for each other. Remove one of their links.".into()) };
     let now = shots_now(&plan, &order, doc, lock, stand, i, &BTreeSet::new(), None);
     let goes = h3_goes();
-    let said = |plan: Result<AssemblyPlan, strassen_media::MediaError>, makes: &dyn Fn(&String) -> bool| match plan {
-        Ok(plan) => ToMake { shots: order.iter().filter(|shot| plan.required_shots.contains(shot) && makes(shot)).cloned().collect(), refused: None },
+    let node_fields = doc.inputs_of(i);
+    let said = |assembly: Result<AssemblyPlan, strassen_media::MediaError>, makes: &dyn Fn(&String) -> bool| match assembly {
+        Ok(assembly) => {
+            let shots: Vec<String> = order.iter().filter(|shot| assembly.required_shots.contains(shot) && makes(shot)).cloned().collect();
+            match unchosen(&plan, &node_fields, &shots) { Some(why) => refused(why.into_message()), None => ToMake { shots, refused: None } }
+        }
         Err(strassen_media::MediaError::Config(why)) => refused(why),
         Err(why) => refused(why.to_string()),
     };
