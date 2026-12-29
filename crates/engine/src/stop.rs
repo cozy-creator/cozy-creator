@@ -54,6 +54,10 @@ impl Stop {
         self.0.notify.notify_waiters();
         wakes.iter().for_each(|wake| wake());
     }
+    /// Whether `other` names the same intent.
+    pub(crate) fn is(&self, other: &Stop) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
     }

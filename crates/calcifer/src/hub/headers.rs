@@ -147,8 +147,13 @@ pub(crate) async fn wanted(api: &Api, hub: &str, header: &types::ObjectRef, comp
     if let Some(held) = WANTED.lock().expect("wanted lock").get(&key) {
         return Some(held.clone());
     }
-    let endpoint = distribution(&reader(api, &hub).ok()?, &hub).await.ok()?;
-    let read = self::header(&endpoint, header).await.inspect_err(|why| tracing::debug!("{}", why.message)).ok()?;
+    let read = match api.machines.local.model_object(&header.sha256).and_then(|bytes| Header::from_cbor(&bytes).ok()) {
+        Some(here) => here,
+        None => {
+            let endpoint = distribution(&reader(api, &hub).ok()?, &hub).await.ok()?;
+            self::header(&endpoint, header).await.inspect_err(|why| tracing::debug!("{}", why.message)).ok()?
+        }
+    };
     let chunks = tensorfs::fetch::wanted(&read, (!components.is_empty()).then_some(components))
         .inspect_err(|why| tracing::debug!("header {}: {}", header.sha256, why.detail))
         .ok()?;
