@@ -258,11 +258,19 @@ pub(crate) fn held_for(root: &Path, digest: &Digest) -> Option<PathBuf> {
     in_private.or_else(|| held(digest))
 }
 
-/// The uploads of `gone` that the project in `root` has go: they were deleted for good. One that's being used at this moment stays.
-pub(crate) fn forget(root: &Path, gone: &BTreeSet<Digest>) -> Result<(), Error> {
+/// When the file at `path` was last written.
+pub(crate) fn changed_ms(path: &Path) -> Option<i64> {
+    let changed = std::fs::metadata(path).and_then(|file| file.modified()).ok()?;
+    Some(changed.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+}
+
+/// The uploads of `gone` that the project in `root` has go: they were deleted for good. One that's being used at this moment stays, and so does one uploaded
+/// after `since_ms`.
+pub(crate) fn forget(root: &Path, gone: &BTreeSet<Digest>, since_ms: i64) -> Result<(), Error> {
     let uploads = root.join(".vault-uploads");
     let length = |digest: &Digest| std::fs::metadata(read_only_held(&uploads, digest)?).ok().map(|held| held.len());
-    let there: Vec<ObjectRef> = gone.iter().filter_map(|digest| Some(object(digest, length(digest)?))).collect();
+    let since = |object: &ObjectRef| changed_ms(&uploads.join("uses").join(&object.sha256)) > Some(since_ms);
+    let there: Vec<ObjectRef> = gone.iter().filter_map(|digest| Some(object(digest, length(digest)?))).filter(|object| !since(object)).collect();
     if there.is_empty() { return Ok(()); }
     let open = PRIVATE_STORES.lock().expect("private upload stores").get(root).cloned();
     let store = match open.and_then(|open| open.store().clone()) {

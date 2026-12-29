@@ -1471,11 +1471,13 @@ pub(crate) async fn prepare_route_with_api(
     let resolved_hub = crate::runs::hub(api, hub);
     let _ = (capability, style, max_vram_gb);
 
-    // It chooses by what the Hub last said, and asks only if that's nothing, or the person wants it read again (cr-798). Zero prompt text
-    // is sent to it (`th-447`).
-    let unread = || api.machines.hubs.model_tags.entries_for_hub(&resolved_hub).is_empty();
-    if let Some(origin) = Origin::parse(&resolved_hub).ok().filter(|_| refresh_catalog || unread()) {
-        let _ = crate::hub::models::sync_expert_catalog(api, &origin, refresh_catalog).await;
+    // It chooses by what the Hub last said, and waits for it only as the person wants it read again (cr-798). Zero prompt text is sent to it
+    // (`th-447`).
+    if let Ok(origin) = Origin::parse(&resolved_hub) {
+        match refresh_catalog {
+            true => drop(crate::hub::models::sync_expert_catalog(api, &origin, true).await),
+            false => crate::hub::models::catch_up(api, &origin).await,
+        }
     }
 
     let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
@@ -1583,6 +1585,7 @@ mod tests {
     fn sample_entries() -> Vec<CatalogModelEntry> {
         vec![
             CatalogModelEntry {
+                whole: true,
                 model: "studio/anime-klein".into(),
                 role: Some("model".into()),
                 family: Some("flux-3-klein".into()),
@@ -1607,6 +1610,7 @@ mod tests {
                 }),
             },
             CatalogModelEntry {
+                whole: true,
                 model: "studio/cinematic-video-ckpt".into(),
                 role: Some("model".into()),
                 family: Some("minimax-h3".into()),
@@ -1621,6 +1625,7 @@ mod tests {
                 }),
             },
             CatalogModelEntry {
+                whole: true,
                 model: "studio/ink-lora".into(),
                 role: Some("lora".into()),
                 family: Some("flux-3-klein".into()),
@@ -1634,6 +1639,7 @@ mod tests {
                 }),
             },
             CatalogModelEntry {
+                whole: true,
                 model: "studio/qwen-neon-lora".into(),
                 role: Some("lora".into()),
                 family: Some("qwen-image-2".into()),

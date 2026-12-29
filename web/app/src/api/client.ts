@@ -1149,6 +1149,11 @@ export class Client {
     return this.json(model(name), { signal })
   }
 
+  /** What a box shows of a model: its triggers, strength, tags and family, as this computer keeps them; without its releases. */
+  keptModel(name: string, signal?: AbortSignal): Promise<ModelDetail> {
+    return this.json(`${model(name)}?kept=true`, { signal })
+  }
+
   /** The families a model's weights can verify as, for its owner to pick from. */
   families(signal?: AbortSignal): Promise<Families> {
     return this.json("/v1/families", { signal })

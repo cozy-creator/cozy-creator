@@ -35,7 +35,7 @@ use tracing::warn;
 
 use crate::{machines::Machines, project::Project};
 
-/// What Calcifer's log says of its predictions (cl-1123): each guess round, each box's guess, each list sent and how long each took.
+/// What Calcifer's log says of its predictions (cl-1123): each list sent, how long it took, and a machine's load. Nothing of a project (`say`).
 pub(crate) const TARGET: &str = "cozy.prefetch";
 
 /// Whether Calcifer's log may name the project in `dir` (its readable folder) and what's in it: only one known to be unencrypted
@@ -44,15 +44,9 @@ pub(crate) fn named(dir: &std::path::Path) -> bool {
     crate::project::vault::nameable(&crate::project::landing(dir))
 }
 
-/// A prediction's line about the project in `folder` (its readable folder). An encrypted one's (`named`) goes to its own log in its
-/// vault, kept only for a test's diagnostics (`private_io::diagnose`).
-pub(crate) fn say(folder: &str, line: impl FnOnce() -> String) {
-    let dir = std::path::Path::new(folder);
-    match named(dir) {
-        false => crate::private_io::diagnose(dir, line),
-        true => tracing::info!(target: TARGET, "{}", line()),
-    }
-}
+/// A prediction's line about the project in `folder` (its readable folder), encrypted or not: it names boxes, and can quote one's words. It goes to the
+/// project's own log, kept only for a test's diagnostics (`private_io::diagnose`), and with the project (cl-1895).
+pub(crate) fn say(folder: &str, line: impl FnOnce() -> String) { crate::private_io::diagnose(std::path::Path::new(folder), line); }
 
 /// How long a prepare item a render named stays listed for it at most, should its machine never answer the render.
 const PINNED: std::time::Duration = std::time::Duration::from_secs(600);

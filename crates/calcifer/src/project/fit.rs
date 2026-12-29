@@ -211,6 +211,10 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, on: &placement:
     if !cpu && run_ms.is_none() {
         return None;
     }
+    // As fast as this, no card for rent is said, so none is asked for.
+    if run_ms.is_some_and(|ms| ms as f64 <= LONGER_S * 1e3) && !cpu {
+        return None;
+    }
     let offers = offers(api, hub).await;
     let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
@@ -351,7 +355,11 @@ async fn need_of(api: &Arc<Api>, hub: &str, dir: &FsPath, target: &str, tool: &s
     let took_s = (api.calcifer.here_ms(base, made).map(|ms| ms / 1e3))
         .or_else(|| Host::new(api).last_took(&measured, "local"))
         .or_else(|| typical_here(api, &full, made));
-    let away = away(api, &full, made, &offers(api, hub).await, took_s);
+    let offers = match took_s.is_some_and(|took| took > LONGER_S) {
+        true => offers(api, hub).await,
+        false => offers_now(hub),
+    };
+    let away = away(api, &full, made, &offers, took_s);
     Some(Need { tool: tool.to_owned(), label, bytes, took_s, away })
 }
 

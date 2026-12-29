@@ -990,7 +990,7 @@ impl Runs {
     #[allow(clippy::too_many_arguments)]
     fn needs(
         &self, id: &str, installation: &Installation, hub: Option<hub::Source>, asker: &Asker,
-        entrypoint: &str, wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
+        (entrypoint, input): (&str, &Value), wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
         stop: Option<&Stop>,
     ) -> Result<crate::access::Needs, Refused> {
         let predicted = |named: &str| -> Result<Option<Plan>, Refused> {
@@ -998,7 +998,9 @@ impl Runs {
                 return Err(refused("child_undeclared", format!("this environment holds no package {distribution}")));
             }
             let own = predicted_choices(installation, entrypoint, named, models)?;
-            let request = self.request(id, Some(installation.clone()), None, hub.clone(), asker, named, &own, lane, &Value::Null);
+            // Of what it calls nobody knows yet what they'll be asked.
+            let input = if named == entrypoint { input } else { &Value::Null };
+            let request = self.request(id, Some(installation.clone()), None, hub.clone(), asker, named, &own, lane, input);
             let report = observe.cloned().map(|report| Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total)) as crate::published::Observer);
             self.publisher.predicted(&self.service, &request, report, stop).map_err(|(code, message)| refused(code, message))
         };
@@ -2225,7 +2227,7 @@ impl Runs {
                 own => {
                     let observer: Report = observe.clone();
                     let chosen = (spec.models.as_slice(), spec.lane.as_str());
-                    self.needs(id, &installation, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
+                    self.needs(id, &installation, hub.clone(), &self.asker(id, &spec), (&spec.entrypoint, asked(&spec)), &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
                 }
             };
             let mut moved = tensorfs::fetch::Landed::default();
@@ -2490,7 +2492,7 @@ impl Runs {
             let interface: Value = serde_json::from_slice(&installation.interface)
                 .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
             // Its static reading: other packages' functions come once its environment, which holds them, is built (`fetch_internal`).
-            let reads = self.needs(id, &installation, hub, &asker, &spec.entrypoint, &wants_of(&interface, spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
+            let reads = self.needs(id, &installation, hub, &asker, (&spec.entrypoint, asked(spec)), &wants_of(&interface, spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
             self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
         })();
         match wanted {
@@ -2557,7 +2559,7 @@ impl Runs {
         let (private, wants, own) = (spec.local_private.clone(), wants_of(&interface, spec), own.cloned());
         let vault_scope = crate::sealed_vault::current_scope();
         let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
-            let wanted = runs.needs(&id, &installation, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
+            let wanted = runs.needs(&id, &installation, hub, &asker, (&entrypoint, &Value::Null), &wants, (&models, &lane), own.as_ref(), None, None)
                 .and_then(|reads| runs.want_reads(&id, false, &held, &reads, true));
             if let Err(refusal) = wanted {
                 crate::private_io::warning(&runs.service.engine, &id, format_args!("its functions' weights aren't fetched ahead: {}", refusal.message));
@@ -5223,6 +5225,38 @@ mod model_need_tests {
         assert_eq!(refused(&[local_choice("base_model", "base", &["look"]), grain.clone()]).code, "model_choice_conflict");
         let both = local_choice("fl2va_segment.models.base_model", "base", &["grain", "look"]);
         assert!(refused(&[grain, both]).message.contains("LoRA local/look"));
+    }
+
+    /// Nobody can look up another edit's LoRA here: there's no Hub.
+    #[test]
+    fn an_h3_edit_asks_only_for_its_own_lora() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let shared = [("base_model", "base"), ("text_encoder", "other"), ("turbo_lora", "other")].map(|(slot, model)| local_choice(slot, model, &[]));
+        let kinds = ["character_swap", "head_swap", "style_transfer", "vfx_edit", "motion_transfer"];
+        let installation = runs.service.engine.installation("actor", "held").unwrap().unwrap();
+        let interface: Value = serde_json::from_slice(&installation.interface).unwrap();
+        let ahead = |input: Value, models: &[stored::ModelChoice]| {
+            let spec = asked_of("edit", input, models, (true, ""));
+            runs.needs("ahead", &installation, None, &runs.asker("ahead", &spec), ("edit", asked(&spec)), &wants_of(&interface, &spec), (&spec.models, ""), None, None, None)
+                .map_err(|refused| refused.message)
+        };
+        for edit in kinds {
+            let plan = prepared(&runs, "edit", json!({"edit": edit}), &[&shared[..], &[local_choice(edit, "other", &[])]].concat()).unwrap().0;
+            assert_eq!(plan.sources.iter().map(|source| source.parameter.as_str()).collect::<Vec<_>>(), [edit]);
+            // Nor does what's looked up before its package is installed: there it would wait for the others.
+            let models = [&shared[..], &[local_choice(edit, "other", &[])]].concat();
+            assert!(!ahead(json!({"edit": edit}), &models).unwrap().needed.is_empty());
+            // A warm run with no request is for any kind.
+            assert!(ahead(json!({}), &models).is_err());
+            // Its own is still asked for, by name, though every other one is here.
+            let others: Vec<_> = kinds.iter().filter(|other| **other != edit).map(|other| local_choice(other, "other", &[])).collect();
+            let refused = prepared(&runs, "edit", json!({"edit": edit}), &[&shared[..], &others].concat()).unwrap_err().message;
+            assert!(refused.contains(edit), "{edit}: {refused}");
+        }
+        // Without a word of the kind, that of `vfx_edit`.
+        let refused = prepared(&runs, "edit", json!({"seed": 1}), &shared).unwrap_err().message;
+        assert!(refused.contains("vfx_edit"), "{refused}");
     }
 
     #[test]

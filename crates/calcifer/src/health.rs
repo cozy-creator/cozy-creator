@@ -20,7 +20,7 @@ pub(crate) fn install(home: &Home, diagnostics: bool, engine_logs: Option<&std::
         .and_then(|()| durable::private_dir(&home.calcifer()))
         .and_then(|()| durable::private_dir(&home.logs_dir()))
         .map_err(|_| failed())?;
-    cleared(&home.calcifer());
+    cleared(home);
     let open = |path: std::path::PathBuf| -> Result<std::fs::File, ::api::error::Error> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
@@ -57,16 +57,22 @@ pub(crate) fn install(home: &Home, diagnostics: bool, engine_logs: Option<&std::
     Ok(())
 }
 
-/// The health log an earlier build wrote goes, once: its `cozy.prefetch` lines named encrypted projects' folders and boxes (cl-1123).
-fn cleared(dir: &std::path::Path) {
-    let marker = dir.join("health.cleared");
-    if marker.exists() {
+/// The health log an earlier build wrote goes, once: its `cozy.prefetch` lines named projects' folders and boxes (cl-1123, cl-1895).
+fn cleared(home: &Home) {
+    const CLEARED: &[u8] = b"cl-1895\n";
+    let marker = home.calcifer().join("health.cleared");
+    if std::fs::read(&marker).is_ok_and(|by| by == CLEARED) {
         return;
     }
-    for name in ["health.log", "health.log.1"] {
-        let _ = std::fs::remove_file(dir.join(name));
+    let mut gone = true;
+    for dir in [home.calcifer(), home.logs_dir()] {
+        for name in ["health.log", "health.log.1"] {
+            let removed = std::fs::remove_file(dir.join(name));
+            gone &= removed.is_ok() || !dir.join(name).exists();
+        }
     }
-    let _ = std::fs::write(marker, b"cl-1123\n");
+    // One that's held open goes at a later start.
+    if gone { let _ = std::fs::write(marker, CLEARED); }
 }
 
 pub(crate) fn service_health(event: HealthEvent) {
@@ -97,4 +103,61 @@ pub(crate) fn panicked(panic: &std::panic::PanicHookInfo<'_>) {
         return;
     }
     tracing::info!(target: "cozy.service_health", event = "panicked", at, pid = std::process::id(), version = env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an earlier Cozy wrote of projects goes at the first start, and only then.
+    #[test]
+    fn an_earlier_health_log_goes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        for dir in [home.calcifer(), home.logs_dir()] { std::fs::create_dir_all(dir).unwrap(); }
+        let logs = [home.calcifer().join("health.log"), home.calcifer_health(), home.logs_dir().join("health.log.1")];
+        let write = || logs.iter().for_each(|log| std::fs::write(log, "/film: Performer isn't guessed").unwrap());
+        for by in [None, Some("cl-1123\n")] {
+            write();
+            if let Some(by) = by { std::fs::write(home.calcifer().join("health.cleared"), by).unwrap(); }
+            cleared(&home);
+            assert!(logs.iter().all(|log| !log.exists()), "{by:?}");
+        }
+        write();
+        cleared(&home);
+        assert!(logs.iter().all(|log| log.exists()));
+    }
+
+    /// No line of a prediction reaches Calcifer's log, of an ordinary project either. Nor does why its files couldn't go ahead to a machine.
+    #[tokio::test]
+    async fn a_prediction_names_no_project_in_the_log() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let (log, dir) = (Log::default(), tempfile::tempdir().unwrap());
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || to.clone()).finish();
+        let _listens = tracing::subscriber::set_default(subscriber);
+        let folder = dir.path().to_string_lossy().into_owned();
+        crate::prefetch::say(&folder, || "Performer isn't guessed: a red fox".into());
+        let calcifer = crate::Calcifer::open(&dir.path().join("calcifer")).unwrap();
+        let input = crate::StagedInput { path: dir.path().join("files/gone.png"), digest: ::api::ids::Digest::of(b"gone"), length: 4 };
+        let project = crate::project::Located::named("a-project", dir.path());
+        let file = crate::AheadFile { project, folder: folder.clone(), boxes: vec!["Performer".into()], encrypted: false, input };
+        calcifer.carry_ahead([("rental".to_owned(), vec![file])].into());
+        for _ in 0..500 {
+            if crate::lock(&calcifer.ahead.failed).contains("rental") { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(said.contains("nothing more goes ahead to rental for now: a project's files didn't go\n"), "{said}");
+        assert!(!said.contains(&folder) && !said.contains("Performer") && !said.contains("fox"), "{said}");
+    }
 }

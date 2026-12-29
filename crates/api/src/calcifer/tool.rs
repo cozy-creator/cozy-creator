@@ -537,6 +537,9 @@ pub struct ToolField {
     /// `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Opts into LLM invocation-parameter inference when left unset (`#[cozy(inferable)]`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferable: bool,
     /// A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub presets: bool,
@@ -731,6 +734,8 @@ pub fn auto_tool(kind: &str) -> Tool {
                 ty: FieldType::Number,
                 label: "Duration".to_owned(),
                 auto: true,
+                hidden: true,
+                inferable: true,
                 min: Some(1.0),
                 max: Some(20.0),
                 step: Some(1.0),
@@ -745,6 +750,8 @@ pub fn auto_tool(kind: &str) -> Tool {
                 ty: FieldType::Number,
                 label: "Duration".to_owned(),
                 auto: true,
+                hidden: true,
+                inferable: true,
                 min: Some(1.0),
                 max: Some(120.0),
                 step: Some(1.0),
@@ -840,6 +847,8 @@ pub fn auto_tool_unified() -> Tool {
             ty: FieldType::Number,
             label: "Duration".to_owned(),
             auto: true,
+            hidden: true,
+            inferable: true,
             min: Some(1.0),
             max: Some(120.0),
             step: Some(1.0),
@@ -1614,7 +1623,8 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         placeholder: text("placeholder"),
         advanced: extra("advanced").and_then(Value::as_bool) == Some(true),
         prose: extra("prose").and_then(Value::as_bool) == Some(true),
-        hidden: extra("hidden").and_then(Value::as_bool) == Some(true),
+        hidden: field.is_hidden(),
+        inferable: field.is_inferable(),
         when: field.when(),
         role: extra("role").and_then(|v| serde_json::from_value::<FieldRole>(v.clone()).ok()),
         promoted: extra("promoted").and_then(Value::as_bool) == Some(true),
@@ -1851,13 +1861,13 @@ mod tests {
         assert_eq!(vid.makes, "video");
         assert_eq!(main_text(&vid.fields).map(|f| f.field.as_str()), Some("prompt"));
         assert!(vid.fields.iter().any(|f| f.field == "aspect_ratio"));
-        assert!(vid.fields.iter().any(|f| f.field == "duration"));
+        assert!(vid.fields.iter().any(|f| f.field == "duration" && f.hidden && f.inferable));
         assert!(!vid.fields.iter().any(|f| f.field == "megapixels"));
 
         let aud = auto_tool("audio");
         assert_eq!(aud.id, AUTO);
         assert_eq!(aud.makes, "audio");
-        assert!(aud.fields.iter().any(|f| f.field == "duration"));
+        assert!(aud.fields.iter().any(|f| f.field == "duration" && f.hidden && f.inferable));
         assert!(!aud.fields.iter().any(|f| f.field == "aspect_ratio"));
     }
 
@@ -1914,14 +1924,41 @@ mod tests {
                 "unified cozy/auto must expose {field}"
             );
         }
+        assert!(unified.fields.iter().any(|f| f.field == "duration" && f.hidden && f.inferable));
         assert!(unified.kind_fields.contains_key("image"));
         assert!(unified.kind_fields.contains_key("video"));
         assert!(unified.kind_fields.contains_key("audio"));
         assert!(unified.kind_fields["image"].iter().any(|f| f.field == "megapixels"));
         assert!(!unified.kind_fields["image"].iter().any(|f| f.field == "duration"));
-        assert!(unified.kind_fields["video"].iter().any(|f| f.field == "duration" && f.max == Some(20.0)));
-        assert!(unified.kind_fields["audio"].iter().any(|f| f.field == "duration" && f.max == Some(120.0)));
+        assert!(unified.kind_fields["video"].iter().any(|f| f.field == "duration" && f.max == Some(20.0) && f.hidden && f.inferable));
+        assert!(unified.kind_fields["audio"].iter().any(|f| f.field == "duration" && f.max == Some(120.0) && f.hidden && f.inferable));
         assert!(!unified.kind_fields["audio"].iter().any(|f| f.field == "aspect_ratio"));
+    }
+
+    #[test]
+    fn cross_catalog_minimal_ui_hides_engine_knobs_and_keeps_core_controls_visible() {
+        let visible_fields = |tool_id: &str| -> Vec<String> {
+            crate::builtins::tool_of(tool_id)
+                .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"))
+                .fields
+                .into_iter()
+                .filter(|f| !f.hidden && f.ty != FieldType::Seed)
+                .map(|f| f.field)
+                .collect()
+        };
+
+        let ltx = crate::builtins::tool_of("ltx-2.5/generate").expect("ltx-2.5/generate");
+        let ltx_dur = ltx.fields.iter().find(|f| f.field == "duration_s").expect("duration_s");
+        assert!(ltx_dur.hidden && ltx_dur.inferable);
+        assert_eq!(visible_fields("ltx-2.5/generate"), vec!["prompt", "aspect_ratio", "resolution"]);
+
+        assert_eq!(visible_fields("seedvr2/upscale"), vec!["video", "resolution"]);
+        assert_eq!(visible_fields("seedvr2/upscale_image"), vec!["image", "resolution"]);
+        assert_eq!(visible_fields("relayvsr/upscale"), vec!["video", "resolution"]);
+        assert_eq!(visible_fields("p-h3-image/upscale"), vec!["image", "megapixels"]);
+        assert_eq!(visible_fields("flux.3-klein/image"), vec!["prompt", "turbo", "aspect_ratio", "megapixels"]);
+        assert_eq!(visible_fields("flux.3-klein/upscale"), vec!["image", "megapixels"]);
+        assert_eq!(visible_fields("birefnet/remove_background"), vec!["image", "output_mode"]);
     }
 
     #[test]

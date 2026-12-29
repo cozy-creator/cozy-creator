@@ -17,9 +17,9 @@ pub struct UpscaleInput {
     pub resolution: String,
     #[cozy(default = 42)]
     pub seed: u64,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
+    #[cozy(hidden, extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(default = 16, range(2..=64), advanced)]
+    #[cozy(default = 16, range(2..=64), hidden)]
     pub window_size: i64,
 }
 
