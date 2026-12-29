@@ -242,6 +242,10 @@ pub struct JobSpec {
     /// Optional total denoising step count for yield/expansion gating (`cr-497`).
     #[serde(default)]
     pub total_steps: Option<u64>,
+    /// True when this job executes inside an independent standalone worker process outside the
+    /// permanent worker pool, so permanent-worker crashes do not clear its GPU occupancy.
+    #[serde(default)]
+    pub uses_standalone_worker: bool,
 }
 impl Default for JobSpec {
     fn default() -> Self {
@@ -271,6 +275,7 @@ impl Default for JobSpec {
             concurrency: api::ConcurrencyMode::Exclusive,
             yieldable: true,
             total_steps: None,
+            uses_standalone_worker: false,
         }
     }
 }

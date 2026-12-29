@@ -679,21 +679,33 @@ impl Engine {
     }
 
     #[inline]
+    pub fn physical_total_vram_bytes(&self) -> u64 {
+        self.physical_total_vram_bytes
+    }
+
+    #[inline]
     pub fn vram_budget_bytes(&self) -> u64 {
         self.vram_budget_bytes.load(Ordering::Acquire)
     }
 
-    /// Dynamically update this engine's live VRAM budget ceiling.
-    /// Passing `None` (or `Some(0)`) restores the physical GPU total VRAM budget.
-    pub fn set_vram_budget_bytes(&self, cap_bytes: Option<u64>) {
-        let clamped = match cap_bytes.filter(|&c| c > 0) {
+    /// Expected live VRAM budget after clamping `cap_bytes` (`None` or `Some(0)` restores the
+    /// physical GPU total VRAM budget).
+    #[inline]
+    pub fn expected_vram_budget_bytes(&self, cap_bytes: Option<u64>) -> u64 {
+        match cap_bytes.filter(|&c| c > 0) {
             Some(cap) if self.physical_total_vram_bytes > 0 => {
                 cap.min(self.physical_total_vram_bytes)
             }
             Some(cap) => cap,
             None => self.physical_total_vram_bytes,
-        };
-        self.vram_budget_bytes.store(clamped, Ordering::Release);
+        }
+    }
+
+    /// Dynamically update this engine's live VRAM budget ceiling.
+    /// Passing `None` (or `Some(0)`) restores the physical GPU total VRAM budget.
+    pub fn set_vram_budget_bytes(&self, cap_bytes: Option<u64>) {
+        self.vram_budget_bytes
+            .store(self.expected_vram_budget_bytes(cap_bytes), Ordering::Release);
     }
 
     /// Tells while a run computes that it goes on.

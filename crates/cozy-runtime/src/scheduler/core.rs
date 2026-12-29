@@ -3646,7 +3646,7 @@ impl Core {
         };
         let standalone_on_gpu = (gang_gpus.len() == 1)
             .then(|| gang_gpus[0].clone())
-            .filter(|g| self.has_suspended_parent_on_gpu(g));
+            .filter(|g| spec.uses_standalone_worker || self.has_suspended_parent_on_gpu(g));
         self.running.insert(
             spec.id,
             RunningJob {

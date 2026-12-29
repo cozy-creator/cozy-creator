@@ -1081,7 +1081,17 @@ impl AuthorSession {
         {
             let cur_spec_cap = self.spec.hw_budget.vram_cap_bytes.filter(|&c| c > 0);
             let cur_oom_cap = self.backend.oom_limit_bytes().filter(|&c| c > 0);
-            let needs_apply = cur_spec_cap != committed_cap || cur_oom_cap != committed_cap;
+            let expected_engine_budget = self
+                .backend
+                .engine()
+                .expected_vram_budget_bytes(committed_cap);
+            let cur_engine_budget = self.backend.engine().vram_budget_bytes();
+            let usable_stale = expected_engine_budget > 0
+                && self.spec.hw_budget.usable_vram_bytes != expected_engine_budget;
+            let needs_apply = cur_spec_cap != committed_cap
+                || cur_oom_cap != committed_cap
+                || cur_engine_budget != expected_engine_budget
+                || usable_stale;
             if needs_apply {
                 let (actual_vram_bytes, invalidated_graphs) =
                     self.apply_live_vram_cap(committed_cap);
@@ -1113,9 +1123,15 @@ impl AuthorSession {
     pub fn apply_live_vram_cap(&mut self, cap_bytes: Option<u64>) -> (u64, u64) {
         let normalized = cap_bytes.filter(|&c| c > 0);
         let prev_cap = self.spec.hw_budget.vram_cap_bytes.filter(|&c| c > 0);
+        let prev_engine_budget = self.backend.engine().vram_budget_bytes();
+        let expected_engine_budget = self.backend.engine().expected_vram_budget_bytes(normalized);
+        let prev_usable = self.spec.hw_budget.usable_vram_bytes;
         self.spec.hw_budget.vram_cap_bytes = normalized;
 
-        if prev_cap != normalized {
+        if prev_cap != normalized
+            || prev_engine_budget != expected_engine_budget
+            || (expected_engine_budget > 0 && prev_usable != expected_engine_budget)
+        {
             let _ = self.plan_cache.clear();
             self.forget_fits();
             self.ways.clear();
@@ -4847,10 +4863,28 @@ mod tests {
         assert_eq!(h3_engine.vram_budget_bytes(), 94 * GIB);
         assert_eq!(h3.backend().oom_limit_bytes(), Some(94 * GIB));
 
-        // 3. Even if Klein receives a fresh RequestSpec (94 GiB) before running, its Engine
-        //    budget and backend oom_limit_bytes would still be stuck at 24 GiB unless synced.
+        // 3. Reproduce HostAuthorSession::run_request_configured on Klein: backend.oom_limit_bytes
+        //    and spec.hw_budget.vram_cap_bytes are already updated to 94 GiB, while
+        //    engine.vram_budget_bytes() and spec.hw_budget.usable_vram_bytes (derived from the
+        //    stale engine budget) are still stuck at 24 GiB. apply_pending_live_vram_cap() must
+        //    still detect the mismatch and widen both engine.vram_budget_bytes() and
+        //    usable_vram_bytes to 94 GiB.
+        klein.backend_mut().config_mut().oom_limit_bytes = Some(94 * GIB);
+        klein.set_request_spec(RequestSpec::new(
+            3,
+            OperationId::new("test", "klein"),
+            HardwareBudget {
+                usable_vram_bytes: klein_engine.vram_budget_bytes(),
+                vram_cap_bytes: Some(94 * GIB),
+                pcie_h2d_gbps: 25.0,
+                steps: 4,
+                block_compute_ms_hint: 1.0,
+            },
+        ));
         assert_eq!(klein_engine.vram_budget_bytes(), 24 * GIB);
-        assert_eq!(klein.backend().oom_limit_bytes(), Some(24 * GIB));
+        assert_eq!(klein.spec.hw_budget.usable_vram_bytes, 24 * GIB);
+        assert_eq!(klein.spec.hw_budget.vram_cap_bytes, Some(94 * GIB));
+        assert_eq!(klein.backend().oom_limit_bytes(), Some(94 * GIB));
         assert!(klein.has_pending_live_vram_cap());
         assert!(klein.apply_pending_live_vram_cap());
         assert_eq!(klein_engine.vram_budget_bytes(), 94 * GIB);
