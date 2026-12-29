@@ -222,9 +222,9 @@ impl Here {
 /// A turn to write one object to one machine, and the number of the run whose turn it is.
 type Turn = Arc<(tokio::sync::Mutex<()>, Mutex<u64>)>;
 
-/// A cancel asked inside a project's edit, until that edit ends: its run's driver cancels it at its machine meanwhile, and looks again
-/// once it ends, committed or not.
-struct Canceling {
+/// A cancel that isn't saved yet: its run's driver cancels it at its machine meanwhile, ends what it asks before it's sent (`while_queued`), and
+/// looks again once it's saved or isn't to be.
+pub(crate) struct Canceling {
     calcifer: Arc<Calcifer>,
     id: RunId,
 }
@@ -1931,8 +1931,9 @@ impl Calcifer {
         }
         // Its machine hears it before it's written down: that write may wait for a disk which this very run keeps busy (cl-1906).
         let there = |row: &Option<RunRow>| row.as_ref().filter(|row| should_stop_at_machine(row.state)).map(|row| row.attempt);
-        let told = there(&self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?);
-        if told.is_some() { self.stop_at_machine(id); }
+        let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
+        let told = there(&row);
+        let _canceling = row.as_ref().and_then(|row| self.stopping(row));
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
         drop(past);
         self.publish(id, events);
@@ -1958,6 +1959,14 @@ impl Calcifer {
                 id
             })
             .collect())
+    }
+
+    /// `run` is being canceled, which isn't saved yet: its machine hears it now. One that isn't sent yet may ask something first, and that ends,
+    /// until this is dropped.
+    pub(crate) fn stopping(self: &Arc<Self>, run: &RunRow) -> Option<Canceling> {
+        let there = should_stop_at_machine(run.state);
+        if there { self.stop_at_machine(&run.id); }
+        (!there).then(|| Canceling::new(self, &run.id))
     }
 
     /// Tells run `id`'s machine to cancel it now, on its own: `cancel` keeps the request.
@@ -3199,16 +3208,8 @@ impl Calcifer {
             priority: run.spec.priority.max(::api::machine::Priority::Normal),
             ..Place::default()
         };
-        let mut rewrite = Box::pin(api.enhancer.rewritten(&api, unwritten.rewriting.clone(), place, false, false));
-        let outcome = loop {
-            tokio::select! {
-                outcome = &mut rewrite => break outcome,
-                () = wake.notified() => {
-                    let now = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-                    if now.is_none_or(|now| now.state != State::Queued) { return Ok(true) }
-                }
-            }
-        };
+        let rewrite = api.enhancer.rewritten(&api, unwritten.rewriting.clone(), place, false, false);
+        let Some(outcome) = self.while_queued(run, wake, rewrite).await? else { return Ok(true) };
         self.not_waiting(id);
         let ends = |error: &::api::error::Error, message: String| {
             let reason = Reason { code: error.code.clone(), message, ..Default::default() };
@@ -3294,10 +3295,17 @@ impl Calcifer {
         Ok(changed)
     }
 
-    /// What `work` comes to, while `run` stays queued. None: it doesn't.
+    /// What `work`, which `run` waits for, comes to while it stays queued. None: `run` is to be looked at again. As somebody cancels it, `work`
+    /// ends at once, and this once that's saved or isn't to be: `work` may be what keeps the disk busy (cl-1906).
     async fn while_queued<T>(&self, run: &RunRow, wake: &Notify, work: impl Future<Output = T>) -> store::Result<Option<T>> {
-        let mut work = std::pin::pin!(work);
+        let canceling = || lock(&self.canceling).contains(run.id.as_str());
+        let mut work = Box::pin(work);
         loop {
+            if canceling() {
+                drop(work);
+                while canceling() { wake.notified().await }
+                return Ok(None);
+            }
             tokio::select! {
                 came = &mut work => return Ok(Some(came)),
                 () = wake.notified() => {

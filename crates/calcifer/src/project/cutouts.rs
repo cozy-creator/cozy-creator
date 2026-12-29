@@ -226,9 +226,10 @@ impl Walk {
             };
             let asks = Map::from_iter([("video".to_owned(), json!(film)), ("look_for".to_owned(), whom.iter().map(|one| one.look.clone()).collect())]);
             let search = async { self.host.wait(&vlm::run_call(&api, place, FINDER, asks).await?.id).await };
-            let answered = tokio::select! {
-                answered = search => answered,
-                () = self.canceled(job) => return Err(stopped()),
+            let answered = match self.unless_stopped(job, search).await {
+                Ok(answered) => answered,
+                Err(true) => return Err(stopped()),
+                Err(false) => return Err(Error::new(Kind::Unavailable, UNMADE, "Nobody was looked for.")),
             };
             if *api.stop_signal().borrow() || vault::closes(&self.project).await {
                 return Err(Error::internal(STOPPING, "The project is closing. This goes on once it's open again."));

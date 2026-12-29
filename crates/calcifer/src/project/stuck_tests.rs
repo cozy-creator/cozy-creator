@@ -32,6 +32,19 @@ async fn run_that(what: &str, api: &Arc<Api>, project: &Project, wanted: impl Fn
     } }).await
 }
 
+/// The run on its machine that a box of `project` waits for, by a part of its target.
+async fn asked(api: &Arc<Api>, project: &Project, target: &str) -> RunRow {
+    run_that(target, api, project, |run| run.state == State::Accepted && run.target.contains(target)).await
+}
+
+/// `project` has nothing left to send, and no run of `target` goes or was ever sent.
+async fn owes_nothing(api: &Arc<Api>, project: &Project, target: &str) {
+    soon("the walk's end", async { while project.folder.walk_now().unwrap().walk.asks.iter().any(|ask| !ask.takes.is_empty()) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let runs = api.projects.store(api, &project.id).await.unwrap().runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+    assert!(runs.iter().filter(|run| run.target.contains(target)).all(|run| run.state == State::Settled && run.accepted_at_ms.is_none()), "{runs:?}");
+}
+
 async fn answered(ask: RequestBuilder) {
     let answer = ask.header("idempotency-key", hex::encode(crate::random())).send().await.unwrap();
     assert!(answer.status().is_success(), "{}", answer.text().await.unwrap());
@@ -76,7 +89,7 @@ impl Two {
 #[test]
 fn a_stop_reaches_its_machine_while_a_save_waits_for_the_disk() {
     deep(async {
-        for what in ["the run", "its box", "its box deleted", "the chat"] {
+        for what in ["the run", "its box", "its box deleted", "its rewrite", "the chat"] {
             let root = tempfile::tempdir().unwrap();
             let two = Two::going(root.path()).await;
             let ((project, at, boat), http) = (&two.of[0], Client::new());
@@ -85,6 +98,9 @@ fn a_stop_reaches_its_machine_while_a_save_waits_for_the_disk() {
                 let says = http.post(format!("{at}/assets/Film/director")).header("idempotency-key", "said").json(&json!({"message": "A boat in the rain.", "on": ["rental"]}));
                 tokio::spawn(says.send());
                 run_that("the chat", &two.api, project, |run| run.state == State::Accepted && run.target.contains("qwen4")).await
+            } else if what == "its rewrite" {
+                renders(&two.api, project, json!({"names": ["Film"], "on": ["rental"]})).await;
+                asked(&two.api, project, "prompt-enhancer/").await
             } else { boat.clone() };
 
             let stuck = project.folder.stuck();
@@ -92,6 +108,7 @@ fn a_stop_reaches_its_machine_while_a_save_waits_for_the_disk() {
                 "the run" => http.post(format!("{at}/runs/{}/cancel", run.id)),
                 "its box" => http.post(format!("{at}/cancel")).json(&json!({"names": ["Boat"]})),
                 "its box deleted" => http.delete(format!("{at}/assets/Boat")),
+                "its rewrite" => http.post(format!("{at}/cancel")).json(&json!({"names": ["Film"]})),
                 _ => http.post(format!("{at}/assets/Film/director/stop")),
             }));
             two.hears(what, &run).await;
@@ -101,6 +118,71 @@ fn a_stop_reaches_its_machine_while_a_save_waits_for_the_disk() {
             drop(stuck);
             soon("the stop's answer", stop).await.unwrap();
             run_that("the kept stop", &two.api, project, |now| now.id == run.id && (now.cancel_requested || now.state == State::Settled)).await;
+            if what == "its rewrite" { owes_nothing(&two.api, project, "minimax-h3").await; }
+            two.api.down().await.unwrap();
+        }
+    });
+}
+
+/// What `box` asks before it's sent, with `makes` as it's made: what Auto chooses, and how a long shot is divided.
+const ASKS: [(&str, &str, &str); 2] = [
+    ("Any", "qwen4/", r#"{"name": "Any", "exact": true, "kind": "image", "tool": "cozy/auto", "fields": {"prompt": "A boat in the rain."}}"#),
+    ("Long", "/divide", r#"{"name": "Long", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A boat leaves for half a minute.", "duration_s": 30}}"#),
+];
+
+/// `name`, made of `makes`, is rendered, and waits for what it asks first: that run.
+async fn waits_for(two: &Two, (name, asks, makes): (&str, &str, &str)) -> RunRow {
+    let (project, at, _) = &two.of[0];
+    project.folder.set_machines(&["rental".into()]).unwrap();
+    answered(Client::new().post(format!("{at}/assets")).json(&serde_json::from_str::<serde_json::Value>(makes).unwrap())).await;
+    renders(&two.api, project, json!({"names": [name], "on": ["rental"]})).await;
+    asked(&two.api, project, asks).await
+}
+
+/// All else that a box asks on its way ends as its rewrite does, while a save waits for the disk: also for a long shot that's stopped by its run.
+/// The search for a person is a timeline's (`a_search_ends_with_its_stop_while_a_save_waits_for_the_disk`).
+#[test]
+fn what_a_box_asks_first_ends_while_a_save_waits_for_the_disk() {
+    deep(async {
+        for (box_of, by_run) in [(ASKS[0], false), (ASKS[1], false), (ASKS[1], true)] {
+            let root = tempfile::tempdir().unwrap();
+            let two = Two::going(root.path()).await;
+            let (project, at, _) = &two.of[0];
+            let question = waits_for(&two, box_of).await;
+            let http = Client::new();
+            let stop = match by_run {
+                true => {
+                    let shot = run_that("the shot", &two.api, project, |run| run.state == State::Queued && run.target.contains("minimax-h3")).await;
+                    http.post(format!("{at}/runs/{}/cancel", shot.id))
+                }
+                false => http.post(format!("{at}/cancel")).json(&json!({"names": [box_of.0]})),
+            };
+            let stuck = project.folder.stuck();
+            let stop = tokio::spawn(answered(stop));
+            two.hears(box_of.0, &question).await;
+            assert!(stuck.waits());
+
+            drop(stuck);
+            soon("the stop's answer", stop).await.unwrap();
+            owes_nothing(&two.api, project, "minimax-h3").await;
+            two.api.down().await.unwrap();
+        }
+    });
+}
+
+/// A stop that couldn't be saved is none: what the box asked had ended by then, so it's asked once more.
+#[test]
+fn a_box_whose_stop_isnt_saved_asks_again() {
+    deep(async {
+        for asks in [("Film", "prompt-enhancer/", r#"{"name": "Film", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}}"#), ASKS[1]] {
+            let root = tempfile::tempdir().unwrap();
+            let two = Two::going(root.path()).await;
+            let project = &two.of[0].0;
+            let question = waits_for(&two, asks).await;
+            let stopping = super::Stopping::new(&two.api, project, &project.folder.lock().unwrap(), &|name, _| name == asks.0);
+            two.hears(asks.0, &question).await;
+            drop(stopping);
+            run_that("the next question", &two.api, project, |run| run.state == State::Accepted && run.id != question.id && run.target.contains(asks.1)).await;
             two.api.down().await.unwrap();
         }
     });

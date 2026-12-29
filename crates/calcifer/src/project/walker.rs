@@ -86,6 +86,8 @@ pub(crate) struct Job {
     pub canceled: bool,
     /// That cancel is saved: what it still waits for ends.
     pub stopped: bool,
+    /// Somebody cancels it as it goes, and that isn't saved yet: what it asks on its way ends already (`Walk::unless_stopped`).
+    pub stopping: bool,
 }
 
 /// One new version a render asked by name.
@@ -202,6 +204,7 @@ impl Graph {
             readers: vec![],
             canceled: false,
             stopped: false,
+            stopping: false,
         });
         self.ready.remove(&(0, id));
         id
@@ -245,6 +248,7 @@ impl Graph {
                     readers: vec![],
                     canceled: false,
                     stopped: false,
+                    stopping: false,
                 }));
             }
         }
@@ -376,6 +380,22 @@ impl Graph {
     pub(crate) fn stop(&mut self, going: &[String]) {
         for key in going {
             if let Some(&id) = self.by_key.get(key) { self.jobs[id].stopped = true; }
+        }
+    }
+
+    /// Those going that `wanted` names are being canceled (`Job::stopping`): their keys.
+    pub(crate) fn stopping(&mut self, wanted: impl Fn(&str, &str) -> bool) -> Vec<String> {
+        let going = self.jobs.iter_mut().filter(|job| job.state == State::Going && wanted(&job.asset, &job.key));
+        going.map(|job| { job.stopping = true; job.key.clone() }).collect()
+    }
+
+    /// That's over for these jobs. One whose cancel wasn't saved goes on.
+    pub(crate) fn not_stopping(&mut self, keys: &[String]) {
+        for key in keys {
+            let Some(&id) = self.by_key.get(key) else { continue };
+            let job = &mut self.jobs[id];
+            job.stopping = false;
+            job.canceled &= job.stopped || job.state != State::Going;
         }
     }
 

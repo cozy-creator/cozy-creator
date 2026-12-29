@@ -1232,3 +1232,29 @@ fn an_old_shot_without_a_model_says_what_helps() {
         film.api.down().await.unwrap();
     });
 }
+
+/// The search for whom a shot takes over ends as somebody stops the video, though a save of the project waits for the disk (cl-1906).
+#[test]
+fn a_search_ends_with_its_stop_while_a_save_waits_for_the_disk() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(with_mara).await;
+        film.renders().await;
+        film.makes(1).await;
+        let search = film.run(2).await;
+        assert!(search.target.contains("find_in_video"), "{}", search.target);
+        let stuck = film.project.folder.stuck();
+        let stop = reqwest::Client::new().post(format!("{}/cancel", film.at)).json(&json!({"names": ["Movie"]})).send();
+        let stop = tokio::spawn(async { stop.await.unwrap().error_for_status().map(drop) });
+        let hears = async { while !film.told.canceled.lock().unwrap().iter().any(|id| id == search.sent_id().as_str()) { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(30), hears).await.expect("the machine for the search's stop waits");
+        assert!(stuck.waits());
+        drop(stuck);
+        stop.await.unwrap().unwrap();
+        film.is_over().await;
+        assert_eq!(film.runs().await, 2, "nothing is made after it");
+        film.api.down().await.unwrap();
+    });
+}

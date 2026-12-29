@@ -20,7 +20,7 @@ use api::{
 };
 
 use super::{
-    Doc, Host, Project, Tool, Walk, binder, canvas, cancelled, deleted_why, stop_at_machines, find, folder, format, graph::{mention, name_key}, history::{self, Took}, keep_file, listed,
+    Doc, Host, Project, Tool, Walk, Stopping, binder, canvas, cancelled, deleted_why, find, folder, format, graph::{mention, name_key}, history::{self, Took}, keep_file, listed,
     measure_soon, model, noun, values,
     written::{Boxed, Start, Words, Written},
 };
@@ -906,7 +906,7 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, name)): Path<(
 pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &str) -> Result<AssetDeleted, Refusal> {
     let folder = &project.folder;
     let unknown = || Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project.")).next("cozy status");
-    if let Ok(lock) = folder.lock() { stop_at_machines(api, project, &lock, &|asset, _| name_key(asset) == name_key(name)); }
+    let _stopping = folder.lock().ok().map(|lock| Stopping::new(api, project, &lock, &|asset, _| name_key(asset) == name_key(name)));
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
         let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;

@@ -4884,11 +4884,10 @@ async fn cancel(
 ) -> Result<Json<Cancelled>, Refusal> {
     let asked: Cancel = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
-    // First, before anything waits for the project's writer (cl-1906).
-    let told = {
+    let stopping = {
         let lock = project.folder.lock().map_err(Refusal)?;
         let wanted = wanted(&lock, &asked.names, &asked.takes);
-        stop_at_machines(&api, &project, &lock, &wanted)
+        Stopping::new(&api, &project, &lock, &wanted)
     };
     // One transaction: what the walk owes dropped, and its answer with its key (cl-885). Its runs are asked to end inside it, before it
     // commits: a resend of one that never committed asks them again, which ends nothing twice.
@@ -4896,7 +4895,7 @@ async fn cancel(
         project.canceled_ids.lock().expect("canceled lock").add(&asked.takes);
         let mut done = cancelled(&api, &project, &asked.names, &asked.takes, &|_| "canceled".to_owned()).map_err(|Refusal(why)| why)?;
         // One that ended since was asked to stop too.
-        done.canceled.extend(told.iter().filter(|run| !done.canceled.contains(run)).copied().collect::<Vec<_>>());
+        done.canceled.extend(stopping.told.iter().filter(|run| !done.canceled.contains(run)).copied().collect::<Vec<_>>());
         keyed::answering(StatusCode::OK, &done);
         Ok(done)
     });
@@ -5022,18 +5021,39 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
     Ok((dropped.into_iter().map(|job| job.asset).collect(), canceled))
 }
 
-/// The runs not yet ended of what's `wanted`, each told to stop at its machine now: what cancels or deletes it waits for the project's writer,
-/// which a run's own progress, the disk or another program may hold, and a held commit never keeps a render going. Their numbers.
-fn stop_at_machines(api: &Arc<Api>, project: &Project, lock: &folder::Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Vec<u64> {
-    let Ok(store) = api.calcifer.project_store(&project.id) else { return vec![] };
-    let mut told = vec![];
-    for (_, pending) in lock.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))) {
-        if let Ok(Some(row)) = store.run_by_number(pending.run) && row.state != crate::store::State::Settled {
-            api.calcifer.stop_at_machine(&row.id);
-            told.push(pending.run);
+/// What's canceled or deleted, before that is saved: saving it waits for the project's writer, which a run's own progress, the disk or another
+/// program may hold, and a held commit never keeps a render going. So its runs are told to stop at their machines now, and what's asked for it on
+/// its way ends: a rewrite, say, whose model may be downloading. Dropped once it's saved, or isn't: then it goes on.
+struct Stopping {
+    project: Arc<Project>,
+    /// The numbers of its runs that hadn't ended.
+    told: Vec<u64>,
+    jobs: Vec<String>,
+    _unsent: Vec<crate::Canceling>,
+}
+
+impl Stopping {
+    fn new(api: &Arc<Api>, project: &Arc<Project>, lock: &folder::Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Self {
+        let jobs = project.walker.lock().expect("walker lock").graph.stopping(wanted);
+        project.canceled.notify_waiters();
+        let (mut told, mut unsent) = (vec![], vec![]);
+        if let Ok(store) = api.calcifer.project_store(&project.id) {
+            for (_, pending) in lock.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))) {
+                if let Ok(Some(row)) = store.run_by_number(pending.run) && row.state != crate::store::State::Settled {
+                    unsent.extend(api.calcifer.stopping(&row));
+                    told.push(pending.run);
+                }
+            }
         }
+        Self { project: project.clone(), told, jobs, _unsent: unsent }
     }
-    told
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        self.project.walker.lock().expect("walker lock").graph.not_stopping(&self.jobs);
+        self.project.canceled.notify_waiters();
+    }
 }
 
 /// `source` kept as a file of the project, in the lock.
@@ -8945,10 +8965,13 @@ impl Walk {
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
             self.submit(&under, input, prompt, &package, asset, made_for_submit, pending, &stands, member, &unused, divide).await
         };
-        let sent = tokio::select! {
-            sent = sent => sent,
-            // What it waited for ends with it, as its prompt's rewrite does: nothing sent, nothing failed.
-            () = self.canceled(&key) => return Ok(()),
+        let sent = match self.unless_stopped(&key, sent).await {
+            Ok(sent) => sent,
+            // What it waited for ended with it, as its prompt's rewrite does: nothing sent, nothing failed. Not canceled after all, it has its turn again.
+            Err(canceled) => {
+                if !canceled { self.project.walker.lock().expect("walker lock").again.insert(key.clone()); }
+                return Ok(());
+            }
         };
         match &sent {
             // The summary it waited for saw the stop first. A lock ends the runs before it cancels what else goes on: caught by that, the question
@@ -8974,14 +8997,32 @@ impl Walk {
 
     /// Job `key`'s cancel is saved, and no run of it is on its way: one that is ends as `submit` has it.
     async fn canceled(&self, key: &str) {
+        self.once(key, |job| job.is_some_and(|job| job.stopped).then_some(())).await
+    }
+
+    /// What `told` makes of job `key`, once it makes something of it and no run of it is on its way.
+    async fn once<T>(&self, key: &str, told: impl Fn(Option<&walker::Job>) -> Option<T>) -> T {
         loop {
-            let told = self.project.canceled.notified();
-            let stopped = self.project.walker.lock().expect("walker lock").graph.job(key).is_some_and(|job| job.stopped);
-            if stopped && !self.on_the_way.lock().expect("on the way lock").contains(key) {
-                return;
+            let moved = self.project.canceled.notified();
+            let is = told(self.project.walker.lock().expect("walker lock").graph.job(key));
+            if let Some(is) = is.filter(|_| !self.on_the_way.lock().expect("on the way lock").contains(key)) {
+                return is;
             }
-            told.await;
+            moved.await;
         }
+    }
+
+    /// What `work` comes to, which job `key` waits for before it's sent. Err: somebody canceled the job. `work` ends as they ask, with what it asked
+    /// a machine, as that may be what keeps the disk busy on which the cancel waits (cl-1906). The job itself ends no sooner than that is saved, or
+    /// the walk would send it again. False: it couldn't be, and the job is still owed.
+    async fn unless_stopped<T>(&self, key: &str, work: impl Future<Output = T>) -> Result<T, bool> {
+        let mut work = Box::pin(work);
+        tokio::select! {
+            came = &mut work => return Ok(came),
+            () = self.once(key, |job| job.is_some_and(|job| job.stopping || job.stopped).then_some(())) => {}
+        }
+        drop(work);
+        Err(self.once(key, |job| job.is_none_or(|job| job.stopped || !job.stopping).then(|| job.is_none_or(|job| job.stopped))).await)
     }
 
     /// Whether this walk sends anywhere but this computer's own machine, which needs no network.
