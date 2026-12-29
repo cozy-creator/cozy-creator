@@ -2478,7 +2478,7 @@ mod media;
 #[cfg(feature = "ffmpeg")]
 pub use media::{
     AudioDiagnostics, Prepared, ShotMedia, WatchFrameCrop, analyze_audio_diagnostics,
-    compute_audio_diagnostics_from_pcm, extract_single_frame_png, extract_watch_frames_png,
+    compute_audio_diagnostics_from_pcm, extract_single_frame_png, extract_watch_frames_png, watch_picture_png,
     materialize_audio_slice,
 };
 

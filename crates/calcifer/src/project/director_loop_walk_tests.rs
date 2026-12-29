@@ -153,7 +153,7 @@ fn a_shot_changed_as_its_film_is_accepted_is_made_again() {
 
 fn render(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("render_shot", json!({"shot_id": shot, "reason": "It isn't yet as it should be."})) }
 fn watch(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("watch_shot", json!({"shot_id": shot})) }
-fn accept(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("accept_shot", json!({"shot_id": shot, "reason": GOOD})) }
+fn accept(shot: &str) -> (Option<(Method, String, Value)>, DirectorModelReply) { calls("accept_shot", json!({"shot_id": shot, "reason": GOOD, "differs": "nothing"})) }
 /// Both in one answer.
 fn and(mut one: (Option<(Method, String, Value)>, DirectorModelReply), other: (Option<(Method, String, Value)>, DirectorModelReply)) -> (Option<(Method, String, Value)>, DirectorModelReply) {
     one.1.calls.extend(other.1.calls);
@@ -180,6 +180,54 @@ fn an_accepted_shot_that_somebody_is_taken_over_into_is_made_again() {
         let done = ends(&film, end).await;
         assert!(qwen4.was_told("Shot `s2` says something else now"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await, film.films(S1).len(), film.films("s2").len()), (DirectorLoopStatus::Completed, 4, 1, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A film of somebody taken over is watched beside the picture that H3 was given of them, and isn't accepted before it's said what differs.
+#[test]
+fn a_film_is_watched_beside_whom_it_has_to_show() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara feeds the gulls over the bay.")).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let mara = calls("extract_subject_anchor", json!({"shot_id": S1, "label": "Mara", "subject": "a woman in a red coat", "target_shot_ids": ["s2"]}));
+        let silent = calls("accept_shot", json!({"shot_id": "s2", "reason": GOOD}));
+        let differs = calls("accept_shot", json!({"shot_id": "s2", "reason": GOOD, "differs": "Her coat is a shade darker."}));
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), mara), render("s2"), watch("s2"), silent, differs]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.searched(2, Ok(Some(&still_at(root.path())))).await;
+        film.makes(3).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("Say in `differs` what differs"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 3), "{}", done.status_message);
+        let messages: Vec<Value> = serde_json::from_str(&qwen4.told.lock().unwrap()).unwrap();
+        let watched = messages.iter().rfind(|one| one["images"].is_array()).unwrap();
+        let said: Value = serde_json::from_str(watched["text"].as_str().unwrap()).unwrap();
+        let (frames, images) = (said["frames_sampled"].as_u64().unwrap() as usize, watched["images"].as_array().unwrap().len());
+        assert_eq!((images, said["compare_with"].as_array().unwrap().len()), (frames + 1, 1), "{said}");
+        assert!(said["compare_with"][0].as_str().unwrap().starts_with(&format!("<frame_{frames}> `Mara` as cut out of shot `s1`")), "{said}");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A film that goes on from another shot's is watched beside how that one ends.
+#[test]
+fn a_film_that_goes_on_is_watched_beside_the_end_before_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["continue_from"] = json!({"shot_id": S1, "carried_frames": 39})).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), accept(S1), render("s2"), watch("s2"), accept("s2")]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 2), "{}", done.status_message);
+        assert!(qwen4.was_told("how shot `s1` ends, from where this one goes on"), "{}", qwen4.told.lock().unwrap());
         film.api.down().await.unwrap();
     });
 }

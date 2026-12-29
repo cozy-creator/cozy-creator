@@ -64,7 +64,7 @@ use super::{
     director_chat::{
         self, DirectorModel, DirectorModelReply, DirectorModelRequest, DirectorTurnRecord,
     },
-    director_sync,
+    director_compare, director_sync,
     fit, folder::{Folder, Lock, MadeFor, Version},
     format::VIDEO_TIMELINE,
     functions, host::Host,
@@ -217,7 +217,7 @@ Follow these strict rules:\n\
 2. Call `render_shot` to render one shot at a time. Never attempt to render shots outside the approved list.\n\
 3. After EVERY `render_shot`, immediately call `watch_shot` on that rendered film to inspect its actual keyframes and audio diagnostics before judging.\n\
 4. If the watched film has defects and retries remain, refine the shot prompt/refs via `edit_video_timeline` (never overwriting user-locked continuity fields or manual notes) and call `render_shot` again with a concrete plain-English `reason` diagnosing what was wrong in the watched film.\n\
-5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates. Accepting ends that shot: a film whose shot you still want to change isn't accepted, it's a try. Change the shot and render it again.\n\
+5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates. Where the film came with a picture of somebody or something it has to match, judge by the pictures whether it's the same one, never by earlier words, and name every difference in `differs`. If it isn't the same one, don't accept it: render again and say what differs. Accepting ends that shot: a film whose shot you still want to change isn't accepted, it's a try. Change the shot and render it again.\n\
 6. If you want to carry a character or background from an already-rendered shot into a downstream shot, use `extract_subject_anchor`, before you render that one. Its prompt has to say what they do there, by the same name as `label`.\n\
 7. If the loop pauses, reaches its retry/render/USD budget, or stops, halt immediately and present the rendered takes clearly so the user can decide.";
 
@@ -325,6 +325,9 @@ pub(super) struct DirectorLoopState {
     /// Most recently rendered `film_id` per `name_key(shot_id)`.
     #[serde(default)]
     pub latest_film_by_shot: BTreeMap<String, String>,
+    /// Those of them that Qwen4 saw beside a picture of what they have to match (`director_compare`): accepting one says what differs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub compared_films: BTreeSet<String>,
     /// Plain-English diagnoses recorded per `film_id`.
     #[serde(default)]
     pub diagnoses_by_film: BTreeMap<String, String>,
@@ -1082,6 +1085,7 @@ pub(super) fn loop_tool_schemas() -> Vec<Value> {
                 "shot_id": { "type": "string" },
                 "film_id": { "type": "string", "description": "Optional specific watched film ID (defaults to latest film of shot_id)." },
                 "reason": { "type": "string", "description": "Plain-English summary of why this take matches the brief." },
+                "differs": { "type": "string", "description": "Needed where watch_shot showed pictures to compare with: every difference you see between them and the film, in face, hair, clothes, shape, edges, pattern and colours. `nothing` only if there is none." },
                 "continuity_patch": { "type": "object", "description": "Optional ContinuityLedgerPatch updates observed in actual pixels." }
             }
         }
@@ -1258,6 +1262,7 @@ pub(super) async fn execute_propose_loop(
         message_undo_tag: Some(format!("director_loop:{proposal_id}")),
         current_shot_id: None,
         watched_films: BTreeSet::new(),
+        compared_films: BTreeSet::new(),
         latest_film_by_shot: BTreeMap::new(),
         diagnoses_by_film: BTreeMap::new(),
         rendered_films_by_shot: BTreeMap::new(),
@@ -1559,7 +1564,7 @@ pub(super) fn execute_watch_shot(
     box_id: &str,
     box_name: &str,
     arguments: &str,
-) -> Result<(Did, String, String, Vec<String>), Error> {
+) -> Result<(Did, String, String, Vec<String>, bool), Error> {
     let args: WatchShotArgs = serde_json::from_str(arguments).map_err(|e| {
         Error::new(
             Kind::Validation,
@@ -1638,7 +1643,10 @@ pub(super) fn execute_watch_shot(
     let duration_s = f64::from(shot.frames) / fps_f;
     let offset_frames = film.of_shot.as_ref().map_or(0, |of| of.offset);
     let offset_s = f64::from(offset_frames) / fps_f;
-    let rel_timestamps = match args.timestamps_s {
+    let home = api.machines.hubs.home();
+    let beside = director_compare::beside(project, home, &live_name, &shot.id, &film.id)?;
+    let room = MAX_LIVE_WATCH_IMAGES.saturating_sub(beside.iter().filter(|one| one.png.is_some()).count()).max(2);
+    let mut rel_timestamps: Vec<f64> = match args.timestamps_s {
         Some(ts) if !ts.is_empty() => {
             if ts.len() > MAX_LIVE_WATCH_IMAGES {
                 return Err(Error::new(
@@ -1649,8 +1657,12 @@ pub(super) fn execute_watch_shot(
             }
             ts.into_iter().map(|t| t.clamp(0.0, duration_s)).collect()
         }
-        _ => default_watch_timestamps(duration_s, args.sample_count),
+        _ => match default_watch_timestamps(duration_s, args.sample_count) {
+            all if all.len() > room => default_watch_timestamps(duration_s, Some(room)),
+            all => all,
+        },
     };
+    rel_timestamps.truncate(room);
     let file_timestamps: Vec<f64> = rel_timestamps.iter().map(|t| offset_s + *t).collect();
     if let Some(c) = args.crop {
         c.validate()
@@ -1667,7 +1679,6 @@ pub(super) fn execute_watch_shot(
                 )
             })?;
 
-    let home = api.machines.hubs.home();
     let mut digests = Vec::with_capacity(extracted.len());
     let mut markers = Vec::with_capacity(extracted.len());
     let mut actual_rel_ts = Vec::with_capacity(extracted.len());
@@ -1688,23 +1699,42 @@ pub(super) fn execute_watch_shot(
         None
     };
 
-    let summary = json!({
+    let frames = digests.len();
+    let mut compare = Vec::new();
+    for one in &beside {
+        match &one.png {
+            Some(png) => {
+                compare.push(format!("<frame_{}> {}", digests.len(), one.shows));
+                digests.push(persist_watch_frame(&project.folder, home, &one.film, png)?.0);
+            }
+            None => compare.push(one.shows.clone()),
+        }
+    }
+    let compared = digests.len() > frames;
+
+    let mut summary = json!({
         "shot_id": shot.id,
         "film_id": film.id,
         "video_sha256": video_sha256,
         "duration_s": (duration_s * 1000.0).round() / 1000.0,
-        "frames_sampled": digests.len(),
+        "frames_sampled": frames,
         "timestamps_s": actual_rel_ts,
         "crop": args.crop,
         "audio": audio_meta,
         "frame_markers": markers.join(" "),
     });
+    if !compare.is_empty() {
+        summary["compare_with"] = json!(compare);
+    }
+    if compared {
+        summary["asked"] = json!("Is it the very same one in the film as in those pictures? Look at both, not at what was said before: face, hair, clothes, shape, edges, pattern, colours. Name every difference.");
+    }
     let did = Did {
         output: summary.to_string(),
-        said: format!("Watched shot `{}` ({} frames)", shot.id, digests.len()),
+        said: format!("Watched shot `{}` ({frames} frames)", shot.id),
         ..Did::default()
     };
-    Ok((did, shot.id.clone(), film.id.clone(), digests))
+    Ok((did, shot.id.clone(), film.id.clone(), digests, compared))
 }
 
 // ============================================================================
@@ -2928,6 +2958,8 @@ struct AcceptShotArgs {
     #[serde(default)]
     film_id: Option<String>,
     reason: String,
+    #[serde(default)]
+    differs: Option<String>,
     #[serde(default)]
     continuity_patch: Option<timeline_edit::ContinuityLedgerPatch>,
 }
@@ -4227,8 +4259,11 @@ async fn run_approved_loop(
                     let _access = vault::admit_root(&project.root).await?;
                     project.require_view()?;
                     match tokio::task::block_in_place(|| execute_watch_shot(&api, &project, &box_id, &box_name, &call.arguments)) {
-                        Ok((did, shot_id, film_id, digests)) => {
+                        Ok((did, shot_id, film_id, digests, compared)) => {
                             let sk = name_key(&shot_id);
+                            if compared {
+                                state.compared_films.insert(film_id.clone());
+                            }
                             state.watched_films.insert((sk.clone(), film_id.clone()));
                             save_state(&project, state)?;
                             watch_images_for_msg = Some((sk, film_id, digests));
@@ -4312,6 +4347,17 @@ async fn run_approved_loop(
                                     .to_string(),
                                     "Watch film before accepting",
                                 )
+                            } else if state.compared_films.contains(&film_id) && args.differs.as_deref().is_none_or(|differs| differs.trim().is_empty()) {
+                                Did::failed(
+                                    json!({
+                                        "status": "differences_unsaid",
+                                        "shot_id": args.shot_id,
+                                        "film_id": film_id,
+                                        "message": "You saw this film beside pictures of what it has to match. Say in `differs` what differs between them, or `nothing`. If it isn't the same one, render the shot again instead.",
+                                    })
+                                    .to_string(),
+                                    "Say what differs before accepting",
+                                )
                             } else if let Err(why) = {
                                 let _access = vault::admit_root(&project.root).await?;
                                 project.require_view()?;
@@ -4368,7 +4414,10 @@ async fn run_approved_loop(
                                     state.accepted_shots.insert(sk.clone(), film_id.clone());
                                     state
                                         .diagnoses_by_film
-                                        .insert(film_id.clone(), args.reason.trim().to_owned());
+                                        .insert(film_id.clone(), match args.differs.as_deref().map(str::trim) {
+                                            Some(differs) if !differs.is_empty() && !differs.eq_ignore_ascii_case("nothing") => format!("{} What differs: {differs}", args.reason.trim()),
+                                            _ => args.reason.trim().to_owned(),
+                                        });
                                     save_state(&project, state)?;
                                 }
 
