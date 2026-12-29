@@ -57,7 +57,9 @@ pub enum Magi2Error {
     #[error("MAGI-2 sampler error: {0}")]
     Sampler(String),
     #[error("MAGI-2 I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(String),
+    #[error("MAGI-2 conversion error: {0}")]
+    Convert(String),
     #[error("MAGI-2 media error: {0}")]
     Media(#[from] strassen_media::MediaError),
     #[error("MAGI-2 runtime error: {0}")]
@@ -66,6 +68,12 @@ pub enum Magi2Error {
     Strassen(#[from] strassen::AuthorError),
     #[error("MAGI-2 model error: {0}")]
     Model(#[from] strassen_model::ModelError),
+}
+
+impl From<std::io::Error> for Magi2Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
 }
 
 /// Crate-wide result alias for `magi-2`.

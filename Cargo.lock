@@ -928,6 +928,7 @@ dependencies = [
  "gemma-lm",
  "ideogram-4-6",
  "ltx-2-5",
+ "magi-2",
  "minimax-h3",
  "platform",
  "prompt-enhancer",
@@ -2521,14 +2522,19 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 name = "magi-2"
 version = "0.30.0-dev"
 dependencies = [
+ "cozytensors",
+ "platform",
  "qwen-lm",
+ "rayon",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "strassen",
  "strassen-media",
  "strassen-model",
+ "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "thiserror 2.0.21",
 ]
 

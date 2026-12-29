@@ -16,6 +16,7 @@
 pub mod audio_vae;
 pub mod config;
 pub mod context;
+pub mod convert;
 pub mod dit;
 pub mod media;
 pub mod pipeline;
@@ -49,6 +50,16 @@ pub use config::{
 pub use context::{
     ForwardContext, Modality, build_step_time_features, inject_time_features_inplace,
     inject_time_features_ops, sinusoidal_embedding_1d,
+};
+pub use convert::{
+    ExpertSlabLayout, MAGI2_COMPONENT_NAME, MAGI2_MAX_CHUNK_BYTES, Magi2CheckpointStore,
+    Magi2ConvertOptions, Magi2ConvertReport as Magi2CheckpointConvertReport, Magi2LoadedTensor,
+    Magi2QuantTarget, Magi2QuantizationSummary, Magi2SourceFormat, Magi2TensorPartData,
+    SafetensorsFileReader, SafetensorsTensorInfo, ShardFetcher, ShardedSafetensorsReader,
+    SlabMatrixLayout, SlabPartSlice, choose_experts_per_slab, convert_magi2_checkpoint,
+    paired_slab_aligned_bytes, quantize_int4_convrot256, routed_slab_group_id, slab_down_key,
+    slab_gate_up_key, tile_nvfp4_cublas_128x4, transcode_nvfp4_high_to_low_nibbles,
+    untile_nvfp4_cublas_128x4,
 };
 pub use dit::{
     HyperConnectionWeights, MAGI2_NORM_EPS, Magi2KernelHooks, Magi2Refiner, Magi2Transformer,
