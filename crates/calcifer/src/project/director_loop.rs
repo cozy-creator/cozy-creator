@@ -27,10 +27,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use api::{
@@ -275,6 +274,8 @@ pub(super) struct DirectorLoopState {
     #[serde(default)]
     pub attempts_by_shot: BTreeMap<String, u32>,
     #[serde(default)]
+    pub hourly_usd_micros: Option<u64>,
+    #[serde(default)]
     pub estimated_per_render_usd_micros: Option<u64>,
     #[serde(default)]
     pub estimated_per_cutout_usd_micros: u64,
@@ -335,6 +336,7 @@ pub(super) struct DirectorLoopState {
 impl DirectorLoopState {
     fn quoted(&mut self, quote: ReadyMachineQuote, renders: u32) {
         self.default_max_usd_micros = sum_for(&quote, renders);
+        self.hourly_usd_micros = quote.hourly_usd_micros;
         self.estimated_per_render_usd_micros = quote.estimated_per_render_usd_micros;
         self.estimated_per_cutout_usd_micros = quote.estimated_per_cutout_usd_micros;
         self.estimated_per_vlm_usd_micros = quote.estimated_per_vlm_usd_micros;
@@ -443,6 +445,8 @@ pub(super) struct ReadyMachineQuote {
     pub target_machine: Option<String>,
     pub target_on: Vec<On>,
     pub is_local_machine: bool,
+    /// None: it's free, or nobody here knows its price.
+    pub hourly_usd_micros: Option<u64>,
     /// None: nothing here says how long a render takes, or what the machine costs.
     pub estimated_per_render_usd_micros: Option<u64>,
     pub estimated_per_cutout_usd_micros: u64,
@@ -499,7 +503,7 @@ pub(super) async fn quote_ready_machine_for_box(
 ) -> Result<ReadyMachineQuote, Error> {
     let mut quote = ready_machine(api, project, requested_on)?;
     if let Some(machine) = quote.target_machine.clone().filter(|_| !quote.is_local_machine)
-        && let Some(hourly) = hourly_of(api, &machine)
+        && let Some(hourly) = quote.hourly_usd_micros
         && !allowed_shots.is_empty()
     {
         let each = allowed_shots.iter().map(|shot| fit::shot_ms(api, project, box_name, shot, &machine));
@@ -511,8 +515,19 @@ pub(super) async fn quote_ready_machine_for_box(
     Ok(quote)
 }
 
+/// What each rental cost an hour when its Hub last said it. A Hub that's silent for a while makes nothing free.
+static PRICES: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
+
+pub(super) fn costs(machine: &str, usd_micros_per_hour: u64) {
+    PRICES.lock().expect("prices lock").insert(machine.to_owned(), usd_micros_per_hour);
+}
+
 fn hourly_of(api: &Api, machine: &str) -> Option<u64> {
-    api.machines.hourly(machine).and_then(|rate| u64::try_from(rate).ok()).filter(|rate| *rate > 0)
+    if let Some(rate) = api.machines.hourly(machine).and_then(|rate| u64::try_from(rate).ok()).filter(|rate| *rate > 0) {
+        costs(machine, rate);
+        return Some(rate);
+    }
+    PRICES.lock().expect("prices lock").get(machine).copied()
 }
 
 /// The ready GPU machine that the loop uses. It never orders one.
@@ -556,7 +571,8 @@ pub(super) fn ready_machine(api: &Arc<Api>, project: &Project, requested_on: &[O
                 continue;
             }
         }
-        ready_machines.push((name, is_local));
+        // Another computer of one's own costs nothing either.
+        ready_machines.push((name, row.kind != MachineKind::Rental));
     }
 
     let Some((chosen, is_local_machine)) = ready_machines.into_iter().next() else {
@@ -564,6 +580,7 @@ pub(super) fn ready_machine(api: &Arc<Api>, project: &Project, requested_on: &[O
             target_machine: None,
             target_on: Vec::new(),
             is_local_machine: false,
+            hourly_usd_micros: None,
             estimated_per_render_usd_micros: None,
             estimated_per_cutout_usd_micros: DEFAULT_CUTOUT_ESTIMATE_USD_MICROS,
             estimated_per_vlm_usd_micros: DEFAULT_VLM_TURN_ESTIMATE_USD_MICROS,
@@ -575,13 +592,15 @@ pub(super) fn ready_machine(api: &Arc<Api>, project: &Project, requested_on: &[O
             target_machine: Some(chosen.clone()),
             target_on: vec![On::Machine(chosen)],
             is_local_machine: true,
+            hourly_usd_micros: None,
             estimated_per_render_usd_micros: Some(0),
             estimated_per_cutout_usd_micros: 0,
             estimated_per_vlm_usd_micros: 0,
         });
     }
 
-    let (per_cutout, per_vlm) = match hourly_of(api, &chosen) {
+    let hourly = hourly_of(api, &chosen);
+    let (per_cutout, per_vlm) = match hourly {
         Some(hourly) => (
             secs_to_usd_micros(hourly, DEFAULT_CUTOUT_ESTIMATE_SECS),
             secs_to_usd_micros(hourly, estimate_vlm_turn_secs(api, project, &chosen)),
@@ -592,10 +611,23 @@ pub(super) fn ready_machine(api: &Arc<Api>, project: &Project, requested_on: &[O
         target_machine: Some(chosen.clone()),
         target_on: vec![On::Machine(chosen)],
         is_local_machine: false,
+        hourly_usd_micros: hourly,
         estimated_per_render_usd_micros: None,
         estimated_per_cutout_usd_micros: per_cutout,
         estimated_per_vlm_usd_micros: per_vlm,
     })
+}
+
+/// Refuses a rental whose price nobody here knows: no sum could be kept to there.
+fn known_price(quote: &ReadyMachineQuote) -> Result<(), Error> {
+    match (&quote.target_machine, quote.hourly_usd_micros) {
+        (Some(machine), None) if !quote.is_local_machine => Err(Error::new(
+            Kind::Unavailable,
+            "director_loop_price_unknown",
+            format!("What {machine} costs an hour isn't known here at the moment, so nothing could be kept to a sum. Try again once the Hub answers."),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// What `renders` of them cost by the estimate; none without one: the person says the sum.
@@ -631,16 +663,8 @@ pub(super) fn meter_run_usd_micros(
     };
     let settled_ms = row.settled_at_ms.unwrap_or_else(now_ms);
     let dur_ms = (settled_ms - started_ms).max(0) as u64;
-    let hourly = api
-        .machines
-        .hourly(machine)
-        .and_then(|r| u64::try_from(r).ok())
-        .filter(|&r| r > 0)
-        .or_else(|| {
-            row.agreed
-                .and_then(|a| u64::try_from(a.usd_micros_per_hour).ok())
-                .filter(|&r| r > 0)
-        });
+    let agreed = row.agreed.and_then(|a| u64::try_from(a.usd_micros_per_hour).ok()).filter(|&r| r > 0);
+    let hourly = agreed.or_else(|| hourly_of(api, machine));
     match hourly {
         Some(rate) if dur_ms > 0 => {
             ((u128::from(rate) * u128::from(dur_ms)) / 3_600_000).max(1) as u64
@@ -676,6 +700,9 @@ pub(super) fn load_and_reconcile(
         .contains_key(box_id);
     if active {
         return Ok(Some(state));
+    }
+    if let (Some(machine), Some(hourly), true) = (&state.target_machine, state.hourly_usd_micros, state.status != DirectorLoopStatus::Proposed) {
+        PRICES.lock().expect("prices lock").entry(machine.clone()).or_insert(hourly);
     }
     let was = state.clone();
     // An answer that nobody waits for any more is of no use; a shot is, and goes on.
@@ -1167,6 +1194,7 @@ pub(super) async fn execute_propose_loop(
         renders_used: 0,
         max_retries_per_shot: max_retries,
         attempts_by_shot: BTreeMap::new(),
+        hourly_usd_micros: quote.hourly_usd_micros,
         estimated_per_render_usd_micros: quote.estimated_per_render_usd_micros,
         estimated_per_cutout_usd_micros: quote.estimated_per_cutout_usd_micros,
         estimated_per_vlm_usd_micros: quote.estimated_per_vlm_usd_micros,
@@ -2630,6 +2658,7 @@ pub(super) async fn prepare_start(
         crate::events::project_changed(&project.folder.dir);
         return Ok((view, None));
     }
+    known_price(&quote)?;
 
     if let Some(mr) = req.max_renders {
         state.max_renders = mr.clamp(1, MAX_LOOP_RENDERS);
@@ -2798,6 +2827,7 @@ pub(super) async fn prepare_resume(
         crate::events::project_changed(&project.folder.dir);
         return Ok((view, None));
     }
+    known_price(&quote)?;
 
     let (guard, cancel_rx, pause_rx, active_run) =
         LoopActiveGuard::acquire(project, &box_id, &state.proposal_id)?;

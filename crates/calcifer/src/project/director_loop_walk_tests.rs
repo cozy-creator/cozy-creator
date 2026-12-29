@@ -17,7 +17,7 @@ use super::{
     timeline_kept_tests::{Film, served},
     vault::locking_tests::silent_machine,
 };
-use crate::{compute_machine::BoxFuture, store::RunJournal as _};
+use crate::compute_machine::BoxFuture;
 
 const S1: &str = "s1";
 
@@ -64,6 +64,7 @@ fn after(first: (Method, &str, Value), answer: (Option<(Method, String, Value)>,
 const GOOD: &str = "The ferry leaves as it should.";
 
 async fn proposes(film: &Film, shots: &[&str]) {
+    director_loop::costs("rental", 3_600_000);
     director_loop::toggle_loop(&film.api, &film.project, "Movie", true).await.unwrap();
     let (id, name, _) = director_chat::resolve_video_box(&film.project, "Movie").unwrap();
     let asked = json!({"shot_ids": shots, "max_renders": 6, "max_retries_per_shot": 1, "rationale": "A test."});
@@ -141,9 +142,6 @@ fn a_restart_loses_neither_the_shot_nor_what_it_cost() {
 
         let qwen4 = Qwen4::says(&film, [calls("watch_shot", json!({"shot_id": S1})), calls("accept_shot", json!({"shot_id": S1, "reason": GOOD}))]);
         let end = director_loop::spawn_resume_with(&film.api, &film.project, "Movie", DirectorLoopResume::default(), move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
-        // 100 s at $3.60 an hour.
-        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
-        store.journal_write(|tx| Ok(tx.execute("UPDATE runs SET agreed = ?1", [json!({"usd_micros_per_hour": 3_600_000}).to_string()])?)).unwrap();
         film.makes(1).await;
         let done = ends(&film, end).await;
         assert_eq!((done.status, film.runs().await, film.films(S1).len(), done.renders_used), (DirectorLoopStatus::Completed, 1, 1, 1), "{}", done.status_message);
@@ -191,6 +189,21 @@ fn a_loop_in_the_plan_is_refused_before_anybody_is_cut_out() {
         let done = ends(&film, end).await;
         assert!(qwen4.was_told("would wait for each other"), "{}", qwen4.told.lock().unwrap());
         assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Paused, 2), "somebody was looked for, and paid: {}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A rental whose price nobody here knows isn't started on: no sum could be kept to.
+#[test]
+fn a_rental_without_a_known_price_isnt_started_on() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let _other = silent_machine(&film.api, "unpriced", root.path().join("unpriced.key")).await;
+        proposes(&film, &[S1]).await;
+        let asked = DirectorLoopStart { max_usd_micros: Some(5_000_000), on: vec![api::calcifer::On::Machine("unpriced".into())], ..Default::default() };
+        let refused = director_loop::prepare_start(&film.api, &film.project, "Movie", asked).await.err().unwrap();
+        assert_eq!((refused.code.as_str(), view(&film).await.status), ("director_loop_price_unknown", DirectorLoopStatus::Proposed));
         film.api.down().await.unwrap();
     });
 }

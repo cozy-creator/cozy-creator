@@ -131,7 +131,7 @@ describe("directorLoop view-model helpers", () => {
     assert.equal(canStartLoop(local, "0.00"), true)
     assert.equal(
       describeBudgetProgress({ ...local, status: "running", renders_used: 1 }),
-      "1/4 renders · No cost on this computer",
+      "1/4 renders · No cost",
     )
   })
 

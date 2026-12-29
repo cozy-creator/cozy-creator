@@ -44,7 +44,9 @@ export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary
   const retryWord = loop.max_retries_per_shot === 1 ? "retry" : "retries"
   const maxRendersText = `At most ${loop.max_renders} render${loop.max_renders === 1 ? "" : "s"} (up to ${loop.max_retries_per_shot} ${retryWord}/shot)`
   const estimatedCostText = loop.is_local_machine
-    ? "No cost on this computer ($0 local GPU)"
+    ? loop.target_machine && loop.target_machine !== "local"
+      ? `No cost on ${loop.target_machine}, a computer of your own`
+      : "No cost on this computer ($0 local GPU)"
     : !loop.target_machine
       ? "Not known: no GPU machine is ready, and this never rents one"
       : loop.estimated_per_render_usd_micros == null
@@ -94,7 +96,7 @@ export function candidateFilmMedia(
 export function describeBudgetProgress(loop: DirectorLoopView): string {
   const renders = `${loop.renders_used}/${loop.max_renders} renders`
   if (loop.is_local_machine) {
-    return `${renders} · No cost on this computer`
+    return `${renders} · No cost`
   }
   const spent = formatUsdMicros(loop.spent_usd_micros)
   const cap = formatUsdMicros(loop.max_usd_micros)
