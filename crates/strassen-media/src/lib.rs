@@ -32,6 +32,7 @@ pub mod edit_preserve;
 pub mod fit;
 pub mod image;
 pub mod image_ops;
+pub mod kept_size;
 pub mod mask;
 pub mod mux;
 pub mod painted;

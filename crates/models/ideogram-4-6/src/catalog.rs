@@ -17,14 +17,17 @@ const IDEOGRAM_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"la
 pub struct GenerateInput {
     #[cozy(staged_media(image), default, type_json = IDEOGRAM_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
+    #[cozy(inferable)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(gt = 0.0, inferable, extra_json = "{\"max\":16}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, inferable, extra_json = crate::shared::keep_size_json!(16, 16384))]
+    pub keep_size: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -32,13 +35,15 @@ pub struct GenerateInput {
 pub struct ImageInput {
     #[cozy(staged_media(image), default, type_json = IDEOGRAM_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":6,\"min\":0.16666666666666666}}")]
+    #[cozy(inferable, extra_json = "{\"ratios\":{\"max\":6,\"min\":0.16666666666666666}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(choices(1, 2, 4, 8, 16), default = 4)]
+    #[cozy(choices(1, 2, 4, 8, 16), default = 4, inferable)]
     pub megapixels: i64,
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, inferable, extra_json = crate::shared::keep_size_json!(16, 16384))]
+    pub keep_size: bool,
 }
 
 pub(super) const IDEOGRAM_COMPONENT_USE: &[(&str, &[&str])] = &[

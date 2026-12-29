@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { useRewrite } from "./EnhancedPromptDrawer"
 import { atDefault, fieldsOf } from "./controls"
 import {
   type ContinuousMegapixelsSpec,
@@ -207,11 +208,15 @@ function ContinuousMegapixelsBar({ name, toolId, spec }: { name: string; toolId:
 export function MegapixelsBarControl({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
+  const { enhancerMode, entry } = useRewrite(name, view)
   if (!view.asset?.tool) return null
   const fields = fieldsOf(view.asset, tools)
   const field = megapixelsFieldOf(fields)
   if (!field || !shouldPromoteMegapixels(view, field)) return null
-  const spec = resolveMegapixelsBarSpec(field, store.valueOf(name, field.field))
+  const chosen = entry?.inferred_params
+  const megapixels = typeof chosen?.megapixels === "number" ? chosen.megapixels : undefined
+  const words = field.inferable ? { read: entry || enhancerMode === "off" ? { megapixels, original: chosen?.keep_size === true } : undefined } : undefined
+  const spec = resolveMegapixelsBarSpec(field, store.valueOf(name, field.field), words)
   if (!spec) return null
   return (
     <WhenOff why={whenOff(field, fields, (peer) => store.valueOf(name, peer))}>

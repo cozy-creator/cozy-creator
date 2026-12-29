@@ -137,7 +137,7 @@ pub(crate) fn missing(store: &Store, read: &crate::journal::FunctionRead) -> u64
         return 0;
     }
     match chunks_of(store, &read.checkpoint, &read.components, None) {
-        Some(chunks) => chunks.iter().filter(|o| !store.holds(o)).map(|o| o.length).sum(),
+        Some(chunks) => chunks.iter().filter(|o| !store.placed(o)).map(|o| o.length).sum(),
         None => read.bytes,
     }
 }
@@ -145,8 +145,15 @@ pub(crate) fn missing(store: &Store, read: &crate::journal::FunctionRead) -> u64
 /// `read` as Status says it (cl-967): of what it names, the bytes not here now (`missing`), of them those the machine's NFS drive
 /// holds (cl-1282), and each component's (cl-1104: a quote of one slot counts only those it reads), none for a header never read here.
 pub(crate) fn said(store: &Store, read: &crate::journal::FunctionRead, drive: Option<&Arc<Machine>>) -> crate::api::v1::Read {
-    let whole = whole(store, &read.checkpoint, &read.components);
-    let absent = |chunks: &[ObjectRef]| -> Vec<ObjectRef> { chunks.iter().filter(|o| !whole && !store.holds(o)).cloned().collect() };
+    // What's linked from a shared folder is as that folder was last seen (`Machine::lent`).
+    let shared = drive.filter(|drive| drive.shared().is_some());
+    let whole = shared.is_none() && whole(store, &read.checkpoint, &read.components);
+    let absent = |chunks: &[ObjectRef]| -> Vec<ObjectRef> {
+        match shared {
+            Some(drive) => drive.lent(chunks.iter().filter(|o| !store.owns(o)).cloned().collect()).coming,
+            None => chunks.iter().filter(|o| !whole && !store.holds(o)).cloned().collect(),
+        }
+    };
     let near = |absent: &[ObjectRef]| drive.filter(|_| !absent.is_empty()).map_or(0, |drive| drive.near(absent));
     let bytes = |objects: &[ObjectRef]| objects.iter().map(|o| o.length).sum::<u64>();
     let (missing, on_drive) = match chunks_of(store, &read.checkpoint, &read.components, drive) {
@@ -169,7 +176,7 @@ pub(crate) fn said(store: &Store, read: &crate::journal::FunctionRead, drive: Op
 
 /// Whether every chunk of `components` of `header` is here (`downloaded`). Once true it is
 /// remembered (Status asks every second) until the store next evicts, in any process. Judged from the store's files: Status and
-/// the dispatcher ask it, and a reader opens no checkpoint (cl-1202).
+/// the dispatcher ask it, and a reader opens no checkpoint (cl-1202), nor looks where a link leads (`Store::placed`).
 pub(crate) fn whole(store: &Store, header: &str, components: &[String]) -> bool {
     static WHOLE: Mutex<BTreeMap<String, Option<std::time::SystemTime>>> = Mutex::new(BTreeMap::new());
     let table_sha = storage::structure(store, header)
@@ -183,7 +190,7 @@ pub(crate) fn whole(store: &Store, header: &str, components: &[String]) -> bool 
     if WHOLE.lock().unwrap().get(&key).is_some_and(|known| *known == evicted) {
         return true;
     }
-    let whole = storage::present(store, header) && chunks_of(store, header, components, None).is_some_and(|chunks| chunks.iter().all(|o| store.holds(o)));
+    let whole = storage::present(store, header) && chunks_of(store, header, components, None).is_some_and(|chunks| chunks.iter().all(|o| store.placed(o)));
     match whole {
         true => WHOLE.lock().unwrap().insert(key, evicted),
         false => WHOLE.lock().unwrap().remove(&key),
@@ -301,6 +308,8 @@ pub(crate) struct Lined {
     pub account: Account,
     pub held_back: Vec<String>,
     unsourced: Option<String>,
+    /// Of what's absent, by digest, what the shared folder has: linked, it takes no room (`Machine::to_come`).
+    lent: HashSet<String>,
 }
 
 /// Every fetch with extras on the way now (`Fetch::guess`), for a need that has to make room to drop them all.
@@ -518,12 +527,12 @@ impl Fetch {
     }
 
     /// What of `lined`'s needs isn't here and no download under way brings: the store took each one's whole length as it began
-    /// (`Store::partial`).
+    /// (`Store::partial`), and what's linked takes none.
     pub(crate) fn coming(&self, lined: &Lined) -> crate::reclaim::Coming {
         let begun = |state: Option<&tensorfs::fetch::Phase>| state.is_some_and(|phase| !matches!(phase, tensorfs::fetch::Phase::Queued | tensorfs::fetch::Phase::Starting));
         let absent = lined.wants.iter().flat_map(|(_, part)| {
             let states = self.machine.fetching(&part.remote, &part.absent);
-            part.absent.iter().zip(states).filter(|(_, state)| !begun(state.as_ref().map(|state| &state.phase))).map(|(object, _)| object).collect::<Vec<_>>()
+            part.absent.iter().zip(states).filter(|(object, state)| !lined.lent.contains(&object.sha256) && !begun(state.as_ref().map(|state| &state.phase))).map(|(object, _)| object).collect::<Vec<_>>()
         });
         crate::reclaim::Coming::of(self.machine.store(), absent)
     }
@@ -633,7 +642,7 @@ impl Fetch {
         state.failure = Some(match full && self.store().models_leave() > 0 {
             true => {
                 let mut seen = HashSet::new();
-                let absent = state.wants.iter().flat_map(|want| &want.objects).filter(|object| !self.store().holds(object) && seen.insert(&object.sha256));
+                let absent = state.wants.iter().flat_map(|want| &want.objects).filter(|object| !self.store().placed(object) && seen.insert(&object.sha256));
                 state.short = absent.map(|object| object.length).sum();
                 format!("machine_disk_full: {}", crate::reclaim::no_room(self.store(), state.short))
             }
@@ -672,7 +681,7 @@ impl Fetch {
     fn awaited(&self) -> Awaited {
         let wants: Vec<(String, Vec<ObjectRef>)> = self.required.lock().unwrap().wants.iter()
             .filter(|w| !w.settled).map(|w| (w.label.clone(), w.objects.clone())).collect();
-        wants.into_iter().map(|(label, objects)| (label, objects.iter().all(|o| self.store().holds(o)))).collect()
+        wants.into_iter().map(|(label, objects)| (label, objects.iter().all(|o| self.store().placed(o)))).collect()
     }
 
     /// What its run waits on while a required component's want is unanswered, for people: per
@@ -686,7 +695,7 @@ impl Fetch {
             return None;
         }
         let each: Vec<String> = wants.into_iter().map(|(label, remote, objects)| {
-            let absent: Vec<ObjectRef> = objects.iter().filter(|o| !self.store().holds(o)).cloned().collect();
+            let absent: Vec<ObjectRef> = objects.iter().filter(|o| !self.store().placed(o)).cloned().collect();
             if absent.is_empty() {
                 return format!("{label} is downloaded and being set up ({} pieces on disk)", objects.len());
             }
@@ -729,6 +738,14 @@ impl Fetch {
         if !kept.is_empty() {
             return Ok(());
         }
+        // A link is looked at where its file is: not in a folder that doesn't answer. All are asked for before the first is wanted, else what
+        // comes after it would never be.
+        if self.machine.shared().is_some() {
+            for (header, components) in selected {
+                let checkpoint = checkpoint(self.store(), header)?;
+                self.machine.answers(&storage::chunks_for_checkpoint(self.store(), &checkpoint, components).objects).map_err(failed)?;
+            }
+        }
         for (header, components) in selected {
             let checkpoint = checkpoint(self.store(), header)?;
             let resolved = storage::chunks_for_checkpoint(self.store(), &checkpoint, components);
@@ -761,11 +778,20 @@ impl Fetch {
         let (mut lined, mut seen, mut counted, mut taken, mut rank) = (Lined::default(), HashSet::new(), HashSet::new(), 0u64, 0u32);
         // An extra's checkpoints stay held only while it does (`guess`): they may go when a need makes room.
         let sets = std::iter::once((None, &needs.needed)).chain(needs.extras.iter().map(|(name, set)| (Some(name.as_str()), set)));
-        for (guessed, set) in sets {
+        'sets: for (guessed, set) in sets {
             let (mut parts, mut held) = (vec![], vec![]);
             for (header, components) in set {
                 let checkpoint = checkpoint(self.store(), header)?;
                 let whole_resolved = storage::chunks_for_checkpoint(self.store(), &checkpoint, components);
+                // A link is looked at where its file is: not in a folder that doesn't answer.
+                match (self.machine.answers(&whole_resolved.objects), guessed) {
+                    (Ok(()), _) => {}
+                    (Err(why), None) => return Err(failed(why)),
+                    (Err(why), Some(name)) => {
+                        lined.held_back.push(format!("{name} isn't fetched ahead of time: {}", why.detail));
+                        continue 'sets;
+                    }
+                }
                 let grant_components: &[String] = if whole_resolved.uses_side_file_tables {
                     &[]
                 } else {
@@ -801,10 +827,21 @@ impl Fetch {
             }
             parts.sort_by_key(|part| part.bytes);
             let (mut new, mut all) = (HashSet::new(), HashSet::new());
-            let absent: u64 = (parts.iter().flat_map(|part| &part.absent))
+            let absent: Vec<ObjectRef> = (parts.iter().flat_map(|part| &part.absent))
                 .filter(|o| !counted.contains(&o.sha256) && new.insert(o.sha256.clone()))
-                .map(|o| o.length)
-                .sum();
+                .cloned()
+                .collect();
+            let digests: Vec<String> = absent.iter().map(|o| o.sha256.clone()).collect();
+            let absent = match (self.machine.to_come(absent), guessed) {
+                (Ok(absent), _) => absent,
+                (Err(why), None) => return Err(failed(why)),
+                (Err(why), Some(name)) => {
+                    lined.held_back.push(format!("{name} isn't fetched ahead of time: {}", why.detail));
+                    continue;
+                }
+            };
+            lined.lent.extend(digests.into_iter().filter(|digest| !absent.iter().any(|o| o.sha256 == *digest)));
+            let absent: u64 = absent.iter().map(|o| o.length).sum();
             // On a person's own computer nothing downloads that may not be read (cl-1762).
             if guessed.is_some() && absent > 0 && self.store().models_leave() > 0 {
                 continue;
@@ -884,7 +921,7 @@ impl Fetch {
         };
         let mut promoted = false;
         for (remote, objects, order) in candidates {
-            let absent: Vec<ObjectRef> = objects.into_iter().filter(|o| !self.store().holds(o)).collect();
+            let absent: Vec<ObjectRef> = objects.into_iter().filter(|o| !self.store().placed(o)).collect();
             if !absent.is_empty() {
                 self.machine.promote(&remote, &absent, order);
                 promoted = true;
@@ -1048,7 +1085,7 @@ impl Fetch {
             absent.retain(|object| {
                 let state = states.next().flatten();
                 let reached = state.map_or(0, |state| state.reached);
-                let held = self.store().holds(object);
+                let held = self.store().placed(object);
                 if held {
                     return false;
                 }
@@ -1333,6 +1370,39 @@ mod tests {
         drop(state);
         let Ready::Failed(why, 3_000_000_000) = fetch.ready() else { panic!("{:?}", fetch.ready()) };
         assert!(why.starts_with("machine_disk_full: This needs 3 GB of models, and this computer has no more room."), "{why}");
+    }
+
+    /// `Fetch::missed` checks `placed` (local store records only), never dereferencing a link into `base_store`.
+    #[cfg(unix)]
+    #[test]
+    fn missed_counts_linked_blobs_by_local_place_without_touching_base_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::shared(tmp.path().join("store")).unwrap());
+        store.share_disk(1 << 60, Duration::MAX, |_| true);
+        let linked = ObjectRef { length: 2_000_000_000, ..ObjectRef::of(b"linked-in-gone-base") };
+        let missing = ObjectRef { length: 1_000_000_000, ..ObjectRef::of(b"still-missing") };
+        // Dangling symlink simulating an unreachable/gone shared folder: `holds()` would follow it
+        // and say absent, whereas `placed()` inspects only local store metadata.
+        let link_path = store.path(&linked).unwrap();
+        std::fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent-base/blob"), &link_path).unwrap();
+        assert!(store.placed(&linked) && !store.holds(&linked));
+
+        let machine = Machine::new(store, None).unwrap();
+        let fetch = Fetch::new(machine, None, 101);
+        let mut state = fetch.required.lock().unwrap();
+        state.pending = 1;
+        state.wants = vec![RequiredWant {
+            label: "transformer".into(),
+            remote: Remote { origin: Arc::new(DummyOrigin), trust: None },
+            objects: vec![linked, missing],
+            rank: 0,
+            settled: false,
+        }];
+        fetch.missed(&mut state, 0, &Refusal { code: Code::CAPACITY_EXHAUSTED, detail: "admit".into() });
+        drop(state);
+        let Ready::Failed(why, 1_000_000_000) = fetch.ready() else { panic!("{:?}", fetch.ready()) };
+        assert!(why.starts_with("machine_disk_full: This needs 1 GB of models"), "{why}");
     }
 
     #[test]

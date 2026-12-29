@@ -33,6 +33,16 @@ pub const LLM_WRITE_MESSAGES_TYPE_JSON: &str = "{\"list\":{\"fields\":[{\"name\"
 /// Canonical `extra_json` ratio clamp `[1/4, 4]` for `aspect_ratio` fields.
 pub const RATIO_4_EXTRA_JSON: &str = "{\"ratios\":{\"max\":4,\"min\":0.25}}";
 
+/// `extra_json` of a model's `keep_size`: an edited picture's size, to the pixel. `keeps` is the largest it does that for, in binary
+/// megapixels and pixels a side, and `ratio` the longest shape. The box promises the size by that, and a test of each model holds it to
+/// what the model's plan does.
+macro_rules! keep_size_json {
+    ($megapixels:literal, $side:literal $(, $ratio:literal)?) => {
+        concat!("{\"label\":\"Keep the size\",\"description\":\"The result of an edit is as large as the edited picture, to the pixel. `aspect_ratio` and `edit_frame` win over it. `megapixels` then says how large the model makes it before it is brought to that size. A picture that is larger than the model can make, or longer, comes as if this were off\",\"keeps\":{\"megapixels\":", $megapixels, ",\"side\":", $side $(, ",\"ratio\":", $ratio)?, "}}")
+    };
+}
+pub(crate) use keep_size_json;
+
 /// Canonical `extra_json` ratio clamp `[1/16, 16]` for `aspect_ratio` fields.
 pub const RATIO_16_EXTRA_JSON: &str = "{\"ratios\":{\"max\":16,\"min\":0.0625}}";
 

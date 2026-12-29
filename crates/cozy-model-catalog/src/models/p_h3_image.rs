@@ -12,13 +12,15 @@ use crate::shared::{
 pub struct GenerateInput {
     #[cozy(staged_media(image), max_items = 8, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<Picture {n}>\"}],\"max\":8,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
+    #[cozy(inferable, extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(range(1.0..=16.0), extra_json = "{\"step\":1,\"unit\":\"MP\"}", type_json = OPT_FLOAT_TYPE_JSON)]
+    #[cozy(range(1.0..=16.0), inferable, extra_json = "{\"step\":1,\"unit\":\"MP\"}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, inferable, extra_json = crate::shared::keep_size_json!(16, 8192, 4))]
+    pub keep_size: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]

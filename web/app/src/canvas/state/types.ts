@@ -239,6 +239,8 @@ export interface NodeUiState {
   readonly shape?: string
   readonly auto?: number
   readonly autoFrom?: string
+  /** The prompt's words may still ask for another shape than `auto`: nobody has read them yet. */
+  readonly autoUnread?: boolean
   readonly warned?: boolean
   readonly hot?: boolean
   readonly refused?: string

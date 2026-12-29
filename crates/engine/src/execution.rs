@@ -1742,7 +1742,7 @@ impl Engine {
             Some(scope) => crate::private_io::store(scope)?,
             None => self.run_store().clone(),
         };
-        std::fs::hard_link(store.path(object).map_err(crate::storage::io_error)?, dest)?;
+        std::fs::hard_link(store.own(object).map_err(crate::storage::io_error)?, dest)?;
         if !store.flushes() {
             platform::durable::ordered(&std::fs::File::open(dest)?)?;
         }

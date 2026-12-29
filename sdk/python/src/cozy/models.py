@@ -380,7 +380,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "ltx-2.5",
         "function": "generate",
         "title": "LTX 2.5",
-        "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
+        "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -556,7 +556,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "prompt-enhancer",
         "function": "enhance",
         "title": "Prompt Enhancer",
-        "summary": "Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.",
+        "summary": "Plan a generative model invocation ({ references, params, prompt }) using Qwen-4 with JSON Schema constrained decoding and the target model's PROMPT_GUIDE.md, or the target model's declared official upsampler, capping attached reference images at 1024 px.",
         "runtime": "strassen",
         "output": "multi",
         "internal": False,
@@ -889,6 +889,7 @@ class Flux3KleinGenerateRequest(TypedDict, total=False):
     guidance: float | None
     negative_prompt: str | None
     edit_frame: None | Flux3KleinGenerateEditFrame
+    keep_size: bool
 
 
 class Flux3KleinGenerateTurboRegionsItem(TypedDict, total=False):
@@ -916,6 +917,7 @@ class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateTurboRegionsItem]
     edit_frame: None | Flux3KleinGenerateTurboEditFrame
+    keep_size: bool
 
 
 class Flux3KleinImageRegionsItem(TypedDict, total=False):
@@ -943,6 +945,7 @@ class Flux3KleinImageRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     regions: None | Sequence[Flux3KleinImageRegionsItem]
     edit_frame: None | Flux3KleinImageEditFrame
+    keep_size: bool
 
 
 class Flux3KleinQuantizeRequest(TypedDict, total=False):
@@ -980,6 +983,7 @@ class Ideogram46GenerateRequest(TypedDict, total=False):
     seed: int | None
     steps: int | None
     edit_frame: None | Ideogram46GenerateEditFrame
+    keep_size: bool
 
 
 class Ideogram46ImageEditFrame(TypedDict, total=False):
@@ -998,6 +1002,7 @@ class Ideogram46ImageRequest(TypedDict, total=False):
     megapixels: Literal[1, 2, 4, 8, 16]
     seed: int | None
     edit_frame: None | Ideogram46ImageEditFrame
+    keep_size: bool
 
 
 class Ideogram46QuantizeRequest(TypedDict, total=False):
@@ -1010,13 +1015,14 @@ class Ideogram46QuantizeRequest(TypedDict, total=False):
 
 
 class Ltx25GenerateRequest(TypedDict, total=False):
-    """Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds."""
+    """Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds."""
 
     prompt: PromptInput
     duration_s: float
     aspect_ratio: str | None
     resolution: Literal["540p", "720p", "1080p"]
     seed: int | None
+    guide: MediaInput | None
 
 
 class MinimaxH3EditRequest(TypedDict, total=False):
@@ -1210,6 +1216,7 @@ class MinimaxH3ImageGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     edit_frame: None | MinimaxH3ImageGenerateEditFrame
+    keep_size: bool
 
 
 class MinimaxH3ImageQuantizeRequest(TypedDict, total=False):
@@ -1246,6 +1253,7 @@ class PH3ImageGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     edit_frame: None | PH3ImageGenerateEditFrame
+    keep_size: bool
 
 
 class PH3ImageQuantizeRequest(TypedDict, total=False):
@@ -1289,11 +1297,30 @@ class PromptEnhancerEnhanceMediaItem(TypedDict, total=False):
     description: str | None
 
 
+class PromptEnhancerEnhanceAvailableAssetsItem(TypedDict, total=False):
+    id: str
+    group: str | None
+    kind: str
+    role: str
+    asset: str
+    description: str | None
+    mentioned: bool
+    locked_edit: bool
+    locked_include: bool
+    slot_only: bool
+    asset_type: str | None
+    metadata: Mapping[str, JsonValue]
+
+
 class PromptEnhancerEnhanceRequest(TypedDict, total=False):
-    """Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation."""
+    """Request payload for `prompt-enhancer/enhance`: Plan a generative model invocation ({ references, params, prompt }) using Qwen-4 with JSON Schema constrained decoding and the target model's PROMPT_GUIDE.md, or the target model's declared official upsampler, capping attached reference images at 1024 px."""
 
     prompt: str
     media: Sequence[PromptEnhancerEnhanceMediaItem]
+    available_assets: Sequence[PromptEnhancerEnhanceAvailableAssetsItem]
+    prompt_form: str | None
+    locked_params: Mapping[str, JsonValue] | None
+    ref_limits: Mapping[str, JsonValue] | None
     images: Sequence[MediaInput]
     guide: str | None
     mode: Literal["qwen4", "official"]
@@ -1326,6 +1353,7 @@ class QwenImage2GenerateRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateEditFrame
+    keep_size: bool
 
 
 class QwenImage2GenerateTurboEditFrame(TypedDict, total=False):
@@ -1344,6 +1372,7 @@ class QwenImage2GenerateTurboRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateTurboEditFrame
+    keep_size: bool
 
 
 class QwenImage2ImageEditFrame(TypedDict, total=False):
@@ -1363,6 +1392,7 @@ class QwenImage2ImageRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2ImageEditFrame
+    keep_size: bool
 
 
 class QwenImage2QuantizeRequest(TypedDict, total=False):
@@ -3776,6 +3806,7 @@ __all__: list[str] = [
     "P_H3_IMAGE_UPSCALE",
     "PromptEnhancerDivideRequest",
     "PromptEnhancerDivideSegmentsItem",
+    "PromptEnhancerEnhanceAvailableAssetsItem",
     "PromptEnhancerEnhanceMediaItem",
     "PromptEnhancerEnhanceRequest",
     "PromptEnhancerModels",

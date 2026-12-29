@@ -265,3 +265,12 @@ pub(in crate::durable) fn symlink(target: &Path, link: &Path) -> Result<()> {
     std::os::unix::fs::symlink(target, link)?;
     Ok(())
 }
+
+pub(in crate::durable) fn symlink_dated(target: &Path, link: &Path, modified: SystemTime) -> Result<()> {
+    let since = modified.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+    symlink(target, link)?;
+    let at = rustix::time::Timespec { tv_sec: since.as_secs() as _, tv_nsec: since.subsec_nanos() as _ };
+    let times = rustix::fs::Timestamps { last_access: at, last_modification: at };
+    rustix::fs::utimensat(rustix::fs::CWD, link, &times, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    Ok(())
+}

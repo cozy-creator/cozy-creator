@@ -1994,7 +1994,7 @@ pub(super) mod lease_tests {
         (runs, pool)
     }
 
-    fn empty_completed() -> crate::journal::Outcome {
+    pub(in crate::runs) fn empty_completed() -> crate::journal::Outcome {
         crate::journal::Outcome::Completed(crate::journal::ResultRecord {
             value: json!({}),
             artifacts: vec![],

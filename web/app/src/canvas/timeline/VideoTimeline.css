@@ -1484,6 +1484,77 @@
   object-fit: cover;
 }
 
+.ref-chip.active {
+  border-color: var(--select);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--select) 35%, transparent);
+}
+
+.ref-chip-cutout-thumb {
+  width: 24px;
+  height: 18px;
+  border-left: 2px solid var(--chip-shot-color, var(--ember));
+}
+
+.ref-frame-preview {
+  width: 72px;
+  height: 48px;
+  border-radius: 5px;
+  object-fit: contain;
+  background: var(--stage);
+  border: 1px solid var(--line);
+  flex: none;
+}
+
+.ref-frame-sub {
+  font-size: 11.5px;
+  color: var(--mute);
+}
+
+.ref-frame-jump {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--select);
+  font: 600 11.5px var(--sans);
+  cursor: pointer;
+}
+
+.ref-frame-jump:hover {
+  text-decoration: underline;
+}
+
+.ref-time-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ref-time-slider {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: var(--ember);
+}
+
+.ref-time-input {
+  width: 54px;
+  flex: none;
+}
+
+.ref-time-unit {
+  font: 600 11px var(--sans);
+  color: var(--mute);
+  flex: none;
+}
+
+.ref-time-apply {
+  min-height: 24px !important;
+  padding: 2px 8px !important;
+  font-size: 11.5px !important;
+  flex: none;
+}
+
 .ref-chip-badge {
   padding: 1px 5px;
   border-radius: 999px;
@@ -1791,6 +1862,21 @@
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.director-loop-switch.on {
+  border-color: var(--mak);
+  background: color-mix(in srgb, var(--mak) 18%, var(--card));
+  color: var(--ink);
+}
+
+.director-loop-slot {
+  flex: 0 0 auto;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--well);
+  max-height: 55%;
+  overflow-y: auto;
 }
 
 .director-autonomous-banner {
@@ -2323,7 +2409,7 @@
 .causal-status-pill {
   margin-left: auto;
   flex: none;
-  max-width: 112px;
+  max-width: 142px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

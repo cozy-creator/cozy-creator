@@ -940,8 +940,13 @@ fn rewritten_takes_go_together() {
         let (first, _) = tokio::join!(send(first, "first"), send(second, "second"));
         let (third, ..) = tokio::join!(send(third, "third"), send(fourth, "fourth"), async { drop(stopped) });
         let store = api.projects.store(&api, &project.id).await.unwrap();
-        let with = |run: Run| store.batched(run.id.as_str()).unwrap().into_iter().map(|run| run.number).collect::<Vec<_>>();
-        assert_eq!((with(first), with(third)), (vec![1, 2], vec![3, 4]));
+        let with = |run: &Run| store.batched(run.id.as_str()).unwrap().into_iter().map(|run| run.number).collect::<Vec<_>>();
+        assert_eq!((with(&first), with(&third)), (vec![1, 2], vec![3, 4]));
+        // One that was sent already is asked after by itself, and one whose record can't be read says so itself.
+        for (number, change) in [(2, "state = 'sent'"), (4, "job = x'00'")] {
+            store.journal_write(|tx| Ok(drop(tx.execute(&format!("UPDATE runs SET {change} WHERE number = {number}"), [])?))).unwrap();
+        }
+        assert_eq!((with(&first), with(&third)), (vec![1], vec![3]));
         api.down().await.unwrap();
     });
 }

@@ -184,6 +184,8 @@ describe("cl-1844: inferred_params chip formatting and EnhancedPromptDrawer pres
       formatInferredParamChips({ aspect_ratio: "9:16", carried_frames: 39 }).map((c) => c.label),
       ["9:16", "39 carried frames"],
     )
+    assert.deepEqual(formatInferredParamChips({ aspect_ratio: "16:9", megapixels: 7.91015625 }).map((c) => c.label), ["16:9", "8 MP"])
+    assert.deepEqual(formatInferredParamChips({ megapixels: 1.977539, keep_size: true }).map((c) => c.label), ["Same size as the original"])
 
     assert.deepEqual(formatInferredParamChips(null), [])
     assert.deepEqual(formatInferredParamChips([]), [])

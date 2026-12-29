@@ -650,6 +650,8 @@ static USAGE: Mutex<Option<Usage>> = Mutex::new(None);
 static MEASURED_FREE: Mutex<Option<u64>> = Mutex::new(None);
 /// What cut downloads had of the disk as `reclaimable` was last measured.
 static MEASURED_CUT: Mutex<u64> = Mutex::new(0);
+/// `held_models::changes` at the last measure.
+static MEASURED_MODELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The disk's free bytes moved this far from the last measure: what fills it is measured again.
 const USAGE_MOVED: u64 = 64 << 20;
 /// What is asked of the reclaim thread: a whole measure (or the first sweep), and how many asks for `reclaimable` alone came since
@@ -752,6 +754,12 @@ pub(crate) fn wait_asked_or_stopped(most: Option<Duration>, stop: &std::sync::at
     Asked { whole, reclaimable }
 }
 
+/// Whether the store's models are others than at the last measure, which counts from now: Status is told of them.
+fn other_models() -> bool {
+    let now = crate::held_models::changes();
+    MEASURED_MODELS.swap(now, std::sync::atomic::Ordering::AcqRel) != now
+}
+
 /// Measures `reclaimable` alone, for `asks` asks (`ask_reclaimable`): what the store could free with `letting`, a read of the store's
 /// holders and lanes (`Store::room`), none of the disk walks of `measure_usage`. False before the first whole measure.
 pub(crate) fn measure_reclaimable(store: &crate::storage::Store, letting: &Letting, asks: u32) -> bool {
@@ -759,6 +767,7 @@ pub(crate) fn measure_reclaimable(store: &crate::storage::Store, letting: &Letti
         return false;
     }
     let began = std::time::Instant::now();
+    let others = other_models();
     let (reclaimable, leaves) = (reclaimable(store, letting), store.models_leave());
     let mut kept = USAGE.lock().unwrap();
     let Some(usage) = kept.as_mut() else { return false };
@@ -768,9 +777,11 @@ pub(crate) fn measure_reclaimable(store: &crate::storage::Store, letting: &Letti
     let took = began.elapsed().as_millis();
     if before != reclaimable {
         tracing::info!("disk: a download may take {} of models here (was {}), measured again for {asks} asks in {took} ms", size(reclaimable), size(before));
-        crate::activity::status_changed();
     } else {
         tracing::debug!("disk: a download may take {} of models here, unchanged, measured again for {asks} asks in {took} ms", size(reclaimable));
+    }
+    if before != reclaimable || others {
+        crate::activity::status_changed();
     }
     true
 }
@@ -799,6 +810,7 @@ pub(crate) fn measure_usage(
     engine: &Path,
     letting: &Letting,
 ) {
+    let others = other_models();
     let (leaves, budget) = (store.models_leave(), store.budget().unwrap_or(0));
     let (reclaimable, store) = (reclaimable(store, letting), store.root());
     let generations = engine.join("generations");
@@ -822,7 +834,7 @@ pub(crate) fn measure_usage(
     let usage = Usage { models, environments, runtime, runs: du(&engine.join("execution"), &[]), reclaimable, leaves, budget };
     let before = USAGE.lock().unwrap().replace(usage);
     *MEASURED_FREE.lock().unwrap() = free;
-    if before.is_none_or(|before| (before.reclaimable, before.budget) != (reclaimable, budget)) {
+    if others || before.is_none_or(|before| (before.reclaimable, before.budget) != (reclaimable, budget)) {
         crate::activity::status_changed();
     }
 }
@@ -941,7 +953,7 @@ impl Brought {
         };
         let landed = &mut under.landed;
         under.coming.retain(|name, bytes| {
-            let here = store.holds(&tensorfs::format::ObjectRef { sha256: name.clone(), length: *bytes });
+            let here = store.placed(&tensorfs::format::ObjectRef { sha256: name.clone(), length: *bytes });
             *landed += if here { *bytes } else { 0 };
             !here
         });
@@ -993,8 +1005,10 @@ pub(crate) fn agreed(store: &crate::storage::Store, engine: &crate::execution::E
         }
     }
     let (free, take) = (measure(store.root()).map_or(0, |disk| disk.available), usage().map_or(0, |usage| usage.models));
-    let asks = room::asks(needs, &[], take, free, store.budget());
+    let clears = usage().map_or(0, |usage| usage.reclaimable);
+    let asks = room::asks(needs, &[], take, free, clears, store.budget());
     let agree = match &asks.budget {
+        _ if asks.short_bytes > 0 => room::ways(&asks),
         Some(budget) => format!("To agree: `{}`, and run it again.", room::sets(budget)),
         None => "A render asks you for that. For no more questions allow them 100 GB: `cozy config set machine.models_budget 100GB`.".to_owned(),
     };

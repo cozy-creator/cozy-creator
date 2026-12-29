@@ -203,6 +203,61 @@ test("each model has a rewrite of its own", async ({ page }, info) => {
   }
 })
 
+test("size and shape are read from the words, and what's set by hand counts", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("rewrite-size", info)
+  const scratch = createScratchProject("rewrite_size")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Harbour", "image", "testsrc2=size=1920x1080")}shot:\n  kind: image\n  ${OTHER_IMAGE_TOOL}:\n    prompt: ""\n`)
+    const { asked, state, patch, focus, drawer, prompt, words, refresh } = await open(page, scratch)
+    const chips = drawer.locator(".inferred-param-chip")
+    const corner = focus.getByText(/^Auto/).first()
+    const size = focus.locator(".mp-bar-trigger > span").first()
+    // Nobody has read the words yet, so nothing says what they'll make.
+    state.chosen = { aspect_ratio: "16:9", megapixels: 7.91015625 }
+    await expect(corner).toHaveText("Auto")
+    await expect(size).toHaveText("Auto")
+    await prompt.click()
+    await page.keyboard.type("A red lighthouse, wide, in 4K.")
+    await expect(chips).toHaveText(["16:9", "8 MP"])
+    await expect(corner).toHaveText("Auto · 16:9")
+    await expect(size).toHaveText("Auto · 7.91 MP")
+    // Nothing was written into the box for it.
+    expect(saved(scratch)).toMatch(/aspect_ratio: null\n +megapixels: null/)
+    await shots.snap(page, "read")
+
+    // Megapixels change no word of the rewrite. Given back to Auto, one that was written meanwhile is asked for again.
+    const first = await words.innerText()
+    await patch({ megapixels: 2 })
+    await expect(size).toHaveText("2 MP")
+    await expect(words).toHaveText(first)
+    await expect(chips).toHaveText(["16:9"])
+    state.chosen = { aspect_ratio: "16:9" }
+    await refresh.click()
+    await expect(words).not.toHaveText(first)
+    const before = asked.length
+    await patch({ megapixels: null })
+    await expect(words).toHaveCount(0)
+    await expect(drawer).toContainText(OUTDATED)
+    expect(asked.length).toBe(before)
+
+    // An edit that keeps its size says so.
+    state.chosen = { megapixels: 1.977539, keep_size: true }
+    await patch({ prompt: "Make it snow in <edit:Harbour>, same size as the original." })
+    await refresh.click()
+    await expect(chips).toHaveText(["Same size as the original"])
+    await expect(size).toHaveText("Auto · original's size")
+    await shots.snap(page, "original")
+    await patch({ megapixels: 4 })
+    await expect(chips).toHaveCount(0)
+    await expect(size).toHaveText("4 MP")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("a prompt that mentions a box that isn't made waits for it", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("rewrite-waits", info)

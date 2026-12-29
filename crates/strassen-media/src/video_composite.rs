@@ -47,8 +47,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::edit_preserve::{
-    edge_map, euclidean_distance_transform_sq, gaussian_blur_chw, linear_to_srgb, match_edges,
-    mean_rgb_gray, srgb_to_linear,
+    OWN_COLOUR_DELTA_E, Rim, SAME_DELTA_E, SAME_STRUCTURE, apart, edge_map, euclidean_distance_transform_sq,
+    fades, gaussian_blur_chw, goes_on, goes_over, in_gaps, linear_to_srgb, match_edges, mean_rgb_gray, srgb_to_linear,
+    structures,
 };
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{
@@ -723,9 +724,116 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
+    /// `[3, h, w]` each (Lab): the source, and the generated picture without the grade's part of its drift.
+    labs: [Vec<f32>; 2],
     dit_active: Option<Vec<bool>>,
     safe_roi: MeasurementDecodedRoi,
     stats: FrameStats,
+}
+
+/// What a frame needs to take the drift out of its generated picture, for each place: how much of it goes into the source's light, whatever its pixels are; how
+/// much if the pixel says so; and the generated picture's colour around it (Lab, by [`packed`]), of what goes there.
+type DriftMap = Vec<[u8; 5]>;
+
+fn packed(lab: [f32; 3]) -> [u8; 3] {
+    [lab[0] * 2.55, lab[1] + 128.0, lab[2] + 128.0].map(|v| (v + 0.5) as u8)
+}
+
+/// The part of a frame's small picture in which the edit lies, and a little around it. Nothing else is composited.
+#[derive(Clone, Copy)]
+struct Around { x: usize, y: usize, w: usize, h: usize, of: usize }
+
+impl Around {
+    fn edit(alpha: &[u8], w: usize, h: usize) -> Option<Self> {
+        /// Enough for the blurs, and for some of the ground that's kept on each side.
+        const BESIDE: usize = 12;
+        let (x0, x1, y0, y1) = active_alpha_bounds(alpha, w, h)?;
+        let ([x0, y0], [x1, y1]) = ([x0, y0].map(|v| v.saturating_sub(BESIDE)), [(x1 + BESIDE + 1).min(w), (y1 + BESIDE + 1).min(h)]);
+        Some(Self { x: x0, y: y0, w: x1 - x0, h: y1 - y0, of: w })
+    }
+
+    /// Where in the whole small picture place `i` of this part lies.
+    fn whole(self, i: usize) -> usize {
+        (self.y + i / self.w) * self.of + self.x + i % self.w
+    }
+
+    /// This part of `[3, h, w]`.
+    fn cut(self, planes: &[f32]) -> Vec<f32> {
+        let hw = planes.len() / 3;
+        (0..3).flat_map(|c| (self.y..self.y + self.h).flat_map(move |y| &planes[c * hw + y * self.of + self.x..][..self.w])).copied().collect()
+    }
+}
+
+/// How much of each place goes into the source's light, as for pictures ([`Rim`]): the drift goes out beside the edit, of the ground that goes on from there, and
+/// of gaps in a new thing. What was painted anew keeps the colour that was asked for.
+fn drift_goes(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize) -> Vec<f32> {
+    let mut goes = vec![1.0; w * h];
+    let Some(part) = Around::edit(alpha, w, h) else { return goes };
+    let [source, moved] = [0, 1].map(|k| part.cut(&frame.labs[k]));
+    let hw = part.w * part.h;
+    let colour = |of: &[f32], i: usize| [0, 1, 2].map(|c| of[c * hw + i]);
+    let off: Vec<f32> = (0..hw).map(|i| frame.de_corr[part.whole(i)]).collect();
+    // Beyond what was decoded there's nothing of the model's to go on from.
+    let within: Vec<bool> = (0..hw).map(|i| frame.safe_roi.contains(part.whole(i) % w, part.whole(i) / w)).collect();
+    let within = |i: usize| within[i];
+    let new: Vec<bool> = (0..hw).map(|i| alpha[part.whole(i)] == 255).collect();
+    let still = |i: usize| !new[i] && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E && within(i);
+    let painted = |i: usize| new[i] && within(i);
+    let linear = srgb_u8_to_linear_lut();
+    let brightness = |rgb: &[u8]| -> Vec<f64> { (0..hw).map(|i| { let at = part.whole(i) * 3; f64::from(linear_rgb_to_lab([0, 1, 2].map(|c| linear[usize::from(rgb[at + c])]))[0]) }).collect() };
+    let structure = structures(&brightness(&frame.orig_rgb), &brightness(&frame.gen_rgb), part.h, part.w);
+    let its = |i: usize| painted(i) && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E;
+    let gaps = in_gaps(&source, &moved, its, |i| structure[i].is_some_and(|alike| alike > SAME_STRUCTURE), still, painted, part.h, part.w, h.max(w));
+    let ground = goes_on(|i| colour(&moved, i), |i| colour(&source, i), still, within, part.h, part.w);
+    let over = goes_over(|i| colour(&moved, i), |i| off[i] <= VIDEO_COMPOSITE_CHANGED_DELTA_E, |i| if still(i) { 1.0 } else { gaps[i] }, within, [0.25 * reach, 3.0 * reach], part.h, part.w);
+    for (i, (ground, over)) in ground.iter().zip(&over).enumerate() { goes[part.whole(i)] = ground.0.max(*over); }
+    goes
+}
+
+/// `goes` follows the frame before slowly wherever the picture stays as it was, or has moved by a place, so that a gap that's just too small in one frame doesn't
+/// blink.
+fn steady(goes: &mut [f32], alpha: &[u8], frame: &PerFrameRaw, before: &[f32], frame_before: &PerFrameRaw, w: usize, h: usize) {
+    /// So much of the frame before stays: half of a change is through after three frames.
+    const STAYS: f32 = 0.8;
+    let hw = w * h;
+    let Some(part) = Around::edit(alpha, w, h) else { return };
+    if frame.labs[1].len() != 3 * hw || frame_before.labs[1].len() != 3 * hw || before.len() != hw || cut_between(frame_before, frame) { return; }
+    let colour = |of: &PerFrameRaw, i: usize| [0, 1, 2].map(|c| of.labs[1][c * hw + i]);
+    goes[part.y * w..(part.y + part.h) * w].par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let y = part.y + y;
+        for x in part.x..part.x + part.w {
+            let is = colour(frame, y * w + x);
+            let mut best = (apart(is, colour(frame_before, y * w + x)), before[y * w + x]);
+            if best.0 > SAME_DELTA_E {
+                for k in (y.saturating_sub(1)..(y + 2).min(h)).flat_map(|y| (x.saturating_sub(1)..(x + 2).min(w)).map(move |x| y * w + x)) {
+                    let off = apart(is, colour(frame_before, k));
+                    if off < best.0 { best = (off, before[k]); }
+                }
+            }
+            row[x] += (best.1 - row[x]) * STAYS * fades(best.0, SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
+        }
+    });
+}
+
+/// Whether another shot begins with `frame`: most of the source has another colour at once.
+fn cut_between(before: &PerFrameRaw, frame: &PerFrameRaw) -> bool {
+    let hw = frame.labs[0].len() / 3;
+    let colour = |of: &PerFrameRaw, i: usize| [0, 1, 2].map(|c| of.labs[0][c * hw + i]);
+    let other = (0..hw).step_by(7).filter(|&i| apart(colour(before, i), colour(frame, i)) > VIDEO_COMPOSITE_CHANGED_DELTA_E).count();
+    2 * other > hw.div_ceil(7)
+}
+
+fn drift_map(frame: &PerFrameRaw, alpha: &[u8], goes: &[f32], w: usize, h: usize) -> Result<DriftMap> {
+    let mut map = vec![[0; 5]; w * h];
+    let Some(part) = Around::edit(alpha, w, h) else { return Ok(map) };
+    let hw = part.w * part.h;
+    let goes: Vec<f32> = (0..hw).map(|i| goes[part.whole(i)]).collect();
+    let rim = Rim::of(&goes, &part.cut(&frame.labs[1]), part.h, part.w, h.max(w))?;
+    for i in 0..hw {
+        let [l, a, b] = packed([0, 1, 2].map(|c| rim.beside[c * hw + i]));
+        map[part.whole(i)] = [(rim.whole[i] * 255.0 + 0.5) as u8, (rim.asked[i] * 255.0 + 0.5) as u8, l, a, b];
+    }
+    Ok(map)
 }
 
 #[inline]
@@ -1068,6 +1176,7 @@ fn analyze_measurement_frame(
             raw_soft: vec![0.0_f32; hw],
             cleaned_core: vec![false; hw],
             de_corr: vec![0.0_f32; hw],
+            labs: [Vec::new(), Vec::new()],
             dit_active,
             safe_roi,
             stats: FrameStats {
@@ -1373,6 +1482,7 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
+        labs: [orig_lab, corr_lab],
         dit_active,
         safe_roi,
         stats: FrameStats {
@@ -1440,7 +1550,7 @@ fn finalize_window_frame(
     mw: usize,
     mh: usize,
     cfg: &VideoCompositeConfig,
-) -> (Vec<u8>, FrameGrade, Option<[f32; 3]>, f64) {
+) -> (Vec<u8>, Vec<f32>, FrameGrade, Option<[f32; 3]>, f64) {
     let hw = mw * mh;
     let n = window.len();
     let r_mask = cfg.temporal_mask_radius;
@@ -1462,7 +1572,7 @@ fn finalize_window_frame(
     let cur = &window[center];
     let smoothed_grade = smooth_grade_window(window, center, cfg.color_ema_radius);
     if cur.stats.skipped_by_dit {
-        return (vec![0u8; hw], smoothed_grade, None, 0.0);
+        return (vec![0u8; hw], vec![1.0; hw], smoothed_grade, None, 0.0);
     }
 
     let mut core = vec![false; hw];
@@ -1512,7 +1622,7 @@ fn finalize_window_frame(
     }
 
     if core_count == 0 {
-        return (vec![0u8; hw], smoothed_grade, None, 0.0);
+        return (vec![0u8; hw], vec![1.0; hw], smoothed_grade, None, 0.0);
     }
 
     // 2. Gentle isotropic L2 morphological closing (fills interior holes inside edited subjects
@@ -1685,7 +1795,8 @@ fn finalize_window_frame(
         }
     };
 
-    (alpha_u8, smoothed_grade, raw_ring, edited_frac)
+    let part = drift_goes(cur, &alpha_u8, total_reach.max(1.0), mw, mh);
+    (alpha_u8, part, smoothed_grade, raw_ring, edited_frac)
 }
 
 /// Compute frame `t`'s exact bidirectional `±radius` EMA-smoothed annular Lab boundary-ring
@@ -1739,6 +1850,7 @@ fn smooth_ring_lab_sequence(raw: &[Option<[f32; 3]>], radius: usize) -> Vec<Opti
 
 struct Pass1Result {
     alpha_maps: Vec<Vec<u8>>,
+    drift_maps: Vec<DriftMap>,
     grades: Vec<FrameGrade>,
     ring_labs: Vec<Option<[f32; 3]>>,
     stats: Vec<FrameStats>,
@@ -1756,7 +1868,10 @@ struct Pass1Runner<'a> {
     window: VecDeque<PerFrameRaw>,
     /// Index inside `window` of the next frame waiting to be finalized.
     next_to_finalize: usize,
+    /// [`drift_goes`] of the frame before that, held [`steady`].
+    part_before: Vec<f32>,
     alpha_maps: Vec<Vec<u8>>,
+    drift_maps: Vec<DriftMap>,
     grades: Vec<FrameGrade>,
     raw_rings: Vec<Option<[f32; 3]>>,
     stats: Vec<FrameStats>,
@@ -1788,7 +1903,9 @@ impl<'a> Pass1Runner<'a> {
             win_radius,
             window: VecDeque::with_capacity(cap),
             next_to_finalize: 0,
+            part_before: Vec::new(),
             alpha_maps: Vec::new(),
+            drift_maps: Vec::new(),
             grades: Vec::new(),
             raw_rings: Vec::new(),
             stats: Vec::new(),
@@ -1834,34 +1951,36 @@ impl<'a> Pass1Runner<'a> {
             self.stats.push(item.stats);
             self.window.push_back(item);
         }
-        self.drain_ready(false);
-        Ok(())
+        self.drain_ready(false)
     }
 
-    fn drain_ready(&mut self, flush_all: bool) {
+    fn drain_ready(&mut self, flush_all: bool) -> Result<()> {
         let ready_end = if flush_all {
             self.window.len()
         } else {
             self.window.len().saturating_sub(self.win_radius)
         };
         if ready_end <= self.next_to_finalize {
-            return;
+            return Ok(());
         }
         let slice = self.window.make_contiguous();
         let mw = self.mw;
         let mh = self.mh;
         let cfg = self.cfg;
-        let results: Vec<(Vec<u8>, FrameGrade, Option<[f32; 3]>, f64)> = (self.next_to_finalize
-            ..ready_end)
-            .into_par_iter()
-            .map(|center| finalize_window_frame(slice, center, mw, mh, &cfg))
-            .collect();
-        for (alpha, grade, ring, efrac) in results {
+        let first = self.next_to_finalize;
+        let results: Vec<_> = (first..ready_end).into_par_iter().map(|center| finalize_window_frame(slice, center, mw, mh, &cfg)).collect();
+        let mut parts = Vec::with_capacity(results.len());
+        for (center, (alpha, mut part, grade, ring, efrac)) in (first..).zip(results) {
+            if center > 0 { steady(&mut part, &alpha, &slice[center], &self.part_before, &slice[center - 1], mw, mh); }
+            self.part_before.clone_from(&part);
+            parts.push(part);
             self.alpha_maps.push(alpha);
             self.grades.push(grade);
             self.raw_rings.push(ring);
             self.edited_frac_sum += efrac;
         }
+        let maps: Result<Vec<DriftMap>> = parts.par_iter().zip(first..ready_end).zip(&self.alpha_maps[self.drift_maps.len()..]).map(|((part, center), alpha)| drift_map(&slice[center], alpha, part, mw, mh)).collect();
+        self.drift_maps.extend(maps?);
         self.next_to_finalize = ready_end;
 
         let keep_from = self.next_to_finalize.saturating_sub(self.win_radius);
@@ -1869,10 +1988,11 @@ impl<'a> Pass1Runner<'a> {
             self.window.drain(..keep_from);
             self.next_to_finalize -= keep_from;
         }
+        Ok(())
     }
 
-    fn finish(mut self) -> Pass1Result {
-        self.drain_ready(true);
+    fn finish(mut self) -> Result<Pass1Result> {
+        self.drain_ready(true)?;
         self.window.clear();
         let n = self.alpha_maps.len();
         let ring_labs = smooth_ring_lab_sequence(&self.raw_rings, self.cfg.color_ema_radius);
@@ -1881,13 +2001,14 @@ impl<'a> Pass1Runner<'a> {
         } else {
             0.0
         };
-        Pass1Result {
+        Ok(Pass1Result {
             alpha_maps: self.alpha_maps,
+            drift_maps: self.drift_maps,
             grades: self.grades,
             ring_labs,
             stats: self.stats,
             mean_edited_fraction,
-        }
+        })
     }
 }
 
@@ -2087,6 +2208,7 @@ fn composite_single_frame_native_roi(
     orig_rgb: &[u8],
     gen_rgb: &[u8],
     alpha_small: &[u8],
+    drift_small: &[[u8; 5]],
     grade: FrameGrade,
     lab_shift: Option<[f32; 3]>,
     geom: &CompositeGeometry,
@@ -2194,6 +2316,7 @@ fn composite_single_frame_native_roi(
     let identity_color = grade.is_near_identity() && lab_shift.is_none();
     let inv_255 = 1.0_f32 / 255.0_f32;
 
+
     let max_rx = r.width - 1;
     let max_ry = r.height - 1;
 
@@ -2249,23 +2372,17 @@ fn composite_single_frame_native_roi(
 
             let op = x * 3;
             let in_x = x >= r.x && x < rx_end;
-            let mut gen_lin = if in_x && in_y {
+            let corners = [my0 * mw + mx0, my0 * mw + mx1, my1 * mw + mx0, my1 * mw + mx1];
+            let has_drift = !identity_color && corners.iter().any(|&i| drift_small[i][1] > 0);
+            // The model's own colour in linear light, and the same without the grade's part of the drift.
+            let (mut gen_lin, graded) = if in_x && in_y {
                 let gp = (rx - gen_x_off) * 3;
-                let gr = gen_row[gp];
-                let gg = gen_row[gp + 1];
-                let gb = gen_row[gp + 2];
-
-                if alpha >= 1.0 && identity_color {
-                    out_row[op] = gr;
-                    out_row[op + 1] = gg;
-                    out_row[op + 2] = gb;
+                let px = [gen_row[gp], gen_row[gp + 1], gen_row[gp + 2]];
+                if alpha >= 1.0 && !has_drift {
+                    out_row[op..op + 3].copy_from_slice(&px);
                     continue;
                 }
-                [
-                    gen_lin_luts[0][usize::from(gr)],
-                    gen_lin_luts[1][usize::from(gg)],
-                    gen_lin_luts[2][usize::from(gb)],
-                ]
+                (px.map(|v| srgb_lin[usize::from(v)]), std::array::from_fn(|c| gen_lin_luts[c][usize::from(px[c])]))
             } else {
                 // Outer CoverCrop strip where an edited subject crosses the crop boundary:
                 // average 2–3 innermost border pixels along the edge normal in linear light
@@ -2277,25 +2394,49 @@ fn composite_single_frame_native_roi(
                 } else {
                     (rx, rx + 1)
                 };
-                let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+                let (mut own, mut graded) = ([0.0_f32; 3], [0.0_f32; 3]);
                 let mut cnt = 0usize;
                 for sy in sy_start..sy_end {
                     let row_base = (sy - gen_y_off) * gen_row_bytes;
                     for sx in sx_start..sx_end {
                         let gp = row_base + (sx - gen_x_off) * 3;
-                        sr += gen_lin_luts[0][usize::from(gen_buf[gp])];
-                        sg += gen_lin_luts[1][usize::from(gen_buf[gp + 1])];
-                        sb += gen_lin_luts[2][usize::from(gen_buf[gp + 2])];
+                        for c in 0..3 {
+                            own[c] += srgb_lin[usize::from(gen_buf[gp + c])];
+                            graded[c] += gen_lin_luts[c][usize::from(gen_buf[gp + c])];
+                        }
                         cnt += 1;
                     }
                 }
                 let inv_cnt = 1.0 / (cnt.max(1) as f32);
-                [sr * inv_cnt, sg * inv_cnt, sb * inv_cnt]
+                (own.map(|v| v * inv_cnt), graded.map(|v| v * inv_cnt))
             };
 
-            if let Some([dl, da, db]) = lab_shift {
-                let lab = linear_rgb_to_lab(gen_lin);
-                gen_lin = lab_to_linear_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
+            // The drift goes out of what is still the source's and of the ground that goes on from it. What was painted anew keeps
+            // the model's colour: it's the one that was asked for.
+            if has_drift {
+                let here = |k: usize| {
+                    let [v00, v01, v10, v11] = corners.map(|i| f32::from(drift_small[i][k]));
+                    let (top, bot) = (v00 + (v01 - v00) * wx, v10 + (v11 - v10) * wx);
+                    top + (bot - top) * wy
+                };
+                let mut without = linear_rgb_to_lab(graded);
+                let (mut part, asked) = (here(0) * inv_255, here(1) * inv_255);
+                let beside = [here(2) / 2.55, here(3) - 128.0, here(4) - 128.0];
+                let like_beside = if asked > part { fades(apart(without, beside), SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E) } else { 0.0 };
+                if let Some(shift) = lab_shift {
+                    for c in 0..3 { without[c] += shift[c]; }
+                }
+                if asked > part {
+                    let source = linear_rgb_to_lab(std::array::from_fn(|c| srgb_lin[usize::from(orig_row[op + c])]));
+                    let still_its = fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, OWN_COLOUR_DELTA_E);
+                    part = part.max(asked * still_its.max(like_beside));
+                }
+                if part >= 1.0 {
+                    gen_lin = lab_to_linear_rgb(without);
+                } else if part > 0.0 {
+                    let own = linear_rgb_to_lab(gen_lin);
+                    gen_lin = lab_to_linear_rgb(std::array::from_fn(|c| own[c] + (without[c] - own[c]) * part));
+                }
             }
 
             let out_lin = if alpha >= 1.0 {
@@ -2485,7 +2626,7 @@ pub fn composite_video_rgb8_frames_with_dit_mask(
             .collect();
         pass1.push_measurement_batch(batch?)?;
     }
-    let p1 = pass1.finish();
+    let p1 = pass1.finish()?;
     let bypass = evaluate_clip_bypass(&p1.stats, p1.mean_edited_fraction, cfg);
     if let Some(reason) = bypass.bypass_reason {
         return Ok((
@@ -2534,6 +2675,7 @@ pub fn composite_video_rgb8_frames_with_dit_mask(
                     orig_frames[t],
                     gen_frames[t],
                     &p1.alpha_maps[t],
+                    &p1.drift_maps[t],
                     p1.grades[t],
                     p1.ring_labs[t],
                     &geom,
@@ -3545,6 +3687,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
         orig: Arc<Vec<u8>>,
         gen_rgb: Vec<u8>,
         alpha: Vec<u8>,
+        drift: DriftMap,
         grade: FrameGrade,
         ring_lab: Option<[f32; 3]>,
     }
@@ -3576,6 +3719,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                     ))
                 })?;
                 let alpha = std::mem::take(&mut pass1.alpha_maps[t]);
+                let drift = std::mem::take(&mut pass1.drift_maps[t]);
                 let grade = pass1.grades[t];
                 let ring_lab = smooth_ring_lab_at(&pass1.raw_rings, t, color_ema_radius);
                 smoothed_ring_labs.push(ring_lab);
@@ -3583,6 +3727,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                     orig,
                     gen_rgb,
                     alpha,
+                    drift,
                     grade,
                     ring_lab,
                 });
@@ -3600,6 +3745,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
                         &item.orig,
                         &item.gen_rgb,
                         &item.alpha,
+                        &item.drift,
                         item.grade,
                         item.ring_lab,
                         &geom,
@@ -3742,7 +3888,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
 
     // Flush the remaining Pass 1 tail (`<= win_radius = 4` frames) and evaluate the clip-wide
     // bypass gate BEFORE emitting the final frames so Auto-bypassed clips skip tail compositing.
-    pass1.drain_ready(true);
+    pass1.drain_ready(true)?;
     let mean_edited_fraction = pass1.edited_frac_sum / total_frames as f64;
     let bypass = evaluate_clip_bypass(&pass1.stats, mean_edited_fraction, &cfg);
 
@@ -4055,8 +4201,92 @@ mod tests {
         );
     }
 
+    /// The model darkens the whole picture. A square was painted in red, another thing was taken away.
     #[test]
-    fn temporal_ema_stabilizes_boundary_exposure_flicker_and_covers_moving_subject() {
+    fn what_was_asked_for_keeps_the_models_colour_and_the_ground_gets_the_sources() {
+        let (w, h, frames) = (384usize, 224usize, 7usize);
+        let ground = |x: usize, y: usize| [150 + (x * 30 / w) as u8, 140 + (y * 20 / h) as u8, 120];
+        let within = |x: usize, y: usize, [x0, x1, y0, y1]: [usize; 4]| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+        let (dress, gone) = ([60, 130, 60, 170], [240, 300, 70, 160]);
+        let picture = |of: &dyn Fn(usize, usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(|i| of(i % w, i / w)).collect() };
+        let source = picture(&|x, y| if within(x, y, dress) { [40, 60, 120] } else if within(x, y, gone) { [20, 60, 40] } else { ground(x, y) });
+        let red = [190, 24, 30];
+        let made = picture(&|x, y| if within(x, y, dress) { red } else { ground(x, y).map(|v| (f32::from(v) * 1.05 - 18.0) as u8) });
+        let (sources, mades) = (vec![source.as_slice(); frames], vec![made.as_slice(); frames]);
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&sources, dims, &mades, dims, &VideoCompositeConfig::auto()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let off = |x: usize, y: usize, from: [u8; 3]| (0..3).map(|c| out[3][(y * w + x) * 3 + c].abs_diff(from[c])).max().unwrap();
+        for (x, y) in [(64, 64), (95, 115), (126, 166)] {
+            assert_eq!(off(x, y, red), 0, "the red at {x}, {y}");
+        }
+        for (x, y) in [(56, 115), (134, 115), (244, 74), (270, 115), (296, 156)] {
+            assert!(off(x, y, ground(x, y)) <= 3, "the ground at {x}, {y} is {} off", off(x, y, ground(x, y)));
+        }
+    }
+
+    #[test]
+    fn the_sources_picture_doesnt_show_in_what_was_painted_over_it() {
+        let (w, h, frames) = (768usize, 448usize, 5usize);
+        let within = |x: usize, y: usize, [x0, x1, y0, y1]: [usize; 4]| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+        let ground = |x: usize, y: usize| [150 + (x * 30 / w) as u8, 140 + (y * 20 / h) as u8, 120];
+        // Grey shorts with a stripe and a light print, 10 to 60 dE from the dark red trousers over them.
+        let source_at = |x: usize, y: usize| match (within(x, y, [260, 500, 120, 340]), within(x, y, [300, 460, 160, 280]), (x / 12 + y / 20) % 3 == 0) {
+            (false, ..) => ground(x, y),
+            (_, false, _) => [58, 40, 44],
+            (.., true) => [150, 150, 148],
+            _ => [66, 62, 56],
+        };
+        let red = [64, 14, 20];
+        let picture = |of: &dyn Fn(usize, usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(|i| of(i % w, i / w)).collect() };
+        let source = picture(&source_at);
+        let made = picture(&|x, y| if within(x, y, [240, 520, 100, 360]) { red } else { ground(x, y).map(|v| (f32::from(v) * 1.05 - 18.0) as u8) });
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&vec![source.as_slice(); frames], dims, &vec![made.as_slice(); frames], dims, &VideoCompositeConfig::forced()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let inside = (100..360).flat_map(|y| (240..520).map(move |x| (y * w + x) * 3));
+        assert_eq!(inside.filter(|&at| out[2][at..at + 3] != red).count(), 0, "pixels of the red that aren't");
+    }
+
+    /// A black dress over a white shirt and black trousers: below it's so much like the source that the source comes back. Above it goes on from there without a line.
+    #[test]
+    fn a_new_thing_that_partly_looks_like_the_source_has_no_line_across() {
+        let (w, h, frames) = (768usize, 448usize, 5usize);
+        let worn = |x: usize| (300..460).contains(&x);
+        let ground = |x: usize, y: usize| [150 + (x * 30 / w) as u8, 140 + (y * 20 / h) as u8, 120];
+        let light = |rgb: [u8; 3]| rgb.map(|v| (f32::from(v) * 1.05 + 9.0) as u8);
+        let picture = |of: &dyn Fn(usize, usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(|i| of(i % w, i / w)).collect() };
+        let source = picture(&|x, y| match (worn(x), y) { (true, 60..220) => [225, 225, 220], (true, 220..400) => [34, 34, 38], _ => ground(x, y) });
+        let made = picture(&|x, y| if worn(x) && (60..400).contains(&y) { light([32, 33, 36]) } else { light(ground(x, y)) });
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&vec![source.as_slice(); frames], dims, &vec![made.as_slice(); frames], dims, &VideoCompositeConfig::forced()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let brightness = |y: usize| i32::from(out[2][(y * w + 380) * 3 + 1]);
+        assert!((70..390).all(|y| (brightness(y) - brightness(y + 1)).abs() <= 2), "a line across the dress");
+    }
+
+    /// In the first shot somebody new wears nearly the colour of the wall and gets the source's light with it, in the second the wall is blue. From the cut on
+    /// what they wear has the colour that was asked for.
+    #[test]
+    fn nothing_is_held_over_a_cut() {
+        let (w, h, cut) = (384usize, 224usize, 8usize);
+        let worn = |i: usize| (150..240).contains(&(i % w)) && (60..180).contains(&(i / w));
+        let asked = [150u8, 144, 130];
+        let wall = |t: usize, i: usize| if t < cut { [168 + (i % w / 48) as u8, 163, 152] } else { [60 + (i % w / 48) as u8, 90, 150] };
+        let picture = |of: &dyn Fn(usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(of).collect() };
+        let sources: Vec<Vec<u8>> = (0..16).map(|t| picture(&|i| if worn(i) { [30, 90, 40] } else { wall(t, i) })).collect();
+        let mades: Vec<Vec<u8>> = (0..16).map(|t| picture(&|i| if worn(i) { asked } else { wall(t, i).map(|v| v - 16) })).collect();
+        let (sources, mades): (Vec<&[u8]>, Vec<&[u8]>) = (sources.iter().map(Vec::as_slice).collect(), mades.iter().map(Vec::as_slice).collect());
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&sources, dims, &mades, dims, &VideoCompositeConfig::forced()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let off = |t: usize| { let at = (120 * w + 195) * 3; (0..3).map(|c| out[t][at + c].abs_diff(asked[c])).max().unwrap() };
+        assert!(off(cut - 1) > 5, "the first shot shows nothing here: {}", off(cut - 1));
+        assert!((cut..16).all(|t| off(t) <= 1), "after the cut it's off by {:?}", (cut..16).map(off).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_moving_subject_stays_steady_while_the_light_around_it_jumps() {
         let (w, h) = (320usize, 180usize);
         let n_frames = 11usize;
         let orig_owned: Vec<Vec<u8>> = (0..n_frames)
@@ -4098,29 +4328,16 @@ mod tests {
         let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
         let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
 
-        let cfg_smoothed = VideoCompositeConfig::auto();
-        let mut cfg_unsmoothed = VideoCompositeConfig::auto();
-        cfg_unsmoothed.color_ema_radius = 0;
-
-        let (smooth_out, smooth_rep) = composite_video_rgb8_frames(
+        let (out, report) = composite_video_rgb8_frames(
             &orig_refs,
             (w as u32, h as u32),
             &gen_refs,
             (w as u32, h as u32),
-            &cfg_smoothed,
+            &VideoCompositeConfig::auto(),
         )
         .unwrap();
-        let (raw_out, _) = composite_video_rgb8_frames(
-            &orig_refs,
-            (w as u32, h as u32),
-            &gen_refs,
-            (w as u32, h as u32),
-            &cfg_unsmoothed,
-        )
-        .unwrap();
-        assert!(!smooth_rep.bypassed);
-        let smooth_frames = smooth_out.unwrap();
-        let raw_frames = raw_out.unwrap();
+        assert!(!report.bypassed);
+        let out = out.unwrap();
 
         // Measure frame-to-frame luminance delta averaged over a 7x7 patch at the moving subject center.
         let subject_luma = |frames: &[Vec<u8>]| -> Vec<f64> {
@@ -4143,19 +4360,12 @@ mod tests {
                 })
                 .collect()
         };
-        let mean_abs_step = |series: &[f64]| -> f64 {
-            series
-                .windows(2)
-                .map(|w| (w[1] - w[0]).abs())
-                .sum::<f64>()
-                / (series.len() - 1) as f64
-        };
-        let smooth_jitter = mean_abs_step(&subject_luma(&smooth_frames));
-        let raw_jitter = mean_abs_step(&subject_luma(&raw_frames));
-        assert!(
-            raw_jitter > 2.0 && smooth_jitter < raw_jitter * 0.45,
-            "±4 EMA should suppress frame-to-frame flicker strongly: smooth={smooth_jitter:.2} vs unsmoothed={raw_jitter:.2}"
-        );
+        let (given, made) = (subject_luma(&gen_owned), subject_luma(&out));
+        assert!(given.iter().zip(&made).all(|(given, made)| (given - made).abs() < 0.5), "{given:?} became {made:?}");
+        // What the ground's light is corrected by is steadier than it jumps.
+        let jumps: Vec<_> = (0..n_frames).map(|t| Some([if t % 2 == 0 { 5.5 } else { -5.5 }, 0.0, 0.0])).collect();
+        let steady = smooth_ring_lab_sequence(&jumps, VIDEO_COMPOSITE_COLOR_EMA_RADIUS);
+        assert!(steady.windows(2).all(|pair| (pair[0].unwrap_or_default()[0] - pair[1].unwrap_or_default()[0]).abs() < 0.45 * 11.0), "{steady:?}");
     }
 
     #[test]
@@ -4962,7 +5172,7 @@ mod tests {
             orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
         )
         .unwrap();
-        let p1_res = p1.finish();
+        let p1_res = p1.finish().unwrap();
         assert_eq!(
             p1_res.alpha_maps[3][22 * w + 160],
             255,
@@ -5005,7 +5215,7 @@ mod tests {
         let cfg = VideoCompositeConfig::forced();
         let mut p1 = Pass1Runner::new(w, h, cfg, None);
         p1.push_measurement_batch(vec![(orig.clone(), gen_halo)]).unwrap();
-        let res = p1.finish();
+        let res = p1.finish().unwrap();
         if let Some([dl, da, db]) = res.ring_labs[0] {
             assert!(
                 dl.abs() <= MAX_RING_LAB_CHANNEL_SHIFT + 1e-4
@@ -5191,6 +5401,7 @@ mod tests {
                     alpha[my * geom.mw + mx] = if edge { 112 } else { 255 };
                 }
             }
+            let drift: DriftMap = (0..geom.mw * geom.mh).map(|i| [[0; 5], [0, 90, 120, 128, 128], [128, 200, 150, 140, 120], [255; 5]][(i / 7 + i / geom.mw / 5) % 4]).collect();
             let grade = FrameGrade {
                 gain: [0.91, 0.94, 0.96],
                 bias: [0.05, 0.03, 0.02],
@@ -5206,6 +5417,7 @@ mod tests {
                 &orig,
                 &gen_full,
                 &alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,
@@ -5222,6 +5434,7 @@ mod tests {
                 &orig,
                 &gen_native,
                 &alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,
@@ -5238,6 +5451,7 @@ mod tests {
                 &orig,
                 &gen_native,
                 &alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,
@@ -5269,6 +5483,7 @@ mod tests {
                 &orig,
                 &gen_native,
                 &zero_alpha,
+                &drift,
                 grade,
                 lab_shift,
                 &geom,
@@ -6368,7 +6583,7 @@ mod tests {
             orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
         )
         .unwrap();
-        let p1_res = p1.finish();
+        let p1_res = p1.finish().unwrap();
         for c in 0..3 {
             let g = p1_res.grades[1].gain[c];
             assert!(

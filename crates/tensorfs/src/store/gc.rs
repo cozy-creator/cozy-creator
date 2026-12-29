@@ -205,6 +205,7 @@ impl Store {
             let path = self.path(&object)?;
             let length = match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_file() => metadata.len(),
+                Ok(metadata) if metadata.is_symlink() => 0,
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(fail("stat", &path)(error)),
@@ -289,7 +290,7 @@ impl Store {
             }
             match fs::symlink_metadata(self.path(object)?) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Ok(metadata) if !metadata.is_file() => retired.retained.push(object.clone()),
+                Ok(metadata) if !metadata.is_file() && !metadata.is_symlink() => retired.retained.push(object.clone()),
                 // What's left of a damaged one, of another length, goes too.
                 _ => match self.discard(&object.sha256) {
                     Ok(Some(_)) => retired.removed.push(object.clone()),
@@ -421,7 +422,7 @@ impl Store {
         }
     }
 
-    /// Every object under `blobs/`: its length and when it was last written or reused.
+    /// Every object under `blobs/`: its length and when it was last written or reused. A link (`Store::link`) takes no room: 0.
     pub(super) fn objects(&self) -> Result<HashMap<String, (u64, SystemTime)>> {
         let mut objects = HashMap::new();
         for top in list(&self.root.join("blobs"))? {
@@ -431,13 +432,14 @@ impl Store {
                         continue;
                     };
                     let metadata = match fs::symlink_metadata(&entry) {
-                        Ok(metadata) if metadata.is_file() && is_digest(sha256) => metadata,
+                        Ok(metadata) if (metadata.is_file() || metadata.is_symlink()) && is_digest(sha256) => metadata,
                         Ok(_) => continue,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                         Err(error) => return Err(fail("stat", &entry)(error)),
                     };
                     let modified = metadata.modified().map_err(fail("stat", &entry))?;
-                    objects.insert(sha256.to_owned(), (metadata.len(), modified));
+                    let length = if metadata.is_symlink() { 0 } else { metadata.len() };
+                    objects.insert(sha256.to_owned(), (length, modified));
                 }
             }
         }
@@ -550,6 +552,11 @@ impl Store {
                     bytes += length(digest);
                 }
             }
+            // One whose weights are links (`Store::link`) frees next to nothing, and all of it would be hashed again.
+            if need != u64::MAX && bytes < need / 20 && lane.digests.iter().any(|digest| self.is_link(digest)) {
+                lane.digests.iter().for_each(|digest| *count.get_mut(digest).expect("a lane counts what it keeps") += 1);
+                continue;
+            }
             free = free.saturating_add(bytes);
             plan.push((lane, bytes));
         }
@@ -603,9 +610,14 @@ impl Store {
         names
     }
 
-    /// Directly unlinks `sha256` unless an open `Store::file()` reader still holds its shared lock.
-    fn discard(&self, sha256: &str) -> Result<Option<u64>> {
+    /// Directly unlinks `sha256` unless an open `Store::file()` reader still holds its shared lock. Of a link (`Store::link`) only the
+    /// link goes, which frees nothing.
+    pub(super) fn discard(&self, sha256: &str) -> Result<Option<u64>> {
         let blob = self.blob(sha256)?;
+        if self.is_link(sha256) {
+            fs::remove_file(&blob).map_err(fail("remove", &blob))?;
+            return Ok(Some(0));
+        }
         let file = match File::open(&blob) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
