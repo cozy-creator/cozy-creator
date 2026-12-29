@@ -19,6 +19,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ModelError, Result};
@@ -239,9 +241,145 @@ impl DitMoeLayoutSpec {
     }
 }
 
-/// Complete static 3-tier residency plan produced by [`plan_dit_moe_residency`].
+/// Static VRAM & page-locked host RAM budgets passed to [`DitMoeResidencyPlan::plan`] /
+/// [`DitMoeResidencyPlan::plan_for_rank`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DitMoeResidencyBudget {
+    /// Tier 0 static GPU VRAM weight budget for this rank in bytes.
+    pub vram_budget_bytes: u64,
+    /// Tier 1 static page-locked host RAM weight budget for this rank in bytes
+    /// (use [`per_rank_host_budget`] when partitioning a shared host across `world_size` GPUs).
+    pub pinned_host_ram_bytes: u64,
+}
+
+impl DitMoeResidencyBudget {
+    /// Create a residency budget with explicit per-rank VRAM and pinned host RAM limits.
+    #[inline]
+    pub const fn new(vram_budget_bytes: u64, pinned_host_ram_bytes: u64) -> Self {
+        Self {
+            vram_budget_bytes,
+            pinned_host_ram_bytes,
+        }
+    }
+
+    /// Create a per-rank residency budget from one GPU's VRAM weight budget and the node's total
+    /// pinned host RAM weight budget shared across `world_size` ranks.
+    #[inline]
+    pub fn for_rank(vram_budget_bytes: u64, total_host_budget: u64, world_size: usize) -> Self {
+        Self {
+            vram_budget_bytes,
+            pinned_host_ram_bytes: per_rank_host_budget(total_host_budget, world_size),
+        }
+    }
+}
+
+/// Multi-GPU Head-Sharded Expert Parallelism (`Head-EP`) rank coordinate.
+///
+/// Under `world_size > 1`, each rank `r in 0..world_size` owns a disjoint balanced head slice
+/// [`head_range_for_rank`]`(spec.moe_heads, rank, world_size)` across every MoE layer,
+/// eliminating cross-GPU routed-expert duplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DitMoeParallelRank {
+    pub rank: usize,
+    pub world_size: usize,
+}
+
+impl Default for DitMoeParallelRank {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            rank: 0,
+            world_size: 1,
+        }
+    }
+}
+
+impl DitMoeParallelRank {
+    /// Single-GPU (`rank = 0, world_size = 1`) rank descriptor.
+    #[inline]
+    pub const fn single() -> Self {
+        Self {
+            rank: 0,
+            world_size: 1,
+        }
+    }
+
+    /// Construct and validate a multi-GPU rank descriptor (`world_size >= 1`, `rank < world_size`).
+    pub fn new(rank: usize, world_size: usize) -> Result<Self> {
+        let p = Self { rank, world_size };
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Validate that `world_size >= 1` and `rank < world_size`.
+    pub fn validate(self) -> Result<()> {
+        if self.world_size == 0 {
+            return Err(ModelError::InvalidInput(
+                "DitMoeParallelRank.world_size must be >= 1".into(),
+            ));
+        }
+        if self.rank >= self.world_size {
+            return Err(ModelError::InvalidInput(format!(
+                "DitMoeParallelRank.rank ({}) must be < world_size ({})",
+                self.rank, self.world_size
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when running multi-GPU `Head-EP` (`world_size > 1`).
+    #[inline]
+    pub const fn is_distributed(self) -> bool {
+        self.world_size > 1
+    }
+
+    /// Return the validated disjoint MoE head range owned by this rank.
+    pub fn head_range(self, moe_heads: usize) -> Result<Range<usize>> {
+        self.validate()?;
+        Ok(head_range_for_rank(moe_heads, self.rank, self.world_size))
+    }
+}
+
+/// Compute the balanced disjoint MoE head range owned by `rank` across `world_size` GPUs using
+/// the exact remainder formula shared with `UlyssesPlan`:
+/// `count(r) = moe_heads / world_size + usize::from(r < moe_heads % world_size)`.
+///
+/// Returns an empty range `0..0` if `world_size == 0` or `rank >= world_size` (and an empty
+/// range `moe_heads..moe_heads` when `rank >= moe_heads` under `world_size > moe_heads`).
+#[inline]
+pub fn head_range_for_rank(moe_heads: usize, rank: usize, world_size: usize) -> Range<usize> {
+    if world_size == 0 || rank >= world_size {
+        return 0..0;
+    }
+    let base = moe_heads / world_size;
+    let rem = moe_heads % world_size;
+    let start = rank * base + rank.min(rem);
+    let count = base + usize::from(rank < rem);
+    start..(start + count)
+}
+
+/// Partition a node's total Tier-1 pinned host RAM weight budget equally across `world_size`
+/// local ranks so the sum of per-rank pinned host budgets never exceeds `total_host_budget`.
+#[inline]
+pub fn per_rank_host_budget(total_host_budget: u64, world_size: usize) -> u64 {
+    if world_size <= 1 {
+        total_host_budget
+    } else {
+        total_host_budget / (world_size as u64)
+    }
+}
+
+/// Canonical alias for [`DitMoeTierPlan`] exposing the multi-GPU `Head-EP` residency planner API.
+pub type DitMoeResidencyPlan = DitMoeTierPlan;
+
+/// Complete static 3-tier residency plan produced by [`plan_dit_moe_residency`] /
+/// [`DitMoeResidencyPlan::plan_for_rank`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DitMoeTierPlan {
+    /// Parallel rank `(rank, world_size)` for which this plan was computed.
+    pub parallel: DitMoeParallelRank,
+    /// Disjoint MoE head slice owned by this rank (`0..spec.moe_heads` when `world_size == 1`).
+    pub head_range: Range<usize>,
     /// Static residency tier for all non-routed weights (`dense`, `attention`, `shared`,
     /// `modality`, `adapters`, `routers`).
     pub non_routed_location: ExpertSlabLocation,
@@ -249,7 +387,8 @@ pub struct DitMoeTierPlan {
     pub non_routed_bytes: u64,
     /// Contiguous routed experts packed into each physical transfer slab.
     pub experts_per_slab: usize,
-    /// Exact static tier placement of every routed expert slab in `(layer, head, expert_start)` order.
+    /// Exact static tier placement of every routed expert slab owned by this rank in
+    /// `(layer, head, expert_start)` order.
     pub slabs: Vec<ExpertSlabPlacement>,
     /// Total Tier 0 static bytes pinned in GPU VRAM (`<= vram_budget_bytes`).
     pub vram_pinned_bytes: u64,
@@ -260,13 +399,46 @@ pub struct DitMoeTierPlan {
     /// Deterministic sequential prefetch order `(layer, head, expert_start)` for Tier 2 disk slabs.
     pub disk_prefetch_order: Vec<ExpertSlabCoord>,
     /// Transient double-buffered pinned DMA staging bytes (`2 × max_slab_bytes` when any Tier 1/2
-    /// streaming occurs; `0` when the entire model fits statically in VRAM).
+    /// streaming occurs; `0` when the entire rank's weights fit statically in VRAM).
     pub double_buffer_staging_bytes: u64,
-    /// Total aligned model weight bytes (`vram_pinned_bytes + pinned_host_ram_bytes + direct_disk_bytes`).
+    /// Total aligned model weight bytes owned by this rank (`vram_pinned_bytes + pinned_host_ram_bytes + direct_disk_bytes`).
     pub total_model_bytes: u64,
 }
 
 impl DitMoeTierPlan {
+    /// Build a single-GPU (`rank = 0, world_size = 1`) static 3-tier residency plan.
+    pub fn plan(spec: &DitMoeLayoutSpec, budget: DitMoeResidencyBudget) -> Result<Self> {
+        Self::plan_for_rank(spec, budget, DitMoeParallelRank::default())
+    }
+
+    /// Build a per-rank static 3-tier residency plan for Head-Sharded Expert Parallelism
+    /// (`Head-EP`). Under `parallel.world_size > 1`, this rank ONLY plans slabs for its disjoint
+    /// [`head_range_for_rank`] slice, guaranteeing zero cross-rank routed-expert duplication.
+    pub fn plan_for_rank(
+        spec: &DitMoeLayoutSpec,
+        budget: DitMoeResidencyBudget,
+        parallel: DitMoeParallelRank,
+    ) -> Result<Self> {
+        plan_dit_moe_residency_for_rank(
+            spec,
+            budget.vram_budget_bytes,
+            budget.pinned_host_ram_bytes,
+            parallel,
+        )
+    }
+
+    /// Returns `true` iff `head` belongs to this rank's disjoint `Head-EP` head slice.
+    #[inline]
+    pub fn owns_head(&self, head: usize) -> bool {
+        self.head_range.contains(&head)
+    }
+
+    /// Total aligned routed-expert weight bytes owned by this rank (excluding `non_routed_bytes`).
+    #[inline]
+    pub fn routed_bytes(&self) -> u64 {
+        self.total_model_bytes.saturating_sub(self.non_routed_bytes)
+    }
+
     /// Count of routed expert slabs assigned to `(VramPinned, PinnedHostRam, DirectDisk)`.
     pub fn tier_slab_counts(&self) -> (usize, usize, usize) {
         let (mut vram, mut ram, mut disk) = (0, 0, 0);
@@ -281,7 +453,11 @@ impl DitMoeTierPlan {
     }
 
     /// Look up the static residency tier of routed expert `(layer, head, expert)`.
+    /// Returns `None` for heads not owned by this rank under `Head-EP`.
     pub fn location_of(&self, layer: usize, head: usize, expert: usize) -> Option<ExpertSlabLocation> {
+        if !self.owns_head(head) {
+            return None;
+        }
         self.slabs
             .iter()
             .find(|s| {
@@ -306,8 +482,9 @@ impl DitMoeTierPlan {
     }
 }
 
-/// Build a deterministic static 3-tier residency plan for a DiT MoE model given its weight
-/// residency budgets in VRAM (`Tier 0`) and page-locked host RAM (`Tier 1`).
+/// Build a deterministic static 3-tier residency plan for a DiT MoE model on a single GPU
+/// (`rank = 0, world_size = 1`) given its weight residency budgets in VRAM (`Tier 0`) and
+/// page-locked host RAM (`Tier 1`).
 ///
 /// Placement priority:
 /// 1. Pin 100% of non-routed weights (`dense`, `attention`, `shared`, `modality`, `adapters`,
@@ -321,8 +498,32 @@ pub fn plan_dit_moe_residency(
     vram_budget_bytes: u64,
     pinned_ram_budget_bytes: u64,
 ) -> Result<DitMoeTierPlan> {
-    spec.validate()?;
+    plan_dit_moe_residency_for_rank(
+        spec,
+        vram_budget_bytes,
+        pinned_ram_budget_bytes,
+        DitMoeParallelRank::default(),
+    )
+}
 
+/// Build a deterministic static 3-tier residency plan for one rank of a multi-GPU `Head-EP`
+/// clique (`parallel.world_size >= 1`, `parallel.rank < parallel.world_size`).
+///
+/// Under `parallel.world_size > 1`, rank `r` holds non-routed weights (for sequence-sharded
+/// attention/dense/shared layers) plus ONLY the routed expert slabs belonging to its disjoint
+/// [`head_range_for_rank`] head slice — guaranteeing zero routed-expert duplication across GPUs.
+/// Pass [`per_rank_host_budget`]`(total_host_budget, world_size)` as `pinned_ram_budget_bytes` so
+/// total pinned host memory across all local GPUs stays within the node's budget.
+pub fn plan_dit_moe_residency_for_rank(
+    spec: &DitMoeLayoutSpec,
+    vram_budget_bytes: u64,
+    pinned_ram_budget_bytes: u64,
+    parallel: DitMoeParallelRank,
+) -> Result<DitMoeTierPlan> {
+    spec.validate()?;
+    parallel.validate()?;
+
+    let head_range = head_range_for_rank(spec.moe_heads, parallel.rank, parallel.world_size);
     let non_routed_bytes = spec.aligned_non_routed_bytes();
     let experts_per_slab = spec.experts_per_slab();
 
@@ -342,15 +543,17 @@ pub fn plan_dit_moe_residency(
         ExpertSlabLocation::DirectDisk
     };
 
-    // 2. Statically assign contiguous `(layer, head, expert_start..)` routed expert slabs.
+    // 2. Statically assign contiguous `(layer, head, expert_start..)` routed expert slabs
+    //    strictly for this rank's disjoint `head_range`.
+    let owned_heads = head_range.len();
     let slabs_per_head = spec.experts_per_head.div_ceil(experts_per_slab);
-    let total_slabs = spec.moe_layer_indices.len() * spec.moe_heads * slabs_per_head;
+    let total_slabs = spec.moe_layer_indices.len() * owned_heads * slabs_per_head;
     let mut slabs = Vec::with_capacity(total_slabs);
     let mut disk_prefetch_order = Vec::new();
     let mut max_streamed_slab = 0u64;
 
     for &layer in &spec.moe_layer_indices {
-        for head in 0..spec.moe_heads {
+        for head in head_range.clone() {
             let mut expert_start = 0usize;
             while expert_start < spec.experts_per_head {
                 let expert_count = (spec.experts_per_head - expert_start).min(experts_per_slab);
@@ -404,6 +607,8 @@ pub fn plan_dit_moe_residency(
         .saturating_add(disk_used);
 
     Ok(DitMoeTierPlan {
+        parallel,
+        head_range,
         non_routed_location,
         non_routed_bytes,
         experts_per_slab,
@@ -876,5 +1081,184 @@ mod tests {
         // Tiny impossible VRAM cap fails loudly instead of silently exceeding cap.
         let flagship = flagship_482b_int4_spec();
         assert!(plan_head_tiling(&flagship, 27_391, 64 * 1024 * 1024).is_err());
+
+        // Invalid Head-EP parallel rank coordinates fail loudly.
+        let budget = DitMoeResidencyBudget::new(16 * GIB, 32 * GIB);
+        assert!(DitMoeResidencyPlan::plan_for_rank(
+            &flagship,
+            budget,
+            DitMoeParallelRank {
+                rank: 0,
+                world_size: 0,
+            },
+        )
+        .is_err());
+        assert!(DitMoeResidencyPlan::plan_for_rank(
+            &flagship,
+            budget,
+            DitMoeParallelRank {
+                rank: 4,
+                world_size: 4,
+            },
+        )
+        .is_err());
+        assert_eq!(head_range_for_rank(16, 0, 0), 0..0);
+        assert_eq!(head_range_for_rank(16, 4, 4), 0..0);
+    }
+
+    #[test]
+    fn head_ep_disjoint_partition_zero_duplication_and_p1_equivalence() {
+        use std::collections::BTreeSet;
+
+        let flagship_int4 = flagship_482b_int4_spec();
+        let flagship_nvfp4 = flagship_482b_nvfp4_spec();
+        let preview = preview_114b_4bit_spec();
+
+        for spec in [&flagship_int4, &flagship_nvfp4, &preview] {
+            let single_budget = DitMoeResidencyBudget::new(16 * GIB, 64 * GIB);
+            let p1_plan = DitMoeResidencyPlan::plan(spec, single_budget).expect("plan()");
+            let p1_rank0 = DitMoeResidencyPlan::plan_for_rank(
+                spec,
+                single_budget,
+                DitMoeParallelRank {
+                    rank: 0,
+                    world_size: 1,
+                },
+            )
+            .expect("plan_for_rank(P=1)");
+            let p1_legacy = plan_dit_moe_residency(
+                spec,
+                single_budget.vram_budget_bytes,
+                single_budget.pinned_host_ram_bytes,
+            )
+            .expect("plan_dit_moe_residency()");
+            assert_eq!(p1_plan, p1_rank0, "P=1 plan_for_rank must be bit-identical to plan()");
+            assert_eq!(p1_plan, p1_legacy, "plan() must be bit-identical to plan_dit_moe_residency()");
+            assert_eq!(p1_plan.head_range, 0..spec.moe_heads);
+
+            let full_slab_coords: BTreeSet<ExpertSlabCoord> =
+                p1_plan.slabs.iter().map(|s| s.coord).collect();
+            let full_routed_bytes = p1_plan.routed_bytes();
+
+            for world_size in [1usize, 2, 4, 8] {
+                let rank_budget =
+                    DitMoeResidencyBudget::for_rank(16 * GIB, 128 * GIB, world_size);
+                assert_eq!(
+                    rank_budget.pinned_host_ram_bytes,
+                    per_rank_host_budget(128 * GIB, world_size)
+                );
+                assert!(rank_budget.pinned_host_ram_bytes * (world_size as u64) <= 128 * GIB);
+
+                let mut seen_heads = vec![false; spec.moe_heads];
+                let mut seen_coords: BTreeSet<ExpertSlabCoord> = BTreeSet::new();
+                let mut sum_routed_bytes = 0u64;
+                let mut prev_end = 0usize;
+
+                for rank in 0..world_size {
+                    let parallel = DitMoeParallelRank::new(rank, world_size).expect("valid rank");
+                    let range = head_range_for_rank(spec.moe_heads, rank, world_size);
+                    let expected_count =
+                        spec.moe_heads / world_size + usize::from(rank < spec.moe_heads % world_size);
+                    assert_eq!(range.start, prev_end, "head partition must be contiguous");
+                    assert_eq!(range.len(), expected_count, "head count must match UlyssesPlan formula");
+                    prev_end = range.end;
+
+                    let plan = DitMoeResidencyPlan::plan_for_rank(spec, rank_budget, parallel)
+                        .expect("Head-EP plan_for_rank");
+                    assert_eq!(plan.head_range, range);
+                    assert_eq!(plan.parallel, parallel);
+                    assert!(plan.vram_pinned_bytes <= rank_budget.vram_budget_bytes);
+                    assert!(plan.pinned_host_ram_bytes <= rank_budget.pinned_host_ram_bytes);
+                    assert_eq!(
+                        plan.vram_pinned_bytes
+                            + plan.pinned_host_ram_bytes
+                            + plan.direct_disk_bytes,
+                        plan.total_model_bytes
+                    );
+
+                    for h in range.clone() {
+                        assert!(!seen_heads[h], "duplicate head {h} assigned across ranks");
+                        seen_heads[h] = true;
+                        assert!(plan.owns_head(h));
+                    }
+                    for h in 0..spec.moe_heads {
+                        if !range.contains(&h) {
+                            assert!(!plan.owns_head(h));
+                            assert_eq!(plan.location_of(spec.moe_layer_indices[0], h, 0), None);
+                        }
+                    }
+
+                    for slab in &plan.slabs {
+                        assert!(
+                            range.contains(&slab.coord.head),
+                            "rank {rank} planned slab for unowned head {}",
+                            slab.coord.head
+                        );
+                        assert!(
+                            seen_coords.insert(slab.coord),
+                            "zero cross-rank routed-expert duplication violated for {:?}",
+                            slab.coord
+                        );
+                    }
+                    sum_routed_bytes += plan.routed_bytes();
+                }
+
+                assert_eq!(prev_end, spec.moe_heads);
+                assert!(seen_heads.iter().all(|&b| b), "all heads 0..H_moe must be covered");
+                assert_eq!(
+                    seen_coords, full_slab_coords,
+                    "union of per-rank slabs across P={world_size} must equal single-GPU slab set"
+                );
+                assert_eq!(
+                    sum_routed_bytes, full_routed_bytes,
+                    "sum of per-rank routed bytes across P={world_size} must equal single-GPU routed bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn head_ep_4x_multi_gpu_100pct_vram_resident_preview_24g_32g_and_flagship_96g() {
+        let preview = preview_114b_4bit_spec();
+        let flagship_int4 = flagship_482b_int4_spec();
+        let flagship_nvfp4 = flagship_482b_nvfp4_spec();
+
+        // Preview 114B (12 heads -> 3 heads/GPU on 4 GPUs; ~16.85 GiB/GPU including 2.8 GB non-routed):
+        // 100% VRAM-resident on both 4x 24G (18 GiB weight VRAM/GPU) and 4x 32G (24 GiB weight VRAM/GPU)!
+        for vram_weight_per_gpu in [18 * GIB, 24 * GIB] {
+            let budget = DitMoeResidencyBudget::for_rank(vram_weight_per_gpu, 128 * GIB, 4);
+            for rank in 0..4 {
+                let parallel = DitMoeParallelRank::new(rank, 4).unwrap();
+                let plan = DitMoeResidencyPlan::plan_for_rank(&preview, budget, parallel)
+                    .expect("Preview 114B 4x Head-EP");
+                assert_eq!(plan.head_range, (rank * 3)..((rank + 1) * 3));
+                assert_eq!(plan.non_routed_location, ExpertSlabLocation::VramPinned);
+                assert_eq!(plan.pinned_host_ram_bytes, 0, "Preview 114B 4x must not spill to host RAM");
+                assert_eq!(plan.direct_disk_bytes, 0, "Preview 114B 4x must read 0 bytes from disk");
+                assert_eq!(plan.pcie_bytes_per_step(), 0);
+                assert_eq!(plan.double_buffer_staging_bytes, 0);
+                let (vram_slabs, ram_slabs, disk_slabs) = plan.tier_slab_counts();
+                assert!(vram_slabs > 0 && ram_slabs == 0 && disk_slabs == 0);
+            }
+        }
+
+        // Flagship 482B (16 heads -> 4 heads/GPU on 4 GPUs; INT4 ~64.15 GiB/GPU, NVFP4 ~71.27 GiB/GPU):
+        // 100% VRAM-resident on 4x 96G (76 GiB weight VRAM/GPU) with ZERO PCIe and ZERO disk I/O!
+        let pro6000_4x_budget = DitMoeResidencyBudget::for_rank(76 * GIB, 512 * GIB, 4);
+        for spec in [&flagship_int4, &flagship_nvfp4] {
+            for rank in 0..4 {
+                let parallel = DitMoeParallelRank::new(rank, 4).unwrap();
+                let plan = DitMoeResidencyPlan::plan_for_rank(spec, pro6000_4x_budget, parallel)
+                    .expect("Flagship 482B 4x 96G Head-EP");
+                assert_eq!(plan.head_range, (rank * 4)..((rank + 1) * 4));
+                assert_eq!(plan.non_routed_location, ExpertSlabLocation::VramPinned);
+                assert_eq!(plan.pinned_host_ram_bytes, 0, "Flagship 482B 4x 96G must not spill to RAM");
+                assert_eq!(plan.direct_disk_bytes, 0, "Flagship 482B 4x 96G must read 0 bytes from disk");
+                assert_eq!(plan.pcie_bytes_per_step(), 0);
+                assert_eq!(plan.double_buffer_staging_bytes, 0);
+                let (vram_slabs, ram_slabs, disk_slabs) = plan.tier_slab_counts();
+                assert!(vram_slabs > 0 && ram_slabs == 0 && disk_slabs == 0);
+            }
+        }
     }
 }

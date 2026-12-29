@@ -1442,6 +1442,18 @@ impl CudaEngineInner {
         self.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).touch(slot);
         Ok(())
     }
+
+    /// Run a short closure with shared access to the engine's [`CudaBlockGraphRuntime`]
+    /// (used for `UlyssesRankWorkspace` allocation and NCCL All-to-All dispatch without `unsafe`).
+    pub(crate) fn with_runtime<T>(
+        &self,
+        f: impl FnOnce(&CudaBlockGraphRuntime) -> Result<T>,
+    ) -> Result<T> {
+        let rt = self.runtime.try_lock().map_err(|_| {
+            Error::Schedule("cannot access CUDA runtime while capture holds runtime lock".into())
+        })?;
+        f(&rt)
+    }
 }
 
 // ============================================================================

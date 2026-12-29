@@ -1128,6 +1128,75 @@ inline unsigned int grid_1d_moe(int64_t total, int threads) {
     return static_cast<unsigned int>(blocks < kMaxBlocks1dMoe ? blocks : kMaxBlocks1dMoe);
 }
 
+__global__ __launch_bounds__(256) void moe_gather_bf16_vec8_kernel(
+    const uint4* __restrict__ x,
+    const int32_t* __restrict__ sorted_token_indices,
+    uint4* __restrict__ x_sorted,
+    int64_t total_tokens,
+    int num_tokens,
+    int cols8) {
+    const int64_t total = total_tokens * static_cast<int64_t>(cols8);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t out_row = idx / cols8;
+        const int col8 = static_cast<int>(idx % cols8);
+        const int src_tok = sorted_token_indices[out_row];
+        if (src_tok >= 0 && src_tok < num_tokens) {
+            x_sorted[idx] = x[static_cast<int64_t>(src_tok) * cols8 + col8];
+        } else {
+            x_sorted[idx] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void moe_gather_bf16_vec2_kernel(
+    const uint32_t* __restrict__ x,
+    const int32_t* __restrict__ sorted_token_indices,
+    uint32_t* __restrict__ x_sorted,
+    int64_t total_tokens,
+    int num_tokens,
+    int cols2) {
+    const int64_t total = total_tokens * static_cast<int64_t>(cols2);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t out_row = idx / cols2;
+        const int col2 = static_cast<int>(idx % cols2);
+        const int src_tok = sorted_token_indices[out_row];
+        if (src_tok >= 0 && src_tok < num_tokens) {
+            x_sorted[idx] = x[static_cast<int64_t>(src_tok) * cols2 + col2];
+        } else {
+            x_sorted[idx] = 0u;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void moe_gather_bf16_scalar_kernel(
+    const uint16_t* __restrict__ x,
+    const int32_t* __restrict__ sorted_token_indices,
+    uint16_t* __restrict__ x_sorted,
+    int64_t total_tokens,
+    int num_tokens,
+    int cols) {
+    const int64_t total = total_tokens * static_cast<int64_t>(cols);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t out_row = idx / cols;
+        const int col = static_cast<int>(idx % cols);
+        const int src_tok = sorted_token_indices[out_row];
+        if (src_tok >= 0 && src_tok < num_tokens) {
+            x_sorted[idx] = x[static_cast<int64_t>(src_tok) * cols + col];
+        } else {
+            x_sorted[idx] = 0u;
+        }
+    }
+}
+
 __global__ void moe_combine_kernel(
     const __nv_bfloat16* __restrict__ expert_out,
     const int32_t* __restrict__ tok_pos,
@@ -1450,6 +1519,62 @@ STRASSEN_EXPORT int moe_grouped_gemm_swiglu(
             inter_dim,
             k_in,
             gate_first);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int moe_gather_bf16(
+    const void* x,
+    const int32_t* sorted_token_indices,
+    void* x_sorted,
+    int64_t total_tokens,
+    int num_tokens,
+    int cols,
+    cudaStream_t stream) {
+    if (total_tokens < 0 || num_tokens < 0 || cols < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (total_tokens == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (x == nullptr || sorted_token_indices == nullptr || x_sorted == nullptr || num_tokens == 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const uintptr_t ptr_align =
+        reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(x_sorted);
+    if ((cols & 7) == 0 && (ptr_align & 15u) == 0u) {
+        const int cols8 = cols >> 3;
+        const int64_t total8 = total_tokens * static_cast<int64_t>(cols8);
+        const unsigned int blocks = strassen_moe::grid_1d_moe(total8, kThreads);
+        strassen_moe::moe_gather_bf16_vec8_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const uint4*>(x),
+            sorted_token_indices,
+            static_cast<uint4*>(x_sorted),
+            total_tokens,
+            num_tokens,
+            cols8);
+    } else if ((cols & 1) == 0 && (ptr_align & 3u) == 0u) {
+        const int cols2 = cols >> 1;
+        const int64_t total2 = total_tokens * static_cast<int64_t>(cols2);
+        const unsigned int blocks = strassen_moe::grid_1d_moe(total2, kThreads);
+        strassen_moe::moe_gather_bf16_vec2_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const uint32_t*>(x),
+            sorted_token_indices,
+            static_cast<uint32_t*>(x_sorted),
+            total_tokens,
+            num_tokens,
+            cols2);
+    } else {
+        const int64_t total = total_tokens * static_cast<int64_t>(cols);
+        const unsigned int blocks = strassen_moe::grid_1d_moe(total, kThreads);
+        strassen_moe::moe_gather_bf16_scalar_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const uint16_t*>(x),
+            sorted_token_indices,
+            static_cast<uint16_t*>(x_sorted),
+            total_tokens,
+            num_tokens,
+            cols);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

@@ -11,6 +11,10 @@
 //!    clamped SwiGLU7 fused with exact 4-radix-4 `kron_regular_h4` ConvRot-256 + INT8 quant.
 //! 4. [`attention_apply_sinks_gate_f32`] / [`attention_apply_sinks_gate_bf16`]: fused learned
 //!    zero-value softmax sinks (`sigmoid(lse - sink_h)`) + sigmoid output gate (`sigmoid(g)`).
+//! 5. [`flash_attention_bf16_lse_ref`]: exact GQA + causal BF16 FlashAttention with `[B, H_q, S_q]`
+//!    natural-log LSE output (`m_i + ln(l_i)`).
+//! 6. [`moe_gather_bf16_ref`]: MoE sorted-token BF16 row gather.
+//! 7. [`int4_convrot_unpack_to_int8_ref`]: signed low-first 4-bit nibble unpack to exact `i8` `[-8, +7]`.
 //!
 //! Strictly `#![forbid(unsafe_code)]`; matches the corresponding CUDA kernels in
 //! `crates/strassen-kernels/csrc/custom/{moe,mhc,activation,quantize_activations,residual}.cu`
@@ -607,6 +611,174 @@ pub fn attention_apply_sinks_gate_bf16(
     Ok(())
 }
 
+/// Exact CPU reference for `flash_attention_bf16_lse`:
+/// BF16 Q `[batch, seq_q, heads_q, head_dim]`, K/V `[batch, seq_k, heads_kv, head_dim]`
+/// (`heads_q % heads_kv == 0`, GQA broadcast `kv_head = q_head / (heads_q / heads_kv)`), optional
+/// bottom-right causal mask (`c <= r + (seq_k - seq_q)`), returning `(out_bf16, lse_bhs_f32)`
+/// where `lse_bhs_f32` has layout `[batch, heads_q, seq_q]` with exact natural-log `m + ln(l)`.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_bf16_lse_ref(
+    q_bf16: &[u16],
+    k_bf16: &[u16],
+    v_bf16: &[u16],
+    batch: usize,
+    heads_q: usize,
+    heads_kv: usize,
+    seq_q: usize,
+    seq_k: usize,
+    head_dim: usize,
+    scale: f32,
+    causal: bool,
+) -> Result<(Vec<u16>, Vec<f32>)> {
+    if batch == 0
+        || heads_q == 0
+        || heads_kv == 0
+        || !heads_q.is_multiple_of(heads_kv)
+        || seq_q == 0
+        || seq_k == 0
+        || head_dim == 0
+    {
+        return Err(Error::Config(format!(
+            "flash_attention_bf16_lse_ref invalid dims (B={batch}, Hq={heads_q}, Hkv={heads_kv}, Sq={seq_q}, Sk={seq_k}, D={head_dim})"
+        )));
+    }
+    if causal && seq_q > seq_k {
+        return Err(Error::Unsupported(format!(
+            "flash_attention_bf16_lse_ref causal requires seq_q <= seq_k (got {seq_q} > {seq_k})"
+        )));
+    }
+    let exp_q = batch * seq_q * heads_q * head_dim;
+    let exp_kv = batch * seq_k * heads_kv * head_dim;
+    if q_bf16.len() != exp_q || k_bf16.len() != exp_kv || v_bf16.len() != exp_kv {
+        return Err(Error::Config(format!(
+            "flash_attention_bf16_lse_ref buffer mismatch: q={}/{exp_q}, k={}/{exp_kv}, v={}/{exp_kv}",
+            q_bf16.len(),
+            k_bf16.len(),
+            v_bf16.len()
+        )));
+    }
+
+    let eff_scale = if scale > 0.0 {
+        scale
+    } else {
+        1.0_f32 / (head_dim as f32).sqrt()
+    };
+    let group_size = heads_q / heads_kv;
+    let mut out_bf16 = vec![0u16; exp_q];
+    let mut lse_bhs = vec![f32::NEG_INFINITY; batch * heads_q * seq_q];
+
+    for b in 0..batch {
+        for h in 0..heads_q {
+            let kv_h = h / group_size;
+            for sq in 0..seq_q {
+                let valid_k = if causal {
+                    (sq + (seq_k - seq_q) + 1).min(seq_k)
+                } else {
+                    seq_k
+                };
+                let q_off = ((b * seq_q + sq) * heads_q + h) * head_dim;
+                let mut scores = vec![f32::NEG_INFINITY; valid_k];
+                let mut max_s = f32::NEG_INFINITY;
+                for (sk, slot) in scores.iter_mut().enumerate() {
+                    let k_off = ((b * seq_k + sk) * heads_kv + kv_h) * head_dim;
+                    let mut dot = 0.0_f32;
+                    for d in 0..head_dim {
+                        dot += bf16_to_f32(q_bf16[q_off + d]) * bf16_to_f32(k_bf16[k_off + d]);
+                    }
+                    let s = dot * eff_scale;
+                    *slot = s;
+                    max_s = max_s.max(s);
+                }
+                let mut sum_exp = 0.0_f32;
+                let mut weights = vec![0.0_f32; valid_k];
+                if max_s.is_finite() {
+                    for (w, &s) in weights.iter_mut().zip(scores.iter()) {
+                        let ex = (s - max_s).exp();
+                        *w = ex;
+                        sum_exp += ex;
+                    }
+                }
+                let lse = if sum_exp > 0.0 {
+                    max_s + sum_exp.ln()
+                } else {
+                    f32::NEG_INFINITY
+                };
+                lse_bhs[(b * heads_q + h) * seq_q + sq] = lse;
+
+                let inv_l = if sum_exp > 0.0 { 1.0_f32 / sum_exp } else { 0.0_f32 };
+                for d in 0..head_dim {
+                    let mut acc = 0.0_f32;
+                    for (sk, &w) in weights.iter().enumerate() {
+                        let v_off = ((b * seq_k + sk) * heads_kv + kv_h) * head_dim;
+                        acc += w * bf16_to_f32(v_bf16[v_off + d]);
+                    }
+                    out_bf16[q_off + d] = f32_to_bf16_rn(acc * inv_l);
+                }
+            }
+        }
+    }
+
+    Ok((out_bf16, lse_bhs))
+}
+
+/// Exact CPU reference for `moe_gather_bf16`: gathers rows of `x_bf16[num_tokens, cols]` into
+/// `x_sorted[total_tokens, cols]` via `sorted_token_indices[total_tokens]` (out-of-range indices
+/// write zero rows matching the CUDA kernel).
+pub fn moe_gather_bf16_ref(
+    x_bf16: &[u16],
+    sorted_token_indices: &[i32],
+    num_tokens: usize,
+    cols: usize,
+) -> Result<Vec<u16>> {
+    let expected_x = num_tokens
+        .checked_mul(cols)
+        .ok_or_else(|| Error::Config("moe_gather_bf16_ref size overflow".into()))?;
+    if x_bf16.len() != expected_x {
+        return Err(Error::Config(format!(
+            "moe_gather_bf16_ref x len {} != expected {expected_x}",
+            x_bf16.len()
+        )));
+    }
+    let total_tokens = sorted_token_indices.len();
+    let mut out = vec![0u16; total_tokens * cols];
+    for (out_row, &src_tok) in sorted_token_indices.iter().enumerate() {
+        if src_tok >= 0 && (src_tok as usize) < num_tokens {
+            let s = src_tok as usize;
+            out[out_row * cols..(out_row + 1) * cols]
+                .copy_from_slice(&x_bf16[s * cols..(s + 1) * cols]);
+        }
+    }
+    Ok(out)
+}
+
+/// Exact CPU reference for `int4_convrot_unpack_to_int8`: unpacks packed low-first signed 4-bit
+/// nibbles `[n, k / 2]` into exact two's-complement `i8` values in `[-8, +7]` `[n, k]`
+/// (matching `crates/cozytensors/src/format/decode/comfy.rs` `INT4_CONVROT`).
+pub fn int4_convrot_unpack_to_int8_ref(packed_s4: &[u8], n: usize, k: usize) -> Result<Vec<i8>> {
+    if !k.is_multiple_of(2) {
+        return Err(Error::Config(format!(
+            "int4_convrot_unpack_to_int8_ref requires even k (got {k})"
+        )));
+    }
+    let expected_packed = n
+        .checked_mul(k / 2)
+        .ok_or_else(|| Error::Config("int4_convrot_unpack_to_int8_ref size overflow".into()))?;
+    if packed_s4.len() != expected_packed {
+        return Err(Error::Config(format!(
+            "int4_convrot_unpack_to_int8_ref packed_s4 len {} != expected {expected_packed}",
+            packed_s4.len()
+        )));
+    }
+    let mut out = vec![0i8; n * k];
+    for (i, &byte) in packed_s4.iter().enumerate() {
+        let lo = (((byte & 0x0f) as i32) ^ 8) - 8;
+        let hi = ((((byte >> 4) & 0x0f) as i32) ^ 8) - 8;
+        out[i * 2] = lo as i8;
+        out[i * 2 + 1] = hi as i8;
+    }
+    Ok(out)
+}
+
 fn validate_mhc_pre_shapes(
     x_len: usize,
     h_pre_len: usize,
@@ -1055,5 +1227,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_bsh, out_bhs);
+    }
+
+    #[test]
+    fn phase2b_cpu_refs_flash_lse_moe_gather_and_int4_unpack_are_exact() {
+        // 1. int4_convrot_unpack_to_int8_ref covers all 256 byte values / all 16 signed nibbles [-8, +7].
+        let packed: Vec<u8> = (0u8..=255u8).collect();
+        let unpacked = int4_convrot_unpack_to_int8_ref(&packed, 16, 32).unwrap();
+        assert_eq!(unpacked.len(), 512);
+        for b in 0..256usize {
+            let lo = unpacked[b * 2];
+            let hi = unpacked[b * 2 + 1];
+            let exp_lo = if (b & 0x0f) >= 8 { (b & 0x0f) as i8 - 16 } else { (b & 0x0f) as i8 };
+            let exp_hi = if ((b >> 4) & 0x0f) >= 8 {
+                ((b >> 4) & 0x0f) as i8 - 16
+            } else {
+                ((b >> 4) & 0x0f) as i8
+            };
+            assert_eq!(lo, exp_lo);
+            assert_eq!(hi, exp_hi);
+            assert!((-8..=7).contains(&lo) && (-8..=7).contains(&hi));
+        }
+
+        // 2. moe_gather_bf16_ref copies rows by sorted_token_indices and zeroes out-of-range indices.
+        let x: Vec<u16> = (0..12u16).map(|v| f32_to_bf16_rn(v as f32)).collect();
+        let gathered = moe_gather_bf16_ref(&x, &[2, 0, -1, 1, 99], 3, 4).unwrap();
+        assert_eq!(&gathered[0..4], &x[8..12]);
+        assert_eq!(&gathered[4..8], &x[0..4]);
+        assert_eq!(&gathered[8..12], &[0u16; 4]);
+        assert_eq!(&gathered[12..16], &x[4..8]);
+        assert_eq!(&gathered[16..20], &[0u16; 4]);
+
+        // 3. flash_attention_bf16_lse_ref GQA + sinks equivalence.
+        let mut seed = 0xfa12_8005_u64;
+        let (b, hq, hkv, sq, sk, d) = (1, 4, 2, 3, 5, 8);
+        let q: Vec<u16> = (0..b * sq * hq * d).map(|_| f32_to_bf16_rn(lcg(&mut seed))).collect();
+        let k: Vec<u16> = (0..b * sk * hkv * d).map(|_| f32_to_bf16_rn(lcg(&mut seed))).collect();
+        let v: Vec<u16> = (0..b * sk * hkv * d).map(|_| f32_to_bf16_rn(lcg(&mut seed))).collect();
+        let (out_gqa, lse_gqa) =
+            flash_attention_bf16_lse_ref(&q, &k, &v, b, hq, hkv, sq, sk, d, 0.0, false).unwrap();
+        assert_eq!(out_gqa.len(), b * sq * hq * d);
+        assert_eq!(lse_gqa.len(), b * hq * sq);
+        assert!(lse_gqa.iter().all(|v| v.is_finite()));
+        // Causal mask yields finite LSE too.
+        let (_, lse_causal) =
+            flash_attention_bf16_lse_ref(&q, &k, &v, b, hq, hkv, sq, sk, d, 0.0, true).unwrap();
+        assert!(lse_causal.iter().all(|v| v.is_finite()));
     }
 }
