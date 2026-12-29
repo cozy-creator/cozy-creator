@@ -418,17 +418,27 @@ fn a_script_waits_for_no_room_that_never_comes() {
         assert!(failed("Either").is_none(), "{:?}", failed("Either"));
         on_rental(false);
         comes(&project, "its end with both idle", async { while failed("Either").is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // Nor while the rental doesn't answer, and it says that it waits for it too.
+        api.machines.unreachable("rental", "connection refused".into());
+        makes(&api, &project, "Silent", "p-h3-image/generate").await;
+        renders(&api, &project, json!({"names": ["Silent"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
+        waits(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(failed("Silent").is_none(), "{:?}", failed("Silent"));
+        assert!(says("Silent")[0].ends_with("It waits, and goes on by itself once there's room or rental answers."), "{:?}", says("Silent"));
         // Nor while a machine that could take it is still on its way, and goes there once it's up.
         api.calcifer.maintenance_store().put_machine(&crate::runs::tests::rented(root.path(), "late", api::calcifer::MachineState::Booting)).unwrap();
         makes(&api, &project, "Late", "p-h3-image/generate").await;
         renders(&api, &project, json!({"names": ["Late"], "on": ["local", "late"], "no_enhance": true, "downloads": true, "unattended": true})).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(failed("Late").is_none(), "{:?}", failed("Late"));
-        // With room there it goes there.
+        // It answers, and with room there each goes there.
+        api.machines.observe("rental", api.machines.frame("rental").unwrap());
         free(&api, 60);
         makes(&api, &project, "There", "p-h3-image/generate").await;
         renders(&api, &project, json!({"names": ["There"], "on": ["local", "rental"], "no_enhance": true, "downloads": true, "unattended": true})).await;
         goes(&project, "There").await;
+        goes(&project, "Silent").await;
         assert!(failed("There").is_none_or(|why| why.code != "machine_disk_full"), "{:?}", failed("There"));
         api.down().await.unwrap();
     });

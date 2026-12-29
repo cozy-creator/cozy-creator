@@ -7131,7 +7131,10 @@ impl Walk {
                             if named {
                                 info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(short.map_or(&placement.offers[..], std::slice::from_ref)));
                             }
-                            let waits = if held.offer.roomless.as_ref().is_some_and(|disk| !disk.waits && !disk.never()) { " It waits, and goes on by itself once there's room." } else { "" };
+                            let room = held.offer.roomless.as_ref().is_some_and(|disk| !disk.waits && !disk.never()).then(|| "there's room".to_owned());
+                            let silent = job.on.iter().filter_map(|on| matches!(on, On::Machine(name) if api.machines.no_answer(name)).then(|| format!("{on} answers")));
+                            let until: Vec<String> = room.into_iter().chain(silent).collect();
+                            let waits = if until.is_empty() { String::new() } else { format!(" It waits, and goes on by itself once {}.", until.join(" or ")) };
                             roomless.push(Told::Warning { message: format!("{}: {}{}{waits}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
                         }
                     }
