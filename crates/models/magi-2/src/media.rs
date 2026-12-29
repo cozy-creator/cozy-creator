@@ -114,17 +114,12 @@ pub fn write_wav_pcm16_stereo(
 }
 
 /// Discover a working `libx264`-capable `ffmpeg` binary via `platform::tools::ffmpeg`
-/// (probing Cozy's managed `~/.cozy/tools`, system folders, and `PATH`).
+/// (probing system folders and `PATH`).
 pub fn resolve_ffmpeg_bin() -> Option<PathBuf> {
-    let tools_dir = std::env::var_os("COZY_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cozy")))
-        .unwrap_or_else(|| PathBuf::from(".cozy"))
-        .join("tools");
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|raw| std::env::split_paths(&raw).collect())
         .unwrap_or_default();
-    platform::tools::ffmpeg(&tools_dir, &path_dirs).map(|(found, _ffprobe)| found.path)
+    platform::tools::ffmpeg(Path::new(""), &path_dirs).map(|(found, _ffprobe)| found.path)
 }
 
 /// Convert a positive floating-point frame rate (e.g. `12.5`, `25.0`, `24.0`, `29.97`) into an

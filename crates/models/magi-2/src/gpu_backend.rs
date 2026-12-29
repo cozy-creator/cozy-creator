@@ -334,7 +334,7 @@ pub struct RealMagi2GpuBackend {
     config: RealMagi2GpuConfig,
     peak_vram_mib: f64,
     #[cfg(feature = "cuda")]
-    session: Option<cuda_impl::LoadedModelSession>,
+    session: std::sync::Mutex<Option<cuda_impl::LoadedModelSession>>,
 }
 
 impl RealMagi2GpuBackend {
@@ -344,7 +344,7 @@ impl RealMagi2GpuBackend {
             config,
             peak_vram_mib: 0.0,
             #[cfg(feature = "cuda")]
-            session: None,
+            session: std::sync::Mutex::new(None),
         }
     }
 
@@ -385,7 +385,11 @@ impl Magi2GpuBackend for RealMagi2GpuBackend {
         {
             // Drop any previously loaded model cleanly (e.g. Preview -> Stage-2 Refiner handoff)
             // so VRAM, pinned host memory, and NCCL communicators are released before loading.
-            self.session = None;
+            let slot = self
+                .session
+                .get_mut()
+                .map_err(|_| Magi2Error::Runtime("MAGI-2 GPU session lock poisoned".into()))?;
+            *slot = None;
             let (session, info) = cuda_impl::LoadedModelSession::load(
                 &self.config,
                 variant,
@@ -395,7 +399,7 @@ impl Magi2GpuBackend for RealMagi2GpuBackend {
                 vram_cap_bytes,
             )?;
             self.peak_vram_mib = self.peak_vram_mib.max(info.resident_vram_mib);
-            self.session = Some(session);
+            *slot = Some(session);
             Ok(info)
         }
     }
@@ -410,7 +414,11 @@ impl Magi2GpuBackend for RealMagi2GpuBackend {
         }
         #[cfg(feature = "cuda")]
         {
-            let session = self.session.as_mut().ok_or_else(|| {
+            let slot = self
+                .session
+                .get_mut()
+                .map_err(|_| Magi2Error::Runtime("MAGI-2 GPU session lock poisoned".into()))?;
+            let session = slot.as_mut().ok_or_else(|| {
                 Magi2Error::Runtime("RealMagi2GpuBackend::denoise_step called before load_model".into())
             })?;
             let out = session.denoise_step(input)?;
@@ -2772,7 +2780,8 @@ mod cuda_impl {
 
                     let mut b_tok_off = 0usize;
                     for (b_idx, branch) in branches.iter().enumerate() {
-                        let (ref d_cos, ref d_sin, rot_dim) = branch_ropes[b_idx];
+                        let (d_cos, d_sin, rot_dim) = &branch_ropes[b_idx];
+                        let rot_dim = *rot_dim;
                         let q_b = q_buf.ptr() + (b_tok_off * q_size * 2) as u64;
                         let k_b = k_buf.ptr() + (b_tok_off * kv_size * 2) as u64;
                         let v_b = v_buf.ptr() + (b_tok_off * kv_size * 2) as u64;
@@ -2992,12 +3001,12 @@ mod cuda_impl {
                         )?;
 
                         let (
-                            ref split_buf,
-                            ref merge_in_buf,
-                            ref ep_in_opt,
-                            ref ep_out_opt,
-                            ref head_x_opt,
-                            ref head_y_opt,
+                            split_buf,
+                            merge_in_buf,
+                            ep_in_opt,
+                            ep_out_opt,
+                            head_x_opt,
+                            head_y_opt,
                         ) = moe_bufs.as_ref().expect("moe_bufs");
 
                         // 1. Optional `split_linear`
