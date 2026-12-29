@@ -17,6 +17,8 @@ pub mod audio_vae;
 pub mod config;
 pub mod context;
 pub mod dit;
+pub mod media;
+pub mod pipeline;
 pub mod prompt;
 pub mod rope;
 pub mod sampler;
@@ -27,15 +29,22 @@ use tensorfs::format::Header;
 
 pub use audio_vae::{
     AudioLatentStats, EAR_VAE_DEFAULT_CHUNK_LATENTS, EAR_VAE_DEFAULT_HALO_LATENTS, EarVaeConfig,
-    EarVaeDecodeChunk, ear_vae_rotary_cos_sin, plan_ear_vae_decode_chunks,
-    record_ear_vae_oobleck_decoder_ops, record_ear_vae_oobleck_encoder_ops,
-    record_ear_vae_transformer_ops,
+    EarVaeDecodeChunk, Magi2AudioDecoderKind, STABLE_AUDIO_OPEN_DEFAULT_CHUNK_LATENTS,
+    STABLE_AUDIO_OPEN_DEFAULT_HALO_LATENTS, STABLE_AUDIO_OPEN_HOP_SAMPLES,
+    STABLE_AUDIO_OPEN_PREVIEW_LATENT_FPS, STABLE_AUDIO_OPEN_SAMPLE_RATE, StableAudioOpenConfig,
+    decode_ear_vae_latents, decode_stable_audio_open_latents, ear_vae_rotary_cos_sin,
+    fuse_weight_norm_dim0, load_audio_latent_stats, load_ear_vae_weights,
+    load_stable_audio_open_decoder_weights, plan_ear_vae_decode_chunks,
+    plan_stable_audio_decode_chunks, record_ear_vae_oobleck_decoder_ops,
+    record_ear_vae_oobleck_encoder_ops, record_ear_vae_transformer_ops,
+    record_stable_audio_oobleck_decoder_ops,
 };
 pub use config::{
     COZY_ARCH_EAR_VAE_AUDIO, COZY_ARCH_MAGI2_DIT, COZY_ARCH_MAGI2_PREVIEW,
-    COZY_ARCH_MAGI2_REFINER, COZY_ARCH_MAGI2_TURBO_VAED, DataProxyConfig, LocalWindowAttnConfig,
-    Magi2Config, Magi2Error, Magi2EvalConfig, Magi2Variant, MhcConfig, MhcStyle, MoeConfig,
-    MoeExpertLayout, NUM_MODALITY, ParameterAccounting, Result, SwiGlu7Layout,
+    COZY_ARCH_MAGI2_REFINER, COZY_ARCH_MAGI2_TURBO_VAED, COZY_ARCH_STABLE_AUDIO_OPEN,
+    DataProxyConfig, LocalWindowAttnConfig, Magi2Config, Magi2Error, Magi2EvalConfig, Magi2Variant,
+    MhcConfig, MhcStyle, MoeConfig, MoeExpertLayout, NUM_MODALITY, ParameterAccounting, Result,
+    SwiGlu7Layout,
 };
 pub use context::{
     ForwardContext, Modality, build_step_time_features, inject_time_features_inplace,
@@ -50,14 +59,29 @@ pub use dit::{
     record_swiglu7_ops, refiner_3d_block_window_visible, rms_norm_f32, sinkhorn_knopp_f32,
     swiglu7_f32, swiglu7_scalar,
 };
+pub use media::{
+    MAGI2_AUDIO_SAMPLE_RATE, Magi2Mp4MuxConfig, Magi2Mp4MuxSummary, build_contact_sheet_rgb8,
+    encode_wav_pcm16_stereo, fps_to_rational, mux_rgb8_frames_to_mp4, resolve_ffmpeg_bin,
+    select_contact_sheet_indices, write_contact_sheet_png, write_wav_pcm16_stereo,
+};
+pub use pipeline::{
+    Magi2CheckpointConverter, Magi2ConvertReport, Magi2ConvertRequest, Magi2DistTopology,
+    Magi2GenerateReport, Magi2GenerateRequest, Magi2GpuBackend, Magi2KernelParityItem,
+    Magi2KernelParityReport, Magi2LoadedModelInfo, Magi2QuantFormat, Magi2StepInput,
+    Magi2StepOutput, UnwiredDitGpuBackend, UnwiredMagi2Converter, merge_cfg_step_velocities,
+    run_magi2_convert, run_magi2_generate, sample_gaussian_latents_f32,
+    trilinear_upsample_ncthw_align_corners_f32,
+};
 pub use prompt::{
-    AUDIO_PLACEHOLDER, FEATURE_DIM, FEATURE_LAYER, MAGI2_PROMPT_RULES, MAX_PROMPT_TOKENS,
-    Magi2ChatMessage, QWEN_IM_END, QWEN_IM_START, QWEN_MAX_VIDEO_FRAMES, QWEN_VIDEO_FPS,
-    QWEN35_27B_NUM_LAYERS, ReferenceSlotKind, STRASSEN_MEDIA_PLACEHOLDER, SplitBpeTokenization,
-    SplitBpeTokenizer, USER_PROMPT_DELIMITER, USER_PROMPT_LABEL, USER_PROMPT_MARKER,
-    build_split_bpe_token_ids, format_magi2_chat_message, qwen35_text_encode_request,
-    qwen35_text_encode_spec, rebuild_prompt_suffix_ids, slice_prompt_suffix_hidden,
-    validate_qwen35_27b_config,
+    AUDIO_PLACEHOLDER, DEFAULT_PREVIEW_NEGATIVE_PROMPT, FEATURE_DIM, FEATURE_LAYER,
+    MAGI2_PROMPT_RULES, MAX_PROMPT_TOKENS, Magi2ChatMessage, Magi2PromptEmbeds,
+    NULL_PROMPT_EMBEDS_KEY, PROMPT_EMBEDS_KEY, PromptEncodeOptions, QWEN_IM_END, QWEN_IM_START,
+    QWEN_MAX_VIDEO_FRAMES, QWEN_VIDEO_FPS, QWEN35_27B_NUM_LAYERS, ReferenceSlotKind,
+    STRASSEN_MEDIA_PLACEHOLDER, SplitBpeTokenization, SplitBpeTokenizer, USER_PROMPT_DELIMITER,
+    USER_PROMPT_LABEL, USER_PROMPT_MARKER, build_split_bpe_token_ids, encode_prompt_or_load_file,
+    format_magi2_chat_message, load_prompt_embeds_safetensors, qwen35_text_encode_request,
+    qwen35_text_encode_spec, rebuild_prompt_suffix_ids, save_prompt_embeds_safetensors,
+    slice_prompt_suffix_hidden, validate_qwen35_27b_config,
 };
 pub use rope::{
     FourierRope, MagiClock, REFERENCE_VIDEO_FPS, ROPE_THETA, ReferenceCoordSpecs, apply_rope_f32,
@@ -65,15 +89,16 @@ pub use rope::{
 };
 pub use sampler::{
     DualStreamSchedule, EAR_VAE_HOP_SAMPLES, EAR_VAE_SAMPLE_RATE, MagCacheConfig,
-    MagCacheController, MagCacheDecision, cfg_merge_velocity_f32, euler_step_f32,
-    hold_first_frame_i2v, latent_lengths, shift_sigma, shifted_schedule, shifted_schedule_from,
-    stream_seed, tail_frames,
+    MagCacheController, MagCacheDecision, apply_refiner_noise_f32, cfg_merge_velocity_f32,
+    euler_step_f32, hold_first_frame_i2v, latent_lengths, preview_latent_lengths, shift_sigma,
+    shifted_schedule, shifted_schedule_from, stream_seed, tail_frames, zero_snr_ddpm_sigma,
 };
 pub use vae::{
-    TurboVaedConfig, TurboVaedTemporalWindow, WAN22_CAUSAL_CACHE_T, WAN22_LATENT_MEAN,
-    WAN22_LATENT_STD, Wan22CausalEncodeChunk, Wan22VaeEncoderConfig, build_turbo_vaed_tile_plan,
-    plan_turbo_vaed_windows, plan_wan22_causal_encode_chunks, record_turbo_vaed_chunk_ops,
-    record_wan22_frame_encoder_ops,
+    TurboVaedConfig, TurboVaedDecodedVideo, TurboVaedTemporalWindow, TurboVaedWindowShard,
+    WAN22_CAUSAL_CACHE_T, WAN22_LATENT_MEAN, WAN22_LATENT_STD, Wan22CausalEncodeChunk,
+    Wan22VaeEncoderConfig, build_turbo_vaed_tile_plan, decode_turbo_vaed_to_rgb8,
+    denormalize_wan22_latents, load_turbo_vaed_weights, plan_turbo_vaed_windows,
+    plan_wan22_causal_encode_chunks, record_turbo_vaed_chunk_ops, record_wan22_frame_encoder_ops,
 };
 
 /// Canonical license string required inside [`NonCommercialAttestation`] for `Flagship482B`.
@@ -175,12 +200,16 @@ pub struct Magi2ComponentManifest {
 impl Magi2ComponentManifest {
     /// Canonical `cozytensors/2` component architecture tags for `variant`.
     pub const fn for_variant(variant: Magi2Variant) -> Self {
+        let audio_vae_arch = match variant {
+            Magi2Variant::Preview114B | Magi2Variant::Refiner7B => COZY_ARCH_STABLE_AUDIO_OPEN,
+            Magi2Variant::Flagship482B => COZY_ARCH_EAR_VAE_AUDIO,
+        };
         Self {
             variant,
             dit_arch: variant.arch(),
             text_encoder_arch: tensorfs::format::COZY_ARCH_QWEN3_5_LM,
             video_decoder_arch: COZY_ARCH_MAGI2_TURBO_VAED,
-            audio_vae_arch: COZY_ARCH_EAR_VAE_AUDIO,
+            audio_vae_arch,
         }
     }
 }
@@ -268,7 +297,7 @@ mod tests {
         .unwrap();
         assert_eq!(preview.manifest.dit_arch, COZY_ARCH_MAGI2_PREVIEW);
         assert_eq!(preview.manifest.video_decoder_arch, COZY_ARCH_MAGI2_TURBO_VAED);
-        assert_eq!(preview.manifest.audio_vae_arch, COZY_ARCH_EAR_VAE_AUDIO);
+        assert_eq!(preview.manifest.audio_vae_arch, COZY_ARCH_STABLE_AUDIO_OPEN);
 
         let refiner = Magi2PipelineScaffold::open(
             Magi2Config::refiner_7b(),

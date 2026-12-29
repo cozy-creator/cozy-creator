@@ -16,6 +16,7 @@ default = []
 cuda = ["strassen/cuda", "strassen-model/cuda", "qwen-lm/cuda"]
 
 [dependencies]
+platform = { workspace = true, features = ["seams-core"] }
 qwen-lm = { path = "../qwen-lm" }
 serde.workspace = true
 serde_json.workspace = true

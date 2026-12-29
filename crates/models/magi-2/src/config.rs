@@ -33,8 +33,12 @@ pub const COZY_ARCH_MAGI2_REFINER: &str = "cozy.magi2.refiner/1";
 pub const COZY_ARCH_MAGI2_TURBO_VAED: &str = "cozy.magi2.turbo_vaed/1";
 
 /// Canonical `cozytensors/2` MIME-style architecture tag for EAR_VAE 44.1 kHz stereo audio VAE
-/// (Apache 2.0).
+/// (Apache 2.0, Flagship 482B).
 pub const COZY_ARCH_EAR_VAE_AUDIO: &str = "cozy.ear_vae.audio/1";
+
+/// Canonical `cozytensors/2` MIME-style architecture tag for Stable Audio Open 1.0 Oobleck
+/// 44.1 kHz stereo audio VAE (Apache 2.0, Preview 114B).
+pub const COZY_ARCH_STABLE_AUDIO_OPEN: &str = "cozy.stable_audio_open.vae/1";
 
 /// Number of modalities in MAGI-2 (`VIDEO = 0`, `AUDIO = 1`, `TEXT = 2`).
 pub const NUM_MODALITY: usize = 3;
@@ -52,6 +56,12 @@ pub enum Magi2Error {
     Prompt(String),
     #[error("MAGI-2 sampler error: {0}")]
     Sampler(String),
+    #[error("MAGI-2 I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("MAGI-2 media error: {0}")]
+    Media(#[from] strassen_media::MediaError),
+    #[error("MAGI-2 runtime error: {0}")]
+    Runtime(String),
     #[error("MAGI-2 strassen error: {0}")]
     Strassen(#[from] strassen::AuthorError),
     #[error("MAGI-2 model error: {0}")]

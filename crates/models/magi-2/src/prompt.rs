@@ -9,10 +9,15 @@
 //!   split `"\n"` BPE suffix reconstruction)
 //! - `mesmerlord/ComfyUI-MAGI2Wrapper/backend/text.py` (`_tokens`, `_rebuild_prompt_suffix`)
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use qwen_lm::qwen3_5::{self, Qwen35Config};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use strassen::adapter::SafetensorsArchive;
 use strassen::prelude::{LayerPack, Media, Overflow, Tap, Taps, TextEncode, Tokenizer};
-use strassen_model::TextEncodeRequest;
+use strassen_model::{TextEncodeRequest, TextEncoderService, encode_f32_safetensors};
 
 use crate::config::{Magi2Error, Result};
 
@@ -61,6 +66,287 @@ pub const QWEN_IM_END: &str = "<|im_end|>";
 
 /// Media placeholder sentinel used by Strassen's native multimodal VLM encoder (`qwen-lm`).
 pub const STRASSEN_MEDIA_PLACEHOLDER: &str = "<__media__>";
+
+/// Verbatim default negative prompt used by `SandAI-org/MAGI-2-preview/inference/pipeline/inference_engine.py`
+/// when `use_negative_prompt = true` for CFG-merged Preview 114B / Refiner 7B sampling.
+pub const DEFAULT_PREVIEW_NEGATIVE_PROMPT: &str = concat!(
+    "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, ",
+    "overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly ",
+    "drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, still picture, messy ",
+    "background, three legs, many people in the background, walking backwards",
+    ", low quality, worst quality, poor quality, noise, background noise, hiss, hum, buzz, crackle, static, ",
+    "compression artifacts, MP3 artifacts, digital clipping, distortion, muffled, muddy, unclear, echo, reverb, ",
+    "room echo, over-reverberated, hollow sound, distant, washed out, harsh, shrill, piercing, grating, tinny, ",
+    "thin sound, boomy, bass-heavy, flat EQ, over-compressed, abrupt cut, jarring transition, sudden silence, ",
+    "looping artifact, music, instrumental, sirens, alarms, crowd noise, unrelated sound effects, chaotic, ",
+    "disorganized, messy, cheap sound",
+    ", emotionless, flat delivery, deadpan, lifeless, apathetic, robotic, mechanical, monotone, flat intonation, ",
+    "undynamic, boring, reading from a script, AI voice, synthetic, text-to-speech, TTS, insincere, fake emotion, ",
+    "exaggerated, overly dramatic, melodramatic, cheesy, cringey, hesitant, unconfident, tired, weak voice, ",
+    "stuttering, stammering, mumbling, slurred speech, mispronounced, bad articulation, lisp, vocal fry, creaky ",
+    "voice, mouth clicks, lip smacks, wet mouth sounds, heavy breathing, audible inhales, plosives, p-pops, ",
+    "coughing, clearing throat, sneezing, speaking too fast, rushed, speaking too slow, dragged out, unnatural ",
+    "pauses, awkward silence, choppy, disconnected, multiple speakers, two voices, background talking, out of tune, ",
+    "off-key, autotune artifacts"
+);
+
+/// Canonical safetensors key for positive MAGI-2 prompt embeddings `[seq_len, 5120]`.
+pub const PROMPT_EMBEDS_KEY: &str = "prompt_embeds";
+
+/// Canonical safetensors key for unconditional / negative MAGI-2 prompt embeddings `[null_seq_len, 5120]`.
+pub const NULL_PROMPT_EMBEDS_KEY: &str = "null_prompt_embeds";
+
+/// Encoded or preloaded MAGI-2 Qwen3.5-27B layer-61 text embeddings (`hidden_dim == 5120`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Magi2PromptEmbeds {
+    /// Positive prompt suffix hidden states `[seq_len, hidden_dim]` F32.
+    pub prompt_embeds: Vec<f32>,
+    pub seq_len: usize,
+    pub hidden_dim: usize,
+    /// Optional unconditional / negative prompt hidden states `[null_seq_len, hidden_dim]` F32
+    /// (populated for CFG variants such as `Preview114B` / `Refiner7B`).
+    pub null_prompt_embeds: Option<Vec<f32>>,
+    pub null_seq_len: usize,
+    /// Origin telemetry string (`"safetensors:<path>"` or `"qwen3.5-27b:live"`).
+    pub source: String,
+}
+
+/// Options controlling [`encode_prompt_or_load_file`].
+pub struct PromptEncodeOptions<'a> {
+    /// Precomputed `.safetensors` prompt embedding file (`--prompt-embeds`). When set, bypasses
+    /// live Qwen3.5-27B encoding and loads exact deterministic `[seq_len, 5120]` tensors in ~50 ms.
+    pub prompt_embeds_path: Option<&'a Path>,
+    /// Optional output `.safetensors` path (`--save-prompt-embeds`) to persist encoded embeddings
+    /// for subsequent single-GPU vs multi-GPU benchmark runs.
+    pub save_prompt_embeds_path: Option<&'a Path>,
+    /// Live `qwen-lm`-backed [`TextEncoderService`] (tapping `FEATURE_LAYER = 61`, width `5120`).
+    pub text_encoder: Option<&'a dyn TextEncoderService>,
+    /// Optional tokenizer used to compute exact split-`"\n"` `prompt_start` before invoking
+    /// `text_encoder`; when `None`, falls back to `drop_prefix` on the verbatim header string.
+    pub tokenizer: Option<&'a dyn SplitBpeTokenizer>,
+    /// Whether an unconditional / negative prompt embedding is also required (CFG variants).
+    pub include_uncond: bool,
+}
+
+/// Load deterministic MAGI-2 prompt embeddings (`[seq_len, 5120]` or `[1, seq_len, 5120]`) from a
+/// `.safetensors` file (accepting `prompt_embeds`, `text_embeds`, or `txt_feat`, plus optional
+/// `null_prompt_embeds` / `uncond_prompt_embeds`).
+pub fn load_prompt_embeds_safetensors(path: &Path) -> Result<Magi2PromptEmbeds> {
+    let archive = SafetensorsArchive::from_file(path)
+        .map_err(|e| Magi2Error::Prompt(format!("read prompt embeds {}: {e}", path.display())))?;
+    let pos_view = archive
+        .get(PROMPT_EMBEDS_KEY)
+        .or_else(|| archive.get("text_embeds"))
+        .or_else(|| archive.get("txt_feat"))
+        .or_else(|| archive.iter().next())
+        .ok_or_else(|| {
+            Magi2Error::Prompt(format!(
+                "prompt embeds file {} contains no tensors",
+                path.display()
+            ))
+        })?;
+    let (seq_len, hidden_dim) = parse_2d_or_3d_embed_shape(pos_view.name, pos_view.shape)?;
+    let prompt_embeds = pos_view
+        .to_f32_vec()
+        .map_err(|e| Magi2Error::Prompt(format!("decode {}: {e}", pos_view.name)))?;
+    if !prompt_embeds.iter().all(|v| v.is_finite()) {
+        return Err(Magi2Error::Prompt(format!(
+            "prompt embeds {} contain non-finite values",
+            path.display()
+        )));
+    }
+
+    let (null_prompt_embeds, null_seq_len) = if let Some(neg_view) = archive
+        .get(NULL_PROMPT_EMBEDS_KEY)
+        .or_else(|| archive.get("uncond_prompt_embeds"))
+        .or_else(|| archive.get("negative_prompt_embeds"))
+    {
+        let (n_seq, n_dim) = parse_2d_or_3d_embed_shape(neg_view.name, neg_view.shape)?;
+        if n_dim != hidden_dim {
+            return Err(Magi2Error::Shape(format!(
+                "null prompt embeds dim {n_dim} != positive dim {hidden_dim}"
+            )));
+        }
+        let vals = neg_view
+            .to_f32_vec()
+            .map_err(|e| Magi2Error::Prompt(format!("decode {}: {e}", neg_view.name)))?;
+        if !vals.iter().all(|v| v.is_finite()) {
+            return Err(Magi2Error::Prompt(format!(
+                "null prompt embeds {} contain non-finite values",
+                path.display()
+            )));
+        }
+        (Some(vals), n_seq)
+    } else {
+        (None, 0)
+    };
+
+    Ok(Magi2PromptEmbeds {
+        prompt_embeds,
+        seq_len,
+        hidden_dim,
+        null_prompt_embeds,
+        null_seq_len,
+        source: format!("safetensors:{}", path.display()),
+    })
+}
+
+fn parse_2d_or_3d_embed_shape(name: &str, shape: &[usize]) -> Result<(usize, usize)> {
+    let (seq, dim) = match shape {
+        [s, d] => (*s, *d),
+        [1, s, d] => (*s, *d),
+        _ => {
+            return Err(Magi2Error::Shape(format!(
+                "prompt embeds tensor {name:?} has shape {shape:?}, expected [S, {FEATURE_DIM}] or [1, S, {FEATURE_DIM}]"
+            )));
+        }
+    };
+    if dim != FEATURE_DIM || seq == 0 {
+        return Err(Magi2Error::Shape(format!(
+            "prompt embeds tensor {name:?} expected non-empty [S, {FEATURE_DIM}], got [{seq}, {dim}]"
+        )));
+    }
+    Ok((seq, dim))
+}
+
+/// Persist MAGI-2 Qwen3.5-27B prompt embeddings (plus optional CFG unconditional embeddings) to
+/// a `.safetensors` file for deterministic 50 ms reuse across benchmark runs.
+pub fn save_prompt_embeds_safetensors(
+    path: &Path,
+    embeds: &Magi2PromptEmbeds,
+    prompt_text: &str,
+) -> Result<()> {
+    if embeds.hidden_dim != FEATURE_DIM || embeds.prompt_embeds.len() != embeds.seq_len * FEATURE_DIM {
+        return Err(Magi2Error::Shape(format!(
+            "cannot save prompt embeds: len {} != {} * {}",
+            embeds.prompt_embeds.len(),
+            embeds.seq_len,
+            embeds.hidden_dim
+        )));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(prompt_text.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex_digest = String::with_capacity(64);
+    for b in digest {
+        hex_digest.push_str(&format!("{b:02x}"));
+    }
+
+    let mut meta = BTreeMap::new();
+    meta.insert("model".to_owned(), "qwen3.5-27b".to_owned());
+    meta.insert("feature_layer".to_owned(), FEATURE_LAYER.to_string());
+    meta.insert("feature_dim".to_owned(), FEATURE_DIM.to_string());
+    meta.insert("prompt_sha256".to_owned(), hex_digest);
+
+    let pos_shape = [embeds.seq_len, embeds.hidden_dim];
+    let neg_shape = [embeds.null_seq_len, embeds.hidden_dim];
+    let mut tensors: Vec<(&str, &[usize], &[f32])> =
+        vec![(PROMPT_EMBEDS_KEY, &pos_shape[..], embeds.prompt_embeds.as_slice())];
+    if let Some(ref null_emb) = embeds.null_prompt_embeds
+        && embeds.null_seq_len > 0
+    {
+        tensors.push((NULL_PROMPT_EMBEDS_KEY, &neg_shape[..], null_emb.as_slice()));
+    }
+
+    let max_bytes = 512 * 1024 * 1024;
+    let bytes = encode_f32_safetensors(&meta, &tensors, max_bytes)
+        .map_err(|e| Magi2Error::Prompt(format!("encode prompt embeds safetensors: {e}")))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Encode a MAGI-2 prompt via live `Qwen3.5-27B` (`qwen-lm`, `FEATURE_LAYER = 61`, verbatim
+/// Chinese `MAGI2_PROMPT_RULES`, split `"\n"` BPE suffix slicing) OR load exact precomputed
+/// embeddings from `--prompt-embeds <path.safetensors>`, optionally saving to
+/// `--save-prompt-embeds <path.safetensors>`.
+pub fn encode_prompt_or_load_file(
+    prompt: &str,
+    negative_prompt: Option<&str>,
+    references: &[ReferenceSlotKind],
+    opts: &PromptEncodeOptions<'_>,
+) -> Result<Magi2PromptEmbeds> {
+    let mut result = if let Some(path) = opts.prompt_embeds_path {
+        load_prompt_embeds_safetensors(path)?
+    } else {
+        let te = opts.text_encoder.ok_or_else(|| {
+            Magi2Error::Prompt(
+                "either --prompt-embeds <file.safetensors> or a live Qwen3.5-27B --text-encoder must be provided"
+                    .into(),
+            )
+        })?;
+        let (pos_embeds, pos_seq) =
+            encode_single_magi2_prompt(prompt, references, te, opts.tokenizer)?;
+        let (null_prompt_embeds, null_seq_len) = if opts.include_uncond {
+            let neg = negative_prompt.unwrap_or(DEFAULT_PREVIEW_NEGATIVE_PROMPT);
+            let (neg_emb, neg_seq) = encode_single_magi2_prompt(neg, &[], te, opts.tokenizer)?;
+            (Some(neg_emb), neg_seq)
+        } else {
+            (None, 0)
+        };
+        Magi2PromptEmbeds {
+            prompt_embeds: pos_embeds,
+            seq_len: pos_seq,
+            hidden_dim: FEATURE_DIM,
+            null_prompt_embeds,
+            null_seq_len,
+            source: "qwen3.5-27b:live".to_owned(),
+        }
+    };
+
+    if opts.include_uncond && result.null_prompt_embeds.is_none() {
+        // Precomputed file had only positive embeddings: fall back to a zero unconditional row
+        // matching upstream `get_null_feature()` when `use_negative_prompt = false`.
+        result.null_prompt_embeds = Some(vec![0.0_f32; FEATURE_DIM]);
+        result.null_seq_len = 1;
+    }
+
+    if let Some(save_path) = opts.save_prompt_embeds_path {
+        save_prompt_embeds_safetensors(save_path, &result, prompt)?;
+    }
+
+    Ok(result)
+}
+
+fn encode_single_magi2_prompt(
+    prompt: &str,
+    references: &[ReferenceSlotKind],
+    te: &dyn TextEncoderService,
+    tokenizer: Option<&dyn SplitBpeTokenizer>,
+) -> Result<(Vec<f32>, usize)> {
+    let msg = format_magi2_chat_message(prompt, references);
+    let mut req = if let Some(tok) = tokenizer {
+        let split = build_split_bpe_token_ids(prompt, references, tok)?;
+        qwen35_text_encode_request(&msg.full_chat_text, split.prompt_start)
+    } else {
+        let prefix_with_delim = format!(
+            "{QWEN_IM_START}user\n{}{USER_PROMPT_DELIMITER}",
+            msg.user_prefix_until_label
+        );
+        qwen35_text_encode_request(&msg.full_chat_text, 0).with_drop_prefix(prefix_with_delim)
+    };
+    req.expected_hidden_dim = Some(FEATURE_DIM);
+
+    let out = te.encode(&req)?;
+    let vals = out.to_f32_vec();
+    let seq_len = out.token_count;
+    if seq_len == 0 || vals.len() != seq_len * FEATURE_DIM {
+        return Err(Magi2Error::Shape(format!(
+            "Qwen3.5-27B text encoder returned {} floats for token_count={seq_len} (expected {seq_len}*{FEATURE_DIM})",
+            vals.len()
+        )));
+    }
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Err(Magi2Error::Prompt(
+            "Qwen3.5-27B text encoder returned non-finite values".into(),
+        ));
+    }
+    Ok((vals, seq_len))
+}
 
 /// Ordered reference-slot kind seen by Qwen3.5 in the joint conditioning message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -500,5 +786,69 @@ mod tests {
         assert_eq!(req.expected_hidden_dim, Some(5120));
         assert_eq!(req.drop_idx, 4);
         assert!(!req.include_final_norm);
+    }
+
+    #[test]
+    fn prompt_embeds_safetensors_roundtrip_and_service_dispatch() {
+        struct MockQwen35Service;
+        impl TextEncoderService for MockQwen35Service {
+            fn encode(
+                &self,
+                req: &TextEncodeRequest,
+            ) -> strassen_model::Result<strassen_model::TextEncodeOutput> {
+                assert_eq!(req.layer_indices, vec![FEATURE_LAYER as i32]);
+                assert_eq!(req.max_layer, Some(FEATURE_LAYER + 1));
+                assert!(!req.include_final_norm);
+                assert_eq!(req.expected_hidden_dim, Some(FEATURE_DIM));
+                let seq = if req.prompt.contains("uncond_marker") { 2 } else { 3 };
+                let vals: Vec<f32> = (0..seq * FEATURE_DIM)
+                    .map(|i| ((i % 97) as f32) * 0.01)
+                    .collect();
+                Ok(strassen_model::TextEncodeOutput::from_f32(vals, seq, FEATURE_DIM))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "magi2_prompt_embeds_test_{}.safetensors",
+            std::process::id()
+        ));
+        let svc = MockQwen35Service;
+        let tok = MergingNewlineMockTokenizer;
+        let encoded = encode_prompt_or_load_file(
+            "The cat",
+            Some("uncond_marker"),
+            &[],
+            &PromptEncodeOptions {
+                prompt_embeds_path: None,
+                save_prompt_embeds_path: Some(&tmp),
+                text_encoder: Some(&svc),
+                tokenizer: Some(&tok),
+                include_uncond: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(encoded.seq_len, 3);
+        assert_eq!(encoded.null_seq_len, 2);
+        assert_eq!(encoded.source, "qwen3.5-27b:live");
+
+        // Reload from saved .safetensors without touching text_encoder!
+        let reloaded = encode_prompt_or_load_file(
+            "The cat",
+            None,
+            &[],
+            &PromptEncodeOptions {
+                prompt_embeds_path: Some(&tmp),
+                save_prompt_embeds_path: None,
+                text_encoder: None,
+                tokenizer: None,
+                include_uncond: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(reloaded.seq_len, 3);
+        assert_eq!(reloaded.null_seq_len, 2);
+        assert_eq!(reloaded.prompt_embeds, encoded.prompt_embeds);
+        assert_eq!(reloaded.null_prompt_embeds, encoded.null_prompt_embeds);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -3657,6 +3657,22 @@ impl CudaBlockGraphRuntime {
         Ok(())
     }
 
+    /// Capture a closure of compute-stream kernel launches into `block_graphs[block]` for
+    /// zero-overhead replay via [`Self::launch_block_graph`].
+    pub fn capture_block_graph<F>(&mut self, block: usize, record: F) -> Result<()>
+    where
+        F: FnOnce(&Self) -> Result<()>,
+    {
+        self.begin_stream_capture_classified()
+            .map_err(|(err, _)| err)?;
+        if let Err(err) = record(self) {
+            self.abort_stream_capture();
+            return Err(err);
+        }
+        self.end_and_store_block_graph_classified(block)
+            .map_err(|(err, _)| err)
+    }
+
     /// Abort an active stream capture on `compute_stream` and destroy the discarded `CUgraph`.
     /// Must ONLY be called when a segment is actively open (`segment_open == true`).
     pub fn abort_stream_capture(&self) {

@@ -9,11 +9,18 @@
 //! - `SandAI-org/MAGI-2/inference/model/turbo_vaed.py` & `mesmerlord/ComfyUI-MAGI2Wrapper/backend/turbo_vaed.py`
 //! - `SandAI-org/MAGI-2/inference/model/vae2_2.py` & `mesmerlord/ComfyUI-MAGI2Wrapper/backend/vae2_2.py`
 
+use std::path::Path;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use strassen::Engine;
+use strassen::adapter::SafetensorsArchive;
+use strassen::author::{CheckpointMount, CheckpointWeightStore};
 use strassen::prelude::*;
 use strassen_media::tiling::CausalTemporalDecodePlan;
 use strassen_model::tiled_vae::{SpatialBlendMode, TiledVaePlan};
+use strassen_model::{HostAuthorSession, LocalRunHarness};
 
 use crate::config::{Magi2Error, Result};
 
@@ -64,8 +71,8 @@ pub struct TurboVaedConfig {
 }
 
 impl TurboVaedConfig {
-    /// Canonical released `sand-ai/MAGI-2-TurboVAED` config.
-    pub fn canonical() -> Self {
+    /// Canonical released `sand-ai/MAGI-2-TurboVAED` config (Flagship 482B).
+    pub fn flagship_default() -> Self {
         Self {
             latent_channels: 48,
             out_channels: 3,
@@ -81,6 +88,19 @@ impl TurboVaedConfig {
             resnet_norm_eps: 1e-6,
             use_unpatchify: true,
         }
+    }
+
+    /// Canonical `sand-ai/MAGI-2-preview/turbo_vae/TurboV3-Wan22-TinyShallow_7_7.json` config
+    /// (Apache-2.0 Preview 114B + 1080p Refiner 7B). Shares identical decoder topology with
+    /// `MAGI-2-TurboVAED` (`[64, 128, 256, 512]`, `[2, 2, 2, 3, 3]`, `patch_size = 2`,
+    /// `first_chunk_size = 7`, `step_size = 7`, `use_unpatchify = true`).
+    pub fn preview_tiny_shallow_7_7() -> Self {
+        Self::flagship_default()
+    }
+
+    /// Alias for [`Self::flagship_default`].
+    pub fn canonical() -> Self {
+        Self::flagship_default()
     }
 
     /// Parse `sand-ai/MAGI-2-TurboVAED/config.json`.
@@ -406,6 +426,340 @@ pub fn record_turbo_vaed_chunk_ops<'g>(
     ops.reshape(perm, [b, cfg.out_channels, t, h * p, w * p])
 }
 
+/// Multi-GPU temporal window sharding descriptor matching `strassen_model::tiled_vae` distributed
+/// decode: partitions overlapping `TurboVAED` windows across `world_size` ranks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurboVaedWindowShard {
+    pub rank: usize,
+    pub world_size: usize,
+}
+
+impl TurboVaedWindowShard {
+    pub fn new(rank: usize, world_size: usize) -> Result<Self> {
+        if world_size == 0 || rank >= world_size {
+            return Err(Magi2Error::Config(format!(
+                "invalid TurboVaedWindowShard rank={rank}, world_size={world_size}"
+            )));
+        }
+        Ok(Self { rank, world_size })
+    }
+
+    /// Return the subset of `(window_index, window)` assigned to this rank using contiguous block
+    /// partitioning so each GPU decodes a contiguous temporal span.
+    pub fn assign_windows(
+        &self,
+        windows: &[TurboVaedTemporalWindow],
+    ) -> Vec<(usize, TurboVaedTemporalWindow)> {
+        let total = windows.len();
+        let base = total / self.world_size;
+        let rem = total % self.world_size;
+        let start = self.rank * base + self.rank.min(rem);
+        let count = base + usize::from(self.rank < rem);
+        (start..start + count).map(|i| (i, windows[i])).collect()
+    }
+}
+
+/// Decoded RGB8 video output produced by [`decode_turbo_vaed_to_rgb8`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurboVaedDecodedVideo {
+    /// Tightly-packed `[num_frames, height, width, 3]` RGB8 pixel bytes.
+    pub rgb8: Vec<u8>,
+    pub num_frames: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Denormalize Wan 2.2 48-channel video latents `[C, T, H, W]` into `TurboVAED` input space:
+/// `z[c, t, h, w] = z[c, t, h, w] * WAN22_LATENT_STD[c] + WAN22_LATENT_MEAN[c]`.
+pub fn denormalize_wan22_latents(
+    z_cthw: &[f32],
+    channels: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>> {
+    let spatial_t = frames
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .ok_or_else(|| Magi2Error::Shape("latent dimensions overflow".into()))?;
+    let expected = channels
+        .checked_mul(spatial_t)
+        .ok_or_else(|| Magi2Error::Shape("latent element count overflow".into()))?;
+    if z_cthw.len() != expected {
+        return Err(Magi2Error::Shape(format!(
+            "denormalize_wan22_latents len {} != {channels}*{frames}*{height}*{width} ({expected})",
+            z_cthw.len()
+        )));
+    }
+    if channels != WAN22_LATENT_MEAN.len() {
+        return Ok(z_cthw.to_vec());
+    }
+    let mut out = vec![0.0_f32; expected];
+    for c in 0..channels {
+        let mean = WAN22_LATENT_MEAN[c];
+        let std = WAN22_LATENT_STD[c];
+        let off = c * spatial_t;
+        for i in 0..spatial_t {
+            out[off + i] = z_cthw[off + i] * std + mean;
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_turbo_vaed_key(raw: &str) -> String {
+    let mut k = raw;
+    if let Some(rest) = k.strip_prefix("module.") {
+        k = rest;
+    }
+    if let Some(rest) = k.strip_prefix("decoder.") {
+        k = rest;
+    }
+    k.to_owned()
+}
+
+/// Load `MAGI-2-TurboVAED` or `TurboV3-Wan22-TinyShallow_7_7` weights into a
+/// [`CheckpointWeightStore`] under `slot`, normalizing optional `"module."` / `"decoder."`
+/// prefixes so both Flagship (`MAGI-2-TurboVAED/model.safetensors`) and Preview
+/// (`TurboV3-Wan22-TinyShallow_7_7`) bind identically to [`record_turbo_vaed_chunk_ops`].
+pub fn load_turbo_vaed_weights(
+    path: &Path,
+    slot: &str,
+) -> Result<(Arc<CheckpointWeightStore>, TurboVaedConfig)> {
+    let mut cfg = TurboVaedConfig::flagship_default();
+    if path.is_dir() {
+        for cand in ["TurboV3-Wan22-TinyShallow_7_7.json", "config.json"] {
+            let p = path.join(cand);
+            if p.is_file() {
+                let raw = std::fs::read_to_string(&p)?;
+                let json: Json = serde_json::from_str(&raw)
+                    .map_err(|e| Magi2Error::Config(format!("parse {}: {e}", p.display())))?;
+                cfg = TurboVaedConfig::from_json(&json)?;
+                break;
+            }
+        }
+    }
+
+    let is_cozy = path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cozytensors"))
+        || (path.is_dir()
+            && std::fs::read_dir(path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cozytensors"))
+                }));
+
+    if is_cozy {
+        let ck = Arc::new(
+            tensorfs::store::Checkpoint::folder(path, None)
+                .map_err(|e| Magi2Error::Runtime(format!("open TurboVAED cozytensors: {e}")))?,
+        );
+        let comp_name = ["video_vae", "turbo_vaed", "vae", "decoder", "model"]
+            .into_iter()
+            .find(|name| ck.header().component(name).is_some())
+            .map(str::to_owned)
+            .or_else(|| ck.components().first().map(|c| c.name.clone()))
+            .ok_or_else(|| Magi2Error::Config("TurboVAED cozytensors has no components".into()))?;
+        if let Some(comp) = ck.header().component(&comp_name)
+            && !comp.config.is_empty()
+            && let Ok(parsed) = TurboVaedConfig::from_json(&Json::Object(comp.config.clone()))
+        {
+            cfg = parsed;
+        }
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mount = CheckpointMount::new(slot, Arc::clone(&ck), &comp_name).with_key_map(|k| {
+            let norm = normalize_turbo_vaed_key(k);
+            (norm != k).then_some(norm)
+        });
+        store.mount(mount)?;
+        return Ok((store, cfg));
+    }
+
+    let sf_path = if path.is_dir() {
+        let cand_a = path.join("model.safetensors");
+        if cand_a.is_file() {
+            cand_a
+        } else {
+            path.join("turbo_vaed.safetensors")
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let archive = SafetensorsArchive::from_file(&sf_path)
+        .map_err(|e| Magi2Error::Runtime(format!("read {}: {e}", sf_path.display())))?;
+    let store = Arc::new(CheckpointWeightStore::new());
+    for view in archive.iter() {
+        let norm_key = normalize_turbo_vaed_key(view.name);
+        let vals = view
+            .to_f32_vec()
+            .map_err(|e| Magi2Error::Runtime(format!("decode tensor {}: {e}", view.name)))?;
+        store.insert_f32(slot, norm_key, view.shape.to_vec(), &vals)?;
+    }
+    Ok((store, cfg))
+}
+
+/// Execute `MAGI-2-TurboVAED` / `TurboV3-Wan22-TinyShallow_7_7` on CPU or CUDA via Strassen
+/// `HostAuthorSession`, converting `[C, T, H, W]` video latents into tightly-packed RGB8 frames
+/// `[num_frames, pix_h, pix_w, 3]`.
+///
+/// - Denormalizes Wan 2.2 48-channel latents (`z * std + mean`).
+/// - Pads trailing latent frames by replicating the final latent frame to match
+///   `first_chunk_size + n * step_size`.
+/// - Supports optional [`TurboVaedWindowShard`] for multi-GPU temporal window sharding (when
+///   `shard` is `Some(s)`, decodes only rank `s.rank`'s assigned windows).
+/// - Appends `tail_frame_copies` copies of the last decoded frame (`1` at 25 fps, `0` at 12.5 fps)
+///   when decoding the full clip (or the final rank in sharded mode).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_turbo_vaed_to_rgb8(
+    engine: Arc<Engine>,
+    store: Arc<CheckpointWeightStore>,
+    cfg: &TurboVaedConfig,
+    z_cthw: &[f32],
+    shape: [usize; 4],
+    tail_frame_copies: usize,
+    vram_cap_bytes: Option<u64>,
+    shard: Option<TurboVaedWindowShard>,
+) -> Result<TurboVaedDecodedVideo> {
+    cfg.validate()?;
+    let [c, latent_t, latent_h, latent_w] = shape;
+    if c != cfg.latent_channels || latent_t == 0 || latent_h == 0 || latent_w == 0 {
+        return Err(Magi2Error::Shape(format!(
+            "decode_turbo_vaed_to_rgb8 invalid latent shape {shape:?} (expected C={})",
+            cfg.latent_channels
+        )));
+    }
+    let denorm = denormalize_wan22_latents(z_cthw, c, latent_t, latent_h, latent_w)?;
+    let (pad_latents, all_windows) = plan_turbo_vaed_windows(cfg, latent_t)?;
+    let padded_t = latent_t + pad_latents;
+    let hw = latent_h * latent_w;
+
+    // Replicate final latent frame for trailing padding (`z[:, :, -1:].repeat(..., pad, 1, 1)`).
+    let padded = if pad_latents == 0 {
+        denorm
+    } else {
+        let mut p = vec![0.0_f32; c * padded_t * hw];
+        for ch in 0..c {
+            let src_base = ch * latent_t * hw;
+            let dst_base = ch * padded_t * hw;
+            p[dst_base..dst_base + latent_t * hw]
+                .copy_from_slice(&denorm[src_base..src_base + latent_t * hw]);
+            let last_frame = &denorm[src_base + (latent_t - 1) * hw..src_base + latent_t * hw];
+            for k in 0..pad_latents {
+                let d = dst_base + (latent_t + k) * hw;
+                p[d..d + hw].copy_from_slice(last_frame);
+            }
+        }
+        p
+    };
+
+    let selected: Vec<(usize, TurboVaedTemporalWindow)> = match shard {
+        Some(s) => s.assign_windows(&all_windows),
+        None => all_windows.iter().copied().enumerate().collect(),
+    };
+    let is_last_rank = shard.is_none_or(|s| s.rank + 1 == s.world_size);
+
+    let (pix_h, pix_w) = cfg.decoded_spatial_size(latent_h, latent_w);
+    let expected_kept: usize = selected.iter().map(|(_, w)| w.keep_output_frames).sum();
+    let extra_tail = if is_last_rank && expected_kept > 0 {
+        tail_frame_copies
+    } else {
+        0
+    };
+    let frame_bytes = pix_h * pix_w * 3;
+    let mut rgb8 = Vec::with_capacity((expected_kept + extra_tail) * frame_bytes);
+
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut host = if engine.is_cuda() {
+        HostAuthorSession::open_for_engine(engine, vram_cap_bytes, store)?
+    } else {
+        HostAuthorSession::open_cpu(engine, store)?
+    };
+
+    for (_, win) in selected {
+        let chunk_t = win.input_latent_end - win.input_latent_start;
+        let mut z_chunk = vec![0.0_f32; c * chunk_t * hw];
+        for ch in 0..c {
+            let src_off = (ch * padded_t + win.input_latent_start) * hw;
+            let dst_off = ch * chunk_t * hw;
+            z_chunk[dst_off..dst_off + chunk_t * hw]
+                .copy_from_slice(&padded[src_off..src_off + chunk_t * hw]);
+        }
+        let cfg_c = cfg.clone();
+        let is_first = win.is_first_chunk;
+        let (out_shape, vals) = {
+            let mut env = harness.env();
+            host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let z_in = req
+                        .import(HostTensor::from_f32(
+                            &z_chunk,
+                            [1, c, chunk_t, latent_h, latent_w],
+                        )?)
+                        .await?;
+                    let y = req
+                        .compute(&z_in, |ops, z| {
+                            record_turbo_vaed_chunk_ops(ops, &cfg_c, z, is_first)
+                        })
+                        .await?;
+                    let ht = req.readback(&y).await?;
+                    Ok((ht.shape().to_vec(), ht.to_f32()?))
+                })
+            })?
+        };
+        if out_shape.len() != 5 || out_shape[0] != 1 || out_shape[1] != 3 {
+            return Err(Magi2Error::Shape(format!(
+                "TurboVAED chunk output shape {out_shape:?} expected [1, 3, T, H, W]"
+            )));
+        }
+        let t_out = out_shape[2];
+        let oh = out_shape[3];
+        let ow = out_shape[4];
+        if oh != pix_h || ow != pix_w || win.skip_output_frames + win.keep_output_frames > t_out {
+            return Err(Magi2Error::Shape(format!(
+                "TurboVAED chunk output {out_shape:?} incompatible with pix={pix_h}x{pix_w}, skip={}, keep={}",
+                win.skip_output_frames, win.keep_output_frames
+            )));
+        }
+        let plane = t_out * pix_h * pix_w;
+        let sp = pix_h * pix_w;
+        for f in win.skip_output_frames..win.skip_output_frames + win.keep_output_frames {
+            let f_off = f * sp;
+            for idx in 0..sp {
+                let r = vals[f_off + idx];
+                let g = vals[plane + f_off + idx];
+                let b = vals[2 * plane + f_off + idx];
+                rgb8.push(((r * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                rgb8.push(((g * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                rgb8.push(((b * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+            }
+        }
+    }
+
+    if extra_tail > 0 && rgb8.len() >= frame_bytes {
+        let last_start = rgb8.len() - frame_bytes;
+        let last_frame = rgb8[last_start..].to_vec();
+        for _ in 0..extra_tail {
+            rgb8.extend_from_slice(&last_frame);
+        }
+    }
+
+    let num_frames = rgb8.len() / frame_bytes;
+    Ok(TurboVaedDecodedVideo {
+        rgb8,
+        num_frames,
+        width: pix_w,
+        height: pix_h,
+    })
+}
+
 // ============================================================================
 // Wan 2.2 VAE Encoder (2D I2V Opening-Frame Fast Path + Causal 3D R2V Interface)
 // ============================================================================
@@ -600,6 +954,42 @@ mod tests {
         let plan = build_turbo_vaed_tile_plan(&cfg, 17, 480, 848, Some(512), 64).unwrap();
         assert_eq!(plan.spatial_ratio, 16);
         assert_eq!(plan.out_channels, 3);
+
+        // Preview TurboV3-Wan22-TinyShallow_7_7 JSON (with extra training-only keys) parses cleanly.
+        let preview_json = serde_json::json!({
+            "_class_name": "AutoencoderKLTurboVAED",
+            "in_channels": 3,
+            "latent_channels": 48,
+            "out_channels": 3,
+            "decoder_block_out_channels": [64, 128, 256, 512],
+            "decoder_layers_per_block": [2, 2, 2, 3, 3],
+            "decoder_spatio_temporal_scaling": [false, true, true, true],
+            "decoder_spatio_only": [false, true, false, false],
+            "patch_size": 2,
+            "scaling_factor": 1.0,
+            "spatial_compression_ratio": 16,
+            "temporal_compression_ratio": 4,
+            "first_chunk_size": 7,
+            "step_size": 7,
+            "resnet_norm_eps": 1e-6,
+            "use_unpatchify": true,
+            "aligned_blks_indices": [0, 1]
+        });
+        assert_eq!(
+            TurboVaedConfig::from_json(&preview_json).unwrap(),
+            TurboVaedConfig::preview_tiny_shallow_7_7()
+        );
+
+        // Multi-GPU temporal window sharding covers all windows disjointly in order.
+        let (_pad, wins) = plan_turbo_vaed_windows(&cfg, 63).unwrap();
+        let mut covered = Vec::new();
+        for r in 0..4 {
+            let shard = TurboVaedWindowShard::new(r, 4).unwrap();
+            for (idx, _) in shard.assign_windows(&wins) {
+                covered.push(idx);
+            }
+        }
+        assert_eq!(covered, (0..wins.len()).collect::<Vec<_>>());
     }
 
     #[test]
@@ -656,7 +1046,8 @@ mod tests {
         // Run all overlapping windows for 17 latents (5s @ 12.5 fps) -> 65 frames!
         let (_pad, windows) = plan_turbo_vaed_windows(&cfg, 17).unwrap();
         let mut harness = LocalRunHarness::new();
-        let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), store).unwrap();
+        let mut host =
+            HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::clone(&store)).unwrap();
         let mut total_frames = 0usize;
         for w in windows {
             let chunk_t = w.input_latent_end - w.input_latent_start;
@@ -686,6 +1077,22 @@ mod tests {
             total_frames += w.keep_output_frames;
         }
         assert_eq!(total_frames, 65);
+
+        // Also verify decode_turbo_vaed_to_rgb8 helper directly with 1 tail frame -> 66 RGB8 frames!
+        let decoded = decode_turbo_vaed_to_rgb8(
+            Arc::clone(&harness.engine),
+            store,
+            &cfg,
+            &vec![0.25_f32; 4 * 17],
+            [4, 17, 1, 1],
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded.num_frames, 66);
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        assert_eq!(decoded.rgb8.len(), 66 * 16 * 16 * 3);
     }
 
     #[test]

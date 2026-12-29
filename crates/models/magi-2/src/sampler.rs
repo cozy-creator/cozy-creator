@@ -115,6 +115,92 @@ pub fn latent_lengths(seconds: f64, fps: f64, stride: usize) -> Result<(usize, u
     Ok((video, audio))
 }
 
+/// Compute `(video_latents, audio_latents)` for `Preview114B` verbatim from
+/// `SandAI-org/MAGI-2-preview/inference/pipeline/inference_engine.py::_resolve_lengths`:
+/// - `video_frame_length = round(seconds * fps * 2)` (at `fps = 12.5`: `seconds * 25.0`)
+/// - `video_latent_length = (video_frame_length - 1) / temporal_stride + 1` (`vae_stride[0] = 8`)
+/// - `audio_latent_length = round(seconds * audio_latent_fps)` (`25.0` latents/s for Stable Audio Open)
+pub fn preview_latent_lengths(
+    seconds: f64,
+    fps: f64,
+    temporal_stride: usize,
+    audio_latent_fps: f64,
+) -> Result<(usize, usize)> {
+    if !seconds.is_finite()
+        || seconds <= 0.0
+        || !fps.is_finite()
+        || fps <= 0.0
+        || temporal_stride == 0
+        || !audio_latent_fps.is_finite()
+        || audio_latent_fps <= 0.0
+    {
+        return Err(Magi2Error::Sampler(format!(
+            "invalid preview clip geometry: seconds={seconds}, fps={fps}, stride={temporal_stride}, audio_latent_fps={audio_latent_fps}"
+        )));
+    }
+    let video_frame_length = (seconds * fps * 2.0).round().max(1.0) as usize;
+    let video_latents = (video_frame_length.saturating_sub(1)) / temporal_stride + 1;
+    let audio_latents = (seconds * audio_latent_fps).round().max(1.0) as usize;
+    Ok((video_latents, audio_latents))
+}
+
+/// Compute the Zero-SNR DDPM sigma at `noise_value` (`0..1000`, default `220`) verbatim from
+/// `SandAI-org/MAGI-2-preview/inference/pipeline/inference_engine.py::ZeroSNRDDPMDiscretization`:
+/// `linear_start = 0.00085`, `linear_end = 0.0120`, `num_timesteps = 1000`, `flip = true`.
+pub fn zero_snr_ddpm_sigma(noise_value: usize) -> Result<f32> {
+    const NUM_TIMESTEPS: usize = 1000;
+    const LINEAR_START: f64 = 0.00085;
+    const LINEAR_END: f64 = 0.0120;
+    if noise_value >= NUM_TIMESTEPS {
+        return Err(Magi2Error::Sampler(format!(
+            "zero_snr_ddpm_sigma noise_value ({noise_value}) must be < {NUM_TIMESTEPS}"
+        )));
+    }
+    let s0 = LINEAR_START.sqrt();
+    let s1 = LINEAR_END.sqrt();
+    let mut alphas_cumprod = Vec::with_capacity(NUM_TIMESTEPS);
+    let mut prod = 1.0_f64;
+    for i in 0..NUM_TIMESTEPS {
+        let frac = (i as f64) / ((NUM_TIMESTEPS - 1) as f64);
+        let beta = (s0 + (s1 - s0) * frac).powi(2);
+        prod *= 1.0 - beta;
+        alphas_cumprod.push(prod);
+    }
+    let mut sqrt_ac: Vec<f32> = alphas_cumprod.into_iter().map(|v| (v as f32).sqrt()).collect();
+    let sqrt_0 = sqrt_ac[0];
+    let sqrt_t = sqrt_ac[NUM_TIMESTEPS - 1];
+    let rescale = sqrt_0 / (sqrt_0 - sqrt_t);
+    for v in &mut sqrt_ac {
+        *v = (*v - sqrt_t) * rescale;
+    }
+    // `get_sigmas` flips `alphas_cumprod_sqrt`, and `__call__(..., flip=True)` flips it back,
+    // leaving index `noise_value` directly indexing the descending `sqrt_ac` table.
+    Ok(sqrt_ac[noise_value])
+}
+
+/// Apply Refiner stage-2 noise injection verbatim from
+/// `inference_engine.py::evaluate_magi2_refiner_with_latent`:
+/// `latent = latent * sigma + noise * sqrt(1 - sigma^2)`.
+pub fn apply_refiner_noise_f32(latent: &mut [f32], noise: &[f32], sigma: f32) -> Result<()> {
+    if latent.len() != noise.len() {
+        return Err(Magi2Error::Shape(format!(
+            "apply_refiner_noise_f32 latent len {} != noise len {}",
+            latent.len(),
+            noise.len()
+        )));
+    }
+    if !sigma.is_finite() || !(0.0..=1.0).contains(&sigma) {
+        return Err(Magi2Error::Sampler(format!(
+            "apply_refiner_noise_f32 sigma ({sigma}) must be in [0, 1]"
+        )));
+    }
+    let noise_scale = (1.0_f32 - sigma * sigma).max(0.0).sqrt();
+    for (z, &eps) in latent.iter_mut().zip(noise.iter()) {
+        *z = *z * sigma + eps * noise_scale;
+    }
+    Ok(())
+}
+
 /// Deterministic 63-bit stream seed matching `pipeline.py::sample_noise` and `comfy/sampler.py::_noise`:
 /// `int.from_bytes(sha256(f"{seed}:{stream}")[:8], "little") & ((1 << 63) - 1)`.
 pub fn stream_seed(seed: u64, stream: &str) -> u64 {
@@ -628,6 +714,22 @@ mod tests {
         assert_ne!(s_v, s_a);
         assert_eq!(s_v >> 63, 0);
         assert_eq!(s_a >> 63, 0);
+
+        // Preview 114B clip lengths verbatim from inference_engine.py::_resolve_lengths:
+        // 10s @ 12.5 fps, stride 8, audio_latent_fps 25.0 -> 32 video latents, 250 audio latents.
+        assert_eq!(preview_latent_lengths(10.0, 12.5, 8, 25.0).unwrap(), (32, 250));
+        assert_eq!(preview_latent_lengths(5.0, 12.5, 8, 25.0).unwrap(), (16, 125));
+
+        // ZeroSNR DDPM Refiner noise sigma at index 220 is strictly inside (0, 1) and monotone.
+        let s0 = zero_snr_ddpm_sigma(0).unwrap();
+        let s220 = zero_snr_ddpm_sigma(220).unwrap();
+        let s999 = zero_snr_ddpm_sigma(999).unwrap();
+        assert!(s0 > s220 && s220 > s999);
+        assert!((s999 - 0.0).abs() < 1e-6);
+        let mut lat = vec![1.0_f32, -2.0];
+        apply_refiner_noise_f32(&mut lat, &[0.5, 0.5], 0.6).unwrap();
+        assert!((lat[0] - (0.6 + 0.4)).abs() < 1e-6);
+        assert!((lat[1] - (-1.2 + 0.4)).abs() < 1e-6);
     }
 
     #[test]
