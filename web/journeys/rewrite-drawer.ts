@@ -222,7 +222,8 @@ test("size and shape are read from the words, and what's set by hand counts", as
     await expect(chips).toHaveText(["16:9", "8 MP"])
     await expect(corner).toHaveText("Auto · 16:9")
     await expect(size).toHaveText("Auto · 7.91 MP")
-    expect(saved(scratch)).not.toMatch(/^ *(megapixels: \d|aspect_ratio: ")/m)
+    // Nothing was written into the box for it.
+    expect(saved(scratch)).toMatch(/aspect_ratio: null\n +megapixels: null/)
     await shots.snap(page, "read")
 
     // Megapixels change no word of the rewrite. Given back to Auto, one that was written meanwhile is asked for again.
