@@ -50,7 +50,6 @@ import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
 import { type Acting, type TakeAction, takeIn } from "./finished"
-import { modelLabel } from "./palette"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -67,12 +66,11 @@ import { counted, pastedAfter, type Pasted, pastedOf } from "./pasted"
 import { branch, chatField, endOf, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
+  framePointOf,
   angleOf,
   baseOf,
-  FPS,
   isEditMention,
   mentionRoleOf,
-  rangeOf,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
@@ -3878,7 +3876,7 @@ export class CanvasStore {
     this.act(id, {
       changes: [],
       atOnce: true,
-      send: (_, write) => this.client.retryRun(this.projectId!, run, write.once),
+      send: (_, write) => this.client.retryRun(this.projectId!, run, write.once ?? `retry-${crypto.randomUUID()}`),
       done: () => this.readAfter([id]),
       refused: (error) => this.note(`Couldn't render ${name}`, error),
     })
@@ -4465,7 +4463,7 @@ export class CanvasStore {
     this.madeFrom(rec.localName, rec.asset, action.tool, { fields: takeIn(action.tool, action.field, take), name: asName(`${rec.localName} ${action.label.toLowerCase()}`) })
   }
 
-  private madeFrom(from: string, asset: Asset, tool: Tool, exact?: { fields: Fields; name: string }) {
+  private madeFrom(from: string, asset: Asset, tool: Tool, exact?: { fields: Record<string, unknown>; name: string }) {
     const pose = this.poseOf(from)
     const project = this.projectId
     if (!pose || !project) return

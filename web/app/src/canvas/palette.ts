@@ -83,7 +83,7 @@ export function paletteEntries(tools: Tool[]): PaletteEntry[] {
     const held = own ? withBuiltIns(tools).filter((tool) => tool.id === own) : tools.filter((tool) => models(tool, operation.makes))
     if (operation.key === "audio" && !held.length) return []
     const first = (tool: Tool) => (operation.key === "chat" && !chatField(tool) ? 1 : 0)
-    const best = held.toSorted((a, b) => first(a) - first(b) || (b.router_priority ?? 0) - (a.router_priority ?? 0))
+    const best = [...held].sort((a, b) => first(a) - first(b) || (b.router_priority ?? 0) - (a.router_priority ?? 0))
     return [{ ...operation, models: best }]
   })
 }
