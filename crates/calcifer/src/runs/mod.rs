@@ -1050,6 +1050,9 @@ pub(crate) struct Unwritten {
     /// packages so Stage 3 binding applies identically without `api::builtins::find` (`cl-1851`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     callable_doc: Option<serde_json::Value>,
+    /// The models chosen for one value of a setting that this rewrite chooses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) chosen: Vec<::api::choices::OnlyFor>,
 }
 
 /// Output of applying an enhanced [`crate::enhance::EnhancedResult`] onto a queued run (`cl-1851`).
@@ -1642,10 +1645,21 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         .map(|norm| norm.into_owned())
                 })
                 .flatten(),
+            chosen: vec![],
         })
     } else {
         None
     };
+    // What was chosen for one kind of request alone: said now if this is another, or by the rewrite that chooses the kind. An estimate has no
+    // rewrite, and says nothing of a kind that nobody set.
+    let chosen = ::api::choices::only_for(callable, submit.spec.models.iter().map(|choice| choice.parameter.as_str()));
+    let (open, known): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|choice| {
+        pending_rewrite.as_ref().is_some_and(|pending| pending.rewriting.inferable_params.iter().any(|open| open.name == choice.setting))
+            || purpose != For::Run && !::api::param_inference::is_param_locked(callable, &choice.setting, &explicit_fields)
+    });
+    if let Some(sent) = bound_for_rewrite.as_ref().filter(|_| ask.warm.is_none()) {
+        notes.extend(known.iter().filter_map(|choice| choice.unused(sent)).map(|message| Note { level: NoteLevel::Warning, message }));
+    }
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
@@ -1748,7 +1762,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             Some(goes) => goes.divide = true,
             None => {
                 notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", pending.rewriting.label) });
-                unwritten = Some(pending);
+                unwritten = Some(Unwritten { chosen: open, ..pending });
             }
         }
     }
@@ -2741,16 +2755,18 @@ pub(crate) mod tests {
     }
 
     /// The rental `name` is up: it takes each run it's sent, and ends none.
-    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) {
-        up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new);
+    pub(crate) fn up(api: &crate::api::Api, dir: &std::path::Path, name: &str) -> std::sync::Arc<crate::compute_machine::tests::Told> {
+        up_with(api, rented(dir, name, ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::new)
     }
 
-    fn up_with(api: &crate::api::Api, row: crate::store::MachineRow, machine: fn(&str) -> crate::compute_machine::tests::FakeMachine) {
+    fn up_with(api: &crate::api::Api, row: crate::store::MachineRow, machine: fn(&str) -> crate::compute_machine::tests::FakeMachine) -> std::sync::Arc<crate::compute_machine::tests::Told> {
         let address = format!("in-process://{}", row.name);
         let machine = machine(&address);
+        let told = machine.told.clone();
         let endpoint = crate::store::Endpoint { worker_id: row.name.clone(), address, addresses: vec![], pin: [0; 32] };
         let row = crate::store::MachineRow { endpoint: Some(endpoint), state: ::api::calcifer::MachineState::Ready, ..row };
         api.calcifer.put_machine_with_link(&row, crate::link::Link::from_machine(std::sync::Arc::new(machine))).unwrap();
+        told
     }
 
     /// Waits until a run of project `id` is `wanted`.
@@ -5371,6 +5387,7 @@ pub(crate) mod tests {
             entrypoint: "generate".into(),
             explicit_fields: BTreeSet::from(["steps".into()]),
             callable_doc: Some(callable_doc),
+            chosen: vec![],
         };
         // Verify round-trip persistence through SQLite job JSON preserves `callable_doc`.
         let encoded = serde_json::to_vec(&unwritten).expect("unwritten serializes");
@@ -5578,6 +5595,7 @@ pub(crate) mod tests {
             entrypoint: "generate".into(),
             explicit_fields: explicit,
             callable_doc: None,
+            chosen: vec![],
         };
         let encoded = serde_json::to_vec(&unwritten).unwrap();
         let unwritten: Unwritten = serde_json::from_slice(&encoded).unwrap();
@@ -5819,6 +5837,7 @@ pub(crate) mod tests {
             entrypoint: "edit".to_owned(),
             explicit_fields: canonicalize_explicit_fields(edit_call, &raw_explicit),
             callable_doc: None,
+            chosen: vec![],
         };
         assert!(
             unwritten.explicit_fields.contains("duration_s"),

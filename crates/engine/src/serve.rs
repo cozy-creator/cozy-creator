@@ -207,7 +207,6 @@ fn run_machine(
         gpu_memory_limit,
         models_budget,
         mode,
-        display_pace,
         endpoint,
         logs,
         gpu_samples,
@@ -451,7 +450,6 @@ fn run_machine(
             "problems": gpu_problems,
             "authorized_device_limit_bytes": null,
             "gpu_memory_limit": gpu_memory_limit,
-            "display_pace": display_pace,
             "environment": executor_env,
             "sidecar_dir": sidecar_env.as_ref().map(|p| p.lib_dir.clone()),
             // `machine.mode`, else a rented pod is the machine's alone and anywhere else it is a guest.

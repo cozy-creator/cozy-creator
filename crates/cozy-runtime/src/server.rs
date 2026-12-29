@@ -6419,6 +6419,7 @@ impl ExecutorSession {
                 let serving = self.active_fetcher.serving(&req_id, None);
                 let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
                     let held = (gang_vram_guard, active_model_leases, invoke_lease_guard, serving);
+                    let _stage_step_clock_guard = StageStepClockGuard(thread_req_id.clone());
                     let _cancel_flag_guard =
                         CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id);
                     let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
@@ -12238,7 +12239,6 @@ mod tests {
             gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
             shared: false,
             display_limit: vec![],
-            display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
         })
@@ -12466,7 +12466,6 @@ mod tests {
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
                 shared: false,
                 display_limit: vec![],
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }),
@@ -12613,7 +12612,6 @@ mod tests {
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
                     shared: false,
                     display_limit: vec![],
-                    display_pace: None,
                     wasm_module: None,
                     wasm_sha256: None,
                 }))
@@ -12677,7 +12675,6 @@ mod tests {
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
                     shared: false,
                     display_limit: vec![],
-                    display_pace: None,
                     wasm_module: None,
                     wasm_sha256: None,
                 }))
@@ -13496,7 +13493,6 @@ mod tests {
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
                     shared: false,
                     display_limit: vec![],
-                    display_pace: None,
                     wasm_module: None,
                     wasm_sha256: None,
                 }))
@@ -13562,7 +13558,6 @@ mod tests {
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
                 shared: false,
                 display_limit: vec![],
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13645,7 +13640,6 @@ mod tests {
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
                 shared: false,
                 display_limit: vec![],
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13804,7 +13798,6 @@ mod tests {
                 gpu_memory_limit: None,
                 shared: false,
                 display_limit: Vec::new(),
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13828,7 +13821,6 @@ mod tests {
                 gpu_memory_limit: Some(16 * gib),
                 shared: false,
                 display_limit: Vec::new(),
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13854,7 +13846,6 @@ mod tests {
                 gpu_memory_limit: None,
                 shared: false,
                 display_limit: vec![20 * gib],
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13881,7 +13872,6 @@ mod tests {
                 gpu_memory_limit: None,
                 shared: false,
                 display_limit: Vec::new(),
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13901,7 +13891,6 @@ mod tests {
                 gpu_memory_limit: Some(8 * gib),
                 shared: false,
                 display_limit: Vec::new(),
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -13926,7 +13915,6 @@ mod tests {
                 gpu_memory_limit: Some(16 * gib),
                 shared: false,
                 display_limit: Vec::new(),
-                display_pace: None,
                 wasm_module: None,
                 wasm_sha256: None,
             }))
@@ -14877,7 +14865,6 @@ mod tests {
             gpu_memory_limit: None,
             shared: true,
             display_limit: Vec::new(),
-            display_pace: None,
             wasm_module: None,
             wasm_sha256: None,
         });
@@ -14894,7 +14881,6 @@ mod tests {
             gpu_memory_limit: None,
             shared: false,
             display_limit: Vec::new(),
-            display_pace: None,
             wasm_module: None,
             wasm_sha256: None,
         });

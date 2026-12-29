@@ -705,7 +705,7 @@ pub(super) async fn enhance_asset(
         let current_basis = stand[i].basis.clone();
         let effective_mode =
             crate::enhance::effective_enhancer_mode(&mode, &package, Some(&iface), &entrypoint);
-        let fields = doc.inputs_of(i);
+        let fields = doc.inputs_for(i, callable);
         let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
 
         let existing_pinned: Vec<String> = asset
@@ -1018,6 +1018,42 @@ mod tests {
         let (motion, swap) = (in_words("motion_transfer"), in_words("character_swap"));
         assert_ne!(motion.0, swap.0, "a plate its prompt names");
         assert_ne!(motion.1, swap.1, "a plate its prompt names");
+    }
+
+    /// A box's LoRA for one kind of edit asks for that kind, so the rewriter isn't asked for another, and the page names that kind's model.
+    #[tokio::test]
+    async fn a_boxs_lora_for_one_kind_of_edit_asks_for_that_kind() {
+        let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let api = super::super::migrate_tests::build_test_api(home.path());
+        let package = Arc::new(super::super::host::Host::new(&api).foreseen("", EDIT, dir.path(), &[]).await.unwrap());
+        let heard = super::super::HeardPackage { name: package.name.clone(), title: package.title(), tags: package.reserved(), makes: true, callable: package.callable("edit"), local: false, package };
+        let known = std::collections::HashMap::from([(EDIT.to_owned(), heard)]);
+        let interface = ::api::builtins::find("minimax-h3").unwrap().interface();
+        let callable = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+        let default = |slot: &str| callable.models.iter().find(|own| own.param == slot).unwrap().default.clone().unwrap();
+        let lora = json!({"head_swap": {"lora": [{"ref": "author/look@1.0", "strength": 0.7}]}});
+        for (fields, kind) in [
+            (json!({"models": lora}), Some("head_swap")),
+            (json!({"models": lora, "edit": "style_transfer"}), Some("style_transfer")),
+            (json!({"models": {"head_swap": {"ref": "author/look@1.0"}}}), Some("head_swap")),
+            (json!({"models": {"head_swap": {"ref": default("head_swap"), "lora": []}}}), None),
+            (json!({"models": {"head_swap": {"ref": default("head_swap").split('@').next()}}}), None),
+            (json!({"models": {"head_swap": {"ref": default("head_swap")}, "vfx_edit": {"lora": [{"ref": default("vfx_edit"), "strength": 0}]}}}), Some("vfx_edit")),
+            (json!({"models": {"head_swap": {"ref": "author/look@1.0"}, "vfx_edit": {"ref": "author/glow@1.0"}}}), None),
+            (json!({}), None),
+        ] {
+            let shot = json!({"node_kind": "video", "tool": EDIT, "prompt": ASKED}).as_object().unwrap().clone().into_iter().chain(fields.as_object().unwrap().clone());
+            let boxes = vec![Boxed { id: "shot".into(), name: "Shot".into(), fields: shot.collect(), at: None }];
+            let (folder, lock) = (Folder::at(dir.path()), Lock::default());
+            let doc = Doc::of(&folder, &Written { head: vec![], boxes }, &lock).unwrap();
+            let sent = doc.inputs_for(0, callable);
+            assert_eq!(sent.get("edit").and_then(Value::as_str), kind, "{fields}");
+            let asked = ::api::param_inference::collect_inferable_params(callable, &sent, &::api::param_inference::collect_explicit_fields(&sent));
+            assert_eq!(asked.iter().any(|field| field.name == "edit"), kind.is_none(), "{fields}");
+            let shown = super::super::chosen_of(&super::super::Reading { doc: &doc, folder: &folder, lock: &lock, stand: &doc.stand(&lock), known: &known }, 0).unwrap();
+            let kinds: Vec<_> = shown.iter().map(|chosen| chosen.slot.as_str()).filter(|slot| slot.ends_with("_swap") || slot.ends_with("_transfer") || *slot == "vfx_edit").collect();
+            assert_eq!(kinds, [kind.unwrap_or("vfx_edit")], "{fields}");
+        }
     }
 
     #[test]

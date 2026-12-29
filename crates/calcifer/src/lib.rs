@@ -3249,7 +3249,11 @@ impl Calcifer {
                 return Ok(true);
             }
         };
-        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, spec_inputs, runs::Prompt { unwritten: None, asked, goes }.job(), level, &said))?;
+        // The rewrite chose what they're for, or it stays at its default.
+        let sent = payload.as_ref().or(run.spec.payload.as_ref()).and_then(|sent| serde_json::from_str(sent.get()).ok()).unwrap_or_default();
+        let unused = unwritten.chosen.iter().filter_map(|choice| choice.unused(&sent)).map(|unused| ("warning", unused));
+        let said: Vec<(&str, String)> = std::iter::once((level, said)).chain(unused).collect();
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, spec_inputs, runs::Prompt { unwritten: None, asked, goes }.job(), &said))?;
         self.publish(id, noted);
         Ok(true)
     }

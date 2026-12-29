@@ -1258,16 +1258,24 @@ pub(crate) trait RunJournal {
         self.journal_read(|conn| run_in(conn, id))
     }
 
-    /// Run `id` and the others of its batch its machine hasn't accepted (queued or sent there), in their order.
+    /// Run `id` and the others of its batch its machine hasn't accepted (queued or sent there), in their order. Without those whose words
+    /// aren't written yet, or whose film so far is still on its way here: each goes by its own driver once that's done.
     fn batched(&self, id: &str) -> Result<Vec<RunRow>> {
         self.journal_read(|conn| {
+            // A run and what its record says of its words are read at one moment: they are written in between.
+            let snapshot = conn.unchecked_transaction()?;
+            let conn = &*snapshot;
             let mut statement = conn.prepare(&format!(
                 // The rest by `runs_owed`, never every run.
                 "SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1 OR (state <> 'settled' AND machine = (SELECT machine FROM runs WHERE id = ?1)
                      AND state IN ('queued', 'sent') AND batch <> '' AND batch = (SELECT batch FROM runs WHERE id = ?1)) ORDER BY number"
             ))?;
-            let rows = statement.query_map([id], run_row)?;
-            rows.map(|row| row?).collect()
+            let rows: Vec<RunRow> = statement.query_map([id], run_row)?.map(|row| row?).collect::<Result<_>>()?;
+            let mut ready = vec![];
+            for row in rows {
+                if row.id.as_str() == id || !waits_for_words(conn, &row)? { ready.push(row); }
+            }
+            Ok(ready)
         })
     }
 
@@ -1553,16 +1561,15 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` and `spec_inputs`
-    /// if those changed (cl-1578, cl-1851). `job`: what it goes on keeping.
+    /// What run `id` waited for as its job is done, and `said` says so in its log, each line with its level: it can be sent now, with `payload`
+    /// and `spec_inputs` if those changed (cl-1578, cl-1851). `job`: what it goes on keeping.
     fn prepared(
         &self,
         id: &str,
         payload: Option<v1::Json>,
         spec_inputs: Option<Vec<v1::InputFile>>,
         job: Option<Vec<u8>>,
-        level: &str,
-        text: &str,
+        said: &[(&str, String)],
     ) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(mut row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
@@ -1591,7 +1598,7 @@ pub(crate) trait RunJournal {
                 let inputs = seal_run_text(tx, id, &run_context(id, "inputs"), &serde_json::to_string(&row.inputs).expect("serializes"))?;
                 tx.execute("UPDATE runs SET spec = ?2, job = ?3, inputs = ?4 WHERE id = ?1", params![id, spec, job, inputs])?;
             }
-            Ok(vec![note_in(tx, id, level, text)?])
+            said.iter().map(|(level, text)| note_in(tx, id, level, text)).collect()
         })
     }
 
@@ -3873,12 +3880,22 @@ pub(crate) fn end_copied(tx: &Transaction<'_>, id: &str) -> Result<()> {
 /// Why a run ended that a lock canceled.
 const LOCKED: &str = "canceled: the project was locked";
 
-/// What run `id`'s record keeps of its prompt, if it's one of several goes (`runs::Prompt::goes`).
-fn goes_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
+/// What run `id`'s record keeps of its prompt.
+fn prompt_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
     let job: Option<Vec<u8>> = tx.query_row("SELECT job FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
     let Some(job) = job else { return Ok(None) };
-    let prompt: Option<runs::Prompt> = serde_json::from_slice(&open_bytes(&run_context(id, "job"), &job)?).ok();
-    Ok(prompt.filter(|prompt| prompt.goes.is_some()))
+    Ok(serde_json::from_slice(&open_bytes(&run_context(id, "job"), &job)?).ok())
+}
+
+/// That, if it's one of several goes (`runs::Prompt::goes`).
+fn goes_in(tx: &Connection, id: &str) -> Result<Option<runs::Prompt>> {
+    Ok(prompt_in(tx, id)?.filter(|prompt| prompt.goes.is_some()))
+}
+
+/// Whether queued `row` isn't what's to be sent yet: its prompt is still to be rewritten, or its next go to be written.
+fn waits_for_words(tx: &Connection, row: &RunRow) -> Result<bool> {
+    let prompt = prompt_in(tx, row.id.as_str())?.filter(|_| row.state == State::Queued);
+    Ok(prompt.is_some_and(|prompt| prompt.unwritten.is_some() || prompt.goes.is_some_and(|goes| goes.waits(row.attempt))))
 }
 
 /// How many attempts `row` has had, of its go in hand if it has several (`goes_in`).
