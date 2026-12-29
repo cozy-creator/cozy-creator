@@ -236,6 +236,26 @@ fn a_film_is_watched_beside_whom_it_has_to_show() {
     });
 }
 
+/// Qwen4 looks at the film that was there before the loop and finds it wrong: it's rendered again, though the film was made for these very words.
+#[test]
+fn a_film_from_before_the_loop_that_was_found_wrong_is_made_again() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let own = json!({"names": ["Movie"], "on": ["rental"], "video_shot": S1});
+        super::render(&film.api, &film.project.id, serde_json::from_value(own).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        film.makes(1).await;
+        let there = async { while film.films(S1).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(30), there).await.expect("the person's film lands");
+        proposes(&film, &[S1]).await;
+        let end = starts(&film, Qwen4::says(&film, [watch(S1), render(S1), watch(S1), accept(S1)])).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert_eq!((done.status, film.runs().await, film.films(S1).len(), done.renders_used), (DirectorLoopStatus::Completed, 2, 2, 1), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Nobody was found of whom the shot takes over: there's nothing to compare, and nothing is asked of it.
 #[test]
 fn without_a_picture_nothing_is_said_of_likeness() {

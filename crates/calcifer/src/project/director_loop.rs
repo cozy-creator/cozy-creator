@@ -4307,6 +4307,10 @@ async fn run_approved_loop(
                             if compared {
                                 state.compared_films.insert(film_id.clone());
                             }
+                            // The film that was there before the loop, looked at without `render_shot` before: a render after it is a second try, not "made already".
+                            if !state.latest_film_by_shot.contains_key(&sk) {
+                                state.made(&shot_id, &film_id);
+                            }
                             state.watched_films.insert((sk.clone(), film_id.clone()));
                             save_state(&project, state)?;
                             watch_images_for_msg = Some((sk, film_id, digests));
