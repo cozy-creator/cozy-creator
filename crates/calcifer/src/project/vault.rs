@@ -2187,6 +2187,8 @@ fn end_left_open(root: &FsPath) -> Result<(), Error> {
 fn end_left(view: &FsPath) -> project_mount::Result<()> {
     #[cfg(test)]
     if locking_tests::ENDS.lock().unwrap().contains(view) { locking_tests::ON_TABLE.lock().unwrap().remove(view); return Ok(()); }
+    #[cfg(test)]
+    if locking_tests::IN_USE.lock().unwrap().contains(view) { return Err(project_mount::Error::Busy(view.to_owned())); }
     project_mount::end_left(view)
 }
 

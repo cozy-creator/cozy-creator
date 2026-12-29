@@ -905,6 +905,32 @@ async fn a_lock_takes_no_file_from_another_program() {
     super::super::copied_tests::off(&api).await;
 }
 
+/// Another program that reads the project's database keeps that from being closed. The lock is refused and names it: it isn't Cozy's own work, which
+/// would end by itself.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_names_the_program_that_reads_the_database() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "its-database", "one");
+    clocks_off(&vault.root);
+    let database = platform::durable::canonical(&vault.mount.view).unwrap().join(db::DB);
+    // Its read, and it: a program with the file open that's no child of this process.
+    let reads = rusqlite::Connection::open(&database).unwrap();
+    reads.execute_batch("CREATE TABLE IF NOT EXISTS of_a_test (n); INSERT INTO of_a_test VALUES (1); BEGIN").unwrap();
+    assert_eq!(reads.query_row("SELECT count(*) FROM of_a_test", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    let other = std::process::Command::new("sh").args(["-c", "sleep 60 < \"$0\" > /dev/null 2>&1 & echo $!"]).arg(&database).output().unwrap();
+    let other: u32 = String::from_utf8(other.stdout).unwrap().trim().parse().unwrap();
+
+    let busy = operated(&api, &vault, "lock", None).err().expect("it says that it locks by itself");
+    assert!(busy.code == "project_busy" && busy.message.contains(&format!("sleep ({other})")) && !busy.message.contains(&format!("({})", std::process::id())), "{busy:?}");
+    drop(reads);
+    assert!(std::process::Command::new("kill").arg(other.to_string()).status().unwrap().success());
+    while fs::read_link(format!("/proc/{other}/fd/0")).is_ok() { std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
+}
+
 /// What Cozy itself still has open in a project is never the program to close: the lock waits for it, and says what it is if it stays. A program
 /// that only works in the view's folder is named.
 #[cfg(target_os = "linux")]
@@ -1613,6 +1639,8 @@ async fn a_project_with_readable_files_copied_into_its_folder_is_not_locked() {
 /// The views a test has on the mount table, and those it lets end.
 pub(super) static ON_TABLE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 pub(super) static ENDS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// Those of them that a program has in use.
+pub(super) static IN_USE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// A view that Calcifer couldn't take over as it started is still served: the project isn't locked, and no second view of it opens.
 #[cfg(unix)]
@@ -1658,6 +1686,11 @@ async fn a_project_with_a_view_nobody_took_over_is_not_locked() {
         // This one can't be ended here, so the lock doesn't say that it is.
         ask("lock", None).unwrap_err();
         assert_eq!(left(), expected);
+        // In use, it's no work of Cozy's that ends by itself: nothing takes this view up later, so the lock says so at once.
+        IN_USE.lock().unwrap().insert(at.clone());
+        let refused = ask("lock", None).unwrap_err();
+        IN_USE.lock().unwrap().remove(&at);
+        assert_eq!((refused.code.as_str(), left()), ("project_busy", expected.clone()), "{refused:?}");
         // Once it can, its end is announced as what the project is then.
         let copy = change_left(root, None);
         let mut heard = crate::events::heard();
