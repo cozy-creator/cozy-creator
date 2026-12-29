@@ -5885,7 +5885,7 @@ pub(crate) mod tests {
                 "plate": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 "duration_s": 8.0,
                 "prompt": {
-                    "text": "Swap the person's head with <hero>",
+                    "text": "Swap the person for <hero>",
                     "references": [{ "key": "hero", "type": "image", "role": "reference", "file": "sha256:2222222222222222222222222222222222222222222222222222222222222222" }]
                 }
             }),
@@ -5971,7 +5971,7 @@ pub(crate) mod tests {
             ("generate_audio".to_owned(), serde_json::json!(true)),
         ]);
         let mut made = crate::enhance::EnhancedResult {
-            prompt: "integrated_multimodal_description: [Shot 1] The head is that of <hero>.".into(),
+            prompt: "integrated_multimodal_description: [Shot 1] <hero> walks on.".into(),
             rewriter: "qwen4".into(),
             rewriter_label: "Qwen-4".into(),
             checkpoint: String::new(),
@@ -5988,7 +5988,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             typed.get("prompt").map(String::as_str),
-            Some("Swap the person's head with <hero>")
+            Some("Swap the person for <hero>")
         );
         assert_eq!(applied.get("edit"), Some(&serde_json::json!("character_swap")));
         assert_eq!(applied.get("generate_audio"), Some(&serde_json::json!(true)));
@@ -6016,7 +6016,7 @@ pub(crate) mod tests {
 
         // A swap with nobody to swap in, though the run names somebody, isn't taken: the run goes as it was written, and says so.
         (made.selected_references, made.omitted_references) = (vec![], vec!["hero".into()]);
-        made.prompt = "integrated_multimodal_description: [Shot 1] Another head.".into();
+        made.prompt = "integrated_multimodal_description: [Shot 1] Another person.".into();
         assert!(unwritten.apply_plan(&run, &made).is_none());
     }
 

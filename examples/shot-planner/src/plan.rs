@@ -1469,9 +1469,8 @@ fn evaluate_shot(
         PromptFormat::Concise => edit_instruction.clone(),
     };
 
-    // For a head or a face alone the ordinary change, too: a character swap brings its own clothes.
-    let faces_alone = !visible.is_empty() && visible.iter().all(|(r, _)| r.slot.scope == Scope::FaceOnly);
-    let edit_mode = if faces_alone && brief.global_edit.is_none() || visible.is_empty() && brief.global_edit.is_some() {
+    // The ordinary change for faces alone, too: a character swap brings its own clothes.
+    let edit_mode = if visible.iter().all(|(r, _)| r.slot.scope == Scope::FaceOnly) {
         ShotEditMode::VfxEdit
     } else {
         ShotEditMode::CharacterSwap

@@ -744,7 +744,7 @@ mod tests {
     const H3: strassen_media::timeline::Goes = strassen_media::timeline::H3_DEFAULT_GOES;
 
     use plan::{Proposal, validate_brief_extraction};
-    use strassen_media::timeline::{Rate, VideoPieceSource};
+    use strassen_media::timeline::{Rate, ShotEditMode, VideoPieceSource};
 
     const SAMPLE_SHA: &str =
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1500,7 +1500,7 @@ mod tests {
             &validated,
             &shots,
             vec![
-                (None, Some(seen)),
+                (None, Some(seen.clone())),
                 (None, Some(absent(2))),
                 (None, Some(absent(3))),
             ],
@@ -1528,6 +1528,20 @@ mod tests {
                 .iter()
                 .all(|p| matches!(p.source, VideoPieceSource::Shot { .. }))
         );
+
+        // A face alone is an ordinary change, with a change of the whole video beside it or without; a whole character is a swap.
+        for (who, seen_as) in [("<Character1>", ShotEditMode::CharacterSwap), ("<Face:Character1>", ShotEditMode::VfxEdit)] {
+            for whole in ["moody noir black and white", ""] {
+                let parsed = parse_brief(&format!("<Edit:Video1> {whole} and replace the woman with sunglasses with {who}.")).unwrap();
+                let slots = json!({"slot_1": {"source_cue": "woman with sunglasses", "exceptions": "", "ambiguous": false}});
+                let brief = validate_brief_extraction(&parsed.slots, json!({"slots": slots, "global_edit": whole, "notes": ""})).unwrap();
+                let looked = vec![(None, Some(seen.clone())), (None, Some(absent(2))), (None, Some(absent(3)))];
+                let planned = build_timeline_plan(Rate { num: 24, den: 1 }, 432, SAMPLE_SHA.into(), None, &brief, &shots, looked, PlanBuildOptions::default()).unwrap();
+                let kinds: Vec<_> = planned.video_timeline.shots.iter().map(|shot| shot.edit_mode.unwrap()).collect();
+                assert_eq!(kinds[0], seen_as, "{who}, {whole:?}");
+                assert!(kinds[1..].iter().all(|kind| *kind == ShotEditMode::VfxEdit), "{who}, {whole:?}: {kinds:?}");
+            }
+        }
     }
 
     #[test]
