@@ -6100,7 +6100,7 @@ mod tests {
 
         // 2. With valid BYO non-commercial attestation, conversion succeeds losslessly!
         let att = NonCommercialAttestation::byo_non_commercial("/local/byo/mesmertech-nvfp4");
-        let mut ok_opts = Magi2ConvertOptions::new(cfg, Magi2QuantTarget::NvFp4);
+        let mut ok_opts = Magi2ConvertOptions::new(cfg.clone(), Magi2QuantTarget::NvFp4);
         ok_opts.attestation = Some(att.clone());
         ok_opts.experts_per_slab = Some(2);
         ok_opts.delete_source_shards = true;
