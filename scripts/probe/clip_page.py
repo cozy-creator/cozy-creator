@@ -47,7 +47,7 @@ note().first.get_by_role("button", name="Undo").click(); until(lambda: tool("har
 opened("harbour"); p.get_by_role("button", name="New Take").first.click(); p.wait_for_timeout(1500); s.shot("clip-2b-its-page"); check("the line is there, and only offers", line().count() == 1 and tool("harbour") == MAKES); say("harbour as the page leaves it:", json.dumps(node("harbour"))); undo(); until(lambda: tool("harbour") is None, "one more Undo, in the box: the clip as it was"); check("both clips still there", {"harbour", "parade"} <= set(nodes()), list(nodes()))
 drop(MAKES, "parade"); until(lambda: tool("parade") == EDITS, "a longer clip gets Edit too"); check("its first 15 s are said", "MiniMax H3 Edit changes your clip's first 15 s" in note().first.inner_text(), p.locator(".note").all_inner_texts()); s.shot("clip-3-a-longer-one")
 for name, t, held in (("coat", MAKES, {"prompt": "<harbour:0-96> with a blue coat"}), ("menu", MAKES, {"prompt": "<harbour:0-96> with a blue coat"}), ("moon", MAKES, {"prompt": "a film like <harbour>, but on the moon"}), ("back", EDITS, {"prompt": "<edit:harbour> in the rain"}), ("old", MAKES, {"prompt": "<edit:harbour> in the rain"}),
-        ("two", MAKES, {"prompt": "<harbour> then <parade>"}), ("film", MAKES, {"prompt": "<harbour> in the rain"}), ("auto", "cozy/auto", {"prompt": "<edit:harbour> in the rain"})):
+        ("two", MAKES, {"prompt": "<harbour> then <parade>"}), ("film", MAKES, {"prompt": "<harbour> in the rain"})):
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=h.env(), input=json.dumps({name: {"kind": "video", "rewriter": "off", t: held}}), text=True, capture_output=True); say(name, o.returncode, (o.stdout + o.stderr)[-160:].strip())
 import urllib.request
 def patch(name, body):
@@ -55,8 +55,8 @@ def patch(name, body):
     try:
         with urllib.request.urlopen(req, timeout=60) as a: return a.status, json.loads(a.read() or "null")
     except urllib.error.HTTPError as e: return e.code, e.read()[:400].decode()
-def shots(name): got = patch(name, {"fields": {}}); return SEEN in json.dumps(got[1].get("fields") or {}) if got[0] == 200 else say("!!", got)
-for name in ("film", "auto"): got = patch(name, {"fields": {SEEN: plan}}); say(name, "gets its shots:", got[0], str(got[1])[:300])
+def shots(name): return SEEN in node(name) and node(name)[SEEN] is not None
+for name in ("film",): got = patch(name, {"fields": {SEEN: plan}}); say(name, "gets its shots:", got[0], str(got[1])[:300])
 opened("coat"); until(lambda: line().count() == 1, "a box that mentions one clip has the line"); say("the line:", line().inner_text().replace("\n", " | ")); s.shot("clip-4-the-line")
 line().get_by_role("button", name="Use MiniMax H3 Edit").click(); until(lambda: tool("coat") == EDITS, "its button puts Edit there"); check("trim and all", low("coat") == "<edit:harbour:0-96> with a blue coat", words("coat")); check("the line is gone", line().count() == 0)
 p.wait_for_timeout(5000); check("no kind's word comes while the kind is open", low("coat") == "<edit:harbour:0-96> with a blue coat", words("coat")); s.shot("clip-5-edit")
@@ -66,7 +66,7 @@ opened("back"); pick(MAKES); until(lambda: tool("back") == MAKES, "MiniMax H3 pi
 opened("moon"); p.wait_for_timeout(1500); check("a clip that's a reference: nothing switches", tool("moon") == MAKES and words("moon") == "a film like <harbour>, but on the moon", node("moon")); check("only the line", line().count() == 1); s.shot("clip-7-a-reference")
 line().get_by_role("button", name="Close").click(); p.wait_for_timeout(500); check("closed, it goes", line().count() == 0); opened("old"); until(lambda: line().count() == 1, "an old box with the mark has it"); s.shot("clip-8-an-old-box")
 opened("two"); check("two clips: no line", line().count() == 0, line().all_inner_texts()); opened("film"); s.shot("clip-9-shots"); check("a box with shots: no line", shots("film") and line().count() == 0, node("film"))
-drop(MAKES, "auto"); until(lambda: tool("auto") == MAKES, "H3 put on a box with shots"); p.wait_for_timeout(1500); check("stays H3, with its shots", tool("auto") == MAKES and shots("auto"), node("auto"))
+got = patch("harbour", {"fields": {SEEN: plan}}); say("the clip gets shots:", got[0]); drop(MAKES, "harbour"); until(lambda: tool("harbour") == MAKES, "MiniMax H3 put on a clip with shots of its own"); p.wait_for_timeout(2500); check("stays, with its shots, and no note of a switch", tool("harbour") == MAKES and shots("harbour") and note().count() == 0, (node("harbour"), p.locator(".note").all_inner_texts())); s.shot("clip-10-shots-stay")
 say("boxes:", {n: (tool(n), words(n)) for n in nodes()})
 o = s.p.cozy("run", MAKES, "prompt=<edit:harbour> in the rain", "--json", timeout=45); say("cozy run:", o.code, (o.out + o.err)[-1500:])
 check("no 5xx", not s.bad, s.bad); check("no console errors", not s.errors, s.errors[:5]); s.end()
