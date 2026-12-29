@@ -3068,9 +3068,13 @@ metadata?: { [key in string]: JsonValue }, };
 
 /**
  * `PUT /v1/projects/{id}/machines` (cl-873): the machines the project's runs and renders go to, each to the one of them that finishes
- * it soonest, unless a run names its own; none: any machine. Answered as kept: each by its name, once.
+ * it soonest, unless a run names its own, which is binding; none: any machine. Answered as kept: each by its name, once.
  */
-export type ProjectMachines = { machines: Array<string>, };
+export type ProjectMachines = { machines: Array<string>,
+/**
+ * Answered: which of them takes nothing of this project, and why, as it's passed over then.
+ */
+said?: Array<string>, };
 
 /**
  * A project renamed, or moved to the trash: where it is now.

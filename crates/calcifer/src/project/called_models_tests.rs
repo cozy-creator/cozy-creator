@@ -49,7 +49,7 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
 
         let goes = async |on: &[&str]| {
             let set: Vec<On> = on.iter().map(|name| On::Machine((*name).into())).collect();
-            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], None, 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
+            let (chosen, offers, said, _) = super::run_on(&api, &set, false, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], None, 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
             assert!(said.is_empty(), "{said:?}");
             let fetches: Vec<u64> = offers[0].iter().map(|offer| offer.fetch_bytes / GB).collect();
             (chosen.map(|(on, _)| on.to_string()).map_err(|refused| refused.code.clone()), fetches)
@@ -921,6 +921,34 @@ fn a_render_whose_rental_never_came_waits_as_before() {
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(missed("Shot").is_none());
         looks.abort();
+        api.down().await.unwrap();
+    });
+}
+
+/// A render waits for room on the machine its person named, though another has it (cl-1861). Once that machine has ended, it goes to the other
+/// (cl-920), and says so.
+#[test]
+fn a_render_whose_named_machine_ends_while_it_waits_goes_to_another() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        makes(&api, &project, "Boat", "p-h3-image/generate").await;
+        rental(&api, "full", 2, Some(1 << 40));
+        free_on(&api, "full", 52);
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["full"], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        // Asked again, with room on the other: it stays.
+        api.calcifer.machine_changed();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = || project.folder.walk_now().unwrap().pending.values().map(|pending| pending.run).find(|run| *run > 0);
+        assert_eq!((held(&project).len(), sent()), (1, None));
+
+        api.calcifer.machine_ended("full", "its provider took it back").unwrap();
+        soon(async { while sent().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        assert_eq!(store.run_by_number(sent().unwrap()).unwrap().unwrap().machine.as_deref(), Some("rental"));
+        let said = project.jobs.board().said;
+        assert!(said.iter().any(|said| said.message.starts_with("full has ended. Cozy will send this render to ")), "{said:?}");
         api.down().await.unwrap();
     });
 }

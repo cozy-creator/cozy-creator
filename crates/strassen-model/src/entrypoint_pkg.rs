@@ -841,6 +841,14 @@ impl EntrypointPrepareHints {
         self.decoded_input.take()
     }
 
+    /// The result is as large as the edited picture, and not as the canvas it's made on.
+    pub fn at_kept_size(mut self, kept: Option<strassen_media::kept_size::KeptSize>) -> Self {
+        if let Some(kept) = kept {
+            (self.output_meta.width, self.output_meta.height) = kept.source;
+        }
+        self
+    }
+
     /// Construct complete Image DiT [`EntrypointPrepareHints`] (features, [`DenoiseGeometry`],
     /// `staged_media`, `output_meta`, and typed `prepared_state`) from a declarative
     /// [`ImageDitPrepareSummary`] — eliminating copy-pasted feature maps and JSON round-trips

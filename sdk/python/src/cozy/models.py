@@ -889,6 +889,7 @@ class Flux3KleinGenerateRequest(TypedDict, total=False):
     guidance: float | None
     negative_prompt: str | None
     edit_frame: None | Flux3KleinGenerateEditFrame
+    keep_size: bool
 
 
 class Flux3KleinGenerateTurboRegionsItem(TypedDict, total=False):
@@ -916,6 +917,7 @@ class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateTurboRegionsItem]
     edit_frame: None | Flux3KleinGenerateTurboEditFrame
+    keep_size: bool
 
 
 class Flux3KleinImageRegionsItem(TypedDict, total=False):
@@ -943,6 +945,7 @@ class Flux3KleinImageRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     regions: None | Sequence[Flux3KleinImageRegionsItem]
     edit_frame: None | Flux3KleinImageEditFrame
+    keep_size: bool
 
 
 class Flux3KleinQuantizeRequest(TypedDict, total=False):
@@ -980,6 +983,7 @@ class Ideogram46GenerateRequest(TypedDict, total=False):
     seed: int | None
     steps: int | None
     edit_frame: None | Ideogram46GenerateEditFrame
+    keep_size: bool
 
 
 class Ideogram46ImageEditFrame(TypedDict, total=False):
@@ -998,6 +1002,7 @@ class Ideogram46ImageRequest(TypedDict, total=False):
     megapixels: Literal[1, 2, 4, 8, 16]
     seed: int | None
     edit_frame: None | Ideogram46ImageEditFrame
+    keep_size: bool
 
 
 class Ideogram46QuantizeRequest(TypedDict, total=False):
@@ -1211,6 +1216,7 @@ class MinimaxH3ImageGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     edit_frame: None | MinimaxH3ImageGenerateEditFrame
+    keep_size: bool
 
 
 class MinimaxH3ImageQuantizeRequest(TypedDict, total=False):
@@ -1247,6 +1253,7 @@ class PH3ImageGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     edit_frame: None | PH3ImageGenerateEditFrame
+    keep_size: bool
 
 
 class PH3ImageQuantizeRequest(TypedDict, total=False):
@@ -1346,6 +1353,7 @@ class QwenImage2GenerateRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateEditFrame
+    keep_size: bool
 
 
 class QwenImage2GenerateTurboEditFrame(TypedDict, total=False):
@@ -1364,6 +1372,7 @@ class QwenImage2GenerateTurboRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateTurboEditFrame
+    keep_size: bool
 
 
 class QwenImage2ImageEditFrame(TypedDict, total=False):
@@ -1383,6 +1392,7 @@ class QwenImage2ImageRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2ImageEditFrame
+    keep_size: bool
 
 
 class QwenImage2QuantizeRequest(TypedDict, total=False):

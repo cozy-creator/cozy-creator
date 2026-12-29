@@ -500,6 +500,7 @@ mod tests {
                 max_ratio: Some(6.0),
                 allowed_ratios: vec![],
                 default: None,
+                keeps: None,
             },
             InferableParamSpec {
                 name: "megapixels".into(),
@@ -514,6 +515,7 @@ mod tests {
                 max_ratio: None,
                 allowed_ratios: vec![],
                 default: Some(json!(4)),
+                keeps: None,
             },
             InferableParamSpec {
                 name: "duration_s".into(),
@@ -528,6 +530,7 @@ mod tests {
                 max_ratio: None,
                 allowed_ratios: vec![],
                 default: Some(json!(5.0)),
+                keeps: None,
             },
             InferableParamSpec {
                 name: "generate_audio".into(),
@@ -542,6 +545,7 @@ mod tests {
                 max_ratio: None,
                 allowed_ratios: vec![],
                 default: Some(json!(true)),
+                keeps: None,
             },
         ]
     }

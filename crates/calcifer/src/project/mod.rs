@@ -3782,16 +3782,22 @@ async fn machines(
             kept.push(name);
         }
     }
+    let on: Vec<On> = kept.iter().cloned().map(On::Machine).collect();
+    let said = match kept.is_empty() {
+        true => vec![],
+        false => placement::candidates(&api, &placement::Work::named(Some(&project.id), &on)).map_or_else(|e| vec![e.into_message()], |placed| placed.warnings),
+    };
+    let answer = ProjectMachines { machines: kept, said };
     // Its answer is kept with it, in its transaction (cl-885).
     project.folder.act(|| {
-        project.folder.set_machines(&kept)?;
-        keyed::answering(StatusCode::OK, &ProjectMachines { machines: kept.clone() });
+        project.folder.set_machines(&answer.machines)?;
+        keyed::answering(StatusCode::OK, &answer);
         Ok(())
     }).map_err(Refusal)?;
     crate::events::project_settled(&project.folder.dir);
     // What waits in the queue for a machine may have one now.
     api.machines.placing.notify_one();
-    Ok(Json(ProjectMachines { machines: kept }))
+    Ok(Json(answer))
 }
 
 /// `PUT /v1/projects/{id}/appearance` (cl-1097): how the page looks with it open; none, as everywhere. No history step: every reader
@@ -4133,10 +4139,24 @@ struct Terms<'a> {
     says: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
 }
 
+/// Refuses a render whose person named machines that all are gone already: it's sent nowhere else unasked. One that goes later, with the
+/// render waiting for it, is another thing (`Walk::live`).
+fn named_is_there(api: &Api, on: &[On]) -> Result<(), Error> {
+    let gone: Option<Vec<String>> = on.iter().map(|on| if let On::Machine(name) = on { api.machines.gone(name) } else { None }).collect();
+    let Some(gone) = gone.filter(|gone| !gone.is_empty()) else { return Ok(()) };
+    let why = gone.iter().map(|said| inner(said)).collect::<Vec<_>>().join("; ");
+    Err(Error::new(Kind::Unavailable, "machines_unavailable", format!("{why}."))
+        .remedy("Nothing was sent. Pick another machine, or name none to use any.")
+        .next("cozy machine ls"))
+}
+
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
     Box::pin(async move {
         let (agreed, gpus, names) = (asked.agreed, asked.gpus, asked.names.join(" "));
         let mut plan = planned(api, id, asked, &how).await?;
+        if how.goes_on.is_none() && !plan.ask.target.any {
+            named_is_there(api, &plan.ask.target.on).map_err(Refusal)?;
+        }
         if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
             if !plan.needs_machine(api).await.map_err(Refusal)? {
                 // What sends nothing to a machine rents nothing, and is asked of no machine that could.
@@ -5641,7 +5661,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         false => 0,
     };
     let refused = request.as_ref().and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider, here: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, named: false, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider, here: vec![] };
     Ok((job, package))
 }
 
@@ -7400,7 +7420,7 @@ impl Walk {
                 let quotable = match self.may_go(&unsent.ask, &unsent.target) {
                     Ok(on) => self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked, &unsent.rewriter).await.map(|job| {
                         // What it needs is all there only once it's ready.
-                        placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
+                        placement::Job { priority: unsent.priority, named: !unsent.target.any, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
                     }),
                     Err(why) => Err(Unquoted { code: UNQUOTED, why: why.into_message(), gave_up: false, silent: vec![] }),
                 };
@@ -11197,7 +11217,7 @@ fn find(doc: &Doc, name: &str) -> Result<usize, Error> {
 /// Of `on`, where a job goes (cl-816): the soonest finish its machines quoted (`offers`), a rental before this computer on a tie, and not
 /// this computer when it has no GPU for `function` (`fit`) and no quote of its own runs says it ends it first (Paul, 11-05: a rented GPU
 /// is for using), nor when its GPU draws the screen, which a render makes lag (cl-897). With no quote that fits, the first of `on`
-/// that can take it, else where a job naming none goes, as that quotes `job`, said (`placement::takes`).
+/// that can take it, else, unless they were named, where a job naming none goes, as that quotes `job`, said (`placement::takes`).
 async fn pick(api: &Arc<Api>, on: &[On], offers: &[Offer], planned: Option<&Offer>, job: Option<&placement::Job>, package: Option<&Package>, function: &str) -> Result<(On, Option<Offer>, Option<String>), Error> {
     let now = now_ms();
     let Some(soonest) = planned.filter(|offer| offer.fits).or_else(|| placement::soonest(offers, now)) else {
@@ -11347,6 +11367,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         gpu,
         priority: row.spec.priority,
         on: set.to_vec(),
+        named: false,
         scope: None,
         source: None,
         cost,
@@ -11379,21 +11400,21 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
     }
 }
 
-/// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
+/// Where `cozy run` of `read`'s `function` goes among `set` (`named`: its person named them; Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103), and in an
 /// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
 /// offers, a line for each machine that didn't answer, and whether a model was counted: one the Hub gives no size of in time is left
 /// out of a quote, as if it were there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], cost: Option<Arc<::needs::Cost>>, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], named: bool, hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], cost: Option<Arc<::needs::Cost>>, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request, None).await;
-    let named = read.estimated(function);
+    let target = read.estimated(function);
     let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), refused: None, rewrite: None, divider: None, here: vec![] })
+        .map(|copy| placement::Job { key: copy.to_string(), target: target.clone(), function: target.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), named, scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), refused: None, rewrite: None, divider: None, here: vec![] })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

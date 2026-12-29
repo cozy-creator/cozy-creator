@@ -47,7 +47,7 @@ import { dismiss, removePast, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
-import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
+import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -1103,9 +1103,9 @@ export class CanvasStore {
   }
 
   private reauto(rec: NodeRecord): NodeRecord {
-    const { ratio: auto, from: autoFrom } = this.autoOf(rec)
-    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom) return rec
-    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom } }
+    const { ratio: auto, from: autoFrom, unread: autoUnread } = this.autoOf(rec)
+    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom && autoUnread === rec.ui.autoUnread) return rec
+    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom, autoUnread } }
     this.commitRecord(now)
     if (reshapes(now)) {
       this.notify(now.localName)
@@ -1114,7 +1114,29 @@ export class CanvasStore {
     return now
   }
 
-  private autoOf(rec: NodeRecord): { ratio?: number; from?: string } {
+  /** What rewrites a prompt whose box doesn't say, by Settings. */
+  private rewriter = "qwen4"
+
+  setRewriter(setting: string) {
+    if (setting === this.rewriter) return
+    this.rewriter = setting
+    this.followAll()
+  }
+
+  /** The shape a render makes while none is set: the one the words ask for, else its own. */
+  private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
+    const usual = this.usualShapeOf(rec)
+    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
+    if (!usual.ratio || !control?.inferable || mode === "off") return usual
+    const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
+    const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
+    if (!rewrite) return { ...usual, unread: true }
+    const read = ratioOf(rewrite.inferred_params?.[control.field])
+    return read ? { ratio: heldTo(control, read), from: "your words" } : usual
+  }
+
+  private usualShapeOf(rec: NodeRecord): { ratio?: number; from?: string } {
     const asset = rec.asset
     const tools = this.tools.get()
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
@@ -3477,7 +3499,7 @@ export class CanvasStore {
     const said = { take, text: words, pasted: counted(pasted, words), after }
     line((all) => [...all, said])
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.lineUp(project, served, { ...said, on: this.ports.machines() }, write),
+      send: (served, write) => this.client.lineUp(project, served, { ...said, on: [] }, write),
       gone,
       refused: (error) => {
         gone()
@@ -3502,7 +3524,7 @@ export class CanvasStore {
       this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end } })
     }
     this.start<MessageNow[]>(id, [id, take], {
-      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, pasted: counted(change.pasted ?? [], change.text ?? ""), send: change.send && { ...change.send, on: this.ports.machines() } }, write),
+      send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, pasted: counted(change.pasted ?? [], change.text ?? ""), send: change.send && { ...change.send, on: [] } }, write),
       refused: (error) => {
         if (error === CANCELED) return
         if (change.text) this.writeAgain(id, change.text, change.pasted)
