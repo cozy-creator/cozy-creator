@@ -1218,16 +1218,16 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
             let refused = comes(&project, &format!("a refusal on {on}"), run(on.clone(), "Replace the person with a clown")).await;
             assert_eq!((refused["error"]["code"].as_str(), store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.is_empty()), (Some(code), true), "{refused}");
         }
-        let said = comes(&project, "its answer, before its rewrite", run(json!(["rental"]), "Replace the person with a clown")).await;
+        let said = comes(&project, "its answer, before its rewrite", run(json!(["rental"]), "Turn it into a watercolour")).await;
         assert_eq!((said["run"]["status"].as_str(), said["preparing"].as_bool().unwrap_or_default()), (Some("queued"), false), "{said}");
         let id = said["run"]["id"].as_str().unwrap().to_owned();
         let rewrite = comes(&project, "its rewrite", rewrite_on("rental")).await;
         let edit = || store.run(&id).unwrap().unwrap();
         assert_eq!(api.calcifer.record(&edit()).unwrap().waiting.as_deref(), Some("waiting for Qwen4 to rewrite your prompt"));
-        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "She is a clown.", "params": {"edit": "character_swap"}})));
+        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "A watercolour.", "params": {"edit": "style_transfer"}})));
         comes(&project, "its kind", async { loop {
             let sent: Value = serde_json::from_str(edit().spec.payload.unwrap().get()).unwrap();
-            if sent["edit"] == "character_swap" { break }
+            if sent["edit"] == "style_transfer" { break }
             tokio::time::sleep(Duration::from_millis(20)).await;
         } }).await;
         // This computer's machine finds more to download for the rewrite than could be foreseen: the run ends with how to agree to it.

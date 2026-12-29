@@ -1417,9 +1417,6 @@ mod tests {
                 schema_hash,
                 payload: parsed,
             });
-            if let Some(err) = self.fail_first_with.lock().unwrap().take() {
-                return Ok(PendingChild::ready(call_index, child_cancel, Err(err)));
-            }
             let again = self.captured.lock().unwrap().len() > 1;
             let response = self.response.lock().unwrap();
             let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
@@ -1427,7 +1424,7 @@ mod tests {
             for stage in CALLS_STAGES {
                 completer.push_event(ChildEvent::Progress { step: 0, total: 0, message: stage.into() });
             }
-            completer.complete(Ok(body));
+            completer.complete(self.fail_first_with.lock().unwrap().take().map_or(Ok(body), Err));
             Ok(call)
         }
     }
