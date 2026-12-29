@@ -1040,6 +1040,9 @@ pub(crate) struct Unwritten {
     /// parameters can never override user-set values (`xs-291`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     explicit_fields: std::collections::BTreeSet<String>,
+    /// The models chosen for one value of a setting that this rewrite chooses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) chosen: Vec<::api::choices::OnlyFor>,
 }
 
 impl Unwritten {
@@ -1386,6 +1389,16 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     } else {
         None
     };
+    // What was chosen for one kind of request alone: said now if this is another, or by the rewrite that chooses the kind. An estimate has no
+    // rewrite, and says nothing of a kind that nobody set.
+    let chosen = ::api::choices::only_for(callable, submit.spec.models.iter().map(|choice| choice.parameter.as_str()));
+    let (open, known): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|choice| {
+        pending_rewrite.as_ref().is_some_and(|(_, rewriting)| rewriting.inferable_params.iter().any(|open| open.name == choice.setting))
+            || purpose != For::Run && !::api::param_inference::is_param_locked(callable, &choice.setting, &explicit_fields)
+    });
+    if let Some(sent) = bound_for_rewrite.as_ref().filter(|_| ask.warm.is_none()) {
+        notes.extend(known.iter().filter_map(|choice| choice.unused(sent)).map(|message| Note { level: NoteLevel::Warning, message }));
+    }
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
@@ -1492,6 +1505,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                     rewriting,
                     field,
                     explicit_fields: canonicalize_explicit_fields(callable, &explicit_fields),
+                    chosen: open,
                 });
             }
         }
@@ -5100,6 +5114,7 @@ pub(crate) mod tests {
             rewriting,
             field: "prompt".to_owned(),
             explicit_fields: canonicalize_explicit_fields(edit_call, &raw_explicit),
+            chosen: vec![],
         };
         assert!(
             unwritten.explicit_fields.contains("duration_s"),

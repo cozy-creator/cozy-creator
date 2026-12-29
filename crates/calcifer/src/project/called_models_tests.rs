@@ -1346,8 +1346,13 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}/v1/projects/{}/runs/submit", listen.local_addr().unwrap(), project.id);
         tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        let asks = std::sync::Mutex::new(None);
         let run = |on: Value, prompt: &str| {
-            let body = json!({"target": "minimax-h3/edit", "on": on, "rewriter": "qwen4", "input": {"plate": plate, "prompt": prompt}});
+            // LoRAs for two kinds of edit, neither of which the rewriter chooses.
+            let lora = |slot: &str| json!({"lora": [{"ref": edit.models.iter().find(|own| own.param == slot).unwrap().default, "strength": 0.5}]});
+            let models = json!({"head_swap": lora("head_swap"), "motion_transfer": lora("motion_transfer")});
+            let body = json!({"target": "minimax-h3/edit", "on": on, "rewriter": "qwen4", "input": {"plate": plate, "prompt": prompt, "models": models}});
+            asks.lock().unwrap().replace(body.clone());
             let asked = reqwest::Client::new().post(&at).header("idempotency-key", on.to_string()).json(&body).send();
             async move { asked.await.unwrap().json::<Value>().await.unwrap() }
         };
@@ -1362,18 +1367,30 @@ fn an_edits_run_is_there_while_its_kind_is_chosen() {
             let refused = comes(&project, &format!("a refusal on {on}"), run(on.clone(), "Replace the person with a clown")).await;
             assert_eq!((refused["error"]["code"].as_str(), store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.is_empty()), (Some(code), true), "{refused}");
         }
-        let said = comes(&project, "its answer, before its rewrite", run(json!(["rental"]), "Replace the person with a clown")).await;
+        let said = comes(&project, "its answer, before its rewrite", run(json!(["rental"]), "Turn it into a watercolour")).await;
         assert_eq!((said["run"]["status"].as_str(), said["preparing"].as_bool().unwrap_or_default()), (Some("queued"), false), "{said}");
         let id = said["run"]["id"].as_str().unwrap().to_owned();
         let rewrite = comes(&project, "its rewrite", rewrite_on("rental")).await;
         let edit = || store.run(&id).unwrap().unwrap();
         assert_eq!(api.calcifer.record(&edit()).unwrap().waiting.as_deref(), Some("waiting for Qwen4 to rewrite your prompt"));
-        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "She is a clown.", "params": {"edit": "character_swap"}})));
+        api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": "A watercolour.", "params": {"edit": "style_transfer"}})));
         comes(&project, "its kind", async { loop {
             let sent: Value = serde_json::from_str(edit().spec.payload.unwrap().get()).unwrap();
-            if sent["edit"] == "character_swap" { break }
+            if sent["edit"] == "style_transfer" { break }
             tokio::time::sleep(Duration::from_millis(20)).await;
         } }).await;
+        let told: Vec<String> = store.events_after(&id, 0).unwrap().into_iter().map(|event| serde_json::to_string(&event).unwrap()).filter(|event| event.contains("isn't used")).collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        for (told, slot) in told.iter().zip(["head_swap", "motion_transfer"]) {
+            assert!(told.contains("warning") && told.contains(&format!("What you chose for {slot} isn't used, as edit is style_transfer.")), "{told}");
+        }
+        // How long it takes is asked before anybody chose its kind: nothing is said of what goes unused, unless the kind is set.
+        for (kind, says) in [(Value::Null, 0), (json!("style_transfer"), 2)] {
+            let mut ask = asks.lock().unwrap().clone().unwrap();
+            (ask["project"], ask["input"]["edit"]) = (json!(project.id), kind);
+            let estimate = crate::runs::estimate_asked(&api, "how long", &serde_json::from_value(ask).unwrap(), serde_json::from_value(json!({})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0)).0;
+            assert_eq!(estimate.notes.iter().filter(|note| note.message.contains("isn't used")).count(), says, "{:?}", estimate.notes);
+        }
         // This computer's machine finds more to download for the rewrite than could be foreseen: the run ends with how to agree to it.
         each_weighs(1 << 20);
         let said = comes(&project, "its answer here", run(json!(["local"]), "Replace the person with a knight")).await;
