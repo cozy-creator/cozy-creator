@@ -3463,7 +3463,12 @@ pub(crate) mod tests {
             let cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
             tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
 
+            // The number under which an earlier version sent run reports.
+            let number = platform::paths::Home::under(&dir.path().join("home")).calcifer().join("report-id");
+            std::fs::create_dir_all(number.parent().unwrap()).unwrap();
+            std::fs::write(&number, "0".repeat(32)).unwrap();
             let api = calcifer_in(dir.path(), cfg.hub_url.clone());
+            assert!(!number.exists());
             let (api, base, film) = film_of(api, dir.path()).await;
             let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let hubs = format!("http://{}/v1", listen.local_addr().unwrap());
@@ -4259,6 +4264,11 @@ pub(crate) mod tests {
             let with_a_card = api.machines.live_frame("bare").unwrap();
             let node = v1::NodeStatus { gpu_problems: vec![platform::gpu::below_floor("535.54").unwrap()], ..with_a_card.node.clone() };
             let old = v1::StatusFrame { node, gpus: vec![], serving_gpus: 0, ..with_a_card };
+            // It starts for the run anyway, and would then say what's really here: that comes first.
+            api.machines.local_up().await.unwrap();
+            while api.machines.live_frame("local").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             // Named, and as the only machine of a run that names none.
             for (machine, on) in [("bare", vec![super::On::Machine("bare".into())]), ("local", vec![])] {
                 api.machines.stream_test_frame(machine, old.clone());
