@@ -116,17 +116,17 @@ impl DitMoeLayoutSpec {
     /// Validate geometry and byte-accounting invariants.
     pub fn validate(&self) -> Result<()> {
         if self.num_layers == 0 {
-            return Err(ModelError::Config("DitMoeLayoutSpec.num_layers must be > 0".into()));
+            return Err(ModelError::InvalidInput("DitMoeLayoutSpec.num_layers must be > 0".into()));
         }
         if self.moe_layer_indices.is_empty() {
-            return Err(ModelError::Config(
+            return Err(ModelError::InvalidInput(
                 "DitMoeLayoutSpec.moe_layer_indices must not be empty".into(),
             ));
         }
         let mut prev: Option<usize> = None;
         for &layer in &self.moe_layer_indices {
             if layer >= self.num_layers {
-                return Err(ModelError::Config(format!(
+                return Err(ModelError::InvalidInput(format!(
                     "MoE layer index {layer} out of range 0..{}",
                     self.num_layers
                 )));
@@ -134,19 +134,19 @@ impl DitMoeLayoutSpec {
             if let Some(p) = prev
                 && layer <= p
             {
-                return Err(ModelError::Config(format!(
+                return Err(ModelError::InvalidInput(format!(
                     "DitMoeLayoutSpec.moe_layer_indices must be strictly ascending (got {layer} after {p})"
                 )));
             }
             prev = Some(layer);
         }
         if self.moe_heads == 0 || self.experts_per_head == 0 {
-            return Err(ModelError::Config(
+            return Err(ModelError::InvalidInput(
                 "DitMoeLayoutSpec.moe_heads and experts_per_head must be > 0".into(),
             ));
         }
         if self.top_k == 0 || self.top_k > self.experts_per_head {
-            return Err(ModelError::Config(format!(
+            return Err(ModelError::InvalidInput(format!(
                 "DitMoeLayoutSpec.top_k ({}) must be in 1..={}",
                 self.top_k, self.experts_per_head
             )));
@@ -159,29 +159,29 @@ impl DitMoeLayoutSpec {
             || self.attn_head_dim == 0
             || self.mhc_streams == 0
         {
-            return Err(ModelError::Config(
+            return Err(ModelError::InvalidInput(
                 "DitMoeLayoutSpec dimensions and mhc_streams must all be > 0".into(),
             ));
         }
         if !self.num_q_heads.is_multiple_of(self.num_kv_heads) {
-            return Err(ModelError::Config(format!(
+            return Err(ModelError::InvalidInput(format!(
                 "num_q_heads ({}) must be a multiple of num_kv_heads ({})",
                 self.num_q_heads, self.num_kv_heads
             )));
         }
         if self.expert_bytes == 0 {
-            return Err(ModelError::Config(
+            return Err(ModelError::InvalidInput(
                 "DitMoeLayoutSpec.expert_bytes must be > 0".into(),
             ));
         }
         if self.slab_align_bytes == 0 || !self.slab_align_bytes.is_power_of_two() {
-            return Err(ModelError::Config(format!(
+            return Err(ModelError::InvalidInput(format!(
                 "slab_align_bytes ({}) must be a non-zero power of two",
                 self.slab_align_bytes
             )));
         }
         if self.max_slab_bytes < self.slab_align_bytes {
-            return Err(ModelError::Config(format!(
+            return Err(ModelError::InvalidInput(format!(
                 "max_slab_bytes ({}) must be >= slab_align_bytes ({})",
                 self.max_slab_bytes, self.slab_align_bytes
             )));
@@ -464,10 +464,10 @@ pub fn plan_head_tiling(
 ) -> Result<DitMoeTilingPlan> {
     spec.validate()?;
     if seq_len == 0 {
-        return Err(ModelError::Config("seq_len must be > 0".into()));
+        return Err(ModelError::InvalidInput("seq_len must be > 0".into()));
     }
     if vram_cap_bytes == 0 {
-        return Err(ModelError::Config("vram_cap_bytes must be > 0".into()));
+        return Err(ModelError::InvalidInput("vram_cap_bytes must be > 0".into()));
     }
 
     // Valid GQA-aligned head-group counts: all divisors of `num_kv_heads` (ascending 1..=H_kv).
@@ -533,7 +533,7 @@ pub fn plan_head_tiling(
         false,
         vram_cap_bytes,
     );
-    Err(ModelError::Config(format!(
+    Err(ModelError::InvalidInput(format!(
         "sequence length {seq_len} cannot fit within VRAM cap {} MiB even with maximal tiling \
          (minimum peak {} MiB)",
         vram_cap_bytes / (1024 * 1024),

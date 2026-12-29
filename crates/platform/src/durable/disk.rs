@@ -1288,7 +1288,7 @@ mod linux {
                 .iter()
                 .map(|b| libc::iovec {
                     iov_base: b.as_ptr().cast_mut().cast(),
-                    iov_len: b.len(),
+                    iov_len: b.layout.size(),
                 })
                 .collect();
             // SAFETY: `iovecs` remains valid for the duration of the syscall and points to the
