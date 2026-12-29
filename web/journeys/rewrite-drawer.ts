@@ -240,7 +240,8 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
   try {
     const words12 = "A barista greets a regular and hands over a latte. Twelve seconds, no sound."
     const clip = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24")
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
+    // Its seed keeps it on its page: an H3 box with nothing set opens on its timeline.
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n    seed: 12345\n`)
     const { state, patch, focus, drawer, prompt, words, skip, badge } = await open(page, scratch)
     const names = focus.locator(".edit-parameters .ctl-name")
     await expect(names).toHaveText(["Turbo", "Quality"], { useInnerText: true })
