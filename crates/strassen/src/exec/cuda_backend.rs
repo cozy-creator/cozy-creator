@@ -1696,17 +1696,22 @@ impl Drop for LiveExecBackend {
     }
 }
 
-fn to_host(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId) -> Result<u64, ExecError> {
+fn to_host(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId, #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] lock: bool) -> Result<u64, ExecError> {
     #[cfg(feature = "cuda")]
     if engine.is_cuda() {
         let failed = |at, e| map_strassen_err(at, handle.byte_len(), e);
         let cuda = engine.cuda_inner().map_err(|e| failed("host_ram_tier_evict", e))?;
         cuda.bind_thread_context().map_err(|e| failed("host_ram_tier_evict_ctx", e))?;
-        return store.evict_to_host_ram_cuda(cuda, handle);
+        return store.evict_to_host_ram_cuda(cuda, handle, lock);
     }
     #[cfg(not(feature = "cuda"))]
     let _ = engine;
     store.evict_to_host_ram_cpu(handle)
+}
+
+/// Whether nobody waits for the card: locking RAM takes 0.1 s a GiB, so whoever does goes first.
+fn may_lock_ram(gate: &Option<Arc<StepYieldGate>>) -> bool {
+    !gate.as_ref().is_some_and(|gate| gate.is_yield_requested() || gate.is_clean_yield_requested())
 }
 
 fn lacks_ram(moved: &Result<(), ExecError>) -> bool {
@@ -1735,10 +1740,10 @@ fn idle_to_host(
         let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
         let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram(only_earlier);
         for handle in saved.iter().rev() {
-            let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+            let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total, false);
             let lacking = handle.byte_len().saturating_sub(store.host_ram_budget().remaining_bytes() as u64).max(1);
             if takes_places && lacks_ram(&moved) && store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
-                moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+                moved = all_to_host(engine, store, stats, std::iter::once(handle), total, false);
             }
             if lacks_ram(&moved) {
                 *total += store.forget_on_device(handle).unwrap_or(0);
@@ -1747,7 +1752,7 @@ fn idle_to_host(
             }
         }
     }
-    all_to_host(engine, store, stats, others.iter(), total)
+    all_to_host(engine, store, stats, others.iter(), total, false)
 }
 
 fn all_to_host<'t>(
@@ -1756,9 +1761,10 @@ fn all_to_host<'t>(
     stats: &mut LiveBackendStats,
     mut tensors: impl Iterator<Item = &'t DeviceTensorId>,
     total: &mut u64,
+    lock: bool,
 ) -> Result<(), ExecError> {
     let done = tensors.try_for_each(|handle| {
-        let moved = to_host(engine, store, handle)?;
+        let moved = to_host(engine, store, handle, lock)?;
         *total = total.saturating_add(moved);
         stats.host_ram_evictions_total += u64::from(moved > 0);
         stats.host_ram_evicted_bytes_total = stats.host_ram_evicted_bytes_total.saturating_add(moved);
@@ -2405,7 +2411,12 @@ impl LiveExecBackend {
         }
         let bytes = leave.values().map(DeviceTensorId::byte_len).sum::<u64>().saturating_add(made);
         self.tensor_store.has_ram_for(bytes).map_err(|err| err.measured_by(self))?;
-        let done = all_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, leave.values(), &mut 0);
+        // The card copies them again in every step.
+        let (mut moved, lock) = (0, may_lock_ram(&self.yield_gate));
+        let done = all_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, leave.values(), &mut moved, lock);
+        if moved > 0 {
+            tracing::info!(moved_mib = moved >> 20, lock, "what travels with copied blocks left the card");
+        }
         done.map_err(|err| err.measured_by(self))
     }
 
@@ -2448,9 +2459,7 @@ impl LiveExecBackend {
         let card = self.engine.cuda_inner().ok().map(|cuda| (cuda.driver_arc(), cuda.context_handle()));
         #[cfg(feature = "cuda")]
         let lock = |len: usize| {
-            // Locking takes 0.1 s a GiB, so whoever waits for the card goes first.
-            let waits = |gate: &Arc<StepYieldGate>| gate.is_yield_requested() || gate.is_clean_yield_requested();
-            let (driver, context) = card.as_ref().filter(|_| !self.yield_gate.as_ref().is_some_and(waits))?;
+            let (driver, context) = card.as_ref().filter(|_| may_lock_ram(&self.yield_gate))?;
             HostBytes::lock(driver, *context, len)
         };
         #[cfg(not(feature = "cuda"))]
@@ -31228,7 +31237,7 @@ mod cr444_runtime_safety_tests {
         let (rung, step_downs) = run(&mut be, true);
         assert!(rung > 0 && step_downs == 0);
         be.uncounted = OFF;
-        assert!(to_host(&Arc::clone(&be.engine), &mut be.tensor_store, &state).unwrap() > 0);
+        assert!(to_host(&Arc::clone(&be.engine), &mut be.tensor_store, &state, false).unwrap() > 0);
         assert_eq!(run(&mut be, true), counted);
     }
 
