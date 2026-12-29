@@ -328,6 +328,18 @@ impl Plan {
         }
         Ok(())
     }
+    /// What its models may be called where they're loaded: a call goes without the on-demand ones it doesn't need, and its construction
+    /// has the name of the plan without them. The first ten of those count, as each doubles the names.
+    fn names(&self) -> BTreeSet<String> {
+        let degree = if self.executor_binary.is_some() { 1 } else { self.degree };
+        let on_demand: Vec<usize> = self.slots.iter().enumerate().filter(|(_, slot)| slot.on_demand).map(|(at, _)| at).take(10).collect();
+        let names = (0u32..1 << on_demand.len()).filter_map(|with| {
+            let there = |at: usize| on_demand.iter().position(|slot| *slot == at).is_none_or(|bit| with >> bit & 1 == 1);
+            let slots: Vec<_> = self.slots.iter().enumerate().filter(|(at, _)| there(*at)).map(|(_, slot)| slot.clone()).collect();
+            construction(&self.generation, &slots, degree).ok()
+        });
+        names.chain([self.construction.clone()]).collect()
+    }
     /// The same plan on `degree` GPUs: the machine picks a root's width as it starts (cl-816).
     /// For unified Option B Strassen plans (`executor_binary.is_some()`), every permanent worker
     /// loads the identical single-GPU construction (`Load.devices = "0"`) while `OpGraph` hashes
@@ -3188,16 +3200,9 @@ impl Pool {
         self.end_idle_of(|generation| generation == identity);
     }
     pub(crate) fn release_idle(&self) {
-        let members: BTreeSet<String> = self
-            .members
-            .lock()
-            .unwrap()
-            .values()
-            .flat_map(|set| &set.members)
-            .filter(|member| member.level >= Level::Host)
-            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
-            .collect();
-        self.let_go_of_idle("the machine is idle", &members);
+        let kept: Vec<Arc<Member>> = self.members.lock().unwrap().values().flat_map(|set| &set.members).filter(|member| member.level >= Level::Host).cloned().collect();
+        let keep = kept.iter().filter_map(|member| member.plan.as_ref()).flat_map(Plan::names).collect();
+        self.let_go_of_idle("the machine is idle", &keep);
     }
 
     /// Connect this pool's [`NodeScheduler`] to an external `cozy-arbiter/1` GPU lease arbiter
@@ -3504,13 +3509,13 @@ impl Pool {
             if let Some(ready) = *member.prepared.lock().unwrap() {
                 return if !ready {
                     "its program was held back; explicitly warm again to retry"
-                } else if self.level(&plan.construction).is_some_and(|holds| holds >= level) {
+                } else if self.level_of(plan).is_some_and(|holds| holds >= level) {
                     ""
                 } else {
                     "its prepared program may have retired; explicitly warm again to prepare"
                 };
             }
-        } else if self.level(&plan.construction).is_some_and(|holds| holds >= level) {
+        } else if self.level_of(plan).is_some_and(|holds| holds >= level) {
             return "";
         }
         if !self.scheduler.gpu_occupancy().iter().any(|o| !o.out_of_service && !o.busy) {
@@ -3606,7 +3611,7 @@ impl Pool {
         sets.get(actor).map(|set| set.members.clone()).unwrap_or_default()
     }
     fn holding(&self, member: &Member) -> Level {
-        let executor = member.plan.as_ref().and_then(|plan| self.level(&plan.construction));
+        let executor = member.plan.as_ref().and_then(|plan| self.level_of(plan));
         let executor = if member.payload.is_some() && *member.prepared.lock().unwrap() != Some(true) {
             executor.map(|level| level.min(Level::Host))
         } else { executor };
@@ -12742,10 +12747,11 @@ mod option_b_pool_tests {
         fn wait_pred(mut pred: impl FnMut() -> bool) { let dl = Instant::now() + std::time::Duration::from_secs(4); while Instant::now() < dl && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(pred()); }
         wait_pred(|| pool.scheduler().gpu_occupancy().len() == 2 && pool.scheduler().gpu_occupancy().iter().all(|o| !o.out_of_service && !o.busy && o.worker_pid.is_some()));
         let lacked = std::cell::Cell::new(None);
+        let parts = std::cell::Cell::new(vec![]);
         let run_on = |id: &str, model: &str, sha: &str, bytes: u64, target_gpu: &PhysicalGpuId| {
             let held = catalog.resolve("88888888888888888888888888888888").unwrap();
             let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
-            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), components: parts.take(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
             plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
             let mut rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
             if let Some(needs) = lacked.take() {
@@ -12851,16 +12857,19 @@ mod option_b_pool_tests {
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));
 
-        // An idle machine lets go of its models, but not of one that is kept warm (cl-1880), on none of the cards that hold it.
-        run_on("r-k1", "model-a", &ba.sha256, 2 * GIB, &g0);
-        run_on("r-k2", "model-b", &bb.sha256, 3 * GIB, &g0);
-        run_on("r-k3", "model-gpu1", &bg1.sha256, 3 * GIB, &g1);
-        run_on("r-k4", "model-a", &ba.sha256, 2 * GIB, &g1);
+        // An idle machine lets go of its models, but not of one that is kept warm (cl-1880), on none of the cards that hold it. The
+        // kept function has two on-demand models that its calls go without, one of them another part of the same checkpoint. A model that is
+        // another part of it is another one.
+        let held = catalog.resolve("88888888888888888888888888888888").unwrap();
+        let slot = |sha: &str, bytes: u64, components: &[&str], on_demand: bool| PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), components: components.iter().map(|part| part.to_string()).collect(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand, adapted: None, view: None };
+        let (a, b) = (|on_demand| slot(&ba.sha256, 2 * GIB, &["dit"], on_demand), |on_demand| slot(&bb.sha256, 3 * GIB, &[], on_demand));
+        let name = |slot: PlanSlot| construction(&held.record.identity, &[slot], 1).unwrap();
+        let (kept, other_part) = (name(a(false)), name(slot(&ba.sha256, 2 * GIB, &["dit_ref"], false)));
+        let (name_b, name_gpu1) = (name(b(false)), name(slot(&bg1.sha256, 3 * GIB, &[], false)));
         let keep = |level: Option<Level>| {
-            let held = catalog.resolve("88888888888888888888888888888888").unwrap();
-            let mut plan = Plan { id: "p-kept".into(), construction: "model-a".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            let mut plan = Plan { id: "p-kept".into(), construction: "gpu-".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![slot(&ba.sha256, GIB, &["encoder"], true), a(false), b(true)], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
             plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
-            pool.set_members("u", level.map(|level| Member::new(held, Some(plan), level, None, None)).into_iter().collect());
+            pool.set_members("u", level.map(|level| Member::new(held.clone(), Some(plan), level, None, None)).into_iter().collect());
         };
         let goes = || {
             let before = sp.released.lock().unwrap().len();
@@ -12868,16 +12877,28 @@ mod option_b_pool_tests {
             pool.scheduler().caught_up();
             sp.released.lock().unwrap()[before..].iter().flat_map(|(_, names)| names.clone()).collect::<BTreeSet<_>>()
         };
-        let level = |name: &str| pool.level(name);
+        parts.set(vec!["dit_ref".into()]);
+        run_on("r-k0", "gpu-other-part", &ba.sha256, 2 * GIB, &g0);
         keep(Some(Level::Gpu));
-        assert_eq!(goes(), BTreeSet::from(["model-b".to_owned(), "model-gpu1".to_owned()]));
-        assert_eq!((level("model-a"), level("model-b"), level("model-gpu1")), (Some(Level::Gpu), None, None));
+        assert_eq!((pool.level(&other_part), pool.members("u")[0].0 < Level::Host), (Some(Level::Gpu), true));
+        assert_eq!(goes(), BTreeSet::from([other_part]));
+        keep(None);
+        parts.set(vec!["dit".into()]);
+        run_on("r-k1", "gpu-a", &ba.sha256, 2 * GIB, &g0);
+        run_on("r-k2", "gpu-b", &bb.sha256, 3 * GIB, &g0);
+        run_on("r-k3", "gpu-gpu1", &bg1.sha256, 3 * GIB, &g1);
+        parts.set(vec!["dit".into()]);
+        run_on("r-k4", "gpu-a", &ba.sha256, 2 * GIB, &g1);
+        keep(Some(Level::Gpu));
+        assert_eq!(goes(), BTreeSet::from([name_b.clone(), name_gpu1.clone()]));
+        assert_eq!((pool.level(&kept), pool.level(&name_b), pool.level(&name_gpu1)), (Some(Level::Gpu), None, None));
+        assert_eq!(pool.members("u"), [(Level::Gpu, "")]);
         for (at, gpu) in [&g0, &g1].into_iter().enumerate() {
-            assert_eq!((pool.tracked_resident_bytes_on(at, None), &pool.scheduler().gpu_status_overlays()[gpu].warm_models), (2 * GIB, &vec!["model-a".to_owned()]));
+            assert_eq!((pool.tracked_resident_bytes_on(at, None), &pool.scheduler().gpu_status_overlays()[gpu].warm_models), (2 * GIB, &vec![kept.clone()]));
         }
         keep(None);
-        assert_eq!(goes(), BTreeSet::from(["model-a".to_owned()]));
-        assert_eq!((level("model-a"), lease_counts(&writer)), (None, (0, 0)));
+        assert_eq!(goes(), BTreeSet::from([kept.clone()]));
+        assert_eq!((pool.level(&kept), lease_counts(&writer)), (None, (0, 0)));
 
         // (d) An idle model goes for the little that's missing only while the other card runs something: what others miss, and on a
         // rented machine, where nothing is kept for others, what the run grew by.
