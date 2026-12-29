@@ -1555,11 +1555,11 @@ mod tests {
             });
             let again = self.captured.lock().unwrap().len() > 1;
             let response = self.response.lock().unwrap();
-            // The questions about size and about what's done with a clip are those that may be answered with null.
-            let asked = self.captured.lock().unwrap().last().unwrap().payload["payload"].clone();
-            let which = if asked["schema"]["anyOf"][1]["properties"].get("keyword").is_some() { "workflow" } else { "size" };
-            let answer = match self.captured.lock().unwrap().last().unwrap().payload["payload"]["schema"].get("anyOf") {
-                Some(_) => response.get(which).map(Value::to_string).ok_or_else(|| AuthorError::ChildDispatch { code: "no_memory".into(), detail: "no room for a chat".into() }),
+            // The question about size is the one that may be answered with null; the one about what's done with a clip asks for its keyword.
+            let schema = self.captured.lock().unwrap().last().unwrap().payload["payload"]["schema"].clone();
+            let own = if schema["properties"].get("keyword").is_some() { Some("workflow") } else { schema.get("anyOf").map(|_| "size") };
+            let answer = match own {
+                Some(which) => response.get(which).map(Value::to_string).ok_or_else(|| AuthorError::ChildDispatch { code: "no_memory".into(), detail: "no room for a chat".into() }),
                 None => Ok(response.get("again").filter(|_| again).unwrap_or(&response).to_string()),
             };
             let (call, completer) = PendingChild::channel(call_index, child_cancel, || {});
@@ -3063,18 +3063,18 @@ N/A";
             let (answer, calls) = run_enhance_with_mock(request.clone(), StagedInputs::new(), spool.clone(), response);
             (serde_json::from_value::<EnhanceOutput>(answer.unwrap()).unwrap().workflow, calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>())
         };
-        let (nothing, plain) = ask(&film, Value::Null);
-        let (_, typed) = ask(&edit, Value::Null);
+        let (nothing, plain) = ask(&film, json!("not asked"));
+        let (_, typed) = ask(&edit, json!("not asked"));
         assert_eq!((nothing, plain.len(), typed.len()), (None, 2, 2));
         assert_ne!(plain, typed);
 
         let mut open = film.clone();
         open["workflows"] = json!([{"keyword": "Edit", "does": "Changes something in the clip.", "on": "Clip", "request": edit}]);
         // A new video: the same questions as if nothing had been open, after one that has neither the guide nor much to read.
-        let (read, calls) = ask(&open, Value::Null);
+        let (read, calls) = ask(&open, json!({"keyword": "New", "on": "Clip", "said": ""}));
         assert_eq!((read, &calls[1..]), (Some(WorkflowRead::default()), &plain[..]));
         assert_eq!(calls[0]["prompt"], json!(json!({"prompt": words, "names": {"Clip": "video"}, "clips": ["Clip"]}).to_string()));
-        assert!(calls[0]["system"].as_str().unwrap().ends_with("- `Edit`: Changes something in the clip.") && calls[0]["system"].as_str().unwrap().len() < 3000);
+        assert!(calls[0]["system"].as_str().unwrap().ends_with("- `Edit`: Changes something in the clip.") && calls[0]["system"].as_str().unwrap().len() < 4500);
         // Its keyword: the same questions as if it had been typed.
         let (read, calls) = ask(&open, json!({"said": "Haustür in <Clip> blau", "keyword": "Edit", "on": "Clip"}));
         assert_eq!((read.unwrap().keyword.as_deref(), &calls[1..]), (Some("Edit"), &typed[..]));

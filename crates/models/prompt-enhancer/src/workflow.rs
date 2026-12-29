@@ -8,9 +8,9 @@ use cozy_plugin_spec::{ModelInputs, SchemaError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::size;
-
 const GUIDE: &str = include_str!("workflow.md");
+/// The answer for a new video.
+const NEW: &str = "New";
 
 /// What the words may mean beside a new video: `keyword`, on a clip that they name.
 #[derive(Clone, Debug, Deserialize)]
@@ -45,7 +45,7 @@ pub(crate) fn offers(raw: &[Value]) -> Vec<Offer> {
 
 /// The question about `prompt`, whose names stand for `names` (their kinds).
 pub(crate) fn asked(prompt: &str, names: &BTreeMap<String, String>, offers: &[Offer]) -> Map<String, Value> {
-    let (mut keywords, mut clips, mut system) = (vec![], vec![], GUIDE.trim_end().to_owned());
+    let (mut keywords, mut clips, mut system) = (vec![NEW.to_owned()], vec![], GUIDE.trim_end().to_owned());
     for offer in offers {
         if !keywords.contains(&offer.keyword) {
             system.push_str(&format!("\n- `{}`: {}", offer.keyword, offer.does.trim()));
@@ -53,13 +53,13 @@ pub(crate) fn asked(prompt: &str, names: &BTreeMap<String, String>, offers: &[Of
         }
         if !clips.contains(&offer.on) { clips.push(offer.on.clone()); }
     }
-    let read = json!({"type": "object", "required": ["said", "keyword", "on"], "properties": {
-        "said": {"type": "string", "minLength": 1, "maxLength": 200}, "keyword": {"enum": keywords}, "on": {"enum": clips},
+    let schema = json!({"type": "object", "required": ["keyword", "on", "said"], "properties": {
+        "keyword": {"enum": keywords}, "on": {"enum": clips}, "said": {"type": "string", "maxLength": 200},
     }});
     let mut payload = Map::from_iter([
         ("system".into(), json!(system)),
         ("prompt".into(), json!(json!({"prompt": prompt, "names": names, "clips": clips}).to_string())),
-        ("schema".into(), json!({"anyOf": [{"type": "null"}, read]})),
+        ("schema".into(), schema),
         ("thinking".into(), json!(false)),
         ("max_tokens".into(), json!(160)),
         ("temperature".into(), json!(0.0)),
@@ -68,20 +68,29 @@ pub(crate) fn asked(prompt: &str, names: &BTreeMap<String, String>, offers: &[Of
     payload
 }
 
-/// The offer that `answer` chooses, and what's said of it. Its words have to stand in `prompt` just so: without them, it's a new video.
+/// `text` as its words alone, in one case and without punctuation.
+fn words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether the words of `said` stand in `prompt` one after the other, and more of them than names.
+fn quotes(said: &str, prompt: &str) -> bool {
+    let bare = said.split('<').enumerate().map(|(at, part)| if at == 0 { part } else { part.split_once('>').map_or(part, |(_, rest)| rest) }).collect::<Vec<_>>().join(" ");
+    !words(&bare).is_empty() && format!(" {} ", words(prompt)).contains(&format!(" {} ", words(said)))
+}
+
+/// The offer that `answer` chooses, and what's said of it. Its words have to stand in `prompt`: without them, it's a new video.
 pub(crate) fn chosen<'a>(answer: Option<&str>, prompt: &str, offers: &'a [Offer]) -> (Option<&'a Offer>, WorkflowRead) {
     #[derive(Deserialize)]
     struct Read {
-        said: String,
         keyword: String,
         on: String,
+        said: String,
     }
     let unsure = (None, WorkflowRead { unsure: true, ..Default::default() });
-    let Some(answer) = answer.and_then(|answer| serde_json::from_str::<Option<Read>>(answer).ok()) else { return unsure };
-    let Some(Read { said, keyword, on }) = answer else { return (None, WorkflowRead::default()) };
-    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let proven = size::stands_in(&said, prompt) && words(prompt).contains(&words(&said));
-    match offers.iter().find(|offer| proven && offer.keyword == keyword && asset_key(&offer.on) == asset_key(&on)) {
+    let Some(Read { keyword, on, said }) = answer.and_then(|answer| serde_json::from_str(answer).ok()) else { return unsure };
+    if keyword == NEW { return (None, WorkflowRead::default()) }
+    match offers.iter().find(|offer| offer.keyword == keyword && asset_key(&offer.on) == asset_key(&on) && quotes(&said, prompt)) {
         Some(offer) => (Some(offer), WorkflowRead { keyword: Some(offer.keyword.clone()), on: Some(offer.on.clone()), said: Some(said.trim().to_owned()), unsure: false }),
         None => unsure,
     }
@@ -102,16 +111,17 @@ mod tests {
         let offer = |keyword: &str, on: &str| json!({"keyword": keyword, "does": "x", "on": on, "request": {}});
         let offers = offers(&[offer("Edit", "Clip"), offer("Motion", "Clip"), offer("Edit", "Night drive")]);
         let prompt = "Mach die Haustür in <Clip>  blau, bitte.";
-        let read = |answer: Value| chosen(Some(&answer.to_string()), prompt, &offers).1;
-        let of = |said: &str, keyword: &str, on: &str| read(json!({"said": said, "keyword": keyword, "on": on}));
-        assert_eq!(read(Value::Null), WorkflowRead::default());
-        let sure = WorkflowRead { keyword: Some("Edit".into()), on: Some("Clip".into()), said: Some("Haustür in <Clip> blau".into()), unsure: false };
-        assert_eq!(of("Haustür in <Clip> blau", "Edit", "clip"), sure);
-        // Words that aren't there, or only a name; a clip that wasn't offered with it; no answer that can be read.
-        for (said, keyword, on) in [("Make the door blue", "Edit", "Clip"), ("Haustür in <Night drive> blau", "Edit", "Clip"), ("<Clip>", "Edit", "Clip"), ("blau", "Motion", "Night drive"), ("blau", "Swap", "Clip")] {
+        let of = |said: &str, keyword: &str, on: &str| chosen(Some(&json!({"keyword": keyword, "on": on, "said": said}).to_string()), prompt, &offers).1;
+        assert_eq!(of("", NEW, "Clip"), WorkflowRead::default());
+        // Brackets and punctuation are no words of theirs.
+        for said in ["Haustür in <Clip> blau", "die haustür in Clip blau", "blau, bitte?}"] {
+            assert_eq!(of(said, "Edit", "clip"), WorkflowRead { keyword: Some("Edit".into()), on: Some("Clip".into()), said: Some(said.into()), unsure: false });
+        }
+        // Words that aren't there, parts of words, or only a name; a clip that wasn't offered with it; no answer that can be read.
+        for (said, keyword, on) in [("Make the door blue", "Edit", "Clip"), ("tür in <Clip> blau", "Edit", "Clip"), ("Haustür in <Night drive> blau", "Edit", "Clip"), ("<Clip>", "Edit", "Clip"), ("", "Edit", "Clip"), ("blau", "Motion", "Night drive"), ("blau", "Swap", "Clip")] {
             assert_eq!(of(said, keyword, on), WorkflowRead { unsure: true, ..Default::default() }, "{said} {keyword} {on}");
         }
-        for answer in [Some("Edit"), None] {
+        for answer in [Some("Edit"), Some("null"), None] {
             assert!(chosen(answer, prompt, &offers).1.unsure);
         }
     }
