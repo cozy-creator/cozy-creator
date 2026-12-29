@@ -3213,19 +3213,16 @@ impl Calcifer {
             self.publish(id, events);
             Ok(true)
         };
-        let (payload, level, said) = match outcome {
+        let (payload, spec_inputs, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
-                let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
-                let payload = unwritten.payload(run, &made.prompt, &made.params).map(|(payload, typed, applied)| {
-                    if !applied.is_empty() {
-                        let summary: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        said = format!("{said} Inferred params: {}.", summary.join(", "));
+                match unwritten.apply_plan(run, &made) {
+                    Some(applied) => {
+                        let said = applied.said(&made);
+                        let (payload, spec_inputs) = applied.told_in(&mut asked);
+                        (Some(payload), spec_inputs, "info", said)
                     }
-                    asked.typed = typed;
-                    asked.inferred_params = applied;
-                    payload
-                });
-                (payload, "info", said)
+                    None => (None, None, "warning", runs::UNFIT.into()),
+                }
             }
             // More to download than its person agreed to, as its machine says, and how to agree.
             Ok(EnhanceOutcome::Skipped { unagreed: Some(error), .. }) => return ends(&error, error.message.clone()),
@@ -3239,13 +3236,13 @@ impl Calcifer {
                     self.requeue(id, &why, true);
                     return Ok(true);
                 }
-                (None, "warning", note)
+                (None, None, "warning", note)
             }
             Ok(EnhanceOutcome::Unwritten(error)) => {
                 let why = error.remedy.as_deref().unwrap_or_default();
                 return ends(&error, format!("{} {why} Run it again, or with --no-enhance to send your prompt as you wrote it.", error.message));
             }
-            Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
+            Ok(EnhanceOutcome::Off) => (None, None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
             Err(_) => {
                 wake.notified().await;
@@ -3256,7 +3253,7 @@ impl Calcifer {
         let sent = payload.as_ref().or(run.spec.payload.as_ref()).and_then(|sent| serde_json::from_str(sent.get()).ok()).unwrap_or_default();
         let unused = unwritten.chosen.iter().filter_map(|choice| choice.unused(&sent)).map(|unused| ("warning", unused));
         let said: Vec<(&str, String)> = std::iter::once((level, said)).chain(unused).collect();
-        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, runs::Prompt { unwritten: None, asked, goes }.job(), &said))?;
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, spec_inputs, runs::Prompt { unwritten: None, asked, goes }.job(), &said))?;
         self.publish(id, noted);
         Ok(true)
     }

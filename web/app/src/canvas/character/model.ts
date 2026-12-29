@@ -72,7 +72,7 @@ export function characterOf(value: unknown): Character | undefined {
   return { raws, rawPins: normalizedPins, looks: looks as Look[] }
 }
 
-const reserved = new Set(["image", "video", "audio", "file", "cleaned", "default"])
+const reserved = new Set(["image", "video", "audio", "file", "cleaned", "default", "body", "face"])
 
 export function canName(looks: Look[], name: string, id: string): boolean {
   const key = nameKey(name)

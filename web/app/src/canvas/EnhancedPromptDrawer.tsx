@@ -3,60 +3,77 @@ import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
-import { isAuxiliaryModelSlot, lookupTool, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
+import {
+  activeEnhancedModelKey,
+  lookupEnhancedForModelKey,
+  lookupTool,
+  readEnhancedMap,
+  resolveEnhancerMode,
+  selectActiveEnhancedEntry,
+  type EnhancedEntry,
+} from "./autoRoute"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { formatInferredParamChips, madeAsWritten } from "./inferredParams"
 import { valuesOf } from "./shown"
 
+export { activeEnhancedModelKey, resolveEnhancerMode, selectActiveEnhancedEntry, type EnhancedEntry }
+
 const IDLE_ENHANCE_MS = 1800
 
-export interface EnhancedEntry {
-  prompt?: string | null
-  negative_prompt?: string | null
-  active?: boolean
-  basis?: string | null
-  rewriter?: string | null
-  rewriter_label?: string | null
-  checkpoint?: string | null
-  reused?: boolean | null
-  timing_ms?: number | null
-  inferred_params?: Record<string, unknown> | null
+/** Formats the concise drawer toggle pill when Qwen-4 skipped one or more optional references (`cl-1851`). */
+export function skippedRefsPillText(omitted: readonly string[] | null | undefined): string | null {
+  const count = Array.isArray(omitted) ? omitted.filter((id) => typeof id === "string" && id.trim().length > 0).length : 0
+  if (count === 0) return null
+  return count === 1 ? "1 ref skipped" : `${count} refs skipped`
 }
 
-function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
-  return raw as Record<string, EnhancedEntry>
-}
-
-function modelRefOf(entry: unknown): string | null {
-  if (typeof entry === "string") {
-    const trimmed = entry.trim()
-    return trimmed ? trimmed : null
-  }
-  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-    const ref = (entry as Record<string, unknown>).ref
-    if (typeof ref === "string") {
-      const trimmed = ref.trim()
-      return trimmed ? trimmed : null
+/** Merges a newly pinned semantic reference ID into existing pinned IDs without case-insensitive duplicates. */
+export function mergePinnedReferences(existing: readonly string[] | null | undefined, addId: string): string[] {
+  const cleanAdd = addId.trim()
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of existing ?? []) {
+    const trimmed = typeof raw === "string" ? raw.trim() : ""
+    const key = trimmed.toLowerCase()
+    if (trimmed && !seen.has(key)) {
+      seen.add(key)
+      out.push(trimmed)
     }
   }
-  return null
+  if (cleanAdd && !seen.has(cleanAdd.toLowerCase())) {
+    out.push(cleanAdd)
+  }
+  return out
 }
 
-function primaryModelRefOf(models: unknown): string | null {
-  const direct = modelRefOf(models)
-  if (direct) return direct
-  if (!models || typeof models !== "object" || Array.isArray(models)) return null
-  const entries = Object.entries(models as Record<string, unknown>)
-    .map(([slot, entry]) => ({ slot, ref: modelRefOf(entry) }))
-    .filter((item): item is { slot: string; ref: string } => item.ref !== null)
-    .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
-  for (const preferred of PRIMARY_MODEL_SLOTS) {
-    const found = entries.find((item) => slotLeaf(item.slot).toLowerCase() === preferred)
-    if (found) return found.ref
+/** Removes a previously pinned semantic reference ID (case-insensitive) so Include pins can be toggled back off. */
+export function removePinnedReference(existing: readonly string[] | null | undefined, removeId: string): string[] {
+  const removeKey = removeId.trim().toLowerCase()
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of existing ?? []) {
+    const trimmed = typeof raw === "string" ? raw.trim() : ""
+    const key = trimmed.toLowerCase()
+    if (trimmed && key !== removeKey && !seen.has(key)) {
+      seen.add(key)
+      out.push(trimmed)
+    }
   }
-  return entries.find((item) => !isAuxiliaryModelSlot(item.slot))?.ref ?? null
+  return out
+}
+
+/** Builds the `POST /enhance` request body, preserving explicit `pinned_references: []` when unpinning the last pin. */
+export function buildEnhanceRequestBody(opts: {
+  speculative: boolean
+  force: boolean
+  pinnedReferences?: string[]
+}): { speculative: boolean; force: boolean; pinned_references?: string[] } {
+  return {
+    speculative: opts.speculative,
+    force: opts.force,
+    ...(opts.pinnedReferences !== undefined ? { pinned_references: opts.pinnedReferences } : {}),
+  }
 }
 
 function stripKeyPrefix(raw: string): string {
@@ -64,66 +81,6 @@ function stripKeyPrefix(raw: string): string {
   if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
   if (trimmed.startsWith("local/")) return trimmed.slice(6).trim()
   return trimmed
-}
-
-/** Deterministic per-model key matching Rust `crates/calcifer/src/project/format.rs::model_key`. */
-export function activeEnhancedModelKey(tool: string | null | undefined, models: unknown): string | null {
-  if (!tool) return null
-  const plain = stripKeyPrefix(stripRelease(tool))
-  if (!plain) return null
-  const rawModel = primaryModelRefOf(models)
-  if (rawModel) {
-    const slug = stripRelease(rawModel)
-    if (slug) return `${plain}@${slug}`
-  }
-  return plain
-}
-
-function lookupEnhancedForModelKey(
-  enhancedMap: Record<string, EnhancedEntry>,
-  modelKey: string | null,
-): EnhancedEntry | undefined {
-  if (!modelKey) return undefined
-  if (Object.prototype.hasOwnProperty.call(enhancedMap, modelKey)) {
-    return enhancedMap[modelKey]
-  }
-  const match = Object.entries(enhancedMap).find(([k]) => stripKeyPrefix(k) === modelKey)
-  return match?.[1]
-}
-
-/**
- * Selects ONLY the active model's enhanced entry (never leaking an entry written for a different
- * model such as `minimax-h3-image` after switching the card to `qwen-image-2`, `cl-1740`).
- */
-export function selectActiveEnhancedEntry(
-  enhancedMap: Record<string, EnhancedEntry>,
-  modelKey: string | null,
-  basis: string | null | undefined,
-  enhancerMode: string,
-): EnhancedEntry | undefined {
-  if (!modelKey || !basis || enhancerMode === "off") return undefined
-  const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
-  if (!held || held.active !== true) return undefined
-  if (held.rewriter !== enhancerMode) return undefined
-  // One saved without a length and sound stands for any (`basis_holds`, cr-675).
-  const plus = basis.indexOf("+")
-  const legacyBasis = plus > 0 ? basis.slice(0, plus) : null
-  if (!held.basis || (held.basis !== basis && held.basis !== legacyBasis)) return undefined
-  return held
-}
-
-/** Matches `api::canonical_prompt::is_valid_custom_target` (`<org>/<pkg>/<fn>[@rel]`). */
-function isCustomEnhancerTarget(raw: string): boolean {
-  if (!raw || raw.length > 256 || raw.includes("..")) return false
-  const at = raw.indexOf("@")
-  const base = at >= 0 ? raw.slice(0, at) : raw
-  const rel = at >= 0 ? raw.slice(at + 1) : null
-  if (rel !== null && !/^[A-Za-z0-9._+-]+$/.test(rel)) return false
-  const parts = base.split("/")
-  return (
-    parts.length === 3 &&
-    parts.every((seg) => seg.length > 0 && !/^\.+$/.test(seg) && /^[A-Za-z0-9._-]+$/.test(seg))
-  )
 }
 
 /** What it mentions has a box with nothing in it yet: then a rewrite can't say what it was written from, and no render would send it. */
@@ -134,18 +91,8 @@ export function useRewrite(name: string, view: NodeRecord) {
   const store = useCanvasStore()
   // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
   const own = String(store.valueOf(name, "rewriter") ?? "").trim()
-  const ownLower = own.toLowerCase()
-  const skips = /^(off|raw|none)$/.test(ownLower)
-  const setting = useRewriterSetting()
-  const enhancerMode = skips
-    ? "off"
-    : /^(native|official)$/.test(ownLower)
-      ? "official"
-      : /^(qwen-?4|auto|default|(_\/)?prompt-enhancer\/enhance)$/.test(ownLower)
-        ? "qwen4"
-        : isCustomEnhancerTarget(own)
-          ? own
-          : setting
+  const skips = /^(off|raw|none)$/.test(own.toLowerCase())
+  const enhancerMode = resolveEnhancerMode(own, useRewriterSetting())
   const tool = view.asset?.tool ?? null
   const rawModels = store.valueOf(name, "models") ?? null
   const models = JSON.stringify(rawModels)
@@ -212,7 +159,7 @@ export function EnhancedPromptDrawer({
   }, [])
 
   const triggerEnhance = useCallback(
-    async (opts: { speculative: boolean; force: boolean }) => {
+    async (opts: { speculative: boolean; force: boolean; pinnedReferences?: string[] }) => {
       const projectId = store.projectId
       const trimmed = prompt.trim()
       if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits) return
@@ -230,7 +177,7 @@ export function EnhancedPromptDrawer({
         const res = await client.enhanceAsset(
           projectId,
           name,
-          { speculative: opts.speculative, force: opts.force },
+          buildEnhanceRequestBody(opts),
           controller.signal,
         )
         if (controller.signal.aborted) return
@@ -299,6 +246,13 @@ export function EnhancedPromptDrawer({
 
   const asWritten = off ? madeAsWritten(toolObj?.fields ?? [], valuesOf(view)) : ""
   const badge = off ? ["Off", asWritten].filter(Boolean).join(" · ") : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
+  const omittedRefs = !off && Array.isArray(entry?.omitted_references)
+    ? entry.omitted_references.filter((id) => typeof id === "string" && id.trim().length > 0)
+    : []
+  const pinnedRefs = !off && Array.isArray(entry?.pinned_references)
+    ? entry.pinned_references.filter((id) => typeof id === "string" && id.trim().length > 0)
+    : []
+  const skippedPill = !off ? skippedRefsPillText(omittedRefs) : null
 
   return (
     <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name}>
@@ -313,6 +267,11 @@ export function EnhancedPromptDrawer({
           <Icon name="forward" />
         </span>
         <span className="enhanced-drawer-title">Enhanced prompt</span>
+        {skippedPill && (
+          <span className="enhanced-drawer-badge is-skipped" data-skipped-refs-pill="true">
+            {skippedPill}
+          </span>
+        )}
         {badge && <span className="enhanced-drawer-badge">{badge}</span>}
       </button>
       {open && (
@@ -332,6 +291,63 @@ export function EnhancedPromptDrawer({
             <p className="enhanced-drawer-note muted">
               {off ? `Renders send your prompt as you wrote it${asWritten && `: ${asWritten}`}.` : waits ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is." : busy ? "Enhancing your prompt…" : outdated ? "Something the last rewrite was written from has changed. A render asks for a new one." : "The rewrite of your prompt appears here once it's ready."}
             </p>
+          )}
+          {omittedRefs.length > 0 && (
+            <div className="enhanced-drawer-omitted" data-omitted-refs="true">
+              <span className="enhanced-drawer-omitted-label">Skipped references:</span>
+              <ul className="enhanced-drawer-omitted-list">
+                {omittedRefs.map((refId) => (
+                  <li key={refId} className="enhanced-drawer-omitted-item">
+                    <code className="enhanced-drawer-omitted-id">{refId}</code>
+                    <button
+                      type="button"
+                      className="tb enhanced-drawer-include canvas-control"
+                      aria-pressed="false"
+                      data-pin-ref={refId}
+                      disabled={busy || waits || serverTool !== tool || !prompt.trim()}
+                      onClick={() =>
+                        void triggerEnhance({
+                          speculative: false,
+                          force: true,
+                          pinnedReferences: mergePinnedReferences(entry?.pinned_references, refId),
+                        })
+                      }
+                    >
+                      Include
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {pinnedRefs.length > 0 && (
+            <div className="enhanced-drawer-pinned" data-pinned-refs="true">
+              <span className="enhanced-drawer-omitted-label">Included references:</span>
+              <ul className="enhanced-drawer-omitted-list">
+                {pinnedRefs.map((refId) => (
+                  <li key={refId} className="enhanced-drawer-pinned-item">
+                    <code className="enhanced-drawer-omitted-id">{refId}</code>
+                    <button
+                      type="button"
+                      className="tb enhanced-drawer-unpin canvas-control"
+                      aria-pressed="true"
+                      data-unpin-ref={refId}
+                      title="Unpin and let the rewriter decide"
+                      disabled={busy || waits || serverTool !== tool || !prompt.trim()}
+                      onClick={() =>
+                        void triggerEnhance({
+                          speculative: false,
+                          force: true,
+                          pinnedReferences: removePinnedReference(entry?.pinned_references, refId),
+                        })
+                      }
+                    >
+                      Included ×
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
           <div className="enhanced-drawer-actions">
             <button

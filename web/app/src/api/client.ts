@@ -133,6 +133,8 @@ export interface EnhanceAssetRequest {
   mode?: string
   speculative?: boolean
   force?: boolean
+  /** Semantic reference IDs explicitly pinned by the user (`locked_include: true`, `cl-1851`). */
+  pinned_references?: string[]
 }
 
 /** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
@@ -146,6 +148,9 @@ export interface EnhanceAssetResponse {
   timing_ms?: number
   note?: string
   inferred_params?: Record<string, JsonValue>
+  selected_references?: string[]
+  omitted_references?: string[]
+  pinned_references?: string[]
 }
 
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
@@ -175,9 +180,11 @@ export interface NodeTakeSnapshot {
   run_id?: string
   tool?: string
   routed?: AutoRouteProvenance | null
-  inferred_params?: Record<string, JsonValue> | null
   seed?: number
   fields?: Record<string, JsonValue> | null
+  inferred_params?: Record<string, JsonValue> | null
+  selected_references?: string[]
+  omitted_references?: string[]
   error?: ErrorBody | null
   execution_ms?: number
   warnings?: string[]

@@ -76,6 +76,12 @@ pub(crate) struct EnhancedPrompt {
     pub timing_ms: Option<u64>,
     /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
+    /// Semantic reference IDs chosen by the enhancer (`cl-1851`).
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the enhancer (`cl-1851`).
+    pub omitted_references: Vec<String>,
+    /// Semantic reference IDs explicitly pinned by the user (`locked_include: true`, `cl-1851`).
+    pub pinned_references: Vec<String>,
 }
 
 impl EnhancedPrompt {
@@ -122,6 +128,15 @@ impl EnhancedPrompt {
         }
         if !self.inferred_params.is_empty() {
             map.insert("inferred_params".to_owned(), json!(self.inferred_params));
+        }
+        if !self.selected_references.is_empty() {
+            map.insert("selected_references".to_owned(), json!(self.selected_references));
+        }
+        if !self.omitted_references.is_empty() {
+            map.insert("omitted_references".to_owned(), json!(self.omitted_references));
+        }
+        if !self.pinned_references.is_empty() {
+            map.insert("pinned_references".to_owned(), json!(self.pinned_references));
         }
         Value::Object(map)
     }
@@ -283,6 +298,28 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                     }
                 }
                 _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
+            },
+            "selected_references" | "omitted_references" | "pinned_references" => match v {
+                Value::Null => {}
+                Value::Array(items) => {
+                    let target = match k.as_str() {
+                        "selected_references" => &mut ep.selected_references,
+                        "omitted_references" => &mut ep.omitted_references,
+                        _ => &mut ep.pinned_references,
+                    };
+                    for item in items {
+                        let Some(s) = item.as_str().map(str::trim) else {
+                            return Err(invalid(
+                                ENHANCED,
+                                format!("enhanced.{model_key}.{k} must be an array of strings or null."),
+                            ));
+                        };
+                        if !s.is_empty() && !target.iter().any(|held| held == s) {
+                            target.push(s.to_owned());
+                        }
+                    }
+                }
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.{k} must be an array of strings or null."))),
             },
             // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
             // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
@@ -1835,6 +1872,9 @@ impl Doc {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
                 inferred_params: ep.inferred_params.clone(),
+                selected_references: ep.selected_references.clone(),
+                omitted_references: ep.omitted_references.clone(),
+                pinned_references: ep.pinned_references.clone(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());
