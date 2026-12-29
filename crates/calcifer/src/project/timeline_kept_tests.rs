@@ -447,6 +447,7 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         film.lands(1).await;
         film.is_over().await;
         assert_eq!((film.runs().await, film.takes(), film.versions().len()), (3, [1, 1], 1), "made and paid twice, or the same video taken twice");
+        assert_eq!(film.versions()[0].0, 1, "a shot made alone took a number of the video's");
         // Once more, there's nothing to make: its take is said to stand.
         render(json!({"names": ["Movie"], "video_makes": [], "on": ["rental"]})).await.unwrap();
         film.is_over().await;
@@ -1024,6 +1025,36 @@ fn both_shots_are_told_how_many_frames_go_on() {
         assert!(sent[0]["pickup"].is_null() && !sent[1]["pickup"].is_null(), "{sent:?}");
         film.lands(1).await;
         assert_eq!(film.takes(), [1, 1]);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// An old box that's only a file, with one shot on its timeline: Render makes nothing of it, as before, and its buttons say why until it's changed.
+#[test]
+fn an_old_shot_without_a_model_says_what_helps() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let old = json!({"version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "generate": [{"id": "s1", "start": 0, "end": 240, "cut": true, "prompt": "Fog closes."}]});
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {"video_timeline": old}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let film = Film { at: served(&api, &project).await, api, project, told: Default::default(), clip: PathBuf::new() };
+        let will = async || film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["will_make"].clone();
+        let said = will().await;
+        assert!(said["video"]["refused"].as_str().is_some_and(|why| why.contains("no model")) && said["shots"]["s1"]["refused"] == said["video"]["refused"], "{said}");
+        film.changes(|plan| *plan = super::video_timeline::served(plan)).await;
+        assert_eq!(will().await["video"], json!({"shots": ["s1"]}));
+        // One of more than 15 seconds is still its box's after a change of its words, so that isn't what helps.
+        let lasts = async |frames: u32| film.changes(|plan| {
+            plan["frames"] = json!(frames);
+            plan["shots"][0]["frames"] = json!(frames);
+            plan["clips"][0]["out"] = json!(frames);
+        }).await;
+        lasts(480).await;
+        let long = will().await["video"]["refused"].clone();
+        assert!(long.as_str().is_some_and(|why| why.contains("Shorten its shot")), "{long}");
+        lasts(360).await;
+        assert_eq!(will().await["video"], json!({"shots": ["s1"]}));
         film.api.down().await.unwrap();
     });
 }

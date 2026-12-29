@@ -21,7 +21,6 @@ import type {
   ErrorBody,
   HistoryStep,
   HistoryStepped,
-  Job,
   JsonValue,
   MainFile,
   ModelDetail,
@@ -222,6 +221,7 @@ import {
   type RenderOverlay,
   type RowEdit,
 } from "./state"
+import { stands } from "./stands"
 
 export {
   asNodeId,
@@ -436,14 +436,6 @@ const UPLOADS_AGAIN = 3
 const notHeld = (error: unknown) => error instanceof ApiError && error.body.code === "file_not_held"
 
 const lostSaid = (lost: string[]) => lost.map((said) => `${said}.`).join(" ")
-const SAYS_ITSELF = ["it stands", "nothing to do", "stays pinned"]
-const stood = (job: Job) =>
-  job.state === "done" &&
-  job.run == null &&
-  job.number != null &&
-  job.seconds == null &&
-  Boolean(job.why) &&
-  !SAYS_ITSELF.includes(job.why!)
 
 function linksOf(entity: Entity): string[] {
   return [...Object.values(entity.links ?? {}), ...(entity.subs ?? []).flatMap(linksOf)]
@@ -2466,9 +2458,10 @@ export class CanvasStore {
       this.note(failure.message, new ApiError(0, failure))
     }
     for (const job of state.board?.jobs ?? []) {
-      if (!stood(job) || this.stoodSaid.has(job.id)) continue
+      const said = stands(job)
+      if (!said || this.stoodSaid.has(job.id)) continue
       this.stoodSaid.add(job.id)
-      if (this.seen) this.note(`${job.asset}: nothing new to render: ${job.why}`)
+      if (this.seen) this.note(said)
     }
   }
 

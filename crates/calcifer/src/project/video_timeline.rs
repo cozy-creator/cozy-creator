@@ -672,10 +672,16 @@ pub(super) fn called(doc: &Doc, i: usize, shots: &[String]) -> Vec<String> {
 /// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
 pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Option<api::calcifer::project::WillMake> {
     use api::calcifer::project::{ToMake, WillMake};
-    let value = doc.assets[i].video_timeline.as_ref().filter(|value| old_over_a_source(value) || uses_timeline_executor(Some(value), None))?;
+    // Rendered as its box is, a box without a model makes nothing: it says so, and what helps.
+    let no_model = |value: &Value| doc.assets[i].tool.is_none() && plain_shot(value).is_some();
+    let value = doc.assets[i].video_timeline.as_ref().filter(|value| old_over_a_source(value) || no_model(value) || uses_timeline_executor(Some(value), None))?;
     let refused = |why: String| ToMake { shots: vec![], refused: Some(why) };
     let plan = match Timeline::from_value(value) { Ok(plan) => plan, Err(why) => return Some(WillMake { video: refused(why.to_string()), ..WillMake::default() }) };
     let whole = |why: String| Some(WillMake { shots: plan.shots.iter().map(|shot| (shot.id.clone(), refused(why.clone()))).collect(), video: refused(why) });
+    if no_model(value) {
+        let helps = if plan.one_long_shot().is_some() { "Shorten its shot to 15 seconds or less" } else { "Change its timeline" };
+        return whole(format!("This box has no model. {helps}, and H3 makes it."))
+    }
     if let Some(issue) = plan.validate_detailed().into_iter().find(|issue| issue.code != "timeline_dependency_cycle") { return whole(issue.message) }
     let order = match plan.schedule() { Ok(schedule) => schedule.order, Err(_) => return whole("Some shots wait for each other. Remove one of their links.".into()) };
     let now = shots_now(&plan, &order, doc, lock, stand, i, &BTreeSet::new(), None);
