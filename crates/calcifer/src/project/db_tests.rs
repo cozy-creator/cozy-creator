@@ -353,7 +353,7 @@ fn an_edit_writes_a_row_and_leaves_the_snapshot() {
     assert_eq!(load(&open(&path).unwrap(), &path).unwrap().written, held.written);
     assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
 
-    // A row that's missing is said, and never read as an older project.
+    // A row that's missing between others is said, and never read as an older project.
     conn.execute("DELETE FROM crdt_tail WHERE n = (SELECT MAX(n) - 1 FROM crdt_tail)", []).unwrap();
     assert!(read_document(&conn, &path).is_err());
 }

@@ -47,7 +47,7 @@ pub struct RemoveBackgroundInput {
     pub image: StagedMedia,
     #[cozy(choice, default, alias = "mode")]
     pub output_mode: RemoveBackgroundMode,
-    #[cozy(choice, default)]
+    #[cozy(choice, default, hidden)]
     pub output_format: RemoveBackgroundFormat,
 }
 

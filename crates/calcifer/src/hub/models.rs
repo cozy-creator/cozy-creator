@@ -2,9 +2,9 @@
 //! of its org. Signed in, a search also lists the caller's own unreleased (private) models and a
 //! model lists its checkpoints to its org's members.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -73,14 +73,48 @@ const READ_AT_MOST: u32 = 1000;
 /// How many cards a search reads at once.
 const CARDS: usize = 16;
 
-/// `GET /v1/models`: one row per model, its card read for its newest release and lanes, all at once.
+/// `GET /v1/models`: one row per model, its card read for its newest release and lanes, all at once. Where the Hub can't be reached, the models
+/// that this computer keeps the cards of.
 pub(super) async fn search(
     State(api): State<Arc<Api>>,
     query: Result<Query<Search>, QueryRejection>,
 ) -> Result<Json<ModelSearch>, Refusal> {
     let Query(ask) = query?;
     let hub = origin(&api, ask.hub.as_deref())?;
-    let client = reader(&api, &hub)?;
+    match search_there(&api, &hub, &ask).await {
+        Err(Refusal(why)) if why.kind == Kind::Unavailable => search_kept(&api, &hub, &ask).map(Json).ok_or(Refusal(why)),
+        answered => answered,
+    }
+}
+
+/// `search` among what this computer keeps. None: it keeps nothing.
+fn search_kept(api: &Api, hub: &Origin, ask: &Search) -> Option<ModelSearch> {
+    let entries = api.machines.hubs.model_tags.entries_for_hub(hub.as_str());
+    if entries.is_empty() {
+        return None;
+    }
+    let words = ask.q.as_deref().unwrap_or_default().to_lowercase();
+    let is = |wanted: &Option<String>, held: &Option<String>| {
+        let wanted = wanted.as_deref().map(str::trim).filter(|wanted| !wanted.is_empty());
+        wanted.is_none_or(|wanted| held.as_deref().is_some_and(|held| held.eq_ignore_ascii_case(wanted)))
+    };
+    let (tags, no_tags) = (listed(ask.tag.as_deref()), listed(ask.no_tag.as_deref()));
+    let expert = wants_expert(ask.include_expert, ask.include.as_deref());
+    let models: Vec<FoundModel> = entries.into_iter()
+        .filter(|held| words.split_whitespace().all(|word| std::iter::once(&held.model).chain(&held.tags).any(|said| said.to_lowercase().contains(word))))
+        .filter(|held| tags.iter().all(|tag| held.tags.contains(tag)) && !no_tags.iter().any(|tag| held.tags.contains(tag)))
+        .filter(|held| is(&ask.family, &held.family) && is(&ask.role, &held.role))
+        .map(|held| FoundModel {
+            model_kind: held.kind(), content_kind: held.content_kind(), model: held.model, role: held.role, family: held.family, tags: held.tags, triggers: held.triggers, strength: held.strength,
+            expert: held.expert.filter(|_| expert), ..Default::default()
+        })
+        .collect();
+    let total = models.len() as i64;
+    Some(ModelSearch { kept: true, ..page(models, total, ask.offset, ask.limit.unwrap_or(20).clamp(1, 100), false) })
+}
+
+async fn search_there(api: &Arc<Api>, hub: &Origin, ask: &Search) -> Result<Json<ModelSearch>, Refusal> {
+    let client = reader(api, hub)?;
     let limit = ask.limit.unwrap_or(20).clamp(1, 100);
     let wanted = ask.offset.saturating_add(limit);
     let role = ask.role.as_deref().map(str::trim).filter(|role| !role.is_empty());
@@ -113,8 +147,8 @@ pub(super) async fn search(
             names.len() - before
         };
         loop {
-            let answer = (client.search_models_with_expert(q, family, &tags, &no_tags, limit, if family.is_none() || upstream_paged { ask.offset } else { names.len() as u32 }, role, include_expert).await).map_err(|e| refusal(&hub, e))?;
-            api.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
+            let answer = (client.search_models_with_expert(q, family, &tags, &no_tags, limit, if family.is_none() || upstream_paged { ask.offset } else { names.len() as u32 }, role, include_expert).await).map_err(|e| refusal(hub, e))?;
+            api.machines.hubs.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
             total = answer.search.total;
             let read = take(&mut names, answer.models);
             if upstream_paged || family.is_none() || read == 0 || names.len() as u32 >= wanted || names.len() as i64 >= total {
@@ -126,8 +160,8 @@ pub(super) async fn search(
             newest = Some(names.len());
             let (mut seen, mut offset) = (BTreeSet::new(), 0);
             while offset < READ_AT_MOST {
-                let answer = (client.search_models_with_expert(q, None, &tags, &no_tags, PAGE, offset, role, include_expert).await).map_err(|e| refusal(&hub, e))?;
-                api.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
+                let answer = (client.search_models_with_expert(q, None, &tags, &no_tags, PAGE, offset, role, include_expert).await).map_err(|e| refusal(hub, e))?;
+                api.machines.hubs.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
                 let fresh = answer.models.iter().filter(|m| seen.insert((m.org.clone(), m.name.clone()))).count();
                 offset += answer.models.len() as u32;
                 take(&mut names, answer.models);
@@ -138,17 +172,17 @@ pub(super) async fn search(
         }
     }
     let cards = match &exact {
-        Some(model_id) => vec![client.get_model(&model_id.org, &model_id.name).await.map_err(|e| refusal(&hub, e))?],
+        Some(model_id) => vec![client.get_model(&model_id.org, &model_id.name).await.map_err(|e| refusal(hub, e))?],
         None => {
             let reads = names.into_iter().map(|model| {
                 let client = client.clone();
                 async move { client.get_model(&model.org, &model.name).await }
             });
             let cards: Vec<Result<types::ModelCard, _>> = stream::iter(reads).buffered(CARDS).collect().await;
-            cards.into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| refusal(&hub, e))?
+            cards.into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| refusal(hub, e))?
         }
     };
-    api.model_tags.record_cards(hub.as_str(), &cards);
+    api.machines.hubs.model_tags.record_cards(hub.as_str(), &cards);
     if exact.is_some() {
         total = 1;
     }
@@ -161,7 +195,7 @@ pub(super) async fn search(
     // An exact model name is shown whatever its role, including a LoRA under `model ls`.
     let role = role.filter(|_| exact.is_none());
     if role.is_none() {
-        checkpoints::said(&api, &hub, &cards, &mut models).await;
+        checkpoints::said(api, hub, &cards, &mut models).await;
     }
     if let Some(family) = family.filter(|_| !upstream_paged) {
         let is = |row: &FoundModel| row.family.as_deref().is_some_and(|its| its.eq_ignore_ascii_case(family));
@@ -186,7 +220,7 @@ fn retain_role(models: &mut Vec<FoundModel>, role: Option<&str>) {
 fn page(models: Vec<FoundModel>, total: i64, offset: u32, limit: u32, already_paged: bool) -> ModelSearch {
     let models = if already_paged { models } else { models.into_iter().skip(offset as usize).take(limit as usize).collect() };
     let older = (total - offset as i64 - models.len() as i64).max(0);
-    ModelSearch { models, total, older }
+    ModelSearch { models, total, older, kept: false }
 }
 
 #[cfg(test)]
@@ -201,6 +235,46 @@ mod pagination_tests {
             })).unwrap();
             assert_eq!(found(&card).strength, strength);
         }
+    }
+
+    /// A slot's own LoRA is filled in as those on a model are; what was given stays, and a model that is no LoRA gets none.
+    #[test]
+    fn every_lora_without_a_strength_is_found() {
+        let lora = |strength: &str| ::api::machine::Adapter { model: "author/look".into(), strength: strength.into(), ..Default::default() };
+        let slot = |strength: Option<&str>, adapters| ::api::machine::ModelChoice { model: "author/own".into(), strength: strength.map(Into::into), adapters, ..Default::default() };
+        for (mut choice, found) in [
+            (slot(Some(""), vec![]), vec!["author/own"]),
+            (slot(Some("0"), vec![]), vec![]),
+            (slot(None, vec![lora(""), lora("0.5")]), vec!["author/look"]),
+        ] {
+            assert_eq!(without_strength(&mut choice).map(|(_, model, _)| model.to_owned()).collect::<Vec<_>>(), found);
+        }
+    }
+
+    /// A slot's own LoRA takes what the Hub last said of it. One that's here and of which nothing is known runs at 1, says so, and its card
+    /// isn't asked for; a slot left at its default has no strength to fill in, and is said nothing of.
+    #[tokio::test]
+    async fn a_slots_own_lora_takes_its_known_strength_and_asks_for_none() {
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        hub.set_nonblocking(true).unwrap();
+        let origin = Origin::parse(&format!("http://{}", hub.local_addr().unwrap())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let config = ::api::config::Config { hub_url: origin.clone(), ..Default::default() };
+        let machines = crate::machines::Machines::start_with_resume(crate::Calcifer::open(&home.calcifer()).unwrap(), home, dir.path(), &config, false);
+        let card: types::ModelCard = serde_json::from_value(serde_json::json!({
+            "model": {"org": "author", "name": "known", "role": "lora", "strength": 0.6}, "releases": [], "checkpoints": []
+        })).unwrap();
+        machines.hubs.model_tags.record_card(origin.as_str(), &card);
+        let held = ::api::machine::Model { model: "author/held".into(), ..Default::default() };
+        machines.record_test_frame("local", ::api::machine::StatusFrame { models: vec![held], ..Default::default() });
+        let slot = |model: &str, strength: Option<&str>| ::api::machine::ModelChoice { model: model.into(), strength: strength.map(Into::into), ..Default::default() };
+        let mut models = vec![slot("author/known", Some("")), slot("author/held", Some("")), slot("author/known", Some("0")), slot("author/held", None)];
+        let warnings = recommended(&machines, origin.as_str(), &mut [&mut models]).await;
+        assert_eq!(models.iter().map(|slot| slot.strength.as_deref()).collect::<Vec<_>>(), [Some("0.6"), Some("1"), Some("0"), None]);
+        assert!(matches!(&warnings[..], [one] if one.message.starts_with("author/held: ")), "{:?}", warnings.iter().map(|one| &one.message).collect::<Vec<_>>());
+        assert!(hub.accept().is_err(), "nobody is asked");
     }
 
     fn rows(names: &[&str]) -> Vec<FoundModel> {
@@ -298,6 +372,10 @@ pub(super) struct Info {
     hub: Option<String>,
     /// One release, by version.
     release: Option<String>,
+    /// What this computer keeps of its card will do: its family, tags, triggers and strength, without its releases. The Hub is asked only where
+    /// nothing is kept.
+    #[serde(default)]
+    kept: bool,
 }
 
 /// `GET /v1/models/{org}/{name}`.
@@ -309,13 +387,27 @@ pub(super) async fn info(
     let Query(ask) = query?;
     let hub = origin(&api, ask.hub.as_deref())?;
     let model_id = ModelId::parse(&format!("{org}/{name}")).map_err(Refusal)?;
-    Ok(Json(detail(&api, &hub, &model_id, ask.release).await?))
+    // Of a person's own there's no card anywhere.
+    if ask.kept && !::api::model_ref::hubs(&model_id.org, &model_id.name) {
+        return Ok(Json(ModelDetail { model: model_id.to_string(), ..Default::default() }));
+    }
+    let held = || api.machines.hubs.model_tags.entry(hub.as_str(), &model_id);
+    if ask.kept && let Some(held) = held().filter(|held| held.whole) {
+        return Ok(Json(held.into()));
+    }
+    let named = ask.release.is_some();
+    match detail(&api, &hub, &model_id, ask.release).await {
+        Err(Refusal(why)) if why.kind == Kind::Unavailable && !named => {
+            held().map(|held| Json(ModelDetail { kept: true, ..held.into() })).ok_or(Refusal(why))
+        }
+        answered => answered.map(Json),
+    }
 }
 
 /// A model as its card and its header say: its releases (one, when named) and, to its members, its checkpoints.
 async fn detail(api: &Api, hub: &Origin, model_id: &ModelId, release: Option<String>) -> Result<ModelDetail, Refusal> {
     let card = (reader(api, hub)?.get_model(&model_id.org, &model_id.name).await).map_err(|e| refusal(hub, e))?;
-    api.model_tags.record_card(hub.as_str(), &card);
+    api.machines.hubs.model_tags.record_card(hub.as_str(), &card);
     let facts = checkpoints::of_card(api, hub, &card).await;
     let role = canonical_role(&card.model);
     let (family, family_from) = checkpoints::family(card.model.family.clone(), facts.as_ref().and_then(|f| f.family.as_deref()));
@@ -364,6 +456,7 @@ async fn detail(api: &Api, hub: &Origin, model_id: &ModelId, release: Option<Str
         expert: card.model.expert,
         releases,
         checkpoints,
+        kept: false,
     })
 }
 
@@ -509,7 +602,7 @@ async fn deleted(
     };
     gone.map_err(|e| refusal(&hub, e))?;
     if release.is_none() && checkpoint.is_none() {
-        api.model_tags.remove(hub.as_str(), &model_id);
+        api.machines.hubs.model_tags.remove(hub.as_str(), &model_id);
     }
     Ok(Json(ModelDeleted { model: model_id.to_string(), release, checkpoint }))
 }
@@ -541,138 +634,79 @@ mod model_visibility_tests {
     }
 }
 
-/// How long a LoRA's recommended strength, as read from its card, stands: its owner can change it.
-const RECOMMENDED_FOR: Duration = Duration::from_secs(600);
-/// Maximum concurrent Hub `get_model` calls when resolving missing LoRA strengths on run submit.
+/// How many cards are read at once for the LoRA strengths a run doesn't name.
 const RECOMMENDED_CONCURRENCY: usize = 8;
-/// Per-adapter timeout when resolving missing LoRA strengths from the Hub.
+/// How long each of them is waited for.
 const RECOMMENDED_TIMEOUT: Duration = Duration::from_secs(5);
 
-static RECOMMENDED: OnceLock<Mutex<HashMap<String, (Instant, Option<f64>)>>> = OnceLock::new();
-
-/// Each LoRA in `models` given without a strength, at its recommended one (its card's on `hub`), else 1: the one
-/// default for `cozy run --lora <ref>`, a box's LoRAs and a warm set. A source or local alias takes 1; when a Hub
-/// card cannot be read, defaults to 1 and returns a warning naming the fallback (cl-1401).
-pub(crate) async fn recommended(
-    hubs: &crate::rentals::Hubs,
-    hub: &str,
-    models: &mut [::api::machine::ModelChoice],
-) -> Vec<::api::calcifer::Warning> {
-    recommended_groups(hubs, hub, &mut [models]).await
+/// The LoRAs of a choice that were given without a strength, the slot's own model among them where that is one: source, model, and the
+/// strength to fill in.
+fn without_strength(choice: &mut ::api::machine::ModelChoice) -> impl Iterator<Item = (&str, &str, &mut String)> {
+    let ::api::machine::ModelChoice { source, model, strength, adapters, .. } = choice;
+    let (source, model): (&str, &str) = (source, model);
+    let own = strength.iter_mut().map(move |strength| (source, model, strength));
+    let on_it = adapters.iter_mut().filter(|a| a.retired_scale.is_none()).map(|a| (a.source.as_str(), a.model.as_str(), &mut a.strength));
+    own.chain(on_it).filter(|(.., strength)| strength.is_empty())
 }
 
-/// Resolves missing LoRA strengths across multiple model-choice slices in one deduplicated,
-/// bounded-concurrency parallel Hub batch, returning warnings for any Hub cards that could not be read.
-pub(crate) async fn recommended_groups(
-    hubs: &crate::rentals::Hubs,
-    hub: &str,
-    groups: &mut [&mut [::api::machine::ModelChoice]],
-) -> Vec<::api::calcifer::Warning> {
+/// Each LoRA in `models` given without a strength, at its recommended one, else 1: the one default for `cozy run --lora <ref>`, a box's
+/// LoRAs and a warm set. It's what the Hub last said of it (`ModelTags`). Only for one it said nothing of, and that isn't on this computer,
+/// is its card asked for. A source or local alias takes 1; so does one whose strength isn't known, with a warning (cl-1401).
+pub(crate) async fn recommended(machines: &Arc<crate::machines::Machines>, hub: &str, models: &mut [&mut [::api::machine::ModelChoice]]) -> Vec<::api::calcifer::Warning> {
+    let hubs = &machines.hubs;
     let hub = if hub.trim().is_empty() { hubs.default_origin() } else { hub.trim().to_owned() };
-    let cache = RECOMMENDED.get_or_init(Default::default);
-
-    let mut missing: BTreeSet<(String, String)> = BTreeSet::new();
-    {
-        let guard = cache.lock().expect("recommended lock");
-        for models in groups.iter() {
-            for adapter in models
-                .iter()
-                .flat_map(|choice| choice.adapters.iter())
-                .filter(|a| a.strength.is_empty() && a.retired_scale.is_none())
-            {
-                if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
-                    && org != "local"
-                    && !name.contains('/')
-                {
-                    let key = format!("{hub} {org}/{name}");
-                    if guard.get(&key).is_none_or(|(at, _)| at.elapsed() >= RECOMMENDED_FOR) {
-                        missing.insert((org.to_owned(), name.to_owned()));
-                    }
+    // Each with the Hub model whose card says it, if it's one.
+    let named = |source: &str, model: &str| (source.is_empty() && !model.starts_with("local/") && model.split('/').count() == 2).then(|| model.to_owned());
+    let open: Vec<(Option<String>, &mut String)> = models.iter_mut().flat_map(|models| models.iter_mut()).flat_map(without_strength)
+        .map(|(source, model, strength)| (named(source, model), strength)).collect();
+    let unknown: BTreeSet<String> = open.iter().filter_map(|(model, _)| model.clone()).filter(|model| hubs.model_tags.strength_for(&hub, model).is_none()).collect();
+    let here = if unknown.is_empty() { vec![] } else { machines.models_here().await };
+    let read = stream::iter(unknown).map(|model| {
+        let (hub, held) = (&hub, here.iter().any(|held| held.model == model));
+        async move {
+            let card = async {
+                if held {
+                    return Err("it's on this computer without it, and `cozy lora install` reads it".to_owned());
                 }
+                let (org, name) = model.split_once('/').expect("org/name");
+                let client = hubs.reader(hub).map_err(|why| why.into_message())?;
+                let card = tokio::time::timeout(RECOMMENDED_TIMEOUT, client.get_model(org, name)).await;
+                card.map_err(|_| format!("timed out after {}s", RECOMMENDED_TIMEOUT.as_secs()))?.map_err(|why| why.to_string())
+            };
+            let read = card.await.map(|card| {
+                hubs.model_tags.record_card(hub, &card);
+                card.model.strength
+            });
+            (model, read)
+        }
+    });
+    let read: BTreeMap<String, Result<Option<f64>, String>> = read.buffer_unordered(RECOMMENDED_CONCURRENCY).collect().await;
+    for (model, unset) in open {
+        let strength = model.and_then(|model| match read.get(&model) {
+            Some(read) => read.clone().ok(),
+            None => hubs.model_tags.strength_for(&hub, &model),
+        });
+        *unset = strength.flatten().and_then(|strength| refs::strength(&strength.to_string()).ok()).unwrap_or_else(|| "1".to_owned());
+    }
+    let unread = read.into_iter().filter_map(|(model, read)| Some((model, read.err()?)));
+    unread.map(|(model, why)| ::api::calcifer::Warning {
+        code: "lora_strength_defaulted".into(),
+        message: format!("{model}: its recommended strength isn't known ({why}), so it runs at 1."),
+    }).collect()
+}
+
+/// What the Hub says of each model that an install names is kept, beside the install.
+pub(crate) fn keep_cards(machines: &Arc<crate::machines::Machines>, hub: &str, models: &[::api::machine::ModelChoice]) {
+    let names: BTreeSet<String> = models.iter().filter(|choice| choice.source.is_empty() && !choice.model.starts_with("local/")).map(|choice| choice.model.clone()).collect();
+    let (machines, hub) = (machines.clone(), if hub.trim().is_empty() { machines.hubs.default_origin() } else { hub.trim().to_owned() });
+    tokio::spawn(async move {
+        for (org, name) in names.iter().filter_map(|model| model.split_once('/')) {
+            let Ok(client) = machines.hubs.reader(&hub) else { return };
+            if let Ok(card) = client.get_model(org, name).await {
+                machines.hubs.model_tags.record_card(&hub, &card);
             }
         }
-    }
-
-    let mut unread: HashMap<String, String> = HashMap::new();
-    if !missing.is_empty() {
-        match hubs.reader(&hub) {
-            Ok(client) => {
-                let client = &client;
-                let fetched: Vec<(String, String, Result<Option<f64>, String>)> = stream::iter(missing)
-                    .map(|(org, name)| async move {
-                        let res = match tokio::time::timeout(
-                            RECOMMENDED_TIMEOUT,
-                            client.get_model(&org, &name),
-                        )
-                        .await
-                        {
-                            Ok(Ok(card)) => Ok(card.model.strength),
-                            Ok(Err(why)) => Err(why.to_string()),
-                            Err(_) => Err(format!("timed out after {}s", RECOMMENDED_TIMEOUT.as_secs())),
-                        };
-                        (org, name, res)
-                    })
-                    .buffer_unordered(RECOMMENDED_CONCURRENCY)
-                    .collect()
-                    .await;
-                let now = Instant::now();
-                let mut guard = cache.lock().expect("recommended lock");
-                for (org, name, res) in fetched {
-                    match res {
-                        Ok(strength) => {
-                            guard.insert(format!("{hub} {org}/{name}"), (now, strength));
-                        }
-                        Err(why) => {
-                            tracing::warn!("a LoRA's recommended strength is unread; defaulting to 1.0");
-                            unread.insert(format!("{org}/{name}"), why);
-                        }
-                    }
-                }
-            }
-            Err(why) => {
-                tracing::warn!("the recommended strength of {} LoRAs is unread ({}); defaulting to 1.0", missing.len(), why.code);
-                for (org, name) in missing {
-                    unread.insert(format!("{org}/{name}"), why.message.clone());
-                }
-            }
-        }
-    }
-
-    let mut warnings: Vec<::api::calcifer::Warning> = Vec::new();
-    let mut warned: BTreeSet<String> = BTreeSet::new();
-    let guard = cache.lock().expect("recommended lock");
-    for models in groups.iter_mut() {
-        for adapter in models
-            .iter_mut()
-            .flat_map(|choice| choice.adapters.iter_mut())
-            .filter(|a| a.strength.is_empty() && a.retired_scale.is_none())
-        {
-            let mut strength = None;
-            if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
-                && org != "local"
-                && !name.contains('/')
-            {
-                let slug = format!("{org}/{name}");
-                let key = format!("{hub} {slug}");
-                if let Some((_, cached)) = guard.get(&key).filter(|(at, _)| at.elapsed() < RECOMMENDED_FOR) {
-                    strength = *cached;
-                } else if let Some(why) = unread.get(&slug)
-                    && warned.insert(slug.clone())
-                {
-                    warnings.push(::api::calcifer::Warning {
-                        code: "lora_strength_defaulted".into(),
-                        message: format!(
-                            "{slug}: couldn't read recommended LoRA strength from {hub} ({why}); defaulting to 1.0."
-                        ),
-                    });
-                }
-            }
-            adapter.strength = strength
-                .and_then(|s| refs::strength(&s.to_string()).ok())
-                .unwrap_or_else(|| "1".to_owned());
-        }
-    }
-    warnings
+    });
 }
 
 /// Maximum number of Hub models kept in the local catalog cache (`kept-model-catalog.json`).
@@ -700,9 +734,30 @@ pub(crate) struct CatalogModelEntry {
     pub(crate) strength: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) expert: Option<api::calcifer::hub::ModelExpert>,
+    /// Its triggers and strength were read too, whether it has any or not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) whole: bool,
+}
+
+impl From<CatalogModelEntry> for ModelDetail {
+    fn from(held: CatalogModelEntry) -> Self {
+        Self {
+            model_kind: held.kind(), content_kind: held.content_kind(), model: held.model, role: held.role, family: held.family, tags: held.tags, triggers: held.triggers, strength: held.strength, expert: held.expert,
+            ..Default::default()
+        }
+    }
 }
 
 impl CatalogModelEntry {
+    fn kind(&self) -> Option<api::model_ref::ModelKind> {
+        self.role.as_deref().and_then(api::model_ref::ModelKind::from_role)
+    }
+
+    /// A LoRA is one by its card alone. Whether any other is a whole model or a part of one only its header says, which isn't kept here.
+    fn content_kind(&self) -> Option<api::calcifer::hub::ModelContentKind> {
+        (self.kind() == Some(api::model_ref::ModelKind::Lora)).then_some(api::calcifer::hub::ModelContentKind::Lora)
+    }
+
     fn is_empty_metadata(&self) -> bool {
         self.role.is_none()
             && self.family.is_none()
@@ -724,6 +779,10 @@ pub(crate) struct ModelTags {
     kept: Mutex<HashMap<String, CatalogModelEntry>>,
     last_sync: Mutex<HashMap<String, Instant>>,
     persist: Mutex<()>,
+    /// Somebody waited for the catalog as nothing was kept.
+    waited: AtomicBool,
+    /// The catalog is being read beside what goes on (`catch_up`).
+    reading: AtomicBool,
 }
 
 impl ModelTags {
@@ -742,6 +801,8 @@ impl ModelTags {
             kept: Mutex::new(kept),
             last_sync: Mutex::new(HashMap::new()),
             persist: Mutex::new(()),
+            waited: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
         }
     }
 
@@ -825,6 +886,12 @@ impl ModelTags {
         }
     }
 
+    /// What's kept of `model`'s card.
+    fn entry(&self, hub: &str, model: &ModelId) -> Option<CatalogModelEntry> {
+        let key = model_tags_key(hub, &model.org, &model.name)?;
+        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned()
+    }
+
     /// Returns cached tags for `reference` (accepting `org/name`, `org/name@release`,
     /// `org/name@sha256:...`, or `:component` suffixes) without any network I/O.
     pub(crate) fn tags_for(&self, hub: &str, reference: &str) -> Vec<String> {
@@ -837,6 +904,12 @@ impl ModelTags {
             .get(&key)
             .map(|entry| entry.tags.clone())
             .unwrap_or_default()
+    }
+
+    /// The strength the Hub last recommended for the LoRA `model` (none set: `Some(None)`), if it said anything of it.
+    fn strength_for(&self, hub: &str, model: &str) -> Option<Option<f64>> {
+        let key = reference_tags_key(hub, model)?;
+        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).map(|entry| entry.strength)
     }
 
     /// Returns cached TensorHub `expert` metadata for `reference` without any network I/O.
@@ -882,8 +955,17 @@ impl ModelTags {
             .is_some_and(|at| at.elapsed() < ttl)
     }
 
-    fn mark_synced(&self, hub: &str) {
+    /// Whether `hub`'s catalog was ever read as a whole here, and not only a card now and then.
+    fn read_whole(&self, hub: &str) -> bool {
+        Origin::parse(hub).is_ok_and(|origin| std::fs::read_to_string(self.path.with_extension("whole")).is_ok_and(|read| read == origin.as_str()))
+    }
+
+    /// `whole`: to its last page.
+    fn mark_synced(&self, hub: &str, whole: bool) {
         if let Ok(origin) = Origin::parse(hub) {
+            if whole {
+                let _ = platform::durable::swap(&self.path.with_extension("whole"), origin.as_str().as_bytes(), 0o600);
+            }
             self.last_sync
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -918,7 +1000,7 @@ impl ModelTags {
 /// [`EXPERT_SYNC_TTL`] unless `force_refresh` is true. Sends zero prompt text to the Hub and
 /// fails gracefully to cached entries when offline or when an older Hub rejects `include=expert`.
 pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: bool) -> bool {
-    if !force_refresh && api.model_tags.synced_recently(hub.as_str(), EXPERT_SYNC_TTL) {
+    if !force_refresh && api.machines.hubs.model_tags.synced_recently(hub.as_str(), EXPERT_SYNC_TTL) {
         return true;
     }
     let Ok(client) = reader(api, hub) else {
@@ -926,7 +1008,7 @@ pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: 
     };
     const MAX_EXPERT_PAGES: u32 = 50;
     let mut all_models: Vec<types::ModelSummary> = Vec::new();
-    let mut offset: u32 = 0;
+    let (mut offset, mut whole) = (0u32, true);
     for _ in 0..MAX_EXPERT_PAGES {
         let fetch = client.search_models_with_expert(None, None, &[], &[], PAGE, offset, None, true);
         match tokio::time::timeout(crate::toolbox::HUB_LATE, fetch).await {
@@ -944,6 +1026,7 @@ pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: 
                 if all_models.is_empty() {
                     return false;
                 }
+                whole = false;
                 break;
             }
             Err(_) => {
@@ -951,14 +1034,36 @@ pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: 
                 if all_models.is_empty() {
                     return false;
                 }
+                whole = false;
                 break;
             }
         }
     }
-    api.model_tags
+    api.machines.hubs.model_tags
         .record_summaries(hub.as_str(), &all_models, true);
-    api.model_tags.mark_synced(hub.as_str());
+    api.machines.hubs.model_tags.mark_synced(hub.as_str(), whole);
     true
+}
+
+/// What's kept of `hub`'s models for a choice to be made now. It's taken as it is, from whichever version it was kept by. If the catalog was
+/// never read as a whole here, that goes on beside it, one read at a time, for the next choice. Only where nothing at all is kept is the Hub
+/// waited for, once: a second choice goes by what's installed.
+pub(crate) async fn catch_up(api: &Arc<Api>, hub: &Origin) {
+    let tags = &api.machines.hubs.model_tags;
+    let nothing = tags.entries_for_hub(hub.as_str()).is_empty();
+    if !nothing && tags.read_whole(hub.as_str()) || tags.reading.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (done, read) = tokio::sync::oneshot::channel::<()>();
+    let (reads, of) = (api.clone(), hub.clone());
+    api.machines.spawn(async move {
+        sync_expert_catalog(&reads, &of, false).await;
+        reads.machines.hubs.model_tags.reading.store(false, Ordering::Release);
+        drop(done);
+    });
+    if nothing && !tags.waited.swap(true, Ordering::AcqRel) {
+        let _ = read.await;
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -984,7 +1089,7 @@ pub(crate) async fn discover(
     let hub = origin(&api, asked.hub.as_deref())?;
     let limit = asked.limit.unwrap_or(20).clamp(1, 100);
     let synced = sync_expert_catalog(&api, &hub, false).await;
-    let entries = api.model_tags.entries_for_hub(hub.as_str());
+    let entries = api.machines.hubs.model_tags.entries_for_hub(hub.as_str());
 
     let query_text = asked
         .q
@@ -1362,6 +1467,7 @@ fn entry_from_summary(
         triggers,
         strength,
         expert,
+        whole: include_expert || existing.is_some_and(|e| e.whole),
     };
     (!entry.is_empty_metadata()).then_some(entry)
 }
@@ -1557,9 +1663,14 @@ mod model_tags_tests {
         .unwrap();
         store.record_summaries(hub, &[expert_summary, lora_summary], true);
         assert!(dir.path().join("kept-model-catalog.json").is_file());
+        // What was read of it is no whole catalog until its last page came, and is one after a restart.
+        store.mark_synced(hub, false);
+        assert!(!store.read_whole(hub));
+        store.mark_synced(hub, true);
 
         // 3. Reload from disk and verify normalized lookup + entries_for_hub.
         let reloaded = ModelTags::load(dir.path());
+        assert!(reloaded.read_whole(hub) && !reloaded.read_whole("https://hub.example"));
         let exp = reloaded
             .expert_for("https://tensorhub.com/", "Crody/Nova-Anime-XL@0.2.0:unet")
             .expect("expert reloaded");

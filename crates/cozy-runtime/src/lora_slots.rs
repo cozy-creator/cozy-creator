@@ -144,6 +144,20 @@ fn canonical_companion_lora_key(slot_name: &str) -> Option<&'static str> {
     }
 }
 
+/// `activations`, each at the strength the request asks for in `asked`: the package says whether a companion LoRA runs, the request
+/// how strongly.
+pub(crate) fn at_strengths_asked(activations: &BTreeMap<String, f32>, asked: &BTreeMap<String, f64>) -> BTreeMap<String, f32> {
+    let mut all = activations.clone();
+    for (slot, strength) in asked {
+        let (leaf, canonical) = (normalized_slot_leaf(slot), canonical_companion_lora_key(slot));
+        let runs = [slot.as_str(), leaf.as_str()].into_iter().chain(canonical).find_map(|key| activations.get(key)).map(|on| *on != 0.0);
+        if runs.unwrap_or(canonical.is_none() && !crate::server::is_optional_companion_slot(slot)) {
+            all.insert(slot.clone(), *strength as f32);
+        }
+    }
+    all
+}
+
 /// Extract active LoRA slots `(slot_name, checkpoint, strength)` for one package run,
 /// combining:
 /// 1. A Cozy composed `--lora` adapter view (`transformer/model_adapters.json`) on `primary_checkpoint`.
@@ -1005,6 +1019,15 @@ mod tests {
     use tensorfs::store::Store;
 
     use super::*;
+
+    #[test]
+    fn the_package_says_whether_its_lora_runs_and_the_request_how_strongly() {
+        let package = BTreeMap::from([("turbo_lora".to_owned(), 1.0), ("pose".to_owned(), 0.0)]);
+        let asked = BTreeMap::from(["my_turbo", "pose", "depth", "style"].map(|slot| (slot.to_owned(), 0.7)));
+        let expected = [("my_turbo", 0.7), ("pose", 0.0), ("style", 0.7), ("turbo_lora", 1.0)].map(|(slot, strength)| (slot.to_owned(), strength));
+        assert_eq!(at_strengths_asked(&package, &asked), BTreeMap::from(expected));
+        assert_eq!(at_strengths_asked(&package, &BTreeMap::new()), package);
+    }
 
     #[test]
     fn extract_and_load_standalone_and_composed_loras_for_h3_image_and_flux3_klein() {

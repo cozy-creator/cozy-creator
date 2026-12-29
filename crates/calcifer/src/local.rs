@@ -424,6 +424,17 @@ impl Local {
         Ok(StartedLocal::InProcess { endpoint, machine })
     }
 
+    /// The models in this computer's store, its machine running or not.
+    pub(crate) fn models(&self) -> Vec<api::machine::Model> {
+        engine::in_process::local_store(&self.home, &self.config).map(|store| engine::in_process::held_models(&store)).unwrap_or_default()
+    }
+
+    /// What this computer's store holds as `sha256`.
+    pub(crate) fn model_object(&self, sha256: &str) -> Option<Vec<u8>> {
+        let key = tensorfs::format::ObjectRef { sha256: sha256.to_owned(), length: 0 }.try_key().ok()?;
+        std::fs::read(engine::in_process::local_store(&self.home, &self.config).ok()?.join(key)).ok()
+    }
+
     /// This computer's disk while it has no room for its machine to start, by what's free on it or as a write was `refused`; with the
     /// models that can go for it.
     pub(crate) fn disk_full(&self, refused: bool) -> Option<DiskFull> {
@@ -516,7 +527,7 @@ impl Local {
     }
 
     /// Builds the config for an in-process boot, overlaying mutable machine settings
-    /// (`gpu_memory_limit`, `mode`) from `<home>/config.toml` when present while preserving
+    /// (`gpu_memory_limit`, `models_budget`, `mode`) from `<home>/config.toml` when present while preserving
     /// this `Local`'s root, store, and test settings.
     fn effective_config(&self) -> config::Config {
         let mut cfg = self.config.clone();
@@ -524,6 +535,7 @@ impl Local {
             && let Ok(disk) = toml::from_str::<config::Config>(&raw)
         {
             cfg.machine.gpu_memory_limit = disk.machine.gpu_memory_limit;
+            cfg.machine.models_budget = disk.machine.models_budget;
             cfg.machine.mode = disk.machine.mode;
         }
         cfg

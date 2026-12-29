@@ -6774,6 +6774,7 @@ fn run_prepared_plugin_invoke(
         invoke_unbound: &invoke.unbound,
         store_root: store_root.as_deref(),
         invoke_sources: &invoke.sources,
+        invoke_strengths: &invoke.strengths,
         invoke_store: invoke.store.as_deref(),
         object_fetcher: Some(active_fetcher as Arc<dyn ObjectFetcher>),
     };
@@ -12273,6 +12274,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -12916,6 +12918,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -14058,6 +14061,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::from([(
                 "image.models.full".into(),
                 ("unbound".into(), "not needed for turbo".into()),
@@ -15017,6 +15021,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::from([("edit_lora".into(), edit_manifest.clone())]),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -16978,6 +16983,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             invoke_unbound: &empty_unbound,
             store_root: Some(store_dir.as_path()),
             invoke_sources: &invoke_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: Some(store_dir.as_path()),
             object_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>),
         };
@@ -17052,6 +17058,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         )]);
         let bind_no_fetcher = AppBinding {
             invoke_sources: &absent_sources,
+            invoke_strengths: &BTreeMap::new(),
             object_fetcher: None,
             ..bind_with_fetcher
         };

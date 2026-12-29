@@ -27,7 +27,7 @@ pub use pack::{
 };
 pub use quote::{
     Fetch, GPU_UNUSABLE, HISTORY, INSUFFICIENT_GPUS, Line, MEMORY_SMALL, Machine, NO_GPU, PCIE_HOST_RELOAD_BYTES_PER_MS, Time,
-    busy_ms, card_memory, fetch_ms, learn_reads, quote, time, timed_as, timed_name,
+    brings, busy_ms, card_memory, disk_for, fetch_ms, learn_reads, quote, time, timed_as, timed_name,
 };
 pub use width::{
     AutoWidthInput, DEFAULT_TE_RECLAIM_PENALTY_MS, TePoolPolicy, estimate_workload_tokens,

@@ -19,7 +19,7 @@
 use crate::{catalog::Catalog, execution::Engine};
 use ::api::room;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -40,17 +40,14 @@ const RESERVE_BYTES: (u64, u64) = (1 << 30, 10 << 30);
 const RESERVE_DIVISOR: u64 = 50;
 const RESERVE_INODES: u64 = 32;
 
-/// What models leave free on a person's own computer (cl-1762, Paul 2026-12-26: "we should avoid downloading or installing
-/// anything if the user has less than, say, 50GBs of free disc space on their hard drive"). A rental keeps only the reserve.
-pub(crate) const OWN_COMPUTER: u64 = 50_000_000_000;
-
 /// A model no run read for this long goes by itself there when another needs the room.
 const OLD: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 /// The models of a person's own computer's store share its disk with all that's theirs. A rental's disk is there for them. Whoever opens
-/// that store says so to it, Calcifer too while no engine runs.
-pub fn share(store: &crate::storage::Store) {
-    store.share_disk(OWN_COMPUTER, OLD, stays);
+/// that store says so to it, Calcifer too while no engine runs. `budget`: the most they may take there in all (`machine.models_budget`).
+pub fn share(store: &crate::storage::Store, budget: Option<u64>) {
+    store.share_disk(room::KEPT_FREE, OLD, stays);
+    store.set_budget(budget);
 }
 
 /// The models that renders waiting in this computer's Calcifer read, as it says whenever it's asked: nothing of them is kept here.
@@ -595,6 +592,9 @@ pub(crate) struct Usage {
     pub runs: u64,
     /// What the store could free for a download (`room_freed`).
     pub reclaimable: u64,
+    /// What its models leave free (`Store::models_leave`), and their budget; 0: none.
+    pub leaves: u64,
+    pub budget: u64,
 }
 
 /// What may let a model go for a download: the idle executors `ended`, and the constructions `released` of the executors `loaded`
@@ -610,8 +610,8 @@ pub(crate) fn every_idle(loaded: &BTreeMap<u32, crate::gpu_service::LoadedModels
     loaded.iter().flat_map(|(pid, models)| models.idle.keys().map(|c| (*pid, c.clone()))).collect()
 }
 
-/// Whether a download may take `lane`: every process holding it is an idle executor `ended` for the room, or an executor, idle or
-/// busy, holding it only for constructions no call of its runs on, each `released` (tfs-303); never one a queued or running job
+/// Whether a download may take `lane`: every process holding it is an idle executor `ended` for the room, or one that runs nothing
+/// (`Pool::idle_models`), holding it only for constructions each `released` (tfs-303); never one a queued or running job
 /// holds. The one rule (cl-1235) for Status's `reclaimable`, which the quote weighs a call's weights against, and `room_for`: a call
 /// the quote sends is one the machine makes room for.
 pub(crate) fn frees(lane: &tensorfs::store::retention::RoomLane, letting: &Letting) -> bool {
@@ -621,21 +621,29 @@ pub(crate) fn frees(lane: &tensorfs::store::retention::RoomLane, letting: &Letti
     }))
 }
 
-/// What the store could free for a download (`frees`).
-pub(crate) fn room_freed(room: &tensorfs::store::retention::Room, letting: &Letting) -> u64 {
-    room.freed(|lane| frees(lane, letting))
+/// What `store`, with `room`, could free for a download (`frees`) with what nothing keeps; on a person's own computer only what goes
+/// unasked (`Store::make_room_for_model`, cl-1762).
+pub(crate) fn room_freed(store: &crate::storage::Store, room: &tensorfs::store::retention::Room, letting: &Letting) -> u64 {
+    room.freed(|lane| frees(lane, letting) && store.goes_unasked(&lane.names, lane.used))
 }
 
-/// What a download may take of what `store` holds: the models it could free (`frees`) with what nothing keeps; on a person's own
-/// computer only those that go unasked, and that no process holds (`Store::make_room_for_model`, cl-1762).
+/// What a download may take of what `store` holds (`room_freed`).
 fn reclaimable(store: &crate::storage::Store, letting: &Letting) -> u64 {
     *MEASURED_CUT.lock().unwrap() = store.cut().unwrap_or(0);
-    let Ok(room) = store.room() else { return 0 };
-    match store.models_leave() {
-        0 => room_freed(&room, letting),
-        _ => room.freed(|lane| lane.holders.is_empty() && store.goes_unasked(&lane.names, lane.used)),
-    }
+    let room = store.room().ok();
+    let may = |lane: &tensorfs::store::retention::RoomLane| frees(lane, letting) && store.goes_unasked(&lane.names, lane.used);
+    *GOING.lock().unwrap() = room.as_ref().map(|room| room.going(may)).unwrap_or_default();
+    room.map_or(0, |room| room_freed(store, &room, letting))
 }
+
+/// What of the checkpoint whose header is `sha256:<hex>` `manifest` may go for a download, as last measured.
+pub(crate) fn going(manifest: &str) -> u64 {
+    let header = manifest.trim_start_matches("sha256:");
+    GOING.lock().unwrap().iter().find(|(keeps, _)| keeps.contains(header)).map_or(0, |(_, bytes)| *bytes)
+}
+
+/// What each model that may go for a download keeps, and the bytes it would free (`Room::going`).
+static GOING: Mutex<Vec<(BTreeSet<String>, u64)>> = Mutex::new(vec![]);
 
 static USAGE: Mutex<Option<Usage>> = Mutex::new(None);
 /// The store's free bytes at the last measure.
@@ -751,10 +759,11 @@ pub(crate) fn measure_reclaimable(store: &crate::storage::Store, letting: &Letti
         return false;
     }
     let began = std::time::Instant::now();
-    let reclaimable = reclaimable(store, letting);
+    let (reclaimable, leaves) = (reclaimable(store, letting), store.models_leave());
     let mut kept = USAGE.lock().unwrap();
     let Some(usage) = kept.as_mut() else { return false };
     let before = std::mem::replace(&mut usage.reclaimable, reclaimable);
+    usage.leaves = leaves;
     drop(kept);
     let took = began.elapsed().as_millis();
     if before != reclaimable {
@@ -790,6 +799,7 @@ pub(crate) fn measure_usage(
     engine: &Path,
     letting: &Letting,
 ) {
+    let (leaves, budget) = (store.models_leave(), store.budget().unwrap_or(0));
     let (reclaimable, store) = (reclaimable(store, letting), store.root());
     let generations = engine.join("generations");
     let changed = ENVIRONMENTS_CHANGED.load(std::sync::atomic::Ordering::Acquire);
@@ -809,10 +819,10 @@ pub(crate) fn measure_usage(
     let models = budget_handle
         .and_then(|h| h.disk_budget().ok())
         .map_or_else(|| du(store, &[]), |b| b.model_bytes.saturating_add(b.partial_bytes).saturating_add(b.derived_bytes));
-    let usage = Usage { models, environments, runtime, runs: du(&engine.join("execution"), &[]), reclaimable };
+    let usage = Usage { models, environments, runtime, runs: du(&engine.join("execution"), &[]), reclaimable, leaves, budget };
     let before = USAGE.lock().unwrap().replace(usage);
     *MEASURED_FREE.lock().unwrap() = free;
-    if before.is_none_or(|before| before.reclaimable != reclaimable) {
+    if before.is_none_or(|before| (before.reclaimable, before.budget) != (reclaimable, budget)) {
         crate::activity::status_changed();
     }
 }
@@ -851,7 +861,10 @@ pub(crate) fn advice(store: &crate::storage::Store, missing: u64) -> String {
     match (measure(store.root()), store.models_leave()) {
         (Err(_), _) => String::new(),
         (Ok(disk), 0) => fuller(&disk, missing),
-        (Ok(disk), leaves) => format!(" {}{WAYS}", room::Disk { free: disk.available, leaves, ..Default::default() }.left()),
+        (Ok(disk), leaves) => match over_budget(store, missing, disk.available, leaves) {
+            Some((_, detail)) => format!(" {detail}"),
+            None => format!(" {}{WAYS}", room::Disk { free: disk.available, leaves, ..Default::default() }.left()),
+        },
     }
 }
 
@@ -861,10 +874,141 @@ pub(crate) fn no_room(store: &crate::storage::Store, missing: u64) -> String {
     match store.models_leave() {
         0 => format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}", size(missing), size(free), advice(store, missing)),
         leaves => {
+            if let Some((why, detail)) = over_budget(store, missing, free, leaves) {
+                return format!("{why} {detail}");
+            }
             let (why, detail) = room::Disk { free, leaves, ..Default::default() }.lacks(&::api::room::models(missing), "this computer");
             format!("{why} {detail}{WAYS}")
         }
     }
+}
+
+/// The code of a run that ends as its person hasn't agreed to what it would download (`agreed`).
+pub(crate) const UNAGREED: &str = "download_unagreed";
+
+/// What of a run's models isn't here and no download has taken its room for yet.
+#[derive(Default)]
+pub(crate) struct Coming {
+    /// Each object's name and the bytes of it still to come.
+    pub objects: HashMap<String, u64>,
+    /// What of them the disk has already, by downloads that were cut.
+    pub cut: u64,
+}
+
+impl Coming {
+    /// `absent`, but what of it downloads that go on have taken their room for (cl-1256).
+    pub(crate) fn of<'a>(store: &crate::storage::Store, absent: impl IntoIterator<Item = &'a tensorfs::format::ObjectRef>) -> Self {
+        let mut coming = Self::default();
+        for object in absent {
+            if coming.objects.contains_key(&object.sha256) {
+                continue;
+            }
+            let (open, cut) = store.set_aside(object);
+            coming.cut += cut;
+            coming.objects.insert(object.sha256.clone(), object.length.saturating_sub(open + cut));
+        }
+        coming.objects.retain(|_, bytes| *bytes > 0);
+        coming
+    }
+
+    /// What it takes of the disk, with what `cut` has of it.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.objects.values().sum::<u64>() + self.cut
+    }
+}
+
+/// What came to a person's own computer under each of their words (`Allowed::word`), or for a run that has its word alone; the last used
+/// last. Only in memory: after a restart it counts anew.
+#[derive(Default)]
+pub(crate) struct Brought(Vec<Under>);
+
+struct Under {
+    word: String,
+    /// The bytes that are here.
+    landed: u64,
+    /// Each object's name and bytes that may come.
+    coming: HashMap<String, u64>,
+}
+
+impl Brought {
+    /// More words than are in use at once on a person's own computer.
+    const WORDS: usize = 64;
+
+    fn under(&mut self, store: &crate::storage::Store, word: String) -> &mut Under {
+        let mut under = match self.0.iter().position(|under| under.word == word) {
+            Some(at) => self.0.remove(at),
+            None => Under { word, landed: 0, coming: HashMap::new() },
+        };
+        let landed = &mut under.landed;
+        under.coming.retain(|name, bytes| {
+            let here = store.holds(&tensorfs::format::ObjectRef { sha256: name.clone(), length: *bytes });
+            *landed += if here { *bytes } else { 0 };
+            !here
+        });
+        if self.0.len() == Self::WORDS {
+            self.0.remove(0);
+        }
+        self.0.push(under);
+        self.0.last_mut().expect("it was just put there")
+    }
+}
+
+/// Whether a person is asked before anything large is downloaded to their own computer (`share`): as long as they haven't said how much Cozy's
+/// models may take there, or if that's less than Cozy needs (cl-1762).
+pub(crate) fn asks_first(store: &crate::storage::Store) -> bool {
+    store.models_leave() > 0 && store.budget().is_none_or(|within| within < room::ENOUGH)
+}
+
+/// Whether what's `coming` may come for run `run`. Where a person is asked first (`asks_first`), nothing large does that they haven't agreed to
+/// (`RunSpec::downloads`, of the run that called it first, for all that comes under that word, each object once). Asked where the bytes would
+/// begin to come, so it holds whoever sent the run and wherever they come from.
+pub(crate) fn agreed(store: &crate::storage::Store, engine: &crate::execution::Engine, run: &str, coming: &Coming) -> Result<(), String> {
+    if !asks_first(store) {
+        return Ok(());
+    }
+    let invocation = |id: &str| engine.get(id).map(|record| record.invocation).unwrap_or_default();
+    let mut root = (run.to_owned(), invocation(run));
+    if !root.1.root.is_empty() {
+        root = (root.1.root.clone(), invocation(&root.1.root));
+    }
+    let allowed = root.1.downloads;
+    let needs = {
+        let mut brought = engine.brought.lock().unwrap_or_else(PoisonError::into_inner);
+        let under = brought.under(store, if allowed.word.is_empty() { root.0.clone() } else { allowed.word });
+        let new: HashMap<_, _> = coming.objects.iter().filter(|(name, _)| !under.coming.contains_key(*name)).map(|(name, bytes)| (name.clone(), *bytes)).collect();
+        let needs = under.coming.values().chain(new.values()).sum::<u64>();
+        let all = under.landed + needs;
+        // A hundredth more is what it read to say so.
+        if new.is_empty() || all < room::LARGE || all <= allowed.bytes.saturating_add(allowed.bytes / 100) {
+            under.coming.extend(new);
+            return Ok(());
+        }
+        // Under a new word it brings what isn't here yet of all this.
+        needs
+    };
+    let account = crate::journal::Account { needs, refused: true, unagreed: true, ..Default::default() };
+    for id in [run, &root.0] {
+        if let Err(error) = engine.needs(id, account) {
+            crate::private_io::failed(engine, id, "what it would download", &error);
+        }
+    }
+    let (free, take) = (measure(store.root()).map_or(0, |disk| disk.available), usage().map_or(0, |usage| usage.models));
+    let asks = room::asks(needs, &[], take, free, store.budget());
+    let agree = match &asks.budget {
+        Some(budget) => format!("To agree: `{}`, and run it again.", room::sets(budget)),
+        None => "A render asks you for that. For no more questions allow them 100 GB: `cozy config set machine.models_budget 100GB`.".to_owned(),
+    };
+    Err(format!("{UNAGREED}: {} {} {agree}", asks.line, asks.detail))
+}
+
+/// `room::over_budget` for `missing` more bytes on `store`'s disk, where its budget keeps them out and the disk wouldn't, with what can be
+/// done.
+fn over_budget(store: &crate::storage::Store, missing: u64, free: u64, leaves: u64) -> Option<(String, String)> {
+    let budget = store.budget().filter(|_| leaves > room::KEPT_FREE && free >= room::KEPT_FREE + missing)?;
+    let take = (budget + leaves).saturating_sub(free);
+    let (why, detail) = room::over_budget("This", missing, (take + missing).saturating_sub(budget), budget, take, free);
+    let raise = room::sets(&room::budget(take + missing, 0, free, take));
+    Some((why, format!("{detail} Let them use more with `{raise}`, remove models you don't need, or run it on a rental.")))
 }
 
 /// The same for a rental's.

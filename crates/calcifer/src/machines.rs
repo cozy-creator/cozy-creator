@@ -113,6 +113,8 @@ pub(crate) struct Machines {
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// What rewrites prompts (`calcifer.prompt_enhancer`).
     pub(crate) prompt_enhancer: Mutex<api::canonical_prompt::EnhancerMode>,
+    /// `machine.models_budget`.
+    pub(crate) models_budget: Mutex<Option<u64>>,
     /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PATCH /v1/settings` and read on every rental.
     pub(crate) dev_ssh: Mutex<(bool, bool)>,
     /// Optional explicit `machine.securefs` executable override from `config.toml` (`cl-1379`).
@@ -318,6 +320,7 @@ impl Machines {
             forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             prompt_enhancer: Mutex::new(config.calcifer.prompt_enhancer.clone().unwrap_or_default()),
+            models_budget: Mutex::new(config.machine.models_budget),
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
@@ -407,6 +410,22 @@ impl Machines {
             .and_then(|seen| seen.frame.clone())
     }
 
+    /// Whether this computer is the only machine there is.
+    pub(crate) fn only_here(&self) -> bool {
+        self.store().machines().is_ok_and(|rows| rows.iter().all(|row| row.name == "local" || row.state == MachineState::Ended))
+    }
+
+    /// The models on this computer, as its machine last said them, else as its store holds them.
+    pub(crate) async fn models_here(self: &Arc<Self>) -> Vec<v1::Model> {
+        match self.frame("local") {
+            Some(frame) => frame.models,
+            None => {
+                let machines = self.clone();
+                tokio::task::spawn_blocking(move || machines.local.models()).await.unwrap_or_default()
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn record_test_frame(&self, name: &str, frame: v1::StatusFrame) {
         let mut seen = lock(&self.seen);
@@ -422,7 +441,9 @@ impl Machines {
             task.abort();
         }
         self.record_test_frame(name, frame);
-        lock(&self.seen).get_mut(name).expect("just recorded").streaming = true;
+        let mut seen = lock(&self.seen);
+        let seen = seen.get_mut(name).expect("just recorded");
+        (seen.streaming, seen.stopped) = (true, false);
     }
 
     /// The time left of downloads `ids` on `machine`, the longest, as its Status says them (cl-1205): what a run waiting on them waits
@@ -3776,7 +3797,8 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         disk_runtime_bytes: frame.disk.as_ref().map_or(0, |d| d.runtime_bytes),
         disk_runs_bytes: frame.disk.as_ref().map_or(0, |d| d.runs_bytes),
         disk_room_bytes: frame.disk.as_ref().map_or(0, v1::Disk::room),
-        disk_leaves_bytes: frame.disk.as_ref().map_or(0, |d| d.reserve_bytes),
+        disk_leaves_bytes: frame.disk.as_ref().map_or(0, v1::Disk::leaves),
+        disk_budget_bytes: frame.disk.as_ref().map_or(0, |d| d.budget_bytes),
         disk_needs_bytes: (frame.disk.as_ref())
             .and_then(|d| d.short_of(frame.models.iter().map(|model| model.total_bytes).max().unwrap_or(0)))
             .unwrap_or(0),

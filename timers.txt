@@ -14,9 +14,7 @@ crates/calcifer/src/hub/account.rs | Codes::stepping | elapsed_cmp | WAITS | n |
 crates/calcifer/src/hub/checkpoints.rs | families | elapsed_cmp | NAMED_FOR | n | cache freshness window for checkpoint family list
 crates/calcifer/src/hub/checkpoints.rs | families | tokio::timeout | 60s | a | bounded background Hub metadata fetch with cached fallback
 crates/calcifer/src/hub/models.rs | ModelTags::synced_recently | elapsed_cmp | ttl | n | cache freshness window for Hub model tag sync
-crates/calcifer/src/hub/models.rs | recommended_groups | elapsed_cmp | RECOMMENDED_FOR | n | cache freshness window for recommended adapter strength lookups
-crates/calcifer/src/hub/models.rs | recommended_groups | tokio::timeout | RECOMMENDED_TIMEOUT | a | bounded per-adapter Hub card lookup timeout
-crates/calcifer/src/hub/models.rs | recommended_groups#2 | elapsed_cmp | RECOMMENDED_FOR | n | cache freshness window for recommended adapter strength lookups
+crates/calcifer/src/hub/models.rs | recommended | tokio::timeout | RECOMMENDED_TIMEOUT | a | bounded per-adapter Hub card lookup timeout
 crates/calcifer/src/hub/models.rs | sync_expert_catalog | tokio::timeout | HUB_LATE | a | single-call Hub catalog fetch bound with local fallback
 crates/calcifer/src/lib.rs | Calcifer::follow | elapsed_cmp | BATCH_MAX_AGE | n | event batch flush latency cap for UI stream
 crates/calcifer/src/lib.rs | Calcifer::tick | elapsed_cmp | SLOW_EVERY | n | periodic slow-housekeeping cadence check
@@ -45,9 +43,11 @@ crates/calcifer/src/project/db.rs | BusyTimeoutGuard::drop | busy_timeout | wait
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | wait | a | restore SQLite busy_timeout on explicit release
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
 crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
-crates/calcifer/src/project/fit.rs | checkpoint | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
-crates/calcifer/src/project/fit.rs | checkpoint | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
+crates/calcifer/src/project/fit.rs | given | elapsed_cmp | KEPT | n | cache freshness window for the lane the Hub gives a machine
+crates/calcifer/src/project/fit.rs | given | tokio::timeout | HUB_LATE | a | single-call Hub lane lookup with the model's least lane as fallback
+crates/calcifer/src/project/fit.rs | listed | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
+crates/calcifer/src/project/fit.rs | listed | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | need_of | tokio::timeout | HUB_LATE | a | single-call Hub package need lookup with local fallback
 crates/calcifer/src/project/fit.rs | offers | elapsed_cmp | KEPT | n | cache freshness window for the Hub's cards and prices
 crates/calcifer/src/project/fit.rs | offers | tokio::timeout | HUB_LATE | a | single-call read of the Hub's cards and prices with the last ones as fallback

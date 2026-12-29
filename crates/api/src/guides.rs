@@ -25,6 +25,9 @@ use crate::{
 /// Canonical `cozy.package/1` schema identifier served by TensorHub `GET /v1/guides` and offline projections.
 pub const PACKAGE_GUIDES_SCHEMA: &str = "cozy.package.guides/1";
 
+/// Canonical MiniMax-H3 Director & Timeline Guide (`crates/models/minimax-h3/DIRECTOR_GUIDE.md`, `cl-1846`).
+pub const MINIMAX_H3_DIRECTOR_GUIDE: &str = cozy_model_catalog::models::minimax_h3::DIRECTOR_GUIDE;
+
 static REGISTRY: OnceLock<LineageGuideRegistry> = OnceLock::new();
 
 fn default_registry_version() -> u32 {

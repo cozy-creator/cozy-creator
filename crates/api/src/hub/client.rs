@@ -1150,7 +1150,13 @@ impl Client {
         if self.at_once && tensorfs::fetch::just_unreached(&self.origin) {
             return Err(Error::Unreached(format!("Couldn't reach {} a moment ago", self.origin)));
         }
-        let answered = self.http.execute(request).await.map_err(|e| Error::unanswered(&e));
+        let again = (method == Method::GET).then(|| request.try_clone()).flatten();
+        let mut answered = self.http.execute(request).await;
+        let hung_up = answered.as_ref().is_err_and(hung_up);
+        if let (true, Some(again)) = (hung_up, again) {
+            answered = self.http.execute(again).await;
+        }
+        let answered = answered.map_err(|e| Error::unanswered(&e));
         match answered {
             Err(Error::Unreached(_)) if self.at_once => tensorfs::fetch::unreached(&self.origin, true),
             Err(Error::Unreached(_)) => {}
@@ -1254,6 +1260,17 @@ async fn read<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
         .map_err(Error::Answer)
 }
 
+/// Whether the Hub closed the connection before it said anything, as it does to one that was kept open too long: a question that changes nothing
+/// can be asked once more. One that couldn't be opened, or on which the Hub is silent, isn't that.
+fn hung_up(why: &reqwest::Error) -> bool {
+    let mut causes = std::iter::successors(Some(why as &(dyn std::error::Error + 'static)), |cause| cause.source());
+    why.is_request() && !why.is_connect() && !why.is_timeout()
+        && causes.any(|cause| {
+            let closed = |io: &std::io::Error| matches!(io.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe);
+            cause.downcast_ref::<std::io::Error>().is_some_and(closed) || cause.to_string().contains("connection closed before message completed")
+        })
+}
+
 #[cfg(test)]
 mod catalog_tests {
     #[tokio::test]
@@ -1289,6 +1306,34 @@ mod catalog_tests {
 
     use super::*;
     use std::io::{BufRead as _, Write as _};
+
+    /// A Hub that closes a connection as it's asked on it is asked once more, if that changes nothing.
+    #[tokio::test]
+    async fn a_question_the_hub_hung_up_on_is_asked_once_more() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // It hangs up on the first of two GETs, on the POST, and on both tries of the last GET.
+        let asked = std::thread::spawn(move || {
+            let mut asked = vec![];
+            for answers in [false, true, false, false, false] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = std::io::BufReader::new(socket.try_clone().unwrap()).lines().map(Result::unwrap);
+                asked.push(lines.next().unwrap());
+                lines.find(String::is_empty);
+                if answers {
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                }
+            }
+            asked
+        });
+        let client = Client::connect(&format!("http://{address}"), reqwest::Client::new(), Credential::Anonymous);
+        let ask = |method: Method| client.execute(reqwest::Client::new().request(method, format!("http://{address}/v1/software")).build().unwrap());
+        assert_eq!(ask(Method::GET).await.unwrap().status(), StatusCode::OK);
+        assert!(ask(Method::POST).await.is_err());
+        assert!(ask(Method::GET).await.is_err());
+        let asked = asked.join().unwrap();
+        assert_eq!(asked.iter().map(|line| line.split(' ').next().unwrap()).collect::<Vec<_>>(), ["GET", "GET", "POST", "GET", "GET"]);
+    }
 
     #[tokio::test]
     async fn package_catalog_preserves_offset_and_authoritative_updated_at() {

@@ -122,9 +122,17 @@ pub(crate) struct Calcifer {
     /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
+    /// The searches whose pictures a plan's shot is about to take over (`Taking`).
+    taken: Mutex<HashSet<RunId>>,
     /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) unnoted: Unnoted,
+    /// While a test holds it, what was canceled has ended in its walk, and the walk that's saved doesn't say so yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) unsaved: Unnoted,
+    /// While a test holds it, a lock has canceled its project's runs, and nothing else of what goes on there.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) unstopped: Unnoted,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -245,6 +253,34 @@ enum WaitKind {
     Gpus,
     /// A rental ordered for it, until its machine is named.
     Renting,
+    /// Its prompt's rewrite (`Live::rewriting`).
+    Rewriting,
+}
+
+/// The rewrite of a run's prompt that it waits for.
+struct Rewrite {
+    machine: String,
+    /// `Rewriting::key`.
+    key: String,
+    /// What rewrites it, as a person reads it.
+    by: String,
+}
+
+impl Rewrite {
+    /// What its run says until the rewrite's own run is somewhere.
+    fn waits(&self) -> String {
+        format!("waiting for {} to rewrite your prompt", self.by)
+    }
+
+    /// What its run says with the rewrite's own run in `stage`; none for a stage that tells nothing of it.
+    fn said(&self, stage: &str) -> Option<String> {
+        let by = &self.by;
+        match stage.rsplit(" / ").next().unwrap_or_default() {
+            "answering" | "thinking" => Some(format!("{by} is rewriting your prompt")),
+            stage if stage.starts_with("loading ") => Some(format!("loading {by} to rewrite your prompt")),
+            _ => None,
+        }
+    }
 }
 
 /// What a run is doing now, never stored: the latest of each live event, the stage moving
@@ -254,8 +290,8 @@ struct Live {
     waiting: Option<String>,
     /// What `waiting` is a wait for, which what acts on it reads: its words are only shown (xs-215).
     waits_for: WaitKind,
-    /// The machine its prompt is rewritten on and that rewrite's key (`Rewriting::key`), while `waiting` is that wait (`REWRITTEN`).
-    rewriting: Option<(String, String)>,
+    /// The rewrite of its prompt, while `waiting` is that wait (`WaitKind::Rewriting`).
+    rewriting: Option<Rewrite>,
     /// The GPUs it waits for, while `waiting` is that wait, as its machine said it (cl-1247).
     gpus: Option<::api::calcifer::GpuWait>,
     /// Its place in its machine's line while it waits there, as the machine says it (1 next).
@@ -548,8 +584,6 @@ const ANOTHER_RUN: &str = "another project's run";
 /// How often a run waiting behind other runs' downloads says its progress moved with theirs: well inside the
 /// minute a follower waits before it says "no progress".
 const LINE_MOVED_MS: i64 = 30_000;
-/// What a run waits for whose prompt isn't rewritten yet; what the rewriter downloads for it follows (`observe_downloads`).
-const REWRITTEN: &str = "waiting for its prompt to be rewritten";
 
 /// What `downloads` have fetched of what they have to, together, in steps of a hundredth: so often it's said anew. None: nobody knows yet.
 fn fetched<'a>(downloads: impl IntoIterator<Item = &'a v1::Operation>) -> Option<(u64, u64)> {
@@ -685,6 +719,30 @@ macro_rules! cancel_unanswered {
     }};
 }
 
+/// Pictures a plan's shot has looked for: they stay until it has them, and go then, whatever became of the search.
+pub(crate) struct Taking(Arc<Calcifer>, std::sync::OnceLock<RunId>);
+
+impl Taking {
+    pub(crate) fn new(calcifer: &Arc<Calcifer>) -> Arc<Self> {
+        Arc::new(Self(calcifer.clone(), Default::default()))
+    }
+
+    pub(crate) fn began(&self, search: &RunId) {
+        lock(&self.0.taken).insert(search.clone());
+        let _ = self.1.set(search.clone());
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        let Some(search) = self.1.get() else { return };
+        lock(&self.0.taken).remove(search);
+        // What lands later goes as it lands (`found_late`).
+        let found = self.0.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
+        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.0.forget_pictures(run));
+    }
+}
+
 impl Calcifer {
     /// Opens Calcifer's home (`~/.cozy/calcifer`) and resumes every run it owes.
     pub(crate) fn open(home: &Path) -> Result<Arc<Self>, Error> {
@@ -704,7 +762,10 @@ impl Calcifer {
             project_owners: Mutex::default(),
             ended_by_lock: Mutex::default(),
             awaited: Mutex::default(),
+            taken: Mutex::default(),
             unnoted: Default::default(),
+            unsaved: Default::default(),
+            unstopped: Default::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),
@@ -1747,8 +1808,11 @@ impl Calcifer {
             for item in spec.set.iter_mut().flat_map(|set| set.items.iter_mut()) {
                 groups.push(&mut item.models);
             }
-            let warnings = crate::hub::models::recommended_groups(&machines.hubs, &submit.hub, &mut groups).await;
+            let warnings = crate::hub::models::recommended(&machines, &submit.hub, &mut groups).await;
             submit.warnings.extend(warnings);
+            if submit.spec.kind == v1::RunKind::Warm {
+                crate::hub::models::keep_cards(&machines, &submit.hub, &submit.spec.models);
+            }
         }
         let recorded = self.submission_store(&submit)?.keyed(key)?.is_some();
         let mut named = None;
@@ -2295,18 +2359,34 @@ impl Calcifer {
     }
 
     /// What the send of `run` as `spec` carries besides it: its Hub access and model-source
-    /// tokens, minted now. Without machines (a bare core) it carries the run's Hub origin only.
-    async fn access(&self, run: &RunRow, spec: &v1::RunSpec) -> Result<access::Access, Stop> {
+    /// tokens, minted now (`asked`: its machine waits for them, `needs_access`). Without machines (a bare core) it carries the run's Hub origin only.
+    async fn access(&self, run: &RunRow, spec: &v1::RunSpec, asked: bool) -> Result<access::Access, Stop> {
         let Some(machines) = self.machines() else {
             return Ok(access::Access::default());
         };
         machines
-            .access(run, spec)
+            .access(run, spec, asked)
             .await
             .map_err(|denied| match denied {
                 access::Denied::Refused(reason) => Stop::Refused(reason),
                 access::Denied::Unreachable(message) | access::Denied::NoConnection(message) => Stop::Waiting(message),
             })
+    }
+
+    /// `run`'s turn to send to `machine`, and what its send to this computer's own carries, got before: a Hub that's slow to answer holds up
+    /// only the run that needs it. A warm set's is merged in its turn.
+    async fn turn<'a>(&self, run: &RunRow, machine: &str, sending: &'a tokio::sync::Mutex<()>, asked: bool) -> Result<(Option<access::Access>, tokio::sync::MutexGuard<'a, ()>), Stop> {
+        if machine != "local" || run.spec.set.is_some() {
+            return Ok((None, sending.lock().await));
+        }
+        loop {
+            let access = self.access(run, &run.spec, asked).await?;
+            let turn = sending.lock().await;
+            // The machine goes on with what's signed last, for all runs: one that came since it was asked for has to be in it.
+            if self.machines().is_none_or(|machines| machines.covers(run, &access)) {
+                return Ok((Some(access), turn));
+            }
+        }
     }
 
     /// Ends a run no machine took, with `reason`.
@@ -2385,12 +2465,11 @@ impl Calcifer {
     }
 
     /// How much of what they wait for has come: the runs in `waiting` say it in their progress, and those whose prompt is rewritten on
-    /// `machine` in their wait, by the very run that rewrites it. Reads no project's store: one that's being locked holds up no machine.
+    /// `machine` in their wait (`rewrites_said`). Reads no project's store: one that's being locked holds up no machine.
     fn observe_fetched(&self, machine: &str, downloads: &[&v1::Operation], waiting: &HashSet<&String>) {
         let of = |id: &str| -> Vec<&v1::Operation> {
             downloads.iter().copied().filter(|op| op.runs.iter().any(|run| store::calcifer_id(run) == id)).collect()
         };
-        let rewrites = self.api().map(|api| api.enhancer.runs()).unwrap_or_default();
         let mut said = vec![];
         {
             let mut live = lock(&self.live);
@@ -2402,27 +2481,39 @@ impl Calcifer {
                     said.push((id, Event::Progress { progress: progress.clone() }));
                 }
             }
-            for (id, live) in live.iter_mut() {
-                let (Some((on, key)), Some(was)) = (&live.rewriting, &live.waiting) else { continue };
-                if on != machine || !was.starts_with(REWRITTEN) {
-                    continue;
-                }
-                let ops = rewrites.get(key).map(|run| of(run.as_str())).unwrap_or_default();
-                let reason = match fetched(ops.iter().copied()) {
-                    Some((done, total)) => {
-                        let names: Vec<&str> = ops.iter().map(|op| op.subject.rsplit('/').next().unwrap_or(&op.subject)).collect();
-                        format!("{REWRITTEN}, downloading {}: {} of {}", names.join(" and "), bytes(done as f64), bytes(total as f64))
-                    }
-                    None => REWRITTEN.to_owned(),
-                };
-                if *was != reason {
-                    live.waiting = Some(reason.clone());
-                    said.push((id.clone(), Event::Waiting { reason, gpus: None }));
-                }
-            }
         }
         for event in said {
             let _ = self.events.send(event);
+        }
+        self.rewrites_said(Some((machine, downloads)));
+    }
+
+    /// Each run whose prompt is being rewritten says where that is, by the very run that rewrites it: what of `downloads`, its machine's, that
+    /// one waits for, else its stage. None: a run entered a stage, and only one that tells something is said.
+    fn rewrites_said(&self, downloads: Option<(&str, &[&v1::Operation])>) {
+        let rewrites = self.api().map(|api| api.enhancer.runs()).unwrap_or_default();
+        let mut live = lock(&self.live);
+        let waiting = live.iter().filter(|(_, live)| live.waits_for == WaitKind::Rewriting);
+        let said: Vec<(RunId, String)> = waiting.filter_map(|(id, waits)| {
+            let rewrite = waits.rewriting.as_ref().filter(|rewrite| downloads.is_none_or(|(machine, _)| machine == rewrite.machine))?;
+            let run = rewrites.get(&rewrite.key);
+            let its = |op: &&v1::Operation| op.runs.iter().any(|by| run.is_some_and(|run| store::calcifer_id(by) == run.as_str()));
+            let ops: Vec<&v1::Operation> = downloads.into_iter().flat_map(|(_, downloads)| downloads).copied().filter(its).collect();
+            let reason = match fetched(ops.iter().copied()) {
+                Some((done, total)) => {
+                    let names: Vec<&str> = ops.iter().map(|op| op.subject.rsplit('/').next().unwrap_or(&op.subject)).collect();
+                    format!("downloading {} to rewrite your prompt: {} of {}", names.join(" and "), bytes(done as f64), bytes(total as f64))
+                }
+                None => {
+                    let progress = run.and_then(|run| live.get(run)).and_then(|run| run.progress.as_ref());
+                    progress.and_then(|progress| rewrite.said(&progress.stage)).or_else(|| downloads.map(|_| rewrite.waits()))?
+                }
+            };
+            (waits.waiting.as_ref() != Some(&reason)).then(|| (id.clone(), reason))
+        }).collect();
+        for (id, reason) in said {
+            if let Some(live) = live.get_mut(&id) { live.waiting = Some(reason.clone()); }
+            let _ = self.events.send((id, Event::Waiting { reason, gpus: None }));
         }
     }
 
@@ -2723,6 +2814,9 @@ impl Calcifer {
             !progress.stage.is_empty() && was.as_deref() != Some(progress.stage.as_str())
         };
         let _ = self.events.send((id.clone(), Event::Progress { progress }));
+        if entered {
+            self.rewrites_said(None);
+        }
         entered
     }
 
@@ -3086,8 +3180,10 @@ impl Calcifer {
             wake.notified().await;
             return Ok(true);
         };
-        lock(&self.live).entry(id.clone()).or_default().rewriting = Some((machine.to_owned(), unwritten.rewriting.key(&run.owner)));
-        self.waiting(id, REWRITTEN.into());
+        let rewrite = Rewrite { machine: machine.to_owned(), key: unwritten.rewriting.key(&run.owner), by: unwritten.rewriting.reads() };
+        let said = rewrite.waits();
+        lock(&self.live).entry(id.clone()).or_default().rewriting = Some(rewrite);
+        self.waits(id, said, WaitKind::Rewriting, None);
         let project = Some(run.owner.clone()).filter(|owner| !owner.is_empty());
         unwritten.hold_pictures(&api, project.as_deref(), self.run_input_root(run)?).await;
         let place = Place {
@@ -3095,6 +3191,7 @@ impl Calcifer {
             on: vec![On::Machine(machine.to_owned())],
             placed: !run.pinned,
             hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            downloads: run.spec.downloads.clone(),
             // `Batch` would leave the prompt as typed while its machine is busy.
             priority: run.spec.priority.max(::api::machine::Priority::Normal),
             ..Place::default()
@@ -3108,6 +3205,13 @@ impl Calcifer {
                     if now.is_none_or(|now| now.state != State::Queued) { return Ok(true) }
                 }
             }
+        };
+        self.not_waiting(id);
+        let ends = |error: &::api::error::Error, message: String| {
+            let reason = Reason { code: error.code.clone(), message, ..Default::default() };
+            let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
+            self.publish(id, events);
+            Ok(true)
         };
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
@@ -3123,6 +3227,8 @@ impl Calcifer {
                 });
                 (payload, "info", said)
             }
+            // More to download than its person agreed to, as its machine says, and how to agree.
+            Ok(EnhanceOutcome::Skipped { unagreed: Some(error), .. }) => return ends(&error, error.message.clone()),
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note, .. }) => {
                 let leaves = match api.machines.gone(machine) {
@@ -3137,11 +3243,7 @@ impl Calcifer {
             }
             Ok(EnhanceOutcome::Unwritten(error)) => {
                 let why = error.remedy.as_deref().unwrap_or_default();
-                let message = format!("{} {why} Run it again, or with --no-enhance to send your prompt as you wrote it.", error.message);
-                let reason = Reason { code: error.code.clone(), message, ..Default::default() };
-                let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
-                self.publish(id, events);
-                return Ok(true);
+                return ends(&error, format!("{} {why} Run it again, or with --no-enhance to send your prompt as you wrote it.", error.message));
             }
             Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
@@ -3211,6 +3313,7 @@ impl Calcifer {
             on: vec![On::Machine(machine.to_owned())],
             placed: !run.pinned,
             hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            downloads: run.spec.downloads.clone(),
             priority: run.spec.priority.max(v1::Priority::Normal),
             ..Default::default()
         };
@@ -3992,14 +4095,14 @@ impl Calcifer {
                         }
                     }
                 };
-                let _turn = sending.lock().await;
+                let (access, _turn) = self.turn(run, machine, sending, false).await?;
                 self.still_there(run.id.as_str())?;
                 // Looked at again as it goes: work that came while it was written goes first (cl-1201).
                 if run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine) {
                     return Ok(());
                 }
                 let token = ensure_placed()?;
-                match self.deliver(run, machine, link, &token, carried).await? {
+                match self.deliver(run, machine, link, &token, carried, access).await? {
                     Some(delivered) => delivered,
                     // Sent with another run of its batch, or canceled: as its row now says.
                     None => return Ok(()),
@@ -4051,27 +4154,27 @@ impl Calcifer {
                                 }
                             }
                         };
-                        let _turn = sending.lock().await;
+                        let (access, _turn) = self.turn(run, machine, sending, false).await?;
                         if settle_if_canceled()? {
                             return Ok(());
                         }
                         let token = ensure_placed()?;
-                        match self.deliver(run, machine, link, &token, carried).await? {
+                        match self.deliver(run, machine, link, &token, carried, access).await? {
                             Some(delivered) => delivered,
                             None => return Ok(()),
                         }
                     }
-                    // A restart before it began kept it without its access, which stays off the
-                    // machine's disk: the same spec sent again brings it, and it prepares on.
+                    // This computer's own was sent none, and lacks a model (`Machines::access`). Another's restart before it began kept it
+                    // without its access, which stays off the machine's disk. The same spec sent again brings it, and it prepares on.
                     Ok((state, events)) if state.state == "needs_access" => {
+                        let (access, _turn) = self.turn(run, machine, sending, true).await?;
                         // Said in the run's own log: Calcifer's diagnostics hold no run ids.
-                        let said = format!("{machine} restarted before this run began, so Cozy sent the run's access again");
+                        let said = format!("{machine} asked for the access this run needs, so Cozy sent it");
                         if let Ok(noted) = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "info", &said)) {
                             self.publish(&run.id, noted);
                         }
-                        let _turn = sending.lock().await;
                         let token = ensure_placed()?;
-                        let Some((state, _)) = self.deliver(run, machine, link, &token, vec![]).await? else { return Ok(()) };
+                        let Some((state, _)) = self.deliver(run, machine, link, &token, vec![], access).await? else { return Ok(()) };
                         (state, Some(events))
                     }
                     attached => {
@@ -4123,6 +4226,7 @@ impl Calcifer {
         link: &Link,
         placed: &crate::placement::Placed,
         mut carried: Vec<v1::CarriedObject>,
+        mut access: Option<access::Access>,
     ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
         if machine == "local" && let store::RunStore::Project(store) = self.run_store(run.id.as_str())? {
@@ -4140,7 +4244,7 @@ impl Calcifer {
                     true => vec![],
                 };
                 self.known_warm(&row, machine, link).await?;
-                Ok::<_, Stop>((self.sent_spec(&row, machine).await?, carried))
+                Ok::<_, Stop>((self.sent_spec(&row, machine, if own { access.take() } else { None }).await?, carried))
             };
             let spec = match spec.await {
                 Ok((spec, more)) => {
@@ -4164,7 +4268,9 @@ impl Calcifer {
             sent.push((own, (row.sent_id(), spec)));
         }
         let at = sent.iter().position(|(own, _)| *own).expect("its own run is sent");
-        let mut runs: Vec<(store::Sent, v1::RunSpec)> = sent.into_iter().map(|(_, request)| request).collect();
+        // A person's word on what may be downloaded is for this computer (cl-1762).
+        let told = |spec: v1::RunSpec| if machine == "local" { spec } else { v1::RunSpec { downloads: Default::default(), ..spec } };
+        let mut runs: Vec<(store::Sent, v1::RunSpec)> = sent.into_iter().map(|(_, (id, spec))| (id, told(spec))).collect();
         // A render that is a request its machine was told it may get (cl-1123): that item stays listed until the machine answers.
         let predicted: Vec<String> = runs.iter().filter_map(|(_, spec)| spec.predicted.clone()).collect();
         let unpin = |machines: Option<Arc<machines::Machines>>| {
@@ -4960,7 +5066,7 @@ impl Calcifer {
     /// `machine`'s carrier: what its guesses read (`carry_ahead`), landed there behind every run's carry, again as that changes, until
     /// nothing is.
     async fn carry_ahead_to(self: Arc<Self>, machine: String, mut wanted: watch::Receiver<Vec<AheadFile>>) {
-        let mut said: Option<String> = None;
+        let mut said = false;
         loop {
             let files = wanted.borrow_and_update().clone();
             if files.is_empty() {
@@ -4974,16 +5080,11 @@ impl Calcifer {
             let carried = self.behind_runs(&machine, || self.carried_ahead(&machine, &files));
             tokio::select! {
                 carried = carried => {
-                    match carried {
-                        Ok(()) => said = None,
-                        Err(why) => {
-                            lock(&self.ahead.failed).insert(machine.clone());
-                            if said.as_ref() != Some(&why) {
-                                tracing::info!(target: prefetch::TARGET, "nothing more goes ahead to {machine} for now: {why}");
-                                said = Some(why);
-                            }
-                        }
+                    if !carried {
+                        lock(&self.ahead.failed).insert(machine.clone());
+                        if !said { tracing::info!(target: prefetch::TARGET, "nothing more goes ahead to {machine} for now: a project's files didn't go"); }
                     }
+                    said = !carried;
                     if wanted.changed().await.is_err() {
                         return;
                     }
@@ -4998,29 +5099,29 @@ impl Calcifer {
 
     /// `files` landed on `machine`, each what it lacks of them, each project's through its own check (`ahead_to`), so its render
     /// finds them held and sends nothing more. Said once for each box whose files landed, with what a carry cut earlier had landed
-    /// of them; an encrypted project's said so. Err: the first project's that didn't go, after every other's went.
-    async fn carried_ahead(&self, machine: &str, files: &[AheadFile]) -> Result<(), String> {
+    /// of them; an encrypted project's said so. Whether every project's went.
+    async fn carried_ahead(&self, machine: &str, files: &[AheadFile]) -> bool {
         let mut projects: Vec<&project::Located> = vec![];
         for file in files {
             if !projects.contains(&&file.project) {
                 projects.push(&file.project);
             }
         }
-        let mut failed = None;
+        let mut all = true;
         for project in projects {
             let of: Vec<&AheadFile> = files.iter().filter(|file| file.project == *project).collect();
             let inputs: Vec<&StagedInput> = of.iter().copied().map(|file| &file.input).collect();
             let began = Instant::now();
-            // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. What failed
-            // is said in Calcifer's log, which names nothing of an encrypted project (`prefetch::say`).
-            let encrypted = of.iter().any(|file| file.encrypted);
+            // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. Why is
+            // said in its own log: it can name a file of it (`prefetch::say`).
             let mut names: Vec<&str> = of.iter().flat_map(|file| file.boxes.iter().map(String::as_str)).collect();
             names.sort_unstable();
             names.dedup();
             let sent = match self.ahead_to(machine, Some(project), &format!("Files for {}", names.join(", ")), &inputs).await {
                 Ok(sent) => sent,
                 Err(why) => {
-                    failed.get_or_insert(if encrypted { "an encrypted project's files didn't go".to_owned() } else { why });
+                    all = false;
+                    prefetch::say(&of[0].folder, || format!("{}'s files didn't go ahead to {machine}: {why}", names.join(", ")));
                     continue;
                 }
             };
@@ -5042,7 +5143,7 @@ impl Calcifer {
                 prefetch::say(folder, || format!("{folder}: {name}'s guess carried {} files ({size}) ahead to {machine} in {} ms{on}{whose}", theirs.len(), began.elapsed().as_millis()));
             }
         }
-        failed.map_or(Ok(()), Err)
+        all
     }
 
     /// What `machine` lacks of the objects a run reads or a guess carries, landed there: the one way objects go to a machine (cl-1123).
@@ -5149,7 +5250,7 @@ impl Calcifer {
     /// The spec as the machine is sent it, under the machine's send lock: a warm set merged into
     /// what the machine reported after the runs sent before it, then the access minted for it. `batch` only goes to an engine that says
     /// it knows it: an older one refuses every run sent with it. There it's `normal`.
-    async fn sent_spec(&self, run: &RunRow, machine: &str) -> Result<v1::RunSpec, Stop> {
+    async fn sent_spec(&self, run: &RunRow, machine: &str, access: Option<access::Access>) -> Result<v1::RunSpec, Stop> {
         let mut spec = run.spec.clone();
         if let Some(machine) = &run.machine
             && let Some(warm) = lock(&self.warm).get_mut(&(run.project_root.as_ref().map(|_|run.owner.clone()),machine.clone()))
@@ -5162,7 +5263,10 @@ impl Calcifer {
                 spec.priority = v1::Priority::Normal;
             }
         }
-        let access = self.access(run, &spec).await?;
+        let access = match access {
+            Some(access) => access,
+            None => self.access(run, &spec, false).await?,
+        };
         self.finish_spec(run, &mut spec, access);
         Ok(spec)
     }
@@ -5221,7 +5325,7 @@ impl Calcifer {
 
     /// Something of `run` has landed. A picture that was found for a shot goes at once if the shot has ended meanwhile: nobody else lets it go.
     pub(crate) fn found_late(&self, run: &RunRow) {
-        let Some(film) = self.searched_film(run) else { return };
+        let Some(film) = self.searched_film(run).filter(|_| !lock(&self.taken).contains(&run.id)) else { return };
         let Ok(unsettled) = self.with_run_store(run.id.as_str(), |store| store.unsettled()) else { return };
         let its = |id: &RunId| {
             let shot = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok().flatten();
@@ -5230,12 +5334,14 @@ impl Calcifer {
         if !unsettled.iter().any(its) { self.forget_pictures(run); }
     }
 
+    /// Held while staged inputs go: no run is staging one of them.
+    pub(crate) fn staging(&self) -> std::sync::MutexGuard<'_, ()> { lock(&self.staging) }
+
     /// Deletes the staged inputs of a settled run that no unsettled run names.
     fn release_inputs(&self, run: &RunRow) {
         let goes = self.prompt(run).ok().and_then(|prompt| prompt.goes);
         if let Some(goes) = &goes { self.forget_found(&run.id, goes); }
-        // Project inputs are part of its retained execution/source closure.
-        // Their lifetime follows the project, including completed run history.
+        // A project keeps what its runs read, until that's deleted for good (`project/copies.rs`).
         // What a shot's segments went on from and were shown isn't: nobody asked for it.
         let kept: &[v1::InputFile] = match (self.run_store(run.id.as_str()), &goes) {
             (Ok(store::RunStore::Project(_)), None) => return,
@@ -5822,7 +5928,7 @@ mod tests {
             out_dir: dir.path().to_owned(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
             batch: String::new(), job: None, task: store::Task::None,
         }).unwrap();
-        let sent = async || calcifer.sent_spec(&run, "pod").await.unwrap_or_else(|_| panic!("it isn't sent")).priority;
+        let sent = async || calcifer.sent_spec(&run, "pod", None).await.unwrap_or_else(|_| panic!("it isn't sent")).priority;
         assert_eq!(sent().await, v1::Priority::Normal, "nothing was heard of its engine");
         for (says, priority) in [(vec![], v1::Priority::Normal), (vec![v1::node_cap::PRIORITIES_V1.into()], v1::Priority::Batch)] {
             let mut frame = v1::StatusFrame::default();

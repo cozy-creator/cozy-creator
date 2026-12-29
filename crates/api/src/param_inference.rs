@@ -45,6 +45,12 @@ pub struct InferableParamSpec {
     /// Whether `max` is a strict upper bound (`<` rather than `<=`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_exclusive: bool,
+    /// Optional base upper bound prior to conditional tightening (`extra.max_when`).
+    /// When a conditional cap tightens `max` below `clamp_from_max`, values in
+    /// `(max, clamp_from_max]` clamp down to `max` instead of falling back to the default,
+    /// while values above `clamp_from_max` are still rejected as hallucinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp_from_max: Option<f64>,
     /// Optional minimum width/height ratio for `"aspect_ratio"` fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_ratio: Option<f64>,
@@ -119,11 +125,48 @@ impl InferableParamSpec {
             min_exclusive,
             max,
             max_exclusive,
+            clamp_from_max: None,
             min_ratio,
             max_ratio,
             allowed_ratios,
             default,
         })
+    }
+
+    /// Build an [`InferableParamSpec`] from a declared `cozy.package/1` [`Field`], applying any
+    /// active conditional upper bounds (`extra.max_when`) evaluated against `raw_inputs` (falling
+    /// back to sibling field defaults).
+    pub fn from_interface_field_for_inputs(
+        callable: &Callable,
+        name: &str,
+        field: &Field,
+        raw_inputs: &Map<String, Value>,
+    ) -> Option<Self> {
+        let mut spec = Self::from_interface_field(name, field)?;
+        let base_max = spec.max;
+        let base_max_exclusive = spec.max_exclusive;
+        for rule in field.max_when() {
+            if !rule.max.is_finite() {
+                continue;
+            }
+            let peer_val = peer_field_value(callable, raw_inputs, &rule.when.field);
+            if rule.when.holds(peer_val) {
+                let tightens = spec
+                    .max
+                    .is_none_or(|hi| rule.max < hi || (rule.max == hi && spec.max_exclusive));
+                if tightens {
+                    spec.max = Some(rule.max);
+                    spec.max_exclusive = false;
+                }
+            }
+        }
+        if let (Some(base), Some(tight)) = (base_max, spec.max)
+            && tight < base
+            && !base_max_exclusive
+        {
+            spec.clamp_from_max = Some(base);
+        }
+        Some(spec)
     }
 
     /// Format a compact single-line structural specification for the Qwen-4 system addendum.
@@ -208,13 +251,34 @@ pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a S
     })
 }
 
+fn peer_field_value<'a>(
+    callable: &'a Callable,
+    raw_inputs: &'a Map<String, Value>,
+    field_name: &str,
+) -> &'a Value {
+    let peer = callable.field(field_name);
+    raw_inputs
+        .get(field_name)
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            peer.and_then(|p| {
+                p.aliases()
+                    .find_map(|alias| raw_inputs.get(alias).filter(|v| !v.is_null()))
+            })
+        })
+        .or_else(|| peer.and_then(|p| p.default.as_ref()))
+        .unwrap_or(&Value::Null)
+}
+
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
-/// `explicit_fields`.
+/// `explicit_fields` and whose applicability guards hold.
 ///
 /// - A field is included only if neither its canonical name nor any declared alias is in
 ///   `explicit_fields`.
-/// - `aspect_ratio` is never offered when an explicit `edit_frame` is present (so inferred aspect
-///   ratios cannot override explicit `edit_frame` crop/outpaint geometry).
+/// - A field with a declared `When` predicate (`extra.when`) is included only when that predicate
+///   holds against `raw_inputs` (falling back to the referenced peer field's declared default).
+/// - `aspect_ratio` is never offered when an explicit `edit_frame` or `first_frame` is present
+///   (so inferred aspect ratios cannot override explicit frame/crop/outpaint geometry).
 /// - A member of a struct never is: a saved box leaves out what its person unticked, such as
 ///   `edit_frame.preserve_interior`.
 pub fn collect_inferable_params(
@@ -224,15 +288,39 @@ pub fn collect_inferable_params(
 ) -> Vec<InferableParamSpec> {
     let has_edit_frame = explicit_fields.contains("edit_frame")
         || raw_inputs.get("edit_frame").is_some_and(|v| !v.is_null());
+    let has_first_frame = explicit_fields.contains("first_frame")
+        || raw_inputs.get("first_frame").is_some_and(|v| !v.is_null());
     let mut out = Vec::new();
     for field in &callable.request.fields {
         if !field.is_inferable()
-            || (field.name == "aspect_ratio" && has_edit_frame)
+            || (field.name == "aspect_ratio" && (has_edit_frame || has_first_frame))
             || is_param_locked(callable, &field.name, explicit_fields)
         {
             continue;
         }
-        out.extend(InferableParamSpec::from_interface_field(&field.name, field));
+        if let Some(when) = field.when() {
+            let peer = callable.field(&when.field);
+            let peer_val = raw_inputs
+                .get(&when.field)
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    peer.and_then(|p| {
+                        p.aliases()
+                            .find_map(|alias| raw_inputs.get(alias).filter(|v| !v.is_null()))
+                    })
+                })
+                .or_else(|| peer.and_then(|p| p.default.as_ref()))
+                .unwrap_or(&Value::Null);
+            if !when.holds(peer_val) {
+                continue;
+            }
+        }
+        out.extend(InferableParamSpec::from_interface_field_for_inputs(
+            callable,
+            &field.name,
+            field,
+            raw_inputs,
+        ));
     }
     out
 }
@@ -344,11 +432,20 @@ pub fn sanitize_param_value_with_policy(
                     let below = spec
                         .min
                         .is_some_and(|lo| if spec.min_exclusive { n <= lo } else { n < lo });
-                    let above = spec
-                        .max
-                        .is_some_and(|hi| if spec.max_exclusive { n >= hi } else { n > hi });
-                    if below || above {
+                    if below {
                         return None;
+                    }
+                    if let Some(hi) = spec.max {
+                        let above = if spec.max_exclusive { n >= hi } else { n > hi };
+                        if above {
+                            if !spec.max_exclusive
+                                && spec.clamp_from_max.is_some_and(|base| n <= base)
+                            {
+                                n = hi;
+                            } else {
+                                return None;
+                            }
+                        }
                     }
                 }
                 BoundsPolicy::Clamp => {
@@ -380,11 +477,20 @@ pub fn sanitize_param_value_with_policy(
                     let below = spec
                         .min
                         .is_some_and(|lo| if spec.min_exclusive { n <= lo } else { n < lo });
-                    let above = spec
-                        .max
-                        .is_some_and(|hi| if spec.max_exclusive { n >= hi } else { n > hi });
-                    if below || above {
+                    if below {
                         return None;
+                    }
+                    if let Some(hi) = spec.max {
+                        let above = if spec.max_exclusive { n >= hi } else { n > hi };
+                        if above {
+                            if !spec.max_exclusive
+                                && spec.clamp_from_max.is_some_and(|base| n <= base)
+                            {
+                                n = hi;
+                            } else {
+                                return None;
+                            }
+                        }
                     }
                 }
                 BoundsPolicy::Clamp => {
@@ -510,6 +616,7 @@ pub fn sanitize_tool_param_value(
         min_exclusive: false,
         max: full_field.and_then(|f| f.max),
         max_exclusive: false,
+        clamp_from_max: None,
         min_ratio: None,
         max_ratio: None,
         allowed_ratios: Vec::new(),
@@ -534,6 +641,7 @@ mod tests {
             min_exclusive: false,
             max: Some(15.0),
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -568,6 +676,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -591,6 +700,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -622,6 +732,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: Some(0.0625),
             max_ratio: Some(16.0),
             allowed_ratios: vec![],
@@ -650,6 +761,7 @@ mod tests {
             min_exclusive: false,
             max: None,
             max_exclusive: false,
+            clamp_from_max: None,
             min_ratio: None,
             max_ratio: None,
             allowed_ratios: vec![],
@@ -696,10 +808,47 @@ mod tests {
         // An `edit_frame` says the shape itself.
         assert!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})).is_empty());
 
-        let generate = marked("minimax-h3", "generate", &["duration_s", "generate_audio"]);
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset"})), ["duration_s", "generate_audio"]);
+        // Built-in MiniMax-H3 `generate` marks hidden inferable params, gating `carried_frames` on `pickup`.
+        let generate = marked("minimax-h3", "generate", &["aspect_ratio"]);
+        assert_eq!(
+            offered(&generate, json!({"prompt": "a sunset"})),
+            ["duration_s", "aspect_ratio", "hear_source_audio", "generate_audio"]
+        );
+        // `first_frame` locks out inferred `aspect_ratio`.
+        assert_eq!(
+            offered(&generate, json!({"prompt": "a sunset", "first_frame": "sha256:aa"})),
+            ["duration_s", "hear_source_audio", "generate_audio"]
+        );
         // `duration` is another name of `duration_s`.
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})), ["generate_audio"]);
+        assert_eq!(
+            offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})),
+            ["aspect_ratio", "hear_source_audio", "generate_audio"]
+        );
+        // `carried_frames` is offered only when `pickup` is present (`When("pickup")`).
+        assert_eq!(
+            offered(
+                &generate,
+                json!({"prompt": "continue", "pickup": {"take": "sha256:aa", "out_frame": 22}})
+            ),
+            ["duration_s", "aspect_ratio", "hear_source_audio", "generate_audio", "carried_frames"]
+        );
+
+        // Built-in MiniMax-H3 `edit` offers its kind and the audio flags, never its length: that's its clip's.
+        let edit = crate::builtins::find("minimax-h3")
+            .unwrap()
+            .interface()
+            .callables
+            .into_iter()
+            .find(|c| c.name == "edit")
+            .unwrap();
+        assert_eq!(
+            offered(&edit, json!({"plate": "sha256:bb", "prompt": "swap the person"})),
+            ["edit", "hear_source_audio", "generate_audio"]
+        );
+        assert_eq!(
+            offered(&edit, json!({"plate": "sha256:bb", "prompt": "swap the person", "edit": "character_swap"})),
+            ["hear_source_audio", "generate_audio"]
+        );
 
         // A rewrite is sent while all it chose may still be chosen.
         let fits = |callable: &Callable, names: &[&str], set: Value| {
@@ -710,7 +859,8 @@ mod tests {
         assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
     }
 
-    /// What the page shows is what's sent: it draws an unset field's default, and a shape's ratio beside "Auto" (xs-291).
+    /// What the page shows is what's sent: it draws a visible unset field's default, and a shape's ratio beside "Auto" (xs-291).
+    /// Hidden fields (`field.is_hidden()`) are not drawn in the Focus UI and may safely be inferred when unset (`cl-1844`).
     #[test]
     fn no_built_in_field_that_the_page_shows_a_value_for_is_inferred() {
         for package in crate::builtins::all() {
@@ -722,11 +872,74 @@ mod tests {
                 for raw in [json!({}), unset] {
                     for name in offered(callable, raw) {
                         let field = callable.field(&name).unwrap_or_else(|| panic!("{}/{}: {name} is no field of its own", package.package, callable.name));
-                        let shown = field.default.is_some() || matches!(field.ty.plain(), Type::Shape);
+                        let shown = !field.is_hidden() && (field.default.is_some() || matches!(field.ty.plain(), Type::Shape));
                         assert!(!shown, "{}/{}: the page shows a value for {name} while it's unset", package.package, callable.name);
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn ltx_2_5_duration_s_is_hidden_and_inferable_unless_explicit() {
+        let iface = crate::builtins::find("ltx-2.5").unwrap().interface();
+        let generate = iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let dur = generate.field("duration_s").expect("ltx-2.5/generate duration_s");
+        assert!(dur.is_hidden());
+        assert!(dur.is_inferable());
+        assert_eq!(offered(generate, json!({"prompt": "rain on a tin roof"})), ["duration_s"]);
+        assert!(offered(generate, json!({"prompt": "rain on a tin roof", "duration_s": 8.0})).is_empty());
+        assert!(offered(generate, json!({"prompt": "rain on a tin roof", "duration": 8.0})).is_empty());
+    }
+
+    #[test]
+    fn ltx_2_5_1080p_caps_and_clamps_inferred_duration_s() {
+        let iface = crate::builtins::find("ltx-2.5").unwrap().interface();
+        let generate = iface.callables.iter().find(|c| c.name == "generate").unwrap();
+
+        // At default/720p resolution, duration_s stays uncapped at 1..=20.
+        for raw in [
+            json!({"prompt": "a 16-second tracking shot"}),
+            json!({"prompt": "a 16-second tracking shot", "resolution": "720p"}),
+            json!({"prompt": "a 16-second tracking shot", "resolution": "540p"}),
+        ] {
+            let map = raw.as_object().unwrap();
+            let specs = collect_inferable_params(generate, map, &collect_explicit_fields(map));
+            assert_eq!(specs.len(), 1);
+            let spec = &specs[0];
+            assert_eq!(spec.name, "duration_s");
+            assert_eq!(spec.max, Some(20.0));
+            assert_eq!(spec.clamp_from_max, None);
+            assert!(spec.format_prompt_line().contains("range 1..=20"));
+            assert_eq!(sanitize_param_value(&json!(16.0), spec), Some(json!(16.0)));
+            assert_eq!(sanitize_param_value(&json!(21.0), spec), None);
+        }
+
+        // At 1080p, `InferableParamSpec` advertises `range 1..=12` to Qwen-4 AND clamps
+        // inferred values in `(12, 20]` cleanly to `12.0` (preventing `InvalidInput` crashes
+        // while `duration_s` is hidden), while still rejecting hallucinations `> 20` or `< 1`.
+        let raw_1080p = json!({"prompt": "a 16-second tracking shot", "resolution": "1080p"});
+        let map_1080p = raw_1080p.as_object().unwrap();
+        let specs_1080p =
+            collect_inferable_params(generate, map_1080p, &collect_explicit_fields(map_1080p));
+        assert_eq!(specs_1080p.len(), 1);
+        let spec_1080p = &specs_1080p[0];
+        assert_eq!(spec_1080p.name, "duration_s");
+        assert_eq!(spec_1080p.max, Some(12.0));
+        assert_eq!(spec_1080p.clamp_from_max, Some(20.0));
+        assert!(spec_1080p.format_prompt_line().contains("range 1..=12"));
+        assert_eq!(sanitize_param_value(&json!(10.0), spec_1080p), Some(json!(10.0)));
+        assert_eq!(sanitize_param_value(&json!(12.0), spec_1080p), Some(json!(12.0)));
+        assert_eq!(sanitize_param_value(&json!(16.0), spec_1080p), Some(json!(12.0)));
+        assert_eq!(sanitize_param_value(&json!(20.0), spec_1080p), Some(json!(12.0)));
+        assert_eq!(sanitize_param_value(&json!(20.1), spec_1080p), None);
+        assert_eq!(sanitize_param_value(&json!(0.5), spec_1080p), None);
+
+        // Explicit user `duration_s=16` at 1080p is NOT inferred, preserving package validation error.
+        assert!(offered(
+            generate,
+            json!({"prompt": "a 16-second tracking shot", "resolution": "1080p", "duration_s": 16.0})
+        )
+        .is_empty());
     }
 }

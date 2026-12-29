@@ -684,7 +684,8 @@ pub fn segment_call(
         }
     }
 
-    let back: Vec<String> = used.iter().filter(|r| r.returns && r.kind != K::Background).map(|r| format!("<{}>", r.name)).collect();
+    // In a take of its own nobody comes back: there they only look as they did.
+    let back: Vec<String> = used.iter().filter(|r| options.continues && r.returns && r.kind != K::Background).map(|r| format!("<{}>", r.name)).collect();
     let goes_on = match back.split_last() {
         None => String::new(),
         Some((one, [])) => format!(" The take goes on, and {one} comes back into the picture."),

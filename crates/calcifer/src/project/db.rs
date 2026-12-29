@@ -40,6 +40,17 @@ const OLD: i64 = 7;
 pub(super) const KEY_REVIEW: &str = "key_review";
 /// The keys its runs were named by, `KEY-N` (cl-987), in the order it took them: the last is its key now. It travels with the folder.
 const KEYS: &str = "CREATE TABLE IF NOT EXISTS project_keys (key TEXT PRIMARY KEY, ord INTEGER NOT NULL) STRICT;";
+/// Node-scoped MiniMax-H3 Director Chat turns keyed by immutable `Boxed.id` (`cl-1846`).
+pub(super) const DIRECTOR_TURNS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS director_turns (
+        box_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        ord INTEGER NOT NULL,
+        after_id TEXT,
+        record TEXT NOT NULL,
+        PRIMARY KEY (box_id, turn_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS director_turns_box_ord ON director_turns(box_id, ord);";
 const SCHEMA: &str = "
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
     CREATE TABLE head (key TEXT PRIMARY KEY, ord INTEGER NOT NULL, value TEXT NOT NULL) STRICT;
@@ -139,6 +150,17 @@ pub(crate) struct OpRow {
     pub scope: String,
 }
 
+/// One node-scoped Director Chat turn stored in `director_turns` and mirrored in `ROOT["director_chat"]` (`cl-1846`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DirectorTurnRow {
+    pub box_id: String,
+    pub turn_id: String,
+    pub ord: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<String>,
+    pub record: String,
+}
+
 /// What a transaction writes beside the rows it changed.
 #[derive(Default)]
 pub(crate) struct Extra {
@@ -148,6 +170,10 @@ pub(crate) struct Extra {
     /// History rows written whole, or by id gone.
     pub ops: Vec<OpRow>,
     pub ops_gone: Vec<(String, u64)>,
+    /// Node-scoped director chat turn rows upserted, cleared per `box_id`, or deleted by `(box_id, turn_id)`.
+    pub director_turns: Vec<DirectorTurnRow>,
+    pub director_turns_gone: Vec<String>,
+    pub director_turn_ids_gone: Vec<(String, String)>,
     /// A request's key, with the digest of its ask: done, its answer kept after.
     pub key: Option<(String, String)>,
     /// A request's answer, said in its act, under its key (cl-885).
@@ -354,7 +380,11 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
             held.unread.push(Unread::of(id_of(&record), number, discarded, record));
             continue;
         };
-        if discarded { held.discarded.push(version) } else { held.versions.push(version) }
+        match discarded {
+            true => held.discarded.push(version),
+            false if version.of_shot.is_some() => held.films.push(version),
+            false => held.versions.push(version),
+        }
     }
     let mut rows = conn.prepare("SELECT sha256, record FROM lock_files").map_err(e)?;
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(e)? {
@@ -461,6 +491,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
     conn.execute_batch(super::journal::ROUTES).map_err(e)?;
     conn.execute_batch(super::journal::RESPONSES).map_err(e)?;
     conn.execute_batch(super::journal::ELSEWHERE).map_err(e)?;
+    conn.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     // What's deleted is overwritten, not left in a free page.
@@ -579,7 +610,7 @@ pub(crate) fn data_version(conn: &Connection) -> i64 {
 /// `rows` of the project at `at`, each take with a time: a rendered one gets it as the document first has it, which these missed. Their files say when.
 fn made_at(at: &Path, mut rows: BTreeMap<String, Asset>) -> BTreeMap<String, Asset> {
     let files: Vec<_> = at.with_file_name(super::folder::FILES).read_dir().into_iter().flatten().flatten().collect();
-    for take in rows.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded)).filter(|take| take.created_at_ms.is_none()) {
+    for take in rows.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films)).filter(|take| take.created_at_ms.is_none()) {
         let Some(hex) = take.main().map(|sha256| super::folder::hex_of(sha256).to_owned()) else { continue };
         let file = files.iter().find(|file| file.file_name().to_string_lossy().starts_with(&hex));
         let landed = file.and_then(|file| file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
@@ -1210,6 +1241,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
     tx.execute_batch(TAIL).map_err(|error| sql(at, error))?;
     tx.execute_batch(super::journal::SCHEMA).map_err(|error| sql(at, error))?;
     tx.execute_batch(KEYS).map_err(|error| sql(at, error))?;
+    tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(|error| sql(at, error))?;
     if let Some((key,digest))=key { tx.execute("INSERT INTO request_keys(key,digest,at_ms) VALUES(?1,?2,?3)",params![key,digest,super::now_ms()]).map_err(|error|sql(at,error))?; }
     tx.execute("INSERT INTO meta VALUES ('seq', '0')", []).map_err(|error| sql(at, error))?;
     let mut doc = crdt::Document::new(at);
@@ -1225,7 +1257,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
 
 /// The asset row of the lock, without its versions, which have rows of their own.
 fn bare(held: &Asset) -> Asset {
-    Asset { versions: vec![], discarded: vec![], ..held.clone() }
+    Asset { versions: vec![], discarded: vec![], films: vec![], ..held.clone() }
 }
 
 fn asset_record(held: &Asset) -> String {
@@ -1257,8 +1289,11 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         || !Arc::ptr_eq(&before.canvas, &after.canvas)
         || !extra.ops.is_empty()
         || !extra.ops_gone.is_empty()
+        || !extra.director_turns.is_empty()
+        || !extra.director_turns_gone.is_empty()
+        || !extra.director_turn_ids_gone.is_empty()
         || (!Arc::ptr_eq(&before.lock, &after.lock) && crdt::canonical_assets_changed(&before.lock, &after.lock));
-    // Read from the file just now, and long: written whole before the first edit on it.
+    // Read from the file just now, and long: written whole before the first edit on it. An edit that decodes it itself, below, leaves that to the next.
     if documented
         && let Some(doc) = before.crdt.as_deref().filter(|doc| doc.added > FOLD)
         && let Err(why) = fold(conn, at, doc)
@@ -1322,6 +1357,16 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     ops.extend(written);
     doc.packages = extra.packages.clone();
     doc.update_stored(before, after, &ops)?;
+    if !extra.director_turns.is_empty()
+        || !extra.director_turns_gone.is_empty()
+        || !extra.director_turn_ids_gone.is_empty()
+    {
+        doc.update_director_turns(
+            &extra.director_turns,
+            &extra.director_turns_gone,
+            &extra.director_turn_ids_gone,
+        )?;
+    }
     if !extra.beside.is_empty() {
         doc.keep_beside(&extra.beside)?;
     }
@@ -1392,6 +1437,18 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
             Some(text) => drop(tx.execute("INSERT OR REPLACE INTO asked (digest, text) VALUES (?1, ?2)", params![digest, text])?),
             None => drop(tx.execute("DELETE FROM asked WHERE digest = ?1 AND instr(?2, digest) = 0", params![digest, unread])?),
         }
+    }
+    for box_id in &extra.director_turns_gone {
+        tx.execute("DELETE FROM director_turns WHERE box_id = ?1", [box_id])?;
+    }
+    for (box_id, turn_id) in &extra.director_turn_ids_gone {
+        tx.execute("DELETE FROM director_turns WHERE box_id = ?1 AND turn_id = ?2", params![box_id, turn_id])?;
+    }
+    for turn in &extra.director_turns {
+        tx.execute(
+            "INSERT OR REPLACE INTO director_turns (box_id, turn_id, ord, after_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![turn.box_id, turn.turn_id, turn.ord, turn.after_id, turn.record],
+        )?;
     }
     for (key, value) in &extra.meta {
         match value {
@@ -1543,7 +1600,7 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         fn numbered(held: Option<&Asset>) -> BTreeMap<u32, (bool, Row<'_>)> {
             let mut rows = BTreeMap::new();
             let Some(held) = held else { return rows };
-            rows.extend(held.versions.iter().map(|v| (v.number, (false, Row::Read(v)))));
+            rows.extend(held.versions.iter().chain(&held.films).map(|v| (v.number, (false, Row::Read(v)))));
             rows.extend(held.discarded.iter().map(|v| (v.number, (true, Row::Read(v)))));
             // One without a row counts as gone, so no other ever takes its place.
             for v in &held.unread {
@@ -1605,6 +1662,28 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         }
     }
     Ok(())
+}
+
+/// Read all persisted Director Chat turns for `box_id`, ordered oldest-first by `ord`.
+pub(super) fn read_director_turns(conn: &Connection, at: &Path, box_id: &str) -> Result<Vec<DirectorTurnRow>, Error> {
+    if !has_table(conn, "director_turns").map_err(|e| sql(at, e))? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT box_id, turn_id, ord, after_id, record FROM director_turns WHERE box_id = ?1 ORDER BY ord ASC, turn_id ASC")
+        .map_err(|e| sql(at, e))?;
+    let rows = stmt
+        .query_map([box_id], |row| {
+            Ok(DirectorTurnRow {
+                box_id: row.get(0)?,
+                turn_id: row.get(1)?,
+                ord: row.get(2)?,
+                after_id: row.get(3)?,
+                record: row.get(4)?,
+            })
+        })
+        .map_err(|e| sql(at, e))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| sql(at, e))
 }
 
 /// The text a render was asked with, by its digest.
@@ -1982,6 +2061,14 @@ pub(super) fn apply_synced_merge(
         Arc::make_mut(&mut projected.written).in_stored_order();
         let digest = all_rows(&tx, path, &projected)?;
         rows_written(&tx, path, &projected.written, digest)?;
+        tx.execute("DELETE FROM director_turns", []).map_err(e)?;
+        for turn in doc.director_turns()? {
+            tx.execute(
+                "INSERT OR REPLACE INTO director_turns (box_id, turn_id, ord, after_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![turn.box_id, turn.turn_id, turn.ord, turn.after_id, turn.record],
+            )
+            .map_err(e)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?1)",
             [next_seq.to_string()],
@@ -2118,6 +2205,7 @@ pub(super) fn create_from_synced(
     tx.execute_batch(TAIL).map_err(e)?;
     tx.execute_batch(super::journal::SCHEMA).map_err(e)?;
     tx.execute_batch(KEYS).map_err(e)?;
+    tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     tx.execute("INSERT INTO meta VALUES ('seq', '1')", [])
         .map_err(e)?;
     save_document(&tx, path, &mut doc, None)?;
@@ -2131,6 +2219,13 @@ pub(super) fn create_from_synced(
     let mut cleaned_lock = lock.clone();
     cleaned_lock.mark_rows();
     lock_written(&tx, &Lock::default(), &cleaned_lock).map_err(e)?;
+    for turn in doc.director_turns()? {
+        tx.execute(
+            "INSERT OR REPLACE INTO director_turns (box_id, turn_id, ord, after_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![turn.box_id, turn.turn_id, turn.ord, turn.after_id, turn.record],
+        )
+        .map_err(e)?;
+    }
     if let Some(code) = project_code
         && !code.is_empty()
     {
