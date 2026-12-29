@@ -26,10 +26,12 @@ export function isNewVideo(view: NodeRecord): boolean {
 
 export const hasTimeline = (view: NodeRecord | undefined): boolean => view?.asset?.kind === "video" && !view.asset.timeline && valueIn(view, FIELD) != null
 
-/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out; false: its person went back to
- * the words. An empty box whose chat with Qwen4 has begun opens on it by itself, or nobody would see what Qwen4 asks. */
-export const onTimeline = (view: NodeRecord | undefined): boolean =>
-  hasTimeline(view) || Boolean(view && makesShots(view.asset) && (view.ui.newTimeline ?? (view.asset?.director && isNewVideo(view))))
+/** An empty box somebody has written to Qwen4 in: as it's opened it shows that chat, or nobody would see what Qwen4 asks. */
+export const opensOnChat = (view: NodeRecord): boolean => Boolean(view.asset?.director) && !hasTimeline(view) && isNewVideo(view)
+
+/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out, or it opened on its chat. false:
+ * its person goes back to the words. */
+export const onTimeline = (view: NodeRecord | undefined): boolean => hasTimeline(view) || Boolean(view?.ui.newTimeline && makesShots(view.asset))
 
 /** Whether Focus shows `view`'s timeline or its chat, and not a failed take or an orbit of it. */
 export function isVideoTimelineNode(view: NodeRecord | undefined): boolean {

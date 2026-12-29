@@ -142,7 +142,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
     if (view.ui.newTimeline === undefined && isNewVideo(view)) return store.patchUi(name, { newTimeline: true })
     const words = !view.asset?.sha256 && !view.asset?.prefixes?.some((take) => !take.failure)
     if (words) store.ensureDraftForLive(name)
-    store.patchUi(name, { focusTab: undefined, newTimeline: view.ui.newTimeline === false ? false : undefined, hereWords: words || undefined })
+    store.patchUi(name, { focusTab: undefined, newTimeline: undefined, hereWords: words || undefined })
   }, [name, timeline, planned, view, store])
   const [spoke, setSpoke] = useState<{ name: string; run: number } | null>(null)
   useEffect(() => {

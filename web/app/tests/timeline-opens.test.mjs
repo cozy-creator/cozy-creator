@@ -44,7 +44,7 @@ registerHooks({
   },
 })
 
-const { isNewVideo, makesShots, onTimeline, timelineFromWords } = await import("../src/canvas/timeline/opens.ts")
+const { isNewVideo, makesShots, onTimeline, opensOnChat, timelineFromWords } = await import("../src/canvas/timeline/opens.ts")
 const { validPlanV2 } = await import("../src/canvas/timeline/videoPlan.ts")
 const { tooLong } = await import("../src/canvas/timeline/timelineGraph.ts")
 
@@ -63,10 +63,10 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     assert.ok(onTimeline(box({}, {}, { newTimeline: true })))
   })
 
-  it("an empty one whose chat with Qwen4 has begun, unless its person went back to the words", () => {
-    assert.ok(onTimeline(box({}, { director: "begun" })) && onTimeline(box({}, { director: "asks" })))
-    assert.ok(!onTimeline(box({}, { director: "begun" }, { newTimeline: false })))
-    assert.ok(!onTimeline(box({ prompt: "Fog" }, { director: "begun" })), "its words would be hidden")
+  it("an empty one whose chat with Qwen4 has begun, on that chat, and only as it's opened", () => {
+    assert.ok(opensOnChat(box({}, { director: "begun" })) && opensOnChat(box({}, { director: "asks" })))
+    for (const other of [box(), box({ prompt: "Fog" }, { director: "begun" }), box({ video_timeline: plan }, { director: "begun" }), box({}, { director: "begun", tool: "_/ltx-2.5/generate" })]) assert.ok(!opensOnChat(other))
+    assert.ok(!onTimeline(box({}, { director: "begun" })), "open on its words, it stays there: cleared to be written anew, or as somebody writes in its chat elsewhere")
   })
 
   it("a new one that gets another model isn't on it any more", () => {

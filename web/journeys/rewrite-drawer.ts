@@ -376,6 +376,20 @@ test("a new H3 box opens on its words, and on a timeline only if somebody asks f
     await expect(film.locator("#tab-chat")).toHaveAttribute("aria-selected", "true")
     await expect(log).toContainText(plan)
     await shots.snap(page, "chat-again")
+
+    // Back at its prompt it stays there, also once the words are cleared to be written anew.
+    await film.getByRole("button", { name: "Back to the prompt" }).click()
+    await words.click()
+    await page.keyboard.type("Fog over a quay.")
+    await expect(words).toHaveText("Fog over a quay.")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toContain("Fog over a quay.")
+    await page.goto(`${scratch.url}/nodes/film`)
+    await words.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.keyboard.press("Delete")
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).not.toContain("Fog over a quay.")
+    await expect(words).toBeFocused()
+    await expect(film.locator(".video-workspace")).toHaveCount(0)
     health.assertClean("at the end")
   } finally {
     await page.close()

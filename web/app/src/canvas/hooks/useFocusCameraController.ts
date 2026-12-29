@@ -1,5 +1,5 @@
 // Thin React camera & Focus lifecycle controller over `focusCameraFsm` (#4650 §3.1).
-import { hasTimeline, onTimeline } from "../timeline/opens"
+import { hasTimeline, opensOnChat } from "../timeline/opens"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import type { NavigateFunction } from "react-router-dom"
 import { saveViewport } from "../../app/view"
@@ -220,7 +220,8 @@ export function useFocusCameraController({
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
           const chat = Boolean(store.chatOf(cmd.name))
-          const isTimeline = onTimeline(view)
+          const onChat = opensOnChat(view)
+          const isTimeline = onChat || hasTimeline(view)
           const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline
           if (words) {
             store.focusing = cmd.name
@@ -231,7 +232,8 @@ export function useFocusCameraController({
           store.patchUi(cmd.name, {
             here: true,
             hereWords: words || undefined,
-            focusTab: isTimeline ? (hasTimeline(view) ? "video" : "chat") : undefined,
+            newTimeline: onChat || undefined,
+            focusTab: onChat ? "chat" : isTimeline ? "video" : undefined,
           })
           if (!words && !hasRendered && !chat && !isTimeline && activeTakes.length > 0) {
             store.watchTake(cmd.name, activeTakes[activeTakes.length - 1].id, false, true)
