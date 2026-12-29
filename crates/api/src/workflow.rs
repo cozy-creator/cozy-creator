@@ -183,10 +183,11 @@ impl Workflows {
         let public = interface.public();
         let named = || public.iter().filter_map(|name| interface.callables.iter().find(|callable| callable.name == **name));
         let mut ordinary: BTreeMap<String, String> = BTreeMap::new();
-        // The one declared so, else the first tool that generates it, else the first function that does, else the first that makes it.
-        let generates = |callable: &&Callable| callable.role.unwrap_or_default() == ToolRole::Generate && !callable.workflows.iter().any(|flow| flow.on_take);
-        let tools = || named().filter(generates).filter(|callable| callable.tool.is_some());
-        for callable in named().filter(|one| one.ordinary).chain(tools()).chain(named().filter(generates)).chain(named()) {
+        // The one declared so, else a tool that generates it, else one that isn't for something finished (a language model's), else any function.
+        let anew = || named().filter(|callable| !callable.workflows.iter().any(|flow| flow.on_take));
+        let generates = |callable: &&Callable| callable.role.unwrap_or_default() == ToolRole::Generate;
+        let tools = || anew().filter(|callable| callable.tool.is_some());
+        for callable in named().filter(|one| one.ordinary).chain(tools().filter(generates)).chain(tools()).chain(anew().filter(generates)).chain(named()) {
             if let Some(kind) = makes(callable) {
                 ordinary.entry(kind.to_owned()).or_insert_with(|| callable.name.clone());
             }
@@ -454,7 +455,7 @@ mod tests {
         for package in builtins::BUILTINS {
             assert_eq!(fault(&package.interface()), None, "{}", package.package);
         }
-        for (package, kind, function) in [("minimax-h3", "video", "generate"), ("ltx-2.5", "video", "generate"), ("qwen-image-2", "image", "image"), ("p-h3-image", "image", "generate"), ("minimax-h3-image", "image", "generate"), ("flux.3-klein", "image", "image"), ("birefnet", "image", "remove_background")] {
+        for (package, kind, function) in [("minimax-h3", "video", "generate"), ("ltx-2.5", "video", "generate"), ("qwen-image-2", "image", "image"), ("p-h3-image", "image", "generate"), ("minimax-h3-image", "image", "generate"), ("flux.3-klein", "image", "image"), ("birefnet", "image", "remove_background"), ("qwen3", "text", "write"), ("qwen4", "text", "write")] {
             assert_eq!(of(package).ordinary.get(kind).map(String::as_str), Some(function), "{package}");
         }
     }
