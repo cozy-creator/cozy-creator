@@ -328,6 +328,18 @@ impl Plan {
         }
         Ok(())
     }
+    /// What its models may be called where they're loaded: a call goes without the on-demand ones it doesn't need, and its construction
+    /// has the name of the plan without them. The first ten of those count, as each doubles the names.
+    fn names(&self) -> BTreeSet<String> {
+        let degree = if self.executor_binary.is_some() { 1 } else { self.degree };
+        let on_demand: Vec<usize> = self.slots.iter().enumerate().filter(|(_, slot)| slot.on_demand).map(|(at, _)| at).take(10).collect();
+        let names = (0u32..1 << on_demand.len()).filter_map(|with| {
+            let there = |at: usize| on_demand.iter().position(|slot| *slot == at).is_none_or(|bit| with >> bit & 1 == 1);
+            let slots: Vec<_> = self.slots.iter().enumerate().filter(|(at, _)| there(*at)).map(|(_, slot)| slot.clone()).collect();
+            construction(&self.generation, &slots, degree).ok()
+        });
+        names.chain([self.construction.clone()]).collect()
+    }
     /// The same plan on `degree` GPUs: the machine picks a root's width as it starts (cl-816).
     /// For unified Option B Strassen plans (`executor_binary.is_some()`), every permanent worker
     /// loads the identical single-GPU construction (`Load.devices = "0"`) while `OpGraph` hashes
@@ -701,6 +713,8 @@ pub(crate) struct KeptMember {
     pub item: String,
 }
 
+/// Why nothing is loaded that nobody waits for.
+const AWAY: &str = "its weights are in the folder of shared models (machine.base_store), which isn't there now";
 /// Why a member stays at `installed`: nothing of it loads on a GPU.
 const UNBOUND: &str = "its function binds no model on a GPU, or its weights are gone or from before their conversion";
 /// What a member holds on a machine with no GPU: its code (a function that binds a model is
@@ -1471,6 +1485,8 @@ pub(crate) struct Pool {
     interconnect: api::machine::InterconnectClass,
     /// Woken by memory events and `NodeScheduler` snapshot changes.
     engine: std::sync::OnceLock<Weak<Engine>>,
+    /// The machine's downloader, which knows the folder of shared models.
+    machine: std::sync::OnceLock<Arc<crate::origin::Machine>>,
     /// The host rule's watcher, while the pool lives.
     host: Option<Arc<memory::Host>>,
     /// Held while the pool lives: the thread blocked on measurement events ends with it.
@@ -1997,6 +2013,7 @@ impl Pool {
             });
             Self {
                 exits: std::sync::OnceLock::new(),
+                machine: std::sync::OnceLock::new(),
                 disk_watch: Mutex::new(None),
                 launcher,
                 root: root.to_path_buf(),
@@ -3188,19 +3205,9 @@ impl Pool {
         self.end_idle_of(|generation| generation == identity);
     }
     pub(crate) fn release_idle(&self) {
-        let members: BTreeSet<String> = self
-            .members
-            .lock()
-            .unwrap()
-            .values()
-            .flat_map(|set| &set.members)
-            .filter(|member| member.level >= Level::Host)
-            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
-            .collect();
-        self.end_idle_executors(|worker| {
-            !worker.loaded.keys().any(|construction| members.contains(construction))
-        });
-        let _ = self.scheduler.evict_idle_workers_confirmed("the machine exits idle");
+        let kept: Vec<Arc<Member>> = self.members.lock().unwrap().values().flat_map(|set| &set.members).filter(|member| member.level >= Level::Host).cloned().collect();
+        let keep = kept.iter().filter_map(|member| member.plan.as_ref()).flat_map(Plan::names).collect();
+        self.let_go_of_idle("the machine is idle", &keep);
     }
 
     /// Connect this pool's [`NodeScheduler`] to an external `cozy-arbiter/1` GPU lease arbiter
@@ -3294,6 +3301,26 @@ impl Pool {
     }
     pub(crate) fn set_store_writer(&self, writer: crate::storage::SharedStoreWriter) {
         self.worker_leases.set_store_writer(writer);
+    }
+
+    pub(crate) fn set_machine(&self, machine: Arc<crate::origin::Machine>) {
+        let _ = self.machine.set(machine);
+    }
+
+    /// Whether what `plan` reads can be read now: not while it's linked from a folder of shared models that isn't there or doesn't answer.
+    /// Asked before a load that nobody waits for, which would hold a GPU meanwhile.
+    fn can_be_read(&self, plan: &Plan) -> bool {
+        self.machine.get().is_none_or(|machine| plan.read().iter().all(|(header, components)| machine.reaches(header, components)))
+    }
+
+    /// What of `selected` is read into RAM ahead, in order: nothing that's linked from a folder known not to answer, whose readers would hang
+    /// and keep every other model's from beginning.
+    fn to_stage(&self, selected: &[(String, Vec<String>)]) -> Vec<crate::stage::Chunk> {
+        let mut chunks = crate::stage::ordered(&self.store, selected);
+        if self.machine.get().and_then(|machine| machine.shared()).is_some_and(|folder| !folder.answering()) {
+            chunks.retain(|chunk| !self.store.is_link(&chunk.object.sha256));
+        }
+        chunks
     }
 
     fn sync_permanent_rank_models(
@@ -3507,13 +3534,13 @@ impl Pool {
             if let Some(ready) = *member.prepared.lock().unwrap() {
                 return if !ready {
                     "its program was held back; explicitly warm again to retry"
-                } else if self.level(&plan.construction).is_some_and(|holds| holds >= level) {
+                } else if self.level_of(plan).is_some_and(|holds| holds >= level) {
                     ""
                 } else {
                     "its prepared program may have retired; explicitly warm again to prepare"
                 };
             }
-        } else if self.level(&plan.construction).is_some_and(|holds| holds >= level) {
+        } else if self.level_of(plan).is_some_and(|holds| holds >= level) {
             return "";
         }
         if !self.scheduler.gpu_occupancy().iter().any(|o| !o.out_of_service && !o.busy) {
@@ -3525,6 +3552,9 @@ impl Pool {
         if member.payload.is_some() {
             *member.prepared.lock().unwrap() = Some(false);
             return "its executor does not prepare programs from a warm payload";
+        }
+        if !self.can_be_read(plan) {
+            return AWAY;
         }
         let job_id = self.host_budget.alloc_job_id();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3609,7 +3639,7 @@ impl Pool {
         sets.get(actor).map(|set| set.members.clone()).unwrap_or_default()
     }
     fn holding(&self, member: &Member) -> Level {
-        let executor = member.plan.as_ref().and_then(|plan| self.level(&plan.construction));
+        let executor = member.plan.as_ref().and_then(|plan| self.level_of(plan));
         let executor = if member.payload.is_some() && *member.prepared.lock().unwrap() != Some(true) {
             executor.map(|level| level.min(Level::Host))
         } else { executor };
@@ -7005,6 +7035,9 @@ impl Pool {
                         return;
                     }
                     let _ = fetch.keep(&plan.read());
+                    if !pool.can_be_read(&plan) {
+                        return;
+                    }
                     if !active() || gpu_request_queued(&engine, Some(&root)) {
                         return;
                     }
@@ -7141,13 +7174,20 @@ impl Pool {
     /// Refresh live NVML free-VRAM telemetry and wake `NodeScheduler` for every idle GPU after
     /// `evict_idle()` completes (updating ONLY `nvml_free` and clearing stale reclaimable/warm
     /// residency on confirmed evictions without overwriting newer worker residency reports).
-    fn refresh_idle_gpus_after_evict(&self, confirmed_gpus: &BTreeMap<PhysicalGpuId, Vec<String>>) {
+    fn refresh_idle_gpus_after_evict(&self, confirmed_gpus: &BTreeMap<PhysicalGpuId, Vec<String>>, keep: &BTreeSet<String>) {
+        let on = self.scheduler.gpu_status_overlays();
         for o in self.scheduler.gpu_occupancy() {
             if o.out_of_service || o.busy || o.worker_incarnation == 0 {
                 continue;
             }
             let ord = o.ordinal as usize;
-            let was_confirmed = confirmed_gpus.contains_key(&o.gpu);
+            let released = confirmed_gpus.get(&o.gpu);
+            let kept = released.and_then(|_| on.get(&o.gpu)).is_some_and(|on| on.warm_models.iter().any(|name| keep.contains(name)));
+            if let (Some(released), true) = (released, kept) {
+                let stay = on[&o.gpu].warm_models.iter().filter(|name| !released.contains(name)).cloned().collect();
+                self.scheduler.update_warm_models(o.gpu.clone(), o.worker_incarnation, stay);
+            }
+            let was_confirmed = released.is_some() && !kept;
             let fresh_free = self
                 .devices
                 .get(ord)
@@ -7168,7 +7208,24 @@ impl Pool {
     /// terminates idle deviceless workers without disturbing active foreground runs.
     pub(crate) fn evict_idle(&self) -> io::Result<api::machine::Evicted> {
         self.halt_all_ahead();
-        let confirmed_gpus = self.scheduler.evict_idle_workers_confirmed("asked to evict what is idle");
+        let evicted_executors = self.let_go_of_idle("asked to evict what is idle", &BTreeSet::new());
+        let active_runs: BTreeSet<RunKey> = self
+            .scheduler
+            .gpu_occupancy()
+            .into_iter()
+            .filter_map(|o| o.busy.then_some(o.run_key).flatten())
+            .collect();
+        Ok(api::machine::Evicted {
+            evicted_executors,
+            evicted_daemons: 0,
+            active_runs: active_runs.len() as u32,
+        })
+    }
+
+    /// The idle workers let go of their models but those in `keep`, and the idle processes without a GPU that hold none of
+    /// those end. How many did.
+    fn let_go_of_idle(&self, why: &'static str, keep: &BTreeSet<String>) -> u32 {
+        let confirmed_gpus = self.scheduler.evict_idle_workers_confirmed(why, keep);
         let mut evicted_executors = confirmed_gpus.len() as u32;
         for o in self.scheduler.gpu_occupancy().into_iter().filter(|o| !o.out_of_service) {
             let Some(released) = confirmed_gpus.get(&o.gpu) else {
@@ -7177,11 +7234,12 @@ impl Pool {
             if !o.busy {
                 if let Some(pid) = o.worker_pid {
                     if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) {
-                        entry.constructions.clear();
+                        entry.constructions.retain(|name, _| keep.contains(name));
                     }
                 }
-                self.levels.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
-                self.resident_accounting.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
+                let stays = |key: &ConstructionLaneKey| key.start != o.ordinal as usize || keep.contains(&key.construction);
+                self.levels.lock().unwrap().retain(|key, _| stays(key));
+                self.resident_accounting.lock().unwrap().retain(|key, _| stays(key));
             } else {
                 // `Command::Release`'s `ResidencyReport` may have already woken `NodeScheduler`
                 // and dispatched a queued run onto this GPU before `evict_idle_workers_confirmed`
@@ -7215,24 +7273,11 @@ impl Pool {
                 });
             }
         }
-        let victims: Vec<StandaloneWorker> =
-            self.deviceless.lock().unwrap().drain(..).collect();
-        for worker in victims {
-            self.terminate_standalone(worker);
+        while self.end_idle_deviceless(|worker| !worker.loaded.keys().any(|name| keep.contains(name))) {
             evicted_executors = evicted_executors.saturating_add(1);
         }
-        self.refresh_idle_gpus_after_evict(&confirmed_gpus);
-        let active_runs: BTreeSet<RunKey> = self
-            .scheduler
-            .gpu_occupancy()
-            .into_iter()
-            .filter_map(|o| o.busy.then_some(o.run_key).flatten())
-            .collect();
-        Ok(api::machine::Evicted {
-            evicted_executors,
-            evicted_daemons: 0,
-            active_runs: active_runs.len() as u32,
-        })
+        self.refresh_idle_gpus_after_evict(&confirmed_gpus, keep);
+        evicted_executors
     }
 
     /// Retires idle permanent native workers (respawning them cleanly at incremented incarnations
@@ -12733,10 +12778,11 @@ mod option_b_pool_tests {
         fn wait_pred(mut pred: impl FnMut() -> bool) { let dl = Instant::now() + std::time::Duration::from_secs(4); while Instant::now() < dl && !pred() { std::thread::sleep(std::time::Duration::from_millis(10)); } assert!(pred()); }
         wait_pred(|| pool.scheduler().gpu_occupancy().len() == 2 && pool.scheduler().gpu_occupancy().iter().all(|o| !o.out_of_service && !o.busy && o.worker_pid.is_some()));
         let lacked = std::cell::Cell::new(None);
+        let parts = std::cell::Cell::new(vec![]);
         let run_on = |id: &str, model: &str, sha: &str, bytes: u64, target_gpu: &PhysicalGpuId| {
             let held = catalog.resolve("88888888888888888888888888888888").unwrap();
             let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
-            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), components: parts.take(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
             plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
             let mut rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
             if let Some(needs) = lacked.take() {
@@ -12841,6 +12887,49 @@ mod option_b_pool_tests {
         sp.ignore_release.lock().unwrap().remove(&g1);
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));
+
+        // An idle machine lets go of its models, but not of one that is kept warm (cl-1880), on none of the cards that hold it. The
+        // kept function has two on-demand models that its calls go without, one of them another part of the same checkpoint. A model that is
+        // another part of it is another one.
+        let held = catalog.resolve("88888888888888888888888888888888").unwrap();
+        let slot = |sha: &str, bytes: u64, components: &[&str], on_demand: bool| PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), components: components.iter().map(|part| part.to_string()).collect(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand, adapted: None, view: None };
+        let (a, b) = (|on_demand| slot(&ba.sha256, 2 * GIB, &["dit"], on_demand), |on_demand| slot(&bb.sha256, 3 * GIB, &[], on_demand));
+        let name = |slot: PlanSlot| construction(&held.record.identity, &[slot], 1).unwrap();
+        let (kept, other_part) = (name(a(false)), name(slot(&ba.sha256, 2 * GIB, &["dit_ref"], false)));
+        let (name_b, name_gpu1) = (name(b(false)), name(slot(&bg1.sha256, 3 * GIB, &[], false)));
+        let keep = |level: Option<Level>| {
+            let mut plan = Plan { id: "p-kept".into(), construction: "gpu-".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![slot(&ba.sha256, GIB, &["encoder"], true), a(false), b(true)], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            pool.set_members("u", level.map(|level| Member::new(held.clone(), Some(plan), level, None, None)).into_iter().collect());
+        };
+        let goes = || {
+            let before = sp.released.lock().unwrap().len();
+            pool.release_idle();
+            pool.scheduler().caught_up();
+            sp.released.lock().unwrap()[before..].iter().flat_map(|(_, names)| names.clone()).collect::<BTreeSet<_>>()
+        };
+        parts.set(vec!["dit_ref".into()]);
+        run_on("r-k0", "gpu-other-part", &ba.sha256, 2 * GIB, &g0);
+        keep(Some(Level::Gpu));
+        assert_eq!((pool.level(&other_part), pool.members("u")[0].0 < Level::Host), (Some(Level::Gpu), true));
+        assert_eq!(goes(), BTreeSet::from([other_part]));
+        keep(None);
+        parts.set(vec!["dit".into()]);
+        run_on("r-k1", "gpu-a", &ba.sha256, 2 * GIB, &g0);
+        run_on("r-k2", "gpu-b", &bb.sha256, 3 * GIB, &g0);
+        run_on("r-k3", "gpu-gpu1", &bg1.sha256, 3 * GIB, &g1);
+        parts.set(vec!["dit".into()]);
+        run_on("r-k4", "gpu-a", &ba.sha256, 2 * GIB, &g1);
+        keep(Some(Level::Gpu));
+        assert_eq!(goes(), BTreeSet::from([name_b.clone(), name_gpu1.clone()]));
+        assert_eq!((pool.level(&kept), pool.level(&name_b), pool.level(&name_gpu1)), (Some(Level::Gpu), None, None));
+        assert_eq!(pool.members("u"), [(Level::Gpu, "")]);
+        for (at, gpu) in [&g0, &g1].into_iter().enumerate() {
+            assert_eq!((pool.tracked_resident_bytes_on(at, None), &pool.scheduler().gpu_status_overlays()[gpu].warm_models), (2 * GIB, &vec![kept.clone()]));
+        }
+        keep(None);
+        assert_eq!(goes(), BTreeSet::from([kept.clone()]));
+        assert_eq!((pool.level(&kept), lease_counts(&writer)), (None, (0, 0)));
 
         // (d) An idle model goes for the little that's missing only while the other card runs something: what others miss, and on a
         // rented machine, where nothing is kept for others, what the run grew by.
@@ -13296,6 +13385,265 @@ mod option_b_pool_tests {
         assert!(!recovered.out_of_service, "GPU must recover after signal death respawn: {recovered:?}");
         assert!(spawns.load(Ordering::Acquire) >= 2, "expected retry spawn after SIGKILL");
         pool.stop().expect("stop pool");
+    }
+
+    /// A warm set with a linked model (whose shared `machine.base_store` folder hangs) and another
+    /// model that is completely local: `Fetch::keep` checks `answers` before `want` so the linked
+    /// model fails cleanly without stalling `Pool::keeping`, and the local model (plus other
+    /// actors' local warm sets) keeps warm while the folder is still hanging.
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_shared_folder_does_not_stall_a_local_model_in_the_warm_set() {
+        use crate::origin::{priority, Machine, Remote};
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, ObjectRef, Tensor, Tree};
+
+        struct Nowhere;
+        impl tensorfs::fetch::Origin for Nowhere {
+            fn locate<'a>(&'a self, _: &'a [ObjectRef]) -> tensorfs::fetch::Boxed<'a, tensorfs::err::Result<Vec<tensorfs::fetch::Location>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+        }
+        let header_of = |chunk: ObjectRef| {
+            let component = Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0", "Model"),
+                config: Config::new(),
+                assets: BTreeMap::new(),
+                config_file: None,
+                tensors: vec![Tensor {
+                    key: "weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 8],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                }],
+            };
+            Header::new(vec![chunk], None, vec![component], BTreeMap::new()).unwrap().to_cbor().unwrap()
+        };
+
+        let gpu = OneGpu::new();
+        let pool = gpu.service.pool().unwrap();
+        let store = pool.store.clone();
+        let engine = gpu.service.engine.clone();
+        let held = gpu.service.catalog.resolve(OneGpu::GENERATION).unwrap();
+
+        let base = gpu.dir.path().join("base");
+        let theirs = crate::storage::Store::shared(&base).unwrap();
+        let shared_bytes = vec![0x42u8; tensorfs::fetch::LINKED as usize + 1];
+        let shared_weights = theirs.put_bytes(&shared_bytes).unwrap();
+        let shared_header = theirs.put_bytes(&header_of(shared_weights.clone())).unwrap();
+        let shared_tree = theirs
+            .put_tree(&Tree::of("bf16", shared_header.clone(), &BTreeMap::new()).unwrap())
+            .unwrap();
+        let shared_pulled = crate::held_models::Pulled {
+            model: "org/shared".into(),
+            release: "1".into(),
+            lane: "bf16".into(),
+            tree: shared_tree,
+        };
+        shared_pulled.record(&theirs, "https://hub.example", true).unwrap();
+        drop(theirs);
+
+        let mut layout = crate::machine::grant::Layout::new(gpu.dir.path(), Some(store.root().to_path_buf()));
+        layout.base_store = Some(base.clone());
+        let machine = Machine::of_layout(store.clone(), &layout, false).unwrap();
+        let since = Instant::now();
+        while !shared_pulled.taken(&store) {
+            assert!(since.elapsed().as_secs() < 30, "shared model was not named in store");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let remote = Remote { origin: Arc::new(Nowhere), trust: None };
+        machine
+            .weights(&remote, std::slice::from_ref(&shared_weights), priority::EMERGENCY, &Default::default())
+            .unwrap();
+        assert!(store.is_link(&shared_weights.sha256));
+        assert_eq!(
+            crate::storage::chunks(&crate::storage::checkpoint(&store, &shared_header.id()).unwrap(), &[]),
+            vec![shared_weights.clone()],
+            "shared checkpoint must resolve its linked weight chunk"
+        );
+
+        pool.set_machine(machine.clone());
+
+        // A completely local model (own file in `store`, never linked to `base`).
+        let local_weights = store.put_bytes(&[0x11u8; 64]).unwrap();
+        let local_header = store.put_bytes(&header_of(local_weights.clone())).unwrap();
+        let local_tree = store
+            .put_tree(&Tree::of("bf16", local_header.clone(), &BTreeMap::new()).unwrap())
+            .unwrap();
+        crate::held_models::Pulled {
+            model: "org/local".into(),
+            release: "1".into(),
+            lane: "bf16".into(),
+            tree: local_tree,
+        }
+        .record(&store, "https://hub.example", true)
+        .unwrap();
+        assert!(store.owns(&local_weights) && !store.is_link(&local_weights.sha256));
+
+        let plan_for = |construction: &str, header: &ObjectRef| Plan {
+            id: format!("plan-{construction}"),
+            construction: construction.into(),
+            executor: environment(OneGpu::GENERATION, "demo:app", 1).unwrap(),
+            executor_binary: None,
+            installation: "demo".into(),
+            generation: OneGpu::GENERATION.into(),
+            entrypoint: "generate".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "demo:app".into(),
+                    snapshot: header.id(),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 1024,
+                on_demand: false,
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+        let linked_plan = plan_for("warm-linked", &shared_header);
+        let local_plan = plan_for("warm-local", &local_header);
+        let other_local_plan = plan_for("warm-other-local", &local_header);
+        let hub = Some(crate::hub::Source {
+            origin: "https://hub.example".into(),
+            ca_der: None,
+            capability: None,
+            local: crate::hub::Local::Asked,
+            known_as: String::new(),
+        });
+
+        let linked_member = Member::new(
+            held.clone(),
+            Some(linked_plan.clone()),
+            Level::Gpu,
+            Some(crate::access::Fetch::new(machine.clone(), hub.clone(), u64::MAX)),
+            None,
+        );
+        let local_member = Member::new(
+            held.clone(),
+            Some(local_plan.clone()),
+            Level::Gpu,
+            Some(crate::access::Fetch::new(machine.clone(), hub.clone(), u64::MAX)),
+            None,
+        );
+        let both_fetch = crate::access::Fetch::new(machine.clone(), hub.clone(), u64::MAX);
+        let offline_plan = plan_for("warm-offline", &local_header);
+        let no_hub = hub.clone().map(|hub| crate::hub::Source { origin: "not a hub".into(), ..hub });
+        let offline_fetch = crate::access::Fetch::new(machine.clone(), no_hub, u64::MAX);
+        let offline_member = Member::new(held.clone(), Some(offline_plan.clone()), Level::Gpu, Some(offline_fetch.clone()), None);
+        let unfetched_member = Member::new(held.clone(), Some(linked_plan.clone()), Level::Gpu, None, None);
+        let other_local_member = Member::new(
+            held,
+            Some(other_local_plan.clone()),
+            Level::Gpu,
+            Some(crate::access::Fetch::new(machine.clone(), hub, u64::MAX)),
+            None,
+        );
+        pool.set_members("u", vec![linked_member, local_member]);
+        pool.set_members("v", vec![other_local_member]);
+
+        // Hang the shared folder: whoever opens `base/format` blocks until a writer writes it.
+        let format = base.join("format");
+        let kept_format = fs::read(&format).unwrap();
+        fs::remove_file(&format).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&format).status().unwrap().success());
+
+        std::thread::scope(|scope| {
+            let keep_u = scope.spawn(|| pool.keep(&engine, "u"));
+            // `answers` gives up on the hanging folder; only AFTER `pool.keep` has returned and
+            // warmed the local model do we unblock the FIFO!
+            while !keep_u.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            keep_u.join().unwrap();
+
+            let members_u = pool.members("u");
+            assert_eq!(members_u.len(), 2);
+            assert!(
+                members_u[0].0 < Level::Gpu && !members_u[0].1.is_empty(),
+                "linked model must be held back while base_store hangs: {members_u:?}"
+            );
+            assert_eq!(
+                pool.level(&linked_plan.construction),
+                None,
+                "linked model must not be loaded while base_store hangs"
+            );
+            assert_eq!(
+                (members_u[1].0, members_u[1].1, pool.level(&local_plan.construction)),
+                (Level::Gpu, "", Some(Level::Gpu)),
+                "completely local model in the same warm set must keep warm: {members_u:?}"
+            );
+
+            // A load that nobody waits for asks first too, with nothing to download: it would hold the GPU as long as the folder hangs.
+            assert!(!pool.can_be_read(&linked_plan) && pool.can_be_read(&local_plan));
+            assert_eq!((pool.to_stage(&linked_plan.read()).len(), pool.to_stage(&local_plan.read()).len()), (0, 1));
+            // Refused as a whole, and again: what comes first isn't wanted without what comes after it.
+            let both = [local_plan.read(), linked_plan.read()].concat();
+            assert!(both_fetch.keep(&both).is_err() && both_fetch.keep(&both).is_err());
+            pool.set_members("w", vec![unfetched_member]);
+            pool.keep(&engine, "w");
+            assert_eq!((pool.members("w")[0].1, pool.level(&linked_plan.construction)), (AWAY, None));
+
+            // Wait for the previous prewarm grant's async scheduler release before warming actor "v".
+            let wait_idle = || {
+                let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                while pool.scheduler().gpu_occupancy().iter().all(|o| o.busy) && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            wait_idle();
+
+            // Another actor's warm request for a local model does NOT stall while the folder is still hanging.
+            let t0 = Instant::now();
+            pool.keep(&engine, "v");
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(2),
+                "other local warm set stalled on hanging base_store ({:?})",
+                t0.elapsed()
+            );
+            assert_eq!(pool.members("v"), vec![(Level::Gpu, "")]);
+            assert_eq!(pool.level(&other_local_plan.construction), Some(Level::Gpu));
+
+            // Re-running actor "u"'s keep while the folder is still known to be hanging returns immediately too.
+            let t1 = Instant::now();
+            pool.keep(&engine, "u");
+            assert!(
+                t1.elapsed() < std::time::Duration::from_secs(2),
+                "subsequent keep stalled on already-hanging base_store ({:?})",
+                t1.elapsed()
+            );
+
+            // Unblock the abandoned blocking read on `base/format`.
+            assert!(!machine.shared().unwrap().answering(), "expected abandoned look on hanging base/format");
+            fs::write(&format, &kept_format).unwrap();
+        });
+
+        // Once the shared folder answers again, the linked model warms cleanly too.
+        fs::remove_file(&format).unwrap();
+        fs::write(&format, &kept_format).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while (!machine.shared().unwrap().answering() || pool.scheduler().gpu_occupancy().iter().all(|o| o.busy))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        pool.keep(&engine, "u");
+        assert_eq!(pool.members("u"), vec![(Level::Gpu, ""), (Level::Gpu, "")]);
+        assert_eq!(pool.level(&linked_plan.construction), Some(Level::Gpu));
+
+        // A model that's all here keeps warm, though its Hub can't even be asked.
+        let free = Instant::now() + std::time::Duration::from_secs(5);
+        while pool.scheduler().gpu_occupancy().iter().all(|o| o.busy) && Instant::now() < free {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(offline_fetch.keep(&offline_plan.read()).is_err());
+        pool.set_members("x", vec![offline_member]);
+        pool.keep(&engine, "x");
+        assert_eq!((pool.members("x"), pool.level(&offline_plan.construction)), (vec![(Level::Gpu, "")], Some(Level::Gpu)));
     }
 
 }

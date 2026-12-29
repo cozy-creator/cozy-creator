@@ -290,8 +290,12 @@ pub struct Asks {
     pub detail: String,
     /// What it downloads: `19 GB`.
     pub size: String,
-    #[serde(skip)]
+    /// That in bytes, and of which models: what a yes to it says again (`Downloads`).
     pub bytes: u64,
+    pub models: Vec<String>,
+    /// What this computer's disk lacks for it, whatever they agree to: there is nothing to agree to then. 0: it has the room.
+    #[serde(default)]
+    pub short_bytes: u64,
     /// The budget to agree to, or to change. None: there's one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
@@ -319,6 +323,10 @@ pub const NO_BUDGET: &str = "models_budget_unset";
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
 pub struct Downloads {
+    /// What the person was shown as they agreed (`Asks`): if more or something else is asked for by now, nothing is agreed to. 0: nothing was
+    /// asked, and they only allow Cozy's models more.
+    pub bytes: u64,
+    pub models: Vec<String>,
     /// Cozy's models may take this much of the computer from now on. None: as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_bytes: Option<u64>,
@@ -1795,6 +1803,9 @@ pub struct Runs {
     /// Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloads: bool,
+    /// Nobody is there to make room for it: where none of its machines can run it and no room comes by itself, it ends with why instead of waiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
@@ -2739,6 +2750,9 @@ pub struct DirectorThread {
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
+    /// What the message under way waits for its person's word on: it goes on by itself once they agree (`Downloads`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Asks>,
     #[serde(default)]
     pub timeline_etag: String,
 }

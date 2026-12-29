@@ -88,6 +88,27 @@ pub(crate) fn invalid(path: impl Into<PathBuf>, why: impl ToString) -> Error {
     }
 }
 
+/// What is at a blob's path: the one answer, for every reader, to whether a stored object is here. A store's own file was hashed as it
+/// came in. A link into a folder of models that others keep (`tensorfs`' `Store::link`) was made once its file had been hashed, and
+/// carries that file's time of change: where the file is gone, or was changed since, the object is absent.
+pub fn stat_blob(path: &Path) -> io::Result<fs::Metadata> {
+    let here = fs::symlink_metadata(path)?;
+    if !here.is_symlink() {
+        return Ok(here);
+    }
+    let file = fs::metadata(path)?;
+    match file.is_file() && file.modified()? == here.modified()? {
+        true => Ok(file),
+        false => Err(io::ErrorKind::NotFound.into()),
+    }
+}
+
+/// Opens the file at a blob's path, where `stat_blob` finds one.
+pub fn open_blob(path: &Path) -> io::Result<File> {
+    stat_blob(path)?;
+    File::open(path)
+}
+
 /// Read-only handle to a local TensorFS CAS store (`tensorfs.store/1`).
 ///
 /// Never creates directories, never acquires write locks, never mutates refs or GC metadata.
@@ -156,7 +177,7 @@ impl ReadOnlyStore {
     /// Path to an [`ObjectRef`]'s blob file, checking that it exists and matches `object.length`.
     pub fn object_path(&self, object: &ObjectRef) -> Result<PathBuf> {
         let path = self.blob_path(&object.sha256)?;
-        let meta = match fs::metadata(&path) {
+        let meta = match stat_blob(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::Absent(object.sha256.clone()));
@@ -175,7 +196,7 @@ impl ReadOnlyStore {
     /// Open a blob by digest read-only.
     pub fn open_blob(&self, sha256: &str) -> Result<File> {
         let path = self.blob_path(sha256)?;
-        match File::open(&path) {
+        match open_blob(&path) {
             Ok(file) => Ok(file),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 Err(Error::Absent(sha256.to_owned()))
@@ -187,7 +208,7 @@ impl ReadOnlyStore {
     /// Open an [`ObjectRef`] read-only and verify its byte length matches `object.length`.
     pub fn open_object(&self, object: &ObjectRef) -> Result<File> {
         let path = self.blob_path(&object.sha256)?;
-        let file = match File::open(&path) {
+        let file = match open_blob(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::Absent(object.sha256.clone()));

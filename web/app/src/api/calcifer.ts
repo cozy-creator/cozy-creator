@@ -204,6 +204,14 @@ detail: string,
  */
 size: string,
 /**
+ * That in bytes, and of which models: what a yes to it says again (`Downloads`).
+ */
+bytes: number, models: Array<string>,
+/**
+ * What this computer's disk lacks for it, whatever they agree to: there is nothing to agree to then. 0: it has the room.
+ */
+short_bytes: number,
+/**
  * The budget to agree to, or to change. None: there's one.
  */
 budget?: Budget | null,
@@ -959,7 +967,11 @@ export type DirectorSendReply = { box_id: string, box_name: string, turn: Direct
 
 export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
 
-export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null, timeline_etag: string, };
+export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null,
+/**
+ * What the message under way waits for its person's word on: it goes on by itself once they agree (`Downloads`).
+ */
+asks?: Asks | null, timeline_etag: string, };
 
 export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, pasted?: Array<[number, number]>, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, undo_tag?: string | null, };
 
@@ -3933,6 +3945,10 @@ rewriter?: string | null,
  * Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
  */
 downloads?: boolean,
+/**
+ * Nobody is there to make room for it: where none of its machines can run it and no room comes by itself, it ends with why instead of waiting.
+ */
+unattended?: boolean,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
