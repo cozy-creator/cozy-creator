@@ -807,6 +807,20 @@ pub(crate) async fn run_call_with_agreed(
     input: Map<String, Value>,
     agreed: Option<&Agreed>,
 ) -> Result<Run, Error> {
+    let allow_rent = place.priority > ::api::machine::Priority::Batch;
+    run_call_with_rent(api, place, target, input, agreed, allow_rent).await
+}
+
+/// `run_call` with explicit `allow_rent` control (`false` for the autonomous director loop,
+/// which never rents machines; `cl-1848`).
+pub(crate) async fn run_call_with_rent(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+    agreed: Option<&Agreed>,
+    allow_rent: bool,
+) -> Result<Run, Error> {
     let crate::enhance::Place {
         project,
         on,
@@ -843,7 +857,7 @@ pub(crate) async fn run_call_with_agreed(
             Vec::new(),
             true,
             priority,
-            priority > ::api::machine::Priority::Batch,
+            allow_rent,
             queue_when_busy,
             downloads,
             cancel,

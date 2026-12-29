@@ -2708,6 +2708,24 @@ impl Folder {
         self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
     }
 
+    /// Read persisted Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
+    pub(super) fn director_loop(&self, box_id: &str) -> Result<Option<String>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::read_director_loop(conn, &db_path, box_id))?
+    }
+
+    /// Persist Autonomous Director Loop state JSON for `box_id` durably in `project.db` (`cl-1848`).
+    pub(super) fn save_director_loop(&self, box_id: &str, record: &str) -> Result<(), Error> {
+        let db_path = self.db();
+        self.write_past(|conn| db::write_director_loop(conn, &db_path, box_id, record))
+    }
+
+    /// Delete persisted Autonomous Director Loop state for `box_id` (`cl-1848`).
+    pub(super) fn delete_director_loop(&self, box_id: &str) -> Result<(), Error> {
+        let db_path = self.db();
+        self.write_past(|conn| db::delete_director_loop(conn, &db_path, box_id))
+    }
+
     /// The connection that writes, opened at the first write, once the project's first open has made `project.db`.
     /// The writer's turn: its project's gate read first, waited for in order (none for the transition's own writes), then the writer.
     fn writer_turn(&self) -> Result<WriterTurn<'_>, Error> {

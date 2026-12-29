@@ -137,10 +137,13 @@ impl Terms {
         if let Some(found) = text.parse().ok().and_then(held) {
             return Ok(Some(found));
         }
-        if let Some(project) = &self.project
-            && let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await?
-        {
-            return Ok(Some(found));
+        if let Some(project) = &self.project {
+            if let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await? {
+                return Ok(Some(found));
+            }
+            if let Some(found) = project.watched_frame(field, text, &self.clips.home, self.digests.as_deref()).await? {
+                return Ok(Some(found));
+            }
         }
         Ok(match self.sent(text) {
             Some(Sent::File(digest)) => held(digest),

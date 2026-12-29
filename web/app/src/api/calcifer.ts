@@ -973,9 +973,29 @@ export type Digest = string;
 
 export type DirectorCleared = { box_id: string, cleared: number, };
 
+export type DirectorLoopCandidateFilm = { shot_id: string, film_id: string, attempt: number, video_sha256?: string | null, video_path?: string | null, thumb_url?: string | null, video_url?: string | null, diagnosis?: string | null, plays: boolean, };
+
+export type DirectorLoopResume = { on?: Array<On>, hub?: string, };
+
+export type DirectorLoopShot = { id: string, label?: string | null, };
+
+export type DirectorLoopStart = { proposal_id?: string | null, max_usd_micros?: number | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
+
+export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "budget_reached" | "needs_choice";
+
+export type DirectorLoopToggle = { enabled: boolean, };
+
+export type DirectorLoopToggled = { box_id: string, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
+
+export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number },
+/**
+ * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+ */
+estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null, };
+
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 
-export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
+export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
 
 export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
 
@@ -983,7 +1003,7 @@ export type DirectorThread = { box_id: string, box_name: string, turns: Array<Di
 /**
  * What the message under way waits for its person's word on: it goes on by itself once they agree (`Downloads`).
  */
-asks?: Asks | null, timeline_etag: string, };
+asks?: Asks | null, timeline_etag: string, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
 
 export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, pasted?: Array<[number, number]>, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, undo_tag?: string | null, };
 
