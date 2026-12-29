@@ -277,6 +277,27 @@ fn a_look_from_before_a_pause_doesnt_count() {
     });
 }
 
+/// The person changes a shot while the loop is paused. Its film is of other words then: it isn't to be watched first, and is made anew at once.
+#[test]
+fn a_film_of_other_words_is_nothing_to_watch_first() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1)])).await;
+        film.makes(1).await;
+        assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Paused);
+        film.changes(|plan| plan["shots"][0]["prompt"] = json!("A ferry leaves the quay at night.")).await;
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), accept(S1)]);
+        let (_, end) = goes_on(&film, DirectorLoopResume::default(), qwen4.clone()).await.unwrap();
+        film.makes(2).await;
+        let done = ends(&film, end.unwrap()).await;
+        assert!(qwen4.was_told("to be watched first: none") && !qwen4.was_told("before you now"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await), (DirectorLoopStatus::Completed, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Watched and accepted in one answer: Qwen4 hadn't been sent a frame yet.
 #[test]
 fn a_look_of_the_same_answer_doesnt_count() {

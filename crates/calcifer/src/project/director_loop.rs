@@ -2785,8 +2785,12 @@ pub(super) async fn prepare_resume(
     if let Some(other) = other {
         known_price(&other)?;
         let name = other.target_machine.clone().unwrap_or_default();
-        state.status_message = match &state.target_machine {
-            Some(was) if req.on.is_empty() => format!("{was} isn't ready any more, {name} is."),
+        let asked = match req.on.first() {
+            Some(On::Machine(asked)) => Some(asked),
+            _ => state.target_machine.as_ref(),
+        };
+        state.status_message = match asked {
+            Some(asked) if *asked != name => format!("{asked} isn't ready any more, {name} is."),
             _ => format!("{name} has another price than was agreed to."),
         };
         state.other_machine = Some(DirectorLoopMachine { name, usd_micros_per_hour: other.hourly_usd_micros, estimated_per_render_usd_micros: other.estimated_per_render_usd_micros.filter(|_| !other.is_local_machine) });
@@ -3559,7 +3563,7 @@ async fn run_approved_loop(
             .collect();
         let unwatched: Vec<&str> = remaining
             .iter()
-            .filter(|shot| state.latest_film_by_shot.contains_key(&name_key(shot)))
+            .filter(|shot| plays_now(&project, &live_name, shot).ok().flatten().is_some_and(|film| state.latest_film_by_shot.get(&name_key(shot)) == Some(&film)))
             .map(String::as_str)
             .collect();
         let prompt = format!(
@@ -3925,13 +3929,20 @@ async fn run_approved_loop(
                             } else {
                                 let attempts = state.attempts_for(&args.shot_id);
                                 let max_attempts = state.max_attempts_per_shot();
-                                // Retry checks: MUST have watched the latest film AND supplied a diagnosis!
+                                // A film of what the shot says now is judged before another is paid: it's in view or was just accepted, and what's wrong is said. One of
+                                // other words is nothing to look at again.
                                 let mut retry_reject: Option<Did> = None;
+                                let plays = {
+                                    let _access = vault::admit_root(&project.root).await?;
+                                    project.require_view()?;
+                                    let (live_name, _, _) = director_chat::current_box_by_id(&project, &box_id, &box_name)?;
+                                    plays_now(&project, &live_name, &args.shot_id)?
+                                };
                                 {
                                     if let Some(prev_film_id) =
-                                        state.latest_film_by_shot.get(&shot_key).cloned()
+                                        state.latest_film_by_shot.get(&shot_key).cloned().filter(|latest| plays.as_ref() == Some(latest))
                                     {
-                                        if in_view(&watch_entries, &shot_key, &prev_film_id).is_none()
+                                        if in_view(&watch_entries, &shot_key, &prev_film_id).is_none() && state.accepted_shots.get(&shot_key) != Some(&prev_film_id)
                                         {
                                             retry_reject = Some(Did::failed(
                                                 json!({
@@ -4983,6 +4994,13 @@ fn accept_film(project: &Project, name: &str, shot_id: &str, film_id: &str) -> R
     Ok(Ok(()))
 }
 
+/// The film that shot `shot_id` of box `name` plays, if one suits what it says now.
+fn plays_now(project: &Project, name: &str, shot_id: &str) -> Result<Option<String>, Error> {
+    Ok(shot_now(project, name, shot_id)?.and_then(|(shot, says, films)| {
+        films.into_iter().find(|film| film.of_shot.as_ref().is_some_and(|of| of.suits(&says, shot.frames))).map(|film| film.id)
+    }))
+}
+
 /// Takes the acceptance back of each shot that doesn't play its accepted film any more, and says of each what's to be done. A shot that plays another film
 /// of what it says now has that one looked at, whoever made or chose it, before another is paid.
 async fn fallen_out(project: &Project, box_id: &str, box_name: &str, state: &mut DirectorLoopState) -> Result<Vec<String>, Error> {
@@ -4993,9 +5011,7 @@ async fn fallen_out(project: &Project, box_id: &str, box_name: &str, state: &mut
     for shot_id in state.allowed_shots.clone() {
         let key = name_key(&shot_id);
         let Some(latest) = state.latest_film_by_shot.get(&key).cloned() else { continue };
-        let plays = shot_now(project, &name, &shot_id)?.and_then(|(shot, says, films)| {
-            films.into_iter().find(|film| film.of_shot.as_ref().is_some_and(|of| of.suits(&says, shot.frames))).map(|film| film.id)
-        });
+        let plays = plays_now(project, &name, &shot_id)?;
         let accepted = state.accepted_shots.get(&key).cloned();
         if accepted.is_some() && accepted != plays {
             state.accepted_shots.remove(&key);
