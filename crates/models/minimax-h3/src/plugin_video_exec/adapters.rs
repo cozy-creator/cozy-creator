@@ -12,7 +12,7 @@ use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_model::{
-    EntrypointPrepareHints, HeldAdapters, INVOKE_UNBOUND_RESOURCE_KEY, ModelError,
+    EntrypointPrepareHints, HeldAdapters, INVOKE_STRENGTHS_RESOURCE_KEY, INVOKE_UNBOUND_RESOURCE_KEY, ModelError,
     ResolvedRequestAdapters, Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
     prefetch_checkpoint_needs,
     validate_lora_adapter_against_component,
@@ -32,7 +32,7 @@ use crate::checkpoints::{
 };
 use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
 use crate::plates::{
-    H3AdalnCurveStack, H3AdapterKind, H3AdapterStack, H3LoadedAdapter, H3ResolvedAdapterStack,
+    H3_ORB360_DEFAULT_STRENGTH, H3AdalnCurveStack, H3AdapterKind, H3AdapterStack, H3LoadedAdapter, H3ResolvedAdapterStack,
     PlateMode, load_h3_adapter_from_checkpoint_all,
 };
 use crate::plugin_video_req::MinimaxH3PreparedRequest;
@@ -173,6 +173,12 @@ pub fn resolve_h3_plate_lora_from_weights(
     }
 }
 
+/// How strongly the request wants the LoRA of `slot`, if it says so.
+fn strength_asked(weights: &WeightSlots, slot: &str) -> Option<f32> {
+    let asked = weights.resource::<BTreeMap<String, f64>>(INVOKE_STRENGTHS_RESOURCE_KEY)?;
+    asked.get(slot).map(|strength| *strength as f32)
+}
+
 /// Resolve the bound `matlowai/orb360` LoRA checkpoint from per-invoke sources or active slots.
 pub fn resolve_orbit_orb360_lora_from_weights(weights: &WeightSlots) -> Result<Arc<Checkpoint>> {
     for candidate in [
@@ -267,6 +273,7 @@ pub(super) struct BoundH3Plate<'a> {
     pub(super) mode: PlateMode,
     pub(super) checkpoint: &'a Checkpoint,
     pub(super) primary: &'a Checkpoint,
+    pub(super) strength: f32,
 }
 
 impl BoundH3Plate<'_> {
@@ -274,13 +281,17 @@ impl BoundH3Plate<'_> {
         format!("{}:sha256:{}", self.mode.as_str(), self.checkpoint.id().sha256)
     }
 
+    /// At strength 0 there is nothing to apply, and nothing of it is read.
     pub(super) fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
+        if self.strength == 0.0 {
+            return Ok(());
+        }
         let adapter_name = self.name();
         let loaded = load_h3_adapter_from_checkpoint_all(
             &adapter_name,
             H3AdapterKind::Plate(self.mode),
             self.checkpoint,
-            self.mode.default_strength(),
+            self.strength,
             "H3 edit LoRA",
         )
         .map_err(|e| match e {
@@ -312,8 +323,9 @@ impl BoundH3Plate<'_> {
             .map(|c| c.targets_for(&name))
             .unwrap_or((0, None));
         let targets = linear.map_or(0, |a| a.len()) + curve_targets;
-        let strength = linear
-            .map(|a| a.strength)
+        let left_out = (self.strength == 0.0).then_some(0.0);
+        let strength = left_out
+            .or(linear.map(|a| a.strength))
             .or(curve_strength)
             .ok_or_else(|| {
                 Error::Weights(format!("H3 edit adapter {name} absent from active stack"))
@@ -659,6 +671,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     mode,
                     checkpoint,
                     primary: primary_ck,
+                    strength: strength_asked(weights, mode.as_str()).unwrap_or(mode.default_strength()),
                 }),
                 (Some(mode), None) => {
                     return Err(ModelError::Weights(format!(
@@ -685,7 +698,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     "{}|{}|plate_lora|{}",
                     p.mode.as_str(),
                     p.checkpoint.id().sha256,
-                    p.mode.default_strength().to_bits()
+                    p.strength.to_bits()
                 ));
             }
             if held.serve(&fingerprint) {
@@ -712,7 +725,9 @@ pub(crate) fn resolve_h3_request_adapters(
                     )));
                 }
                 p.push(&mut stack)?;
-                applied_names.push(p.mode.as_str().to_owned());
+                if p.strength != 0.0 {
+                    applied_names.push(p.mode.as_str().to_owned());
+                }
             }
             let H3ResolvedAdapterStack {
                 lora_set,
@@ -747,6 +762,7 @@ pub(crate) fn resolve_h3_request_adapters(
             let (trunk_name, effective_trunk) =
                 resolve_effective_trunk(primary_ck, MinimaxH3Variant::Ref2va);
             let orb_ck = resolve_orbit_orb360_lora_from_weights(weights)?;
+            let orb_strength = strength_asked(weights, "lora").unwrap_or(H3_ORB360_DEFAULT_STRENGTH);
             ensure_h3_turbo_overlay_present(orbit_req.turbo, checkpoints.pdd8_checkpoint.is_some())?;
             let pdd8_sha = checkpoints
                 .pdd8_checkpoint
@@ -755,7 +771,7 @@ pub(crate) fn resolve_h3_request_adapters(
             let fingerprint = vec![
                 format!("orbit:{effective_trunk:?}:turbo={}", orbit_req.turbo),
                 format!("pdd8:{pdd8_sha}"),
-                format!("orb360:{}", orb_ck.id().sha256),
+                format!("orb360:{}|{}", orb_ck.id().sha256, orb_strength.to_bits()),
             ];
             if held.serve(&fingerprint) {
                 return Ok(None);
@@ -774,10 +790,12 @@ pub(crate) fn resolve_h3_request_adapters(
                 &mut stack,
                 &mut applied_names,
             )?;
-            let mut loaded_orb = load_orb360_lora_from_checkpoint(&orb_ck)?;
-            applied_names.push(loaded_orb.name.clone());
-            loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
-            stack.push(loaded_orb);
+            if orb_strength != 0.0 {
+                let mut loaded_orb = load_orb360_lora_from_checkpoint(&orb_ck, orb_strength)?;
+                applied_names.push(loaded_orb.name.clone());
+                loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
+                stack.push(loaded_orb);
+            }
             let H3ResolvedAdapterStack {
                 lora_set,
                 adaln_curves,

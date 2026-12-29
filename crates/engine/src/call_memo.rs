@@ -96,7 +96,13 @@ pub(crate) fn models(plan: Option<&Plan>, choices: &[ModelChoice]) -> Value {
             .iter()
             .map(|slot| json!({"slot": slot.binding.model_binding_path,
                 "snapshot": slot.binding.snapshot, "components": slot.binding.components}))
-            .chain(plan.sources.iter().map(|source| json!({"source": source.parameter, "manifest": source.manifest, "components": source.components})))
+            .chain(plan.sources.iter().map(|source| {
+                let mut read = json!({"source": source.parameter, "manifest": source.manifest, "components": source.components});
+                if let Some(strength) = source.strength {
+                    read["strength"] = strength.into();
+                }
+                read
+            }))
             .collect(),
         None => {
             let mut chosen: Vec<_> = choices
