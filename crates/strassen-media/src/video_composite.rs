@@ -47,7 +47,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::edit_preserve::{
-    NEW_DELTA_E, SAME_DELTA_E, apart, edge_map, euclidean_distance_transform_sq, fades,
+    OWN_COLOUR_DELTA_E, SAME_DELTA_E, apart, edge_map, euclidean_distance_transform_sq, fades,
     gaussian_blur_chw, linear_to_srgb, match_edges, mean_rgb_gray, srgb_to_linear,
 };
 #[cfg(feature = "ffmpeg")]
@@ -740,29 +740,36 @@ fn steps_over_ground(lab: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
     (0..hw).map(|i| [step(i, i % w + 1 < w, i + 1), step(i, i + w < hw, i + w)]).collect()
 }
 
-/// How far a frame takes the drift out of the generated picture at each place, from 0 to 255: in full around the edit, and from there on
-/// as far as the picture is still the source's or the ground goes on without an edge, such as the wall behind a thing that was taken
-/// away. The rest was painted anew and keeps the colour that was asked for. A way costs each step in colour on it, so a little noise
-/// changes it a little.
-fn drift_map(frame: &PerFrameRaw, alpha: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let hw = w * h;
+/// How far a frame takes the drift out of the generated picture at each place, from 0 to 255: around the edit, in the `rim` of so many
+/// places that the edit was grown by, and as far as the ground goes on from beside the edit without an edge, such as the wall behind a
+/// thing that was taken away. The rest was painted anew and keeps the colour that was asked for.
+fn drift_map(frame: &PerFrameRaw, alpha: &[u8], rim: f32, w: usize, h: usize) -> Vec<u8> {
     let reach = VIDEO_COMPOSITE_CHANGED_DELTA_E - SAME_DELTA_E;
-    let changed = |i: usize| (frame.de_corr[i] - SAME_DELTA_E).max(0.0);
+    let same = |i: usize| fades(frame.de_corr[i], SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
     // Beyond what was decoded there's nothing of the model's to go on from.
-    let beside = |i: usize| alpha[i] < 255 && changed(i) < reach && frame.safe_roi.contains(i % w, i / w);
-    let mut far: Vec<f32> = (0..hw).map(|i| if beside(i) { changed(i) } else { f32::INFINITY }).collect();
-    let step = |i: usize, k: usize, over: f32| over.min(changed(i).max(changed(k)));
+    let beside = |i: usize| alpha[i] < 255 && same(i) > 0.0 && frame.safe_roi.contains(i % w, i / w);
+    // A way over the ground costs each step in colour on it, so a little noise changes it a little.
+    let over_ground = spread(|i| if beside(i) { (1.0 - same(i)) * reach } else { f32::INFINITY }, |i, k| frame.steps[i][usize::from(k > i + 1)], w, h);
+    // In the rim what's still the source's counts too, however much detail it has. Deeper in, a new thing may only look like it.
+    let through_rim = spread(|i| if beside(i) { 0.0 } else { f32::INFINITY }, |i, k| if same(i).min(same(k)) > 0.0 { 1.0 } else { f32::INFINITY }, w, h);
+    let part = |i: usize| fades(over_ground[i], 0.0, reach).max(fades(through_rim[i], rim, 2.0 * rim) * same(i));
+    (0..w * h).map(|i| if beside(i) { 255 } else { (part(i) * 255.0 + 0.5) as u8 }).collect()
+}
+
+/// The cheapest way to each place from where `from` starts, by `step` from a place to the one at its right or below it, and back.
+fn spread(from: impl Fn(usize) -> f32, step: impl Fn(usize, usize) -> f32, w: usize, h: usize) -> Vec<f32> {
+    let mut far: Vec<f32> = (0..w * h).map(from).collect();
     for _ in 0..2 {
-        for i in 0..hw {
-            if i % w > 0 { far[i] = far[i].min(far[i - 1] + step(i - 1, i, frame.steps[i - 1][0])); }
-            if i >= w { far[i] = far[i].min(far[i - w] + step(i - w, i, frame.steps[i - w][1])); }
+        for i in 0..w * h {
+            if i % w > 0 { far[i] = far[i].min(far[i - 1] + step(i - 1, i)); }
+            if i >= w { far[i] = far[i].min(far[i - w] + step(i - w, i)); }
         }
-        for i in (0..hw).rev() {
-            if i % w + 1 < w { far[i] = far[i].min(far[i + 1] + step(i, i + 1, frame.steps[i][0])); }
-            if i + w < hw { far[i] = far[i].min(far[i + w] + step(i, i + w, frame.steps[i][1])); }
+        for i in (0..w * h).rev() {
+            if i % w + 1 < w { far[i] = far[i].min(far[i + 1] + step(i, i + 1)); }
+            if i + w < w * h { far[i] = far[i].min(far[i + w] + step(i, i + w)); }
         }
     }
-    (0..hw).map(|i| if beside(i) { 255 } else { (fades(far[i], 0.0, reach) * 255.0 + 0.5) as u8 }).collect()
+    far
 }
 
 /// The most of `map` within two places of each. An outline is softer in `map` than in the full picture, so that near ground each pixel
@@ -1733,7 +1740,7 @@ fn finalize_window_frame(
         }
     };
 
-    let drift = drift_map(cur, &alpha_u8, mw, mh);
+    let drift = drift_map(cur, &alpha_u8, core_pad.max(1.0), mw, mh);
     (alpha_u8, drift, smoothed_grade, raw_ring, edited_frac)
 }
 
@@ -2358,7 +2365,7 @@ fn composite_single_frame_native_roi(
                     for c in 0..3 { without[c] += shift[c]; }
                 }
                 let source = linear_rgb_to_lab(std::array::from_fn(|c| srgb_lin[usize::from(orig_row[op + c])]));
-                let part = here(drift_small).max(here(&near_small) * fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, NEW_DELTA_E));
+                let part = here(drift_small).max(here(&near_small) * fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, OWN_COLOUR_DELTA_E));
                 if part >= 1.0 {
                     gen_lin = lab_to_linear_rgb(without);
                 } else if part > 0.0 {
@@ -4172,8 +4179,28 @@ mod tests {
         let dims = (w as u32, h as u32);
         let (out, report) = composite_video_rgb8_frames(&vec![source.as_slice(); frames], dims, &vec![made.as_slice(); frames], dims, &VideoCompositeConfig::forced()).unwrap();
         let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
-        let inside = (120..340).flat_map(|y| (260..500).map(move |x| (y * w + x) * 3));
+        let inside = (100..360).flat_map(|y| (240..520).map(move |x| (y * w + x) * 3));
         assert_eq!(inside.filter(|&at| out[2][at..at + 3] != red).count(), 0, "pixels of the red that aren't");
+    }
+
+    /// A black dress over a white shirt and black trousers: below it's much like the source, but it's new.
+    #[test]
+    fn a_new_thing_that_partly_looks_like_the_source_keeps_its_colour() {
+        let (w, h, frames) = (768usize, 448usize, 5usize);
+        let worn = |x: usize| (300..460).contains(&x);
+        let ground = |x: usize, y: usize| [150 + (x * 30 / w) as u8, 140 + (y * 20 / h) as u8, 120];
+        let light = |rgb: [u8; 3]| rgb.map(|v| (f32::from(v) * 1.05 + 9.0) as u8);
+        let picture = |of: &dyn Fn(usize, usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(|i| of(i % w, i / w)).collect() };
+        let source = picture(&|x, y| match (worn(x), y) { (true, 60..220) => [225, 225, 220], (true, 220..400) => [34, 34, 38], _ => ground(x, y) });
+        let made = picture(&|x, y| if worn(x) && (60..400).contains(&y) { light([32, 33, 36]) } else { light(ground(x, y)) });
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&vec![source.as_slice(); frames], dims, &vec![made.as_slice(); frames], dims, &VideoCompositeConfig::forced()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let brightness = |y: usize| i32::from(out[2][(y * w + 380) * 3 + 1]);
+        let asked = i32::from(light([32, 33, 36])[1]);
+        println!("down the dress: {:?}, asked for {asked}", (62..398).step_by(12).map(brightness).collect::<Vec<_>>());
+        assert!((80..160).all(|y| brightness(y) == asked), "the dress over the shirt isn't as asked for");
+        assert!((62..397).all(|y| (brightness(y) - brightness(y + 1)).abs() <= 2), "a line across the dress");
     }
 
     #[test]

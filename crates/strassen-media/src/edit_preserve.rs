@@ -57,11 +57,11 @@ pub const KEEP_FITS_DELTA_E: f32 = 3.0;
 const FADES_DELTA_E: f32 = 5.3;
 /// So far, in ΔE, from what the even change makes of the original's, a colour has nothing of it any more. From [`KEEP_CHANGED_DELTA_E`] up to here the
 /// original's light fades out: over less, the glow around a lamp would get a ring.
-pub(crate) const NEW_DELTA_E: f32 = 30.0;
+const NEW_DELTA_E: f32 = 30.0;
 /// So far off, in ΔE, a colour is still the ground's. From here up to [`KEEP_CHANGED_DELTA_E`] the ground's light fades out.
 pub(crate) const SAME_DELTA_E: f32 = 3.0;
 /// A colour this far, in ΔE, from what the even change makes of the original's is one of its own: something was painted.
-const OWN_COLOUR_DELTA_E: f32 = 16.0;
+pub(crate) const OWN_COLOUR_DELTA_E: f32 = 16.0;
 /// CIE76 ΔE threshold above which a blurred region counts as edited (`keep.py::CHANGED_DELTA_E`).
 pub const KEEP_CHANGED_DELTA_E: f32 = 10.0;
 /// CIE76 ΔE threshold below which a pixel fits colour-drift correction (`keep.py::STILL_DELTA_E`).
