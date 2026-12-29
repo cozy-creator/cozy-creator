@@ -3031,6 +3031,15 @@ struct WatchHistoryEntry {
     compared: bool,
 }
 
+/// Why a film needs no look before its shot is made again.
+#[derive(Clone, Copy, PartialEq)]
+enum Known {
+    /// It was of other words already as the run began: there's nothing to judge.
+    Outdated,
+    /// It was accepted in this run.
+    Accepted,
+}
+
 /// The look at `film_id` that Qwen4 still has before it: its pictures are among the messages, and it has been asked with them. No other look counts, not one from
 /// before a pause, nor one of the same answer, nor one whose pictures gave way to others.
 fn in_view<'a>(looks: &'a [WatchHistoryEntry], shot_key: &str, film_id: &str) -> Option<&'a WatchHistoryEntry> {
@@ -3585,6 +3594,19 @@ async fn run_approved_loop(
 
     let mut own_notes = timeline_edit::Notes::new();
     let mut watch_entries: Vec<WatchHistoryEntry> = Vec::new();
+    // Films that need no look before their shot is made again.
+    let mut known_films: BTreeMap<String, Known> = {
+        let _access = vault::admit_root(&project.root).await?;
+        project.require_view()?;
+        let (live_name, _, _) = director_chat::current_box_by_id(&project, &box_id, &box_name)?;
+        let mut outdated = BTreeMap::new();
+        for shot in &state.allowed_shots {
+            if let Some(film) = state.latest_film_by_shot.get(&name_key(shot)) && plays_now(&project, &live_name, shot)?.as_ref() != Some(film) {
+                outdated.insert(film.clone(), Known::Outdated);
+            }
+        }
+        outdated
+    };
 
     let tools_payload = json!({ "functions": tools, "choice": "auto" });
     let base_input = director_chat::build_qwen4_ask_input(DirectorModelRequest {
@@ -3929,20 +3951,14 @@ async fn run_approved_loop(
                             } else {
                                 let attempts = state.attempts_for(&args.shot_id);
                                 let max_attempts = state.max_attempts_per_shot();
-                                // A film of what the shot says now is judged before another is paid: it's in view or was just accepted, and what's wrong is said. One of
-                                // other words is nothing to look at again.
+                                // The last film is judged before another is paid, whatever Qwen4 has changed since: it's in view, and what's wrong is said.
                                 let mut retry_reject: Option<Did> = None;
-                                let plays = {
-                                    let _access = vault::admit_root(&project.root).await?;
-                                    project.require_view()?;
-                                    let (live_name, _, _) = director_chat::current_box_by_id(&project, &box_id, &box_name)?;
-                                    plays_now(&project, &live_name, &args.shot_id)?
-                                };
                                 {
                                     if let Some(prev_film_id) =
-                                        state.latest_film_by_shot.get(&shot_key).cloned().filter(|latest| plays.as_ref() == Some(latest))
+                                        state.latest_film_by_shot.get(&shot_key).cloned()
                                     {
-                                        if in_view(&watch_entries, &shot_key, &prev_film_id).is_none() && state.accepted_shots.get(&shot_key) != Some(&prev_film_id)
+                                        let known = known_films.get(&prev_film_id).copied();
+                                        if known.is_none() && in_view(&watch_entries, &shot_key, &prev_film_id).is_none()
                                         {
                                             retry_reject = Some(Did::failed(
                                                 json!({
@@ -3960,7 +3976,7 @@ async fn run_approved_loop(
                                         } else {
                                             let reason =
                                                 args.reason.as_deref().unwrap_or("").trim();
-                                            if reason.chars().count() < MIN_DIAGNOSIS_CHARS {
+                                            if reason.chars().count() < MIN_DIAGNOSIS_CHARS && known != Some(Known::Outdated) {
                                                 retry_reject = Some(Did::failed(
                                                     json!({
                                                         "status": "diagnosis_required",
@@ -3971,7 +3987,7 @@ async fn run_approved_loop(
                                                     .to_string(),
                                                     "Diagnosis required before retrying",
                                                 ));
-                                            } else {
+                                            } else if !reason.is_empty() {
                                                 state
                                                     .diagnoses_by_film
                                                     .insert(prev_film_id, reason.to_owned());
@@ -4470,6 +4486,7 @@ async fn run_approved_loop(
                                     project.require_view()?;
                                     state.made(&args.shot_id, &film_id);
                                     state.accepted_shots.insert(sk.clone(), film_id.clone());
+                                    known_films.insert(film_id.clone(), Known::Accepted);
                                     state
                                         .diagnoses_by_film
                                         .insert(film_id.clone(), match args.differs.as_deref().map(str::trim) {

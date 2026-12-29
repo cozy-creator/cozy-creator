@@ -298,6 +298,28 @@ fn a_film_of_other_words_is_nothing_to_watch_first() {
     });
 }
 
+/// Qwen4 changes a shot's words without having looked at its film: another isn't paid before it has. Then the first film has what was wrong with it beside it.
+#[test]
+fn changed_words_dont_save_the_look_at_a_film() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let night = calls("edit_video_timeline", json!({"summary": "At night.", "ops": [{"op": "upsert_shot", "id": S1, "prompt": "A ferry leaves the quay at night."}]}));
+        let dark = calls("render_shot", json!({"shot_id": S1, "reason": "It was broad daylight there."}));
+        let qwen4 = Qwen4::says(&film, [render(S1), night, dark.clone(), watch(S1), dark, watch(S1), accept(S1)]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("and render again in your next answer"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, film.films(S1).len()), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
+        let kept = film.project.folder.director_loop(&done.box_id).unwrap().unwrap();
+        assert!(kept.contains("It was broad daylight there."), "what was wrong with the first film is lost: {kept}");
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Watched and accepted in one answer: Qwen4 hadn't been sent a frame yet.
 #[test]
 fn a_look_of_the_same_answer_doesnt_count() {
