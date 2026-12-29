@@ -69,6 +69,7 @@ ModelTarget: TypeAlias = Literal[
     "ideogram-4-6/generate",
     "ideogram-4-6/image",
     "ideogram-4-6/quantize",
+    "ltx-2.5/generate",
     "minimax-h3/edit",
     "minimax-h3/fl2va_segment",
     "minimax-h3/generate",
@@ -123,6 +124,7 @@ FLUX_3_KLEIN_UPSCALE: Final[Literal["flux.3-klein/upscale"]] = "flux.3-klein/ups
 IDEOGRAM_4_6_GENERATE: Final[Literal["ideogram-4-6/generate"]] = "ideogram-4-6/generate"
 IDEOGRAM_4_6_IMAGE: Final[Literal["ideogram-4-6/image"]] = "ideogram-4-6/image"
 IDEOGRAM_4_6_QUANTIZE: Final[Literal["ideogram-4-6/quantize"]] = "ideogram-4-6/quantize"
+LTX_2_5_GENERATE: Final[Literal["ltx-2.5/generate"]] = "ltx-2.5/generate"
 MINIMAX_H3_EDIT: Final[Literal["minimax-h3/edit"]] = "minimax-h3/edit"
 MINIMAX_H3_FL2VA_SEGMENT: Final[Literal["minimax-h3/fl2va_segment"]] = "minimax-h3/fl2va_segment"
 MINIMAX_H3_GENERATE: Final[Literal["minimax-h3/generate"]] = "minimax-h3/generate"
@@ -177,6 +179,7 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     IDEOGRAM_4_6_GENERATE,
     IDEOGRAM_4_6_IMAGE,
     IDEOGRAM_4_6_QUANTIZE,
+    LTX_2_5_GENERATE,
     MINIMAX_H3_EDIT,
     MINIMAX_H3_FL2VA_SEGMENT,
     MINIMAX_H3_GENERATE,
@@ -372,6 +375,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("ideogram-4.6", "ideogram46"),
     },
+    LTX_2_5_GENERATE: {
+        "target": LTX_2_5_GENERATE,
+        "package": "ltx-2.5",
+        "function": "generate",
+        "title": "LTX 2.5",
+        "summary": "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
+        "runtime": "strassen",
+        "output": "video",
+        "internal": False,
+        "aliases": (),
+    },
     MINIMAX_H3_EDIT: {
         "target": MINIMAX_H3_EDIT,
         "package": "minimax-h3",
@@ -399,7 +413,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3",
         "function": "generate",
         "title": "MiniMax H3",
-        "summary": "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+        "summary": "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -995,6 +1009,16 @@ class Ideogram46QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Ltx25GenerateRequest(TypedDict, total=False):
+    """Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds."""
+
+    prompt: PromptInput
+    duration_s: float
+    aspect_ratio: str | None
+    resolution: Literal["540p", "720p", "1080p"]
+    seed: int | None
+
+
 class MinimaxH3EditRequest(TypedDict, total=False):
     """Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture."""
 
@@ -1027,6 +1051,11 @@ class MinimaxH3Fl2vaSegmentRequest(TypedDict, total=False):
     latents: bool
 
 
+class MinimaxH3GenerateKeyframesItem(TypedDict, total=False):
+    image: MediaInput
+    at_s: float
+
+
 class MinimaxH3GeneratePickupTake(TypedDict, total=False):
     latents: None | MediaInput
     own: bool
@@ -1038,13 +1067,14 @@ class MinimaxH3GeneratePickup(TypedDict, total=False):
 
 
 class MinimaxH3GenerateRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
+    """Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
 
     prompt: PromptInput
     duration_s: float
     aspect_ratio: str | None
     first_frame: MediaInput | None
     last_frame: MediaInput | None
+    keyframes: Sequence[MinimaxH3GenerateKeyframesItem]
     turbo: bool
     hear_source_audio: bool
     generate_audio: bool
@@ -2240,6 +2270,46 @@ class Ideogram46Models:
         """Invoke `ideogram-4-6/quantize`."""
         return self._client.run(
             IDEOGRAM_4_6_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ltx25Models:
+    """Typed endpoint helpers for `_/ltx-2.5`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ltx25GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ltx-2.5/generate`."""
+        return self._client.run(
+            LTX_2_5_GENERATE,
             request,
             project=project,
             on=on,
@@ -3594,6 +3664,7 @@ class CozyModels:
         self.character: Final[CharacterModels] = CharacterModels(client)
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
         self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
+        self.ltx_2_5: Final[Ltx25Models] = Ltx25Models(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
@@ -3656,6 +3727,9 @@ __all__: list[str] = [
     "Ideogram46ImageRequest",
     "Ideogram46Models",
     "Ideogram46QuantizeRequest",
+    "LTX_2_5_GENERATE",
+    "Ltx25GenerateRequest",
+    "Ltx25Models",
     "MINIMAX_H3_EDIT",
     "MINIMAX_H3_FL2VA_SEGMENT",
     "MINIMAX_H3_GENERATE",
@@ -3670,6 +3744,7 @@ __all__: list[str] = [
     "MediaInput",
     "MinimaxH3EditRequest",
     "MinimaxH3Fl2vaSegmentRequest",
+    "MinimaxH3GenerateKeyframesItem",
     "MinimaxH3GeneratePickup",
     "MinimaxH3GeneratePickupTake",
     "MinimaxH3GenerateRequest",

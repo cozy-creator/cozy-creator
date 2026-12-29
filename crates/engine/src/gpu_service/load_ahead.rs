@@ -445,7 +445,12 @@ impl Pool {
         let job_id = self.host_budget.alloc_job_id();
         let (tx, rx) = mpsc::channel();
         let native = item.predicted.held.record.native_executor.as_ref();
-        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
+        let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+            &item.predicted.held,
+            None,
+            &plan.entrypoint,
+        ));
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native, min_activation);
         let spec = JobSpec {
             id: job_id,
             priority: Priority::Batch,
@@ -455,7 +460,7 @@ impl Pool {
             per_rank_vram_bytes,
             // Nobody waits for it: with less it isn't worth loading.
             needs_vram_bytes: Some(per_rank_vram_bytes),
-            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, native),
+            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, native, min_activation),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
                 .min(self.host_budget.total_budget_bytes()),

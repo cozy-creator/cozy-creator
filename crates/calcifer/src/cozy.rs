@@ -1,163 +1,291 @@
 //! cozy updates itself (cl-978). Paul, 11-13: "if they install a package requiring v0.25, do we automatically upgrade their
 //! installation, on their local machine, and on a rented remote machine? I feel like we should"; and "patch + minor updates are
-//! fine. We probably won't do major updates." A run or install whose package release needs a newer
-//! cozy first moves this computer's cozy to the Latest release, by `cozy update`'s own path
-//! (`api::update`; Homebrew's by `brew upgrade`): Calcifer's own run (`cozy/update`), which the asking client follows, then asks
-//! again. Once nothing else is going, Calcifer restarts on the new binary (`Api::restart_updated`): the page reconnects, `local`
-//! (the same binary) moves to it, and rentals follow the new Calcifer's minor as ever.
-use std::{path::PathBuf, sync::Arc, time::Duration};
+//! fine. We probably won't do major updates." A package a person installs on this computer, of which no release runs on this cozy,
+//! brings the Latest one first, by `cozy update`'s own path (`api::update`). It's one run of Calcifer's (`cozy/update`): it fetches and
+//! checks the release, tries it on a copy of what cozy has here (`try_out`), waits until nothing goes on, puts it in place and starts it;
+//! the new Calcifer takes the run up and installs the package.
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 use api::{
     calcifer::{
-        Note, NoteLevel, OperationKind, Run, RunRequest, Status,
+        OperationKind, Run, RunRequest,
         hub::{CozyUpdate, CozyUpdated, job},
+        tool::InstallPackageRequest,
     },
     config::Origin,
     error::{Error, Kind},
 };
-use platform::paths::Home;
+use platform::{paths::Home, process::{Birth, Exact}};
 
-use crate::{Here, api::Api, store::RunJournal};
-
-/// The longest a restart onto an installed update waits for its run to read settled, as its followers read it.
-const SETTLE: Duration = Duration::from_secs(10);
+use crate::{Here, api::Api, lock, store::RunJournal};
 
 pub(crate) use api::update::{major, newer};
 
-/// What a run's package release asks of cozy: the release (the Hub's) whose line runs it, and the release it is (`qwen-image-2 0.12.0`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Wanted {
-    pub to: String,
-    pub needed_by: String,
+/// The code of a package release this cozy doesn't meet (`packages_store::fits_this_cozy`), whose `metadata` says what it asks (`cozy`).
+pub(crate) const LACKING: &str = "cozy_version_incompatible";
+
+/// Whether this cozy is one a person keeps up by hand: in development, or a build of no release. It never updates itself.
+pub(crate) fn by_hand(api: &Api) -> bool {
+    api.machines.dev || crate::update::dev_build() || crate::update::rc_version()
 }
 
-impl Wanted {
-    /// What a quote or an estimate says of it.
-    pub(crate) fn said(&self) -> String {
-        format!("{} needs cozy {}, so running it updates this cozy ({}) first.", self.needed_by, self.to, ::api::RELEASE)
+/// The update that lets `package` be installed, which `lacking` refused, and then `install` of it, if it's this Calcifer that installs it:
+/// the version it comes to and its one run, for as long as it goes on. Err: why there's no update, and nothing has changed.
+pub(crate) async fn update(api: &Arc<Api>, package: &str, lacking: Error, install: Option<InstallPackageRequest>) -> Result<(String, Run), Error> {
+    match by_hand(api) {
+        true => Err(lacking),
+        false => update_for(api, package, lacking, install).await,
     }
 }
 
-/// The update `wanted` asks, to the Latest release, started once per Calcifer: its run, which the run that needs it waits behind,
-/// and the line that says so, once (`updating cozy 0.25.0 → 0.26.0 for qwen-image-2 0.12.0`). Refused at once, naming the command
-/// that does it by hand, when it can't happen: the Latest unread (offline), of a new major, or older than what's needed; one that
-/// failed is refused with what happened.
-pub(crate) async fn update(api: &Arc<Api>, wanted: &Wanted) -> Result<(Run, Note), Error> {
+/// `update`, whatever build this is.
+pub(crate) async fn update_for(api: &Arc<Api>, package: &str, lacking: Error, install: Option<InstallPackageRequest>) -> Result<(String, Run), Error> {
+    let Some(asks) = lacking.metadata.as_ref().and_then(|said| said["cozy"].as_str()).map(str::to_owned) else {
+        return Err(lacking);
+    };
     let own = ::api::RELEASE;
-    let download = api.machines.download_url.as_deref();
-    let latest = api::update::release(&api::update::dir(download, None)?, None).await.map_err(|e| {
-        let said = format!("{} needs cozy {}, and Cozy couldn't check the latest release: {}", wanted.needed_by, wanted.to, e.message);
-        Error::new(Kind::Unavailable, "cozy_unreachable", said).next("cozy update")
+    let needs = ::api::package_manifest::lacked_cozy(&asks, own).unwrap_or(asks.clone());
+    let latest = api::update::release(&api::update::dir(api.machines.download_url.as_deref(), None)?, None).await.map_err(|e| {
+        let said = format!("{package} needs {needs}, and Cozy couldn't look for it: {} It isn't installed.", sentence(&e.message));
+        Error::new(Kind::Unavailable, "cozy_unreachable", said).cause(e.code.clone())
     })?;
     let to = latest.version;
+    if ::api::package_manifest::check_cozy_compat(&asks, &to).is_err() {
+        let newest = if newer(&to, own) { to.as_str() } else { own };
+        return Err(Error::new(Kind::Conflict, "cozy_not_released", format!("{package} needs {needs}, and the newest there is is {newest}. It isn't installed.")));
+    }
+    if !newer(&to, own) {
+        return Err(lacking);
+    }
     if major(&to) != major(own) {
-        return Err(major_refusal(&wanted.needed_by, &to));
+        let said = format!("{package} needs {needs}. Cozy {to} is a new major version, which Cozy doesn't update itself to, so {package} isn't installed.");
+        return Err(Error::new(Kind::Conflict, "cozy_major_needed", said).remedy("Install it yourself, then install the package again.").next("cozy update"));
     }
-    if newer(&wanted.to, &to) || !newer(&to, own) {
-        let said = format!("{} needs cozy {}, but the latest release is {to}.", wanted.needed_by, wanted.to);
-        return Err(Error::new(Kind::Conflict, "cozy_not_released", said).next("cozy update"));
-    }
-    let note = Note { level: NoteLevel::Info, message: format!("Updating cozy from {own} to {to} for {}.", wanted.needed_by) };
     let calcifer = &api.calcifer;
-    let key = format!("cozy-update-{to}-{}", api.started_ms);
     let store = |e: crate::store::StoreError| Error::internal("calcifer_store", e.to_string());
-    if let Some(row) = calcifer.store().keyed(&key).map_err(store)? {
-        let run = calcifer.record(&row).map_err(crate::runs::refused)?;
-        return match run.status {
-            Status::Failed | Status::Canceled => Err(failure(&run)),
-            // Installed, this Calcifer restarts on it once nothing else is going: asked again of the next.
-            Status::Completed => Err(Error::new(Kind::Unavailable, api::error::STOPPING, format!("cozy {to} is installed. Cozy restarts on it once nothing else is running."))
-                .remedy("Try again once it's back.")),
-            _ => Ok((run, note)),
-        };
+    let ask = CozyUpdate { from: own.into(), to, needed_by: package.to_owned(), install };
+    // Asked again while it goes on: the same.
+    for id in calcifer.maintenance_store().unsettled_here().map_err(store)? {
+        let kept = calcifer.maintenance_store().job(id.as_str()).map_err(store)?;
+        let kept = kept.and_then(|kept| serde_json::from_slice::<RunRequest>(&kept).ok()).filter(|kept| kept.target == job::COZY_UPDATE);
+        if kept.and_then(|kept| serde_json::from_value::<CozyUpdate>(kept.input?.into()).ok()).is_some_and(|going| going == ask)
+            && let Some(row) = calcifer.store().run(id.as_str()).map_err(store)?
+        {
+            return Ok((ask.to, calcifer.record(&row).map_err(crate::runs::refused)?));
+        }
     }
     let hub = Origin::parse(&api.machines.hubs.default_origin())?;
-    let input = CozyUpdate { to, needed_by: wanted.needed_by.clone() };
-    let ask = RunRequest::job(job::COZY_UPDATE, &input, None, hub.to_string(), None);
-    let kept = serde_json::to_vec(&ask).map_err(|e| Error::internal("job_ask", e.to_string()))?;
+    let request = RunRequest::job(job::COZY_UPDATE, &ask, None, hub.to_string(), None);
+    let kept = serde_json::to_vec(&request).map_err(|e| Error::internal("job_ask", e.to_string()))?;
+    let (to, key) = (ask.to.clone(), format!("cozy-update-{}", hex::encode(crate::random())));
     let its = api.clone();
-    let work = move |here: Here| async move { run(&its, input, &here).await };
-    let digest = crate::runs::digest(&ask);
+    let work = move |here: Here| async move { run(&its, ask, &here).await };
+    let digest = crate::runs::digest(&request);
     let run = calcifer.here(None, &key, &digest, job::COZY_UPDATE.into(), crate::store::Task::Update, &hub, kept, work).await.map_err(crate::runs::refused)?.run;
-    Ok((run, note))
+    Ok((to, run))
 }
 
-/// The refusal a failed update ended with, whole.
-fn failure(run: &Run) -> Error {
-    let kept = run.result.as_ref().and_then(|result| serde_json::from_value::<Error>(result["error"].clone()).ok());
-    kept.unwrap_or_else(|| {
-        let reason = run.reason.clone().unwrap_or_default();
-        let error = Error::new(Kind::Unavailable, "cozy_update_failed", format!("Cozy's update didn't finish: {}", reason.message));
-        reason.next.into_iter().fold(error, |error, next| error.next(next))
-    })
+/// An error's message as a sentence of its own.
+fn sentence(message: &str) -> String {
+    format!("{}.", message.trim_end().trim_end_matches('.'))
 }
 
-/// Carries out `ask` as Calcifer's own run `here`: release `ask.to` put in place of the installed binary; then, once nothing else is
-/// going, this run settles and Calcifer restarts on it.
+/// Carries out `ask` as Calcifer's own run `here`. This one goes no further than the restart; the cozy that starts takes the run up again.
 pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<serde_json::Value, Error> {
-    let own = ::api::RELEASE;
-    let by_hand = |error: Error| match error.next.is_empty() {
-        true => error.next("cozy update"),
-        false => error,
-    };
-    // Carried out again by the cozy it updated to: done.
-    if !newer(&ask.to, own) {
-        return Ok(serde_json::to_value(CozyUpdated { from: own.into(), to: own.into() }).unwrap_or_default());
+    let (own, home) = (::api::RELEASE, &api.machines.home);
+    let CozyUpdate { from, to, needed_by, install } = ask;
+    if !newer(&to, own) {
+        let installed = match install {
+            Some(install) => Some(crate::toolbox::install(api, install).await.map_err(|e| {
+                let said = format!("Cozy is now {own}, but {needed_by} couldn't be installed: {}", sentence(&e.message));
+                e.with_message(said)
+            })?),
+            None => None,
+        };
+        return Ok(serde_json::to_value(CozyUpdated { from, to: own.into(), installed }).unwrap_or_default());
     }
-    let binary = installed(&api.machines.home)?;
-    let listed = api.calcifer.listed("local", None, OperationKind::Update, &format!("Cozy {}", ask.to), 0);
-    // Put in place already by this Calcifer's earlier ask, whose record a newer cozy update took (cl-1028): not again.
-    let asked = binary.clone();
-    let in_place = tokio::task::spawn_blocking(move || std::process::Command::new(&asked).arg("--version").output()).await
-        .is_ok_and(|out| out.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == format!("cozy {}", ask.to)));
-    let installed = match in_place {
-        true => ask.to.clone(),
-        false => {
-            let download = api.machines.download_url.as_deref();
-            let dir = api::update::dir(download, Some(&ask.to))?;
-            let latest = api::update::release(&dir, Some(&ask.to)).await.map_err(|e| {
-                Error::new(Kind::Unavailable, "cozy_unreachable", format!("Cozy couldn't download cozy {} for {}: {}", ask.to, ask.needed_by, e.message)).next("cozy update")
-            })?;
-            api::update::install(&api.machines.home, &dir, download, &latest, &binary, &mut |done| listed.moved(done)).await.map_err(by_hand)?.to
-        }
+    let not_installed = |e: Error| {
+        let said = format!("Cozy couldn't be updated to {to}, so {needed_by} isn't installed: {}", sentence(&e.message));
+        e.with_message(said)
     };
-    listed.stage("waiting for what's running");
-    loop {
-        let mut tail = api.calcifer.subscribe();
-        if api.busy_but(here.id.as_str())?.is_none() {
-            break;
+    let listed = api.calcifer.listed("local", None, OperationKind::Update, &format!("Cozy {to}"), 0);
+    let fetched = async {
+        let turn = match api.updating.try_lock() {
+            Ok(turn) => turn,
+            Err(_) => {
+                listed.stage("waits for another update");
+                let turn = api.updating.lock().await;
+                listed.stage("");
+                turn
+            }
+        };
+        let (binary, download) = (installed(home)?, api.machines.download_url.as_deref());
+        let dir = api::update::dir(download, Some(&to))?;
+        let release = api::update::release(&dir, Some(&to)).await?;
+        if api::update::homebrew(&binary).is_none()
+            && let Ok(size) = tensorfs::fetch::length_pinned_now(&api::update::archive_url(&dir, download, &release)).await
+        {
+            listed.sized(size);
         }
+        let staged = api::update::stage(home, &dir, download, &release, &binary, &mut |done| listed.moved(done)).await?;
+        Ok((turn, Some(staged)))
+    };
+    let (_turn, mut staged) = here.stopped_at(&listed, async { fetched.await.map_err(not_installed) }).await?;
+    listed.sized(0);
+    listed.moved(0);
+    listed.stage("trying it out");
+    let program = staged.as_ref().map(|staged: &api::update::Staged| staged.program().to_owned()).unwrap_or_default();
+    if !here.stopped_at(&listed, async { comes_up(api, program).await.map_err(not_installed) }).await? {
+        let said = format!("Cozy {to} doesn't start on this computer, so you stay on Cozy {own}, and {needed_by} isn't installed.");
+        return Err(Error::new(Kind::Unavailable, "cozy_update_refused", said));
+    }
+    loop {
+        listed.stage("ready, waits for what's running");
+        match staged.is_some() {
+            true => here.stopped_at(&listed, idle(api)).await?,
+            // Homebrew's is in place, and it's too late for a Cancel.
+            false => idle(api).await?,
+        }
+        // A Cancel would leave Homebrew in the middle of it.
+        if let Some(homebrews) = staged.take_if(|staged| staged.homebrew() && api.calcifer.past_cancel(&here.id)) {
+            listed.stage("Homebrew installs it");
+            homebrews.activate(home).await.map_err(not_installed)?;
+            continue;
+        }
+        listed.stage("restarting Cozy");
+        if api.restart_on(&mut staged, &here.id).await.map_err(not_installed)? {
+            // It ends here with this Calcifer.
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// `try_out`, again whenever it was ended. Dropped, it ends.
+async fn comes_up(api: &Arc<Api>, program: PathBuf) -> Result<bool, Error> {
+    struct Ends(Arc<Api>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            self.0.calcifer.store().end_trial();
+        }
+    }
+    let _ends = Ends(api.clone());
+    loop {
+        let (its, program) = (api.clone(), program.clone());
+        let tried = tokio::task::spawn_blocking(move || try_out(its.calcifer.store(), &its.machines.home, &program));
+        if let Some(comes_up) = tried.await.map_err(|e| Error::internal("cozy_untried", e.to_string()))?? {
+            return Ok(comes_up);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Once nothing goes on that a restart would interrupt.
+async fn idle(api: &Arc<Api>) -> Result<(), Error> {
+    loop {
+        // What went on a moment ago may have been a request alone.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut tail = api.calcifer.subscribe();
+        if !api.busy().await? {
+            return Ok(());
+        }
+        // A walk's end, or a request's, says nothing here.
         tokio::select! {
             _ = tail.recv() => {}
             () = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
     }
-    // Restarted once this run is settled, as its followers read it: woken by its own events, subscribed before it's read. A record
-    // that never reads settled doesn't keep the new version from starting: after `SETTLE` it restarts all the same, and says so.
-    let (restarting, id) = (api.clone(), here.id.clone());
-    let mut tail = restarting.calcifer.subscribe();
-    tokio::spawn(async move {
-        // Gone is settled: a newer cozy update that completed took its record (cl-1028).
-        let settled = || restarting.calcifer.store().run(id.as_str()).ok().flatten()
-            .is_none_or(|row| restarting.calcifer.record(&row).is_ok_and(|run| matches!(run.status, Status::Completed | Status::Failed | Status::Canceled)));
-        let waited = tokio::time::timeout(SETTLE, async {
-            while !settled() {
-                crate::Calcifer::moved(&mut tail, &id).await;
-            }
-        });
-        if waited.await.is_err() {
-            tracing::warn!(run = %id, "cozy's update restarts Calcifer though its run hasn't read settled after {}s", SETTLE.as_secs());
-        }
-        restarting.restart_updated().await;
-    });
-    Ok(serde_json::to_value(CozyUpdated { from: own.into(), to: installed }).unwrap_or_default())
 }
 
-/// Only a cozy of a new major runs `needed_by`: cozy doesn't update itself across one (Paul, 11-13).
-pub(crate) fn major_refusal(needed_by: &str, cozy: &str) -> Error {
-    let own = ::api::RELEASE;
-    let said = format!("{needed_by} needs cozy {cozy}, a new major version, and cozy {own} doesn't update itself across major versions. Install it yourself.");
-    Error::new(Kind::Conflict, "cozy_major_needed", said).next("cozy update")
+/// A folder a release is tried in, in cozy's home.
+const TRIAL: &str = "update-trial-";
+
+/// A release tried on a copy of what cozy has here (`try_out`). It ends at once, its copy gone, when somebody locks a project or something is
+/// deleted from the store that must leave no trace (`Store::end_trial`): the copy would keep it.
+pub(crate) struct Trial {
+    folder: PathBuf,
+    over: AtomicBool,
+    copying: Mutex<Option<rusqlite::InterruptHandle>>,
+    /// The program, once it runs. Held while the copy is made and the program starts.
+    running: Mutex<Option<Exact>>,
+}
+
+impl Trial {
+    /// Nobody writes into its folder any more once this removes it.
+    pub(crate) fn end(&self) {
+        self.over.store(true, Ordering::Release);
+        let running = loop {
+            match self.running.try_lock() {
+                Ok(running) => break running,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            // Again until it's heard: SQLite forgets one that comes before its work.
+            if let Some(copying) = lock(&self.copying).as_ref() {
+                copying.interrupt();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if let Some(program) = running.as_ref() {
+            let _ = program.kill();
+            while matches!(program.wait_for(Duration::from_secs(1)), Ok(false)) {}
+        }
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+
+    pub(crate) fn copies(&self, by: rusqlite::InterruptHandle) {
+        *lock(&self.copying) = Some(by);
+    }
+
+    pub(crate) fn over(&self) -> bool {
+        self.over.load(Ordering::Acquire)
+    }
+}
+
+/// Whether `program`, a newer cozy, comes up on what this one has here, tried while this one goes on: once, as `cozy calcifer --once`
+/// (`serve::once`), in a folder of its own with a copy of the settings and the store, and no login. It reaches nobody and opens no project.
+/// Nothing of cozy's own is touched, so there's nothing to undo. None: it was ended before it could say.
+pub(crate) fn try_out(store: &crate::store::Store, home: &Home, program: &Path) -> Result<Option<bool>, Error> {
+    let failed = |e: std::io::Error| Error::new(Kind::Unavailable, "cozy_untried", format!("Cozy couldn't try it first: {e}"));
+    let database = home.calcifer().join("state.db");
+    let size: u64 = [database.clone(), home.calcifer().join("state.db-wal")].iter().filter_map(|file| file.metadata().ok()).map(|file| file.len()).sum();
+    // The copy, and as much again for what the newer cozy makes of it.
+    let (takes, free) = (2 * size + (64 << 20), platform::durable::space(home.root()).map_err(|e| failed(std::io::Error::other(e.to_string())))?.free);
+    if free < takes {
+        let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+        return Err(Error::new(Kind::Capacity, "disk_full", format!("Cozy tries it on a copy first, which takes {} MB on the disk, and {} MB are free.", mb(takes), mb(free))));
+    }
+    let folder = tempfile::Builder::new().prefix(TRIAL).tempdir_in(home.root()).map_err(failed)?;
+    let there = Home::at(folder.path());
+    platform::durable::private_dir(&there.calcifer()).map_err(|e| failed(std::io::Error::other(e.to_string())))?;
+    let trial = Arc::new(Trial { folder: folder.path().to_owned(), over: AtomicBool::new(false), copying: Mutex::default(), running: Mutex::default() });
+    store.begin_trial(&trial);
+    let tried = (|| {
+        let mut running = lock(&trial.running);
+        store.copy_to(&database, &there.calcifer().join("state.db"), &trial).map_err(|e| failed(std::io::Error::other(e.to_string())))?;
+        if let Ok(settings) = std::fs::read_to_string(home.config()) {
+            platform::durable::replace(&there.config(), api::config::without_logins(&settings)?.as_bytes(), 0o600).map_err(|e| failed(std::io::Error::other(e.to_string())))?;
+        }
+        if trial.over() {
+            return Ok(false);
+        }
+        let mut child = std::process::Command::new(program).args(["calcifer", "--once", "--home"]).arg(folder.path()).spawn().map_err(failed)?;
+        *running = Birth::of(child.id()).ok().and_then(|birth| Exact::open(&birth).ok().flatten());
+        drop(running);
+        match platform::liveness::supervise_progressing(&mut child, Some(&trial.over), None, platform::liveness::DEFAULT_FLOOR).map_err(failed)? {
+            platform::liveness::Supervised::Exited(status) => Ok(status.success()),
+            _ => Ok(false),
+        }
+    })();
+    let over = trial.over();
+    store.end_trial();
+    drop(folder);
+    if over { Ok(None) } else { tried.map(Some) }
+}
+
+/// What a trial left that the computer went off in.
+pub(crate) fn forget_trials(home: &Home) {
+    let left = std::fs::read_dir(home.root()).into_iter().flatten().flatten().filter(|file| file.file_name().to_string_lossy().starts_with(TRIAL));
+    left.for_each(|folder| drop(std::fs::remove_dir_all(folder.path())));
 }
 
 /// The installed `cozy`, the one Calcifer and the machine run (as the CLI records it): what an update replaces and Calcifer then

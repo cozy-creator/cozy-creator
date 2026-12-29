@@ -2241,8 +2241,7 @@ fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
                 .unwrap()
             };
         // Ground truth x0 = 4.0, eps = 0.0 -> Flow: x(0.8) = 0.8, v = -4.0; VE: x(0.8) = 4.0, eps = 0.0.
-        // Both draw the EXACT SAME noise tensor `z` (identical NoiseStream, slot 0, schedule_index 0, stage 0)
-        // with identical `sig_up` -> `ve_out[i] - flow_out[i]` MUST equal `4.0 - 2.0 == 2.0`!
+        // Both draw the same noise `z`, and put a share of their own of it on the picture, 2.0 and 4.0.
         let flow_out = run_anc(
             SigmaSpace::Flow,
             PredictionKind::Velocity,
@@ -2255,12 +2254,12 @@ fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
             [4.0; 4],
             [0.0; 4],
         );
+        // A flow scales the noise it keeps along with the picture, so more of it is new (Lightricks' and ComfyUI's step).
+        let (new_in_ve, new_in_flow) = (0.390_312_4, 0.445_361_8);
         for i in 0..4 {
-            let diff = ve_out[i] - flow_out[i];
-            assert!(
-                (diff - 2.0).abs() < 1e-4,
-                "EulerAncestral VE - Flow marginal mean diff [{i}] must be 2.0 (4.0 - 2.0), got {diff}"
-            );
+            let z = (ve_out[i] - 4.0) / new_in_ve;
+            let wanted = 2.0 + new_in_flow * z;
+            assert!((flow_out[i] - wanted).abs() < 1e-4, "EulerAncestral in a flow [{i}] must be {wanted} with the noise {z}, got {}", flow_out[i]);
         }
     }
 }

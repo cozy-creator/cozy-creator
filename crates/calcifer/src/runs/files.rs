@@ -160,6 +160,16 @@ fn open_active_writer(path: PathBuf) -> Result<StoreHandle, tensorfs::store::Err
     Ok(StoreHandle { handle, writer: Arc::new(Mutex::new(writer)), _standalone: None })
 }
 
+/// `work` on the store at `root` while no machine runs, taken as a machine's start takes it: whoever else asks for it waits.
+pub(crate) fn without_machine<T>(root: PathBuf, work: impl FnOnce(&Store) -> Result<T, tensorfs::store::Error>) -> Result<T, Error> {
+    let _taking = Handover::begin(None);
+    let held = open_active_writer(root).map_err(unusable)?;
+    work(held.store()).map_err(unusable)
+}
+
+/// Where a project's runs have their inputs, each by its hash.
+pub(crate) const STAGED: &str = ".vault-inputs";
+
 #[derive(serde::Deserialize)]
 pub(crate) struct UploadScope { project: Option<String> }
 
@@ -248,6 +258,29 @@ pub(crate) fn held_for(root: &Path, digest: &Digest) -> Option<PathBuf> {
     in_private.or_else(|| held(digest))
 }
 
+/// When the file at `path` was last written.
+pub(crate) fn changed_ms(path: &Path) -> Option<i64> {
+    let changed = std::fs::metadata(path).and_then(|file| file.modified()).ok()?;
+    Some(changed.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+}
+
+/// The uploads of `gone` that the project in `root` has go: they were deleted for good. One that's being used at this moment stays, and so does one uploaded
+/// after `since_ms`.
+pub(crate) fn forget(root: &Path, gone: &BTreeSet<Digest>, since_ms: i64) -> Result<(), Error> {
+    let uploads = root.join(".vault-uploads");
+    let length = |digest: &Digest| std::fs::metadata(read_only_held(&uploads, digest)?).ok().map(|held| held.len());
+    let since = |object: &ObjectRef| changed_ms(&uploads.join("uses").join(&object.sha256)) > Some(since_ms);
+    let there: Vec<ObjectRef> = gone.iter().filter_map(|digest| Some(object(digest, length(digest)?))).filter(|object| !since(object)).collect();
+    if there.is_empty() { return Ok(()); }
+    let open = PRIVATE_STORES.lock().expect("private upload stores").get(root).cloned();
+    let store = match open.and_then(|open| open.store().clone()) {
+        Some(store) => store,
+        None => open_active_writer(uploads).map_err(unusable)?,
+    };
+    let uses: Vec<String> = there.iter().map(|object| object.sha256.clone()).collect();
+    store.store().retire_objects(&there, &uses, &[]).map(drop).map_err(unusable)
+}
+
 fn held_pinned(store: &Store, digest: &Digest) -> Option<(PathBuf, StorePin)> {
     let path = store.path(&object(digest, 0)).ok()?;
     let object = object(digest, std::fs::metadata(&path).ok()?.len());
@@ -258,6 +291,15 @@ fn held_pinned(store: &Store, digest: &Digest) -> Option<(PathBuf, StorePin)> {
 
 fn held_in(store: &Store, digest: &Digest) -> Option<PathBuf> {
     held_pinned(store, digest).map(|(path, _pin)| path)
+}
+
+/// `bytes` uploaded for the project in `root`: where they are.
+#[cfg(test)]
+pub(crate) fn uploaded(root: &Path, bytes: &[u8]) -> PathBuf {
+    let (store, _) = private_store("a-project", root).unwrap();
+    let object = store.store().put_bytes(bytes).unwrap();
+    store.store().used(&object.sha256, [&object]).unwrap();
+    store.store().path(&object).unwrap()
 }
 
 #[cfg(test)]
@@ -348,7 +390,7 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
     let handle = open_active_writer(root.clone()).map_err(unusable)?;
-    engine::in_process::share(handle.store());
+    engine::in_process::share(handle.store(), None);
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
     now.standalone = Some((root, Arc::downgrade(&standalone), closed));

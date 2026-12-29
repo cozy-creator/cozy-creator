@@ -13,7 +13,7 @@ use cozy_plugin_spec::ModelInputs;
 use cozy_runtime::server::{ServerConfig, parse_child_call_target, serve_listen_once};
 use cozy_wasm_host::WIT_PACKAGE_CONTRACT_VERSION;
 use executor_api::{
-    Answer, Binding, CallInterface, Cancel, Command, Event, Frame, InputFile, Invoke, Json, Kind,
+    Answer, Binding, CallInterface, Cancel, Command, Event, ForgetProject, Frame, GiveBackRam, InputFile, Invoke, Json, Kind,
     Load, PrepareRequest, RESULT_DOCUMENT, Start, read_frame, write_frame,
 };
 use platform::ipc::{LocalListener, LocalStream};
@@ -300,6 +300,7 @@ fn make_invoke(request_id: &str, construction: &str, spool: std::path::PathBuf, 
         inputs,
         trees: BTreeMap::new(),
         sources: BTreeMap::new(),
+        strengths: BTreeMap::new(),
         unbound: BTreeMap::new(),
         weights: BTreeMap::new(),
         destination: String::new(),
@@ -671,16 +672,12 @@ fn wasm_ipc_caches_multiple_compiled_packages_by_sha256_across_start_switches() 
     server_thread.join().unwrap();
 }
 
-#[test]
-fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
-    let tmp = tempfile::tempdir().unwrap();
+/// A worker over a real socket, with a package loaded as `c0` whose call never ends by itself.
+fn worker_with_an_endless_call(dir: &std::path::Path) -> (LocalStream, std::thread::JoinHandle<()>) {
     let wasm_bytes = build_infinite_loop_component();
-    let wasm_path = tmp.path().join("loop.wasm");
+    let wasm_path = dir.join("loop.wasm");
     fs::write(&wasm_path, &wasm_bytes).unwrap();
-    let spool = tmp.path().join("spool");
-    fs::create_dir_all(&spool).unwrap();
-
-    let sock = tmp.path().join("wasm-cancel.sock");
+    let sock = dir.join("wasm-cancel.sock");
     let listener = LocalListener::bind(&sock).unwrap();
 
     let server_thread = std::thread::spawn(move || {
@@ -688,7 +685,6 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
     });
 
     let mut client = LocalStream::connect(&sock).unwrap();
-    let mut cancel_writer = client.try_clone().unwrap();
 
     write_frame(
         &mut client,
@@ -722,6 +718,58 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
         break f;
     };
     assert!(load_r.ok);
+    (client, server_thread)
+}
+
+/// The next reply, past what the worker says of itself.
+fn next_reply(client: &mut LocalStream) -> Frame {
+    loop {
+        let frame: Frame = serde_json::from_slice(&read_frame(&mut *client).unwrap().unwrap()).unwrap();
+        if frame.event != Some(Event::ResidencyReport) {
+            return frame;
+        }
+    }
+}
+
+/// A project that is locked and other programs that need RAM don't wait for the call that runs.
+#[test]
+fn saved_chats_leave_ram_while_a_call_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut client, server_thread) = worker_with_an_endless_call(tmp.path());
+    let spool = tmp.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    const CHAT: usize = 1 << 20;
+    for project in ["locked", "open"] {
+        strassen::author::leave_a_chat(project, CHAT);
+    }
+    let left = |bytes: usize| {
+        let since = Instant::now();
+        while strassen::author::saved_chats_bytes() != bytes as u64 {
+            assert!(since.elapsed() < Duration::from_secs(20), "{} bytes are left", strassen::author::saved_chats_bytes());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    write_frame(&mut client, &Command::Invoke(Box::new(make_invoke("endless", "c0", spool, BTreeMap::new())))).unwrap();
+    write_frame(&mut client, &Command::ForgetProject(ForgetProject { project: "locked".into() })).unwrap();
+    left(CHAT);
+    write_frame(&mut client, &Command::GiveBackRam(GiveBackRam { bytes: CHAT as u64, needed: 0 })).unwrap();
+    left(0);
+    write_frame(&mut client, &Command::Cancel(Cancel { request_id: "endless".into() })).unwrap();
+    // The call was still running: what came after it is answered after it.
+    let ended = next_reply(&mut client);
+    assert_eq!((ended.reply.as_str(), ended.outcome.expect("outcome").terminal.as_str()), ("invoke", "canceled"));
+    assert_eq!(next_reply(&mut client).reply, "forget_project");
+    drop(client);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut client, server_thread) = worker_with_an_endless_call(tmp.path());
+    let mut cancel_writer = client.try_clone().unwrap();
+    let spool = tmp.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
 
     let t0 = Instant::now();
     write_frame(
@@ -1000,6 +1048,7 @@ fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash(
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),

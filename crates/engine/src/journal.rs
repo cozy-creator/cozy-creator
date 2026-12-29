@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     fs, io,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -40,6 +41,9 @@ pub(crate) struct Invocation {
     /// Dev-only: the Runtime's attention capture spec, passed to the executor verbatim.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attention_capture: String,
+    /// What of models its person agreed to download for it and what it calls to their own computer (`RunSpec::downloads`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub downloads: api::machine::Allowed,
     /// An explicit run GPU group; zero selects the package's widest supported group.
     #[serde(default)]
     pub gpus: u32,
@@ -97,6 +101,12 @@ pub(crate) struct InputFile {
     pub length: u64,
     pub media_type: String,
     pub order: u32,
+}
+
+impl From<api::machine::InputFile> for InputFile {
+    fn from(file: api::machine::InputFile) -> Self {
+        Self { input_id: file.field, digest: file.digest, length: file.length, media_type: file.media_type, order: file.order }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -432,92 +442,55 @@ pub(crate) struct FunctionRead {
     pub bytes: u64,
 }
 
-/// What a completed root did with its time, by its own and its calls' records and measurements
-/// (cl-816, release owner 11-09). `compute_ms`: its time running less what it spent, while no call
-/// computed, waiting for a GPU lane (its `gpu` log), for its calls' weights to download (`fetched`),
-/// on their executors' start (claimed to running), and building weights onto the GPUs. What recurs
-/// warm (a call's own preparation, its dispatch, a kept executor) is compute. `load_ms`: its own and
-/// its calls' executor starts and builds, which a machine without its weights quotes again with their
-/// download.
+/// What a completed root did with its time, by its record and its calls as its log has them (cl-816, release owner 11-09).
+/// `waited_ms`: of its time running, that in which its calls only waited and none computed. A call waits from being asked until it
+/// starts, whatever for (a GPU, its weights, its executor), and while its weights download. `load_ms`: its own and its calls' executor
+/// starts, which a machine without its weights quotes again with their download.
 struct Ran {
-    compute_ms: u64,
+    waited_ms: u64,
     load_ms: u64,
 }
 
+/// A settled call of a run, however deep, as the run's log has it (`calls::record_call`).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Called {
+    request: String,
+    /// The `request` of whoever called it.
+    parent: String,
+    called_unix_ms: u64,
+    starting_unix_ms: u64,
+    /// 0: answered without running (memoized, refused).
+    started_unix_ms: u64,
+    finished_unix_ms: u64,
+    fetched: Option<Span>,
+}
+
 impl Ran {
-    fn of(tx: &rusqlite::Transaction<'_>, root: &Execution) -> io::Result<Self> {
-        let mut statement = tx
-            .prepare("SELECT e.record,m.measurements FROM executions e LEFT JOIN run_measurements m ON m.execution=e.id WHERE json_extract(e.invocation,'$.parent')=?1")
-            .map_err(db_error)?;
-        let calls = statement
-            .query_map([&root.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)))
-            .map_err(db_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_error)?;
-        let own: Option<Vec<u8>> = tx
-            .query_row("SELECT measurements FROM run_measurements WHERE execution=?1", [&root.id], |row| row.get(0))
-            .optional()
-            .map_err(db_error)?;
-        let (mut idle, mut running, mut builds, mut loads) = (lane_waits(tx, &root.id)?, vec![], vec![], vec![]);
-        let mut spent = |record: &Execution, measured: Option<&[u8]>, idle: &mut Vec<Span>| {
-            let start = (record.starting_at_ms > 0).then_some((record.starting_at_ms, record.started_at_ms));
-            let build = built(measured);
-            builds.extend(build);
-            idle.extend(start.into_iter().chain(build));
-            loads.extend(start.into_iter().chain(build));
-        };
-        spent(root, own.as_deref(), &mut idle);
-        for (call, measured) in &calls {
-            let call = decoded_execution(call)?;
-            // A call answered without running (memoized, refused) took no time of its own.
-            if call.started_at_ms == 0 {
-                continue;
+    fn of(connection: &Connection, root: &Execution) -> io::Result<Self> {
+        let calls: Vec<Called> = (stored(connection, CALLS, &root.id, 0)?.iter()).filter_map(|call| serde_json::from_slice(&call.product).ok()).collect();
+        // One that called others computes where they do.
+        let callers: HashSet<&str> = calls.iter().map(|call| call.parent.as_str()).collect();
+        let (mut waited, mut computed, mut loads) = (vec![], vec![], vec![(root.starting_at_ms, root.started_at_ms)]);
+        for call in calls.iter().filter(|call| call.started_unix_ms > 0) {
+            loads.push((call.starting_unix_ms, call.started_unix_ms));
+            waited.push((call.called_unix_ms, call.started_unix_ms));
+            waited.extend(call.fetched);
+            if !callers.contains(call.request.as_str()) {
+                let (from, to) = call.fetched.unwrap_or_default();
+                computed.extend([(call.started_unix_ms, call.finished_unix_ms.min(from)), (call.started_unix_ms.max(to), call.finished_unix_ms)]);
             }
-            running.push((call.started_at_ms, call.finished_at_ms.max(call.started_at_ms)));
-            idle.extend(call.fetched);
-            spent(&call, measured.as_deref(), &mut idle);
         }
         let within = |spans: &[Span], (from, to): Span| -> Vec<Span> {
             spans.iter().map(|&(a, b)| (a.max(from), b.min(to))).collect()
         };
-        let window = (root.started_at_ms, root.finished_at_ms);
-        let (idle, running, builds) = (within(&idle, window), within(&running, window), within(&builds, window));
-        // What of `idle` no call spent computing: builds count as idle even inside a call's run.
-        let lost = covered(&[&idle[..], &running[..]].concat()) - covered(&[&running[..], &builds[..]].concat()) + covered(&builds);
+        let running = (root.started_at_ms, root.finished_at_ms);
+        let (waited, computed) = (within(&waited, running), within(&computed, running));
+        loads.retain(|(starting, _)| *starting > 0);
         Ok(Ran {
-            compute_ms: root.executed_ms.saturating_sub(lost),
+            waited_ms: covered(&[&waited[..], &computed[..]].concat()) - covered(&computed),
             load_ms: covered(&within(&loads, (root.accepted_at_ms, root.finished_at_ms))),
         })
-    }
-}
-
-/// When root `id` waited for a GPU lane, as its `gpu` log says: from each `wait` to the `grant` after it.
-fn lane_waits(tx: &rusqlite::Transaction<'_>, id: &str) -> io::Result<Vec<Span>> {
-    let mut statement = tx.prepare("SELECT at_ms,record FROM run_logs WHERE execution=?1 ORDER BY sequence").map_err(db_error)?;
-    let rows = statement
-        .query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
-        .map_err(db_error)?;
-    let (mut waits, mut since) = (vec![], None);
-    for row in rows {
-        let (at, record) = row.map_err(db_error)?;
-        let Ok(entry) = serde_json::from_slice::<Value>(&record) else { continue };
-        match entry["gpu"]["state"].as_str() {
-            Some("wait") => since = since.or(Some(at.max(0) as u64)),
-            Some("grant") => waits.extend(since.take().map(|from| (from, at.max(0) as u64))),
-            _ => {}
-        }
-    }
-    Ok(waits)
-}
-
-/// A construction's build onto the GPUs, as its measurements say (`execution.construction`), Unix ms.
-/// An executor serving several calls carries its build: a caller keeps what falls in its own time.
-fn built(measured: Option<&[u8]>) -> Option<Span> {
-    let measured: Value = serde_json::from_slice(measured?).ok()?;
-    let construction = &measured["execution"]["construction"];
-    match (construction["prepare_ms"].as_f64(), construction["prepared_unix_ms"].as_f64()) {
-        (Some(ms), Some(end)) if ms > 0.0 => Some(((end - ms).max(0.0) as u64, end as u64)),
-        _ => None,
     }
 }
 
@@ -534,6 +507,24 @@ fn covered(spans: &[Span]) -> u64 {
         reach = reach.max(b);
     }
     total
+}
+
+/// A run's settled calls after a sequence, oldest first.
+const CALLS: &str = "SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence";
+
+/// What `query` reads of run `id` after sequence `after`.
+fn stored(connection: &Connection, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+    let mut statement = connection.prepare(query).map_err(db_error)?;
+    let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
+    let after = i64::try_from(after).unwrap_or(i64::MAX);
+    let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
+    private_journal::all(rows.filter_map(|row| {
+        let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
+            Ok(StoredProduct { sequence, at_ms, product: read_payload(connection, id, &format!("{kind}:{sequence}"), &body)? })
+        });
+        // Lost with the power, as its row might have been.
+        (!matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound)).then_some(read)
+    }))
 }
 
 /// A function's key in `root_times`: `<package>/<entrypoint>`, any release.
@@ -580,6 +571,9 @@ pub(crate) struct Account {
     /// The disk had no room for its needs, and none of them came for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// Its person hasn't agreed to download so much to their own computer (`reclaim::agreed`): for a root, what it calls counts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unagreed: bool,
 }
 
 /// Weights arriving for a run (`access::meter`): their repositories, and the bytes here of their
@@ -3722,7 +3716,7 @@ impl Journal {
         }
         tx.execute(
             "INSERT OR REPLACE INTO root_times(execution,function,width,size,ms,load_ms,memory_limit_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![record.id, function, record.width, size, ran.compute_ms as i64, ran.load_ms as i64, memory_limit_bytes],
+            params![record.id, function, record.width, size, record.executed_ms.saturating_sub(ran.waited_ms) as i64, ran.load_ms as i64, memory_limit_bytes],
         )
         .map_err(db_error)?;
         Ok(())
@@ -4204,13 +4198,17 @@ impl Journal {
         )?;
         Ok(appended.then_some(record.revision))
     }
+    /// Of ended root `record`'s time running, that in which it only waited for its calls (`Ran`), in ms.
+    pub(crate) fn waited(&self, record: &Execution) -> io::Result<u64> {
+        Ok(Ran::of(&self.connection, record)?.waited_ms)
+    }
     /// The execution's settled calls after sequence `after`, oldest first.
     pub(crate) fn calls(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        self.stored("SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
+        stored(&self.connection, CALLS, id, after)
     }
     /// Its log lines, likewise.
     pub(crate) fn logs(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        self.stored("SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
+        stored(&self.connection, "SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
 
     /// What the execution's executor measured of its latest attempt (`run watch`).
@@ -4235,7 +4233,7 @@ impl Journal {
 
     /// Its outputs, likewise.
     pub(crate) fn products(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        self.stored("SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
+        stored(&self.connection, "SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
     /// Does `then` once, as this connection comes to read `table`.
     #[cfg(test)]
@@ -4251,19 +4249,6 @@ impl Journal {
             Authorization::Allow
         };
         self.connection.authorizer(Some(hook)).unwrap();
-    }
-    fn stored(&self, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
-        let mut statement = self.connection.prepare(query).map_err(db_error)?;
-        let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
-        let after = i64::try_from(after).unwrap_or(i64::MAX);
-        let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
-        private_journal::all(rows.filter_map(|row| {
-            let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
-                Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
-            });
-            // Lost with the power, as its row might have been.
-            (!matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound)).then_some(read)
-        }))
     }
 
     /// Only one dispatcher can claim a never-started attempt, on `width` GPUs.
@@ -4380,7 +4365,7 @@ impl Journal {
     /// was fetched for it too.
     pub(crate) fn needs(&mut self, id: &str, account: Account) -> io::Result<()> {
         self.update(id, |record| {
-            if record.state.terminal() || record.needs.is_some() {
+            if record.state.terminal() || record.needs.is_some() && !account.unagreed {
                 return Ok(false);
             }
             record.needs = Some(account);
@@ -4777,6 +4762,10 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
@@ -5045,6 +5034,7 @@ mod tests {
                 lane: "bf16".into(),
                 precision: "bf16".into(),
                 components: vec!["transformer".into()],
+                strength: None,
             }],
             unbound: BTreeMap::new(),
             degree: 1,

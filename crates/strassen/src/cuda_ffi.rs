@@ -26,9 +26,9 @@ pub use crate::kernels::abi::{
     FnStrassenFusedResidualRmsNormAdalnFp8, FnStrassenFusedTanhGateResidualBf16,
     FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32, FnStrassenLokrExpandChunk,
     FnStrassenLoraBakeFp8Rowwise, FnStrassenLoraBakeInt8Convrot, FnStrassenLoraBakeNvfp4,
-    FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d, FnStrassenNvfp4Gemm,
+    FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d,
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
-    FnStrassenStreamTail, FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
+    FnStrassenStreamTail, FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
     SidecarError, SidecarKernelCapability, SidecarManifest,
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
@@ -70,80 +70,31 @@ pub type CublasLtMatmulPreference = *mut c_void;
 /// 64-bit CUDA device virtual address (`CUdeviceptr`).
 pub type CuDevicePtr = u64;
 
-/// Safe device-pointer descriptor for `StrassenKernelOps::lora_bake_*` entrypoints.
-#[derive(Debug, Clone, Copy)]
+/// The change a `StrassenKernelOps::lora_bake_*` call adds to a weight, as addresses on the card.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LoraBakeDeltaArgs {
+    /// F32 `[rows, rank]`, with its strength in it.
     pub up: Option<CuDevicePtr>,
+    /// F32 `[rank, cols]`.
     pub down: Option<CuDevicePtr>,
     pub rank: i32,
-    pub alpha: f32,
-    pub lokr_w1: Option<CuDevicePtr>,
-    pub lokr_w2: Option<CuDevicePtr>,
-    pub lokr_row_idx: Option<CuDevicePtr>,
-    pub lokr_w1_rows: i32,
-    pub lokr_w1_cols: i32,
-    pub lokr_w2_rows: i32,
-    pub lokr_w2_cols: i32,
-    pub lokr_scale: f32,
-    pub dense_delta: Option<CuDevicePtr>,
-    pub dense_delta_is_bf16: bool,
-    pub dense_scale: f32,
+    /// F32 `[rows, cols]`: the product, instead of its factors.
+    pub dense: Option<CuDevicePtr>,
+    /// F32 `[rows]`, for `int8.convrot`: a DoRA's gain on the weight itself.
     pub row_gain: Option<CuDevicePtr>,
-    pub grid: crate::adapter::QuantBakeGrid,
     /// What the rounding draws from (`MergeRounding`).
     pub seed: u32,
 }
 
-impl Default for LoraBakeDeltaArgs {
-    fn default() -> Self {
-        Self {
-            up: None,
-            down: None,
-            rank: 0,
-            alpha: 1.0,
-            lokr_w1: None,
-            lokr_w2: None,
-            lokr_row_idx: None,
-            lokr_w1_rows: 0,
-            lokr_w1_cols: 0,
-            lokr_w2_rows: 0,
-            lokr_w2_cols: 0,
-            lokr_scale: 1.0,
-            dense_delta: None,
-            dense_delta_is_bf16: false,
-            dense_scale: 1.0,
-            row_gain: None,
-            grid: crate::adapter::QuantBakeGrid::Refit,
-            seed: 0,
-        }
-    }
-}
-
 impl LoraBakeDeltaArgs {
-    fn to_abi(&self) -> StrassenLoraBakeDelta {
+    fn to_abi(self) -> StrassenLoraBakeDelta {
+        let f32s = |p: Option<CuDevicePtr>| p.map_or(std::ptr::null(), |p| p as *const f32);
         StrassenLoraBakeDelta {
-            up: self.up.map_or(std::ptr::null(), |p| p as *const f32),
-            down: self.down.map_or(std::ptr::null(), |p| p as *const f32),
+            up: f32s(self.up),
+            down: f32s(self.down),
+            dense: f32s(self.dense),
+            row_gain: f32s(self.row_gain),
             rank: self.rank,
-            alpha: self.alpha,
-            lokr_w1: self.lokr_w1.map_or(std::ptr::null(), |p| p as *const f32),
-            lokr_w2: self.lokr_w2.map_or(std::ptr::null(), |p| p as *const f32),
-            lokr_row_idx: self
-                .lokr_row_idx
-                .map_or(std::ptr::null(), |p| p as *const i32),
-            lokr_w1_rows: self.lokr_w1_rows,
-            lokr_w1_cols: self.lokr_w1_cols,
-            lokr_w2_rows: self.lokr_w2_rows,
-            lokr_w2_cols: self.lokr_w2_cols,
-            lokr_scale: self.lokr_scale,
-            dense_delta: self
-                .dense_delta
-                .map_or(std::ptr::null(), |p| p as *const c_void),
-            dense_delta_is_bf16: i32::from(self.dense_delta_is_bf16),
-            dense_scale: self.dense_scale,
-            row_gain: self.row_gain.map_or(std::ptr::null(), |p| p as *const f32),
-            rounding_mode: StrassenLoraBakeDelta::ROUND_STOCHASTIC,
-            grid_mode: self.grid.to_abi(),
             seed: self.seed,
         }
     }
@@ -384,6 +335,8 @@ type FnCuEventSynchronize = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventElapsedTime = unsafe extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult;
 type FnCuMemcpyHtoDAsync =
     unsafe extern "system" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
+type HostFunc = unsafe extern "system" fn(*mut c_void);
+type FnCuLaunchHostFunc = unsafe extern "system" fn(CuStream, HostFunc, *mut c_void) -> CuResult;
 type FnCuMemcpyDtoHAsync =
     unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
 type FnCuMemcpyDtoDAsync =
@@ -482,6 +435,7 @@ pub struct CudaDriver {
     cu_event_elapsed_time: FnCuEventElapsedTime,
     cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
+    cu_launch_host_func: FnCuLaunchHostFunc,
     cu_memcpy_dtod_async: FnCuMemcpyDtoDAsync,
     cu_memcpy_2d_async: FnCuMemcpy2DAsync,
     cu_memset_d8_async: FnCuMemsetD8Async,
@@ -686,6 +640,7 @@ impl CudaDriver {
             cu_event_elapsed_time: sym!(b"cuEventElapsedTime\0", FnCuEventElapsedTime),
             cu_memcpy_htod_async: sym!(b"cuMemcpyHtoDAsync_v2\0", FnCuMemcpyHtoDAsync),
             cu_memcpy_dtoh_async: sym!(b"cuMemcpyDtoHAsync_v2\0", FnCuMemcpyDtoHAsync),
+            cu_launch_host_func: sym!(b"cuLaunchHostFunc\0", FnCuLaunchHostFunc),
             cu_memcpy_dtod_async: sym!(b"cuMemcpyDtoDAsync_v2\0", FnCuMemcpyDtoDAsync),
             cu_memcpy_2d_async: sym!(b"cuMemcpy2DAsync_v2\0", FnCuMemcpy2DAsync),
             cu_memset_d8_async: sym!(b"cuMemsetD8Async\0", FnCuMemsetD8Async),
@@ -2274,6 +2229,107 @@ pub struct PinnedHostBuf {
 /// A number in page-locked memory that kernels raise and the host reads.
 pub(crate) struct PinnedCounter(PinnedHostBuf);
 
+/// Page-locked RAM in equal pieces, which several threads fill and the card copies from. How long they are changes with who uses it.
+pub(crate) struct LockedPieces {
+    buf: PinnedHostBuf,
+    each: std::sync::RwLock<usize>,
+    filling: Vec<std::sync::Mutex<()>>,
+}
+
+impl LockedPieces {
+    /// `None` if `count` pieces of `most` bytes can't be page-locked.
+    pub(crate) fn new(driver: Arc<CudaDriver>, count: usize, most: usize, budget: &Arc<varena::PinnedHostBudget>) -> Result<Option<Self>> {
+        let buf = PinnedHostBuf::try_alloc_zeroed_budgeted(driver, count * most, budget)?;
+        Ok(buf.map(|buf| Self { buf, each: Default::default(), filling: (0..count).map(|_| Default::default()).collect() }))
+    }
+
+    pub(crate) fn have_room_for(&self, each: usize) -> bool {
+        self.filling.len() * each <= self.buf.bytes
+    }
+
+    pub(crate) fn buf(&self) -> &PinnedHostBuf {
+        &self.buf
+    }
+
+    /// From now on they are of `each` bytes, one right behind the other.
+    pub(crate) fn lay_out(&self, each: usize) {
+        assert!(self.have_room_for(each), "pieces of {each} bytes");
+        *self.each.write().unwrap_or_else(std::sync::PoisonError::into_inner) = each;
+    }
+
+    /// Lets `fill` write piece `at`. The caller sees to it that the card has done with what it copies from there.
+    pub(crate) fn fill<R>(&self, at: usize, fill: impl FnOnce(&mut [u8]) -> R) -> R {
+        let each = self.each.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _alone = self.filling[at].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: inside the buffer, as `at` has a lock and `lay_out` asked for the room of all. Nobody else writes this piece while its
+        // lock is held, nor another that overlaps it, as their length can't change while `each` is held.
+        fill(unsafe { std::slice::from_raw_parts_mut(self.buf.ptr.add(at * *each), *each) })
+    }
+}
+
+type HostWork = Box<dyn Fn(&[i32], &mut [i32]) + Send + Sync>;
+
+/// Work on the host in the middle of a stream's, also of a captured one's: it gets a table from the card and gives back another.
+/// Like everything else that a captured graph names, it goes only once the graph has.
+pub(crate) struct HostStep {
+    at_work: Box<HostStepWork>,
+    on_card: DeviceBuf,
+    stream: StreamHandle,
+}
+
+struct HostStepWork {
+    from_card: PinnedHostBuf,
+    to_card: PinnedHostBuf,
+    /// May use no CUDA, nor take a lock that a thread holds which waits for the stream.
+    work: HostWork,
+}
+
+impl HostStep {
+    /// `takes` and `gives`: the words of both tables.
+    pub(crate) fn new(driver: Arc<CudaDriver>, device: CuDevice, stream: StreamHandle, takes: usize, gives: usize, work: HostWork) -> Result<Self> {
+        let from_card = PinnedHostBuf::alloc_zeroed(Arc::clone(&driver), takes * 4)?;
+        let to_card = PinnedHostBuf::alloc_zeroed(Arc::clone(&driver), gives * 4)?;
+        let on_card = DeviceBuf::alloc_on_stream(driver, device, gives * 4, stream)?;
+        Ok(Self { at_work: Box::new(HostStepWork { from_card, to_card, work }), on_card, stream })
+    }
+
+    /// Puts it on its stream, with the table at `table`. Returns where the other one lies then.
+    pub(crate) fn queue(&self, table: CuDevicePtr) -> Result<CuDevicePtr> {
+        let (driver, at_work) = (&self.on_card.driver, &*self.at_work);
+        // Before anything is put there: `raw` takes the same lock as that does.
+        let stream = self.stream.raw();
+        // SAFETY: both page-locked tables and the one on the card are as long as what is copied and live as long as this, which waits for
+        // the stream before it goes; so is `at_work`, which is what the function expects.
+        unsafe {
+            driver.memcpy_dtoh_async(at_work.from_card.ptr.cast(), table, at_work.from_card.bytes, stream)?;
+            let data = std::ptr::from_ref(at_work).cast_mut().cast();
+            check_cu("cuLaunchHostFunc", other_work(stream, || (driver.cu_launch_host_func)(stream, HostStepWork::run, data)))?;
+            driver.memcpy_htod_async(self.on_card.ptr(), at_work.to_card.ptr.cast(), at_work.to_card.bytes, stream)?;
+        }
+        Ok(self.on_card.ptr())
+    }
+}
+
+impl HostStepWork {
+    unsafe extern "system" fn run(data: *mut c_void) {
+        // SAFETY: `queue` gave it, and nothing else reads or writes the two tables between the stream's copies.
+        let (this, takes, gives) = unsafe {
+            let this = &*data.cast::<Self>();
+            let words = |buf: &PinnedHostBuf| (buf.ptr.cast::<i32>(), buf.bytes / 4);
+            let ((from, n), (to, m)) = (words(&this.from_card), words(&this.to_card));
+            (this, std::slice::from_raw_parts(from, n), std::slice::from_raw_parts_mut(to, m))
+        };
+        // The driver's thread can't take a panic.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (this.work)(takes, gives)));
+    }
+}
+
+impl Drop for HostStep {
+    fn drop(&mut self) {
+        let _ = self.on_card.driver.synchronize_stream(self.stream);
+    }
+}
+
 impl PinnedCounter {
     pub(crate) fn new(driver: Arc<CudaDriver>) -> Result<Self> {
         PinnedHostBuf::alloc_zeroed(driver, 4).map(Self)
@@ -2308,6 +2364,27 @@ unsafe impl Send for PinnedHostBuf {}
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
+    /// Copies `len` bytes at `from` on the card to `at` in here, on `stream`, which isn't waited for. Until it's done with them the
+    /// buffer has to stay, and nobody else may touch these bytes: a step's plan proves the order of all copies on its stream
+    /// (`exec::check`), and whoever drops the buffer waits for the stream first.
+    pub(crate) fn copy_from_device(&self, at: usize, from: CuDevicePtr, len: usize, stream: StreamHandle) -> Result<()> {
+        self.holds(at, len, from, stream)?;
+        // SAFETY: the bytes lie in this buffer, by the check above, and stay there as said above.
+        unsafe { self.driver.memcpy_dtoh_async(self.ptr.add(at).cast(), from, len, stream.raw()) }
+    }
+
+    /// Copies `len` bytes at `at` in here to `to` on the card, as [`Self::copy_from_device`] does the other way.
+    pub(crate) fn copy_to_device(&self, at: usize, to: CuDevicePtr, len: usize, stream: StreamHandle) -> Result<()> {
+        self.holds(at, len, to, stream)?;
+        // SAFETY: as above.
+        unsafe { self.driver.memcpy_htod_async(to, self.ptr.add(at).cast(), len, stream.raw()) }
+    }
+
+    fn holds(&self, at: usize, len: usize, on_card: CuDevicePtr, stream: StreamHandle) -> Result<()> {
+        let fits = at.checked_add(len).is_some_and(|end| end <= self.bytes) && on_card != 0 && !stream.raw().is_null();
+        if fits { Ok(()) } else { Err(Error::Kernel(format!("a page-locked buffer of {} bytes has no {len} at {at}, or there's no stream", self.bytes))) }
+    }
+
     /// Copies into rows of `pitch` bytes from the card: row `i` begins with row `i` of each of `parts`, an address and a
     /// row's bytes, side by side; what follows stays. Returns when the copies are done.
     pub(crate) fn copy_rows_from_device(
@@ -3726,6 +3803,7 @@ pub enum CublasDataType {
     I8 = 3,
     Bf16 = 14,
     Fp8E4M3 = 28,
+    Fp4E2M1 = 33,
 }
 
 /// NVIDIA `cublasComputeType_t` numeric codes (CUDA 12/13 ABI).
@@ -3738,6 +3816,7 @@ pub enum CublasComputeType {
 
 const CUBLAS_OP_N: c_int = 0;
 const CUBLAS_OP_T: c_int = 1;
+const CUBLASLT_MATMUL_DESC_POINTER_MODE: c_int = 2;
 const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
@@ -3749,7 +3828,13 @@ static ONE_ZERO_F32: [f32; 2] = [1.0, 0.0];
 static ONE_ZERO_I32: [i32; 2] = [1, 0];
 const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: c_int = 31;
+const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: c_int = 32;
+const CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3: c_int = 1;
+const CUBLASLT_POINTER_MODE_DEVICE: c_int = 1;
 const CUBLASLT_EPILOGUE_BIAS: c_uint = 4;
+/// The alignment cuBLASLt's bias epilogue needs.
+const QUANT_BIAS_ALIGN: CuDevicePtr = 16;
 const CUBLAS_STATUS_INVALID_VALUE: c_int = 7;
 const CUBLAS_STATUS_NOT_SUPPORTED: c_int = 15;
 const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
@@ -3836,6 +3921,8 @@ enum CublasLtScaleMode {
     None,
     /// Per-tensor scalar F32 A/B scaling (`SCALAR_32F`, e.g. `linear_fp8_e4m3`).
     Scalar { has_a_scale: bool, has_b_scale: bool },
+    /// An E4M3 scale per 16 values of A and of B (`VEC16_UE4M3`), with `alpha` and `beta` on the card.
+    PerSixteen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4673,6 +4760,104 @@ impl CublasLt {
         )
     }
 
+    fn nvfp4_plan(&self, [m, n, k]: [usize; 3], has_bias: bool, max_workspace_bytes: usize) -> Result<Arc<CachedCublasLtPlan>> {
+        let key = CublasLtPlanKey {
+            a_type: CublasDataType::Fp4E2M1,
+            b_type: CublasDataType::Fp4E2M1,
+            out_type: CublasDataType::Bf16,
+            compute_type: CublasComputeType::F32,
+            scale_type: CublasDataType::F32,
+            trans_w: true,
+            has_bias,
+            scale_mode: CublasLtScaleMode::PerSixteen,
+            m,
+            n,
+            k,
+            x_stride: k,
+            w_stride: k,
+            y_stride: n,
+            max_workspace_bytes,
+        };
+        // cuBLASLt only takes a bias's alignment from its address here. The real one is set for each product.
+        let plan = self.get_or_build_plan(key, has_bias.then_some(QUANT_BIAS_ALIGN), None, None)?;
+        if !plan.supported || plan.workspace_size > max_workspace_bytes {
+            return Err(Error::Unsupported(format!("cuBLASLt has no NVFP4 product for {m}x{n}x{k} (bias: {has_bias})")));
+        }
+        Ok(plan)
+    }
+
+    /// Builds the plan of a [`Self::linear_nvfp4`], or says that there is none.
+    pub fn prepare_linear_nvfp4(&self, shape: [usize; 3], has_bias: bool, max_workspace_bytes: usize) -> Result<()> {
+        self.nvfp4_plan(shape, has_bias, max_workspace_bytes).map(drop)
+    }
+
+    /// `y[m, n] = alpha * x[m, k] @ w[n, k]^T + bias` in BF16, `x` and `w` in NVFP4: each low-first E2M1 values and an E4M3 scale per 16 of
+    /// them, in cuBLASLt's order. `alpha` and `zero` are F32 on the card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_nvfp4(
+        &self,
+        [x, x_scales]: [CuDevicePtr; 2],
+        [w, w_scales, alpha]: [CuDevicePtr; 3],
+        zero: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        y: CuDevicePtr,
+        shape: [usize; 3],
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if shape.contains(&0) {
+            return Ok(());
+        }
+        let given = [x, x_scales, w, w_scales, alpha, zero, y];
+        if given.contains(&0) || bias.is_some_and(|b| b == 0 || !b.is_multiple_of(QUANT_BIAS_ALIGN)) {
+            return Err(Error::Kernel(format!("NVFP4 product of {given:x?} with bias {bias:x?}")));
+        }
+        let plan = self.nvfp4_plan(shape, bias.is_some(), workspace.bytes())?;
+        let (Some(algo), Some(lock)) = (plan.algo.as_ref(), plan.desc_lock.as_ref()) else {
+            return Err(Error::Kernel("an NVFP4 plan without an algorithm".into()));
+        };
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let addresses = [
+            (CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, Some(w_scales)),
+            (CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, Some(x_scales)),
+            (CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias),
+        ];
+        for (attr, address) in addresses {
+            let Some(address) = address else { continue };
+            let address = address as *const c_void;
+            // SAFETY: `plan` keeps the descriptor alive, the lock keeps others from it, and the attribute is an address.
+            check_cublas("cublasLtMatmulDescSetAttribute(NVFP4 address)", unsafe {
+                (self.desc_set_attr)(
+                    plan.desc,
+                    attr,
+                    (&address as *const *const c_void).cast(),
+                    std::mem::size_of::<*const c_void>(),
+                )
+            })?;
+        }
+        // SAFETY: `plan` keeps the descriptors alive; the caller's addresses hold `shape` as described, on `stream`.
+        check_cublas("cublasLtMatmul(NVFP4)", unsafe {
+            (self.matmul)(
+                self.handle,
+                plan.desc,
+                alpha as *const c_void,
+                w as *const c_void,
+                plan.a_layout,
+                x as *const c_void,
+                plan.b_layout,
+                zero as *const c_void,
+                y as *const c_void,
+                plan.c_layout,
+                y as *mut c_void,
+                plan.c_layout,
+                algo,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        })
+    }
+
     /// Row-major BF16 matrix multiplication `Y[M, N] = X[M, K] @ B[K, N]` (non-transposed B)
     /// using FP32 accumulation (`CUDA_R_16BF`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
     ///
@@ -5027,7 +5212,7 @@ impl CublasLt {
         sample_a_scale_ptr: Option<CuDevicePtr>,
         sample_b_scale_ptr: Option<CuDevicePtr>,
     ) -> Result<CachedCublasLtPlan> {
-        let is_fp8 = matches!(key.a_type, CublasDataType::Fp8E4M3)
+        let narrow = matches!(key.a_type, CublasDataType::Fp8E4M3 | CublasDataType::Fp4E2M1)
             || matches!(key.b_type, CublasDataType::Fp8E4M3);
         let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
         // SAFETY: Valid out-pointer and ABI enum codes.
@@ -5071,6 +5256,31 @@ impl CublasLt {
             })?;
             match key.scale_mode {
                 CublasLtScaleMode::None => {}
+                CublasLtScaleMode::PerSixteen => {
+                    for (attr, value) in [
+                        (CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3),
+                        (CUBLASLT_MATMUL_DESC_B_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3),
+                        (CUBLASLT_MATMUL_DESC_POINTER_MODE, CUBLASLT_POINTER_MODE_DEVICE),
+                    ] {
+                        // SAFETY: `desc` is live and these attributes are 32-bit values.
+                        check_cublas("cublasLtMatmulDescSetAttribute(NVFP4)", unsafe {
+                            (self.desc_set_attr)(desc, attr, (&value as *const c_int).cast(), std::mem::size_of::<c_int>())
+                        })?;
+                    }
+                    // Without an address there is no algorithm. The real ones are set for each product.
+                    let aligned = 256 as *const c_void;
+                    for attr in [CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER] {
+                        // SAFETY: `desc` is live, the attribute is an address, and finding an algorithm doesn't read there.
+                        check_cublas("cublasLtMatmulDescSetAttribute(NVFP4 address)", unsafe {
+                            (self.desc_set_attr)(
+                                desc,
+                                attr,
+                                (&aligned as *const *const c_void).cast(),
+                                std::mem::size_of::<*const c_void>(),
+                            )
+                        })?;
+                    }
+                }
                 CublasLtScaleMode::Scalar {
                     has_a_scale,
                     has_b_scale,
@@ -5221,7 +5431,7 @@ impl CublasLt {
                     &mut returned_count,
                 )
             };
-            if (is_fp8 && is_cublas_unsupported(status))
+            if (narrow && is_cublas_unsupported(status))
                 || (key.has_bias && status == CUBLAS_STATUS_NOT_SUPPORTED)
             {
                 plan_unsupported = true;
@@ -5250,7 +5460,7 @@ impl CublasLt {
         } else {
             None
         };
-        let requires_algo = key.has_bias || is_fp8;
+        let requires_algo = key.has_bias || narrow;
         if plan_unsupported || (requires_algo && algo.is_none()) {
             cleanup_layout(c_layout);
             cleanup_layout(b_layout);
@@ -5730,31 +5940,36 @@ impl StrassenKernelOps {
         self.sidecar.has_svdq()
     }
 
-    /// Whether the loaded sidecar exports group-16 W4A8 ConvRot-256 (`gemm_w4a8_mma` + rotate quantizer).
+    /// Whether the loaded sidecar unpacks W4A8 weights for INT8's product.
     #[inline]
-    pub fn has_w4a8(&self) -> bool {
-        self.sidecar.has_w4a8()
+    pub fn has_w4a8_unpack(&self) -> bool {
+        self.sidecar.has_w4a8_unpack() && self.has_int8_convrot()
     }
 
-    /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`gemm_nvfp4`).
+    /// Unpacks the 4-bit codes of a `w4a8.convrot` weight `[n, k]` into the INT8 values its product reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a8_unpack(
+        &self,
+        codes: CuDevicePtr,
+        group_scales: CuDevicePtr,
+        codebook: CuDevicePtr,
+        out: CuDevicePtr,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().w4a8_unpack.ok_or_else(|| Error::Kernel("loaded sidecar does not export w4a8_unpack".into()))?;
+        // SAFETY: Caller supplies device pointers matching `(n, k)` on `stream`.
+        check_cu("w4a8_unpack", unsafe {
+            func(codes as *const u8, group_scales as *const u8, codebook as *const f32, out as *mut i8, n, k, sms, stream.raw())
+        })
+    }
+
+    /// Whether the kernel library has what an NVFP4 linear needs besides cuBLASLt.
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
         self.sidecar.has_nvfp4()
-    }
-
-    /// Whether the loaded sidecar has an active native CUTLASS v4.9.0 `sm_100a`/`sm_103a`
-    /// `tcgen05` NVFP4 binary matching the live datacenter Blackwell GPU.
-    #[inline]
-    pub fn has_nvfp4_sm100(&self) -> bool {
-        if !self.sidecar.has_nvfp4_sm100() {
-            return false;
-        }
-        match self.sidecar.quant().nvfp4_sm100_available {
-            // SAFETY: Pure host-side driver metadata query (`cudaGetDevice` + `cudaFuncGetAttributes`),
-            // zero allocations and CUDA Graph safe.
-            Some(avail_fn) => unsafe { avail_fn() != 0 },
-            None => false,
-        }
     }
 
     /// Whether the loaded sidecar exports `lokr_expand_chunk`.
@@ -7665,42 +7880,31 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Execute plain block-scaled NVFP4 GEMM (`gemm_nvfp4` / `cozy_nvfp4_gemm`):
-    /// `out[m, n] = (x[m, k] @ dequant(w[n, k/2], w_scale[n, k/16], w_scale_2[1])^T) + bias[n]?`.
+    /// `out[m, n] = x[m, k] @ w[n, k]^T + bias` for at most 8 rows of BF16 with an NVFP4 weight.
     #[allow(clippy::too_many_arguments)]
-    pub fn nvfp4_gemm(
+    pub fn nvfp4_gemv(
         &self,
         x: CuDevicePtr,
-        x_half: bool,
-        w: CuDevicePtr,
-        w_scale: CuDevicePtr,
-        w_scale_2: CuDevicePtr,
+        [w, w_scale, w_scale_2]: [CuDevicePtr; 3],
         bias: Option<CuDevicePtr>,
         out: CuDevicePtr,
-        out_half: bool,
-        m: i32,
-        n: i32,
-        k: i32,
+        [m, n, k]: [i32; 3],
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self.sidecar.quant().nvfp4_gemm.ok_or_else(|| {
-            Error::Unsupported(
-                "loaded sidecar does not export gemm_nvfp4/cozy_nvfp4_gemm; plain NVFP4 linear kernel unavailable on this sidecar"
-                    .into(),
-            )
-        })?;
-        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid NVFP4/BF16/FP16/F32 device pointers matching `(m, n, k)` on `stream`.
-        check_cu("gemm_nvfp4", unsafe {
+        let func = self
+            .sidecar
+            .quant()
+            .nvfp4_gemv
+            .ok_or_else(|| Error::Unsupported("the kernel library has no gemv_nvfp4".into()))?;
+        // SAFETY: the caller's addresses hold `(m, n, k)` as described, on `stream`.
+        check_cu("gemv_nvfp4", unsafe {
             func(
                 x as *const c_void,
-                x_half,
                 w as *const u8,
                 w_scale as *const u8,
                 w_scale_2 as *const f32,
-                bias_ptr,
+                bias.map_or(std::ptr::null(), |p| p as *const c_void),
                 out as *mut c_void,
-                out_half,
                 m,
                 n,
                 k,
@@ -7709,133 +7913,30 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Query 256B-aligned `varena` scratch workspace bytes required by [`Self::nvfp4_sm100_gemm`].
-    pub fn nvfp4_sm100_workspace_bytes(&self, m: i32, n: i32, k: i32) -> Result<usize> {
-        let func = self
-            .sidecar
-            .quant()
-            .nvfp4_sm100_workspace_bytes
-            .ok_or_else(|| {
-                Error::Unsupported(
-                    "loaded sidecar does not export gemm_nvfp4_tcgen05_workspace_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
-                        .into(),
-                )
-            })?;
-        let mut out_bytes: usize = 0;
-        // SAFETY: Host-only workspace query writing a single `usize` out-parameter.
-        check_cu("gemm_nvfp4_tcgen05_workspace_bytes", unsafe {
-            func(m, n, k, &mut out_bytes)
-        })?;
-        Ok(out_bytes)
-    }
-
-    /// Query 256B-aligned byte size of a `128x4` `SfAtom` pre-swizzled UE4M3 scale-factor buffer
-    /// for `[rows, k / 16]` (`gemm_nvfp4_tcgen05_swizzled_scale_bytes`).
-    pub fn nvfp4_sm100_swizzled_scale_bytes(&self, rows: i32, k: i32) -> Result<usize> {
-        let func = self
-            .sidecar
-            .quant()
-            .nvfp4_sm100_swizzled_scale_bytes
-            .ok_or_else(|| {
-                Error::Unsupported(
-                    "loaded sidecar does not export gemm_nvfp4_tcgen05_swizzled_scale_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
-                        .into(),
-                )
-            })?;
-        let mut out_bytes: usize = 0;
-        // SAFETY: Host-only size query writing a single `usize` out-parameter.
-        check_cu("gemm_nvfp4_tcgen05_swizzled_scale_bytes", unsafe {
-            func(rows, k, &mut out_bytes)
-        })?;
-        Ok(out_bytes)
-    }
-
-    /// Swizzle linear UE4M3 weight scales `[rows, k / 16]` into CUTLASS v4.9.0
-    /// `Sm1xxBlkScaledConfig::SfAtom` `128x4` layout (`gemm_nvfp4_tcgen05_swizzle_scales`).
-    pub fn nvfp4_sm100_swizzle_scales(
-        &self,
-        src_linear: CuDevicePtr,
-        dst_swizzled: CuDevicePtr,
-        rows: i32,
-        k: i32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let func = self
-            .sidecar
-            .quant()
-            .nvfp4_sm100_swizzle_scales
-            .ok_or_else(|| {
-                Error::Unsupported(
-                    "loaded sidecar does not export gemm_nvfp4_tcgen05_swizzle_scales; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
-                        .into(),
-                )
-            })?;
-        // SAFETY: Caller supplies valid device buffers sized for `[rows, k / 16]` and
-        // `nvfp4_sm100_swizzled_scale_bytes(rows, k)` on `stream`.
-        check_cu("gemm_nvfp4_tcgen05_swizzle_scales", unsafe {
-            func(
-                src_linear as *const u8,
-                dst_swizzled as *mut u8,
-                rows,
-                k,
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Execute native CUTLASS v4.9.0 `sm_100a`/`sm_103a` `tcgen05` block-scaled NVFP4 GEMM
-    /// (`gemm_nvfp4_tcgen05`) using caller-provided `varena` scratch `workspace`:
-    /// `out[m, n] = (quant_nvfp4(x[m, k]) @ w_nvfp4[n, k]^T) * w_scale_2[0] + bias[n]?`.
+    /// Quantizes BF16 `x[m, k]` to NVFP4 for [`CublasLt::linear_nvfp4`]. `one` is an F32 1.0 on the card.
     #[allow(clippy::too_many_arguments)]
-    pub fn nvfp4_sm100_gemm(
+    pub fn nvfp4_quantize(
         &self,
         x: CuDevicePtr,
-        x_half: bool,
-        w: CuDevicePtr,
-        w_scale: CuDevicePtr,
-        w_scale_2: CuDevicePtr,
-        bias: Option<CuDevicePtr>,
-        out: CuDevicePtr,
-        out_half: bool,
-        w_scale_preswizzled: bool,
+        one: CuDevicePtr,
+        q: CuDevicePtr,
+        scales: CuDevicePtr,
         m: i32,
-        n: i32,
         k: i32,
-        workspace: CuDevicePtr,
-        workspace_bytes: usize,
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self.sidecar.quant().nvfp4_sm100_gemm.ok_or_else(|| {
-            Error::Unsupported(
-                "loaded sidecar does not export gemm_nvfp4_tcgen05; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
-                    .into(),
-            )
-        })?;
-        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid device pointers matching `(m, n, k)` and a `varena`
-        // workspace sized via `nvfp4_sm100_workspace_bytes(m, n, k)` on `stream`.
-        check_cu("gemm_nvfp4_tcgen05", unsafe {
-            func(
-                x as *const c_void,
-                x_half,
-                w as *const u8,
-                w_scale as *const u8,
-                w_scale_2 as *const f32,
-                bias_ptr,
-                out as *mut c_void,
-                out_half,
-                w_scale_preswizzled,
-                m,
-                n,
-                k,
-                workspace as *mut c_void,
-                workspace_bytes,
-                stream.raw(),
-            )
+        let func = self
+            .sidecar
+            .quant()
+            .nvfp4_quantize
+            .ok_or_else(|| Error::Unsupported("the kernel library has no quantize_nvfp4".into()))?;
+        // SAFETY: the caller's `q` and `scales` have the room `act_quant_layout` asks for `(m, k)` in NVFP4.
+        check_cu("quantize_nvfp4", unsafe {
+            func(x as *const c_void, one as *const f32, q as *mut c_void, scales as *mut u8, m, k, stream.raw())
         })
     }
 
-    /// Bake low-rank LoRA / LoKr / dense / DoRA deltas into an `fp8.rowwise` weight (`src -> dst`).
+    /// Bake a change into an `fp8.rowwise` weight (`src -> dst`).
     ///
     /// Passing `dst != src` performs single-launch copy-on-write baking without touching `src`.
     #[allow(clippy::too_many_arguments)]
@@ -7872,7 +7973,7 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Bake unrotated LoRA / LoKr / dense / DoRA deltas into an `int8.convrot` weight in the
+    /// Bake an unrotated change into an `int8.convrot` weight in the
     /// rotated regular Hadamard-256 (`H4^⊗4 / 16`) basis (`src -> dst`, requires `cols % 256 == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn lora_bake_int8_convrot(
@@ -7913,17 +8014,49 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Bake LoRA / LoKr / dense / DoRA deltas into a canonical `nvfp4` weight (`low_first` E2M1
-    /// nibbles + row-major E4M3 block scales + global `scale_2`, `src -> dst`, `cols % 16 == 0`).
+    /// Bake a change into some rows of a `w4a8.convrot` weight, in place (`cols % 256 == 0`). `codebook` stays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_bake_w4a8(
+        &self,
+        weight: CuDevicePtr,
+        group_scale: CuDevicePtr,
+        scale: CuDevicePtr,
+        codebook: CuDevicePtr,
+        rows: i32,
+        cols: i32,
+        delta: &LoraBakeDeltaArgs,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().lora_bake_w4a8.ok_or_else(|| Error::Unsupported("loaded sidecar does not export lora_bake_w4a8".into()))?;
+        let c_delta = delta.to_abi();
+        // SAFETY: Caller supplies the parts of `WeightEncoding::W4a8`'s layout from one row on, `rows` of them.
+        check_cu("lora_bake_w4a8", unsafe {
+            func(
+                weight as *const u8,
+                group_scale as *const u8,
+                scale as *const f32,
+                codebook as *const f32,
+                weight as *mut u8,
+                group_scale as *mut u8,
+                scale as *mut f32,
+                rows,
+                cols,
+                &c_delta,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Bake a change into an `nvfp4` weight (`low_first` E2M1 nibbles + E4M3 scales in cuBLASLt's order + one `scale_2`, which stays;
+    /// `src -> dst`, `cols % 16 == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn lora_bake_nvfp4(
         &self,
         src_weight: CuDevicePtr,
         src_scale: CuDevicePtr,
-        src_scale_2: CuDevicePtr,
+        scale_2: CuDevicePtr,
         dst_weight: CuDevicePtr,
         dst_scale: CuDevicePtr,
-        dst_scale_2: CuDevicePtr,
         rows: i32,
         cols: i32,
         delta: &LoraBakeDeltaArgs,
@@ -7941,16 +8074,14 @@ impl StrassenKernelOps {
             )
         })?;
         let c_delta = delta.to_abi();
-        // SAFETY: Caller supplies valid NVFP4 device pointers matching `[rows, cols/2]`, `[rows, cols/16]`, `[1]`.
+        // SAFETY: Caller supplies valid NVFP4 device pointers of `WeightEncoding::NvFp4`'s layout.
         check_cu("lora_bake_nvfp4", unsafe {
             func(
                 src_weight as *const u8,
                 src_scale as *const u8,
-                src_scale_2 as *const f32,
+                scale_2 as *const f32,
                 dst_weight as *mut u8,
                 dst_scale as *mut u8,
-                dst_scale_2 as *mut f32,
-                std::ptr::null_mut(),
                 rows,
                 cols,
                 &c_delta,

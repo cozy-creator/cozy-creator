@@ -24,8 +24,12 @@ pub const LAST_ROOM: u64 = GIB;
 
 /// How much of `reserve` other programs have to have free, even if a run gets many times slower for it. The rest is given back
 /// only where that costs little. Well above [`LAST_ROOM`], so that a run has the time to get slower before it's stopped.
-pub fn needed(reserve: u64) -> u64 {
-    (reserve / 4).max(2 * LAST_ROOM)
+///
+/// Once `swap` (all, free) is nearly full it's more: then systemd-oomd ends whichever program swapped the most, as soon as nine tenths of
+/// the RAM are used too.
+pub fn needed(reserve: u64, (swap, free): (u64, u64), computer: u64) -> u64 {
+    let least = (reserve / 4).max(2 * LAST_ROOM);
+    if swap > 0 && free < swap / 100 * 15 { least.max((computer / 10 + LAST_ROOM).min(reserve)) } else { least }
 }
 
 /// What stays free for programs outside cozy to grow into: a quarter of the memory in play for
@@ -390,6 +394,15 @@ mod tests {
         assert!(low >= 4 * GIB);
         assert!(high >= 16 * GIB);
         assert_eq!(high - low, 12 * GIB);
+    }
+
+    #[test]
+    fn with_swap_nearly_full_runs_give_back_before_nine_tenths_of_the_ram_are_used() {
+        let needed = |free, reserve| super::needed(reserve, (20 * GIB, free), 60 * GIB);
+        assert_eq!([needed(10 * GIB, 15 * GIB), needed(3 * GIB, 15 * GIB)], [15 * GIB / 4; 2]);
+        assert_eq!(needed(GIB, 15 * GIB), 7 * GIB);
+        assert_eq!(needed(0, 4 * GIB), 4 * GIB, "never more than the reserve");
+        assert_eq!(super::needed(15 * GIB, (0, 0), 60 * GIB), 15 * GIB / 4, "a computer without swap");
     }
 
     #[test]

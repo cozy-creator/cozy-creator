@@ -8,13 +8,13 @@
 //! its start (cl-894). A rental on its way is quoted as it will picture itself once it serves (`coming`, cl-915): a job may wait for one
 //! that finishes it sooner than any machine up now.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
 };
 
 use api::{
     room,
-    calcifer::{MachineEstimate, On, project::Removable},
+    calcifer::{MachineEstimate, On, project::{Asks, Budget, Removable}},
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
     estimate::References,
@@ -339,11 +339,16 @@ pub(crate) struct Job {
     pub cost: Option<Arc<::needs::Cost>>,
     /// Machines already holding remote artifact inputs referenced by this job (`REMOTE_ARTIFACTS_V1`).
     pub preferred_machines: Vec<String>,
+    /// Why its package won't do it (`request_refused`): on every machine, so none is offered (cr-760).
+    pub refused: Option<v1::Reason>,
     /// Its prompt's rewrite, once that was refused for want of room (`rewrite_without_room`).
     pub rewrite: Option<Rewrite>,
     /// What divides its words over its `goes`, on its own machine before the first (`goes::DIVIDER`): its name, and the models it reads.
     /// None: it's made in one, or the words are divided already.
     pub divider: Option<Arc<(String, Vec<v1::ModelRef>)>>,
+    /// What its render downloads to this computer if nothing of it is there: its own models as the Hub gives them to its GPU, and beside them
+    /// what rewrites its prompt or divides its words. Empty: it doesn't go here, nobody was to be asked, or that couldn't be read.
+    pub here: Vec<v1::ModelRef>,
 }
 
 /// A render's rewrite of its prompt, as its machines are quoted it.
@@ -395,12 +400,30 @@ pub(crate) struct Offer {
     pub colocation_hits: u32,
 }
 
+/// `models` as a person can remove them: least recently used first, and last those Cozy never removes by itself (`api::builtins::stays`).
+pub(crate) fn removable<'a>(models: impl Iterator<Item = &'a v1::Model>) -> Vec<Removable> {
+    let mut models: Vec<Removable> = models
+        .map(|model| Removable { model: model.model.clone(), label: crate::display_label::human_model_label("", &model.model, None), bytes: model.unique_bytes, size: room::bytes(model.unique_bytes), used_ms: model.used_ms })
+        .collect();
+    models.sort_by_key(|model| (api::builtins::stays(&model.model), model.used_ms, std::cmp::Reverse(model.bytes)));
+    // Two of one name go by their repositories': FLUX.3 Klein, and the one it was distilled from.
+    let labels: Vec<String> = models.iter().map(|model| model.label.clone()).collect();
+    for model in models.iter_mut().filter(|model| labels.iter().filter(|label| **label == model.label).count() > 1) {
+        model.label = model.model.rsplit('/').next().unwrap_or(&model.model).to_owned();
+    }
+    models
+}
+
 /// A disk without room for a job's weights: what it holds, and what a person can remove from it (cl-1762).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Roomless {
     pub total: u64,
     /// Cozy clears old models by itself on a person's own computer, and leaves 50 GB free there.
     pub disk: room::Disk,
+    /// The most that models may take there and what they take, where it's that which has no room for them and not the disk.
+    pub budget: Option<(u64, u64)>,
+    /// What it lacks.
+    pub short: u64,
     /// What the job's weights take, and those of what goes before it.
     pub needs: u64,
     /// It would fit but for the downloads under way.
@@ -421,11 +444,18 @@ impl Roomless {
     /// `frame`'s disk, `short` for a job that reads `reads`, whose own weights take `needs`. None: its machine doesn't say what its disk is
     /// like.
     fn of(frame: &v1::StatusFrame, reads: &[v1::ModelRef], needs: u64, short: u64) -> Option<Roomless> {
-        let disk = frame.disk.as_ref().filter(|disk| disk.reserve_bytes > 0)?;
+        let disk = &api::estimate::disk_for(frame, reads).filter(|disk| disk.reserve_bytes > 0)?;
         let alone = disk.lacks(needs);
+        let taken = short.saturating_sub(alone);
+        // Its budget is said only once the disk itself has the room.
+        let tight = disk.tight_budget();
+        let without = (room::KEPT_FREE + needs + taken).saturating_sub(disk.free_bytes + disk.reclaimable_bytes);
+        let budget = tight.filter(|_| without == 0).map(|most| (most, (most + disk.reserve_bytes).saturating_sub(disk.free_bytes)));
+        let (short, leaves) = if tight.is_some() && budget.is_none() { (without, room::KEPT_FREE) } else { (short, disk.reserve_bytes) };
         let mut held = Roomless {
             total: disk.total_bytes,
-            disk: room::Disk { free: disk.free_bytes, clears: disk.reclaimable_bytes, taken: short.saturating_sub(alone), leaves: disk.reserve_bytes },
+            disk: room::Disk { free: disk.free_bytes, clears: disk.reclaimable_bytes, taken, leaves },
+            budget, short,
             needs, waits: alone == 0, models: vec![], own: vec![], rewriter: None, kept: None, divider: None,
         };
         if held.never() {
@@ -434,15 +464,9 @@ impl Roomless {
         // One that frees less than a twentieth of what's lacking, often only its header, helps nobody; one that's just coming is wanted.
         let coming = |name: &str| frame.activity.iter().any(|one| one.kind == "download" && one.subject.eq_ignore_ascii_case(name));
         let goes = |model: &&v1::Model| model.unique_bytes > short / 20 && !model.model.starts_with("local/") && !coming(&model.model);
-        held.models = frame.models.iter().filter(goes)
-            .map(|model| Removable { model: model.model.clone(), label: crate::display_label::human_model_label("", &model.model, None), bytes: model.unique_bytes, size: room::bytes(model.unique_bytes), used_ms: model.used_ms })
-            .collect();
-        held.models.sort_by_key(|model| (api::builtins::stays(&model.model), model.used_ms, std::cmp::Reverse(model.bytes)));
-        // Two of one name go by their repositories': FLUX.3 Klein, and the one it was distilled from.
-        let labels: Vec<String> = held.models.iter().map(|model| model.label.clone()).collect();
-        for model in held.models.iter_mut().filter(|model| labels.iter().filter(|label| **label == model.label).count() > 1) {
-            model.label = model.model.rsplit('/').next().unwrap_or(&model.model).to_owned();
-        }
+        // What makes way within a budget by itself is counted as gone already: removing it helps nobody.
+        let helps = |model: &&v1::Model| budget.is_none() || model.checkpoints.iter().all(|held| held.going_bytes == 0);
+        held.models = removable(frame.models.iter().filter(goes).filter(helps));
         held.keep(reads.iter().map(|read| read.model.as_str()));
         Some(held)
     }
@@ -456,6 +480,11 @@ impl Roomless {
         }
     }
 
+    /// The budget that would have the room.
+    pub(crate) fn raises(&self) -> Option<Budget> {
+        self.budget.filter(|_| !self.waits).map(|(most, take)| room::budget(most + self.short, 0, self.disk.free, take))
+    }
+
     /// The rewriter that sending the prompt as it was written would do without: it has no room, or it's all that's left to remove.
     pub(crate) fn spared(&self) -> Option<String> {
         self.rewriter.clone().or_else(|| self.kept.clone().filter(|_| self.models.is_empty() && !self.never()))
@@ -463,14 +492,20 @@ impl Roomless {
 
     /// Even empty it couldn't hold them.
     fn never(&self) -> bool {
-        self.total < self.disk.leaves.saturating_add(self.needs)
+        self.budget.is_none() && self.total < self.disk.leaves.saturating_add(self.needs)
     }
 }
 
 impl Offer {
-    /// Its machine has no GPU, and nothing measured says its job runs without one (`api::estimate::NO_GPU`, cl-1279).
+    /// Its machine has no GPU, or none that Cozy can use, and nothing measured says its job runs without one (`api::estimate::NO_GPU`,
+    /// cl-1279).
     pub(crate) fn no_gpu(&self) -> bool {
-        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
+        self.gpu_unusable() || self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
+    }
+
+    /// Its machine has a GPU that Cozy can't use, as with too old a driver (`api::estimate::GPU_UNUSABLE`).
+    pub(crate) fn gpu_unusable(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::GPU_UNUSABLE)
     }
 
     /// Its machine has fewer GPUs in service than explicitly requested (`api::estimate::INSUFFICIENT_GPUS`).
@@ -495,6 +530,7 @@ impl Offer {
         match () {
             _ if self.memory_small() => "more memory",
             _ if self.insufficient_gpus() => "more GPUs",
+            _ if self.gpu_unusable() => "a working GPU",
             _ => "a GPU",
         }
     }
@@ -946,6 +982,20 @@ fn most_urgent(store: &crate::store::Store, machine: &str) -> v1::Priority {
     if store.machine(machine).ok().flatten().is_some_and(guest) { v1::Priority::Normal } else { v1::Priority::Interactive }
 }
 
+/// Why the built-in `package` won't do `request`, as `function`'s worker would say it once everything is downloaded (cr-760).
+pub(crate) fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &serde_json::Value, files: &[v1::InputFile]) -> Option<v1::Reason> {
+    let message = engine::request_refused(package, function, attention_kernel, request, files)?;
+    Some(v1::Reason { code: "invalid_request".into(), message, origin: "request".into(), ..Default::default() })
+}
+
+/// None of `offers` takes a job that its package refused, and nothing would be downloaded for it.
+pub(crate) fn refuse(offers: &mut [Offer], refused: Option<&v1::Reason>) {
+    for offer in offers.iter_mut().filter(|_| refused.is_some()) {
+        (offer.fits, offer.refusal) = (false, refused.cloned());
+        (offer.start_at_ms, offer.finish_at_ms, offer.fetch_bytes, offer.short_bytes, offer.roomless) = (None, None, 0, 0, None);
+    }
+}
+
 /// Each job quoted on each of `machines` as `pictured`.
 async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Result<Picture, String>], now: i64) -> (Vec<Vec<Offer>>, Vec<String>) {
     // What each job's function read of its models on any of them (cl-967).
@@ -994,6 +1044,7 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
     }
     for (job, offers) in jobs.iter().zip(&mut offers) {
         offers.sort_by_key(|offer| job.on.iter().position(|on| *on == offer.machine));
+        refuse(offers, job.refused.as_ref());
     }
     (offers, said)
 }
@@ -1190,6 +1241,14 @@ pub(crate) fn no_room_why(offer: &Offer) -> (String, String) {
         (_, Some(divider)) => room::divided(divider, disk.needs),
         _ => room::models(disk.needs),
     };
+    if let Some((budget, take)) = disk.budget.filter(|_| !disk.waits) {
+        let what = match (&disk.rewriter, &disk.divider) {
+            (Some(rewriter), _) => format!("{rewriter}, which rewrites the prompt,"),
+            (_, Some(divider)) => format!("This, with {divider},"),
+            _ => "This".to_owned(),
+        };
+        return room::over_budget(&what, disk.needs, disk.short, budget, take, disk.disk.free);
+    }
     let (why, detail) = match (disk.never(), disk.waits) {
         (true, _) => room::never(&needed, &here, disk.total, disk.disk.leaves),
         (_, true) => disk.disk.waits(&needed),
@@ -1213,7 +1272,11 @@ pub(crate) fn no_room_ways(offer: &Offer, verb: &str) -> String {
         Some(disk) => format!("The models here are ones it needs itself ({}). ", disk.own.join(", ")),
         None => String::new(),
     };
-    format!("{own}Free {} more and it {verb}s {there}, or {verb} it on a new rental.", room::bytes(offer.short_bytes))
+    let short = disk.map_or(offer.short_bytes, |disk| disk.short);
+    match disk.and_then(Roomless::raises) {
+        Some(budget) => format!("{own}Let them use {} and it {verb}s {there}, or {verb} it on a new rental.", room::bytes(budget.offered_bytes)),
+        None => format!("{own}Free {} more and it {verb}s {there}, or {verb} it on a new rental.", room::bytes(short)),
+    }
 }
 
 /// `offer`, whose job needs its prompt's `rewriters` as well: they aren't offered for removal.
@@ -1245,7 +1308,8 @@ pub(crate) fn removals(offer: &Offer) -> Vec<(String, &Removable)> {
 pub(crate) fn ways_out(offer: &Offer, now: i64) -> String {
     let removals: Vec<String> = removals(offer).into_iter().map(|(command, model)| format!("`{command}` ({}{})", model.size, unused(model.used_ms, now))).collect();
     let free = if removals.is_empty() { String::new() } else { format!(" To free some: {}.", removals.join(", ")) };
-    format!("{free} To rent a machine for it: `cozy machine rent`.")
+    let raise = offer.roomless.as_deref().and_then(Roomless::raises).map(|budget| format!(" To let them use more: `{}`.", room::sets(&budget)));
+    format!("{free}{} To rent a machine for it: `cozy machine rent`.", raise.unwrap_or_default())
 }
 
 /// `, unused for 21 days`; nothing for a use that isn't known.
@@ -1278,6 +1342,34 @@ pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) ->
     Some(short)
 }
 
+/// What a person is asked before `job`, whose render goes to their own computer as `picture` has it: how much Cozy's models may take of it
+/// (`within`, none set yet), or, with less than Cozy needs, whether it may download. What is `coming` already isn't counted. None: nothing
+/// large comes, or the disk isn't known.
+pub(crate) fn asks(job: &Job, picture: &Picture, within: Option<u64>, coming: &HashSet<String>) -> Option<Asks> {
+    let disk = picture.frame.disk.as_ref().filter(|_| within.is_none_or(|within| within < room::ENOUGH))?;
+    let each: Vec<(String, u64)> = brings(job, &picture.frame).into_iter().filter(|(model, _)| !coming.contains(model)).collect();
+    let bytes = each.iter().map(|(_, bytes)| bytes).sum();
+    let models: Vec<String> = each.iter().map(|(model, _)| crate::display_label::human_model_label("", model, None)).collect();
+    (bytes >= room::LARGE).then(|| room::asks(bytes, &models, disk.models_bytes, disk.free_bytes, within))
+}
+
+/// What `job`'s render downloads first to this computer, whose `frame` it is: each model that isn't there whole, and its bytes, the
+/// largest first.
+pub(crate) fn brings(job: &Job, frame: &v1::StatusFrame) -> Vec<(String, u64)> {
+    let all = Job { models: if job.here.is_empty() { job.models.clone() } else { job.here.clone() }, ..job.clone() };
+    let mut asked = asked(&all, Prior::default());
+    api::estimate::learn_reads(&[frame], &mut asked);
+    let mut each: Vec<(String, u64)> = vec![];
+    for (model, bytes) in asked.models.iter().zip(api::estimate::brings(frame, &asked)).filter(|(_, bytes)| *bytes > 0) {
+        match each.iter_mut().find(|(name, _)| *name == model.model) {
+            Some((_, sum)) => *sum += bytes,
+            None => each.push((model.model.clone(), bytes)),
+        }
+    }
+    each.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    each
+}
+
 /// Those of `job`'s machines that have room for what divides its words beside its own models, as its run needs both there. None has: why.
 pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRef>), pictures: &[Picture], now: i64) -> (Option<Offer>, Vec<On>) {
     let both = Job { models: [&job.models[..], &models[..]].concat(), ..job.clone() };
@@ -1289,10 +1381,14 @@ pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRe
 }
 
 /// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,
-/// and a rental.
-pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
-    let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };
-    format!("{here} has no GPU, and nothing measured says this runs without one: {verb} it on a new rental.")
+/// and a rental. For a GPU that Cozy can't use, why alone: a new driver costs nothing.
+fn no_gpu_line(offer: &Offer, verb: &str) -> String {
+    let why = no_gpu_why(offer);
+    if offer.gpu_unusable() { format!("{why}.") } else { format!("{why}: {verb} it on a new rental.") }
+}
+
+pub(crate) fn no_gpu_why(offer: &Offer) -> String {
+    refused_line(offer, "has no GPU, and this needs one")
 }
 
 /// Why a rewrite made ahead isn't sent to `on`, by its quote (none: the machine gave none, or the Hub didn't say how large its model is):
@@ -1341,7 +1437,10 @@ pub(crate) fn unable_line(offer: &Offer, verb: &str) -> String {
 /// `unable_line` as a refusal, for what isn't held to wait: nothing of it downloaded anywhere. None: each of `offers` can run it.
 pub(crate) fn cant(offers: &[Offer]) -> Option<Error> {
     let offer = unable(offers)?;
-    Some(if offer.no_gpu() {
+    Some(if offer.gpu_unusable() {
+        Error::new(Kind::Unavailable, "machine_gpu_unusable", no_gpu_line(offer, "run")).remedy("After a driver update, restart the computer.")
+            .next(format!("cozy machine show {}", offer.machine))
+    } else if offer.no_gpu() {
         Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or rent one with --on new:<card>.")
             .next("cozy machine rent")
     } else if offer.insufficient_gpus() {
@@ -1458,6 +1557,25 @@ pub(crate) mod tests {
         let offer = Offer { short_bytes: 8 * GB, roomless: Some(Arc::new(roomless)), ..offer };
         assert_eq!(no_room_why(&offer), ("This needs 24 GB of models, and this computer has room for 16 GB.".into(), "68 GB is free, 3 GB more can \
              be cleared, other downloads take 5 GB, and Cozy leaves 50 GB free.".into()));
+        // It's the budget that has no room, not the disk: what would, one click away. Where the disk hasn't either, that's said first.
+        let within = |free: u64| {
+            let disk = v1::Disk { total_bytes: 500 * GB, free_bytes: free * GB, reserve_bytes: (free + 45 - 60) * GB, budget_bytes: 60 * GB, ..Default::default() };
+            let frame = v1::StatusFrame { disk: Some(disk), ..Default::default() };
+            let offer = Offer { short_bytes: 28 * GB, roomless: Roomless::of(&frame, &[], 43 * GB, 28 * GB).map(Arc::new), ..super::tests::offer("local") };
+            (no_room_line(&offer, "render"), offer.roomless.as_ref().and_then(|disk| disk.raises()).map(|budget| budget.offered_bytes / GB))
+        };
+        assert_eq!(within(240), ("This needs 28 GB more than the 60 GB that Cozy's models may use here. They take 45 GB now. 240 GB is free. Let them use \
+             90 GB and it renders here, or render it on a new rental.".into(), Some(90)));
+        assert_eq!(within(80), ("This needs 43 GB of models, and this computer has room for 30 GB. 80 GB is free, and Cozy leaves 50 GB free. Free 13 GB \
+             more and it renders here, or render it on a new rental.".into(), None));
+        // What Cozy clears within a budget by itself is counted as gone, so only what it keeps is offered.
+        let held = |model: &str, going_bytes: u64| v1::Model {
+            model: model.into(), unique_bytes: 9 * GB, checkpoints: vec![v1::Checkpoint { held_bytes: 9 * GB, going_bytes, ..Default::default() }], ..Default::default()
+        };
+        let disk = v1::Disk { total_bytes: 500 * GB, free_bytes: 240 * GB, reserve_bytes: 225 * GB, budget_bytes: 60 * GB, ..Default::default() };
+        let frame = v1::StatusFrame { disk: Some(disk), models: vec![held("org/goes", 9 * GB), held("org/stays", 0)], ..Default::default() };
+        let offered = Roomless::of(&frame, &[], 43 * GB, 28 * GB).unwrap().models;
+        assert_eq!(offered.iter().map(|model| model.model.as_str()).collect::<Vec<_>>(), ["org/stays"]);
     }
 
     /// A fast machine in a ten-minute video against a slow idle one (cl-1607).
@@ -1591,6 +1709,20 @@ pub(crate) mod tests {
         assert!(line.contains("lower --gpus"));
         let err = cant(&[refused]).expect("cant error");
         assert_eq!(err.code, api::estimate::INSUFFICIENT_GPUS);
+    }
+
+    /// cr-760: no machine is offered for it, nothing would be downloaded, and it doesn't wait for another machine.
+    #[test]
+    fn a_job_that_its_package_wont_do_is_refused_by_every_offer() {
+        let no = v1::Reason { code: "invalid_request".into(), message: "up to 12 seconds".into(), origin: "request".into(), ..Default::default() };
+        let mut offers = [Offer { fetch_bytes: 38 << 30, ..offer("keena") }, Offer { short_bytes: 5 << 30, fits: false, ..offer("zodd") }];
+        refuse(&mut offers, None);
+        assert!(offers[0].fits && offers[0].fetch_bytes > 0);
+        refuse(&mut offers, Some(&no));
+        for offer in &offers {
+            assert_eq!((offer.fits, offer.fetch_bytes, offer.refusal.as_ref(), offer.unable()), (false, 0, Some(&no), false), "{}", offer.machine);
+        }
+        assert!(soonest(&offers, 0).is_none() && cant(&offers).is_none());
     }
 
     /// cl-1585: said as its machine says it, with what to do, and never as a disk that lacks 0 bytes.

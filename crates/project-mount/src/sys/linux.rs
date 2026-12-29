@@ -236,6 +236,7 @@ pub(crate) fn try_spawn_detached_scoped(
                 "--quiet",
                 "--collect",
                 "--description=Cozy encrypted vault",
+                "--property=MemorySwapMax=0",
                 "--",
             ])
             .arg(&real_exe)

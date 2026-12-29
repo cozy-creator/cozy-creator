@@ -34,13 +34,18 @@ pub mod pipeline;
 pub mod registry;
 pub mod rope;
 pub mod sampler;
+pub(crate) mod saved_chats;
 pub mod session;
 pub mod text;
 pub mod tile;
 mod tool_calls;
 pub mod weights;
 
-pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore, WeightEncoding};
+pub use crate::adapter::{InferenceProfile, ModelWorkload};
+pub use crate::exec::graph::{
+    AccumulationMask, FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore, WeightEncoding,
+};
+pub use crate::models::DenoiseGeometry;
 pub use callbacks::{NoopCallbacks, RunCallbacks};
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
@@ -112,6 +117,9 @@ pub use sampler::{
     apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr,
     step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use saved_chats::leave_a_chat;
+pub use saved_chats::{chats_are_copied, drop_saved_chats, forget_saved_chats, saved_chats_bytes, when_chats_are_copied};
 pub use session::{
     AuthorSession, CompiledForward, ExecReceipt, TargetInfo, WeightInvalidationSummary,
 };

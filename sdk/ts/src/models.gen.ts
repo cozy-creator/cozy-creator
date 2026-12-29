@@ -66,6 +66,7 @@ export type ModelTarget =
   | "ideogram-4-6/generate"
   | "ideogram-4-6/image"
   | "ideogram-4-6/quantize"
+  | "ltx-2.5/generate"
   | "minimax-h3/edit"
   | "minimax-h3/fl2va_segment"
   | "minimax-h3/generate"
@@ -129,6 +130,9 @@ export const MODEL_TARGETS = {
     generate: "ideogram-4-6/generate",
     image: "ideogram-4-6/image",
     quantize: "ideogram-4-6/quantize",
+  },
+  ltx_2_5: {
+    generate: "ltx-2.5/generate",
   },
   minimax_h3: {
     edit: "minimax-h3/edit",
@@ -348,6 +352,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     internal: false,
     aliases: ["ideogram-4.6", "ideogram46"],
   },
+  "ltx-2.5/generate": {
+    target: "ltx-2.5/generate",
+    package: "ltx-2.5",
+    function: "generate",
+    title: "LTX 2.5",
+    summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
+    runtime: "strassen",
+    output: "video",
+    internal: false,
+    aliases: [],
+  },
   "minimax-h3/edit": {
     target: "minimax-h3/edit",
     package: "minimax-h3",
@@ -375,7 +390,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "minimax-h3",
     function: "generate",
     title: "MiniMax H3",
-    summary: "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+    summary: "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -893,6 +908,15 @@ export interface Ideogram46QuantizeRequest {
   recipe?: string;
 }
 
+/** Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds. */
+export interface Ltx25GenerateRequest {
+  prompt?: ModelPromptInput;
+  duration_s?: number;
+  aspect_ratio?: string | null;
+  resolution?: "540p" | "720p" | "1080p";
+  seed?: number | null;
+}
+
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
 export interface MinimaxH3EditRequest {
   plate: ModelMediaInput;
@@ -923,13 +947,14 @@ export interface MinimaxH3Fl2vaSegmentRequest {
   latents?: boolean;
 }
 
-/** Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from. */
+/** Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from. */
 export interface MinimaxH3GenerateRequest {
   prompt?: ModelPromptInput;
   duration_s?: number;
   aspect_ratio?: string | null;
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
+  keyframes?: Array<{ image: ModelMediaInput; at_s: number }>;
   turbo?: boolean;
   hear_source_audio?: boolean;
   generate_audio?: boolean;
@@ -1460,6 +1485,7 @@ export interface ModelRequestMap {
   "ideogram-4-6/generate": Ideogram46GenerateRequest;
   "ideogram-4-6/image": Ideogram46ImageRequest;
   "ideogram-4-6/quantize": Ideogram46QuantizeRequest;
+  "ltx-2.5/generate": Ltx25GenerateRequest;
   "minimax-h3/edit": MinimaxH3EditRequest;
   "minimax-h3/fl2va_segment": MinimaxH3Fl2vaSegmentRequest;
   "minimax-h3/generate": MinimaxH3GenerateRequest;
@@ -1561,6 +1587,9 @@ export interface CozyModels {
     readonly image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly ltx_2_5: {
+    readonly generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly minimax_h3: {
     readonly edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly fl2va_segment: <TJson = JsonValue>(input: MinimaxH3Fl2vaSegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1647,6 +1676,9 @@ export function createModels(client: CozyClient): CozyModels {
       generate: <TJson = JsonValue>(input?: Ideogram46GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/generate", { ...options, input: toRawInput(input) }),
       image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/image", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/quantize", { ...options, input: toRawInput(input) }),
+    },
+    ltx_2_5: {
+      generate: <TJson = JsonValue>(input?: Ltx25GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ltx-2.5/generate", { ...options, input: toRawInput(input) }),
     },
     minimax_h3: {
       edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/edit", { ...options, input: toRawInput(input) }),

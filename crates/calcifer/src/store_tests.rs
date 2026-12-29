@@ -13,6 +13,7 @@ fn store() -> Arc<Store> {
         wal: platform::durable::wal::Wal::new("state.db"),
         rewrote: Default::default(),
         checkpoint: Default::default(),
+        trial: Default::default(),
     })
 }
 
@@ -565,6 +566,50 @@ fn a_deletion_cut_short_is_finished_at_the_next_start() {
         let next = Store::open(&at(name)).unwrap();
         assert_eq!((owed(&next), left(name), next.known_projects().unwrap().len()), (false, 0, 0), "{name}");
     }
+}
+
+/// A picture was deleted for good. What runs had staged goes with it if only runs read it that made nothing else, such as a crop for it, and none of them is going.
+#[test]
+fn what_was_staged_for_a_deleted_picture_goes_with_it() {
+    let digest = |of: &str| Digest::of(of.as_bytes());
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE runs (id, inputs, state); CREATE TABLE outputs (run, digest, done)").unwrap();
+    for (run, inputs, state, made) in [
+        ("made it", vec!["its crop", "a face"], "settled", vec!["picture"]),
+        ("read it", vec!["picture"], "settled", vec!["another"]),
+        ("made two", vec!["their crop"], "settled", vec!["picture", "another"]),
+        ("made nothing", vec!["a film"], "settled", vec![]),
+        ("made one that's still used", vec!["a face"], "settled", vec!["another"]),
+        ("is going", vec!["used"], "accepted", vec![]),
+        ("made it too", vec!["used"], "settled", vec!["picture"]),
+    ] {
+        let inputs: Vec<(Digest, u64)> = inputs.into_iter().map(|input| (digest(input), 1)).collect();
+        conn.execute("INSERT INTO runs VALUES (?1, ?2, ?3)", params![run, serde_json::to_string(&inputs).unwrap(), state]).unwrap();
+        for output in made { conn.execute("INSERT INTO outputs VALUES (?1, ?2, 1)", params![run, digest(output).to_string()]).unwrap(); }
+    }
+    let goes = |gone: &str| super::staged_for_gone(&conn, &[digest(gone)].into()).unwrap();
+    assert_eq!(goes("picture"), ([digest("picture"), digest("its crop")].into(), true), "a run that's going reads what it was made from too");
+    assert_eq!(goes("used"), (Default::default(), true), "a run that's going reads it");
+    assert_eq!(goes("another").1, false);
+}
+
+/// An earlier Cozy kept where each deleted project had been. None of it is left once this one has opened the store.
+#[test]
+fn where_deleted_projects_were_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("state.db");
+    drop(Store::open(&at).unwrap());
+    let named = || std::fs::read_dir(dir.path()).unwrap().flatten().any(|file| std::fs::read(file.path()).unwrap().windows(10).any(|part| part == b"quiet-film"));
+    let earlier = Connection::open(&at).unwrap();
+    earlier.execute_batch("CREATE TABLE projects_gone (id TEXT PRIMARY KEY, code TEXT NOT NULL, path TEXT NOT NULL) STRICT;
+        INSERT INTO projects_gone (id, code, path) VALUES ('gone-1', '', '/projects/quiet-film')").unwrap();
+    drop(earlier);
+    assert!(named());
+    let store = Store::open(&at).unwrap();
+    assert!(!named());
+    store.project_opened("its-id", "", std::path::Path::new("/projects/quiet-film"), None, None).unwrap();
+    store.projects_gone(&[("its-id".into(), "/projects/quiet-film".into())]).unwrap();
+    assert!(!named(), "nor is it kept of one deleted now");
 }
 
 /// A store made before a clean-up named its project still has what's owed, and takes more.

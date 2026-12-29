@@ -144,6 +144,20 @@ fn canonical_companion_lora_key(slot_name: &str) -> Option<&'static str> {
     }
 }
 
+/// `activations`, each at the strength the request asks for in `asked`: the package says whether a companion LoRA runs, the request
+/// how strongly.
+pub(crate) fn at_strengths_asked(activations: &BTreeMap<String, f32>, asked: &BTreeMap<String, f64>) -> BTreeMap<String, f32> {
+    let mut all = activations.clone();
+    for (slot, strength) in asked {
+        let (leaf, canonical) = (normalized_slot_leaf(slot), canonical_companion_lora_key(slot));
+        let runs = [slot.as_str(), leaf.as_str()].into_iter().chain(canonical).find_map(|key| activations.get(key)).map(|on| *on != 0.0);
+        if runs.unwrap_or(canonical.is_none() && !crate::server::is_optional_companion_slot(slot)) {
+            all.insert(slot.clone(), *strength as f32);
+        }
+    }
+    all
+}
+
 /// Extract active LoRA slots `(slot_name, checkpoint, strength)` for one package run,
 /// combining:
 /// 1. A Cozy composed `--lora` adapter view (`transformer/model_adapters.json`) on `primary_checkpoint`.
@@ -362,8 +376,8 @@ fn custom_caller_view<'a>(
                 .warm_key
                 .as_ref()
                 .and_then(|k| k.primary_sha.as_deref())
-                .or_else(|| weights.checkpoint(slot).map(|c| c.id().sha256.as_str()));
-            if Some(ck.id().sha256.as_str()) != primary_sha || &comp.name != component {
+                .or_else(|| weights.checkpoint(slot).map(|c| c.base_sha256()));
+            if Some(ck.base_sha256()) != primary_sha || &comp.name != component {
                 return Err(Error::Weights(format!(
                     "caller LoRA on {bound}:{} is outside the selected primary {slot}:{component}",
                     comp.name
@@ -1007,6 +1021,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_package_says_whether_its_lora_runs_and_the_request_how_strongly() {
+        let package = BTreeMap::from([("turbo_lora".to_owned(), 1.0), ("pose".to_owned(), 0.0)]);
+        let asked = BTreeMap::from(["my_turbo", "pose", "depth", "style"].map(|slot| (slot.to_owned(), 0.7)));
+        let expected = [("my_turbo", 0.7), ("pose", 0.0), ("style", 0.7), ("turbo_lora", 1.0)].map(|(slot, strength)| (slot.to_owned(), strength));
+        assert_eq!(at_strengths_asked(&package, &asked), BTreeMap::from(expected));
+        assert_eq!(at_strengths_asked(&package, &BTreeMap::new()), package);
+    }
+
+    #[test]
     fn extract_and_load_standalone_and_composed_loras_for_h3_image_and_flux3_klein() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
@@ -1428,6 +1451,112 @@ mod tests {
         assert_eq!(zero_slots.len(), 1);
         let zero_set = load_transformer_lora_set("FLUX.3 Klein", &zero_slots).unwrap();
         assert!(zero_set.is_empty());
+    }
+
+    /// Each built-in model that takes a LoRA: it's taken, and the session it runs in is named after the model.
+    #[test]
+    fn every_builtin_model_takes_a_lora_in_its_own_session() {
+        use strassen_model::{PrepareMeta, SlotMountKind, WeightSlots};
+        use tensorfs::format::{ComponentV2, GROUP_PINNED_SHARED, GroupKind, GroupMeta, SLAB_ALIGN};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let graph = json!({
+            "format": "cozy.model.lora/1",
+            "adapters": [{"ref": "test/lora@0.1.0", "strength": 1.0, "component": "transformer"}],
+            "layers": [{"component": "transformer", "target": "blocks.0.q", "adapter": "adapter_0", "rank": 2, "alpha": 2.0, "strength": 1.0, "dora": false}]
+        });
+        let graph = store.put_bytes(&serde_json::to_vec(&graph).unwrap()).unwrap();
+        // A model of these components and architectures, with a LoRA on one of them or none.
+        let model = |parts: &BTreeMap<&str, &str>, lora: Option<&str>| {
+            let chunks: Vec<_> = (0..parts.len()).map(|i| store.put_bytes(&vec![i as u8; 3 * SLAB_ALIGN as usize]).unwrap()).collect();
+            let components = parts.iter().zip(&chunks).enumerate().map(|(chunk, ((name, arch), object))| {
+                let tensor = |place: u64, key: &str, shape: [u64; 2]| TfTensor {
+                    key: key.into(),
+                    dtype: TfDtype::F32,
+                    shape: shape.into(),
+                    body: Body::Data(Location { chunk: chunk as u64, offset: place * SLAB_ALIGN, length: shape[0] * shape[1] * 4 }),
+                };
+                let mut component = Component {
+                    name: (*name).into(),
+                    class: ClassRef::new("test", "1", *name),
+                    tensors: vec![tensor(0, "blocks.0.q.weight", [8, 8])],
+                    ..Default::default()
+                };
+                if lora == Some(*name) {
+                    component.assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.into(), graph.clone());
+                    component.tensors.push(tensor(1, "blocks.0.q.lora_A.adapter_0.weight", [2, 8]));
+                    component.tensors.push(tensor(2, "blocks.0.q.lora_B.adapter_0.weight", [8, 2]));
+                }
+                ComponentV2 {
+                    tensor_groups: vec![GROUP_PINNED_SHARED; component.tensors.len()],
+                    component,
+                    arch: (*arch).into(),
+                    groups: BTreeMap::from([(GROUP_PINNED_SHARED, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: object.length })]),
+                }
+            });
+            let header = Header::new_v2(chunks.clone(), None, components.collect(), Metadata::new()).unwrap();
+            store.checkpoint_by_digest(&store.put_bytes(&header.to_cbor().unwrap()).unwrap().sha256).unwrap()
+        };
+        let bound = |checkpoint: Checkpoint| {
+            let (mut weights, checkpoint) = (WeightSlots::new(), Arc::new(checkpoint));
+            for slot in ["primary", "transformer", "model", "vae"] {
+                weights.insert_checkpoint(slot, Arc::clone(&checkpoint), None);
+            }
+            (weights, checkpoint)
+        };
+
+        let registry = crate::plugin_host::PluginRegistry::default_builtin();
+        let (mut declared, mut taken, mut named_by_host) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for spec in registry.packages() {
+            let package = registry.resolve(spec.id).unwrap();
+            let slots = || spec.slots.iter().chain(spec.entrypoints.iter().filter_map(|e| e.slots).flatten()).filter(|s| s.loras.is_some_and(|l| !l.is_empty()));
+            declared.extend(slots().flat_map(|s| s.loras.unwrap()).map(|component| (package.spec().id, *component)));
+            let meta = PrepareMeta { application: spec.application.into(), ..Default::default() };
+            let requests = [json!({"prompt": "waves"}), json!({"prompt": {"text": "waves", "references": [{"name": "hero", "file": "ref"}]}})];
+            for (entrypoint, request) in spec.entrypoints.iter().flat_map(|e| requests.iter().map(move |r| (e.name, r))) {
+                let Ok((_, hints)) = package.begin_prepare(entrypoint, request.clone(), &meta) else { continue };
+                for slot in slots() {
+                    let mut parts: BTreeMap<_, _> = slot.components.iter().chain(slot.loras.unwrap()).map(|name| (*name, "cozy.test/1")).collect();
+                    let plan = |weights: &WeightSlots| package.build_mount_plan(weights, &hints).unwrap().unwrap();
+                    for mount in plan(&bound(model(&parts, None)).0).slots {
+                        if let SlotMountKind::CheckpointComponent { preferred_components, expected_arch: Some(arch), .. } = mount.kind {
+                            parts.iter_mut().filter(|(name, _)| preferred_components.iter().any(|p| p == *name)).for_each(|(_, a)| *a = arch);
+                        }
+                    }
+                    let (weights, own) = bound(model(&parts, None));
+                    let session = plan(&weights).warm_key;
+                    for component in slot.loras.unwrap() {
+                        let (mut weights, view) = bound(model(&parts, Some(component)).over(&own.id().sha256));
+                        // As with H3's upscaler: only some requests bring it, and it isn't in the name either.
+                        for part in package.companion_slots() {
+                            weights.insert_checkpoint(part.slot_name, Arc::new(model(&BTreeMap::from([(part.component_name, "cozy.test/1")]), None)), None);
+                        }
+                        let plan = plan(&weights);
+                        let which = format!("{} {entrypoint}, a LoRA on {component}", spec.id);
+                        assert_eq!(plan.warm_key, session, "{which}");
+                        match &session {
+                            Some(key) => assert_eq!(key.primary_sha.as_ref(), Some(&own.id().sha256), "{which}"),
+                            None => _ = named_by_host.insert(package.spec().id),
+                        }
+                        if package.resolve_request_adapters().is_none() {
+                            let slots = extract_plugin_lora_slots(&view, [], &hints.lora_activations);
+                            assert_eq!(load_model_lora_set("test", &slots).unwrap().len(), 1, "{which}");
+                        } else if plan.primary_quant_slot.as_ref().is_some_and(|(_, trunk)| trunk.as_deref() == Some(*component)) {
+                            assert!(custom_caller_view(&plan, &weights).unwrap_or_else(|e| panic!("{which}: {e}")).is_some(), "{which}");
+                            let (weights, _) = bound(model(&parts, Some(component)).over(&"0".repeat(64)));
+                            assert!(custom_caller_view(&plan, &weights).is_err(), "{which}: one made for another model");
+                        } else {
+                            continue;
+                        }
+                        taken.insert((package.spec().id, *component));
+                    }
+                }
+            }
+        }
+        assert_eq!(taken, declared);
+        // Klein leaves its session's name to the host.
+        assert_eq!(Vec::from_iter(named_by_host), ["_/flux.3-klein"]);
     }
 
     #[test]

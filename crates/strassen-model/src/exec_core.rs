@@ -57,7 +57,7 @@ pub(crate) const UNMEASURED_BLOCK_COMPUTE_MS: f64 = 1.0;
 /// Lock-free GPU residency counters mirrored from [`AuthorSession`] for `varena` `WarmCache`
 /// estimation and host status queries without acquiring the session mutex.
 #[derive(Debug, Default)]
-pub struct ResidencyAtomics {
+pub(crate) struct ResidencyAtomics {
     pinned_bytes: AtomicU64,
     scratch_bytes: AtomicU64,
     tensor_bytes: AtomicU64,
@@ -66,7 +66,7 @@ pub struct ResidencyAtomics {
 
 impl ResidencyAtomics {
     /// Snapshot residency counters from a locked [`AuthorSession`].
-    pub fn sync_from_session(&self, sess: &AuthorSession) {
+    pub(crate) fn sync_from_session(&self, sess: &AuthorSession) {
         self.pinned_bytes
             .store(sess.backend().resident_pinned_bytes(), Ordering::Release);
         self.scratch_bytes.store(
@@ -84,28 +84,28 @@ impl ResidencyAtomics {
     }
 
     #[inline]
-    pub fn pinned_bytes(&self) -> u64 {
+    pub(crate) fn pinned_bytes(&self) -> u64 {
         self.pinned_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub fn scratch_bytes(&self) -> u64 {
+    pub(crate) fn scratch_bytes(&self) -> u64 {
         self.scratch_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub fn tensor_bytes(&self) -> u64 {
+    pub(crate) fn tensor_bytes(&self) -> u64 {
         self.tensor_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub fn host_ram_tier_in_use(&self) -> bool {
+    pub(crate) fn host_ram_tier_in_use(&self) -> bool {
         self.host_ram_tier_in_use.load(Ordering::Acquire)
     }
 
     /// Total settled GPU bytes across pinned weights, idle scratch/arena, and cached device tensors.
     #[inline]
-    pub fn total_gpu_bytes(&self) -> u64 {
+    pub(crate) fn total_gpu_bytes(&self) -> u64 {
         self.pinned_bytes()
             .saturating_add(self.scratch_bytes())
             .saturating_add(self.tensor_bytes())
@@ -551,6 +551,25 @@ pub(crate) fn reclaim_idle_session(
     0
 }
 
+/// Lets go of weights with a LoRA worked in that an idle session keeps in RAM, as much as the computer is `short` of: they can be made
+/// again. They don't count in the budget for page-locked RAM, so with enough RAM nothing would be gained. Says whether any went.
+fn give_idle_ram(session: &Mutex<AuthorSession>, copies: &BakedWeightCache, short: &dyn Fn() -> u64) -> bool {
+    let Ok(_idle) = session.try_lock() else {
+        return false;
+    };
+    let mut gave = 0;
+    while let lacks @ 1.. = short() {
+        match copies.give_ram(lacks) {
+            0 => break,
+            more => gave += more,
+        }
+    }
+    if gave > 0 {
+        tracing::info!(gave_mib = gave >> 20, "an idle model's weights with a LoRA worked in make way in RAM");
+    }
+    gave > 0
+}
+
 fn compute_companion_slices_digest(
     slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
     slot_config: Option<&(&str, Option<Value>)>,
@@ -603,7 +622,7 @@ fn compute_companion_slices_digest(
 
 /// Shared execution-host state composed by both [`crate::HostAuthorSession`] and
 /// [`crate::WorkerLlmHost`].
-pub struct ExecHostCore {
+pub(crate) struct ExecHostCore {
     pub(crate) session: Arc<Mutex<AuthorSession>>,
     pub(crate) engine: Arc<Engine>,
     pub(crate) store: Arc<CheckpointWeightStore>,
@@ -703,7 +722,8 @@ impl ExecHostCore {
         let est_sess = weak_sess.clone();
         let est_res = Arc::clone(&self.residency);
         let reclaim_res = Arc::clone(&self.residency);
-        self.engine.register_warm_cache_reclaim_hook(
+        let (ram_sess, copies) = (weak_sess.clone(), Arc::downgrade(&self.baked_cache));
+        self.engine.register_idle_model(
             format!("gpu{dev}:{tag}"),
             move || est_sess.upgrade().map_or(0, |sess| idle_session_bytes(&sess, &est_res)),
             move |target_bytes| {
@@ -712,52 +732,48 @@ impl ExecHostCore {
                 };
                 reclaim_idle_session(target_bytes, &sess_arc, &reclaim_res)
             },
+            move |short| ram_sess.upgrade().zip(copies.upgrade()).is_some_and(|(sess, copies)| give_idle_ram(&sess, &copies, short)),
         )
     }
 
     #[inline]
-    pub fn engine(&self) -> &Arc<Engine> {
+    pub(crate) fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }
 
     #[inline]
-    pub fn store(&self) -> &Arc<CheckpointWeightStore> {
+    pub(crate) fn store(&self) -> &Arc<CheckpointWeightStore> {
         &self.store
     }
 
     #[inline]
-    pub fn residency(&self) -> &Arc<ResidencyAtomics> {
-        &self.residency
-    }
-
-    #[inline]
-    pub fn sync_residency_locked(&self, sess: &AuthorSession) {
+    pub(crate) fn sync_residency_locked(&self, sess: &AuthorSession) {
         self.residency.sync_from_session(sess);
     }
 
     #[inline]
-    pub fn resident_pinned_bytes(&self) -> u64 {
+    pub(crate) fn resident_pinned_bytes(&self) -> u64 {
         self.residency.pinned_bytes()
     }
 
     #[inline]
-    pub fn resident_gpu_bytes(&self) -> u64 {
+    pub(crate) fn resident_gpu_bytes(&self) -> u64 {
         self.residency.total_gpu_bytes()
     }
 
     #[inline]
-    pub fn has_resident_gpu_weights(&self) -> bool {
+    pub(crate) fn has_resident_gpu_weights(&self) -> bool {
         self.resident_pinned_bytes() > 0
     }
 
     #[inline]
-    pub fn has_mapped_gpu_weights(&self) -> bool {
+    pub(crate) fn has_mapped_gpu_weights(&self) -> bool {
         self.resident_gpu_bytes() > 0
     }
 
     /// Whether this host keeps anything in host RAM besides GPU residency (`cr-514`):
     /// offloaded chat prefix state, the experts of a mixture, mounted LoRA adapters, or baked adapter weights.
-    pub fn keeps_host_ram(&self) -> bool {
+    pub(crate) fn keeps_host_ram(&self) -> bool {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         session.tensor_store().host_ram_tier_bytes() > 0
             || session.backend().keeps_experts_in_ram()
@@ -766,14 +782,14 @@ impl ExecHostCore {
     }
 
     #[inline]
-    pub fn default_vision_fps(&self) -> f64 {
+    pub(crate) fn default_vision_fps(&self) -> f64 {
         self.native_llm_slot
             .as_ref()
             .map(|(_, mounted)| mounted.effective_video_sample_fps())
             .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS)
     }
 
-    pub fn resident_pinned_weight_count(&self) -> usize {
+    pub(crate) fn resident_pinned_weight_count(&self) -> usize {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -781,7 +797,7 @@ impl ExecHostCore {
             .resident_pinned_weight_count()
     }
 
-    pub fn backend_stats(&self) -> LiveBackendStats {
+    pub(crate) fn backend_stats(&self) -> LiveBackendStats {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -790,7 +806,7 @@ impl ExecHostCore {
             .clone()
     }
 
-    pub fn last_weight_invalidation(&self) -> WeightInvalidationSummary {
+    pub(crate) fn last_weight_invalidation(&self) -> WeightInvalidationSummary {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -798,11 +814,11 @@ impl ExecHostCore {
             .clone()
     }
 
-    pub fn baked_cache_stats(&self) -> BakedWeightCacheStats {
+    pub(crate) fn baked_cache_stats(&self) -> BakedWeightCacheStats {
         self.baked_cache.stats()
     }
 
-    pub fn active_request_spec(&self) -> RequestSpec {
+    pub(crate) fn active_request_spec(&self) -> RequestSpec {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -811,7 +827,7 @@ impl ExecHostCore {
     }
 
     /// Rebind `self.store` onto the underlying [`AuthorSession`].
-    pub fn rebind_weights(&mut self) {
+    pub(crate) fn rebind_weights(&mut self) {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         sess.rebind_weights(Arc::clone(&self.store));
         self.residency.sync_from_session(&sess);
@@ -819,7 +835,7 @@ impl ExecHostCore {
 
     /// Mount a generative native LLM checkpoint slot onto `slot_name` inside `self.store` and
     /// register its config, runtime resource, tokenizer, and `native_llm_slot`.
-    pub fn mount_native_llm_slot(
+    pub(crate) fn mount_native_llm_slot(
         &mut self,
         slot_name: &str,
         ckpt: &Arc<tensorfs::store::Checkpoint>,
@@ -845,15 +861,20 @@ impl ExecHostCore {
     }
 
     /// Evict cached reusable LLM prefixes scoped strictly to `project`.
-    pub fn forget_project(&mut self, project: &str) -> usize {
+    pub(crate) fn forget_project(&mut self, project: &str) -> usize {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let dropped = sess.forget_llm_prefix_scope(project);
         self.residency.sync_from_session(&sess);
         dropped
     }
 
+    /// See [`AuthorSession::copy_chats_ahead`].
+    pub(crate) fn copy_chats_ahead(&mut self) -> bool {
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).copy_chats_ahead()
+    }
+
     /// Release ephemeral GPU scratch buffers while preserving warm pinned weights.
-    pub fn release_scratch(&mut self) {
+    pub(crate) fn release_scratch(&mut self) {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         sess.drain_ephemeral_keep_pinned();
         self.residency.sync_from_session(&sess);
@@ -861,7 +882,7 @@ impl ExecHostCore {
 
     /// Release all GPU backing (arena, staging slots, pinned weights) and invalidate the baked
     /// LoRA host cache for this store.
-    pub fn drain_all(&mut self) {
+    pub(crate) fn drain_all(&mut self) {
         {
             let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
             sess.drain_ephemeral();
@@ -872,7 +893,7 @@ impl ExecHostCore {
 
     /// Demote all resident GPU weights, ephemeral buffers and pending `PersistentPool` fences
     /// back to host RAM.
-    pub fn demote(&mut self) {
+    pub(crate) fn demote(&mut self) {
         self.drain_all();
         self.engine.trim_vram();
         let _ = self.engine.flush_pending_persistent_vram();
@@ -880,7 +901,7 @@ impl ExecHostCore {
 
     /// Deterministically reclaim idle pinned weights, arena/scratch buffers and cached prefix
     /// tensors, returning the exact freed-byte breakdown.
-    pub fn reclaim_idle(&mut self, target_bytes: usize) -> IdleReclaimReport {
+    pub(crate) fn reclaim_idle(&mut self, target_bytes: usize) -> IdleReclaimReport {
         if target_bytes == 0 {
             return IdleReclaimReport::default();
         }
@@ -906,7 +927,7 @@ impl ExecHostCore {
     }
 
     /// Replace all active adapter overlays on this core's weight store.
-    pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> Result<u64> {
+    pub(crate) fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> Result<u64> {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let res = sess.set_adapters(overlay).map_err(map_author_error);
         self.residency.sync_from_session(&sess);
@@ -914,13 +935,13 @@ impl ExecHostCore {
     }
 
     /// Atomically replace the entire named adapter stack on this core's weight store.
-    pub fn set_adapter_stack(&mut self, stack: Vec<(String, AdapterOverlay)>) -> Result<u64> {
+    pub(crate) fn set_adapter_stack(&mut self, stack: Vec<(String, AdapterOverlay)>) -> Result<u64> {
         self.set_adapter_stack_with_dim0_slices(stack, None)
     }
 
     /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on
     /// a companion slot.
-    pub fn set_adapter_stack_with_dim0_slices(
+    pub(crate) fn set_adapter_stack_with_dim0_slices(
         &mut self,
         stack: Vec<(String, AdapterOverlay)>,
         slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
@@ -934,7 +955,7 @@ impl ExecHostCore {
     }
 
     /// Push or update a named adapter overlay on this core's weight store.
-    pub fn push_adapter(
+    pub(crate) fn push_adapter(
         &mut self,
         name: impl Into<String>,
         overlay: impl Into<AdapterOverlay>,
@@ -946,7 +967,7 @@ impl ExecHostCore {
     }
 
     /// Remove a named adapter overlay from this core's weight store.
-    pub fn remove_adapter(&mut self, name: &str) -> Result<(bool, u64)> {
+    pub(crate) fn remove_adapter(&mut self, name: &str) -> Result<(bool, u64)> {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let res = sess.remove_adapter(name).map_err(map_author_error);
         self.residency.sync_from_session(&sess);
@@ -954,7 +975,7 @@ impl ExecHostCore {
     }
 
     /// Clear all active adapter overlays and invalidate backend weight bindings.
-    pub fn clear_adapters(&mut self) -> u64 {
+    pub(crate) fn clear_adapters(&mut self) -> u64 {
         let digest = self.store.clear_adapters();
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         sess.rebind_weights(Arc::clone(&self.store));
@@ -967,7 +988,7 @@ impl ExecHostCore {
     /// Synchronize an explicit [`LoraSet`] onto `self.store` atomically under `adapter_name`,
     /// rolling back & invalidating bindings on failure. Returns `Ok(true)` if the active adapter
     /// state changed.
-    pub fn sync_loras(&mut self, loras: &Arc<LoraSet>, adapter_name: &str) -> Result<bool> {
+    pub(crate) fn sync_loras(&mut self, loras: &Arc<LoraSet>, adapter_name: &str) -> Result<bool> {
         let incoming_fp = compute_lora_set_digest(loras);
         // O(1) warm-hit fast path: avoid deep-cloning LLM LoRA weight buffers when unchanged.
         if self.active_lora_fp == Some(incoming_fp) {
@@ -1027,7 +1048,7 @@ impl ExecHostCore {
 
     /// Synchronize an explicit [`LoraSet`] together with optional companion dim-0 slice overrides
     /// (e.g. Fun-Acc PDD per-step heads) and companion slot config in one atomic transaction.
-    pub fn sync_loras_with_dim0_slices(
+    pub(crate) fn sync_loras_with_dim0_slices(
         &mut self,
         loras: &Arc<LoraSet>,
         adapter_name: &str,
@@ -1081,7 +1102,7 @@ impl ExecHostCore {
 
     /// Build the base [`SessionRequestHost`] wired with this core's `default_slot`,
     /// `slot_configs`, `session_resources`, `tokenizers`, and `declared_roles`.
-    pub fn build_base_request_host<'a>(
+    pub(crate) fn build_base_request_host<'a>(
         &self,
         session: &'a mut AuthorSession,
     ) -> SessionRequestHost<'a> {
@@ -1115,6 +1136,25 @@ pub(crate) fn initial_request_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_session_gives_as_many_merged_weights_as_the_computer_lacks_ram_for() {
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let spec = RequestSpec::new(1, OperationId::new("test", "idle"), budget);
+        let session = Mutex::new(AuthorSession::new(Engine::cpu(strassen::SmArch::Sm89), spec));
+        let copies = BakedWeightCache::new(64);
+        let key = |n| strassen::exec::BakedWeightKey::new(n, 1, "model", "proj", 0, [0; 32], strassen::exec::graph::WeightEncoding::Int8, 0);
+        (0..4).for_each(|n| copies.insert(key(n), Arc::new(vec![0; 8])));
+        let kept = || copies.stats().current_bytes as u64;
+        let gives = |short: u64| give_idle_ram(&session, &copies, &|| (kept() + short).saturating_sub(32));
+        let runs = session.lock().unwrap();
+        assert!(!gives(12) && kept() == 32, "it runs");
+        drop(runs);
+        assert!(!gives(0) && kept() == 32, "there is enough RAM, so a budget's limit was reached");
+        assert!(gives(12) && kept() == 16, "no more than it takes");
+        assert!(gives(100) && kept() == 0);
+        assert!(!gives(100), "nothing is left");
+    }
 
     #[test]
     fn large_pictures_are_decoded_one_by_one() {

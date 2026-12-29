@@ -167,7 +167,8 @@ fn within(ffmpeg: &crate::tools::Ffmpeg, at: &str, source: &Path, range: Range, 
         Range::Frame(at) => (at, None),
     };
     let start = f64::from(first) / fps;
-    if start >= duration {
+    let slack = if matches!(range, Range::Frame(_)) { 0.5 / fps } else { 0.0 };
+    if start >= duration + slack {
         return Err(invalid(format!("{at}: frame {first} at {} is past the end of {}, which is {} long.", clock(start), source.display(), clock(duration))));
     }
     Ok(last.filter(|&to| Range::end(to, fps) > duration + 0.0005).map(|_| duration))
@@ -186,7 +187,7 @@ fn encode(ffmpeg: &crate::tools::Ffmpeg, source: &Path, range: Range, fps: f64, 
     sweep(dir);
     let suffix = clip.extension().map_or_else(String::new, |extension| format!(".{}", extension.to_string_lossy()));
     let part = tempfile::Builder::new()
-        .prefix(".cut-")
+        .prefix(UNFINISHED)
         .suffix(&suffix)
         .tempfile_in(dir)
         .map_err(failed)?;
@@ -212,7 +213,11 @@ fn encode(ffmpeg: &crate::tools::Ffmpeg, source: &Path, range: Range, fps: f64, 
             command.args(["-filter_complex", "[0:v:0][1:v:0]concat=n=2:v=1:a=0[v]", "-map", "[v]"]).args(ENCODE);
         }
         Range::Frame(at) => {
-            command.args(["-ss", &decimal(Range::start(at, fps))]).input(source).args(STILL);
+            command
+                .input(source)
+                .args(["-vf", &format!("select=eq(n\\,{at})")])
+                .args(strassen_media::ffmpeg_passthrough_args())
+                .args(STILL);
         }
     }
     let out = command.arg(part.path()).output().map_err(failed)?;
@@ -289,6 +294,17 @@ fn key(source: &Path, range: Range, fps: f64) -> Option<String> {
     Some(hex::encode(Sha256::digest(named.as_bytes()))[..16].to_owned())
 }
 
+/// How the name of a clip begins while it's cut.
+pub(crate) const UNFINISHED: &str = ".cut-";
+
+/// How much of its source's name a clip's has.
+const STEM: usize = 48;
+
+/// Whether the clip called `name` was cut from the project's file of this hash.
+pub(crate) fn is_of(name: &str, sha256: &str) -> bool {
+    sha256.trim_start_matches("sha256:").get(..STEM).is_some_and(|start| name.starts_with(start))
+}
+
 /// The source's name, as a clip's file name starts.
 fn stem(source: &Path) -> String {
     let stem = source
@@ -304,13 +320,14 @@ fn stem(source: &Path) -> String {
                 '_'
             }
         })
-        .take(48)
+        .take(STEM)
         .collect();
     if kept.is_empty() { "clip".into() } else { kept }
 }
 
-/// Removes clips not sent for `UNUSED`.
+/// Removes clips not sent for `UNUSED`. A project's stay: they tell which of its files are pieces of a film, for when that is deleted (`project/copies.rs`).
 fn sweep(dir: &Path) {
+    if dir.parent().is_some_and(|parent| parent.ends_with(crate::private_io::OWN)) { return; }
     let before = SystemTime::now() - UNUSED;
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let unused = entry

@@ -7,7 +7,7 @@ use super::*;
 use crate::author::{CheckpointWeightStore, compile_plan_for};
 use crate::exec::cuda_backend::cr444_runtime_safety_tests::CUDA_LIVE_TEST_LOCK;
 use crate::exec::expert_slots::{HEADER, SlotLayers};
-use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, graph_of, mixture, mixture_of, noise};
+use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, graph_of, graph_of_two, mixture, mixture_of, noise, two_mixtures};
 
 thread_local! {
     /// After how many more copies a run stops, just before the next one: the table is changed by then.
@@ -86,6 +86,94 @@ fn slots_give_the_same(engine: &Arc<Engine>, slots: usize) {
     assert_eq!(picked as usize, picks);
     let least = if slots == SLOTS { 100 } else { slots as u32 };
     assert!(copied >= least && copied < picked, "{copied} copied of {picked}");
+}
+
+/// A store whose weights lie in files, each in two pieces, as a checkpoint's chunks cut them.
+struct InFiles(Arc<CheckpointWeightStore>, tempfile::TempDir);
+
+impl InFiles {
+    fn path(&self, weight: &WeightRef) -> std::path::PathBuf {
+        self.1.path().join(format!("{}-{}", weight.slot, weight.key))
+    }
+}
+
+impl WeightByteSource for InFiles {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+        self.0.load_weight_bytes(slot, key)
+    }
+
+    fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
+        self.0.serves_packed_encoding(encoding)
+    }
+
+    fn checkpoint_spans_for_ref(&self, weight: &WeightRef) -> Result<Option<Vec<WeightSpan>>, ExecError> {
+        let (path, bytes) = (self.path(weight), self.0.load_weight_bytes_for_ref(weight)?);
+        if !path.exists() {
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        let file = Arc::new(std::fs::File::open(path).unwrap());
+        let cut = bytes.len() / 3 + 1;
+        let part = |offset: usize, length| WeightSpan::FileSlice { file: Arc::clone(&file), offset: offset as u64, length };
+        Ok(Some(vec![part(0, cut), part(cut, bytes.len() - cut)]))
+    }
+}
+
+/// Alone in a captured step, several tokens at once, and prompts in waves, in two layers whose experts differ in size. The same numbers as
+/// with all experts on the card, and once again after files couldn't be read.
+#[test]
+fn experts_from_the_file_give_what_all_on_the_card_give() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("experts_from_the_file_give_what_all_on_the_card_give") else { return };
+    let (store, mut seed) = (two_mixtures(), 41);
+    let files = Arc::new(InFiles(Arc::clone(&store), tempfile::tempdir().unwrap()));
+    let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
+    some.bind_weight_source(Arc::clone(&files) as _);
+    let layers = graph_of_two(&store, 1).expert_layers();
+    assert!(layers.len() == 2 && layers[0].slots.stride != layers[1].slots.stride);
+    assert!(some.experts_are_in_files(&layers) && !all.experts_are_in_files(&layers));
+    let counted = || varena::global_pinned_host_budget().used_bytes();
+    some.experts_in_file = true;
+    let mut same = |all: &mut LiveExecBackend, some: &mut LiveExecBackend, tokens: usize, what: &str| {
+        let whole = graph_of_two(&store, tokens);
+        let part = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
+        for step in 0..12 {
+            let x = input(tokens, &mut seed);
+            let want = run(all, &whole, &x).unwrap();
+            assert!(want.iter().all(|v| v.is_finite()));
+            assert_eq!(want, run(some, &part, &x).unwrap(), "{what}: {tokens} tokens, step {step}");
+        }
+    };
+    for tokens in [40, 1, 3, 200, 1] {
+        same(&mut all, &mut some, tokens, "from the file");
+    }
+    assert!(some.stats().cuda_graph_replays > 20, "the host's part is inside a captured graph");
+    assert!(!some.has_experts_in_ram(&layers[0]) && some.expert_bytes_in_ram() == 0 && !some.keeps_experts_in_ram());
+
+    // Both layers meet it in one run, and only that run ends for it.
+    let part = graph_of_two(&store, 1).with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
+    let broken = [&layers[0], &layers[1]].map(|layer| files.path(&layer.weights.up_proj));
+    let whole = broken.each_ref().map(|path| std::fs::read(path).unwrap());
+    for path in &broken {
+        std::fs::File::options().write(true).open(path).unwrap().set_len(0).unwrap();
+    }
+    let mut other = 43;
+    let failed = (0..40).find_map(|_| run(&mut some, &part, &input(1, &mut other)).err());
+    assert!(failed.is_some(), "a step computed without its experts");
+    for (path, bytes) in broken.iter().zip(whole) {
+        std::fs::write(path, bytes).unwrap();
+    }
+    same(&mut all, &mut some, 1, "after a failure");
+
+    // The model leaves the card: nothing of it stays locked. It comes back, and then RAM has room for its experts.
+    let with_way = counted();
+    some.evict_pinned_to_free_bytes(u64::MAX);
+    assert!(counted() < with_way && some.expert_file_way.is_none());
+    same(&mut all, &mut some, 1, "loaded again");
+    some.experts_in_file = false;
+    some.keep_experts(part.expert_weights());
+    assert!(some.expert_file_way.is_none());
+    same(&mut all, &mut some, 1, "from RAM, in as many slots");
+    assert!(some.has_experts_in_ram(&layers[0]) && some.has_experts_in_ram(&layers[1]));
 }
 
 /// Few tokens go through ggml's matrix-vector kernel in the router, nine through cuBLASLt.
@@ -296,8 +384,9 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
     let (weights, ..) = slots.expert_weights().next().unwrap();
     let copied = &some.cuda_state.as_ref().unwrap().experts_in_ram[&weights.up_proj.scoped_cache_key()];
     let cuda = engine.cuda_inner().unwrap();
-    let read = read(cuda, room, weights, EXPERTS, |w| load_weight_for_dma_ref(&some.host_weights, Some(&*store), w)).unwrap();
-    assert!(copied.buf.as_slice() == read.buf.as_slice(), "as read from the file");
+    let read = read(cuda, room, weights, EXPERTS, None, |w| load_weight_for_dma_ref(&some.host_weights, Some(&*store), w)).unwrap();
+    let (Lie::Locked(copied), Lie::Locked(again)) = (&copied.lie, &read.lie) else { panic!("not in RAM") };
+    assert!(copied.as_slice() == again.as_slice(), "as read from the file");
     drop(read);
     for step in 0..24 {
         let x = input(4, &mut seed);
@@ -347,7 +436,7 @@ fn experts_that_ram_has_no_room_for_are_not_taken_off_the_card() {
 fn a_refusal_names_what_had_no_room() {
     let budget = varena::PinnedHostBudget::with_limit(40);
     let _held = budget.try_reserve(4).unwrap();
-    let said = |bytes, left| refused_by(bytes, left, &budget);
+    let said = |bytes, left| refused_by(ShortAt::Experts, bytes, left, &budget);
     let of = |asked, free, limit| Shortage { asked: Some(asked), free: Some(free), reserved: Some(4), limit, ..Shortage::of(Memory::Ram, ShortAt::Experts) };
     assert_eq!(said(20, 18), of(20, 18, None), "other programs hold the machine's RAM");
     assert_eq!(said(20, -3), of(20, 0, None));

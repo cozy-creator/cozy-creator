@@ -2,15 +2,24 @@ import type { Client } from "../api/client"
 import type { HistoryEntry } from "../api/calcifer"
 import { signal } from "../ui/signal"
 
-/** What Undo or Redo takes: an entry of the project's history, or an edit of this page's that may not be one yet. */
+/** Scope name for canvas-level free-roam history (`cl-1842`). */
+export const SCOPE_CANVAS = "canvas"
+
+/** What Undo or Redo takes: an entry of the project's history, an edit of this page's, and an optional scope. */
 export interface Target {
   entry?: string
   edit?: string
+  scope?: string
 }
 
-/** One thing this page did: the edit its writes share, its words until Calcifer's, and what it showed before, which Undo shows at once. */
+/** One thing this page did: the edit its writes share, its scope, its words until Calcifer's, and what it showed before. */
 export interface Step<S> {
   edit: string
+  scope: string
+  /** Optional local NodeId so provisional `node_name:...` scopes upgrade cleanly to canonical `node:<box_id>` on ack. */
+  nodeId?: string
+  /** Whether optimistic undo/redo should touch existing asset fields (true for node-scoped steps, merge, reshape-with-width). */
+  touchesAsset?: boolean
   words: string
   before: S
   /** What it showed after, once undone: Redo shows it again. */
@@ -31,26 +40,30 @@ const STEPS = 200
 const keyOf = (target: Target) => (target.entry !== undefined ? `#${target.entry}` : `edit:${target.edit}`)
 
 /**
- * The project's history as this page knows it (Calcifer's `history`): every edit, whoever made it, and this page's own edits before Calcifer
- * says they're entries. Undo and Redo show at once what they'll come to, and go to Calcifer in their turn like any write, so the next press
- * goes on from there.
+ * The project's scoped history as this page knows it (Calcifer's `history`, `cl-1842`): canvas-level edits stay in `"canvas"`,
+ * while single-node internal edits live in `"node:<box_id>"`. Undo and Redo walk strictly within the active scope with
+ * independent per-scope redo stacks, while explicit `{ edit }` targets (toast Undo / ChatWork inline Undo) remain reachable.
  */
 export class PageHistory<S> {
-  /** Newest first, as last read. */
+  /** Newest first for the active scope, as last read. */
   readonly entries = signal<HistoryEntry[]>([])
   /** What Undo and Redo take moved. */
   readonly moved = signal(0)
+  private activeScope: string = SCOPE_CANVAS
+  private scopedEntries = new Map<string, HistoryEntry[]>()
+  private heads = new Map<string, { undo?: string; redo?: string }>()
   private steps: Step<S>[] = []
   /** Undone (true) or done again (false) as this page asked, until the history says so. */
   private asked = new Map<string, boolean>()
-  /** What this page undid, the last first: Redo takes these, until something new is done. */
-  private redos: Target[] = []
-  /** What Calcifer's Undo and Redo would take, as last read. */
-  private undo?: string
-  private redo?: string
+  /** What this page undid per scope, the last first: Redo takes these until something new is done in that scope. */
+  private redos = new Map<string, Target[]>()
+  /** Entries observed across scopes (including SSE events), so explicit `{ edit }` lookups stay accurate. */
+  private observed = new Map<string, HistoryEntry>()
+  /** Chat/explicit edits we already tried hydrating via unscoped history read (prevents repeat fetches on reload). */
+  private hydratedEdits = new Set<string>()
+  private hydrating = false
   private retired = false
-  private reading = false
-  private again = false
+  private readingScope = new Map<string, { again: boolean }>()
   private client: Client
   private project: () => string | null
   /** The edits still on their way to Calcifer. */
@@ -62,9 +75,58 @@ export class PageHistory<S> {
     this.owed = owed
   }
 
+  get scope(): string {
+    return this.activeScope
+  }
+
+  /** Switch the active history scope (e.g. `"canvas"` <-> `"node:<box_id>"`) and refresh it from Calcifer. */
+  setScope(scope: string) {
+    if (this.retired || !scope || this.activeScope === scope) return
+    this.activeScope = scope
+    this.entries.set(this.scopedEntries.get(scope) ?? [])
+    this.tell()
+    this.read(scope)
+  }
+
+  /** Upgrade a provisional `node_name:<key>` scope to its canonical `node:<box_id>` once creation acks. */
+  rekeyScope(fromScope: string, toScope: string, nodeId?: string) {
+    if (this.retired || !fromScope || !toScope || fromScope === toScope) return
+    let changed = false
+    for (const step of this.steps) {
+      if (step.scope === fromScope || (nodeId && step.nodeId === nodeId && step.scope !== SCOPE_CANVAS)) {
+        step.scope = toScope
+        changed = true
+      }
+    }
+    const prevRedos = this.redos.get(fromScope)
+    if (prevRedos?.length) {
+      this.redos.delete(fromScope)
+      const existing = this.redos.get(toScope) ?? []
+      this.redos.set(toScope, [...prevRedos.map((target) => ({ ...target, scope: toScope })), ...existing])
+      changed = true
+    }
+    if (this.activeScope === fromScope) {
+      this.activeScope = toScope
+      this.entries.set(this.scopedEntries.get(toScope) ?? [])
+      this.tell()
+      this.read(toScope)
+    } else if (changed) {
+      this.tell()
+    }
+  }
+
   retire() {
     this.retired = true
-    this.steps = []; this.asked.clear(); this.redos = []; this.undo = this.redo = undefined; this.again = false
+    this.activeScope = SCOPE_CANVAS
+    this.scopedEntries.clear()
+    this.heads.clear()
+    this.steps = []
+    this.asked.clear()
+    this.redos.clear()
+    this.observed.clear()
+    this.hydratedEdits.clear()
+    this.hydrating = false
+    this.readingScope.clear()
     this.entries.set([])
     this.tell()
   }
@@ -73,54 +135,132 @@ export class PageHistory<S> {
     this.moved.set(this.moved.get() + 1)
   }
 
-  /** Read again, once at a time: what comes meanwhile reads once more after. */
-  read() {
+  /** Handle an SSE `history` event: observe reported heads and refresh the active scope (plus chat scopes when relevant). */
+  onEvent(undo?: HistoryEntry | null, redo?: HistoryEntry | null) {
+    if (this.retired) return
+    if (undo) this.observed.set(undo.id, undo)
+    if (redo) this.observed.set(redo.id, redo)
+    this.read(this.activeScope)
+    for (const entry of [undo, redo]) {
+      if (entry?.by.via === "chat" && entry.scope && entry.scope !== this.activeScope) {
+        this.read(entry.scope)
+      }
+    }
+  }
+
+  /** Hydrate `observed` via one unscoped history read when a cross-scope `{ edit }` (e.g. ChatWork inline Undo after reload) is not yet known locally. */
+  ensureObserved(edit: string) {
+    const id = this.project()
+    if (!id || this.retired || !edit) return
+    if (this.findEntry({ edit }) || this.hydratedEdits.has(edit) || this.hydrating) return
+    this.hydratedEdits.add(edit)
+    this.hydrating = true
+    this.client
+      .history(id, LISTED)
+      .then(
+        (history) => {
+          if (this.retired) return
+          let changed = false
+          for (const entry of history.entries) {
+            const prev = this.observed.get(entry.id)
+            if (!prev || Boolean(prev.undone) !== Boolean(entry.undone) || prev.words !== entry.words) {
+              this.observed.set(entry.id, entry)
+              changed = true
+            }
+          }
+          if (changed) this.tell()
+        },
+        () => {},
+      )
+      .finally(() => {
+        this.hydrating = false
+      })
+  }
+
+  /** Read `scope` again, once at a time per scope: what comes meanwhile reads once more after. */
+  read(scope: string = this.activeScope) {
     const id = this.project()
     if (!id || this.retired) return
-    if (this.reading) {
-      this.again = true
+    const inFlight = this.readingScope.get(scope)
+    if (inFlight) {
+      inFlight.again = true
       return
     }
-    this.reading = true
+    const state = { again: false }
+    this.readingScope.set(scope, state)
     const owed = this.owed()
-    this.client.history(id, LISTED).then(
+    this.client.history(id, LISTED, scope).then(
       (history) => {
         if (this.retired) return
-        this.undo = history.undo ?? undefined
-        this.redo = history.redo ?? undefined
+        this.heads.set(scope, { undo: history.undo ?? undefined, redo: history.redo ?? undefined })
+        // One no longer listed among those of its time was deleted for good ("Delete now"): there's nothing to undo or do again.
+        const listedSince = history.entries.length < LISTED ? 0 : (history.entries.at(-1)?.at_ms ?? 0)
+        for (const was of this.scopedEntries.get(scope) ?? [])
+          if (was.at_ms > listedSince && !history.entries.some((entry) => entry.id === was.id)) this.drop(was, scope)
+        this.scopedEntries.set(scope, history.entries)
         for (const entry of history.entries) {
+          this.observed.set(entry.id, entry)
           for (const edit of entry.edits ?? []) {
             const step = this.steps.find((held) => held.edit === edit)
-            if (step) step.entry = entry.id
+            if (step) {
+              step.entry = entry.id
+              if (entry.scope) step.scope = entry.scope
+            }
           }
           // What this page asked, the history says now.
           for (const key of [`#${entry.id}`, ...(entry.edits ?? []).map((edit) => `edit:${edit}`)]) {
             if (this.asked.get(key) === Boolean(entry.undone)) this.asked.delete(key)
           }
         }
-        // Writes go in order: one of this page's that isn't listed while a later one is made nothing, unless it still waits for an upload.
+        // Writes go in order within a scope: prune only steps belonging to `scope`, never another scope's steps.
         const listed = new Set(history.entries.flatMap((entry) => entry.edits ?? []))
-        const last = this.steps.reduce((at, step, i) => (listed.has(step.edit) ? i : at), -1)
-        this.steps = this.steps.filter((step, at) => at >= last || step.entry !== undefined || listed.has(step.edit) || owed.has(step.edit))
-        this.entries.set(history.entries)
+        const lastInScope = this.steps.reduce((at, step, i) => (step.scope === scope && listed.has(step.edit) ? i : at), -1)
+        this.steps = this.steps.filter(
+          (step, at) =>
+            step.scope !== scope ||
+            at >= lastInScope ||
+            step.entry !== undefined ||
+            listed.has(step.edit) ||
+            owed.has(step.edit),
+        )
+        if (this.activeScope === scope) {
+          this.entries.set(history.entries)
+        }
         this.tell()
       },
       () => {},
     ).finally(() => {
-      this.reading = false
-      if (this.again) {
-        this.again = false
-        this.read()
+      const cur = this.readingScope.get(scope)
+      this.readingScope.delete(scope)
+      if (!this.retired && cur?.again) {
+        this.read(scope)
       }
     })
   }
 
-  /** This page did something new: Redo no longer takes what came before it. */
+  private drop(entry: HistoryEntry, scope: string) {
+    const names = (target: Target) => target.entry === entry.id || Boolean(target.edit && entry.edits?.includes(target.edit))
+    this.observed.delete(entry.id)
+    this.steps = this.steps.filter((step) => !names(step))
+    const left = (this.redos.get(scope) ?? []).filter((target) => !names(target))
+    if (left.length) this.redos.set(scope, left)
+    else this.redos.delete(scope)
+  }
+
+  /** This page did something new in `step.scope`: clears Redo ONLY for `step.scope`. */
   did(step: Step<S>) {
     if (this.retired) return
     this.steps.push(step)
-    if (this.steps.length > STEPS) this.steps.shift()
-    this.redos = []
+    let count = 0
+    for (let i = this.steps.length - 1; i >= 0; i--) {
+      if (this.steps[i].scope === step.scope) {
+        count++
+        if (count > STEPS) this.steps.splice(i, 1)
+      }
+    }
+    this.redos.delete(step.scope)
+    const head = this.heads.get(step.scope)
+    if (head?.redo) this.heads.set(step.scope, { ...head, redo: undefined })
     this.tell()
   }
 
@@ -135,25 +275,61 @@ export class PageHistory<S> {
     if (this.stepOf({ edit })?.entry === undefined) this.forget(edit)
   }
 
-  /** The newest of this page's own, if its last write is still on its way. */
-  latest(): Step<S> | undefined {
-    return this.steps.at(-1)
+  /** The newest of this page's own (in `scope` when given), if its last write is still on its way. */
+  latest(scope?: string): Step<S> | undefined {
+    if (!scope) return this.steps.at(-1)
+    for (let i = this.steps.length - 1; i >= 0; i--) {
+      if (this.steps[i].scope === scope) return this.steps[i]
+    }
+    return undefined
+  }
+
+  private entriesFor(scope: string): HistoryEntry[] {
+    return scope === this.activeScope ? this.entries.get() : (this.scopedEntries.get(scope) ?? [])
+  }
+
+  private findEntry(target: Target): HistoryEntry | undefined {
+    const matches = (held: HistoryEntry) =>
+      target.entry !== undefined ? held.id === target.entry : Boolean(target.edit && held.edits?.includes(target.edit))
+    if (target.scope) {
+      const scopedHit = this.entriesFor(target.scope).find(matches)
+      if (scopedHit) return scopedHit
+    }
+    const activeHit = this.entries.get().find(matches)
+    if (activeHit) return activeHit
+    for (const list of this.scopedEntries.values()) {
+      const hit = list.find(matches)
+      if (hit) return hit
+    }
+    for (const held of this.observed.values()) {
+      if (matches(held)) return held
+    }
+    return undefined
+  }
+
+  scopeOf(target: Target): string {
+    if (target.scope) return target.scope
+    const entry = this.findEntry(target)
+    if (entry?.scope) return entry.scope
+    const step = this.stepOf(target)
+    if (step?.scope) return step.scope
+    return this.activeScope
   }
 
   /** The page's ids for what `target` names. */
   editsOf(target: Target): string[] {
-    return target.edit ? [target.edit] : (this.entries.get().find((entry) => entry.id === target.entry)?.edits ?? [])
+    return target.edit ? [target.edit] : (this.findEntry(target)?.edits ?? [])
   }
 
   /** What `edit` changed as the history says it, whether that's undone now, and the boxes it left as they were changed since. None: it's no
    *  entry, or an old one. */
   entryOf(edit: string): { words: string; undone: boolean; except: string[] } | undefined {
-    const entry = this.entries.get().find((held) => held.edits?.includes(edit))
+    const entry = this.findEntry({ edit })
     return entry && { words: entry.words, undone: this.undone(entry), except: entry.undone?.except ?? [] }
   }
 
   stepOf(target: Target): Step<S> | undefined {
-    const edits = target.edit ? [target.edit] : (this.entries.get().find((entry) => entry.id === target.entry)?.edits ?? [])
+    const edits = target.edit ? [target.edit] : (this.findEntry(target)?.edits ?? [])
     return this.steps.find((step) => edits.includes(step.edit))
   }
 
@@ -165,55 +341,64 @@ export class PageHistory<S> {
     return Boolean(entry.undone)
   }
 
-  /** What Undo takes now: this page's newest, while it isn't an entry yet, else what Calcifer's Undo would. While a step is on its way, the
-   *  entry this page just did again, or the next one that stands. Of this page's own, always what was done last, though an upload's entry comes
-   *  after those of what was done since. */
-  nextUndo(): Next | undefined {
-    const entries = this.entries.get()
-    const at = entries.findIndex((held) => held.id === this.undo)
+  /** What Undo takes now in `scope`: this page's newest in `scope`, while it isn't an entry yet, else what Calcifer's Undo for `scope` would. */
+  nextUndo(scope: string = this.activeScope): Next | undefined {
+    const entries = this.entriesFor(scope)
+    const undoHead = this.heads.get(scope)?.undo
+    const at = entries.findIndex((held) => held.id === undoHead)
     const top = entries.find((held, i) => !this.undone(held) && (held.undone || (at >= 0 && i >= at)))
-    const own = [...this.steps].reverse().find((step) => !this.isUndone({ edit: step.edit }))
+    const own = [...this.steps].reverse().find((step) => step.scope === scope && !this.isUndone({ edit: step.edit }))
     const entry = own && entries.find((held) => held.edits?.includes(own.edit))
-    if (own && !entry) return { target: { edit: own.edit }, words: own.words }
+    if (own && !entry) return { target: { edit: own.edit, scope }, words: own.words }
     const later = entry && top && this.stepOf({ entry: top.id }) && entries.indexOf(top) < entries.indexOf(entry)
     const next = later ? entry : top
-    return next && { target: { entry: next.id }, words: next.words, by: next.by }
+    return next && { target: { entry: next.id, scope }, words: next.words, by: next.by }
   }
 
-  /** What Redo takes now: what this page undid last, else what Calcifer's Redo would. */
-  nextRedo(): Next | undefined {
-    for (const target of this.redos) {
+  /** What Redo takes now in `scope`: what this page undid last in `scope`, else what Calcifer's Redo for `scope` would. */
+  nextRedo(scope: string = this.activeScope): Next | undefined {
+    const stack = this.redos.get(scope) ?? []
+    for (const target of stack) {
       if (!this.isUndone(target)) continue
-      return { target, words: this.wordsOf(target) }
+      return { target: target.scope ? target : { ...target, scope }, words: this.wordsOf(target) }
     }
-    const entry = this.entries.get().find((held) => held.id === this.redo)
-    return entry && this.undone(entry) ? { target: { entry: entry.id }, words: entry.words, by: entry.by } : undefined
+    const redoHead = this.heads.get(scope)?.redo
+    const entry = redoHead ? this.entriesFor(scope).find((held) => held.id === redoHead) : undefined
+    return entry && this.undone(entry) ? { target: { entry: entry.id, scope }, words: entry.words, by: entry.by } : undefined
   }
 
   private isUndone(target: Target): boolean {
     const asked = this.asked.get(keyOf(target))
     if (asked !== undefined) return asked
-    const entry = this.entries.get().find((held) => (target.entry !== undefined ? held.id === target.entry : held.edits?.includes(target.edit ?? "")))
+    const entry = this.findEntry(target)
     return entry ? this.undone(entry) : false
   }
 
   wordsOf(target: Target): string {
-    const entry = this.entries.get().find((held) => (target.entry !== undefined ? held.id === target.entry : held.edits?.includes(target.edit ?? "")))
+    const entry = this.findEntry(target)
     return entry?.words ?? this.stepOf(target)?.words ?? "that"
   }
 
   /** Undone (or done again) as this page asked, shown so until the history says. */
   mark(target: Target, undone: boolean) {
-    this.asked.set(keyOf(target), undone)
     const key = keyOf(target)
-    this.redos = this.redos.filter((held) => keyOf(held) !== key)
-    if (undone) this.redos.unshift(target)
+    this.asked.set(key, undone)
+    const scope = this.scopeOf(target)
+    const stack = (this.redos.get(scope) ?? []).filter((held) => keyOf(held) !== key)
+    if (undone) stack.unshift(target.scope ? target : { ...target, scope })
+    if (stack.length) this.redos.set(scope, stack)
+    else this.redos.delete(scope)
     this.tell()
   }
 
   /** What this page asked was refused: the history is as it says. */
   unmark(target: Target) {
-    this.asked.delete(keyOf(target))
+    const key = keyOf(target)
+    this.asked.delete(key)
+    const scope = this.scopeOf(target)
+    const stack = (this.redos.get(scope) ?? []).filter((held) => keyOf(held) !== key)
+    if (stack.length) this.redos.set(scope, stack)
+    else this.redos.delete(scope)
     this.tell()
   }
 }

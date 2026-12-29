@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use strassen::{Error, Result};
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-use tensorfs::format::{COZY_ARCH_IDEOGRAM_4_6_DIT, Component, Header, V2_REQUIRED_ERROR};
+use tensorfs::format::{COZY_ARCH_IDEOGRAM_4_6_DIT, Component, Header};
 
 /// Canonical tensor count of `Ideogram46Transformer2DModel` (Diffusers split Q/K/V/O layout).
 pub const IDEOGRAM46_EXPECTED_TRANSFORMER_TENSORS: usize = 529;
@@ -716,19 +716,12 @@ impl Ideogram46Config {
     /// Validate a `cozytensors/2` header's `arch` tag (`cozy.ideogram_4_6.dit/1`) and parse
     /// [`Ideogram46Config`] from `component_name`.
     pub fn from_v2_header(header: &Header, component_name: &str) -> Result<Self> {
-        if !header.is_v2() {
-            return Err(Error::Weights(V2_REQUIRED_ERROR.to_owned()));
-        }
-        let arch = header.component_arch(component_name);
-        if arch != Some(COZY_ARCH_IDEOGRAM_4_6_DIT) {
-            return Err(Error::Config(format!(
-                "component {component_name:?}: expected arch {COZY_ARCH_IDEOGRAM_4_6_DIT:?}, found {arch:?}"
-            )));
-        }
-        let comp = header.component(component_name).ok_or_else(|| {
-            Error::Weights(format!("missing component {component_name:?}"))
-        })?;
-        Self::from_config(comp)
+        strassen_model::component_config_of_arch(
+            header,
+            component_name,
+            COZY_ARCH_IDEOGRAM_4_6_DIT,
+            Self::from_config,
+        )
     }
 }
 
@@ -736,6 +729,7 @@ impl Ideogram46Config {
 ///
 /// Attention and SwiGLU FFN projections quantize cleanly; AdaLN modulations, embedders,
 /// `llm_cond_proj`, norms, indicators, and `final_layer` stay BF16.
+#[cfg(test)]
 pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
     key.starts_with("layers.")
         && (key.ends_with(".attention.to_q.weight")

@@ -19,57 +19,6 @@ use tensorfs::store::Checkpoint;
 
 use crate::error::{ModelError, Result as ModelResult};
 
-/// A small LRU of *inactive* stacks. The key must include slot order,
-/// checkpoint identities and strengths. The active stack stays in the session.
-pub struct AdapterStackCache<K, V> {
-    capacity: usize,
-    entries: Vec<(K, V)>,
-}
-
-impl<K: Eq, V> AdapterStackCache<K, V> {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            entries: Vec::new(),
-        }
-    }
-    pub fn take(&mut self, key: &K) -> Option<V> {
-        let idx = self.entries.iter().position(|(k, _)| k == key)?;
-        Some(self.entries.remove(idx).1)
-    }
-    pub fn stash(&mut self, key: K, state: V) {
-        if self.capacity == 0 {
-            return;
-        }
-        self.take(&key);
-        if self.entries.len() == self.capacity {
-            self.entries.remove(0);
-        }
-        self.entries.push((key, state));
-    }
-
-    /// Load first. A failed load must leave both the active key and state intact.
-    pub fn swap<E>(
-        &mut self,
-        active: &mut (K, V),
-        key: K,
-        load: impl FnOnce() -> std::result::Result<V, E>,
-    ) -> std::result::Result<bool, E> {
-        if active.0 == key {
-            return Ok(true);
-        }
-        let cached = self.take(&key);
-        let hit = cached.is_some();
-        let next = match cached {
-            Some(v) => v,
-            None => load()?,
-        };
-        let (prev, old) = std::mem::replace(active, (key, next));
-        self.stash(prev, old);
-        Ok(hit)
-    }
-}
-
 fn floats(dtype: &str, raw: &[u8]) -> Result<Vec<f32>> {
     match dtype {
         "f32" | "F32" if raw.len().is_multiple_of(4) => Ok(raw
@@ -952,18 +901,6 @@ pub fn validate_lora_adapter_against_component(
     Ok(())
 }
 
-/// Validate that every target module across all adapters in `lora_set` exists in `base_component`
-/// with matching 2D `[out_features, in_features]` weight shape.
-pub fn validate_lora_against_component(
-    lora_set: &LoraSet,
-    base_component: &tensorfs::format::Component,
-) -> Result<()> {
-    for adapter in lora_set.adapters() {
-        validate_lora_adapter_against_component(adapter, base_component)?;
-    }
-    Ok(())
-}
-
 /// Load one standard PEFT adapter. Specialized overlays (e.g. `modules_to_save`)
 /// are left to the model. Reject incomplete, duplicate, or ambiguous low-rank pairs.
 pub fn load_peft_lora_from_checkpoint(
@@ -1014,77 +951,6 @@ pub fn decode_checkpoint_tensor_f32(
         )));
     }
     Ok((shape, vals))
-}
-
-/// Decode raw TensorFS `I32` or `I64` tensor bytes into `(shape, i32_values)` with overflow checks.
-pub fn decode_checkpoint_tensor_i32(
-    key: &str,
-    dtype: &TensorFsDtype,
-    raw_shape: &[u64],
-    raw: &[u8],
-) -> Result<(Vec<usize>, Vec<i32>)> {
-    let shape: Vec<usize> = raw_shape.iter().map(|&d| d as usize).collect();
-    let expected_elems: usize = shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| Error::Weights(format!("tensor {key:?} shape {shape:?} overflow")))?;
-    let vals: Vec<i32> = match dtype.name() {
-        "I32" | "i32" if raw.len().is_multiple_of(4) => raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c))
-            .collect(),
-        "I64" | "i64" if raw.len().is_multiple_of(8) => raw
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| {
-                let v = i64::from_le_bytes(c);
-                i32::try_from(v)
-                    .map_err(|_| Error::Weights(format!("tensor {key:?}: i64 {v} overflows i32")))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        other => {
-            return Err(Error::Weights(format!(
-                "tensor {key:?}: expected I32/I64, got {other} ({} bytes)",
-                raw.len()
-            )));
-        }
-    };
-    if vals.len() != expected_elems {
-        return Err(Error::Weights(format!(
-            "tensor {key:?} decoded {} i32 elems != shape {shape:?} ({expected_elems})",
-            vals.len()
-        )));
-    }
-    Ok((shape, vals))
-}
-
-/// Read an `I32` or `I64` tensor from a [`SafetensorsArchive`] into `(shape, i32_values)`.
-pub fn safetensors_read_i32(
-    archive: &SafetensorsArchive<'_>,
-    key: &str,
-) -> Result<(Vec<usize>, Vec<i32>)> {
-    let view = archive.tensor(key)?;
-    let vals = match view.dtype {
-        DType::I32 => view.to_i32_vec()?,
-        DType::I64 => view
-            .to_i64_vec()?
-            .into_iter()
-            .map(|v| {
-                i32::try_from(v).map_err(|_| {
-                    Error::Weights(format!("safetensors tensor {key:?}: i64 {v} overflows i32"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?,
-        other => {
-            return Err(Error::Weights(format!(
-                "safetensors tensor {key:?}: expected I32/I64, got {other}"
-            )));
-        }
-    };
-    Ok((view.shape.to_vec(), vals))
 }
 
 /// Assemble a validated [`LokrFactor`] from either a full 2D factor or a decomposed `(a, b)` pair.
@@ -1263,16 +1129,16 @@ pub fn inject_exact_trigger_token(prompt: &str, trigger: &str) -> String {
 
 /// One adapter loaded from a composed TensorFS view (`model_adapters.json`).
 #[derive(Debug, Clone)]
-pub struct ComposedCheckpointLora {
-    pub name: String,
-    pub is_pdd: bool,
-    pub adapter: LoraAdapter,
+pub(crate) struct ComposedCheckpointLora {
+    pub(crate) name: String,
+    pub(crate) is_pdd: bool,
+    pub(crate) adapter: LoraAdapter,
 }
 
 /// Load a LoRA or DoRA adapter from a single `component` of a TensorFS [`Checkpoint`], supporting
 /// standard LoRA, Diffusers LoRA, and DoRA `lora_magnitude_vector` tensors while optionally
 /// excluding target modules (e.g. `&["proj_out"]` for PDD overlays).
-pub fn load_checkpoint_lora_component(
+pub(crate) fn load_checkpoint_lora_component(
     ck: &Checkpoint,
     component: &str,
     name: impl Into<String>,
@@ -1294,7 +1160,7 @@ pub fn load_checkpoint_lora_component(
 
 /// Load ordered LoRA/DoRA adapters (and optional PDD Turbo adapter) grafted into a composed
 /// TensorFS view (`model_adapters.json`).
-pub fn load_composed_checkpoint_loras(
+pub(crate) fn load_composed_checkpoint_loras(
     ck: &Checkpoint,
     component: &str,
     has_pdd_markers: bool,
@@ -1364,7 +1230,7 @@ pub fn load_composed_checkpoint_loras(
     let tensor_meta: BTreeMap<&str, &tensorfs::format::Tensor> =
         comp.tensors.iter().map(|t| (t.key.as_str(), t)).collect();
 
-    let mut ordered_aliases: Vec<(String, String, bool, f32)> = Vec::new();
+    let mut ordered_aliases: Vec<(String, String, bool, f64)> = Vec::new();
     for (idx, ad) in graph.adapters.iter().enumerate() {
         if !ad.component.is_empty() && ad.component != component {
             continue;
@@ -1376,14 +1242,15 @@ pub fn load_composed_checkpoint_loras(
             } else {
                 ad.reference.clone()
             };
-            ordered_aliases.push((alias, label, ad.pdd, ad.strength as f32));
+            ordered_aliases.push((alias, label, ad.pdd, ad.strength));
         }
     }
     for alias in layers_by_alias.keys() {
         if !ordered_aliases.iter().any(|(a, _, _, _)| a == alias) {
             let strength = layers_by_alias[alias]
-                .first()
-                .map_or(1.0, |l| l.strength as f32);
+                .iter()
+                .find(|l| l.strength != 0.0)
+                .map_or(0.0, |l| l.strength);
             ordered_aliases.push((alias.clone(), alias.clone(), false, strength));
         }
     }
@@ -1414,13 +1281,37 @@ pub fn load_composed_checkpoint_loras(
 
     let mut out = Vec::with_capacity(ordered_aliases.len());
     for (alias, label, explicit_pdd, adapter_strength) in ordered_aliases {
+        let strength = adapter_strength as f32;
+        if !adapter_strength.is_finite() || !strength.is_finite() {
+            return Err(Error::Weights(format!(
+                "composed view adapter {label:?} ({alias}) has non-finite strength {adapter_strength}"
+            )));
+        }
         let is_pdd = explicit_pdd || pdd_alias.as_deref() == Some(alias.as_str());
         let Some(entries) = layers_by_alias.get(&alias) else {
             continue;
         };
+        for entry in entries {
+            if !entry.strength.is_finite()
+                || !(entry.strength as f32).is_finite()
+                || !entry.alpha.is_finite()
+                || !(entry.alpha as f32).is_finite()
+            {
+                return Err(Error::Weights(format!(
+                    "composed view layer {:?} ({alias}) has non-finite alpha/strength ({}, {})",
+                    entry.target, entry.alpha, entry.strength
+                )));
+            }
+        }
+        if strength == 0.0 {
+            continue;
+        }
         let mut deltas = Vec::with_capacity(entries.len());
         let mut any_dora = false;
         for entry in entries {
+            if entry.strength == 0.0 {
+                continue;
+            }
             let target = canonicalize_module_key(&entry.target);
             if is_pdd && target == "proj_out" {
                 continue;
@@ -1470,11 +1361,13 @@ pub fn load_composed_checkpoint_loras(
             } else {
                 LoraFormat::StandardLora
             };
-            let eff_alpha = if adapter_strength.abs() > 1e-12 {
-                (entry.alpha * entry.strength / f64::from(adapter_strength)) as f32
-            } else {
-                entry.alpha as f32
-            };
+            let eff_alpha = (entry.alpha * entry.strength / f64::from(strength)) as f32;
+            if !eff_alpha.is_finite() {
+                return Err(Error::Weights(format!(
+                    "composed view layer {:?} ({alias}) effective alpha overflowed f32 (alpha={}, strength={}, adapter_strength={strength})",
+                    entry.target, entry.alpha, entry.strength
+                )));
+            }
             deltas.push(LoraLayerDelta::new(
                 target, ds[1], us[0], entry.rank, eff_alpha, down, up, dora_mag, fmt,
             )?);
@@ -1484,11 +1377,6 @@ pub fn load_composed_checkpoint_loras(
                 LoraFormat::Dora
             } else {
                 LoraFormat::StandardLora
-            };
-            let strength = if adapter_strength.is_finite() && adapter_strength != 0.0 {
-                adapter_strength
-            } else {
-                1.0
             };
             out.push(ComposedCheckpointLora {
                 name: label.clone(),
@@ -1692,21 +1580,7 @@ mod tests {
     };
 
     #[test]
-    fn failed_swap_preserves_active_stack_and_eviction_order() {
-        let mut cache = AdapterStackCache::new(1);
-        let mut active = ("a", 1);
-        assert!(cache.swap(&mut active, "b", || Err("absent")).is_err());
-        assert_eq!(active, ("a", 1));
-        assert_eq!(cache.swap(&mut active, "b", || Ok::<_, ()>(2)), Ok(false));
-        assert_eq!(cache.swap(&mut active, "a", || Err(())), Ok(true));
-        assert_eq!(active, ("a", 1));
-        cache.stash("c", 3);
-        assert_eq!(cache.take(&"b"), None);
-        assert_eq!(cache.take(&"c"), Some(3));
-    }
-
-    #[test]
-    fn checkpoint_component_tokenizer_and_module_alpha() {
+    fn checkpoint_component_module_alpha_and_overlay() {
         let dir = tempfile::tempdir().unwrap();
         let store = tensorfs::store::Store::shared(dir.path()).unwrap();
         let obj = store.put_bytes(&vec![0; 4096 + 8]).unwrap();
@@ -1740,8 +1614,8 @@ mod tests {
         let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
         let ck = Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap());
         let lora = load_peft_lora_from_checkpoint("linear", &ck, -0.5, str::to_owned)
-            .unwrap()
-            .unwrap();
+        .unwrap()
+        .unwrap();
         let set = strassen::adapter::LoraSet::empty().with_adapter(lora);
         assert_eq!(set.deltas_for("linear")[0].effective_scale, -6.);
         let overlay = load_peft_overlay("linear", &ck, -0.5, str::to_owned, "test")
@@ -1749,16 +1623,6 @@ mod tests {
             .unwrap();
         let set = strassen::adapter::LoraSet::empty().with_adapter(overlay);
         assert_eq!(set.deltas_for("linear")[0].effective_scale, -3.);
-        let mut weights = crate::WeightSlots::new();
-        let tok = Arc::new(
-            strassen::internal::tokenizer::Tokenizer::from_whitespace_vocab(&["required"]),
-        );
-        weights.insert_resource("tokenizer", Arc::clone(&tok));
-        assert!(Arc::ptr_eq(
-            &tok,
-            &crate::load_checkpoint_tokenizer(&ck, &weights, "model", Some("required")).unwrap()
-        ));
-        assert!(crate::load_checkpoint_tokenizer(&ck, &weights, "model", Some("absent")).is_err());
     }
 
     #[test]
@@ -1822,8 +1686,8 @@ mod tests {
         let ck = Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap());
 
         let lora = load_peft_lora_from_checkpoint("plate", &ck, 0.5, str::to_owned)
-            .unwrap()
-            .unwrap();
+        .unwrap()
+        .unwrap();
         assert_eq!(lora.format, LoraFormat::Dora);
         let set = LoraSet::empty().with_adapter(lora);
         assert!(set.has_dora());
@@ -1907,12 +1771,79 @@ mod tests {
         // Legacy graph with `scale` (missing `strength`) fails loudly instead of defaulting to 0.0.
         let bad_ck = make_ck(serde_json::json!({
             "adapters": [{"ref": "a/look@0.1.0", "scale": 0.75, "component": "transformer"}],
-            "layers": [layer]
+            "layers": [layer.clone()]
         }));
         let err = load_composed_checkpoint_loras(&bad_ck, "transformer", false).unwrap_err();
         assert!(
             err.to_string().contains("strength"),
             "missing `strength` must fail loudly, got: {err}"
+        );
+
+        // Zero-strength adapter (`strength: 0.0`) is skipped cleanly instead of promoting to `1.0`.
+        let zero_adapter_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/muted@0.1.0", "strength": 0.0, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "proj_a",
+                "adapter": "adapter_0",
+                "rank": 1,
+                "alpha": 2.0,
+                "strength": 0.0
+            }]
+        }));
+        assert!(
+            load_composed_checkpoint_loras(&zero_adapter_ck, "transformer", false)
+                .unwrap()
+                .is_empty(),
+            "zero-strength adapter must be skipped, not promoted to 1.0"
+        );
+
+        // Non-zero adapter with all zero-strength layers is also skipped cleanly.
+        let zero_layer_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/muted@0.1.0", "strength": 1.0, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "proj_a",
+                "adapter": "adapter_0",
+                "rank": 1,
+                "alpha": 2.0,
+                "strength": 0.0
+            }]
+        }));
+        assert!(
+            load_composed_checkpoint_loras(&zero_layer_ck, "transformer", false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Non-finite `f32` overflow on adapter or layer strength fails loudly (never promotes to `1.0`).
+        let overflow_adapter_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/bad@0.1.0", "strength": 1e40, "component": "transformer"}],
+            "layers": [layer]
+        }));
+        let err = load_composed_checkpoint_loras(&overflow_adapter_ck, "transformer", false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-finite"),
+            "non-finite adapter strength must fail loudly, got: {err}"
+        );
+
+        let overflow_layer_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/bad@0.1.0", "strength": 0.0, "component": "transformer"}],
+            "layers": [{
+                "component": "transformer",
+                "target": "proj_a",
+                "adapter": "adapter_0",
+                "rank": 1,
+                "alpha": 2.0,
+                "strength": 1e40
+            }]
+        }));
+        let err = load_composed_checkpoint_loras(&overflow_layer_ck, "transformer", false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-finite"),
+            "non-finite layer strength must fail loudly even when adapter strength is 0.0, got: {err}"
         );
     }
 
@@ -2073,11 +2004,6 @@ mod tests {
         assert_eq!(vals, data);
         assert!(encode_f32_safetensors(&meta, &[("w", &[2, 2][..], &data[..])], 8).is_err());
 
-        let raw_i32: Vec<u8> = [3i32, 7].into_iter().flat_map(i32::to_le_bytes).collect();
-        let (ish, iv) =
-            decode_checkpoint_tensor_i32("rows", &Dtype::I32, &[2], &raw_i32).unwrap();
-        assert_eq!((ish, iv), (vec![2], vec![3, 7]));
-
         let fac = assemble_lokr_factor("ad", "m", "w1", Some((vec![2, 2], data.to_vec())), None, None)
             .unwrap();
         assert_eq!((fac.rows(), fac.cols()), (2, 2));
@@ -2213,8 +2139,7 @@ mod tests {
             ("b.0.to_v.weight", vec![2, 2]),
             ("b.0.ff.weight", vec![4, 2]),
         ]);
-        let set = LoraSet::empty().with_adapter(adapter);
-        validate_lora_against_component(&set, &ok_comp).unwrap();
+        validate_lora_adapter_against_component(&adapter, &ok_comp).unwrap();
 
         let bad_shape = make_comp(&[
             ("b.0.to_q.weight", vec![8, 2]),
@@ -2222,10 +2147,10 @@ mod tests {
             ("b.0.to_v.weight", vec![2, 2]),
             ("b.0.ff.weight", vec![4, 2]),
         ]);
-        assert!(validate_lora_against_component(&set, &bad_shape).is_err());
+        assert!(validate_lora_adapter_against_component(&adapter, &bad_shape).is_err());
 
         let missing = make_comp(&[("b.0.to_q.weight", vec![2, 2])]);
-        assert!(validate_lora_against_component(&set, &missing).is_err());
+        assert!(validate_lora_adapter_against_component(&adapter, &missing).is_err());
 
         // `LoraRowTransform::Skip` skips linear factors while still failing loudly with
         // `Error::Unsupported` on LyCORIS LoKr tensors (even on skipped targets).

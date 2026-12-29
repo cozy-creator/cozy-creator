@@ -5,9 +5,12 @@ pub mod decoder;
 pub mod encoder;
 pub mod tiling;
 
+#[cfg(test)]
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
-use strassen::prelude::*;
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
+#[cfg(test)]
+use strassen::prelude::*;
 
 pub use decoder::{
     H3DecoderMode, H3VaeTileContext, H3ViTDecoderConfig, PH3_IMAGE_FRAME_POSITION, Rgb8FrameChunk,
@@ -33,6 +36,7 @@ pub use tiling::{
     stitch_tiles_f32,
 };
 
+#[cfg(test)]
 use crate::{MinimaxH3Error, Result};
 
 /// Canonical tensor count of `AutoencoderKLMiniMaxH3`: 118 encoder + 585 decoder = 703.
@@ -40,6 +44,7 @@ pub const H3_VIDEO_VAE_CANONICAL_TENSOR_COUNT: usize = 703;
 
 /// Derive the exact combined encoder + decoder [`WeightManifest`] purely from `Ops::record`
 /// (single source of truth).
+#[cfg(test)]
 pub fn h3_video_vae_manifest(
     enc_cfg: &H3VaeEncoderConfig,
     dec_cfg: &H3ViTDecoderConfig,
@@ -162,6 +167,6 @@ mod tests {
 
         let rgb = vec![12u8, 128, 240, 255, 0, 64];
         let ncthw = normalize_rgb8_frames_to_ncthw(&rgb, 1, 1, 2).unwrap();
-        assert_eq!(denormalize_ncthw_to_rgb8_frames(&ncthw, 1, 1, 2).unwrap(), rgb);
+        assert_eq!(denormalize_ncthw_to_rgb8_frames(&ncthw, 1, 1, 2, f32::round).unwrap(), rgb);
     }
 }

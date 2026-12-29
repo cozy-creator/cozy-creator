@@ -47,6 +47,41 @@ pub(super) fn of(row: &CacheRecord) -> Option<&str> {
     }
 }
 
+/// In a row's metadata: each timed run's words and seed, how long it took, and how long its text took to encode.
+pub(super) const PICTURES: &str = "pictures";
+
+/// The words of a case's timed run, the `nth` from 0. The first has the case's own, and the others all differ in a few at the start, as both
+/// ComfyUI and Cozy keep the encoding of a text and would skip that work.
+pub(super) fn of_run(prompt: &str, nth: usize) -> String {
+    if nth == 0 {
+        return prompt.to_owned();
+    }
+    // Ideogram's captions are JSON and have to stay that: there it's the first text that begins with them.
+    let at = if matches!(serde_json::from_str(prompt), Ok(Value::Object(_))) { first_text(prompt).unwrap_or(0) } else { 0 };
+    format!("{}Take {}: {}", &prompt[..at], nth + 1, &prompt[at..])
+}
+
+/// Where the first text begins that isn't a key, in `json` that is known to be right.
+fn first_text(json: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let start = at + json[at..].find('"')? + 1;
+        let mut end = start;
+        while json.as_bytes()[end] != b'"' {
+            end += if json.as_bytes()[end] == b'\\' { 2 } else { 1 };
+        }
+        at = end + 1;
+        if !json[at..].trim_start().starts_with(':') {
+            return Some(start);
+        }
+    }
+}
+
+/// Whether each timed run of a row encoded a text of its own. Until 28 December 2026 the warm ones had the first one's.
+pub(super) fn all_new(row: &CacheRecord) -> bool {
+    row.warm_times_s.is_empty() || row.metadata.contains_key(PICTURES)
+}
+
 /// Whether a finished row stands beside no other, as its words are none that a model knows, or aren't known.
 pub(super) fn apart(row: &CacheRecord) -> bool {
     row.status == "ok" && of(row).is_none()
@@ -65,6 +100,16 @@ pub(super) fn same(a: &CacheRecord, b: &CacheRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_timed_run_has_the_words_of_another() {
+        assert_eq!([0, 1, 2].map(|nth| of_run("a fox", nth)), ["a fox", "Take 2: a fox", "Take 3: a fox"]);
+        let caption = r#"{"high_level_description": "a \"red\" fox", "compositional_deconstruction": {"background": "snow"}}"#;
+        let new: Value = serde_json::from_str(&of_run(caption, 1)).unwrap();
+        assert_eq!((&new["high_level_description"], &new["compositional_deconstruction"]["background"]), (&json!("Take 2: a \"red\" fox"), &json!("snow")));
+        let edit: Value = serde_json::from_str(&of_run(r#"{"instruction_caption": {"high \"level\"" : "a red scarf"}}"#, 1)).unwrap();
+        assert_eq!(edit, json!({"instruction_caption": {"high \"level\"": "Take 2: a red scarf"}}));
+    }
 
     #[test]
     fn a_name_no_model_knows_is_told_from_its_labels() {

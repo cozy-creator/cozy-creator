@@ -9,6 +9,7 @@
 //! formatting, `_/qwen4/ask` / official upsampler invocation, and strict output validation.
 
 pub use cozy_model_catalog::models::minimax_h3::subjects as six_section;
+pub use cozy_plugin_spec::h3_sections;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

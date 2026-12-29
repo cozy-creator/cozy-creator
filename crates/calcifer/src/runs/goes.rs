@@ -1,5 +1,5 @@
 //! Which runs are made in several goes (`api::calcifer::goes`, `cl-1580`).
-use api::{calcifer::goes::{BEGAN, Goes, heard}, interface::{Callable, GoesOn}, machine as v1};
+use api::{calcifer::goes::{BEGAN, Goes, heard_in}, interface::{Callable, GoesOn}, machine as v1};
 use serde_json::{Map, Value};
 use strassen_media::{FrameGrid, timeline::Goes as Grid};
 
@@ -23,7 +23,9 @@ pub(crate) fn within(callable: &Callable, seconds: f64) -> f64 {
 pub(crate) fn longest<'a>(callable: &'a Callable, payload: &Map<String, Value>) -> Option<(&'a str, f64)> {
     let on = callable.goes_on.as_ref()?;
     // One that goes on from a take of its own already says how its first go begins, and is one go.
-    if picks_up(callable, payload) {
+    // So is one with a field that means a go's own time.
+    let filled = |field: &String| payload.get(field).is_some_and(|value| !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty()));
+    if picks_up(callable, payload) || on.alone.iter().any(filled) {
         return None;
     }
     grid(on)?;
@@ -67,12 +69,26 @@ pub(crate) fn heard_on(callable: &Callable, payload: &mut Map<String, Value>, ma
     let part = picks_up(callable, &asked);
     let join = result.get("seams").and_then(|seams| seams.as_array()?.last()?.as_f64());
     let fps = result.get("fps").and_then(Value::as_f64).unwrap_or(f64::from(on.fps));
-    let had: Vec<(Value, f64)> = sounds(&asked).into_iter().filter(heard).filter_map(|sound| {
-        let began = sound.get(BEGAN).and_then(Value::as_f64).or(if part { join.map(|frame| frame / fps) } else { Some(0.0) })?;
-        Some((sound.get("file")?.clone(), began))
-    }).collect();
+    let asked_refs = sounds(&asked);
+    let had: Vec<(Value, f64)> = asked_refs
+        .iter()
+        .filter(|sound| heard_in(&asked, &asked_refs, *sound))
+        .filter_map(|sound| {
+            let began = sound.get(BEGAN).and_then(Value::as_f64).or(if part { join.map(|frame| frame / fps) } else { Some(0.0) })?;
+            Some((sound.get("file")?.clone(), began))
+        })
+        .collect();
+    let payload_refs = sounds(payload);
+    let target_heard: Vec<bool> = payload_refs
+        .iter()
+        .map(|reference| heard_in(payload, &payload_refs, reference))
+        .collect();
     let references = payload.get_mut(field).and_then(|prompt| prompt.get_mut("references")?.as_array_mut());
-    for sound in references.into_iter().flatten().filter(|reference| heard(reference)).filter_map(Value::as_object_mut) {
+    for (reference, is_heard) in references.into_iter().flatten().zip(target_heard) {
+        if !is_heard {
+            continue;
+        }
+        let Some(sound) = reference.as_object_mut() else { continue };
         let Some((_, began)) = had.iter().find(|(file, _)| sound.get("file") == Some(file)) else { continue };
         sound.entry(BEGAN).or_insert(began.to_owned().into());
     }
@@ -133,6 +149,8 @@ mod tests {
         let generate = api::builtins::find("minimax-h3").unwrap().interface().callables.into_iter().find(|callable| callable.name == "generate").unwrap();
         let most = |payload: Value| longest(&generate, payload.as_object().unwrap()).map(|(field, most)| (field.to_owned(), most));
         assert_eq!((most(json!({})), most(json!({"pickup": {"out_frame": 24}}))), (Some(("duration_s".to_owned(), 907.0)), None));
+        // Pictures at times of their own are one shot's.
+        assert_eq!((most(json!({"keyframes": []})).is_some(), most(json!({"keyframes": [{"image": "sha256:aa", "at_s": 4.0}]}))), (true, None));
         let prompt = json!({"text": "<Amy> walks.", "references": [{"key": "Amy", "type": "image", "file": "sha256:aa"}]});
         let mut goes = asked(json!({"duration_s": 60.0, "prompt": prompt, "first_frame": "sha256:aa", "last_frame": "sha256:aa", "seed": 7}), true).unwrap();
         assert_eq!((goes.count(), goes.said().as_str(), goes.divide), (5, "segment 1 of 5", true));
@@ -392,5 +410,326 @@ mod tests {
         assert_eq!(goes.go(true).0["prompt"], "a fox runs");
         goes.done(&outcome("film", 328), 1).unwrap();
         assert_eq!((goes.go(true).0["prompt"].clone(), goes.short()), (json!("a fox runs"), "This is 14 s of the 28 s asked for (1 of 2 segments).".to_owned()));
+    }
+
+    #[test]
+    fn goes_shows_keeps_audio_bearing_video_refs_and_heard_on_filters_voice_and_silent_refs() {
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let generate = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let segment = |happens: &str, ends: &str| Segment { happens: happens.into(), ends: ends.into(), ..Default::default() };
+        let divided = Divided {
+            same: Same { people: vec!["<Amy>".into()], ..Default::default() },
+            segments: vec![
+                segment("<Clip> plays while <Amy> dances.", "<Amy> smiles."),
+                segment("<Amy> walks across the stage.", "<Amy> bows."),
+            ],
+            ..Default::default()
+        };
+        let files = vec![
+            v1::InputFile { field: "prompt.references[0].file".into(), digest: "amy".into(), ..Default::default() },
+            v1::InputFile { field: "prompt.references[1].file".into(), digest: "clip".into(), ..Default::default() },
+        ];
+
+        // 1. `<Clip>` with `hear_source_audio: true` (no explicit audio ref) stays across segment 2
+        //    even when the divider omits `<Clip>`, and receives `began_s = 0.0`.
+        let p_hear = json!({
+            "duration_s": 28.0,
+            "hear_source_audio": true,
+            "generate_audio": false,
+            "prompt": {
+                "text": "<Amy> dances to <Clip>.",
+                "references": [
+                    {"key": "Amy", "type": "image", "file": "amy"},
+                    {"key": "Clip", "type": "video", "file": "clip"}
+                ]
+            }
+        });
+        let mut g_hear = of(generate, p_hear.as_object().unwrap(), &files, true).unwrap();
+        assert!(g_hear.divided(divided.clone()));
+        g_hear.done(&outcome("film-1", 294), 1).unwrap();
+        let (seg2, seg2_files, _) = g_hear.go(true);
+        let seg2_refs = seg2["prompt"]["references"].as_array().unwrap();
+        let seg2_keys: Vec<&str> = seg2_refs.iter().map(|r| r["key"].as_str().unwrap()).collect();
+        assert_eq!(seg2_keys, ["Amy", "Clip"]);
+        assert_eq!(seg2_refs[1].get(BEGAN), Some(&json!(0.0)));
+        assert!(seg2_files.iter().any(|f| f.field == "prompt.references[1].file" && f.digest == "clip"));
+
+        // 2. `<Clip>` with explicit `use_audio: true` stays across segment 2 too.
+        let p_use = json!({
+            "duration_s": 28.0,
+            "prompt": {
+                "text": "<Amy> dances to <Clip>.",
+                "references": [
+                    {"key": "Amy", "type": "image", "file": "amy"},
+                    {"key": "Clip", "type": "video", "file": "clip", "use_audio": true}
+                ]
+            }
+        });
+        let mut g_use = of(generate, p_use.as_object().unwrap(), &files, true).unwrap();
+        assert!(g_use.divided(divided.clone()));
+        g_use.done(&outcome("film-1", 294), 1).unwrap();
+        let (seg2_use, _, _) = g_use.go(true);
+        let use_keys: Vec<&str> = seg2_use["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(use_keys, ["Amy", "Clip"]);
+
+        // 3. Visual-only `<Clip>` (neither `use_audio: true` nor `hear_source_audio: true`) is
+        //    still dropped on segment 2 when omitted by the divider.
+        let p_visual = json!({
+            "duration_s": 28.0,
+            "prompt": {
+                "text": "<Amy> dances to <Clip>.",
+                "references": [
+                    {"key": "Amy", "type": "image", "file": "amy"},
+                    {"key": "Clip", "type": "video", "file": "clip"}
+                ]
+            }
+        });
+        let mut g_vis = of(generate, p_visual.as_object().unwrap(), &files, true).unwrap();
+        assert!(g_vis.divided(divided.clone()));
+        g_vis.done(&outcome("film-1", 294), 1).unwrap();
+        let (seg2_vis, _, _) = g_vis.go(true);
+        let vis_keys: Vec<&str> = seg2_vis["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(vis_keys, ["Amy"]);
+
+        let began_of = |payload: &Map<String, Value>| -> Vec<Option<Value>> {
+            payload["prompt"]["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.get(BEGAN).cloned())
+                .collect()
+        };
+
+        // 4. Q4 explicit wire default (`hear_source_audio: false, generate_audio: true`):
+        //    both `<Audio 1>` and `<Video 1 use_audio: true>` are heard and stamped `began_s = 0.0`.
+        let files_3 = vec![
+            v1::InputFile { field: "prompt.references[0].file".into(), digest: "amy".into(), ..Default::default() },
+            v1::InputFile { field: "prompt.references[1].file".into(), digest: "song".into(), ..Default::default() },
+            v1::InputFile { field: "prompt.references[2].file".into(), digest: "clip".into(), ..Default::default() },
+        ];
+        let p_q4 = json!({
+            "duration_s": 28.0,
+            "hear_source_audio": false,
+            "generate_audio": true,
+            "prompt": {
+                "text": "<Amy> dances to <Clip>.",
+                "references": [
+                    {"key": "Amy", "type": "image", "file": "amy"},
+                    {"key": "Song", "type": "audio", "file": "song"},
+                    {"key": "Clip", "type": "video", "file": "clip", "use_audio": true}
+                ]
+            }
+        });
+        let mut g_q4 = of(generate, p_q4.as_object().unwrap(), &files_3, true).unwrap();
+        assert!(g_q4.divided(divided.clone()));
+        g_q4.done(&outcome("film-1", 294), 1).unwrap();
+        let (seg2_q4, _, _) = g_q4.go(true);
+        let q4_keys: Vec<&str> = seg2_q4["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(q4_keys, ["Amy", "Song", "Clip"]);
+        assert_eq!(began_of(&seg2_q4), [None, Some(json!(0.0)), Some(json!(0.0))]);
+
+        let mut pickup_q4 = json!({
+            "duration_s": 5.0,
+            "hear_source_audio": false,
+            "generate_audio": true,
+            "pickup": {"take": {"type": "video", "file": "film-prev"}, "out_frame": 120},
+            "prompt": {
+                "text": "<Amy> sings.",
+                "references": [
+                    {"key": "Song", "type": "audio", "file": "song"},
+                    {"key": "Clip", "type": "video", "file": "clip", "use_audio": true}
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        heard_on(generate, &mut pickup_q4, |_| Some((p_q4.as_object().unwrap().clone(), json!({"fps": 24}))));
+        assert_eq!(began_of(&pickup_q4), [Some(json!(0.0)), Some(json!(0.0))]);
+
+        // 5. Q3 mute (`hear_source_audio: false, generate_audio: false`) with `<Video 1 use_audio: true>`:
+        //    dropped by `shows` when omitted by divider and NOT stamped by `heard_in`.
+        let p_q3 = json!({
+            "duration_s": 28.0,
+            "hear_source_audio": false,
+            "generate_audio": false,
+            "prompt": {
+                "text": "<Amy> dances to <Clip>.",
+                "references": [
+                    {"key": "Amy", "type": "image", "file": "amy"},
+                    {"key": "Clip", "type": "video", "file": "clip", "use_audio": true}
+                ]
+            }
+        });
+        let mut g_q3 = of(generate, p_q3.as_object().unwrap(), &files, true).unwrap();
+        assert!(g_q3.divided(divided.clone()));
+        g_q3.done(&outcome("film-1", 294), 1).unwrap();
+        let (seg2_q3, _, _) = g_q3.go(true);
+        let q3_keys: Vec<&str> = seg2_q3["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(q3_keys, ["Amy"]);
+        assert_eq!(began_of(&seg2_q3), [None]);
+
+        // 6. `<Video 1>` (`hear_source_audio: true`) + `<Audio 1 voice_owner: "Amy">`:
+        //    `<Video 1>` kept & stamped `began_s = 0.0`; `<Audio 1>` kept WITHOUT `began_s`.
+        let p_voice_and_vid = json!({
+            "duration_s": 28.0,
+            "hear_source_audio": true,
+            "prompt": {
+                "text": "<Amy> dances to <Clip>.",
+                "references": [
+                    {"key": "Amy", "type": "image", "file": "amy"},
+                    {"key": "Voice", "type": "audio", "file": "voice", "voice_owner": "Amy"},
+                    {"key": "Clip", "type": "video", "file": "clip"}
+                ]
+            }
+        });
+        let mut g_vv = of(generate, p_voice_and_vid.as_object().unwrap(), &files_3, true).unwrap();
+        assert!(g_vv.divided(divided.clone()));
+        g_vv.done(&outcome("film-1", 294), 1).unwrap();
+        let (seg2_vv, _, _) = g_vv.go(true);
+        let vv_keys: Vec<&str> = seg2_vv["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(vv_keys, ["Amy", "Voice", "Clip"]);
+        assert_eq!(began_of(&seg2_vv), [None, None, Some(json!(0.0))]);
+
+        // 7. `<Video 1>` (no `use_audio`, `hear_source_audio: true`) + explicit soundtrack `<Audio 1>`:
+        //    `<Video 1>` dropped when omitted by divider and NOT stamped; `<Audio 1>` stamped `began_s = 0.0`.
+        let p_song_overrides_vid = json!({
+            "duration_s": 28.0,
+            "hear_source_audio": true,
+            "prompt": {
+                "text": "<Amy> dances to <Clip>.",
+                "references": [
+                    {"key": "Amy", "type": "image", "file": "amy"},
+                    {"key": "Song", "type": "audio", "file": "song"},
+                    {"key": "Clip", "type": "video", "file": "clip"}
+                ]
+            }
+        });
+        let mut g_sov = of(generate, p_song_overrides_vid.as_object().unwrap(), &files_3, true).unwrap();
+        assert!(g_sov.divided(divided));
+        g_sov.done(&outcome("film-1", 294), 1).unwrap();
+        let (seg2_sov, _, _) = g_sov.go(true);
+        let sov_keys: Vec<&str> = seg2_sov["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(sov_keys, ["Amy", "Song"]);
+        assert_eq!(began_of(&seg2_sov), [None, Some(json!(0.0))]);
+
+        // 8. `heard_on` ignores Q3-muted (`hear_source_audio: false, generate_audio: false`),
+        //    visual-only video, and `voice_owner` refs in `asked`, and never stamps `began_s` onto
+        //    `voice_owner` refs.
+        let mut pickup = json!({
+            "duration_s": 5.0,
+            "hear_source_audio": true,
+            "pickup": {"take": {"type": "video", "file": "film-prev"}, "out_frame": 120},
+            "prompt": {
+                "text": "<Amy> speaks.",
+                "references": [
+                    {"key": "Voice", "type": "audio", "file": "voice_f", "voice_owner": "Amy"},
+                    {"key": "MutedSong", "type": "audio", "file": "muted_f"},
+                    {"key": "SilentClip", "type": "video", "file": "silent_v"},
+                    {"key": "HeardClip", "type": "video", "file": "heard_v", "use_audio": true}
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        // True Q3 mute (`hear_source_audio: false, generate_audio: false`): none of these were heard.
+        let asked_muted = json!({
+            "duration_s": 5.0,
+            "hear_source_audio": false,
+            "generate_audio": false,
+            "prompt": {
+                "text": "<Amy> stands.",
+                "references": [
+                    {"key": "Voice", "type": "audio", "file": "voice_f", "voice_owner": "Amy"},
+                    {"key": "MutedSong", "type": "audio", "file": "muted_f"},
+                    {"key": "SilentClip", "type": "video", "file": "silent_v"},
+                    {"key": "HeardClip", "type": "video", "file": "heard_v", "use_audio": true}
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        heard_on(generate, &mut pickup, |_| Some((asked_muted, json!({"fps": 24}))));
+        assert_eq!(began_of(&pickup), [None, None, None, None]);
+
+        // Now `asked` actually heard `heard_v` (`use_audio: true`) and had a `voice_owner` ref
+        // plus a visual-only video ref (`silent_v` without `use_audio`, overridden by `song_f` or
+        // `hear_source_audio` absent): only `heard_v` carries `began_s = 0.0`, NEVER `voice_f` or `silent_v`.
+        let asked_mixed = json!({
+            "duration_s": 5.0,
+            "prompt": {
+                "text": "<Amy> speaks.",
+                "references": [
+                    {"key": "Voice", "type": "audio", "file": "voice_f", "voice_owner": "Amy"},
+                    {"key": "SilentClip", "type": "video", "file": "silent_v"},
+                    {"key": "HeardClip", "type": "video", "file": "heard_v", "use_audio": true}
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        heard_on(generate, &mut pickup, |_| Some((asked_mixed, json!({"fps": 24}))));
+        assert_eq!(began_of(&pickup), [None, None, None, Some(json!(0.0))]);
+
+        // Even if `asked` had `voice_f` WITHOUT `voice_owner`, stamping onto a pickup ref WITH
+        // `voice_owner` must stay `None`.
+        let mut pickup_voice = json!({
+            "duration_s": 5.0,
+            "pickup": {"take": {"type": "video", "file": "film-prev"}, "out_frame": 120},
+            "prompt": {
+                "text": "<Amy> speaks.",
+                "references": [
+                    {"key": "Voice", "type": "audio", "file": "voice_f", "voice_owner": "Amy"}
+                ]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let asked_plain_audio = json!({
+            "duration_s": 5.0,
+            "prompt": {
+                "text": "music",
+                "references": [{"key": "Track", "type": "audio", "file": "voice_f"}]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        heard_on(generate, &mut pickup_voice, |_| Some((asked_plain_audio, json!({"fps": 24}))));
+        assert_eq!(began_of(&pickup_voice), [None]);
     }
 }

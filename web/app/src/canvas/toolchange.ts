@@ -5,6 +5,8 @@ import { isEditMention } from "./ranges"
 import { madeHere, toolName } from "./shown"
 import { indefiniteArticle, mentionsIn, rowsIn, textsIn } from "./text"
 import { toolFitsNode } from "./palette"
+import { isAutoTool } from "./autoRoute"
+import { FIELD, timelineTool } from "./timeline/opens"
 
 // What a tool going on, off or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A tool coming
 // off takes its fields and what they held with it (Paul, 11-06), and Undo puts them back; its pictures, takes, approval and description stay. This holds no state.
@@ -168,7 +170,8 @@ function promptTransfer(fields: Fields, from: Tool | undefined, toField: string,
 /** Its words moved from where a box of `from` holds them to where `tool` reads them: the fields that change. */
 function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool, overrideFromPrimary?: string): Fields {
   const reads = mainText(tool.fields)?.field ?? "prompt"
-  return promptTransfer(fields, from, reads, new Set(tool.fields.map((field) => field.field)), overrideFromPrimary)
+  const visibleAsks = new Set(tool.fields.filter((field) => !field.hidden).map((field) => field.field))
+  return promptTransfer(fields, from, reads, visibleAsks, overrideFromPrimary)
 }
 
 /**
@@ -179,6 +182,36 @@ function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool, overrideFro
  */
 export function migratePromptField(fields: Fields, from: Tool | undefined, to: Tool | undefined): Fields {
   return to ? wordsTo(fields, from, to) : {}
+}
+
+/** Whether a box that gets `tool` has a timeline it makes no shots of. That goes with the change: Calcifer would render it with H3 all the same. */
+export const leavesTimeline = (fields: Fields, tool: string): boolean => fields[FIELD] != null && !isAutoTool(tool) && !timelineTool(tool)
+
+/**
+ * Maps every non-null key in `fields` that is declared `hidden` on either `from` or `to`
+ * (excluding platform `OWN` keys and `"prompt"`) to `null`, so switching tools never carries
+ * stale hidden (e.g. inferable) overrides across models (`cl-1844`). A timeline goes, too (`leavesTimeline`).
+ */
+export function hiddenFieldsClearedOnSwitch(
+  fields: Fields,
+  from: Tool | undefined,
+  to: Tool | undefined,
+): Record<string, null> {
+  const hidden = new Set<string>()
+  for (const field of from?.fields ?? []) {
+    if (field.hidden) hidden.add(field.field)
+  }
+  for (const field of to?.fields ?? []) {
+    if (field.hidden) hidden.add(field.field)
+  }
+  const cleared: Record<string, null> = {}
+  for (const [field, value] of Object.entries(fields)) {
+    if (value != null && hidden.has(field) && !OWN.includes(field) && field !== "prompt") {
+      cleared[field] = null
+    }
+  }
+  if (to && leavesTimeline(fields, to.id)) cleared[FIELD] = null
+  return cleared
 }
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
 
@@ -239,13 +272,16 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   const initial = Object.fromEntries(Object.entries(startingFields(tool)).filter(([field]) => fields[field] == null))
   const back = { row: rowBack(asset), tool: asset.tool ?? "", fields: { ...Object.fromEntries(Object.keys(initial).map((field) => [field, fields[field] ?? null])), node_kind: fields.node_kind ?? null } as Fields }
   const row: Partial<Asset> = { tool: tool.id, kind: holdsPictures(asset) ? asset.kind : tool.makes, noun: holdsPictures(asset) ? asset.noun : nounOf(tool.makes), timeline: tool.id === "cozy/edit" ? { fps: 24, tracks: [{ clips: [] }] } : undefined }
+  const leaves: Fields = leavesTimeline(fields, tool.id) ? { [FIELD]: null } : {}
+  const gone = FIELD in leaves ? ["its timeline"] : []
+  if (FIELD in leaves) back.fields = { ...back.fields, [FIELD]: fields[FIELD] }
   if (!asset.tool && !holdsPictures(asset)) {
     // Its words are the prompt.
     const words = wordsTo(fields, undefined, tool)
-    const sentFields = { ...initial, ...words, node_kind: tool.makes }
+    const sentFields = { ...initial, ...words, ...leaves, node_kind: tool.makes }
     back.fields = { ...back.fields, ...Object.fromEntries(Object.keys(words).map((field) => [field, fields[field] ?? null])) }
     const shown = Object.fromEntries(Object.entries({ ...fields, ...sentFields }).filter(([, value]) => value !== null))
-    return { row: { ...row, standing: "missing", fields: shown }, tool: tool.id, fields: sentFields, back, lost: [] }
+    return { row: { ...row, standing: "missing", fields: shown }, tool: tool.id, fields: sentFields, back, lost: gone }
   }
   // On pictures: its prompt starts from the version shown, and what's approved stays as it was (Paul, 11-06). A lone file is its version 1.
   if (!asset.tool) {
@@ -261,22 +297,26 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     const hasMigrated = Object.keys(migrated).length > 0
     const words = startsFrom(tool, asset.kind, hasMigrated ? { ...fields, ...migrated } : fields, own)
     const sentFields: Fields = hasMigrated
-      ? { ...initial, ...migrated, ...words, node_kind: tool.makes }
-      : { ...initial, node_kind: tool.makes }
+      ? { ...initial, ...migrated, ...words, ...leaves, node_kind: tool.makes }
+      : { ...initial, ...leaves, node_kind: tool.makes }
     const shown = Object.fromEntries(
-      Object.entries({ ...fields, ...initial, ...migrated, ...words, node_kind: tool.makes }).filter(([, value]) => value !== null),
+      Object.entries({ ...fields, ...initial, ...migrated, ...words, ...leaves, node_kind: tool.makes }).filter(([, value]) => value !== null),
     )
     back.fields = {
       ...back.fields,
       ...Object.fromEntries(Object.keys({ ...migrated, ...words }).map((field) => [field, fields[field] ?? null])),
     }
-    return { row: { ...row, ...numbered, fields: shown }, tool: tool.id, fields: sentFields, back, lost: [] }
+    return { row: { ...row, ...numbered, fields: shown }, tool: tool.id, fields: sentFields, back, lost: gone }
   }
-  // A swap: what the new tool asks of keeps, and so do its words (including any unmigrated legacy fields), in the field it reads them from.
-  const asks = new Set(tool.fields.map((field) => field.field))
+  // A swap: what the new tool visibly asks of keeps, and so do its words (including any unmigrated legacy fields),
+  // in the field it reads them from. Never copy hidden (e.g. inferable) fields across tool switches (cl-1844).
+  const asks = new Set(tool.fields.filter((field) => !field.hidden).map((field) => field.field))
   const { kept: addOns, lost } = addOnsOn(fields, from, tool)
-  const send: Fields = { ...initial, node_kind: tool.makes }
-  for (const field of Object.keys(fields)) if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
+  lost.push(...gone)
+  const send: Fields = { ...initial, ...hiddenFieldsClearedOnSwitch(fields, from, tool), node_kind: tool.makes }
+  for (const field of Object.keys(fields)) {
+    if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
+  }
   Object.assign(send, wordsTo(fields, from, tool))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models

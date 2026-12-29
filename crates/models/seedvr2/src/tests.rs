@@ -2,8 +2,10 @@
 
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::pipeline::OperationId;
-use strassen::author::{AuthorSession, RequestSpec};
+use strassen::author::{AuthorSession, CheckpointWeightStore, ProbeWeightResolver, RequestSpec, WeightResolver, derive_manifest_from_graph};
 use strassen::exec::planner::HardwareBudget;
+use strassen::exec::{ExecTarget, OpGraph, ValId, compile_plan_ladder_prepared, recommend_ffn_row_stripes};
+use strassen::prelude::*;
 use strassen::{Engine, SmArch};
 use strassen_media::aspect::{ResolutionTier, fit_video_canvas_by_area, picture_size};
 use strassen_media::color::{ColorCorrection, correct_frame_chw_f32};
@@ -11,7 +13,7 @@ use strassen_media::image::RgbImage;
 use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
 
 use crate::config::SeedVr2Config;
-use crate::dit::{build_window_plan, compute_720p_windows};
+use crate::dit::{build_window_plan, compute_720p_windows, dit_block_ops, least_bytes_of_a_block, most_tokens_at_once, upload_window_plan, windows_in_stripes};
 use crate::entrypoints::package;
 use crate::pipeline::{Decoded, match_colors};
 
@@ -692,4 +694,109 @@ fn vae_finite_guard_accepts_clean_buffers_and_rejects_nan_or_inf_loudly() {
         .to_string();
     assert!(inf_err.contains("2/4"), "{inf_err}");
     assert!(inf_err.contains("index 2"), "{inf_err}");
+}
+
+/// One block over a grid of windows, with what it reads.
+fn block(cfg: &crate::config::SeedVr2DitConfig, grid: [usize; 3], stripes: usize, dtype: DType, weights: &dyn WeightResolver) -> OpGraph {
+    let (tokens, plan) = (grid.iter().product(), build_window_plan(grid, cfg, false));
+    let of = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), dtype);
+    let (row, turn) = (TensorDesc::contiguous(vec![tokens], DType::I32), TensorDesc::contiguous(vec![tokens, cfg.head_dim / 2], DType::F32));
+    let read = [("vid", of(&[1, tokens, cfg.vid_dim])), ("txt", of(&[1, cfg.text_tokens, cfg.vid_dim])), ("emb", of(&[2, 3, cfg.vid_dim])), ("fwd", row.clone()), ("inv", row), ("cos", turn.clone()), ("sin", turn)];
+    Ops::record_multi(&read, weights, |ops, x| {
+        let (vid, txt) = dit_block_ops(ops, 0, x[0], x[1], x[2], x[3], x[4], x[5], x[6], &plan.runs, plan.total_windows, cfg, tokens, stripes, dtype)?;
+        Ok(vec![vid, txt])
+    })
+    .unwrap()
+}
+
+/// A run is let in by what `least_bytes_of_a_block` says, and then has to fit, on a card with more memory as well, where the windows
+/// go in fewer parts.
+#[test]
+fn a_block_fits_wherever_it_is_let_in() {
+    const GIB: u64 = 1 << 30;
+    let cfg = SeedVr2Config::default().dit;
+    // Its largest block and what is pinned beside it are under half a GiB.
+    let weights = GIB / 2;
+    for (what, frames, (width, height)) in [("a picture at 2160p", 1, (3840_usize, 2160_usize)), ("a second at 1080p", 25, (1920, 1088)), ("15 s at 1080p", 360, (1920, 1088)), ("15 s at 2160p", 360, (3840, 2160))] {
+        let in_a_frame = width.div_ceil(16) * height.div_ceil(16);
+        let tokens = most_tokens_at_once(frames, width, height);
+        let counted = least_bytes_of_a_block(tokens);
+        for usable in [counted + weights, 6 * GIB, 9 * GIB, 12 * GIB, 16 * GIB, 24 * GIB] {
+            let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 100.0 };
+            let parts = recommend_ffn_row_stripes(&budget, tokens, cfg.mlp_hidden_dim());
+            let graph = block(&cfg, [tokens / in_a_frame, height.div_ceil(16), width.div_ceil(16)], parts, DType::Bf16, &ProbeWeightResolver);
+            let plans = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &HardwareBudget { usable_vram_bytes: 64 * GIB, ..budget }, |_, _| Ok(1 << 20)).unwrap();
+            let bytes = |values: &[ValId]| values.iter().map(|&value| graph.value_desc(value).unwrap().byte_len().unwrap()).sum::<u64>();
+            let needs = plans.least_bytes().unwrap() + bytes(&graph.inputs) + bytes(&graph.outputs);
+            println!("{what}, {tokens} tokens: {parts} parts need {} MiB of {}, counted {}", needs >> 20, usable >> 20, counted >> 20);
+            assert!(needs + weights <= usable, "{what} in {parts} parts needs {needs} of {usable}");
+            assert!(parts < 8 || needs <= counted, "{what} needs {needs}, and only {counted} are counted");
+        }
+    }
+}
+
+fn ready<F: IntoFuture>(work: F) -> F::Output {
+    let mut work = std::pin::pin!(work.into_future());
+    loop {
+        if let std::task::Poll::Ready(made) = work.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            return made;
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn windows_in_parts_give_what_they_give_together() {
+    let cfg = crate::config::SeedVr2DitConfig { vid_dim: 128, txt_dim: 128, heads: 2, head_dim: 64, emb_dim: 768, num_layers: 1, text_tokens: 5, ..Default::default() };
+    let grid = [5, 9, 14];
+    let plan = build_window_plan(grid, &cfg, false);
+    let tokens: usize = grid.iter().product();
+    for stripes in [1, 2, 3, 8, 1000] {
+        let groups = windows_in_stripes(&plan.runs, stripes);
+        let each = |runs: &[(usize, usize)]| runs.iter().flat_map(|&(count, len)| vec![len; count]).collect::<Vec<_>>();
+        assert_eq!(each(&groups.concat()), each(&plan.runs), "{stripes} parts have the same windows in the same order");
+        assert!(groups.len() >= stripes.min(2), "{stripes}: {groups:?}");
+    }
+
+    let shapes = derive_manifest_from_graph(&block(&cfg, grid, 1, DType::F32, &ProbeWeightResolver), |_| false).unwrap();
+    let store = std::sync::Arc::new(CheckpointWeightStore::new());
+    let mut noise = strassen::toolkit::noise::Noise::torch_cpu(7);
+    for weight in &shapes.weights {
+        let shape: Vec<usize> = weight.shape.to_u64_vec().into_iter().map(|len| len as usize).collect();
+        let values: Vec<f32> = noise.randn_f32(shape.iter().product()).into_iter().map(|x| x * 0.1).collect();
+        store.insert_f32("model", &weight.key, shape, &values).unwrap();
+    }
+    let read = [noise.randn_f32(tokens * cfg.vid_dim), noise.randn_f32(cfg.text_tokens * cfg.vid_dim), noise.randn_f32(6 * cfg.vid_dim)];
+    let made = |stripes: usize| {
+        let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), RequestSpec::new(1, OperationId::new("seedvr2", "parts"), budget));
+        session.rebind_weights(std::sync::Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session).with_resolver(store.as_ref());
+        with_request(&mut host, |req| {
+            ready(async {
+                let x = [
+                    req.import(HostTensor::from_f32(&read[0], [1, tokens, cfg.vid_dim])?).await?,
+                    req.import(HostTensor::from_f32(&read[1], [1, cfg.text_tokens, cfg.vid_dim])?).await?,
+                    req.import(HostTensor::from_f32(&read[2], [2, 3, cfg.vid_dim])?).await?,
+                ];
+                let on_card = upload_window_plan(req, &plan, cfg.head_dim).await?;
+                let inputs = [x.to_vec(), vec![on_card.fwd_rows, on_card.inv_rows, on_card.cos, on_card.sin]].concat();
+                let out = req.compute_many(&inputs, |ops, x| {
+                    let (vid, txt) = dit_block_ops(ops, 0, x[0], x[1], x[2], x[3], x[4], x[5], x[6], &plan.runs, plan.total_windows, &cfg, tokens, stripes, DType::F32)?;
+                    Ok(vec![vid, txt])
+                });
+                let out = out.await?;
+                Ok::<_, AuthorError>([req.readback(&out[0]).await?.to_f32()?, req.readback(&out[1]).await?.to_f32()?])
+            })
+        })
+        .unwrap()
+    };
+    let together = made(1);
+    for stripes in [2, 8] {
+        for (a, b) in made(stripes).iter().zip(&together) {
+            let off = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            println!("{stripes} parts: off by {off:e} at most");
+            assert!(off < 1e-5, "{stripes} parts are off by {off}");
+        }
+    }
 }

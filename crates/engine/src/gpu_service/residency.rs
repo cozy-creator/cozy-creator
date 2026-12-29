@@ -204,6 +204,15 @@ impl Pool {
                 _ => self.remove_resident_vram_on(gpu_ordinal, None, c),
             }
         }
+        for model in snapshot {
+            if let Some(bytes) = model.vram_bytes {
+                self.resident_vram_is(gpu_ordinal, &model.construction, bytes);
+            }
+        }
+
+        for model in snapshot {
+            self.resident_session_is(gpu_ordinal, &model.construction, model.session);
+        }
 
         // Update warm-model identity alone without fabricating or clobbering real VRAM/host
         // telemetry reported by permanent workers (`B4b`).
@@ -334,11 +343,13 @@ mod tests {
             ("model-c".to_owned(), vec!["sha256:c".to_owned()]),
         ]);
 
+        pool.note_resident_vram(0, None, "model-b", 22 << 30);
         let snapshot = vec![
             ResidentModel {
                 construction: "model-b".into(),
                 gpu: 0,
                 tier: ResidencyTier::Gpu,
+                vram_bytes: Some(12 << 30),
                 ..Default::default()
             },
             ResidentModel {
@@ -370,6 +381,8 @@ mod tests {
         assert_eq!(loaded.get("model-b"), Some(&Level::Gpu));
         assert_eq!(loaded.get("model-a"), Some(&Level::Host));
         assert_eq!(loaded.get("model-c"), Some(&Level::Imported));
+        let held = pool.resident_accounting.lock().unwrap().get(&ConstructionLaneKey::new("model-b", 0)).map(|held| held.vram_bytes);
+        assert_eq!(held, Some(12 << 30), "it gave room to another model since it ran");
 
         let res = pool.resident();
         assert!(res.iter().any(|r| r.level == "gpu" && r.checkpoints.contains(&"sha256:b".to_owned())));

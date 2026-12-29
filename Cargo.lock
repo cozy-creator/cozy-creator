@@ -805,7 +805,9 @@ dependencies = [
  "mimalloc",
  "platform",
  "project-mount",
+ "serde_json",
  "strassen-kernels",
+ "tempfile",
 ]
 
 [[package]]
@@ -925,6 +927,7 @@ dependencies = [
  "flux-3-klein",
  "gemma-lm",
  "ideogram-4-6",
+ "ltx-2-5",
  "minimax-h3",
  "platform",
  "prompt-enhancer",
@@ -2494,6 +2497,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "ltx-2-5"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "gemma-lm",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tensorfs",
+]
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3364,6 +3381,7 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
+ "tracing",
 ]
 
 [[package]]
@@ -4164,7 +4182,6 @@ dependencies = [
 name = "strassen"
 version = "0.30.0-dev"
 dependencies = [
- "aws-lc-rs",
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",
@@ -4195,6 +4212,7 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

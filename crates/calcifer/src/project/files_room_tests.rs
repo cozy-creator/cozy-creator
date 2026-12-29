@@ -25,7 +25,7 @@ pub(super) fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project
 }
 
 /// A ready rental called `name`, the `n`th, with `room` for a run's files. None: it's still starting, and says nothing of what it can take.
-pub(super) fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
+pub(crate) fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
     let key = api.machines.hubs.home().owner_key();
     std::fs::create_dir_all(key.parent().unwrap()).unwrap();
     std::fs::write(&key, v1::capability::MlDsa65Keypair::from_seed(&[77; 32]).unwrap().to_pkcs8_pem().unwrap().as_bytes()).unwrap();
@@ -51,7 +51,7 @@ fn sized(path: &std::path::Path, length: u64) {
 }
 
 /// The project's file `hex`, of `length`, on this computer or not, as a version of `name`: its digest.
-fn made(project: &Project, name: &str, kind: &str, hex: &str, length: u64, here: bool) -> String {
+pub(super) fn made(project: &Project, name: &str, kind: &str, hex: &str, length: u64, here: bool) -> String {
     let ending = if kind == "image" { "png" } else { "mp4" };
     let (sha, path) = (format!("sha256:{hex}"), format!("{}/{hex}.{ending}", folder::FILES));
     if here {

@@ -283,11 +283,6 @@ pub trait WeightResolver {
         None
     }
 
-    /// Total encoded device byte footprint of all weights mounted in `slot`, if known.
-    fn slot_weight_bytes(&self, _slot: &str) -> Option<u64> {
-        None
-    }
-
     /// Return `true` if `slot` is a known/permitted weight slot.
     fn has_slot(&self, _slot: &str) -> bool {
         true
@@ -431,18 +426,6 @@ impl WeightResolver for MemoryWeightResolver {
 
     fn has_slot(&self, slot: &str) -> bool {
         !self.strict_slots || self.slots.contains(slot)
-    }
-
-    fn slot_weight_bytes(&self, slot: &str) -> Option<u64> {
-        let mut found = false;
-        let mut total = 0u64;
-        for ((s, _), meta) in &self.weights {
-            if s == slot {
-                found = true;
-                total = total.saturating_add(meta.bytes);
-            }
-        }
-        (found || self.slots.contains(slot)).then_some(total)
     }
 }
 

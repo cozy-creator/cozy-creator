@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/p-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON,
@@ -28,7 +28,7 @@ pub struct UpscaleInput {
     pub image: StagedMedia,
     #[cozy(default = 8, range(1.0..=16.0), extra_json = "{\"step\":1,\"unit\":\"MP\"}")]
     pub megapixels: f64,
-    #[cozy(default = 0.85, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.85, gt = 0.0, le = 1.0, hidden)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }
@@ -167,7 +167,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: Some(CanvasPolicy { grid: 32, min_side: 256, max_side: 8192, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
-        dialect: "natural",
+        form: Some(PromptForm::Words),
         edit_first: true,
         capabilities: &["t2i", "edit", "ref"],
         styles: &["realistic", "cinematic", "illustration"],

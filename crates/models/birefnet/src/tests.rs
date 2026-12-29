@@ -546,7 +546,7 @@ fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint(
     let resolved = hints
         .prepared_state::<BiRefNetResolvedRequest>()
         .expect("typed BiRefNetResolvedRequest attached");
-    assert_eq!(resolved.output_mode.as_str(), "rgba");
+    assert_eq!(resolved.output_mode.as_wire_str(), "rgba");
     assert_eq!(resolved.output_format, ImageFormat::Png);
 
     // Missing image, unknown fields, and invalid choices fail loudly.
@@ -717,6 +717,13 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
     assert_eq!(parsed_cfg, cfg);
 
     let pkg = package();
+    assert_eq!(
+        pkg.spec()
+            .entrypoint_capabilities("remove_background")
+            .min_activation_vram_mib,
+        784,
+        "birefnet must declare 784 MiB activation floor (~1,203 MiB total with fp16 weights)"
+    );
     let hints = pkg
         .prepare_invocation(
             "remove_background",

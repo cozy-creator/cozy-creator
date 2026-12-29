@@ -1177,10 +1177,34 @@ pub fn check_cozy_compat(req_str: &str, current_version: &str) -> Result<(), Str
     Ok(())
 }
 
+/// What requirement `req` asks of cozy that cozy `current` isn't, in words: `Cozy 0.31.0 or newer`. None: it runs there, or can't be read.
+pub fn lacked_cozy(req: &str, current: &str) -> Option<String> {
+    let parsed = semver::VersionReq::parse(req.trim()).ok()?;
+    check_cozy_compat(req, current).err()?;
+    Some(match (parsed.comparators.as_slice(), req.trim().strip_prefix(">=")) {
+        ([_], Some(least)) => format!("Cozy {} or newer", least.trim()),
+        _ => format!("Cozy {}", req.trim()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn what_a_package_asks_of_cozy_is_said_in_words() {
+        for (req, current, lacks) in [
+            (">=0.31.0", "0.30.0", Some("Cozy 0.31.0 or newer")),
+            (">=0.31.0", "0.31.0-rc.4", None),
+            (">=0.30.0", "0.30.0-rc.610", None),
+            (">=0.29, <0.30", "0.30.0", Some("Cozy >=0.29, <0.30")),
+            ("soon", "0.30.0", None),
+            ("", "0.30.0", None),
+        ] {
+            assert_eq!(lacked_cozy(req, current).as_deref(), lacks, "{req} on {current}");
+        }
+    }
 
     #[test]
     fn manifest_round_trip_and_static_checks() {

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { useCallback } from "react"
+import { useCallback, useEffect } from "react"
 import type { Agreed, Called, WorkAsks } from "../api/calcifer"
 import { machinesQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
@@ -29,6 +29,10 @@ export function Changed({ question }: { question: string }) {
   useSignal(history.entries)
   const edit = `chat:${question}`
   const made = history.entryOf(edit)
+  const missing = !made
+  useEffect(() => {
+    if (missing) history.ensureObserved(edit)
+  }, [history, edit, missing])
   if (!made) return null
   const { words, undone, except } = made
   const said = !undone ? words : except.length ? `Undone, except ${new Intl.ListFormat("en").format(except)}, which changed since` : `Undone: ${words}`

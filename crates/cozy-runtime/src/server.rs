@@ -739,12 +739,14 @@ impl LoadedConstruction {
                 (weight_bytes, weight_bytes, Vec::new())
             };
         let hidden_dim = self.inferred_hidden_dim();
+        let lane = self.primary_checkpoint.header().component(self.model.component_name()).map_or(QuantLane::Bf16, strassen_model::detect_component_quant_lane);
         let (peak_activation_bytes, min_activation_bytes) = estimate_invoke_activation_working_set(
             geometry,
             hidden_dim,
             total_weight_bytes.max(weight_bytes),
             ranks,
             copies,
+            lane,
         );
         LiveAdmissionSpec {
             total_weight_bytes,
@@ -763,19 +765,20 @@ impl LoadedConstruction {
     /// (e.g. `flux.3-klein/generate` `model` vs `flux.3-klein/image (turbo: false)` `full`), or
     /// bundled-vs-explicit VAE slots backed by the primary checkpoint to share one resident
     /// `Arc<ConstructionWarmCache>` without evicting and reloading the base DiT + VAE (`cl-1499`).
+    /// A `--lora` is a view over the model's checkpoint, in the model's slot: it counts as its base (cr-759).
     fn base_warm_cache_key(&self) -> BaseWarmCacheKey {
-        let primary_sha = self.primary_checkpoint.id().sha256.clone();
+        let primary_sha = self.primary_checkpoint.base_sha256().to_owned();
         let mut base_slots = BTreeSet::new();
         base_slots.insert(("primary".to_owned(), primary_sha.clone()));
         for (slot_name, slot) in &self.slots {
             if !self.slot_is_base_resident(slot_name, slot) || slot.role == SlotRole::Primary {
                 continue;
             }
-            let sha = &slot.checkpoint.id().sha256;
+            let sha = slot.checkpoint.base_sha256();
             // Companion slots pointing to the exact same checkpoint manifest as primary
             // (e.g. explicit `vae` matching a bundled VAE in primary) share identical base
             // weights and must produce the same warm-cache key.
-            if sha == &primary_sha {
+            if sha == primary_sha {
                 continue;
             }
             let canonical_key = if is_explicit_vae_slot_name(slot_name) {
@@ -783,7 +786,7 @@ impl LoadedConstruction {
             } else {
                 slot_leaf_name(slot_name).trim().to_ascii_lowercase()
             };
-            base_slots.insert((canonical_key, sha.clone()));
+            base_slots.insert((canonical_key, sha.to_owned()));
         }
         BaseWarmCacheKey {
             family: self.family(),
@@ -1784,7 +1787,9 @@ impl ExecutorSession {
                 Ok(None)
             }
             Command::GiveBackRam(ram) => {
-                give_back_ram(ram);
+                if give_back_ram(ram) {
+                    self.emit_residency_report(writer, true)?;
+                }
                 Ok(None)
             }
             Command::Release(release) => {
@@ -2048,7 +2053,7 @@ impl ExecutorSession {
     fn on_forget_project(&mut self, project: &str) -> Frame {
         let (stage_memo_dropped, prepared_dropped) = self.worker_state.forget_project(project);
         let mut seen_warm = BTreeSet::new();
-        let mut llm_prefix_dropped = 0usize;
+        let mut llm_prefix_dropped = strassen::author::forget_saved_chats(project);
         for loaded in self.constructions.values() {
             if seen_warm.insert(Arc::as_ptr(&loaded.warm_runner) as usize) {
                 llm_prefix_dropped =
@@ -4810,6 +4815,12 @@ impl ExecutorSession {
                 incoming_owner_ids_by_dev.push((d, oid));
             }
         }
+        for &d in devs {
+            let owners: Vec<u64> = incoming_owner_ids_by_dev.iter().filter(|&&(on, _)| on == d).map(|&(_, owner)| owner).collect();
+            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                mgr.run_begins(&owners);
+            }
+        }
         let relieved = run_pre_invoke_vram_relief(
             live_free,
             active_required,
@@ -5994,6 +6005,7 @@ impl ExecutorSession {
                         0,
                         target_devs.len(),
                         copies,
+                        QuantLane::Bf16,
                     );
                     LiveAdmissionSpec {
                         total_weight_bytes: 0,
@@ -6467,7 +6479,7 @@ impl ExecutorSession {
 
     /// Inspect a `cozy.package.interface/1` document to determine whether `entrypoint`'s
     /// declared result field is a single asset (`image`) or list (`images`).
-    fn resolve_output_schema_for(doc: Option<&Value>, entrypoint: &str) -> OutputSchema {
+    pub(crate) fn resolve_output_schema_for(doc: Option<&Value>, entrypoint: &str) -> OutputSchema {
         let Some(doc) = doc else {
             return OutputSchema::List("images".into());
         };
@@ -6762,6 +6774,7 @@ fn run_prepared_plugin_invoke(
         invoke_unbound: &invoke.unbound,
         store_root: store_root.as_deref(),
         invoke_sources: &invoke.sources,
+        invoke_strengths: &invoke.strengths,
         invoke_store: invoke.store.as_deref(),
         object_fetcher: Some(active_fetcher as Arc<dyn ObjectFetcher>),
     };
@@ -10151,7 +10164,7 @@ struct Places(Arc<Mutex<BTreeMap<String, std::sync::Weak<ConstructionWarmCache>>
 
 impl Places {
     fn resident(&self, authority: &GpuMemoryAuthority, session_devs: &[i32]) -> Vec<ResidentModel> {
-        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool)> = BTreeMap::new();
+        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool, Option<u64>, u64)> = BTreeMap::new();
 
         // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
         for ctx in authority.device_contexts() {
@@ -10164,7 +10177,7 @@ impl Places {
                     ModelResidencyTier::HostRam => ResidencyTier::Ram,
                     ModelResidencyTier::Cold => ResidencyTier::Cold,
                 };
-                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram));
+                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram, None, 0));
             }
         }
 
@@ -10193,17 +10206,20 @@ impl Places {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                entries.insert((gpu, name.clone()), (tier, cache.holds_ram()));
+                let vram_bytes = cache.with_runner(|runner| crate::warm_cache::WarmCacheValue::weight_vram_bytes(runner, dev)).flatten();
+                entries.insert((gpu, name.clone()), (tier, cache.holds_ram(), vram_bytes, Arc::as_ptr(&cache) as usize as u64));
             }
         }
 
         entries
             .into_iter()
-            .map(|((gpu, construction), (tier, holds_ram))| ResidentModel {
+            .map(|((gpu, construction), (tier, holds_ram, vram_bytes, session))| ResidentModel {
                 construction,
                 gpu,
                 tier,
                 holds_ram,
+                vram_bytes,
+                session,
                 ..ResidentModel::default()
             })
             .collect()
@@ -10298,6 +10314,7 @@ fn build_residency_report_frame(
             resident_models,
             quiescent,
             varena_poisoned,
+            saved_chats_bytes: strassen::author::saved_chats_bytes(),
         }],
         hello: Hello { gpu_uuid: gpu.0, worker_incarnation: inc, ..Hello::default() },
         ..Frame::default()
@@ -10676,10 +10693,34 @@ fn is_nccl_cuda_error_message(msg: &str) -> bool {
         || lower.contains("ncclunhandledcudaerror")
 }
 
-/// The next step gives it back, between two steps of what runs.
-fn give_back_ram(ram: executor_api::GiveBackRam) {
+/// Saved chats go at once, and the next step gives back the rest, between two steps of what runs. Whether some went: a worker where
+/// nothing runs says so itself.
+fn give_back_ram(ram: executor_api::GiveBackRam) -> bool {
     let [bytes, needed] = [ram.bytes, ram.needed].map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
-    varena::global_pinned_host_budget().owe(bytes, needed);
+    let budget = varena::global_pinned_host_budget();
+    budget.owe(bytes, needed);
+    let freed = strassen::author::drop_saved_chats(bytes);
+    budget.gave_back(freed);
+    freed > 0
+}
+
+/// Until it drops, the Engine hears of the RAM that copies of chats take once they were made, as no call's end tells it.
+struct TellsCopies;
+
+impl TellsCopies {
+    fn through(sink: Arc<dyn FrameSink>, worker_state: Arc<WorkerState>, device: i32, places: Places) -> Self {
+        strassen::author::when_chats_are_copied(Some(Arc::new(move || {
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            ActiveYieldRegistry::emit_residency_to_sink(&worker_state, device, &places, &sink, idle);
+        })));
+        Self
+    }
+}
+
+impl Drop for TellsCopies {
+    fn drop(&mut self) {
+        strassen::author::when_chats_are_copied(None);
+    }
 }
 
 /// Until it drops, the calls are told once each that they go on much slower for want of RAM.
@@ -10763,8 +10804,10 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let yield_reg = session.yield_registry();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
-    let (llm_yield_sink, state_sink) = (yield_sink.clone(), yield_sink.clone());
+    let (llm_yield_sink, state_sink, ram_sink) = (yield_sink.clone(), yield_sink.clone(), yield_sink.clone());
+    let (places, device) = (session.places.clone(), first_device_ordinal(&session.devices).unwrap_or(0));
     let _tells = yield_sink.clone().map(TellsSlower::through);
+    let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10836,7 +10879,20 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     yield_cmd.attempt_id,
                                 );
                             }
-                            Ok(Command::GiveBackRam(ram)) => give_back_ram(ram),
+                            Ok(Command::GiveBackRam(ram)) => {
+                                if give_back_ram(ram) && let Some(sink) = &ram_sink {
+                                    let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                                    ActiveYieldRegistry::emit_residency_to_sink(&reader_worker_state, device, &places, sink, idle);
+                                }
+                            }
+                            Ok(Command::ForgetProject(forget)) => {
+                                // At once: the command itself waits for the call that runs. It clears what that one still has.
+                                strassen::author::forget_saved_chats(&forget.project);
+                                reader_worker_state.forget_project(&forget.project);
+                                if tx.send(ReaderMsg::Command(Command::ForgetProject(forget))).is_err() {
+                                    break;
+                                }
+                            }
                             Ok(Command::AbortNcclComm(abort)) => {
                                 if abort.worker_incarnation == 0
                                     || abort.worker_incarnation
@@ -11711,7 +11767,8 @@ fn open_binding_checkpoint(
                     .map_err(|e| Error::Weights(format!("{slot_ctx}: decode view own base64: {e}")))
             })
             .collect::<Result<Vec<_>>>()?;
-        return store.view(&header_bytes, &own).map_err(|e| match e {
+        let opened = store.view(&header_bytes, &own).map(|ck| if view.base.is_empty() { ck } else { ck.over(&view.base) });
+        return opened.map_err(|e| match e {
             tensorfs::store::Error::Absent(sha) => Error::Weights(format!(
                 "{slot_ctx}: checkpoint view object is not downloaded locally in store {:?} \
                  (TensorFS object {sha} is absent — check that this model slot was fetched)",
@@ -12217,6 +12274,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -12643,6 +12701,7 @@ mod tests {
                     view: Some(executor_api::View {
                         header: base64::engine::general_purpose::STANDARD.encode(&header_cbor),
                         own: Vec::new(),
+                        base: String::new(),
                     }),
                     ..Default::default()
                 }],
@@ -12716,6 +12775,70 @@ mod tests {
         assert_eq!(file_te.binding.component.as_deref(), Some("text_encoder"));
         assert!(file_te.binding.weights_fingerprint.is_some());
         assert_eq!(file_te.binding.model_name.as_deref(), Some("flux3-klein-file"));
+    }
+
+    #[test]
+    fn a_lora_shares_the_session_of_its_model() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let _store = Store::shared(&root).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig { default_vram_bytes: 24 << 30, root: Some(root.clone()), ..ServerConfig::default() });
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "flux_3_klein:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+
+        let (own, other) = (build_synthetic_klein_base_header_cbor(), build_synthetic_klein_with_text_encoder_header_cbor());
+        let id = |header: &[u8]| format!("sha256:{}", tensorfs::format::ObjectRef::of(header).sha256);
+        // As the engine composes one: the model's tensors under a header that differs with each LoRA and strength.
+        let view = |lora: &str, base: String| {
+            let mut header = tensorfs::format::Header::from_cbor(&own).unwrap();
+            header.metadata.insert("lora".into(), lora.into());
+            executor_api::View { header: base64::engine::general_purpose::STANDARD.encode(header.to_cbor().unwrap()), own: vec![], base }
+        };
+        let mut load = |name: &str, snapshot: Option<&[u8]>, view: Option<executor_api::View>| {
+            let file = dir.path().join(format!("{name}.cozytensors"));
+            if let Some(header) = snapshot {
+                fs::write(&file, header).unwrap();
+            }
+            let model = Binding {
+                model_binding_path: "generate.models.model".into(),
+                application: "flux_3_klein:app".into(),
+                snapshot: if snapshot.is_some() { file.to_string_lossy().into_owned() } else { String::new() },
+                store: root.to_string_lossy().into_owned(),
+                view,
+                ..Default::default()
+            };
+            let load = Load {
+                construction: name.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![model],
+                attention_pin: String::new(),
+                store_leases: vec![],
+            };
+            let reply = session.handle_command(Command::Load(Box::new(load))).unwrap();
+            assert!(reply.ok, "{name}: {:?}", reply.detail);
+        };
+        load("model", Some(&own), None);
+        load("lora a", None, Some(view("a", id(&own))));
+        load("lora b", None, Some(view("b", id(&own))));
+        load("another model", Some(&other), None);
+        load("its lora", None, Some(view("a", id(&other))));
+        // Without a base it counts as a model of its own.
+        load("no base", None, Some(view("c", String::new())));
+
+        let shares = |a: &str, b: &str| Arc::ptr_eq(&session.constructions[a].warm_runner, &session.constructions[b].warm_runner);
+        assert!(shares("model", "lora a") && shares("model", "lora b"));
+        for (a, b) in [("model", "another model"), ("model", "its lora"), ("model", "no base"), ("lora a", "no base")] {
+            assert!(!shares(a, b), "{a} and {b}");
+        }
+        assert!(shares("another model", "its lora"));
+
+        let told: BTreeMap<_, _> = session.places.resident(&session.vram_authority, &[0]).into_iter().map(|model| (model.construction, model.session)).collect();
+        assert!(told["model"] != 0 && told["model"] == told["lora a"] && told["model"] != told["another model"], "{told:?}");
     }
 
     #[test]
@@ -12795,6 +12918,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -13937,6 +14061,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::from([(
                 "image.models.full".into(),
                 ("unbound".into(), "not needed for turbo".into()),
@@ -14896,6 +15021,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::from([("edit_lora".into(), edit_manifest.clone())]),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -16857,6 +16983,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             invoke_unbound: &empty_unbound,
             store_root: Some(store_dir.as_path()),
             invoke_sources: &invoke_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: Some(store_dir.as_path()),
             object_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>),
         };
@@ -16931,6 +17058,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         )]);
         let bind_no_fetcher = AppBinding {
             invoke_sources: &absent_sources,
+            invoke_strengths: &BTreeMap::new(),
             object_fetcher: None,
             ..bind_with_fetcher
         };

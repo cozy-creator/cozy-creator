@@ -482,6 +482,7 @@ pub(super) async fn caption_asset(
         stop: Vec::new(),
         priority: ::api::machine::Priority::Interactive,
         allow_rent: true,
+        downloads: Default::default(),
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
 
@@ -806,6 +807,11 @@ pub(super) async fn enhance_asset(
             "status": "skipped",
             "model_key": model_key,
             "note": note,
+        }))),
+        EnhanceOutcome::Unwritten(error) => Ok(Json(json!({
+            "status": "skipped",
+            "model_key": model_key,
+            "note": format!("{} {}", error.message, error.remedy.as_deref().unwrap_or_default()),
         }))),
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {

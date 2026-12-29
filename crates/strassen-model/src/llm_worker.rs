@@ -551,7 +551,8 @@ impl WorkerLlmHost {
         let est_residency = Arc::clone(&residency);
         let hook_gate = Arc::clone(&reclaim_gate);
         let hook_tx = cmd_tx.clone();
-        let reclaim_guard = Some(engine.register_warm_cache_reclaim_hook(
+        let (ram_gate, ram_tx, ram_residency) = (Arc::clone(&reclaim_gate), cmd_tx.clone(), Arc::clone(&residency));
+        let reclaim_guard = Some(engine.register_idle_model(
             format!("gpu{dev}:worker_llm_host"),
             move || {
                 if !est_gate.is_idle() {
@@ -563,6 +564,14 @@ impl WorkerLlmHost {
                 let _ = hook_gate.try_reclaim_idle(&hook_tx, target_bytes);
                 // varena counts the freed slabs itself once their fences complete.
                 0
+            },
+            // A mixture's experts are locked for as long as their slots are on the card, so it goes with them (cr-745).
+            move |_| {
+                let keeps = ram_gate.is_idle() && ram_residency.host_ram_tier_in_use();
+                if keeps {
+                    let _ = ram_gate.try_reclaim_idle(&ram_tx, usize::MAX);
+                }
+                keeps
             },
         ));
 
@@ -948,7 +957,22 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                 Ok(cmd) => Ok(cmd),
                 Err(mpsc::TryRecvError::Empty) => {
                     state.reclaim_gate.enter_idle();
-                    cmd_rx.recv()
+                    // Nothing waits, so chats are copied into RAM for when the model leaves the card, and after each tensor of one it
+                    // looks whether anything came.
+                    let mut copied = false;
+                    loop {
+                        match cmd_rx.try_recv() {
+                            Ok(cmd) => break Ok(cmd),
+                            Err(mpsc::TryRecvError::Empty) if state.core.copy_chats_ahead() => copied = true,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                if copied {
+                                    strassen::author::chats_are_copied();
+                                }
+                                break cmd_rx.recv();
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break Err(mpsc::RecvError),
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvError),
             };

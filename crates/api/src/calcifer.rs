@@ -231,6 +231,9 @@ pub struct RunRequest {
     /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
     #[serde(skip)]
     pub plain: bool,
+    /// The same, of what Calcifer asks for by itself: `machine::RunSpec::downloads` of the render it's for.
+    #[serde(skip)]
+    pub downloads: crate::machine::Allowed,
     /// Calcifer's own to say: nobody pressed anything for it. It goes only to a machine that can run it and has its model, as nobody's told
     /// of a download.
     #[serde(skip)]
@@ -731,11 +734,14 @@ pub struct AskedPrompt {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, serde_json::Value>,
+    /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
 }
 
 impl AskedPrompt {
     pub fn is_empty(&self) -> bool {
-        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty()
+        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty() && self.shot.is_none()
     }
 }
 
@@ -827,6 +833,10 @@ pub struct OutputItem {
     /// Where Calcifer serves those bytes once they landed, an API path; a folder's is its tree document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+    /// files are readable only while it's open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// A picture's or video's size, measured as this revision landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -1028,6 +1038,12 @@ pub struct Progress {
     /// installs first: its box and row say it waits and link there, and show no bytes of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+    /// terminal. The page's rows say each download's own.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fetched: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub to_fetch: u64,
 }
 
 impl Progress {
@@ -1593,7 +1609,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
+    /// How far a booting rental is, for people; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.
@@ -1650,9 +1666,21 @@ pub struct Machine {
     /// hold is what was asked, this what it runs (cl-1196).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unheld: Option<String>,
+    /// On `local`, while its machine doesn't run: its disk is full (cl-1857).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_full: Option<DiskFull>,
     /// What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operations: Vec<Operation>,
+}
+
+/// This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
+/// (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DiskFull {
+    pub line: String,
+    pub models: Vec<project::Removable>,
 }
 
 /// A dev home's rental and the open RC's newest builds (cl-922).
@@ -1688,6 +1716,9 @@ pub fn clock(ms: i64) -> String {
 pub struct Attempt {
     pub number: u32,
     pub state: String,
+    /// The phase of its boot and what it's at, in the Hub's words: `runtime: machine: rc-autoupdate`. `Machine::boot` says it for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1789,6 +1820,9 @@ pub struct MachineStatus {
     /// What a download leaves free there (`machine::Disk::reserve_bytes`): 50 GB on a person's own computer (cl-1762).
     #[serde(default)]
     pub disk_leaves_bytes: u64,
+    /// The most that models may take there, as its person set it (`machine.models_budget`); 0: not set.
+    #[serde(default)]
+    pub disk_budget_bytes: u64,
     /// The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
     /// has room.
     #[serde(default)]
@@ -2128,6 +2162,10 @@ pub struct Gpu {
 }
 
 fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -3017,13 +3055,10 @@ pub struct ConfigSetResponse {
     pub applied_live: bool,
 }
 
-/// `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+/// `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Settings {
-    /// Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
-    /// outputs or names, and nothing that says who ran it (cl-1006).
-    pub send_performance_data: bool,
     /// Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
     #[serde(default)]
     pub dev: bool,

@@ -199,6 +199,7 @@ pub use cozy_inputs_derive::{
     entrypoint,
 };
 
+pub use crate::adapter::{InferenceProfile, ModelWorkload};
 pub use crate::author::child::{
     CancelToken, Child, ChildEvent, ChildEvents, Children, Operation,
 };
@@ -222,7 +223,10 @@ pub use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
 pub use crate::author::needs::{
     AdapterSet, AdapterUse, Loras, Needs, SlotConfig, TokenizeOpts,
 };
-pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, PausedState, Value, WeightSlot};
+pub use crate::author::net::{
+    AuthorError, AuthorResult, Before, BiasMode, CausalConv3d, Index, PausedState, PreNorm, Value,
+    WeightSlot,
+};
 pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use crate::author::ops::{
     Approx, Attn, Bias, Buckets, Causal, DenseAttention, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
@@ -245,19 +249,16 @@ pub use crate::author::tile::{
     Region, Tile, TilePlan, Window,
 };
 pub use crate::exec::graph::{
-    DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,
-    TensorDesc, WeightEncoding,
+    AccumulationMask, DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq,
+    Router, RouterScore, TensorDesc, WeightEncoding,
 };
+pub use crate::models::DenoiseGeometry;
 pub use crate::tokenizer::Tokenizer;
-pub use crate::toolkit::diffusion::pcrg::{
-    PcrgPruneConfig, PcrgRgbVideoGuide, prune_static_video_tokens_2d_with_rgb_guide,
-};
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefPruneConfig, SpatialRefPruneStats, SpatialRgbGuide,
-    WhiteMarginPruneConfig, WhiteMarginPruneResult, compress_spatial_ref_tokens_with_rgb_guide,
-    prune_white_margin_tokens_guide, prune_white_margin_tokens_rgb,
-    validate_compressed_ref_coords,
+    compress_spatial_ref_tokens_with_rgb_guide, validate_compressed_ref_coords,
 };
+pub use crate::toolkit::diffusion::{ClipGrid, KeptTokens, cut_white_margins, thin_clip, thin_clip_range};
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).
 pub type Result<T> = AuthorResult<T>;

@@ -12,7 +12,7 @@ use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_model::{
-    EntrypointPrepareHints, HeldAdapters, INVOKE_UNBOUND_RESOURCE_KEY, ModelError,
+    EntrypointPrepareHints, HeldAdapters, INVOKE_STRENGTHS_RESOURCE_KEY, INVOKE_UNBOUND_RESOURCE_KEY, ModelError,
     ResolvedRequestAdapters, Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
     prefetch_checkpoint_needs,
     validate_lora_adapter_against_component,
@@ -20,7 +20,7 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use super::{
-    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
+    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_LATENT_UPSCALER_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
     VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
 };
 use crate::audio_vae::{H3_AUDIO_VAE_SLOT, H3AudioVaeConfig, mount_h3_audio_vae_checkpoint};
@@ -32,12 +32,12 @@ use crate::checkpoints::{
 };
 use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
 use crate::plates::{
-    H3AdalnCurveStack, H3AdapterKind, H3AdapterStack, H3LoadedAdapter, H3ResolvedAdapterStack,
+    H3_ORB360_DEFAULT_STRENGTH, H3AdalnCurveStack, H3AdapterKind, H3AdapterStack, H3LoadedAdapter, H3ResolvedAdapterStack,
     PlateMode, load_h3_adapter_from_checkpoint_all,
 };
 use crate::plugin_video_req::MinimaxH3PreparedRequest;
 use crate::runner::{detect_outlier_key_blocks, load_h3_block_norm_weights_from_store};
-use crate::upscale::{LatentResizer3DConfig, Upscale2kPlan, mount_latent_resizer_3d};
+use crate::upscale::{Upscale2kPlan, mount_latent_resizer_3d};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
 use crate::video_vae::encoder::H3VaeEncoderConfig;
 use crate::{
@@ -58,7 +58,6 @@ pub struct MinimaxH3Checkpoints {
     pub audio_vae: Option<Arc<Checkpoint>>,
     pub pdd8_checkpoint: Option<Arc<Checkpoint>>,
     pub upscale_lora: Option<Arc<Checkpoint>>,
-    pub latent_upscaler: Option<Arc<Checkpoint>>,
 }
 
 /// Select the active MiniMax-H3 checkpoints for `trunk` from `WeightSlots`.
@@ -130,10 +129,6 @@ pub fn select_minimax_h3_checkpoints_from_weights(
         .or_else(|| weights.checkpoint("fl2va_regenerate"))
         .or_else(|| weights.checkpoint_by_leaf("regenerate_lora"))
         .map(Arc::clone);
-    let latent_upscaler = weights
-        .checkpoint("latent_upscaler")
-        .or_else(|| weights.checkpoint_by_leaf("latent_upscaler"))
-        .map(Arc::clone);
 
     MinimaxH3Checkpoints {
         primary,
@@ -142,7 +137,6 @@ pub fn select_minimax_h3_checkpoints_from_weights(
         audio_vae,
         pdd8_checkpoint: pdd8,
         upscale_lora,
-        latent_upscaler,
     }
 }
 
@@ -177,6 +171,12 @@ pub fn resolve_h3_plate_lora_from_weights(
             "missing H3 edit adapter source {slot:?}"
         ))),
     }
+}
+
+/// How strongly the request wants the LoRA of `slot`, if it says so.
+fn strength_asked(weights: &WeightSlots, slot: &str) -> Option<f32> {
+    let asked = weights.resource::<BTreeMap<String, f64>>(INVOKE_STRENGTHS_RESOURCE_KEY)?;
+    asked.get(slot).map(|strength| *strength as f32)
 }
 
 /// Resolve the bound `matlowai/orb360` LoRA checkpoint from per-invoke sources or active slots.
@@ -273,6 +273,7 @@ pub(super) struct BoundH3Plate<'a> {
     pub(super) mode: PlateMode,
     pub(super) checkpoint: &'a Checkpoint,
     pub(super) primary: &'a Checkpoint,
+    pub(super) strength: f32,
 }
 
 impl BoundH3Plate<'_> {
@@ -280,13 +281,17 @@ impl BoundH3Plate<'_> {
         format!("{}:sha256:{}", self.mode.as_str(), self.checkpoint.id().sha256)
     }
 
+    /// At strength 0 there is nothing to apply, and nothing of it is read.
     pub(super) fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
+        if self.strength == 0.0 {
+            return Ok(());
+        }
         let adapter_name = self.name();
         let loaded = load_h3_adapter_from_checkpoint_all(
             &adapter_name,
             H3AdapterKind::Plate(self.mode),
             self.checkpoint,
-            self.mode.default_strength(),
+            self.strength,
             "H3 edit LoRA",
         )
         .map_err(|e| match e {
@@ -318,8 +323,9 @@ impl BoundH3Plate<'_> {
             .map(|c| c.targets_for(&name))
             .unwrap_or((0, None));
         let targets = linear.map_or(0, |a| a.len()) + curve_targets;
-        let strength = linear
-            .map(|a| a.strength)
+        let left_out = (self.strength == 0.0).then_some(0.0);
+        let strength = left_out
+            .or(linear.map(|a| a.strength))
             .or(curve_strength)
             .ok_or_else(|| {
                 Error::Weights(format!("H3 edit adapter {name} absent from active stack"))
@@ -439,6 +445,20 @@ fn load_pdd8_turbo_into_stack(
     Ok(meta)
 }
 
+/// Turbo brings output layers of its own, so what a LoRA changes in the model's is never read. Says so for the run; a LoRA that
+/// changes nothing else is refused.
+pub(super) fn turbo_leaves_out(loras: &LoraSet) -> AuthorResult<Option<String>> {
+    let mut left_out = false;
+    for lora in loras.adapters() {
+        let outputs = lora.target_modules().filter(|t| matches!(*t, "proj_out" | "audio_proj_out")).count();
+        if outputs > 0 && outputs == lora.len() {
+            return Err(AuthorError::Refused("A LoRA changes only the model's output layers, and Turbo has its own. Turn Turbo off to use it.".into()));
+        }
+        left_out |= outputs > 0;
+    }
+    Ok(left_out.then(|| "What a LoRA changes in the model's output layers was left out, as Turbo has its own. Turn Turbo off to use all of it.".into()))
+}
+
 pub(super) fn finish_h3_adapter_resolution(
     fingerprint: Vec<String>,
     loras: Arc<LoraSet>,
@@ -493,7 +513,6 @@ pub(crate) struct H3VideoSessionMeta {
     pub(crate) has_decoder_proj_in: bool,
     pub(crate) audio_cfg: H3AudioVaeConfig,
     pub(crate) has_audio_vae: bool,
-    pub(crate) latent_resizer: Option<(LatentResizer3DConfig, DType)>,
     pub(crate) vae_identity: String,
     pub(crate) is_cuda: bool,
     pub(crate) reference_memo: Mutex<H3ReferenceMemo>,
@@ -512,8 +531,7 @@ pub(crate) struct H3RequestAdapterBundle {
     pub(crate) plate_adapter_receipt: Option<Value>,
 }
 
-/// Mount ALL MiniMax-H3 slots (`model`, `vae_encoder`, `vae_decoder`, optional `audio_vae`,
-/// optional `latent_upscaler`) onto ONE single unified [`CheckpointWeightStore`] at 0 bytes GPU
+/// Mount MiniMax-H3's `model`, `vae_encoder`, `vae_decoder` and optional `audio_vae` onto ONE single unified [`CheckpointWeightStore`] at 0 bytes GPU
 /// VRAM (only CPU metadata & TensorFS slices are indexed at mount time).
 pub(crate) fn mount_h3_video_slots(
     requested_trunk: MinimaxH3Variant,
@@ -538,7 +556,7 @@ pub(crate) fn mount_h3_video_slots(
 
     let cfg = load_h3_trunk_config(primary_ck, trunk_name, true)?;
 
-    // Mount DiT + Video VAE encoder/decoder + optional Audio VAE + optional LatentResizer3D
+    // Mount DiT + Video VAE encoder/decoder + optional Audio VAE
     // onto ONE unified `CheckpointWeightStore`!
     mount_h3_dit_on_store(store, "model", Arc::clone(primary_ck), trunk_name)?;
     let outlier_key_blocks = detect_outlier_key_blocks(store, "model", cfg.num_layers);
@@ -571,33 +589,6 @@ pub(crate) fn mount_h3_video_slots(
         (H3AudioVaeConfig::canonical(), false)
     };
 
-    let mut latent_resizer = None;
-    if let Some(ref up_ck) = checkpoints.latent_upscaler {
-        if !up_ck.header().is_v2() {
-            return Err(ModelError::Weights(
-                tensorfs::format::V2_REQUIRED_ERROR.into(),
-            ));
-        }
-        if let Some(up_comp_name) = ["upscaler", "latent_upsampler", "upsampler"]
-            .into_iter()
-            .find(|c| up_ck.header().component(c).is_some())
-        {
-            let rcfg = mount_latent_resizer_3d(up_ck, up_comp_name, store, LATENT_UPSCALER_SLOT)
-                .map_err(|e| ModelError::Weights(format!("mount LatentResizer3D: {e}")))?;
-            let rdt = match up_ck
-                .component(up_comp_name)
-                .ok()
-                .and_then(|c| c.tensors.iter().find(|t| t.key == "conv_in.weight"))
-                .map(|t| &t.dtype)
-            {
-                Some(tensorfs::format::Dtype::F32) => DType::F32,
-                Some(tensorfs::format::Dtype::F16) => DType::Fp16,
-                _ => DType::Bf16,
-            };
-            latent_resizer = Some((rcfg, rdt));
-        }
-    }
-
     let fallback_variant = weights
         .resource::<String>(VARIANT_NAME_RESOURCE_KEY)
         .map(|s| (*s).clone())
@@ -618,12 +609,36 @@ pub(crate) fn mount_h3_video_slots(
             has_decoder_proj_in,
             audio_cfg,
             has_audio_vae,
-            latent_resizer,
             vae_identity,
             is_cuda: engine.is_cuda(),
             reference_memo: Mutex::new(H3ReferenceMemo::default_bounded()),
         }),
     );
+    Ok(())
+}
+
+/// Mounts the latent upscaler that only an upscale brings, and leaves its config and dtype for it.
+pub(crate) fn mount_h3_latent_upscaler(
+    store: &CheckpointWeightStore,
+    weights: &WeightSlots,
+    resources: &mut BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+) -> ModelResult<()> {
+    let Some(checkpoint) = weights.checkpoint(LATENT_UPSCALER_SLOT).or_else(|| weights.checkpoint_by_leaf(LATENT_UPSCALER_SLOT)) else {
+        return Ok(());
+    };
+    let component = ["upscaler", "latent_upsampler", "upsampler"]
+        .into_iter()
+        .find(|c| checkpoint.header().component(c).is_some())
+        .ok_or_else(|| ModelError::Weights("the latent upscaler's checkpoint has no upscaler".into()))?;
+    let config = mount_latent_resizer_3d(checkpoint, component, store, LATENT_UPSCALER_SLOT)
+        .map_err(|e| ModelError::Weights(format!("mount LatentResizer3D: {e}")))?;
+    let first = checkpoint.component(component).ok().and_then(|c| c.tensors.iter().find(|t| t.key == "conv_in.weight"));
+    let dtype = match first.map(|t| &t.dtype) {
+        Some(tensorfs::format::Dtype::F32) => DType::F32,
+        Some(tensorfs::format::Dtype::F16) => DType::Fp16,
+        _ => DType::Bf16,
+    };
+    resources.insert(H3_LATENT_UPSCALER_RESOURCE_KEY.to_owned(), Arc::new((config, dtype)));
     Ok(())
 }
 
@@ -656,6 +671,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     mode,
                     checkpoint,
                     primary: primary_ck,
+                    strength: strength_asked(weights, mode.as_str()).unwrap_or(mode.default_strength()),
                 }),
                 (Some(mode), None) => {
                     return Err(ModelError::Weights(format!(
@@ -682,7 +698,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     "{}|{}|plate_lora|{}",
                     p.mode.as_str(),
                     p.checkpoint.id().sha256,
-                    p.mode.default_strength().to_bits()
+                    p.strength.to_bits()
                 ));
             }
             if held.serve(&fingerprint) {
@@ -709,7 +725,9 @@ pub(crate) fn resolve_h3_request_adapters(
                     )));
                 }
                 p.push(&mut stack)?;
-                applied_names.push(p.mode.as_str().to_owned());
+                if p.strength != 0.0 {
+                    applied_names.push(p.mode.as_str().to_owned());
+                }
             }
             let H3ResolvedAdapterStack {
                 lora_set,
@@ -744,6 +762,7 @@ pub(crate) fn resolve_h3_request_adapters(
             let (trunk_name, effective_trunk) =
                 resolve_effective_trunk(primary_ck, MinimaxH3Variant::Ref2va);
             let orb_ck = resolve_orbit_orb360_lora_from_weights(weights)?;
+            let orb_strength = strength_asked(weights, "lora").unwrap_or(H3_ORB360_DEFAULT_STRENGTH);
             ensure_h3_turbo_overlay_present(orbit_req.turbo, checkpoints.pdd8_checkpoint.is_some())?;
             let pdd8_sha = checkpoints
                 .pdd8_checkpoint
@@ -752,7 +771,7 @@ pub(crate) fn resolve_h3_request_adapters(
             let fingerprint = vec![
                 format!("orbit:{effective_trunk:?}:turbo={}", orbit_req.turbo),
                 format!("pdd8:{pdd8_sha}"),
-                format!("orb360:{}", orb_ck.id().sha256),
+                format!("orb360:{}|{}", orb_ck.id().sha256, orb_strength.to_bits()),
             ];
             if held.serve(&fingerprint) {
                 return Ok(None);
@@ -771,10 +790,12 @@ pub(crate) fn resolve_h3_request_adapters(
                 &mut stack,
                 &mut applied_names,
             )?;
-            let mut loaded_orb = load_orb360_lora_from_checkpoint(&orb_ck)?;
-            applied_names.push(loaded_orb.name.clone());
-            loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
-            stack.push(loaded_orb);
+            if orb_strength != 0.0 {
+                let mut loaded_orb = load_orb360_lora_from_checkpoint(&orb_ck, orb_strength)?;
+                applied_names.push(loaded_orb.name.clone());
+                loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
+                stack.push(loaded_orb);
+            }
             let H3ResolvedAdapterStack {
                 lora_set,
                 adaln_curves,

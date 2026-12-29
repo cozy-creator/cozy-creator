@@ -137,7 +137,6 @@
 .beat-toggle > span:not(.beat-title) { flex: none; color: var(--mute); font: var(--small) var(--mono); }
 .beat-toggle > .beat-status { font-family: var(--sans); }
 .beats-total { font: var(--small) var(--mono); color: var(--mute); white-space: nowrap; }
-.beat-kept .beat-body { opacity: .6; }
 .beat-progress { height: 3px; background: var(--line); overflow: hidden; }
 .beat-progress > span { display: block; height: 100%; background: var(--cur); transition: width 180ms ease; }
 .beat[data-beat-status="in_progress"] .beat-status { color: var(--mak); }
@@ -667,7 +666,8 @@
   .focus-card .image-tool > .tool-switcher-trigger,
   .tool-switcher-caret,
   .image-tool .tool-switcher-option,
-  .enhanced-drawer-chevron { transition: none; }
+  .enhanced-drawer-chevron,
+  .manual-overrides-reset { transition: none; }
 }
 
 .enhanced-drawer {
@@ -740,4 +740,59 @@
 .enhanced-drawer-note {
   margin: 0;
   font-size: 11px;
+}
+
+.inferred-params-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.inferred-param-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--mute);
+  font: 500 11px / 1.35 var(--sans);
+  white-space: nowrap;
+}
+
+.manual-overrides-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-self: flex-start;
+  margin-top: 6px;
+  padding: 4px 8px 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--mute);
+  font: 500 var(--tiny, 12px) / 1.3 var(--sans);
+}
+.manual-overrides-label {
+  color: var(--ink);
+}
+.manual-overrides-reset {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink);
+  font: 600 var(--tiny, 12px) / 1.25 var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.manual-overrides-reset:hover {
+  border-color: var(--ember);
+  color: var(--ember);
+}
+.manual-overrides-reset:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 2px;
 }

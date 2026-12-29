@@ -46,6 +46,16 @@ pub fn cozy_req(document: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// What `document`'s package says it needs of cozy that this one isn't, in words (`package_manifest::lacked_cozy`).
+pub fn lacked_cozy(document: &Value) -> Option<String> {
+    crate::package_manifest::lacked_cozy(cozy_req(document)?, crate::RELEASE)
+}
+
+/// Why `package`'s `release`, which lacks `cozy` in words, isn't installed here.
+pub fn uninstallable(package: &str, release: &str, cozy: &str) -> String {
+    format!("{} {release} needs {cozy}, and this is Cozy {}, so it isn't installed", package.trim_start_matches("_/"), crate::RELEASE)
+}
+
 /// The application label for an already selected executor. A package can use another
 /// name for an existing native implementation without becoming a built-in package.
 pub fn application(document: &Value) -> Option<&str> {
@@ -83,9 +93,6 @@ fn renamed_native_application(document: &Value) -> Option<&'static str> {
         return None;
     }
     PackageManifest::validate_for_publish(document).ok()?;
-    if let Some(req) = cozy_req(document) {
-        crate::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION")).ok()?;
-    }
     let parsed = Interface::parse(document).ok()?;
     if parsed.callables.is_empty() || !parsed.unavailable.is_empty() {
         return None;
@@ -539,6 +546,9 @@ pub struct Slot {
     /// Declarative visibility predicate for Canvas `ModelPicker` (e.g. `"has_image_refs"`, `"!has_image_refs"`).
     #[serde(default, deserialize_with = "or_default")]
     pub visible_when: Option<String>,
+    /// Optional CEL boolean expression over `request` guarding whether this slot is needed (`cl-1103`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub needs: Option<String>,
 }
 
 impl Slot {
@@ -742,6 +752,9 @@ pub struct GoesOn {
     pub length: String,
     /// The field that takes the take it goes on from.
     pub pickup: String,
+    /// Fields that mean one go's own time: a call with one of them filled in isn't made in several.
+    #[serde(default)]
+    pub alone: Vec<String>,
     pub fps: u32,
     /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
     pub every: u32,
@@ -805,6 +818,9 @@ pub struct Call {
     pub gpus: Vec<u32>,
     #[serde(default, deserialize_with = "or_default")]
     pub models: Vec<Slot>,
+    /// Optional CEL boolean expression over `request` guarding whether this call is needed (`cl-1103`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub needs: Option<String>,
 }
 
 impl Call {
@@ -909,6 +925,19 @@ pub struct When {
     pub field: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<Value>,
+    /// Only the prompt's rewriter goes by it: a value that somebody set counts all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_rewriter: bool,
+}
+
+/// Conditional numeric upper bound (`extra.max_when`): tightens the effective upper bound of a
+/// numeric field while `when` holds against a sibling field (e.g. LTX 2.5 `duration_s <= 12` at
+/// `1080p`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaxWhen {
+    #[serde(flatten)]
+    pub when: When,
+    pub max: f64,
 }
 
 impl When {
@@ -949,6 +978,14 @@ impl Field {
         serde_json::from_value(self.extra.get("when")?.clone()).ok()
     }
 
+    /// Conditional numeric upper bounds (`extra.max_when`), if any.
+    pub fn max_when(&self) -> Vec<MaxWhen> {
+        self.extra
+            .get("max_when")
+            .and_then(|v| serde_json::from_value::<Vec<MaxWhen>>(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
     /// Declared wire aliases for this field (`extra.aliases`), if any.
     pub fn aliases(&self) -> impl Iterator<Item = &str> {
         self.extra
@@ -957,6 +994,12 @@ impl Field {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+    }
+
+    /// Whether this field is hidden from the Focus Canvas parameter UI (`extra.hidden == true`),
+    /// while remaining part of the API/CLI/schema contract.
+    pub fn is_hidden(&self) -> bool {
+        self.extra.get("hidden").and_then(Value::as_bool) == Some(true)
     }
 
     /// Whether this field opts into LLM invocation-parameter inference (`extra.inferable == true`).
@@ -975,7 +1018,7 @@ impl Struct {
         };
         let given = self.fields.iter().filter(|field| values.contains_key(&field.name));
         let conditional = given.filter_map(|field| Some((field.name.clone(), field.when()?)));
-        conditional.filter(|(_, when)| held(when.field.as_str()).is_some_and(|value| !when.holds(&value))).collect()
+        conditional.filter(|(_, when)| !when.for_rewriter && held(when.field.as_str()).is_some_and(|value| !when.holds(&value))).collect()
     }
 
     /// `when`, of one of its fields, in words.

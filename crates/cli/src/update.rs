@@ -452,12 +452,15 @@ fn again(binary: &Path) -> Error {
     }
 }
 
-/// What a command that waited behind cozy's own update (cl-978) does once it ended: completed, this command again on the installed
-/// cozy, as that cozy (on Unix this process becomes it; on Windows it runs it and exits as it does), unless this is that cozy; failed,
+/// What a command that waited behind cozy's own update (cl-978) does once it ended: completed, which the updated cozy's Calcifer says,
+/// this command again as that cozy (on Unix this process becomes it; on Windows it runs it and exits as it does), unless this is that cozy; failed,
 /// its refusal, whole. Another run: nothing.
 pub(crate) fn after_update(ctx: &Context, run: &api::calcifer::Run) -> Result<(), Error> {
     if run.target != api::calcifer::hub::job::COZY_UPDATE {
         return Ok(());
+    }
+    if run.status == api::calcifer::Status::Canceled {
+        return Err(Error::new(Kind::Conflict, "cozy_update_canceled", "The update was canceled, so the package isn't installed. Nothing has changed."));
     }
     if run.status != api::calcifer::Status::Completed {
         let kept = run.result.as_ref().and_then(|result| serde_json::from_value::<Error>(result["error"].clone()).ok());
@@ -467,21 +470,6 @@ pub(crate) fn after_update(ctx: &Context, run: &api::calcifer::Run) -> Result<()
     let said = std::process::Command::new(&binary).arg("--version").output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
     if said.as_deref().is_ok_and(|said| said == format!("cozy {}", ::api::VERSION)) {
         return Ok(());
-    }
-    // Calcifer restarts on it once nothing else is going: the new cozy then asks that one. One still busy is waited for by
-    // the new cozy, which it refuses until then.
-    let record = platform::lock::LockFile::new(ctx.home.calcifer_lock());
-    let moved = || {
-        record
-            .holder()
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_slice::<api::calcifer::Holder>(&raw).ok())
-            .is_some_and(|holder| holder.version != ::api::VERSION)
-    };
-    let began = std::time::Instant::now();
-    while !moved() && began.elapsed() < std::time::Duration::from_secs(30) {
-        std::thread::sleep(std::time::Duration::from_millis(250));
     }
     Err(again(&binary).next("cozy run ls"))
 }

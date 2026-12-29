@@ -2637,6 +2637,7 @@ fn record_call(
         "attempt": record.attempt.max(1), "module": call.module, "export": call.function,
         "label": call.label, "status": status, "error_code": error_code, "error": error,
         "called_unix_ms": record.accepted_at_ms, "finished_unix_ms": record.finished_at_ms,
+        "starting_unix_ms": record.starting_at_ms, "started_unix_ms": record.started_at_ms, "fetched": record.fetched,
         "measurements": measurements, "computation_digest": record.memo.computation,
         "memoized": record.memo.memoized, "unmemoized": record.memo.unmemoized,
         "memo_basis": record.memo.basis,
@@ -3033,6 +3034,52 @@ mod wasm_invocable_tests {
         .expect_err("multi-GPU gang parent must still refuse single-rank release");
         assert_eq!(gang_err.0, "gpu_release_refused");
         assert!(gang_err.1.contains("multi-GPU"));
+    }
+
+    /// How long a run of 54 s only waited for its calls, by their records in its log: each its request, who called it, when it was asked,
+    /// started and ended, and when its weights came, in seconds from the run's start.
+    #[test]
+    fn a_run_says_how_long_it_only_waited_for_its_calls() {
+        type Each<'a> = (&'a str, &'a str, [u64; 3], Option<(u64, u64)>);
+        let waited_s = |calls: &[Each]| {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::open(&dir.path().join("execution"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+            let invocation = crate::journal::Invocation { package: "_/character".into(), entrypoint: "find_in_video".into(), ..Default::default() };
+            let asked = crate::journal::Accepting { id: "run", digest: "sha256:run", invocation, objects: &[], spec: b"{}" };
+            let root = engine.accept_runs("actor", vec![asked], false).unwrap().pop().unwrap().unwrap().0;
+            assert!(engine.claim_for_test(&root.id).unwrap());
+            let at = |s: u64| 1_000_000 + s * 1_000;
+            for (index, &(request, by, [called, started, ended], fetched)) in calls.iter().enumerate() {
+                let parent = Parent {
+                    key: RunKey::new(None, &root.id), id: root.id.clone(), request: by.into(), actor: "actor".into(), spool: PathBuf::new(), callables: HashMap::new(),
+                    pure: false, pure_callables: Default::default(), inputs: vec![], calls: Mutex::new(CallTable::default()),
+                };
+                let call = ChildCall {
+                    child: String::new(), module: "_/qwen4".into(), function: "ask".into(), label: "ask".into(), recorded: false, request: request.into(), settled: None,
+                    progress: (0, None),
+                };
+                let record = Execution {
+                    id: format!("{}", 1_000_000_000_000 + index as u64), state: State::Completed, accepted_at_ms: at(called), starting_at_ms: at(started), started_at_ms: at(started),
+                    finished_at_ms: at(ended), fetched: fetched.map(|(from, to)| (at(from), at(to))), ..root.clone()
+                };
+                assert!(record_call(&engine, &parent, index as u64, &call, &record));
+            }
+            let result = crate::journal::ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+            engine.finish(&root.id, crate::journal::Outcome::Completed(result)).unwrap();
+            let ended = Execution { started_at_ms: at(0), finished_at_ms: at(54), ..engine.get(&root.id).unwrap() };
+            engine.waited(&ended).unwrap() / 1_000
+        };
+        // `character/find_in_video`'s first run on a machine: 38 s for Qwen4's download, then 2 for BiRefNet's.
+        let first: [Each; 5] =
+            [("r/0", "r", [0, 0, 2], None), ("r/1", "r", [2, 40, 48], Some((3, 40))), ("r/2", "r", [48, 48, 49], None), ("r/3", "r", [49, 49, 50], None), ("r/4", "r", [50, 52, 54], None)];
+        assert_eq!(waited_s(&first), 40);
+        // Another call computes until 30 of the 40 s.
+        assert_eq!(waited_s(&[("r/0", "r", [2, 2, 30], None), ("r/1", "r", [2, 40, 48], None)]), 10);
+        // Its weights come after it has started.
+        assert_eq!(waited_s(&[("r/0", "r", [2, 4, 48], Some((10, 40)))]), 32);
+        // The call that waits was made by one that only waits for it.
+        assert_eq!(waited_s(&[("r/0/0", "r/0", [3, 40, 48], None), ("r/0", "r", [2, 2, 50], None)]), 37);
+        assert_eq!(waited_s(&[]), 0);
     }
 
     #[test]
@@ -3916,7 +3963,7 @@ mod cl1495_fast_package_calls_tests {
     }
 
     #[test]
-    fn cl1495_fifty_sequential_child_calls_sub_5ms_median_latency_and_zero_sync_writes() {
+    fn cl1495_fifty_sequential_child_calls_wait_for_no_clock_and_write_nothing_synchronously() {
         let fx = FastCallFixture::new();
         let sync_before = fx.service.engine.sync_sqlite_writes();
 
@@ -3948,7 +3995,7 @@ mod cl1495_fast_package_calls_tests {
                         }
                     }
                 }
-                epoch = engine_bg.wait_activity(epoch, Some(Duration::from_millis(5)));
+                epoch = engine_bg.wait_activity(epoch, None);
             }
         });
 
@@ -3964,11 +4011,12 @@ mod cl1495_fast_package_calls_tests {
                 progress_label: format!("echo-{i}"),
                 saved: vec![],
             };
-            let t0 = Instant::now();
+            let (t0, before) = (Instant::now(), fx.service.engine.activity_epoch());
             let rx = fx
                 .calls
                 .call_direct(&fx.parent, i + 1, &call)
                 .expect("call_direct ok");
+            assert!(fx.service.engine.activity_epoch() > before, "call {i} wakes nobody, and nobody looks again by the clock");
             let ans = rx.blocking_recv().expect("oneshot completion");
             let dt = t0.elapsed();
             assert!(ans.ok && ans.state == "succeeded", "call {i} failed: {ans:?}");
@@ -3988,10 +4036,6 @@ mod cl1495_fast_package_calls_tests {
             "cl-1495 50 sequential child calls: median={:.3}ms, p95={:.3}ms",
             median.as_secs_f64() * 1000.0,
             p95.as_secs_f64() * 1000.0,
-        );
-        assert!(
-            median < Duration::from_millis(5),
-            "median child call dispatch latency must be < 5 ms, got {median:?} (p95={p95:?})"
         );
         assert_eq!(
             fx.service.engine.sync_sqlite_writes(),

@@ -227,6 +227,9 @@ pub struct ModelSearch {
     pub total: i64,
     /// How many matched beyond those shown.
     pub older: i64,
+    /// The Hub isn't answering: these are the models that this computer keeps the cards of. There may be newer versions, and others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// One model a search found, with its newest release, lanes, author and kind.
@@ -404,6 +407,9 @@ pub struct ModelDetail {
     pub releases: Vec<ModelRelease>,
     /// Newest first; empty to anyone but the model's members.
     pub checkpoints: Vec<ModelCheckpoint>,
+    /// The Hub isn't answering: this is what this computer keeps of its card, without its releases.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// One release of a model: its version, each lane's checkpoint, and whether it is a mirror.
@@ -774,20 +780,25 @@ pub mod job {
     pub const PACKAGE_PUBLISH: &str = "cozy/package_publish";
 
     /// `input`: [`super::CozyUpdate`]. Calcifer's run, which no client asks: this computer's cozy updated to a newer release for a
-    /// package release that needs one (cl-978); its result is a [`super::CozyUpdated`]. Calcifer restarts on it once nothing else runs.
+    /// package that needs one, and the package installed then (cl-978); its result is a [`super::CozyUpdated`]. Calcifer restarts under it,
+    /// once nothing else goes on.
     pub const COZY_UPDATE: &str = "cozy/update";
 
     /// Every job a client asks, by its target.
     pub const ALL: [&str; 6] = [MODEL_DOWNLOAD, MODEL_UPLOAD, MODEL_QUANTIZE, PACKAGE_INSTALL, PACKAGE_REMOVE, PACKAGE_PUBLISH];
 }
 
-/// `cozy/update`'s input: the release it updates to, and for what (`qwen-image-2 0.12.0`).
+/// `cozy/update`'s input: the releases it updates from and to, and for which package.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CozyUpdate {
+    pub from: String,
     pub to: String,
     #[serde(rename = "for")]
     pub needed_by: String,
+    /// What it installs then. Absent: its client asks that again itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<super::tool::InstallPackageRequest>,
 }
 
 /// `cozy/update`'s result.
@@ -796,6 +807,8 @@ pub struct CozyUpdate {
 pub struct CozyUpdated {
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<super::tool::InstalledPackage>,
 }
 
 /// `cozy/model_download`'s input.

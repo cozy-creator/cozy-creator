@@ -329,6 +329,210 @@ pub fn resize_bilinear_plane_u8(
     ))
 }
 
+/// Precomputed separable Lanczos-3 (`a = 3`) resampling plan for `(src_w, src_h) -> (dst_w, dst_h)`
+/// supporting fast ROI-only resizing that is bit-identical to full-frame [`resize_lanczos3_rgb8`].
+pub struct Lanczos3Plan {
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    wx: AxisWeights,
+    wy: AxisWeights,
+}
+
+impl Lanczos3Plan {
+    /// Precompute horizontal and vertical Lanczos-3 filter weights for `(src_w, src_h) -> (dst_w, dst_h)`.
+    pub fn new(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Result<Self> {
+        let _ = src_w
+            .checked_mul(src_h)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("Lanczos3Plan src overflow".into()))?;
+        let _ = src_h
+            .checked_mul(dst_w)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("Lanczos3Plan horiz overflow".into()))?;
+        let _ = dst_h
+            .checked_mul(dst_w)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("Lanczos3Plan dst overflow".into()))?;
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Err(MediaError::Geometry(format!(
+                "Lanczos3Plan invalid dims: src={src_w}x{src_h}, dst={dst_w}x{dst_h}"
+            )));
+        }
+        Ok(Self {
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            wx: build_lanczos3_axis_weights(src_w, dst_w),
+            wy: build_lanczos3_axis_weights(src_h, dst_h),
+        })
+    }
+
+    /// Resize ONLY the destination rectangle `roi` (inside `0..dst_w, 0..dst_h`) from packed
+    /// `src` (`src_w x src_h x 3`) into `out` (`roi.width * roi.height * 3`), reusing
+    /// `horiz_scratch` across frames (serial — ideal inside a per-frame Rayon loop).
+    ///
+    /// Every output pixel `(roi.x + dx, roi.y + dy)` is bit-for-bit identical to the
+    /// corresponding pixel of full-frame [`resize_lanczos3_rgb8`].
+    pub fn resize_roi_rgb8_into(
+        &self,
+        src: &[u8],
+        roi: CropRegion,
+        rounding: RoundingMode,
+        horiz_scratch: &mut Vec<f64>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.resize_roi_rgb8_impl(src, roi, rounding, horiz_scratch, out, false)
+    }
+
+    /// Rayon-parallel row variant of [`Self::resize_roi_rgb8_into`] (ideal when resizing a single
+    /// frame on the calling thread).
+    pub fn resize_roi_rgb8_par_into(
+        &self,
+        src: &[u8],
+        roi: CropRegion,
+        rounding: RoundingMode,
+        horiz_scratch: &mut Vec<f64>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.resize_roi_rgb8_impl(src, roi, rounding, horiz_scratch, out, true)
+    }
+
+    fn resize_roi_rgb8_impl(
+        &self,
+        src: &[u8],
+        roi: CropRegion,
+        rounding: RoundingMode,
+        horiz_scratch: &mut Vec<f64>,
+        out: &mut Vec<u8>,
+        parallel: bool,
+    ) -> Result<()> {
+        let expected_src = self.src_w * self.src_h * 3;
+        if src.len() != expected_src {
+            return Err(MediaError::Geometry(format!(
+                "Lanczos3Plan::resize_roi_rgb8 src len {} != expected {expected_src} ({}x{}x3)",
+                src.len(),
+                self.src_w,
+                self.src_h
+            )));
+        }
+        if roi.width == 0
+            || roi.height == 0
+            || roi.x.saturating_add(roi.width) > self.dst_w
+            || roi.y.saturating_add(roi.height) > self.dst_h
+        {
+            return Err(MediaError::Geometry(format!(
+                "Lanczos3Plan::resize_roi_rgb8 roi {roi:?} out of bounds for {}x{}",
+                self.dst_w, self.dst_h
+            )));
+        }
+
+        let roi_w = roi.width;
+        let roi_h = roi.height;
+        out.resize(roi_w * roi_h * 3, 0);
+
+        if self.src_w == self.dst_w && self.src_h == self.dst_h {
+            for dy in 0..roi_h {
+                let s_off = ((roi.y + dy) * self.src_w + roi.x) * 3;
+                let d_off = dy * roi_w * 3;
+                out[d_off..d_off + roi_w * 3].copy_from_slice(&src[s_off..s_off + roi_w * 3]);
+            }
+            return Ok(());
+        }
+
+        // Exact tight source-row span needed by `wy` over `roi.y..roi.y + roi_h`.
+        let mut sy_lo = self.src_h;
+        let mut sy_hi = 0usize;
+        for ry in roi.y..roi.y + roi_h {
+            let s = self.wy.starts[ry];
+            let e = s + self.wy.counts[ry];
+            if e > s {
+                sy_lo = sy_lo.min(s);
+                sy_hi = sy_hi.max(e);
+            }
+        }
+        if sy_lo >= sy_hi {
+            out.fill(0);
+            return Ok(());
+        }
+
+        let needed_src_rows = sy_hi - sy_lo;
+        let horiz_len = needed_src_rows * roi_w * 3;
+        horiz_scratch.resize(horiz_len, 0.0);
+
+        let horiz_row = |hr: usize, drow: &mut [f64]| {
+            let sy = sy_lo + hr;
+            let srow = &src[sy * self.src_w * 3..(sy + 1) * self.src_w * 3];
+            for dx in 0..roi_w {
+                let c = roi.x + dx;
+                let start = self.wx.starts[c];
+                let count = self.wx.counts[c];
+                let w_off = self.wx.offsets[c];
+                let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for k in 0..count {
+                    let w = self.wx.weights[w_off + k];
+                    let idx = (start + k) * 3;
+                    a0 += f64::from(srow[idx]) * w;
+                    a1 += f64::from(srow[idx + 1]) * w;
+                    a2 += f64::from(srow[idx + 2]) * w;
+                }
+                let dp = dx * 3;
+                drow[dp] = a0;
+                drow[dp + 1] = a1;
+                drow[dp + 2] = a2;
+            }
+        };
+
+        let use_par = parallel && roi_w.saturating_mul(roi_h) >= 16_384;
+        if use_par {
+            horiz_scratch
+                .par_chunks_mut(roi_w * 3)
+                .enumerate()
+                .for_each(|(hr, drow)| horiz_row(hr, drow));
+        } else {
+            for (hr, drow) in horiz_scratch.chunks_mut(roi_w * 3).enumerate() {
+                horiz_row(hr, drow);
+            }
+        }
+
+        let horiz_ref: &[f64] = horiz_scratch.as_slice();
+        let vert_row = |dy: usize, drow: &mut [u8]| {
+            let r = roi.y + dy;
+            let start = self.wy.starts[r];
+            let count = self.wy.counts[r];
+            let w_off = self.wy.offsets[r];
+            for dx in 0..roi_w {
+                let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for k in 0..count {
+                    let w = self.wy.weights[w_off + k];
+                    let hr = (start + k) - sy_lo;
+                    let idx = (hr * roi_w + dx) * 3;
+                    a0 += horiz_ref[idx] * w;
+                    a1 += horiz_ref[idx + 1] * w;
+                    a2 += horiz_ref[idx + 2] * w;
+                }
+                let dp = dx * 3;
+                drow[dp] = rounding.round_f64_to_u8(a0);
+                drow[dp + 1] = rounding.round_f64_to_u8(a1);
+                drow[dp + 2] = rounding.round_f64_to_u8(a2);
+            }
+        };
+
+        if use_par {
+            out.par_chunks_mut(roi_w * 3)
+                .enumerate()
+                .for_each(|(dy, drow)| vert_row(dy, drow));
+        } else {
+            for (dy, drow) in out.chunks_mut(roi_w * 3).enumerate() {
+                vert_row(dy, drow);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for packed RGB8.
 pub fn resize_lanczos3_rgb8(
     src: &[u8],

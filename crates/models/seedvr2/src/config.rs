@@ -1,16 +1,9 @@
 //! SeedVR2 7B configuration, validation, and `cozytensors/2` config deserialization.
 
 use serde::{Deserialize, Serialize};
-use strassen::{Error, Result};
-use tensorfs::format::{Component, V2_REQUIRED_ERROR};
-
-macro_rules! ensure_cfg {
-    ($cond:expr, $($arg:tt)+) => {
-        if !($cond) {
-            return Err(Error::Config(format!($($arg)+)));
-        }
-    };
-}
+use strassen::Result;
+use strassen_model::{ensure_cfg, parse_v2_component_config};
+use tensorfs::format::Component;
 
 /// Canonical architecture identifier (`model` component config `architecture`).
 pub const ARCHITECTURE_NAME: &str = "SeedVR2-7B";
@@ -141,20 +134,7 @@ impl SeedVr2DitConfig {
     /// Deserialize and validate [`SeedVr2DitConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.seedvr2.dit/1`).
     pub fn from_config(dit: &Component) -> Result<Self> {
-        ensure_cfg!(
-            !dit.config.is_empty(),
-            "SeedVR2 dit component '{}' has empty config; {V2_REQUIRED_ERROR}",
-            dit.name
-        );
-        let cfg: Self = serde_json::from_value(serde_json::Value::Object(dit.config.clone()))
-            .map_err(|e| {
-                Error::Config(format!(
-                    "parse SeedVr2DitConfig from component '{}': {e}",
-                    dit.name
-                ))
-            })?;
-        cfg.validate()?;
-        Ok(cfg)
+        parse_v2_component_config(dit, |cfg: &mut Self| cfg.validate())
     }
 }
 
@@ -235,20 +215,7 @@ impl SeedVr2VaeConfig {
     /// Deserialize and validate [`SeedVr2VaeConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.seedvr2.vae/1`).
     pub fn from_config(vae: &Component) -> Result<Self> {
-        ensure_cfg!(
-            !vae.config.is_empty(),
-            "SeedVR2 vae component '{}' has empty config; {V2_REQUIRED_ERROR}",
-            vae.name
-        );
-        let cfg: Self = serde_json::from_value(serde_json::Value::Object(vae.config.clone()))
-            .map_err(|e| {
-                Error::Config(format!(
-                    "parse SeedVr2VaeConfig from component '{}': {e}",
-                    vae.name
-                ))
-            })?;
-        cfg.validate()?;
-        Ok(cfg)
+        parse_v2_component_config(vae, |cfg: &mut Self| cfg.validate())
     }
 }
 

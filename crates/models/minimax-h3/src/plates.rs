@@ -281,6 +281,8 @@ pub fn remap_h3_module_path(raw_module: &str) -> LoraRowTransform {
         .unwrap_or(stripped.as_str());
 
     match s {
+        "video_patch_proj" => LoraRowTransform::Direct("proj_in".into()),
+        "final_layer.video_out" | "final_layer_video_out" => LoraRowTransform::Direct("proj_out".into()),
         "audio_patch_proj" => LoraRowTransform::Direct("audio_proj_in".into()),
         "final_layer.audio_out" | "final_layer_audio_out" => {
             LoraRowTransform::Direct("audio_proj_out".into())
@@ -1123,6 +1125,10 @@ mod tests {
                 ("lora_unet_blocks_1_mlp_fc2.lora_up.weight", &[2, 1][..], &[7.0f32, 8.0][..]),
                 ("lora_unet_audio_patch_proj.lora_down.weight", &[1, 2][..], &down_fc1[..]),
                 ("lora_unet_audio_patch_proj.lora_up.weight", &[2, 1][..], &[9.0f32, 10.0][..]),
+                ("diffusion_model.video_patch_proj.lora_A.weight", &[1, 2][..], &down_fc1[..]),
+                ("diffusion_model.video_patch_proj.lora_B.weight", &[2, 1][..], &[11.0f32, 12.0][..]),
+                ("lora_unet_final_layer_video_out.lora_down.weight", &[1, 2][..], &down_fc1[..]),
+                ("lora_unet_final_layer_video_out.lora_up.weight", &[2, 1][..], &[13.0f32, 14.0][..]),
             ],
             1 << 20,
         )
@@ -1138,6 +1144,8 @@ mod tests {
         );
         assert_eq!(loaded.adapter.get("transformer_blocks.1.ff.net.2").unwrap().up, vec![7.0, 8.0]);
         assert_eq!(loaded.adapter.get("audio_proj_in").unwrap().up, vec![9.0, 10.0]);
+        assert_eq!(loaded.adapter.get("proj_in").unwrap().up, vec![11.0, 12.0]);
+        assert_eq!(loaded.adapter.get("proj_out").unwrap().up, vec![13.0, 14.0]);
         assert_eq!(
             remap_h3_module_path("token_refiner.blocks.0.attn.out_proj"),
             LoraRowTransform::Direct("token_refiner.refiner_blocks.0.attn.to_out.0".into())

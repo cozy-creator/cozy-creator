@@ -2,9 +2,12 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
-import { isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
+import { useSignal } from "../ui/signal"
+import { isAuxiliaryModelSlot, lookupTool, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { formatInferredParamChips, madeAsWritten } from "./inferredParams"
+import { valuesOf } from "./shown"
 
 const IDLE_ENHANCE_MS = 1800
 
@@ -18,6 +21,7 @@ export interface EnhancedEntry {
   checkpoint?: string | null
   reused?: boolean | null
   timing_ms?: number | null
+  inferred_params?: Record<string, unknown> | null
 }
 
 function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
@@ -125,6 +129,33 @@ function isCustomEnhancerTarget(raw: string): boolean {
 /** What it mentions has a box with nothing in it yet: then a rewrite can't say what it was written from, and no render would send it. */
 const readsUnmade = (asset: NodeRecord["asset"]) => (asset?.reads ?? []).some((read) => read.version == null && !read.key)
 
+/** What rewrites `name`'s prompt, whether that's nothing by its own choice (`skips`), and the rewrite that a render would send now. */
+export function useRewrite(name: string, view: NodeRecord) {
+  const store = useCanvasStore()
+  // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
+  const own = String(store.valueOf(name, "rewriter") ?? "").trim()
+  const ownLower = own.toLowerCase()
+  const skips = /^(off|raw|none)$/.test(ownLower)
+  const setting = useRewriterSetting()
+  const enhancerMode = skips
+    ? "off"
+    : /^(native|official)$/.test(ownLower)
+      ? "official"
+      : /^(qwen-?4|auto|default|(_\/)?prompt-enhancer\/enhance)$/.test(ownLower)
+        ? "qwen4"
+        : isCustomEnhancerTarget(own)
+          ? own
+          : setting
+  const tool = view.asset?.tool ?? null
+  const rawModels = store.valueOf(name, "models") ?? null
+  const models = JSON.stringify(rawModels)
+  const enhancedMap = useMemo(() => readEnhancedMap(store.valueOf(name, "enhanced")), [store, name, view.asset?.fields])
+  const activeModelKey = useMemo(() => activeEnhancedModelKey(tool, rawModels), [tool, models])
+  // Only the active model's rewrite written from what the box says now, by the rewriter it asks for, is sent. One saved without a length and sound stands for any (`basis_holds`).
+  const activeRaw = lookupEnhancedForModelKey(enhancedMap, activeModelKey)
+  return { enhancerMode, skips, tool, rawModels, activeModelKey, activeRaw, entry: selectActiveEnhancedEntry(enhancedMap, activeModelKey, view.asset?.basis, enhancerMode) }
+}
+
 /**
  * Collapsed-by-default disclosure drawer beneath the primary prompt box (`cl-1454` Phase 1B).
  * Triggers debounced (~1.8s idle) and on-blur speculative backend enhancement that writes directly
@@ -144,33 +175,18 @@ export function EnhancedPromptDrawer({
 }) {
   const store = useCanvasStore()
   const { client } = useConnection()
+  const tools = useSignal(store.tools)
   const panelId = useId()
 
-  // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
-  const own = String(store.valueOf(name, "rewriter") ?? "").trim()
-  const ownLower = own.toLowerCase()
-  const skips = /^(off|raw|none)$/.test(ownLower)
-  const setting = useRewriterSetting()
-  const enhancerMode = skips
-    ? "off"
-    : /^(native|official)$/.test(ownLower)
-      ? "official"
-      : /^(qwen-?4|auto|default|(_\/)?prompt-enhancer\/enhance)$/.test(ownLower)
-        ? "qwen4"
-        : isCustomEnhancerTarget(own)
-          ? own
-          : setting
+  const { enhancerMode, skips, entry, activeModelKey, activeRaw, tool, rawModels } = useRewrite(name, view)
   const off = enhancerMode === "off"
-  const tool = view.asset?.tool ?? null
   const serverTool = view.serverAsset?.tool ?? null
-  const rawModels = store.valueOf(name, "models") ?? null
   const models = JSON.stringify(rawModels)
-  const basis = view.asset?.basis
-  const enhancedMap = useMemo(() => readEnhancedMap(store.valueOf(name, "enhanced")), [store, name, view.asset?.fields])
-  const activeModelKey = useMemo(() => activeEnhancedModelKey(tool, rawModels), [tool, models])
-  // Only the active model's rewrite written from what the box says now, by the rewriter it asks for, is sent. One saved without a length and sound stands for any (`basis_holds`).
-  const activeRaw = lookupEnhancedForModelKey(enhancedMap, activeModelKey)
-  const entry = selectActiveEnhancedEntry(enhancedMap, activeModelKey, basis, enhancerMode)
+  const toolObj = lookupTool(tools, tool, view.asset?.kind)
+  const inferredChips = useMemo(
+    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields),
+    [entry?.inferred_params, toolObj?.fields],
+  )
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
   const outdated = !rewrite && Boolean(activeRaw?.prompt)
@@ -281,7 +297,8 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, serverTool, tool, triggerEnhance])
 
-  const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
+  const asWritten = off ? madeAsWritten(toolObj?.fields ?? [], valuesOf(view)) : ""
+  const badge = off ? ["Off", asWritten].filter(Boolean).join(" · ") : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (
     <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name}>
@@ -300,11 +317,20 @@ export function EnhancedPromptDrawer({
       </button>
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
+          {inferredChips.length > 0 && (
+            <div className="inferred-params-chips" role="list" aria-label="Inferred parameters" data-inferred-params="true">
+              {inferredChips.map((chip) => (
+                <span key={chip.key} role="listitem" className="inferred-param-chip" data-inferred-param={chip.key} title={chip.title}>
+                  {chip.label}
+                </span>
+              ))}
+            </div>
+          )}
           {rewrite ? (
             <p className="enhanced-drawer-text">{rewrite}</p>
           ) : (
             <p className="enhanced-drawer-note muted">
-              {off ? "Renders send your prompt as you wrote it." : waits ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is." : busy ? "Enhancing your prompt…" : outdated ? "Something the last rewrite was written from has changed. A render asks for a new one." : "The rewrite of your prompt appears here once it's ready."}
+              {off ? `Renders send your prompt as you wrote it${asWritten && `: ${asWritten}`}.` : waits ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is." : busy ? "Enhancing your prompt…" : outdated ? "Something the last rewrite was written from has changed. A render asks for a new one." : "The rewrite of your prompt appears here once it's ready."}
             </p>
           )}
           <div className="enhanced-drawer-actions">

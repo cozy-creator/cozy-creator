@@ -6,10 +6,12 @@ import { installedPackagesQuery, machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useTo } from "../../app/Shell"
 import { say } from "../../ui/notes"
+import { useSignal } from "../../ui/signal"
 import { Confirm, Failure, Section, useAsk, useDevMode, useSignedIn } from "../common"
 import { shown, stamp } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { LibraryFrame } from "./Library"
+import { ended, follow, updating as cozyUpdating, updatingWords } from "./updating"
 import { useOffsetList } from "./usePagedList"
 
 const BROWSE_PAGE = 50
@@ -64,9 +66,9 @@ function InstalledTab() {
 
       <Section title={dev ? `Installed .wasm packages (${wasmPackages.length})` : `Installed tools (${wasmPackages.length})`}>
         {wasmPackages.length > 0 ? (
-          <ul className="rows choose">
+          <ul className="rows">
             {wasmPackages.map((pkg) => (
-              <li className="heldrow" key={pkg.package}>
+              <li className="toolrow" key={pkg.package}>
                 <div>
                   <span className="nm">{pkg.title}</span>{" "}
                   <small className="muted">
@@ -101,9 +103,9 @@ function InstalledTab() {
 
       <Section title={dev ? `Built-in packages (${builtinPackages.length})` : `Built-in tools (${builtinPackages.length})`}>
         {builtinPackages.length > 0 ? (
-          <ul className="rows choose">
+          <ul className="rows">
             {builtinPackages.map((pkg) => (
-              <li className="heldrow" key={pkg.package}>
+              <li className="toolrow" key={pkg.package}>
                 <div>
                   <span className="nm">{pkg.title}</span>{" "}
                   <small className="muted">
@@ -157,13 +159,14 @@ function BrowseInstallTab() {
     [browsed],
   )
 
+  const waits = useSignal(cozyUpdating)
+  const ends = useSignal(ended)
   const installHub = (pkg: BrowsedPackage) =>
     void ask.run(async () => {
-      await client.installPackage({
-        package: pkg.package,
-        ...(pkg.release ? { version: pkg.release } : {}),
-      })
-      say(`Installed ${shown(pkg.package)}.`)
+      // The newest that this Cozy meets, which may not be the newest there is.
+      const installed = await client.installPackage({ package: pkg.package })
+      if ("run" in installed) return follow({ package: pkg.package, cozy: installed.cozy, run: installed.run.id })
+      say(`Installed ${shown(pkg.package)}${installed.note ? ` ${installed.version}: ${installed.note}` : ""}.`)
       refresh()
     })
 
@@ -179,7 +182,7 @@ function BrowseInstallTab() {
         ...(localInterfacePath.trim() ? { interface_path: localInterfacePath.trim() } : {}),
         ...(localVersion.trim() ? { version: localVersion.trim() } : {}),
       })
-      say(`Installed ${installed.name}.`)
+      if ("name" in installed) say(`Installed ${installed.name}.`)
       setLocalPackage("")
       setLocalWasmPath("")
       setLocalInterfacePath("")
@@ -203,9 +206,12 @@ function BrowseInstallTab() {
 
       <Section title={dev ? "TensorHub .wasm packages" : "Available tools"}>
         {wasmCatalog.length > 0 ? (
-          <ul className={updating ? "rows choose is-updating" : "rows choose"}>
-            {wasmCatalog.map((found) => (
-              <li className="heldrow" key={found.package}>
+          <ul className={updating ? "rows is-updating" : "rows"}>
+            {wasmCatalog.map((found) => {
+              const waiting = waits.find((one) => one.package === found.package)
+              const needs = found.needs_cozy && `Needs ${found.needs_cozy}.${found.updates_cozy ? " Installing it updates Cozy first." : ""}`
+              return (
+              <li className="toolrow" key={found.package}>
                 <div>
                   <span className="nm">{shown(found.package)}</span>{" "}
                   {found.release && <small className="muted">v{found.release}</small>}
@@ -213,6 +219,9 @@ function BrowseInstallTab() {
                   {found.tools.length > 0 && (
                     <small className="muted">Tools: {found.tools.join(", ")}</small>
                   )}
+                  <small className="state" role="status">
+                    {waiting ? updatingWords(waiting) : ends[found.package] || needs}
+                  </small>
                 </div>
                 {found.builtin ? (
                   <span className="pill">Built-in</span>
@@ -222,14 +231,15 @@ function BrowseInstallTab() {
                   <button
                     type="button"
                     className="tb"
-                    disabled={ask.busy}
+                    disabled={ask.busy || Boolean(waiting)}
                     onClick={() => installHub(found)}
                   >
                     Install
                   </button>
                 )}
               </li>
-            ))}
+              )
+            })}
           </ul>
         ) : (
           loaded && !updating && (

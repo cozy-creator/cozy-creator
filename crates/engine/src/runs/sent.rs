@@ -7,7 +7,7 @@ use crate::{
     stored,
 };
 use api::{error::Error, machine as v1};
-use crate::storage::{is_local, local_objects};
+use crate::{hub::Local, storage::{is_local, local_objects}};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -33,6 +33,7 @@ pub(crate) fn choices(sent: Vec<v1::ModelChoice>) -> Result<Vec<stored::ModelCho
                 trained_on: choice.trained_on,
                 archs: choice.archs,
                 components: choice.components,
+                strength: choice.strength,
                 adapters: choice
                     .adapters
                     .into_iter()
@@ -126,10 +127,11 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
     identity.payload = None;
     // The item it is the request of, if any, is no part of what it is (cl-1123): the two have one identity.
     identity.predicted = None;
-    // Its priority says when it runs, not what it computes.
+    // Its priority says when it runs, not what it computes, and what may come for it isn't that either.
     identity.priority = v1::Priority::default();
+    identity.downloads = v1::Allowed::default();
     identity.hub = hub.map(|hub| v1::HubAccess {
-        origin: hub.origin.trim_end_matches('/').into(),
+        origin: if hub.name.is_empty() { &hub.origin } else { &hub.name }.trim_end_matches('/').into(),
         ..Default::default()
     });
     identity.tensorfs = tensorfs.map(|options| v1::TensorFSOptions {
@@ -139,7 +141,7 @@ fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, te
     // Auto transport for the existing Hub is the same run as the older caller's None.
     // A genuinely distinct endpoint remains part of the identity.
     if identity.tensorfs.as_ref().is_some_and(|options| {
-        identity.hub.as_ref().is_some_and(|hub| hub.origin == options.endpoint)
+        hub.is_some_and(|hub| hub.origin.trim_end_matches('/') == options.endpoint)
     }) {
         identity.tensorfs = None;
     }
@@ -227,20 +229,12 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         source,
         entrypoint: spec.entrypoint,
         input,
-        inputs: spec
-            .inputs
-            .into_iter()
-            .map(|file| crate::journal::InputFile {
-                input_id: file.field,
-                digest: file.digest,
-                length: file.length,
-                media_type: file.media_type,
-                order: file.order,
-            })
-            .collect(),
+        inputs: spec.inputs.into_iter().map(Into::into).collect(),
         models,
         attention_kernel: spec.attention_kernel,
         attention_capture: spec.attention_capture,
+        // Whoever else sends a run here can't say it for the person whose disk it is (cl-1762).
+        downloads: if by_owner { spec.downloads } else { Default::default() },
         project_scope: spec.project_scope,
         gpus: spec.gpus,
         lane: spec.lane,
@@ -287,7 +281,17 @@ fn reach(actor: &str, mut spec: crate::runs::Spec, hub: Option<v1::HubAccess>) -
             _ => Error::validation(code, message),
         })?;
         let ca = Some(hub.ca_der).filter(|der| !der.is_empty());
-        let source = crate::hub::Source::new(&hub.origin, ca, capability).map_err(|e| refused("hub_access_invalid", &e.0))?;
+        let mut source = crate::hub::Source::new(&hub.origin, ca, capability).map_err(|e| refused("hub_access_invalid", &e.0))?;
+        // Only its owner says what a Hub is called here. Another's comes with a CA that is its word alone.
+        source.known_as = match spec.by_owner {
+            true => hub.name,
+            false => source.ca_der.as_ref().map(|ca| format!("{} as {}", source.origin, tensorfs::sha256::hex_digest(ca))).unwrap_or_default(),
+        };
+        source.local = match (spec.by_owner, hub.signs) {
+            (false, _) => Local::Asked,
+            (true, false) => Local::Serves,
+            (true, true) => Local::Signs,
+        };
         spec.hub = Some(source);
     }
     Ok(spec)
@@ -562,6 +566,25 @@ mod tests {
         let digest = format!("sha256:{}", "a".repeat(64));
         let run = Accepting { id, digest: &digest, invocation, objects: &[], spec };
         runs.service.engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id
+    }
+
+    /// What a Hub's names are kept under: the owner says it, and a run is the same one at whatever address its Hub is read. Another's word for
+    /// it doesn't count, and a CA that comes with their run is part of it.
+    #[test]
+    fn only_a_machines_owner_says_what_a_hub_is_called() {
+        let hub = |origin: &str, ca: &[u8]| v1::HubAccess { origin: origin.into(), ca_der: ca.to_vec(), name: "https://hub.example".into(), ..Default::default() };
+        let sent = |hub: v1::HubAccess, by_owner| {
+            let spec = v1::RunSpec { source: Some(v1::Source::Installation("held".into())), hub: Some(hub), ..Default::default() };
+            let (spec, hub) = spec_of(spec, by_owner).unwrap();
+            let digest = spec.digest.clone();
+            (reach("actor", spec, hub).unwrap().hub.unwrap().names().to_owned(), digest)
+        };
+        let ways = [hub("https://hub.example", b""), hub("https://inside.example", b""), hub("https://inside.example", b"a CA")];
+        let own = ways.clone().map(|hub| sent(hub, true));
+        assert!(own.iter().all(|(names, digest)| names == "https://hub.example" && *digest == own[0].1));
+        let others = ways.map(|hub| sent(hub, false).0);
+        assert_eq!((others[0].as_str(), others[1].as_str()), ("https://hub.example", "https://inside.example"));
+        assert!(others[2].starts_with("https://inside.example as ") && sent(hub("https://hub.example", b"a CA"), false).0 != "https://hub.example");
     }
 
     /// An engine ends with unfinished runs of two projects. Another program writes to the records of one as the next engine is asked for

@@ -12,6 +12,7 @@ import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
+import { collectHiddenInferableOverrides } from "./inferredParams"
 import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, mediaRefKey, projectMediaCandidates } from "./mediaPicker"
 import { sortChoiceOptions } from "./fieldOptions"
 import { Answer, Thumb, useWords } from "./Media"
@@ -119,7 +120,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const text = (
     <>
       <MentionText
-        key={store.activeDraftIdOf(name) ?? "live"}
+        key={store.activeDraftOf(name)?.createdAt ?? "live"}
         asset={name}
         place={place}
         field={field}
@@ -627,21 +628,10 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
   const sections = useContext(Sections)
   const accordion = Boolean(sections) || (view.asset?.kind === "video" && view.ui.hereWords && timedList(field))
   const timing = field.members?.find((member) => member.total)
-  const cut = accordion && view.ui.continuing ? view.ui.continuing.out_frame / (view.ui.continuingFps ?? 24) : 0
-  let elapsed = 0
-  const kept = rows.map((value) => {
-    const duration = timing ? Number(value[timing.field] ?? timing.default) : NaN
-    elapsed += Number.isFinite(duration) && duration > 0 ? duration : NaN
-    return cut > 0 && elapsed <= cut + 1e-6
-  })
-  const keptCount = kept.filter(Boolean).length
-  const [own, setOwn] = useState<number | null>(() => keptCount < rows.length ? keptCount : null)
+  const [own, setOwn] = useState<number | null>(() => (rows.length > 0 ? 0 : null))
   // In the frame, one section is open at a time, its first prompt's or a row's.
   const [expanded, setExpanded] = sections ? [sections.row, sections.setRow] as const : [own, setOwn] as const
   const panelId = useId()
-  // A new continuation opens its first unfinished Beat; editing rows keeps the chosen accordion open.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only a changed continuation resets which Beat is open
-  useEffect(() => { if (!sections || view.ui.continuing) setExpanded(keptCount < rows.length ? keptCount : null) }, [view.ui.continuing])
   const called = field.label.replace(/s$/, "")
   const least = field.min_items ?? 0
   const list = useRef<HTMLDivElement>(null)
@@ -661,15 +651,15 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
   }
   const rowBound = (i: number): Bound => ({
     value: rows[i],
-    draft: (next) => { if (!kept[i]) bound.draft(rows.map((other, at) => (at === i ? next : other))) },
-    write: (next) => { if (!kept[i]) bound.write(rows.map((other, at) => (at === i ? next : other))) },
-    unset: () => { if (!kept[i]) bound.write(rows.filter((_, at) => at !== i)) },
-    save: () => { if (!kept[i]) bound.save() },
+    draft: (next) => bound.draft(rows.map((other, at) => (at === i ? next : other))),
+    write: (next) => bound.write(rows.map((other, at) => (at === i ? next : other))),
+    unset: () => bound.write(rows.filter((_, at) => at !== i)),
+    save: () => bound.save(),
   })
   const slotAt = (y: number) => {
     const held = [...(list.current?.querySelectorAll<HTMLElement>(":scope > .beat") ?? [])]
     const at = held.findIndex((el) => y < el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2)
-    return Math.max(keptCount, at < 0 ? held.length - 1 : at)
+    return Math.max(0, at < 0 ? held.length - 1 : at)
   }
   const grip = (i: number) => ({
     onPointerDown(event: PointerEvent<HTMLElement>) {
@@ -720,20 +710,19 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
         drop()
       }}>
       {rows.map((value, i) => {
-        const statusWord = kept[i] ? "Kept" : null
-        const handle = !kept[i] && rows.length - keptCount > 1 && <span className="grip canvas-control" role="button" aria-label={`Move ${called.toLowerCase()} ${i + 1}`} title="Drag to reorder" {...grip(i)}>⋮⋮</span>
-        const remove = !kept[i] && rows.length > least && <button type="button" className="iconb canvas-control" aria-label={`Remove ${called.toLowerCase()} ${i + 1}`} title={`Remove ${called.toLowerCase()} ${i + 1}`} onClick={() => {
+        const handle = rows.length > 1 && <span className="grip canvas-control" role="button" aria-label={`Move ${called.toLowerCase()} ${i + 1}`} title="Drag to reorder" {...grip(i)}>⋮⋮</span>
+        const remove = rows.length > least && <button type="button" className="iconb canvas-control" aria-label={`Remove ${called.toLowerCase()} ${i + 1}`} title={`Remove ${called.toLowerCase()} ${i + 1}`} onClick={() => {
           bound.write(rows.filter((_, at) => at !== i))
           if (accordion) setExpanded((open) => open === null ? null : open === i ? Math.max(0, Math.min(i, rows.length - 2)) : open > i ? open - 1 : open)
         }}><Icon name="trash" /></button>
         const open = expanded === i
-        const body = <div className="beat-body" inert={kept[i]}><Members name={name} group={field} bound={rowBound(i)} view={view} place={`${place}.${i}`} label={`${called} ${i + 1}`} focus={Boolean(focus && open)} /></div>
+        const body = <div className="beat-body"><Members name={name} group={field} bound={rowBound(i)} view={view} place={`${place}.${i}`} label={`${called} ${i + 1}`} focus={Boolean(focus && open)} /></div>
         const duration = timing ? value[timing.field] ?? timing.default : undefined
         const rawPreview = previewMember && typeof value[previewMember.field] === "string" ? (value[previewMember.field] as string) : ""
         const preview = rawPreview.replace(/\s+/g, " ").trim()
-        return <div className={`beat ${accordion ? "beat-accordion" : ""} ${kept[i] ? "beat-kept" : rows.length > least ? "can-go" : ""} ${moving?.from === i ? "moving" : ""} ${moving && moving.to === i && moving.from !== i ? "landing" : ""}`} data-beat-index={i} data-beat-kept={kept[i] || undefined} key={keys[i]}>
+        return <div className={`beat ${accordion ? "beat-accordion" : ""} ${rows.length > least ? "can-go" : ""} ${moving?.from === i ? "moving" : ""} ${moving && moving.to === i && moving.from !== i ? "landing" : ""}`} data-beat-index={i} key={keys[i]}>
           {accordion ? <>
-            <div className="beat-heading">{handle}<button type="button" className="beat-toggle" aria-label={`${called} ${i + 1}${statusWord ? `, ${statusWord.toLowerCase()}` : ""}`} aria-expanded={open} aria-controls={`${panelId}-${i}`} onClick={() => setExpanded(open ? null : i)}><span className="beat-title"><b>{called} {i + 1}</b>{!open && preview && <span className="beat-preview" title={preview}>· “{preview}”</span>}</span>{statusWord && <span className="beat-status">{statusWord}</span>}{duration != null && <span>{String(duration)} {timing?.unit ?? ""}</span>}<Icon name="forward" /></button>{remove}</div>
+            <div className="beat-heading">{handle}<button type="button" className="beat-toggle" aria-label={`${called} ${i + 1}`} aria-expanded={open} aria-controls={`${panelId}-${i}`} onClick={() => setExpanded(open ? null : i)}><span className="beat-title"><b>{called} {i + 1}</b>{!open && preview && <span className="beat-preview" title={preview}>· “{preview}”</span>}</span>{duration != null && <span>{String(duration)} {timing?.unit ?? ""}</span>}<Icon name="forward" /></button>{remove}</div>
             <div className="beat-panel" id={`${panelId}-${i}`} data-open={open || undefined} aria-hidden={!open} inert={!open}>{body}</div>
           </> : <>{handle}{body}{remove}</>}
         </div>
@@ -922,6 +911,18 @@ function HeldLine({ field, value }: { field: string; value: unknown }) {
   )
 }
 
+/** Clears hidden-inferable manual override fields back to `null` (Auto) via a normal undoable edit step. */
+export function resetHiddenOverrides(
+  store: Pick<CanvasStore, "setFields">,
+  name: string,
+  overrides: readonly { readonly key: string }[],
+) {
+  return store.setFields(
+    name,
+    Object.fromEntries(overrides.map((item) => [item.key, null])),
+  )
+}
+
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
 export function AssetEdit({ name, view, editing, asked, children }: { name: string; view: NodeRecord; editing: boolean; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
@@ -934,7 +935,11 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
   const values = valuesOf(view)
   // The box's own shape is its shape: its corner sets it; megapixels lives in the Focus model bar when composing.
   const { beyond, folded, parameters, shown, hasContent } = partitionAssetEditFields(view, fields, inFrame, values, editing)
-  if (!hasContent && !children) return null
+  const hiddenOverrides = editing ? collectHiddenInferableOverrides(fields, values) : []
+  if (!hasContent && hiddenOverrides.length === 0 && !children) return null
+  const onResetHiddenOverrides = () => {
+    void resetHiddenOverrides(store, name, hiddenOverrides)
+  }
   const row = (field: ToolField) => {
     const control = <ControlRow key={field.field} name={name} field={field} view={view} focus={store.focusing === name && field === first} named={folded.includes(field)} />
     return field.type === "group" && field.list ? <section key={field.field} className="focus-parameter-group"><h3>{field.label}</h3>{control}</section> : control
@@ -944,6 +949,20 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
     <div className="edit-face focused">
       {editing && shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}
       {parameters.length > 0 && <div className="edit-parameters">{parameters.map(cell)}</div>}
+      {hiddenOverrides.length > 0 && (
+        <div className="manual-overrides-pill canvas-control" role="status" data-manual-overrides="true">
+          <span className="manual-overrides-label">
+            Manual overrides: {hiddenOverrides.map((item) => item.label).join(", ")}
+          </span>
+          <button
+            type="button"
+            className="manual-overrides-reset canvas-control"
+            onClick={onResetHiddenOverrides}
+          >
+            Reset to Auto
+          </button>
+        </div>
+      )}
       {beyond.map(([field, value]) => <HeldLine key={field} field={field} value={value} />)}
       {children}
     </div>

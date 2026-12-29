@@ -939,7 +939,6 @@ const KANDINSKY6_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
     component_name: KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT,
     fallback_slots: &["latent_upsampler"],
     unbound_leaves: &["latent_upscaler", "latent_upsampler"],
-    include_in_warm_key: true,
 }];
 
 enum Kandinsky6SessionInner {

@@ -27,6 +27,10 @@ pub const VARIANT_NAME_RESOURCE_KEY: &str = "variant_name";
 /// (`BTreeMap<String, (String, String)>`: `slot_name -> (code, reason)`).
 pub const INVOKE_UNBOUND_RESOURCE_KEY: &str = "invoke_unbound";
 
+/// Host-attached resource key storing how strongly the request wants the LoRAs in its raw checkpoint slots
+/// (`BTreeMap<String, f64>`: `slot_name -> strength`). One it says nothing of isn't there.
+pub const INVOKE_STRENGTHS_RESOURCE_KEY: &str = "invoke_strengths";
+
 /// Host-attached resource key storing the active quantization policy (`strassen::adapter::QuantPolicy`).
 pub const QUANT_POLICY_RESOURCE_KEY: &str = "quant_policy";
 
@@ -36,8 +40,16 @@ pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
 /// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
 pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
 
+/// Host-attached resource key of the LoRAs merged into this run's weights, the caller's among them (`LoraSet`).
+pub const LORAS_RESOURCE_KEY: &str = "loras";
+
 /// Host-attached resource key storing the optional request-scoped scratch working directory (`PathBuf`).
-pub const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
+pub(crate) const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
+
+/// Host-attached resource key storing `Vec<usize>` of DiT block indices whose Q/K RMSNorm gains
+/// carry outlier channels and must run lossless exact attention even when default `Int8Mma` is
+/// active (`qwen-image-2`, `ideogram-4-6`, etc.).
+pub const OUTLIER_QK_LAYERS_RESOURCE_KEY: &str = "strassen_model.outlier_qk_layers";
 
 /// One active bound adapter/overlay checkpoint passed from the host into a package run.
 #[derive(Clone)]
@@ -51,27 +63,6 @@ impl std::fmt::Debug for AdapterCheckpointSlot {
         f.debug_struct("AdapterCheckpointSlot")
             .field("slot_name", &self.slot_name)
             .field("sha256", &self.checkpoint.id().sha256)
-            .finish()
-    }
-}
-
-/// One resolved runtime LoRA slot loaded by the host with its source checkpoint and [`LoraSet`],
-/// for slot-aware adapter hot-swaps.
-#[derive(Clone)]
-pub struct LoadedAdapterSlot {
-    pub slot_name: String,
-    pub checkpoint: Arc<Checkpoint>,
-    pub strength: f32,
-    pub loras: Arc<strassen::adapter::LoraSet>,
-}
-
-impl std::fmt::Debug for LoadedAdapterSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoadedAdapterSlot")
-            .field("slot_name", &self.slot_name)
-            .field("sha256", &self.checkpoint.id().sha256)
-            .field("strength", &self.strength)
-            .field("adapter_count", &self.loras.len())
             .finish()
     }
 }
@@ -314,46 +305,30 @@ impl WeightSlots {
     }
 }
 
-use strassen::internal::tokenizer::Tokenizer;
-
-/// Prefer a compatible shared resource, then a tokenizer embedded beside the
-/// component weights, then the other components in checkpoint order.
-pub fn load_checkpoint_tokenizer(
-    checkpoint: &Checkpoint,
-    weights: &WeightSlots,
-    preferred_component: &str,
-    required_token: Option<&str>,
-) -> Result<Arc<Tokenizer>> {
-    let compatible = |tok: &Tokenizer| required_token.is_none_or(|s| tok.token_to_id(s).is_some());
-    if let Some(tokenizer) = weights.resource::<Tokenizer>("tokenizer")
-        && compatible(&tokenizer)
-    {
-        return Ok(tokenizer);
+/// Validate a `cozytensors/2` [`tensorfs::format::Header`]'s `arch` tag for `component_name`
+/// (refusing legacy `cozytensors/1` headers loudly with `V2_REQUIRED_ERROR`) and parse its
+/// component config via `parse`.
+pub fn component_config_of_arch<T>(
+    header: &tensorfs::format::Header,
+    component_name: &str,
+    expected_arch: &str,
+    parse: impl FnOnce(&tensorfs::format::Component) -> strassen::Result<T>,
+) -> strassen::Result<T> {
+    if !header.is_v2() {
+        return Err(strassen::Error::Weights(
+            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        ));
     }
-    let preferred = checkpoint.header().component(preferred_component);
-    for comp in preferred.into_iter().chain(
-        checkpoint
-            .components()
-            .iter()
-            .filter(|c| c.name != preferred_component),
-    ) {
-        for asset in comp.assets.keys() {
-            if (asset == "tokenizer.json" || asset.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset)
-            {
-                match Tokenizer::from_json_bytes(&bytes) {
-                    Ok(tokenizer) if compatible(&tokenizer) => return Ok(Arc::new(tokenizer)),
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(component = %comp.name, %asset, "tokenizer refused: {e}")
-                    }
-                }
-            }
-        }
+    let arch = header.component_arch(component_name);
+    if arch != Some(expected_arch) {
+        return Err(strassen::Error::Config(format!(
+            "component {component_name:?}: expected arch {expected_arch:?}, found {arch:?}"
+        )));
     }
-    Err(ModelError::Weights(format!(
-        "no compatible tokenizer.json for {preferred_component} (required token {required_token:?})"
-    )))
+    let comp = header.component(component_name).ok_or_else(|| {
+        strassen::Error::Weights(format!("missing component {component_name:?}"))
+    })?;
+    parse(comp)
 }
 
 /// Prefetch only the TensorFS selections listed in `needs` (skipping excluded chunks)
@@ -505,6 +480,33 @@ pub fn serialize_component_tensors_to_safetensors(
     Ok(out)
 }
 
+/// Deserialize and validate a typed `cozytensors/2` component config from `component.config`,
+/// refusing empty (legacy v1) configs loudly with [`tensorfs::format::V2_REQUIRED_ERROR`].
+pub fn parse_v2_component_config<C>(
+    component: &tensorfs::format::Component,
+    validate: impl FnOnce(&mut C) -> strassen::Result<()>,
+) -> strassen::Result<C>
+where
+    C: serde::de::DeserializeOwned,
+{
+    if component.config.is_empty() {
+        return Err(strassen::Error::Config(format!(
+            "component '{}' has empty config; {}",
+            component.name,
+            tensorfs::format::V2_REQUIRED_ERROR
+        )));
+    }
+    let mut cfg: C = component.config_as().map_err(|e| {
+        strassen::Error::Config(format!(
+            "parse {} from cozytensors/2 component '{}': {e}",
+            std::any::type_name::<C>(),
+            component.name
+        ))
+    })?;
+    validate(&mut cfg)?;
+    Ok(cfg)
+}
+
 /// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in bounded parallel
 /// `read_targets_host` batches and insert them into `store` under `slot` converted to each
 /// tensor's requested target dtype (`F32`, `F16`, or `BF16`).
@@ -592,7 +594,7 @@ pub fn align_checkpoint_tensors_on_store(
 
 /// Permute a 5D channels-last Conv3d weight `[C_out, kT, kH, kW, C_in]` (as stored by TensorFS
 /// `int8.convrot` conv checkpoints) into channels-first `[C_out, C_in, kT, kH, kW]` for `ops.conv3d`.
-pub fn permute_5d_conv3d_cl_to_cf(
+pub(crate) fn permute_5d_conv3d_cl_to_cf(
     bytes: Vec<u8>,
     src_shape: [usize; 5],
     elem_bytes: usize,
@@ -627,7 +629,7 @@ pub fn permute_5d_conv3d_cl_to_cf(
 /// Returns `true` when an encoded 5D Conv3d tensor shape `[C_out, kT, kH, kW, C_in]` is stored
 /// channels-last and needs permutation to channels-first `[C_out, C_in, kT, kH, kW]`.
 #[inline]
-pub fn should_permute_5d_conv3d_cl_to_cf(shape: &[u64], expected_in_ch: usize) -> bool {
+pub(crate) fn should_permute_5d_conv3d_cl_to_cf(shape: &[u64], expected_in_ch: usize) -> bool {
     shape.len() == 5
         && (shape[4] as usize) == expected_in_ch
         && matches!((shape[1], shape[2], shape[3]), (1, 1, 1) | (3, 3, 3))
@@ -753,9 +755,9 @@ pub fn mount_encoded_conv3d_on_store(
 }
 
 /// Default maximum number of host-backed encoded latents retained by [`HostLatentMemo`].
-pub const HOST_LATENT_MEMO_MAX_ENTRIES: usize = 128;
+pub(crate) const HOST_LATENT_MEMO_MAX_ENTRIES: usize = 128;
 /// Default maximum host-RAM footprint (512 MiB; 0 bytes GPU VRAM) for [`HostLatentMemo`].
-pub const HOST_LATENT_MEMO_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const HOST_LATENT_MEMO_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug)]
 struct HostLatentMemoEntry<S> {
@@ -960,8 +962,9 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
     }
 }
 
-/// Inspect `{prefix}.{i}.attn.{norm}.weight` via [`strassen::author::CheckpointWeightStore::read_f32`]
-/// and [`strassen::adapter::has_outlier_key_gain`] across `0..num_layers`, returning sorted layer
+/// Inspect `{prefix}.{i}.{attn_subpath}.{norm}.weight` via
+/// [`strassen::author::CheckpointWeightStore::read_f32`] and
+/// [`strassen::adapter::has_outlier_key_gain`] across `0..num_layers`, returning sorted layer
 /// indices whose Q/K RMSNorm gain carries an outlier channel.
 ///
 /// When `always_include_zero` is `true` and `num_layers > 0`, layer `0` is always included
@@ -970,6 +973,7 @@ pub fn detect_outlier_qk_norm_layers(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
     prefix: &str,
+    attn_subpath: &str,
     num_layers: usize,
     norm_names: &[&str],
     always_include_zero: bool,
@@ -983,7 +987,7 @@ pub fn detect_outlier_qk_norm_layers(
     };
     for i in start..num_layers {
         let is_outlier = norm_names.iter().any(|norm| {
-            let key = format!("{prefix}.{i}.attn.{norm}.weight");
+            let key = format!("{prefix}.{i}.{attn_subpath}.{norm}.weight");
             store
                 .read_f32(slot, &key)
                 .ok()
@@ -1283,16 +1287,22 @@ mod tests {
             }
             store.insert_bf16("model", format!("blocks.{layer}.attn.norm_q.weight"), [32], &nq).unwrap();
             store.insert_bf16("model", format!("blocks.{layer}.attn.norm_k.weight"), [32], &nk).unwrap();
+            store.insert_bf16("model", format!("layers.{layer}.attention.norm_q.weight"), [32], &nq).unwrap();
+            store.insert_bf16("model", format!("layers.{layer}.attention.norm_k.weight"), [32], &nk).unwrap();
         }
         assert_eq!(
-            detect_outlier_qk_norm_layers(&store, "model", "blocks", 4, &["norm_q", "norm_k"], true),
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", "attn", 4, &["norm_q", "norm_k"], true),
             vec![0, 1, 3]
         );
         assert_eq!(
-            detect_outlier_qk_norm_layers(&store, "model", "blocks", 4, &["norm_k"], false),
+            detect_outlier_qk_norm_layers(&store, "model", "layers", "attention", 4, &["norm_q", "norm_k"], true),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", "attn", 4, &["norm_k"], false),
             vec![3]
         );
-        assert!(detect_outlier_qk_norm_layers(&store, "model", "blocks", 0, &["norm_k"], true).is_empty());
+        assert!(detect_outlier_qk_norm_layers(&store, "model", "blocks", "attn", 0, &["norm_k"], true).is_empty());
     }
 
     #[test]
