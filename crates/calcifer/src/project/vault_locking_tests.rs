@@ -405,6 +405,23 @@ async fn unlock_preempts_lock_lapsed_without_waiting_for_lock_force() {
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
 }
 
+/// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_goes_on_once_nobody_has_a_file_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "let-go", "secret-passphrase-let-go");
+    clocks_off(&vault.root);
+    vault.mount.busy_unmount.store(true, Ordering::Release);
+    let busy = vault.mount.busy_unmount.clone();
+    let letting_go = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); busy.store(false, Ordering::Release); });
+    let locked = operated(&api, &vault, "lock", None);
+    letting_go.join().unwrap();
+    assert_eq!(locked.unwrap().vault.state, "locked");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
