@@ -14,7 +14,7 @@ import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
 import { activeTakeOf, makingShape, shownOf, takeScope, toolName, viewedFailedVersion, watched } from "../shown"
 import type { NodeRecord } from "../state"
-import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
+import { projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
 import { rowsIn, took } from "../text"
 

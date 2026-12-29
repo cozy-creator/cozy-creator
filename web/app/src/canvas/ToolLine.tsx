@@ -39,7 +39,7 @@ function ToolName({ name }: { name: string }) {
     ? AUTO_TOOL_TOOLTIP
     : tool?.source
       ? `${asset.tool}, from source: ${tool.source}`
-      : asset.tool
+      : (asset.tool ?? undefined)
 
   const selectTool = (nextToolId: string) => {
     setOpen(false)
