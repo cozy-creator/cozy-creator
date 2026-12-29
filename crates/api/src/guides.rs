@@ -393,6 +393,9 @@ pub fn find(lineage: &str) -> Option<&'static LineageGuide> {
     all().iter().find(|guide| guide.lineage == canonical)
 }
 
+/// The rewriter answers with an object of sections, and this computer writes H3's text from it. A person writes the text.
+const BY_HAND: &str = "**Written by hand,** the prompt is plain text and no JSON: each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. `references` and `params` are the node's own fields.\n\n";
+
 /// What to write a prompt by for `asked`: a lineage, a built-in model or one of its tools. Its rules are the ones the rewriter on
 /// this computer follows (`resolve_prompt_guide`). A checkpoint's dialect (`sdxl:pony-v6`) keeps its own.
 pub fn for_writing(asked: &str) -> Option<LineageGuide> {
@@ -404,6 +407,9 @@ pub fn for_writing(asked: &str) -> Option<LineageGuide> {
         && let Some(rules) = resolve_prompt_guide(builtin.package, Some(&builtin.interface()))
     {
         guide.prompting.rules = rules;
+        if guide.prompting.dialect == "six_section" {
+            guide.prompting.rules.insert_str(0, BY_HAND);
+        }
     }
     Some(guide)
 }

@@ -2064,7 +2064,11 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{name} example #{found} invalid InvocationPlan JSON: {e}\n{block}"));
                 let chosen_refs = plan.references.clone().unwrap_or_default();
                 let has_refs = !chosen_refs.is_empty();
-                let validated = validate_prompt_body(plan.prompt, form, has_refs, "example draft")
+                let written = match (&plan.prompt, form) {
+                    (PromptBody::JsonObject(parts), PromptForm::H3Sections) => PromptBody::Text(h3_sections::written_out(parts).expect("H3's own sections")),
+                    _ => plan.prompt.clone(),
+                };
+                let validated = validate_prompt_body(written, form, has_refs, "example draft")
                     .unwrap_or_else(|e| panic!("{name} example #{found} failed validate_prompt_body: {e}\n{block}"));
                 let mock_assets: Vec<AvailableAsset> = chosen_refs
                     .iter()
