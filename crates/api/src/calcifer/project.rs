@@ -1390,6 +1390,24 @@ pub struct Asset {
     /// Its drafts on this computer; none if it had none since the project was opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafts: Option<Drafts>,
+    /// Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhancing: Option<EnhancingNow>,
+}
+
+/// Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnhancingNow {
+    /// `"queued"` while waiting behind an active job on a busy GPU, or `"enhancing"` while actively running.
+    pub phase: String,
+    /// Human-readable rewriter label (e.g. `"Qwen-4"`, `"Official"`).
+    pub rewriter_label: String,
+    /// Active model key this enhancement targets (prevents leaking status across model switches).
+    pub model_key: String,
+    /// Machine hosting the queued/running enhancement, if placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.

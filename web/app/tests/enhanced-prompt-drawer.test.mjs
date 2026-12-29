@@ -63,9 +63,11 @@ registerHooks({
 const {
   activeEnhancedModelKey,
   buildEnhanceRequestBody,
+  describeEnhancedDrawerState,
   mergePinnedReferences,
   removePinnedReference,
   selectActiveEnhancedEntry,
+  selectActiveEnhancing,
   skippedRefsPillText,
 } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
 const { matchOmittedReferenceLabel, readDraftOmittedReferences } = await import("../src/canvas/referenceColumn.ts")
@@ -233,6 +235,75 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       ),
       undefined,
     )
+  })
+
+  it("shows calm Queued for Qwen-4… -> Enhancing… -> Ready transitions with cross-model isolation (cl-1855)", () => {
+    const queuedLive = {
+      phase: "queued",
+      rewriter_label: "Qwen-4",
+      model_key: "_/minimax-h3-image/generate",
+      machine: "pod-a",
+    }
+
+    // Cross-model isolation: queued status for minimax-h3-image must never leak onto qwen-image-2.
+    assert.equal(selectActiveEnhancing(queuedLive, "qwen-image-2/image", "qwen4"), null)
+    assert.equal(selectActiveEnhancing(queuedLive, "minimax-h3-image/generate", "off"), null)
+    assert.deepEqual(
+      selectActiveEnhancing(queuedLive, "minimax-h3-image/generate", "qwen4"),
+      queuedLive,
+    )
+
+    // Queued behind an active render: calm badge, Refresh enabled (for promotion), Cancel available.
+    const queued = describeEnhancedDrawerState({
+      off: false,
+      waits: false,
+      outdated: false,
+      hasPrompt: true,
+      serverToolMatches: true,
+      localBusy: true,
+      rewrite: "",
+      entryLabel: null,
+      liveEnhancing: queuedLive,
+    })
+    assert.equal(queued.phase, "queued")
+    assert.equal(queued.badge, "Queued for Qwen-4…")
+    assert.match(queued.bodyNote, /Queued for Qwen-4…/)
+    assert.equal(queued.canRefresh, true)
+    assert.equal(queued.canCancel, true)
+
+    // GPU opens -> Enhancing…
+    const enhancing = describeEnhancedDrawerState({
+      off: false,
+      waits: false,
+      outdated: false,
+      hasPrompt: true,
+      serverToolMatches: true,
+      localBusy: true,
+      rewrite: "",
+      entryLabel: null,
+      liveEnhancing: { ...queuedLive, phase: "enhancing" },
+    })
+    assert.equal(enhancing.phase, "enhancing")
+    assert.equal(enhancing.badge, "Enhancing…")
+    assert.equal(enhancing.canRefresh, false)
+    assert.equal(enhancing.canCancel, true)
+
+    // Enhanced prompt lands seamlessly -> Ready.
+    const ready = describeEnhancedDrawerState({
+      off: false,
+      waits: false,
+      outdated: false,
+      hasPrompt: true,
+      serverToolMatches: true,
+      localBusy: false,
+      rewrite: "Cinematic 35mm neon rain street.",
+      entryLabel: "Qwen-4",
+      liveEnhancing: null,
+    })
+    assert.equal(ready.phase, "ready")
+    assert.equal(ready.badge, "Qwen-4")
+    assert.equal(ready.canRefresh, true)
+    assert.equal(ready.canCancel, false)
   })
 
   it("formats skipped-ref pills, deduplicates pinned_references, and labels omitted Focus reference chips (cl-1851)", () => {

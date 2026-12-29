@@ -2930,21 +2930,22 @@ fn settle_unanswered(api: &Arc<Api>, root: &FsPath, transition: Option<&ProjectT
     if !api.calcifer.unsettled_on(&id, "local").map_err(refused("run_cancel", "the project's work could not be read"))? || answers() {
         return Ok(false);
     }
-    api.calcifer.cancel_unanswered_for_lock(&id, "local").map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
+    api.calcifer.cancel_unanswered_for_lock(&id, "local", |_| true).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
     Ok(true)
 }
 
 /// A lock's runs that haven't settled yet settle here as canceled: the view waits for no machine. Another machine hears of it as its
 /// scope is locked there, or closes the project by itself (`Machines::lock_project_scopes`); `local` is owed it, as one that doesn't
-/// answer.
-fn settle_here(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
+/// answer. `ahead`: only its rewrites made ahead that stand in line.
+fn settle_here(api: &Arc<Api>, root: &FsPath, ahead: bool) -> Result<(), Error> {
+    let which = |row: &crate::store::RunRow| !ahead || api.calcifer.rewrite_in_line(row);
     let Some(id) = project_id(root).filter(|_| encrypted(root)) else { return Ok(()) };
-    let mut going = api.calcifer.unsettled_by_machine(&id).map_err(refused("run_cancel", "the project's work could not be read"))?;
+    let mut going = api.calcifer.unsettled_by_machine(&id, which).map_err(refused("run_cancel", "the project's work could not be read"))?;
     // Only Linux says whose file is open in the view, so elsewhere it isn't taken from under a run here.
     if !cfg!(target_os = "linux") { going.remove("local"); }
     for (machine, runs) in going {
-        if let Some(session) = held(root) { entered(&session).let_go.insert(api.calcifer.machine_name_now(&machine), runs); }
-        api.calcifer.cancel_unanswered_for_lock(&id, &machine).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
+        if let Some(session) = held(root) { entered(&session).let_go.entry(api.calcifer.machine_name_now(&machine)).or_default().extend(runs); }
+        api.calcifer.cancel_unanswered_for_lock(&id, &machine, which).map_err(refused("run_cancel", "the project's work could not be cancelled"))?;
     }
     Ok(())
 }
@@ -2965,7 +2966,7 @@ fn tried_again<T>(work: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
 fn end_unrecorded(api: &Arc<Api>, root: &FsPath) -> (Vec<u64>, Option<String>) {
     let Some(id) = project_id(root).or_else(|| plain_project_id(root)) else { return (vec![], None) };
     // One that doesn't answer now hears of it as its scope is locked there.
-    if let (Ok(going), Some(session)) = (api.calcifer.unsettled_by_machine(&id), held(root)) {
+    if let (Ok(going), Some(session)) = (api.calcifer.unsettled_by_machine(&id, |_| true), held(root)) {
         let going = going.into_iter().map(|(machine, runs)| (api.calcifer.machine_name_now(&machine), runs));
         entered(&session).let_go.extend(going);
     }
@@ -3643,10 +3644,15 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         // A run its machine hasn't begun doesn't keep it open past its deadline (cl-1082): it ends before anything else, before a queued
         // run can begin. An explicit lock (closing) has ended the project's runs its own way.
         let clocked = unanswered || held(root).is_some_and(|session| { let session = entered(&session); !session.closing && expired(&session) });
-        if let Some(id) = project_id(root).filter(|_| clocked)
-            && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused("run_cancel", "the project's runs not begun could not be ended"))
-        {
-            lock_failed(root, &failure);
+        let id = project_id(root).filter(|_| clocked);
+        // So do its rewrites made ahead that stand in line, as an explicit lock ends a render: their machine is asked first, and hears of
+        // those it didn't answer for as its scope is locked there (cl-1855).
+        if let Some(id) = id {
+            let ended = api.calcifer.end_unstarted(&id).map_err(refused("run_cancel", "the project's runs not begun could not be ended"));
+            api.enhancer.cancel_project(&id);
+            let none_waits = || api.calcifer.unsettled_by_machine(&id, |row| api.calcifer.rewrite_in_line(row)).is_ok_and(|waits| waits.is_empty());
+            let settled = ended.and_then(|_| if stirred_until(Instant::now() + LOCK_SETTLE, none_waits) { Ok(()) } else { settle_here(api, root, true) });
+            if let Err(failure) = settled { lock_failed(root, &failure); }
         }
         // Its runs on a local that doesn't answer settle here, before its gate, as an explicit lock's do (cl-1064): a client following one
         // holds the gate until it settles, and it settles only when the lock gives up on local.
@@ -3853,7 +3859,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         if !ended.is_empty() {
             progress.phase("ending its runs");
             if !stirred_until(Instant::now() + LOCK_SETTLE, || runs_settled(api, root))
-                && let Err(why) = tried_again(|| settle_here(api, root))
+                && let Err(why) = tried_again(|| settle_here(api, root, false))
             {
                 return locks_all_the_same(why);
             }
@@ -4353,10 +4359,13 @@ fn at_work(api: &Arc<Api>, root: &FsPath) -> Option<Work> {
     };
     // A run its machine began holds both clocks (owner 11-11: "runs count as activity"), and so does a driver whose run did: one
     // settling or handing on its outputs (cl-1060).
-    if !here.is_empty() || sent.len() > unstarted.len() { return running("runs not settled", true); }
-    let driven = api.calcifer.driven_into(&project.id);
+    // A rewrite made ahead that only stands in line holds neither: nobody asked for it, and the films before it may take hours (cl-1855).
+    let counts = |id: &crate::RunId| !store.run(id.as_str()).ok().flatten().is_some_and(|row| api.calcifer.rewrite_in_line(&row));
+    let sent: Vec<_> = sent.into_iter().filter(counts).collect();
+    if !here.is_empty() || sent.iter().any(|id| !unstarted.contains(id)) { return running("runs not settled", true); }
+    let driven: Vec<_> = api.calcifer.driven_into(&project.id).into_iter().filter(counts).collect();
     if driven.iter().any(|id| !unstarted.contains(id)) { return running("a run not yet settled", false); }
-    if !unstarted.is_empty() || !driven.is_empty() || following || submitting { waiting } else { None }
+    if !sent.is_empty() || !driven.is_empty() || following || submitting { waiting } else { None }
 }
 
 /// A sweeper's reason, said at most every 10 seconds per project: a test's diagnostics name what kept a vault open.

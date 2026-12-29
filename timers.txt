@@ -67,9 +67,10 @@ crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | pos
 crates/calcifer/src/project/vault.rs | end_moved | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before ending a moved project's view
 crates/calcifer/src/project/vault.rs | end_unrecorded | tokio::timeout | FORCE_ASK | e | bounded ask to stop a project's runs as it locks without its disk; one that doesn't answer hears of it as its scope locks
 crates/calcifer/src/project/vault.rs | force_close | tokio::timeout | FORCE_ASK | e | bounded ask to close handles during forced vault lock
-crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
-crates/calcifer/src/project/vault.rs | lock_lapsed#2 | instant_deadline | LOCK_LAPSED_SLICE | n | poll slice while checking lapsed vault lock
-crates/calcifer/src/project/vault.rs | lock_lapsed#3 | instant_deadline | 50ms | n | short yield slice during lapsed vault lock drain
+crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_SETTLE | e | how long a lock gives its runs to settle on their machines before they settle here
+crates/calcifer/src/project/vault.rs | lock_lapsed#2 | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
+crates/calcifer/src/project/vault.rs | lock_lapsed#3 | instant_deadline | LOCK_LAPSED_SLICE | n | poll slice while checking lapsed vault lock
+crates/calcifer/src/project/vault.rs | lock_lapsed#4 | instant_deadline | dyn | n | short yield slice during lapsed vault lock drain
 crates/calcifer/src/project/vault.rs | look | elapsed_cmp | ASKED_AGAIN | n | debounce window between vault unlock prompts
 crates/calcifer/src/project/vault.rs | look | systemtime_deadline | AGAIN | b | next scheduled check for user-configured vault lock timer
 crates/calcifer/src/project/vault.rs | look#2 | systemtime_deadline | ASKED_AGAIN | b | next scheduled check after user vault lock prompt

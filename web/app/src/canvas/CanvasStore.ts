@@ -581,6 +581,8 @@ export class CanvasStore {
   private sayings = new Set<Saying>()
   /** What says it once that's there, by box and what it waits for: whether it was saved. */
   private owed = new Map<string, Promise<boolean>>()
+  /** In-flight field PATCH promises per box so `ready(name)` waits for writes already flushed out of `drafts` (e.g. `onBlur` -> `onSave()` -> `enhanceAsset`). */
+  private pendingWrites = new Map<NodeId, Set<Promise<boolean>>>()
   /** The edits of which nothing went yet, all of it left out. */
   private silent = new Set<string>()
   /** The boxes whose first name is still being typed, each with who waits for it. */
@@ -984,6 +986,7 @@ export class CanvasStore {
     this.unsaid.clear()
     this.sayings.clear()
     this.owed.clear()
+    this.pendingWrites.clear()
     this.silent.clear()
     this.naming.clear()
     this.files.clear()
@@ -3598,7 +3601,10 @@ export class CanvasStore {
 
   /** Whether box `name`'s words are with Calcifer, and every name that waited for a box or take. */
   ready(name: string): Promise<boolean> {
-    return Promise.all([this.save(name), ...this.owed.values()]).then((all) => all.every(Boolean))
+    const rec = this.get(name)
+    const flush = this.save(name)
+    const inflight = rec ? [...(this.pendingWrites.get(rec.id) ?? [])] : []
+    return Promise.all([flush, ...inflight, ...this.owed.values()]).then((all) => all.every(Boolean))
   }
 
   /** What a person pressed Render for. */
@@ -5438,7 +5444,7 @@ export class CanvasStore {
       this.going.delete(id)
       this.newest.set(id, Object.fromEntries(Object.entries(this.newest.get(id) ?? {}).filter(([, by]) => by !== read)))
     }
-    return new Promise((settledPromise) => {
+    const promise = new Promise<boolean>((settledPromise) => {
       this.act<AssetPatched | null>(id, {
         ...turn,
         send: async (served, write) => {
@@ -5519,6 +5525,17 @@ export class CanvasStore {
         },
       })
     })
+    let set = this.pendingWrites.get(id)
+    if (!set) {
+      set = new Set()
+      this.pendingWrites.set(id, set)
+    }
+    set.add(promise)
+    void promise.finally(() => {
+      set?.delete(promise)
+      if (set?.size === 0) this.pendingWrites.delete(id)
+    })
+    return promise
   }
 
   setField(name: string, field: string, value: unknown, edit?: string) {

@@ -644,7 +644,36 @@ pub(super) async fn enhance_asset(
     } else {
         parse(&raw_body)?
     };
+    if !asked.speculative {
+        let project = api.projects.get(&api, &id)?;
+        let _asked = api.projects.track_submit(&api, &project.root);
+        return Box::pin(enhance(api, id, name, asked)).await.map(Json);
+    }
+    ahead(api, id, name, asked).await.unwrap_or_else(|error| Err(Refusal(super::unfinished(&error, "enhance")))).map(Json)
+}
 
+/// A rewrite made ahead is Calcifer's own: whoever asked for it only listens, and it keeps its place in line once they have gone on to
+/// another box or closed the page. New words, another tool, a Cancel, the box's end or the project's lock end it.
+fn ahead(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetRequest) -> tokio::task::JoinHandle<Result<Value, Refusal>> {
+    tokio::spawn(crate::private_io::context(crate::private_io::current(), Box::pin(enhance(api, id, name, asked))))
+}
+
+/// Box `name` was changed, but not its words: a rewrite it has waiting is asked for as the box is now. The same one keeps its place.
+pub(super) fn follow(api: &Arc<Api>, project: &super::Project, name: &str, box_id: &str) {
+    let Some(was) = api.enhancer.ahead(&project.id, box_id) else { return };
+    let asking = ahead(api.clone(), project.id.clone(), name.to_owned(), EnhanceAssetRequest { speculative: true, ..Default::default() });
+    let (api, project, box_id) = (api.clone(), project.id.clone(), box_id.to_owned());
+    tokio::spawn(async move {
+        let answer = asking.await;
+        // It needs none any more, or can't have one: the old one's words are no longer the box's.
+        let goes_on = matches!(&answer, Ok(Ok(said)) if matches!(said["status"].as_str(), Some("enhanced" | "superseded" | "canceled")));
+        if !goes_on && api.enhancer.ahead(&project, &box_id) == Some(was) {
+            api.enhancer.cancel_box(&project, &box_id);
+        }
+    });
+}
+
+async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetRequest) -> Result<Value, Refusal> {
     let project = api.projects.get(&api, &id)?;
     let prepared = {
         let _access = vault::admit_root(project.folder_root())
@@ -665,6 +694,11 @@ pub(super) async fn enhance_asset(
         })?;
         let asset = &doc.assets[i];
         let canonical_name = asset.name.clone();
+        let box_id = if asset.id.is_empty() {
+            format!("name:{}", graph::name_key(&asset.name))
+        } else {
+            asset.id.clone()
+        };
 
         let mode = asked
             .mode
@@ -673,25 +707,25 @@ pub(super) async fn enhance_asset(
             .or_else(|| asset.rewriter.as_deref().and_then(EnhancerMode::parse_lenient))
             .unwrap_or_else(|| api.machines.prompt_enhancer());
         if mode == EnhancerMode::Off {
-            return Ok(Json(json!({ "status": "off" })));
+            return Ok(json!({ "status": "off" }));
         }
 
         let Some(tool_id) = asset.tool.as_deref().filter(|t| !t.trim().is_empty()) else {
-            return Ok(Json(json!({ "status": "skipped", "note": "No tool selected on this box." })));
+            return Ok(json!({ "status": "skipped", "note": "No tool selected on this box." }));
         };
         if ::api::calcifer::tool::is_auto(tool_id)
             || tool_id == ::api::calcifer::tool::EDIT
             || asset.kind == format::TEXT
         {
-            return Ok(Json(json!({ "status": "off" })));
+            return Ok(json!({ "status": "off" }));
         }
         let Some((package, title, entrypoint, iface)) =
             resolve_tool_interface(&api, tool_id)
         else {
-            return Ok(Json(json!({
+            return Ok(json!({
                 "status": "skipped",
                 "note": format!("Tool schema for {tool_id} is not available locally.")
-            })));
+            }));
         };
         let callable = iface
             .callables
@@ -746,7 +780,7 @@ pub(super) async fn enhance_asset(
             if !existing.pinned_references.is_empty() {
                 reply["pinned_references"] = json!(existing.pinned_references);
             }
-            return Ok(Json(reply));
+            return Ok(reply);
         }
 
         let reserved = callable
@@ -775,12 +809,13 @@ pub(super) async fn enhance_asset(
         let Some((bundle, canonical)) =
             compile_project_bundle(&call, &effective_pinned).map_err(Refusal)?
         else {
-            return Ok(Json(json!({ "status": "skipped", "note": "Write a prompt first." })));
+            return Ok(json!({ "status": "skipped", "note": "Write a prompt first." }));
         };
 
         let made = asset.made.clone();
         (
             canonical_name,
+            box_id,
             mode,
             package,
             entrypoint,
@@ -798,6 +833,7 @@ pub(super) async fn enhance_asset(
     };
     let (
         canonical_name,
+        box_id,
         mode,
         package,
         entrypoint,
@@ -820,12 +856,6 @@ pub(super) async fn enhance_asset(
 
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
-    // The page lets go of the rewrite before this one as it asks for this one: once that has given up its turn, its run is being stopped.
-    let turn = asked.speculative.then(|| project.ahead.lock().expect("ahead lock").entry(canonical_name.clone()).or_default().clone());
-    let turn = match turn {
-        Some(turn) => Some(Arc::new(turn.lock_owned().await)),
-        None => None,
-    };
 
     let prompt = PromptFor {
         package: &package,
@@ -841,29 +871,164 @@ pub(super) async fn enhance_asset(
         explicit_fields: Some(&explicit_fields),
         mode,
     };
-    let place = Place {
-        project: Some(project.id.clone()),
-        on: asked.on,
-        hub,
-        priority: if asked.speculative { ::api::machine::Priority::Batch } else { ::api::machine::Priority::Interactive },
-        cancel,
-        turn: turn.clone(),
-        ..Default::default()
+    let Some(rewriting) = prompt.rewriting() else {
+        return Ok(json!({ "status": "off" }));
     };
-    let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, asked.force || pins_changed, false)).await.map_err(Refusal)?;
+    let rewriting = if asked.force { rewriting.anew() } else { rewriting };
+    let cache_key = rewriting.cache_key().to_owned();
+
+    let (outcome, _speculative_guard) = if asked.speculative {
+        let mut speculative_on: Vec<::api::calcifer::On> = asked
+            .on
+            .iter()
+            .filter(|on| !matches!(on, ::api::calcifer::On::New(_)))
+            .cloned()
+            .collect();
+        if speculative_on.contains(&::api::calcifer::On::Any) {
+            speculative_on.clear();
+        }
+        let candidates = crate::placement::candidates(
+            &api,
+            &crate::placement::Work::named(Some(&project.id), &speculative_on),
+        )
+        .map_err(Refusal)?;
+        let ready_machines: Vec<&str> = candidates
+            .machines
+            .iter()
+            .filter_map(|on| match on {
+                ::api::calcifer::On::Machine(name) if api.machines.ready(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if ready_machines.is_empty() {
+            return Ok(json!({
+                "status": "skipped",
+                "model_key": model_key,
+                "note": "No ready GPU machine is available; prompt enhancement will run when you press Render.",
+            }));
+        }
+        let initial_phase = if ready_machines.iter().any(|name| api.machines.idle(name)) {
+            crate::enhance::SpeculativePhase::Enhancing
+        } else {
+            crate::enhance::SpeculativePhase::Queued
+        };
+        let project_dir = project.folder.dir.clone();
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            crate::events::project_settled(&project_dir);
+        });
+        let mut claim = api.enhancer.begin_speculative(
+            &project.id,
+            &box_id,
+            cache_key,
+            initial_phase,
+            rewriting.label.clone(),
+            model_key.clone(),
+            Some(on_change),
+        );
+        // Wait until either an already-running waiter for this exact slot enters `in_flight`
+        // (so we coalesce without blocking on its held turn) OR we acquire the box turn after
+        // any superseded run finishes canceling — closing the coalesced turn-skip race (`cl-1855`).
+        let turn = tokio::select! {
+            biased;
+            _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
+                return Ok(json!({ "status": "superseded", "model_key": model_key }));
+            }
+            Ok(_) = claim.entered_rx.wait_for(|entered| *entered) => None,
+            guard = claim.turn.clone().lock_owned() => Some(Arc::new(guard)),
+        };
+        if *claim.cancel_rx.borrow() {
+            return Ok(json!({ "status": "superseded", "model_key": model_key }));
+        }
+        let phase_enhancer = api.enhancer.clone();
+        let phase_project = project.id.clone();
+        let phase_box = box_id.clone();
+        let phase_gen = claim.generation;
+        let phase_cb: crate::enhance::PhaseCallback = Arc::new(move |next_phase, machine| {
+            phase_enhancer.update_speculative_phase(
+                &phase_project,
+                &phase_box,
+                phase_gen,
+                next_phase,
+                machine,
+            );
+        });
+        let place = Place {
+            project: Some(project.id.clone()),
+            on: asked.on,
+            hub,
+            priority: ::api::machine::Priority::Batch,
+            queue_when_busy: true,
+            cancel,
+            turn,
+            phase: Some(phase_cb),
+            box_label: Some(crate::enhance::BoxLabel {
+                box_id: box_id.clone(),
+                box_name: canonical_name.clone(),
+                generation: Some(claim.generation),
+            }),
+            ..Default::default()
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
+                return Ok(json!({ "status": "superseded", "model_key": model_key }));
+            }
+            outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, pins_changed, false)) => {
+                outcome.map_err(Refusal)?
+            }
+        };
+        (outcome, Some(claim.guard))
+    } else {
+        api.enhancer.cancel_box_if_different(&project.id, &box_id, &cache_key);
+        let phase_enhancer = api.enhancer.clone();
+        let phase_project = project.id.clone();
+        let phase_box = box_id.clone();
+        let phase_key = cache_key.clone();
+        let phase_cb: crate::enhance::PhaseCallback = Arc::new(move |next_phase, machine| {
+            phase_enhancer.update_speculative_phase_for_key(
+                &phase_project,
+                &phase_box,
+                &phase_key,
+                next_phase,
+                machine,
+            );
+        });
+        let place = Place {
+            project: Some(project.id.clone()),
+            on: asked.on,
+            hub,
+            priority: ::api::machine::Priority::Interactive,
+            cancel,
+            phase: Some(phase_cb),
+            box_label: Some(crate::enhance::BoxLabel {
+                box_id: box_id.clone(),
+                box_name: canonical_name.clone(),
+                generation: None,
+            }),
+            ..Default::default()
+        };
+        let outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, asked.force || pins_changed, false))
+            .await
+            .map_err(Refusal)?;
+        (outcome, None)
+    };
 
     match outcome {
-        EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
+        EnhanceOutcome::Off => Ok(json!({ "status": "off" })),
+        EnhanceOutcome::Canceled { .. } => Ok(json!({
+            "status": "canceled",
+            "model_key": model_key,
+        })),
+        EnhanceOutcome::Skipped { note, .. } => Ok(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,
-        }))),
-        EnhanceOutcome::Unwritten(error) => Ok(Json(json!({
+        })),
+        EnhanceOutcome::Unwritten(error) => Ok(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": format!("{} {}", error.message, error.remedy.as_deref().unwrap_or_default()),
-        }))),
+        })),
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {
                 let entry = res.to_crdt_entry(current_basis.clone());
@@ -896,9 +1061,30 @@ pub(super) async fn enhance_asset(
             if !res.pinned_references.is_empty() {
                 reply["pinned_references"] = json!(res.pinned_references);
             }
-            Ok(Json(reply))
+            Ok(reply)
         }
     }
+}
+
+/// `DELETE /v1/projects/{id}/assets/{name}/enhance`: cancels any active queued or running
+/// speculative prompt enhancement for this box (`cl-1855`).
+pub(super) async fn cancel_enhance_asset(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<StatusCode, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    let _access = vault::admit_root(project.folder_root())
+        .await
+        .map_err(Refusal)?;
+    project.require_view().map_err(Refusal)?;
+    let box_id = project
+        .folder
+        .reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
+        .map_err(Refusal)?;
+    if let Some(box_id) = box_id {
+        api.enhancer.cancel_box(&project.id, &box_id);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Builds digest-only [`VlmImage`] references for `image_targets`.

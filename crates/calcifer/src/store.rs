@@ -902,6 +902,12 @@ pub(crate) trait RunJournal {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+    /// At which priority each unsettled run of `machine` was asked for, an update's aside.
+    fn asked_there(&self, machine: &str) -> Result<Vec<v1::Priority>> {
+        let rows = self.unsettled()?.into_iter().map(|id| self.run(id.as_str())).collect::<Result<Vec<_>>>()?;
+        Ok(rows.into_iter().flatten().filter(|row| row.machine.as_deref() == Some(machine) && row.kind != Kind::Update).map(|row| row.spec.priority).collect())
+    }
+
     /// How many runs `machine` has been sent and hasn't settled, an update's aside: its work going.
     fn working(&self, machine: &str) -> Result<u32> {
         self.journal_read(|conn| {

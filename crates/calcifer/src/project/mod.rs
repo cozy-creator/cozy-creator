@@ -359,8 +359,8 @@ pub(crate) struct Project {
     rewriting: Mutex<HashSet<String>>,
     /// What jobs download before they begin, by key: `Source from desk`.
     fetching: Mutex<BTreeMap<String, String>>,
-    /// Whose turn it is to rewrite a box's prompt ahead, by the box's name: one at a time (cl-1766).
-    ahead: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Shared prompt-enhancement service (owns per-`(project_id, box_id)` speculative slots, `cl-1855`).
+    enhancer: crate::enhance::EnhancerService,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -453,7 +453,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/copies", post(assets::copy))
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
-        .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
+        .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset).delete(vlm_routes::cancel_enhance_asset))
         .route("/v1/projects/{id}/assets/{name}/director", get(director_chat::read).post(director_chat::send).delete(director_chat::clear))
         .route("/v1/projects/{id}/assets/{name}/director/stop", post(director_chat::stop))
         .route("/v1/projects/{id}/assets/{name}/director/loop/start", post(director_chat::loop_start))
@@ -790,7 +790,7 @@ impl Projects {
                     canceled_ids: Mutex::default(),
                     rewriting: Mutex::default(),
                     fetching: Mutex::default(),
-                    ahead: Mutex::default(),
+                    enhancer: api.enhancer.clone(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -3530,6 +3530,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         rendering: None,
         unseen: vec![],
         drafts: None,
+        enhancing: None,
     }
 }
 
@@ -7687,9 +7688,16 @@ impl Walk {
         let lock = Arc::new(self.folder().lock()?);
         let mut asks: HashMap<String, Arc<Ask>> = HashMap::new();
         let (mut acts, mut waits) = (vec![], vec![]);
+        // The machines where only rewrites made ahead are before a render, which would follow each other there: each takes the next one now.
+        let planned: HashSet<String> = self.project.walker.lock().expect("walker lock").placed.values().map(|placed| placed.soonest.machine.to_string()).collect();
+        let mut ahead: HashSet<String> = planned.into_iter().filter(|machine| self.host.api().machines.only_ahead(machine)).collect();
         {
             let mut walker = self.project.walker.lock().expect("walker lock");
-            let Walker { graph, readings, names, placed, .. } = &mut *walker;
+            let Walker { graph, readings, names, placed, quoting, waiting, unable, asked, .. } = &mut *walker;
+            // One given its turn before, on its way there, is that one.
+            for job in graph.jobs.iter().filter(|job| job.state == walker::State::Going) {
+                if let Some(placed) = placed.get(&job.key) { ahead.remove(&placed.soonest.machine.to_string()); }
+            }
             let names = self.names_now(names);
             for id in graph.take_ready(&ready) {
                 let (key, ask_id, node, kind, asset) = {
@@ -7721,8 +7729,12 @@ impl Walk {
                 let gone = |name: &str| names.as_ref().is_some_and(|names| !names.contains(&name_key(name)));
                 // With several machines it stays here while its planned machine has no GPU for it, or is still on its way (a rental
                 // booting, whose boot counts as its preparation: no wait past it), so nothing commits early to the wrong queue or to a
-                // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends.
-                if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| placed.soonest.ready_at_ms.is_some() || placed.soonest.waits_ms(now_ms()) != Some(0)) {
+                // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends. Behind
+                // rewrites made ahead alone, one goes at a time (`ahead`, cl-1855).
+                let stuck = quoting.contains(&key) || waiting.contains(&key) || unable.contains_key(&key) || asked.contains_key(&key);
+                let mut held_for = |soonest: &Offer| soonest.ready_at_ms.is_some()
+                    || (soonest.waits_ms(now_ms()) != Some(0) && (stuck || !soonest.fits || !ahead.remove(&soonest.machine.to_string())));
+                if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| held_for(&placed.soonest)) {
                     acts.push(Act::Held { id });
                     continue;
                 }
@@ -8685,6 +8697,11 @@ impl Walk {
                                 downloads: self.may_download(&key, true),
                                 cancel,
                                 in_line: Some(in_line),
+                                box_label: Some(crate::enhance::BoxLabel {
+                                    box_id: asset.id.clone(),
+                                    box_name: name.clone(),
+                                    generation: None,
+                                }),
                                 ..Default::default()
                             };
                             let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt(), place, false, false));
@@ -8742,6 +8759,9 @@ impl Walk {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Unwritten(error)) => return Err(error),
+                                Ok(crate::enhance::EnhanceOutcome::Canceled { note }) => {
+                                    enhance_note = Some(note);
+                                }
                                 Ok(crate::enhance::EnhanceOutcome::Off) => {}
                                 // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
                                 Err(_) => std::future::pending().await,

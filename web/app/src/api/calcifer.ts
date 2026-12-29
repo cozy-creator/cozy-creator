@@ -395,7 +395,11 @@ unseen?: Array<number>,
 /**
  * Its drafts on this computer; none if it had none since the project was opened.
  */
-drafts?: Drafts | null, };
+drafts?: Drafts | null,
+/**
+ * Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
+ */
+enhancing?: EnhancingNow | null, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -1058,6 +1062,27 @@ export type Ended = { machine: Machine, changed: boolean,
  * Outputs of its runs that had not landed when `force` ended it, given up: `run 12 big`.
  */
 abandoned?: Array<string>, };
+
+/**
+ * Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).
+ */
+export type EnhancingNow = {
+/**
+ * `"queued"` while waiting behind an active job on a busy GPU, or `"enhancing"` while actively running.
+ */
+phase: string,
+/**
+ * Human-readable rewriter label (e.g. `"Qwen-4"`, `"Official"`).
+ */
+rewriter_label: string,
+/**
+ * Active model key this enhancement targets (prevents leaking status across model switches).
+ */
+model_key: string,
+/**
+ * Machine hosting the queued/running enhancement, if placed.
+ */
+machine?: string | null, };
 
 /**
  * A package environment the machine holds for this controller.
