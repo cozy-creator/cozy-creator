@@ -310,6 +310,8 @@ pub(crate) async fn bind(
     let mut files = binder.attach().await?;
     binder.fidelities()?;
     let tree_files = binder.trees(&mut files)?;
+    let named = api::choices::named(callable, binder.choices.slots_chosen(), &binder.document);
+    binder.document.extend(named);
     let explicit_fields = api::param_inference::collect_explicit_fields(&binder.document);
     binder.seed();
     let mut unused = vec![];
