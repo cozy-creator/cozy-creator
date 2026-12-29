@@ -15,7 +15,11 @@ use axum::{
     extract::{Path, State},
 };
 
-use super::{Doc, Project, blocking, draft_takes, history, purge, vault, walker};
+use super::{
+    Doc, Project, blocking, draft_takes,
+    folder::{Folder, Lock},
+    history, purge, vault, walker,
+};
 use crate::{
     api::{Api, Refusal},
     store::{Made, RunJournal as _},
@@ -47,30 +51,50 @@ fn made(api: &Api, project: &Project) -> Result<BTreeMap<String, Made>, Refusal>
     Ok(made.into_iter().filter(|made| walker::is_owed_key(&made.key)).map(|made| (made.digest.clone(), made)).collect())
 }
 
+/// What a project still needs of its files.
+pub(super) struct Needed {
+    kept: BTreeSet<String>,
+    /// What a draft names, or an edit that Undo or Redo can bring back.
+    named: history::Named,
+    /// The renders whose files are on their way.
+    runs: BTreeSet<u64>,
+}
+
+impl Needed {
+    /// Or why it can't be told.
+    pub(super) fn of(folder: &Folder, lock: &Lock) -> Result<Result<Self, Error>, Error> {
+        let doc = Doc::load(folder)?;
+        let used = purge::Used::of(folder, lock);
+        if used.any || !folder.walk_now()?.unread.is_empty() {
+            let said = "Cozy can't tell yet which files are left over, as something in this project is still being made. Try again once it's done.";
+            return Ok(Err(Error::new(Kind::Conflict, "project_busy", said).next("cozy status")));
+        }
+        let mut kept = purge::kept(&doc, lock, &[], &BTreeSet::new());
+        kept.extend(lock.recorded());
+        kept.extend(used.files);
+        // As `reclaim`: they may be all that's left of its takes.
+        if let Some(why) = folder.history_lost(lock, &kept) {
+            return Ok(Err(Error::new(Kind::Conflict, "project_history_lost", why).next("cozy status")));
+        }
+        let Some(mut named) = history::named(folder)? else {
+            let said = "A newer Cozy has edited this project, and this one can't tell which files that still needs. Update Cozy, then look again.";
+            return Ok(Err(Error::new(Kind::Conflict, "project_newer", said).next("cozy update")));
+        };
+        draft_takes::stored(folder, &[])?.into_iter().for_each(|draft| named.add("", &draft.into()));
+        Ok(Ok(Self { kept, named, runs: used.runs }))
+    }
+
+    pub(super) fn has(&self, sha256: &str) -> bool { self.kept.contains(sha256) || self.named.has(sha256) }
+}
+
 /// Those of `made` that are here as Cozy left them, and that nothing uses, nor names in a draft or an edit that Undo or Redo can bring back. Or why it can't be told.
 fn found(project: &Project, made: &BTreeMap<String, Made>) -> Result<Result<Vec<Leftover>, Error>, Error> {
     let folder = &project.folder;
-    let (doc, lock) = (Doc::load(folder)?, folder.lock()?);
-    let used = purge::Used::of(folder, &lock);
-    if used.any || !folder.walk_now()?.unread.is_empty() {
-        let said = "Cozy can't tell yet which files are left over, as something in this project is still being made. Try again once it's done.";
-        return Ok(Err(Error::new(Kind::Conflict, "project_busy", said).next("cozy status")));
-    }
-    let mut kept = purge::kept(&doc, &lock, &[], &BTreeSet::new());
-    kept.extend(lock.recorded());
-    kept.extend(used.files);
-    // As `reclaim`: they may be all that's left of its takes.
-    if let Some(why) = folder.history_lost(&lock, &kept) {
-        return Ok(Err(Error::new(Kind::Conflict, "project_history_lost", why).next("cozy status")));
-    }
-    let Some(mut named) = history::named(folder)? else {
-        let said = "A newer Cozy has edited this project, and this one can't tell which files that still needs. Update Cozy, then look again.";
-        return Ok(Err(Error::new(Kind::Conflict, "project_newer", said).next("cozy update")));
-    };
-    draft_takes::stored(folder, &[])?.into_iter().for_each(|draft| named.add("", &draft.into()));
-    let going = |run: u64| used.runs.contains(&run) || lock.pending.values().any(|pending| pending.run == run);
+    let lock = folder.lock()?;
+    let needed = match Needed::of(folder, &lock)? { Ok(needed) => needed, Err(why) => return Ok(Err(why)) };
+    let going = |run: u64| needed.runs.contains(&run) || lock.pending.values().any(|pending| pending.run == run);
     let mut left: Vec<Leftover> = made.values()
-        .filter(|made| !kept.contains(&made.digest) && !named.has(&made.digest) && !going(made.run))
+        .filter(|made| !needed.has(&made.digest) && !going(made.run))
         .filter_map(|made| {
             let file = lock.files.get(&made.digest)?;
             let at = folder.path(&file.path)?;

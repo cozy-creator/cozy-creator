@@ -24,7 +24,7 @@ fn a_locked_project_s_result_says_nothing_of_its_files() {
         finished: Mutex::new(None), readable: Mutex::new(Some(token.clone())), available: AtomicBool::new(true), locked: AtomicBool::new(false) });
     let mut event = VaultEvent::Completed { changed: VaultChanged {
         vault: api::calcifer::project::VaultStatus { encrypted: true, state: "unlocked".into(), path: "/project".into(),
-            view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900, next: vec![], holding: String::new(), held_by: String::new(), kept: vec![] },
+            view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900, next: vec![], holding: String::new(), held_by: String::new(), kept: vec![], joined: vec![] },
         recovery_secret: Some("synthetic recovery".into()), ended: vec![], skipped_files: vec!["private-file.mp4".into()], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![],
     }};
     let only_its_secret = |event: &VaultEvent| {
@@ -101,7 +101,7 @@ fn revoke_does_not_poison_queued_unlock_error() {
             vault: api::calcifer::project::VaultStatus {
                 encrypted: true, state: "unlocked".into(), path: root.clone(),
                 view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900,
-                next: vec![], holding: String::new(), held_by: String::new(), kept: vec![],
+                next: vec![], holding: String::new(), held_by: String::new(), kept: vec![], joined: vec![],
             },
             recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![],
             deferred: vec![], owed: None, unfinished: None, stale_copies: vec![],

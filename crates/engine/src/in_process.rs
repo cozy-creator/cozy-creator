@@ -1381,6 +1381,21 @@ impl InProcessMachine {
         .await
     }
 
+    /// `Objects::clear_project`, of the selected project.
+    pub async fn clear_private(&self, since_ms: i64, gone: Vec<String>) -> Result<bool, InProcessError> {
+        let live = self.live()?;
+        let descriptor = self.ensure_private(&live).await?.ok_or_else(|| Error::forbidden("private_storage_scope", "no private workspace was selected"))?;
+        crate::private_io::request_optional(Some(descriptor.clone()), async move {
+            blocking(&live.runs, move |runs| {
+                runs.purge_private_wasm_memo(&descriptor.project_id);
+                runs.objects.clear_project(since_ms, &gone).map_err(|error| Error::from(crate::objects::Refused::from(error)))
+            })
+            .await
+            .map_err(InProcessError::from)
+        })
+        .await
+    }
+
     /// Submits a batch of runs (plus inline carried objects), optionally opening the event stream
     /// for `batch.follow` in the same call.
     pub async fn submit_batch(
@@ -3730,6 +3745,45 @@ mod tests {
             stop(host);
             let (holds, _) = crate::execution::tests::scan_dir_for_canaries(dir.path(), &[project.project_id.as_bytes()]);
             assert!(holds.is_empty(), "{hears}: {holds:?}");
+        }
+    }
+
+    /// A project deleted a file for good: this machine has it no more, nor names it. The project's next run goes as the first did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_objects_go_once_it_deleted_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 23)).await.unwrap();
+        let (project, token, _) = project(dir.path());
+        let machine = host.machine().with_private(project.clone(), token);
+        let area = project.view_root.join(".vault-machine");
+        let picture = project.view_root.join("sent.png");
+        std::fs::write(&picture, b"a grey heron").unwrap();
+        let sha = tensorfs::sha256::hex_digest(b"a grey heron");
+        let held = || crate::execution::tests::scan_dir_for_canaries(&area, &[b"a grey heron", sha.as_bytes()]);
+        for id in ["first", "second"] {
+            machine.put_objects(vec![(format!("sha256:{sha}"), 12, picture.clone())]).await.unwrap();
+            send_own(&machine, &project, id).await;
+            trapped(&machine, id).await;
+            machine.purge_artifacts(id).await.unwrap();
+            assert!(!held().0.is_empty(), "{id}: it was sent there");
+            std::fs::create_dir_all(area.join("parts")).unwrap();
+            std::fs::write(area.join("parts/whole.json"), format!(r#"[{{"sha256":"{sha}","length":12}}]"#)).unwrap();
+
+            // A run that begins to be sent after `since` finds it here. Its use is noted only a minute after the last one.
+            let there = || held().0.iter().any(|path| path.ends_with(&sha));
+            let since = jiff::Timestamp::now().as_millisecond();
+            machine.put_objects(vec![(format!("sha256:{sha}"), 12, picture.clone())]).await.unwrap();
+            assert!(machine.clear_private(since, vec![]).await.unwrap() && there(), "{id}: that run may read it");
+            // Itself deleted, or used by none for that long.
+            let (since, gone) = if id == "first" { (since, vec![sha.clone()]) } else { (i64::MAX, vec![]) };
+            machine.clear_private(since, gone).await.unwrap();
+            let left: Vec<_> = held().0.into_iter().filter(|path| !path.to_string_lossy().contains("sqlite3")).collect();
+            assert!(left.is_empty(), "{id}: {left:?}");
+            let records = rusqlite::Connection::open(area.join("objects.sqlite3")).unwrap();
+            for table in ["objects", "object_uses", "run_objects"] {
+                let named = records.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE sha256 = ?1"), [&sha], |row| row.get::<_, i64>(0));
+                assert_eq!(named.unwrap(), 0, "{id}: {table}");
+            }
         }
     }
 

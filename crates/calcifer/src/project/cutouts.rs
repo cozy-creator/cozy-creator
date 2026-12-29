@@ -25,7 +25,7 @@ struct Wanted<'a> {
 
 impl Wanted<'_> {
     /// What their picture is kept as: another film, moment or description is another picture. It begins with its film's hash, by which it goes with that
-    /// film (`purge::forget_derived`).
+    /// film (`copies`).
     fn kept_as(&self) -> String {
         let hex = |digest: &str| digest.trim_start_matches("sha256:").to_owned();
         format!("{}-{:.16}", hex(self.film), hex(&format::digest(&self.look)))

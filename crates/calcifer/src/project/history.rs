@@ -1540,10 +1540,17 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
             None => format!("Approved {name}"),
         };
     }
+    if let [(name, only)] = fields.as_slice() && only.keys().all(|key| key == super::format::VIDEO_TIMELINE) {
+        return format!("Changed the timeline of {name}");
+    }
     if let Some((_, first)) = fields.first() {
         let said: Vec<&str> = first
             .keys()
-            .map(|k| if k.as_str() == "rewriter" { "prompt enhancer" } else { k.as_str() })
+            .map(|k| match k.as_str() {
+                "rewriter" => "prompt enhancer",
+                super::format::VIDEO_TIMELINE => "timeline",
+                other => other,
+            })
             .collect();
         let on: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
         return format!("Set {} on {}", listing(&said), listing(&on));

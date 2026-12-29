@@ -945,11 +945,6 @@ impl Client {
             .await
     }
 
-    /// Reports runs to the Hub anonymously (cl-1006); answers how many it kept.
-    pub async fn report_runs(&self, reports: &RunReports) -> Result<RunReportsKept, Error> {
-        self.json(self.at(Method::POST, "/v1/run-reports", &[]).json(reports)).await
-    }
-
     /// Tells the rental's Hub that this client's runs are live on its machine, on `boot_id`, now: a sign of the machine's life when
     /// the Hub neither hears it check in nor reaches it (cl-977).
     pub async fn vouch_rental(&self, id: &str, boot_id: &str) -> Result<(), Error> {

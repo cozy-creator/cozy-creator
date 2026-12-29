@@ -438,6 +438,11 @@ fn one_shot_alone_is_made_and_no_shot_is_made_twice() {
         film.is_over().await;
         assert_eq!((film.runs().await, film.versions().len()), (4, 1));
         assert_eq!(film.shown().await.iter().filter(|(_, plays, _)| *plays).map(|(shot, _, suits)| (shot.as_str(), *suits)).collect::<Vec<_>>(), [("s1", true), ("s2", true), ("s3", false)]);
+        // A seed for the third is its alone: the first, which it shows, stands.
+        render(json!({"names": ["Movie"], "video_shot": "s3", "seeds": [7], "on": ["rental"]})).await.unwrap();
+        film.makes(5).await;
+        film.is_over().await;
+        assert_eq!((film.runs().await, film.films("s1").len(), film.films("s3").len()), (5, 2, 2));
         film.api.down().await.unwrap();
     });
 }
@@ -449,17 +454,71 @@ fn the_boxs_settings_reach_its_shots() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let film = Film::of(root.path()).await;
-        film.asks(Method::PATCH, "assets/Movie", json!({"tool": "_/minimax-h3/generate", "fields": {"steps": 21, "seed": 77, "quality": "high"}})).await;
+        film.asks(Method::PATCH, "assets/Movie", json!({"tool": "_/minimax-h3/generate", "fields": {"steps": 21, "seed": 77, "quality": "high", "first_frame": "<Performer>"}})).await;
         film.renders().await;
         film.accepted(1).await;
         let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
         let sent: Value = serde_json::from_str(store.run_by_number(1).unwrap().unwrap().spec.payload.as_ref().unwrap().get()).unwrap();
         assert_eq!([&sent["steps"], &sent["seed"]], [&json!(21), &json!(77)], "{sent}");
+        assert!(sent["first_frame"].is_string() && sent["keyframes"].is_null(), "a first picture alone is H3's own first frame at any length: {sent}");
         film.makes(1).await;
         film.makes(2).await;
         film.lands(1).await;
         film.asks(Method::PATCH, "assets/Movie", json!({"fields": {"steps": 30}})).await;
         assert!(film.shown().await.iter().all(|(_, _, suits)| !suits));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// A box saved in the old form renders as it did until its timeline is changed: over a source by its own fields, a section only by its name, and the
+/// whole of it only for who was shown what that makes.
+#[test]
+fn an_old_plan_over_a_source_is_made_only_by_a_sections_name() {
+    let goes = super::video_timeline::uses_timeline_executor;
+    let span = |id: &str, start: u32, end: u32| json!({"id": id, "start": start, "end": end, "cut": true, "prompt": "Fog fills the room"});
+    let source = json!({"at": 0, "in": 0, "out": 240, "sha256": format!("sha256:{}", "a".repeat(64))});
+    let plan = |spans: Value, source: Value| json!({"version": 1, "fps": {"num": 24, "den": 1}, "frames": 360, "source": source, "generate": spans});
+    for spans in [json!([span("fog", 0, 240)]), json!([span("fog", 120, 360)]), json!([span("fog", 0, 120), span("rain", 120, 240)])] {
+        let old = plan(spans, source.clone());
+        assert_eq!((goes(Some(&old), None), goes(Some(&old), Some("fog"))), (false, true), "{old}");
+        let saved = super::video_timeline::served(&old);
+        assert!(goes(Some(&saved), None), "changed and saved, Render makes what the timeline shows: {saved}");
+    }
+    assert!(!goes(Some(&plan(json!([]), source)), None));
+    assert!(!goes(Some(&plan(json!([span("fog", 0, 360)]), Value::Null)), None));
+    assert!(goes(Some(&plan(json!([span("fog", 0, 120), span("rain", 120, 360)]), Value::Null)), None), "several shots of their own were refused before");
+}
+
+/// The timeline's own button on such a box: it's shown what that makes, and gets that. Render elsewhere makes the box as it did.
+#[test]
+fn an_old_plan_over_a_source_is_made_for_who_was_shown_it() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let clip = root.path().join("quay.mp4");
+        filmed(&clip, "testsrc2=", 15);
+        let source = project.folder.keep(&clip).unwrap();
+        let old = json!({
+            "version": 1, "frames": 360, "fps": {"num": 24, "den": 1}, "source": {"at": 0, "in": 0, "out": 360, "sha256": source},
+            "generate": [{"id": "fog", "start": 120, "end": 240, "cut": true, "prompt": "Fog fills the room"}],
+        });
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "tool": "_/minimax-h3/generate", "fields": {"prompt": "A quay at noon.", "video_timeline": old}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let film = Film { at: served(&api, &project).await, api, project, told: Default::default(), clip };
+        let will = film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["will_make"]["video"].clone();
+        assert_eq!(will, json!({"shots": ["fog"]}));
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        for (number, more, tool, words) in [(1, json!({"no_enhance": true}), "minimax-h3/generate", "A quay at noon."), (2, json!({"video_makes": ["fog"]}), "minimax-h3/edit", "Fog fills the room")] {
+            let mut ask = json!({"names": ["Movie"], "on": ["rental"]});
+            ask.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+            let sent = async { while store.run_by_number(number).unwrap().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), sent).await.unwrap_or_else(|_| panic!("run {number} isn't sent: {:?}", film.project.jobs.board().ended));
+            let run = store.run_by_number(number).unwrap().unwrap();
+            let sent = run.spec.payload.as_ref().unwrap().get();
+            assert!(run.target.contains(tool) && sent.contains(words), "{}: {sent}", run.target);
+        }
         film.api.down().await.unwrap();
     });
 }
@@ -470,16 +529,22 @@ fn the_words_of_an_old_plan_can_be_corrected() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
-        let old = json!({"version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "generate": [{"id": "s1", "start": 0, "end": 240, "cut": true, "prompt": "A ferry leaves the quay."}]});
+        let old = json!({"version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "generate": [
+            {"id": "s1", "start": 0, "end": 120, "cut": true, "prompt": "A ferry leaves the quay."}, {"id": "s2", "start": 120, "end": 240, "cut": true, "prompt": "Fog closes."},
+        ]});
         let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {"video_timeline": old}});
         let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
         let film = Film { at: served(&api, &project).await, api, project, told: Default::default(), clip: PathBuf::new() };
         let read = film.asks(Method::GET, "assets/Movie", json!({})).await;
         assert_eq!(read["asset"]["fields"]["video_timeline"]["version"], 2, "{read}");
-        let typed = json!({"typed": {"heads": read["heads"], "fields": {"video_timeline.shots.0.prompt": [{"at": 24, "delete": 0, "insert": " Gulls follow."}]}, "to": {"video_timeline.shots.0.prompt": "A ferry leaves the quay. Gulls follow."}}});
+        let (first, second) = ("video_timeline.shots.0.prompt", "video_timeline.shots.1.prompt");
+        let (one, two) = ("A ferry leaves the quay. Gulls follow.", "Fog closes in.");
+        // Both in one save.
+        let typed = json!({"typed": {"heads": read["heads"], "fields": {(first): [{"at": 24, "delete": 0, "insert": " Gulls follow."}], (second): [{"at": 10, "delete": 0, "insert": " in"}]}, "to": {(first): one, (second): two}}});
         film.asks(Method::PATCH, "assets/Movie", typed).await;
         let read = film.asks(Method::GET, "assets/Movie", json!({})).await;
-        assert_eq!(read["asset"]["fields"]["video_timeline"]["shots"][0]["prompt"], "A ferry leaves the quay. Gulls follow.");
+        let shots = &read["asset"]["fields"]["video_timeline"]["shots"];
+        assert_eq!([&shots[0]["prompt"], &shots[1]["prompt"]], [one, two]);
         film.api.down().await.unwrap();
     });
 }
@@ -711,12 +776,11 @@ fn a_failed_search_makes_no_shot_and_a_picture_goes_with_its_film() {
         film.lands(1).await;
         assert_eq!((film.runs().await, film.takes()), (4, [1, 1]));
 
-        let clips = film.project.folder.dir.join(".vault-calcifer").join("clips");
+        // By this it's found as a piece of that film, and goes with it (`copies`).
         let of = super::folder::hash(&film.clip).unwrap();
-        let kept = || std::fs::read_dir(&clips).unwrap().flatten().filter(|file| file.file_name().to_string_lossy().starts_with(of.trim_start_matches("sha256:"))).count();
-        assert_eq!(kept(), 1);
-        super::purge::forget_derived(&film.project.folder.dir, &std::collections::BTreeSet::from([of.clone()]), &super::purge::caches(&film.api));
-        assert_eq!(kept(), 0, "her picture outlives its film");
+        let clips = std::fs::read_dir(film.project.folder.dir.join(crate::private_io::OWN).join("clips")).unwrap().flatten();
+        let pieces: Vec<_> = clips.filter(|file| crate::runs::clip::is_of(&file.file_name().to_string_lossy(), &of)).map(|file| super::folder::hash(&file.path()).unwrap()).collect();
+        assert_eq!(pieces, [super::folder::hash(&still).unwrap()]);
         film.api.down().await.unwrap();
     });
 }

@@ -51,11 +51,11 @@ mod play;
 mod project;
 mod prompts_route;
 mod rentals;
-mod reports;
 mod responses;
 mod router;
 mod runs;
 pub mod serve;
+mod settings;
 mod slow;
 mod stages;
 mod state;
@@ -4648,10 +4648,6 @@ impl Calcifer {
                     self.lease_stays_outputs(id, &mut events).await;
                     let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
                     self.publish(id, events);
-                    // What it took, anonymously, unless this computer turned performance data off (cl-1006).
-                    if let (Some(machines), Ok(Some(row))) = (self.machines(), self.with_run_store(id.as_str(), |store| store.run(id.as_str()))) {
-                        machines.report_run(&row, &outcome);
-                    }
                     tracing::info!(run = %id, phase = "outcome_recorded", prior_batch_ms, store_ms,
                         elapsed_ms = received.elapsed().as_secs_f64() * 1000.0);
                     return Ok(());
@@ -5261,12 +5257,14 @@ impl Calcifer {
         if !unsettled.iter().any(its) { self.forget_pictures(run); }
     }
 
+    /// Held while staged inputs go: no run is staging one of them.
+    pub(crate) fn staging(&self) -> std::sync::MutexGuard<'_, ()> { lock(&self.staging) }
+
     /// Deletes the staged inputs of a settled run that no unsettled run names.
     fn release_inputs(&self, run: &RunRow) {
         let goes = self.prompt(run).ok().and_then(|prompt| prompt.goes);
         if let Some(goes) = &goes { self.forget_found(&run.id, goes); }
-        // Project inputs are part of its retained execution/source closure.
-        // Their lifetime follows the project, including completed run history.
+        // A project keeps what its runs read, until that's deleted for good (`project/copies.rs`).
         // What a shot's segments went on from and were shown isn't: nobody asked for it.
         let kept: &[v1::InputFile] = match (self.run_store(run.id.as_str()), &goes) {
             (Ok(store::RunStore::Project(_)), None) => return,

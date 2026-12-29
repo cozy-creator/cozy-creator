@@ -3046,13 +3046,10 @@ pub struct ConfigSetResponse {
     pub applied_live: bool,
 }
 
-/// `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+/// `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Settings {
-    /// Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
-    /// outputs or names, and nothing that says who ran it (cl-1006).
-    pub send_performance_data: bool,
     /// Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
     #[serde(default)]
     pub dev: bool,
