@@ -275,6 +275,7 @@ mod tests {
                 max_ratio: Some(6.0),
                 allowed_ratios: vec![],
                 default: None,
+                keeps: None,
             }],
             ref_limits: None,
             edit_mode: None,

@@ -134,7 +134,7 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
         onBlur={showEnhancedDrawer ? () => setBlurTick((n) => n + 1) : undefined}
         onSubmit={submit}
       />
-      {showEnhancedDrawer && <EnhancedPromptDrawer name={name} view={view} prompt={value} blurTick={blurTick} />}
+      {showEnhancedDrawer && <EnhancedPromptDrawer key={name} name={name} view={view} prompt={value} blurTick={blurTick} />}
     </>
   )
   if (named)

@@ -21,7 +21,9 @@ use strassen_media::edit_frame::{
     is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     resize_unpadded_overlap_rgb8, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
+use strassen_media::kept_size::{Fit, KeptSize};
 use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
+use strassen_model::staged_media::probe_staged_image_dims;
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
@@ -50,6 +52,7 @@ use crate::plugin_image_shared::{
     apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_prepare_hints,
     decode_and_finish_h3_image, encode_qwen3_vl_prompt, finish_h3_image_paused,
     h3_image_package_with_vae_slots, invalid_op, log_cut_white_margins, mount_h3_image_dit_trunk,
+    resized_whole,
     open_staged_references, push_text_tag_segments, resolve_adaln_source,
     resolve_image_attn_and_seed, sample_h3_image_dit, unpack_h3_image_resume_checkpoint,
     unpatchify_h3_target_rows, validate_even_latent_grid,
@@ -95,12 +98,21 @@ pub struct NormalizedMinimaxH3ImageRequest {
     pub(crate) references: Vec<StagedMedia>,
     pub has_edit_target: bool,
     pub edit_frame: Option<EditFrame>,
+    /// The result is as large as the edited picture, to the pixel.
+    pub keep_size: bool,
     pub seed: u64,
     pub num_images: u32,
     pub output_format: ImageFormat,
 }
 
 impl NormalizedMinimaxH3ImageRequest {
+    /// How `<Picture 1>` keeps its size. A size, a shape or a frame that the caller names goes first.
+    fn kept_size(&self, picture: Option<(u32, u32)>) -> Option<KeptSize> {
+        let named = self.explicit_dimensions || self.aspect_ratio.is_some() || self.edit_frame.is_some_and(|frame| !frame.is_identity());
+        let picture = picture.filter(|_| self.keep_size && self.has_edit_target && !named)?;
+        KeptSize::plan(picture, &MinimaxH3ImageConfig::canonical().aspect_grid_spec(), self.megapixels, Fit::Stretch)
+    }
+
     pub fn reference_count(&self) -> usize {
         self.references.len()
     }
@@ -112,6 +124,7 @@ fn build_normalized_h3_image(
     megapixels_opt: Option<f64>,
     seed_opt: Option<u64>,
     edit_frame_opt: Option<CatalogEditFrame>,
+    keep_size: bool,
 ) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
     let canonical = MinimaxH3ImageConfig::canonical();
     let megapixels = megapixels_opt.unwrap_or(H3_IMAGE_DEFAULT_MEGAPIXELS);
@@ -137,6 +150,7 @@ fn build_normalized_h3_image(
         references,
         has_edit_target: edit.is_some(),
         edit_frame: validated_edit_frame(edit_frame_opt.as_ref().map(catalog_edit_frame))?,
+        keep_size,
         seed: seed_opt.unwrap_or(42),
         num_images: 1,
         output_format: ImageFormat::Webp,
@@ -269,7 +283,7 @@ pub(crate) fn should_capture_h3_outpaint_source(
 async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorResult<Image> {
     let layout = resolve_prepared_or(req, "minimax_h3_image::generate", || {
         let f = input.into_fields();
-        let mut norm = build_normalized_h3_image(f.prompt, f.aspect_ratio, f.megapixels, f.seed, f.edit_frame)?;
+        let mut norm = build_normalized_h3_image(f.prompt, f.aspect_ratio, f.megapixels, f.seed, f.edit_frame, f.keep_size)?;
         let staged = stage_image_references("h3_image_ref", &norm.references, norm.has_edit_target, false)?;
         norm.references.clear();
         Ok(ResolvedH3ImageLayout { req: norm, references: staged.resolved })
@@ -292,6 +306,7 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
     let ratio = cfg.vae_decoder.patch_size_s as u32;
     let vae_grid = ratio * 2;
     let norm = &layout.req;
+    let kept_size = norm.kept_size(layout.references.first().map(|read| (read.src_width, read.src_height)));
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
         req, meta.dit_lane, norm.seed.wrapping_add(attempt), MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
@@ -393,7 +408,11 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
             } else if vae_grid == H3_IMAGE_GRID {
                 let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
                 let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
-                (vw, vh, grid, resize_identity_if_needed(rgb, w, h, vw, vh)?)
+                let resized = match kept_size.filter(|_| idx == 0) {
+                    Some(_) => resized_whole(rgb, (w, h), (vw, vh))?,
+                    None => resize_identity_if_needed(rgb, w, h, vw, vh)?,
+                };
+                (vw, vh, grid, resized)
             } else {
                 let (vw, vh) = ((w / vae_grid).max(1) * vae_grid, (h / vae_grid).max(1) * vae_grid);
                 (vw, vh, (vh / ratio, vw / ratio), resize_identity_if_needed(rgb, w, h, vw, vh)?)
@@ -403,7 +422,7 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
         }
         req.check_cancelled()?;
 
-        let (target_width, target_height) = match pre_resolved_edit_canvas {
+        let (target_width, target_height) = match kept_size.map(|kept| kept.canvas).or(pre_resolved_edit_canvas) {
             Some(dims) => dims,
             None => resolve_minimax_h3_image_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?,
         };
@@ -674,6 +693,7 @@ async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u
             output_format: norm.output_format,
             outpaint_paste,
             last_try: attempt + 1 >= EXTENSION_TRIES,
+            kept_size,
             snapback: InPlaceEditSnapback {
                 has_edit_target: norm.has_edit_target,
                 upscale: false,
@@ -696,9 +716,13 @@ fn prepare_h3_image_generate(
     ctx: &TypedPrepareCtx<'_>,
 ) -> ModelResult<EntrypointPrepareHints> {
     let mut req = build_normalized_h3_image(
-        input.prompt.clone(), input.aspect_ratio.clone(), input.megapixels, input.seed, input.edit_frame.clone(),
+        input.prompt.clone(), input.aspect_ratio.clone(), input.megapixels, input.seed, input.edit_frame.clone(), input.keep_size,
     )?;
     let refs = std::mem::take(&mut req.references);
+    let kept = req.kept_size(refs.first().and_then(probe_staged_image_dims));
+    if let Some(kept) = kept {
+        (req.width, req.height) = kept.canvas;
+    }
     let edit_preserve = settle_pure_outpaint(&mut req.edit_frame, &mut req.prompt, refs.len(), "<Picture 1>")
         || (refs.is_empty()
             && req.edit_frame.is_some_and(|ef| {
@@ -709,6 +733,7 @@ fn prepare_h3_image_generate(
         req.aspect_ratio.clone(), None, edit_preserve, "h3_image_ref", &refs, req.has_edit_target,
         |references| ResolvedH3ImageLayout { req, references },
     )
+    .map(|hints| hints.at_kept_size(kept))
 }
 
 fn mount_h3_image_vae_and_meta(
@@ -894,6 +919,23 @@ mod tests {
     }
 
     /// What the catalogue says of the canvas is what both image models do.
+    /// Made on a canvas of its model's own, an edit that keeps its size is said to be as large as its picture.
+    #[test]
+    fn an_edit_that_keeps_its_size_says_its_pictures() {
+        let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path("photo", cozy_plugin_spec::MediaKind::Image, std::path::PathBuf::from("/virtual/photo.png"));
+        (item.width, item.height, item.sha256) = (Some(1920), Some(1080), Some("a".repeat(64)));
+        let mut staged = cozy_plugin_spec::StagedInputs::default();
+        staged.insert(item);
+        let sizes = |keep: bool| {
+            let prompt = serde_json::json!({"text": "Make it snow", "references": [{"key": "photo", "type": "image", "file": "photo", "role": "edit"}]});
+            let hints = image_package().prepare_invocation("generate", serde_json::json!({"prompt": prompt, "keep_size": keep}), &strassen_model::PrepareMeta::default(), Some(&staged)).unwrap();
+            let made = hints.geometry.unwrap();
+            ((made.width, made.height), (hints.output_meta.width, hints.output_meta.height))
+        };
+        assert_eq!(sizes(true), ((2720, 1536), (1920, 1080)));
+        assert_ne!(sizes(false).1, (1920, 1080));
+    }
+
     #[test]
     fn the_catalogue_has_the_models_canvas() {
         let h3 = MinimaxH3ImageConfig::canonical();
@@ -904,6 +946,22 @@ mod tests {
         ] {
             let said = spec.canvas.unwrap();
             assert_eq!((said.grid, said.min_side, said.max_side, said.max_mp), own, "{}", spec.id);
+        }
+    }
+
+    /// The box promises "same size as the original" by what the field says.
+    #[test]
+    fn the_catalogue_says_whose_size_is_kept() {
+        for (spec, own) in [
+            (&MINIMAX_H3_IMAGE_SPEC, MinimaxH3ImageConfig::canonical().aspect_grid_spec()),
+            (&cozy_model_catalog::models::p_h3_image::SPEC, crate::p_h3_image::PH3ImageConfig::canonical().aspect_grid_spec()),
+        ] {
+            assert_eq!(own.min_aspect.recip(), own.max_aspect);
+            for field in spec.entrypoints.iter().flat_map(|function| function.fields).filter(|field| field.name == "keep_size") {
+                let said: serde_json::Value = serde_json::from_str(field.extra_json.unwrap()).unwrap();
+                let said = &said["keeps"];
+                assert_eq!((said["megapixels"].as_f64(), said["side"].as_f64(), said["ratio"].as_f64()), (Some(own.max_megapixels), Some(own.max_side.into()), Some(own.max_aspect)));
+            }
         }
     }
 
@@ -1280,6 +1338,7 @@ mod tests {
             references: vec![],
             has_edit_target: true,
             edit_frame: Some(pure_crop),
+            keep_size: false,
             seed: 42,
             num_images: 1,
             output_format: ImageFormat::Webp,

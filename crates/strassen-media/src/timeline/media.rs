@@ -207,6 +207,25 @@ pub fn extract_single_frame_png(video_path: &Path, frame_idx: usize) -> Result<V
     encode_png_rgb(&decoded.data, decoded.width, decoded.height)
 }
 
+/// An RGB picture as PNG, its long edge at most `max_long_edge`.
+fn png_within(mut rgb: Vec<u8>, mut w: usize, mut h: usize, max_long_edge: u32) -> Result<Vec<u8>> {
+    let (long_edge, edge_cap) = (w.max(h), max_long_edge.max(64) as usize);
+    if long_edge > edge_cap {
+        let scale = edge_cap as f64 / long_edge as f64;
+        let dst_w = ((w as f64 * scale).round() as usize).max(2);
+        let dst_h = ((h as f64 * scale).round() as usize).max(2);
+        rgb = resize_bilinear_rgb8(&rgb, w, h, dst_w, dst_h, RoundingMode::TiesToEven)?;
+        (w, h) = (dst_w, dst_h);
+    }
+    encode_png_rgb(&rgb, w as u32, h as u32)
+}
+
+/// Picture file `path` as `extract_watch_frames_png` gives a film's frames, what's transparent on white.
+pub fn watch_picture_png(path: &Path, max_long_edge: u32) -> Result<Vec<u8>> {
+    let (w, h, rgb) = crate::image::decode_image_file_rgb(path)?;
+    png_within(rgb, w as usize, h as usize, max_long_edge)
+}
+
 /// Extract sampled inspection frames for `watch_shot` (`cl-1848`):
 /// decodes requested timestamps in one CPU pass via `Mp4Reader::read_video_frames_at`,
 /// applies optional normalized `0..=1000` `crop` at native resolution first, downscales
@@ -267,7 +286,6 @@ pub fn extract_watch_frames_png(
             decoded.frame_count
         )));
     }
-    let edge_cap = max_long_edge.max(64) as usize;
     let mut out = Vec::with_capacity(decoded.frame_count);
     for (slot, &frame_idx) in ordered_indices.iter().enumerate() {
         let mut rgb = decoded
@@ -292,16 +310,7 @@ pub fn extract_watch_frames_png(
             w = cw;
             h = ch;
         }
-        let long_edge = w.max(h);
-        if long_edge > edge_cap {
-            let scale = edge_cap as f64 / long_edge as f64;
-            let dst_w = ((w as f64 * scale).round() as usize).max(2);
-            let dst_h = ((h as f64 * scale).round() as usize).max(2);
-            rgb = resize_bilinear_rgb8(&rgb, w, h, dst_w, dst_h, RoundingMode::TiesToEven)?;
-            w = dst_w;
-            h = dst_h;
-        }
-        let png = encode_png_rgb(&rgb, w as u32, h as u32)?;
+        let png = png_within(rgb, w, h, max_long_edge)?;
         let actual_t = (times[frame_idx] * 1000.0).round() / 1000.0;
         out.push((actual_t, png));
     }

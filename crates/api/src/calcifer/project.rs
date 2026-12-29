@@ -1390,6 +1390,24 @@ pub struct Asset {
     /// Its drafts on this computer; none if it had none since the project was opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafts: Option<Drafts>,
+    /// Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhancing: Option<EnhancingNow>,
+}
+
+/// Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnhancingNow {
+    /// `"queued"` while waiting behind an active job on a busy GPU, or `"enhancing"` while actively running.
+    pub phase: String,
+    /// Human-readable rewriter label (e.g. `"Qwen-4"`, `"Official"`).
+    pub rewriter_label: String,
+    /// Active model key this enhancement targets (prevents leaking status across model switches).
+    pub model_key: String,
+    /// Machine hosting the queued/running enhancement, if placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// A box's drafts, newest first, as they were at `rev`: of two answers the one with the higher `rev` is later.
@@ -2897,6 +2915,22 @@ pub struct DirectorLoopView {
     pub candidate_films: Vec<DirectorLoopCandidateFilm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_shot_id: Option<String>,
+    /// It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_machine: Option<DirectorLoopMachine>,
+}
+
+/// A machine that a loop could go on on, and what it costs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopMachine {
+    pub name: String,
+    /// None: it costs nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_micros_per_hour: Option<u64>,
+    /// None: nothing here says how long a render takes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_per_render_usd_micros: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2934,8 +2968,17 @@ pub struct DirectorLoopStart {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DirectorLoopResume {
+    /// The loop that was paused; another one isn't gone on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    /// Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_micros_per_hour: Option<u64>,
+    /// The most it may cost in all from now on; none: as approved. A loop that cost nothing until now needs one on a rental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd_micros: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hub: String,
 }

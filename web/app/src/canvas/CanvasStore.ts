@@ -47,7 +47,7 @@ import { dismiss, removePast, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
-import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
+import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -581,6 +581,8 @@ export class CanvasStore {
   private sayings = new Set<Saying>()
   /** What says it once that's there, by box and what it waits for: whether it was saved. */
   private owed = new Map<string, Promise<boolean>>()
+  /** In-flight field PATCH promises per box so `ready(name)` waits for writes already flushed out of `drafts` (e.g. `onBlur` -> `onSave()` -> `enhanceAsset`). */
+  private pendingWrites = new Map<NodeId, Set<Promise<boolean>>>()
   /** The edits of which nothing went yet, all of it left out. */
   private silent = new Set<string>()
   /** The boxes whose first name is still being typed, each with who waits for it. */
@@ -984,6 +986,7 @@ export class CanvasStore {
     this.unsaid.clear()
     this.sayings.clear()
     this.owed.clear()
+    this.pendingWrites.clear()
     this.silent.clear()
     this.naming.clear()
     this.files.clear()
@@ -1100,9 +1103,9 @@ export class CanvasStore {
   }
 
   private reauto(rec: NodeRecord): NodeRecord {
-    const { ratio: auto, from: autoFrom } = this.autoOf(rec)
-    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom) return rec
-    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom } }
+    const { ratio: auto, from: autoFrom, unread: autoUnread } = this.autoOf(rec)
+    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom && autoUnread === rec.ui.autoUnread) return rec
+    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom, autoUnread } }
     this.commitRecord(now)
     if (reshapes(now)) {
       this.notify(now.localName)
@@ -1111,7 +1114,29 @@ export class CanvasStore {
     return now
   }
 
-  private autoOf(rec: NodeRecord): { ratio?: number; from?: string } {
+  /** What rewrites a prompt whose box doesn't say, by Settings. */
+  private rewriter = "qwen4"
+
+  setRewriter(setting: string) {
+    if (setting === this.rewriter) return
+    this.rewriter = setting
+    this.followAll()
+  }
+
+  /** The shape a render makes while none is set: the one the words ask for, else its own. */
+  private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
+    const usual = this.usualShapeOf(rec)
+    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
+    if (!usual.ratio || !control?.inferable || mode === "off") return usual
+    const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
+    const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
+    if (!rewrite) return { ...usual, unread: true }
+    const read = ratioOf(rewrite.inferred_params?.[control.field])
+    return read ? { ratio: heldTo(control, read), from: "your words" } : usual
+  }
+
+  private usualShapeOf(rec: NodeRecord): { ratio?: number; from?: string } {
     const asset = rec.asset
     const tools = this.tools.get()
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
@@ -3598,7 +3623,10 @@ export class CanvasStore {
 
   /** Whether box `name`'s words are with Calcifer, and every name that waited for a box or take. */
   ready(name: string): Promise<boolean> {
-    return Promise.all([this.save(name), ...this.owed.values()]).then((all) => all.every(Boolean))
+    const rec = this.get(name)
+    const flush = this.save(name)
+    const inflight = rec ? [...(this.pendingWrites.get(rec.id) ?? [])] : []
+    return Promise.all([flush, ...inflight, ...this.owed.values()]).then((all) => all.every(Boolean))
   }
 
   /** What a person pressed Render for. */
@@ -5438,7 +5466,7 @@ export class CanvasStore {
       this.going.delete(id)
       this.newest.set(id, Object.fromEntries(Object.entries(this.newest.get(id) ?? {}).filter(([, by]) => by !== read)))
     }
-    return new Promise((settledPromise) => {
+    const promise = new Promise<boolean>((settledPromise) => {
       this.act<AssetPatched | null>(id, {
         ...turn,
         send: async (served, write) => {
@@ -5519,6 +5547,17 @@ export class CanvasStore {
         },
       })
     })
+    let set = this.pendingWrites.get(id)
+    if (!set) {
+      set = new Set()
+      this.pendingWrites.set(id, set)
+    }
+    set.add(promise)
+    void promise.finally(() => {
+      set?.delete(promise)
+      if (set?.size === 0) this.pendingWrites.delete(id)
+    })
+    return promise
   }
 
   setField(name: string, field: string, value: unknown, edit?: string) {

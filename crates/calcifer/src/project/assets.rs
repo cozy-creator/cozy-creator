@@ -551,6 +551,17 @@ pub(super) async fn patch(
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
         }
+        let words = asked.tool.is_some() || fields.contains(format::PROMPT);
+        let settings = fields.iter().any(|field| !matches!(*field, format::ENHANCED | "starred"));
+        if (words || settings)
+            && let Ok(Some(box_id)) = folder.reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
+        {
+            // New words are asked for as their person pauses or leaves them; nobody asks again for a setting.
+            match words {
+                true => drop(api.enhancer.cancel_box(&project.id, &box_id)),
+                false => super::vlm_routes::follow(&api, &project, &name, &box_id),
+            }
+        }
         Ok(Json(patched))
     }).await
 }
@@ -929,9 +940,15 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         let gone = AssetDeleted { name, at };
         // Its answer is kept with it, in its transaction (cl-885): an undo that puts a box back this way says its own after.
         super::keyed::answering(StatusCode::OK, &gone);
-        Ok(gone)
+        let cancel_id = if box_id.is_empty() {
+            format!("name:{}", name_key(&gone.name))
+        } else {
+            box_id
+        };
+        Ok((gone, cancel_id))
     });
-    let gone = gone.map_err(Refusal)?;
+    let (gone, cancel_id) = gone.map_err(Refusal)?;
+    api.enhancer.cancel_box(&project.id, &cancel_id);
     project.walker.lock().expect("walker lock").readings.values_mut().for_each(|reading| reading.moved(&gone.name));
     project.asked.notify_one();
     super::draft_takes::boxes_moved(project);

@@ -1697,12 +1697,39 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
+            let (mut chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
             }
             if ask.ahead {
+                // Speculative prompt enhancements (`cl-1855`): prefer an idle ready machine that
+                // already holds the model (`fetch_bytes == 0`); otherwise queue onto the busy
+                // ready machine with the shortest ETA that already holds the model.
+                if set.len() > 1
+                    && weighed
+                    && let Some(first_offers) = offered.first()
+                {
+                    let now = crate::store::now_ms();
+                    let ready_local: Vec<crate::placement::Offer> = first_offers
+                        .iter()
+                        .filter(|offer| offer.fits && offer.fetch_bytes == 0)
+                        .cloned()
+                        .collect();
+                    let idle_local: Vec<crate::placement::Offer> = ready_local
+                        .iter()
+                        .filter(|offer| matches!(&offer.machine, On::Machine(name) if api.machines.idle(name)))
+                        .cloned()
+                        .collect();
+                    let preferred = if !idle_local.is_empty() {
+                        crate::placement::soonest(&idle_local, now)
+                    } else {
+                        crate::placement::soonest(&ready_local, now)
+                    };
+                    if let Some(offer) = preferred {
+                        chosen = Ok((offer.machine.clone(), None));
+                    }
+                }
                 let why = match &chosen {
                     Ok((goes, _)) => crate::placement::not_ahead(goes, offered.first().and_then(|offers| offers.iter().find(|offer| weighed && offer.machine == *goes))),
                     Err(e) => Some(e.message.clone()),
@@ -5341,6 +5368,7 @@ pub(crate) mod tests {
                     max_ratio: Some(4.0),
                     allowed_ratios: vec![],
                     default: None,
+                    keeps: None,
                 },
                 InferableParamSpec {
                     name: "steps".into(),
@@ -5355,6 +5383,7 @@ pub(crate) mod tests {
                     max_ratio: None,
                     allowed_ratios: vec![],
                     default: None,
+                    keeps: None,
                 },
             ],
             ref_limits: None,
