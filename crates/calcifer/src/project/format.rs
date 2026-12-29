@@ -74,6 +74,8 @@ pub(crate) struct EnhancedPrompt {
     pub reused: Option<bool>,
     /// Preparation latency in milliseconds (`cl-1425` / `cl-1426`).
     pub timing_ms: Option<u64>,
+    /// Only the face sheet of each Character goes with it, as the edit shows no more of them (xs-294).
+    pub faces: bool,
     /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
 }
@@ -119,6 +121,9 @@ impl EnhancedPrompt {
         }
         if let Some(ms) = self.timing_ms {
             map.insert("timing_ms".to_owned(), json!(ms));
+        }
+        if self.faces {
+            map.insert("faces".to_owned(), json!(true));
         }
         if !self.inferred_params.is_empty() {
             map.insert("inferred_params".to_owned(), json!(self.inferred_params));
@@ -277,6 +282,11 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                 Value::Null => {}
                 Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
                 _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
+            },
+            "faces" => match v {
+                Value::Null => {}
+                Value::Bool(b) => ep.faces = *b,
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.faces must be a boolean or null."))),
             },
             "inferred_params" => match v {
                 Value::Null => {}
@@ -1821,6 +1831,7 @@ impl Doc {
             let words = EnhancedPrompt {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
+                faces: ep.faces,
                 inferred_params: ep.inferred_params.clone(),
                 ..Default::default()
             };

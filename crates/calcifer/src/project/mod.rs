@@ -8533,6 +8533,7 @@ impl Walk {
                             enhanced: None,
                         };
                         if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
+                            let faces = crate::enhance::compile_faces(&raw_call, &canonical);
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
                             let prompt_inputs =
                                 crate::enhance::prompt_inputs_with_pickup(&fields, pickup.is_some());
@@ -8544,6 +8545,7 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
+                                faces: faces.as_ref(),
                                 explicit_inputs: prompt_inputs.as_ref(),
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode.clone(),

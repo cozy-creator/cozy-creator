@@ -3101,6 +3101,40 @@ mod tests {
             .collect();
         assert_eq!(face_refs, vec![json!(hash('a')), json!(hash('b'))]);
 
+        // An edit that shows no more than faces goes without the body sheet and what's said of the clothes (xs-294).
+        // Only a model that's measured for it (`face_alone`) is offered that, and no edit that gives its picture another frame or shape.
+        let plain = Map::from_iter([("prompt".to_owned(), json!(raw_prompt))]);
+        for (slug, function, able) in [("minimax-h3-image", "generate", true), ("qwen-image-2", "image", false), ("flux-3-klein", "image", false)] {
+            let builtin = api::builtins::find(slug).unwrap();
+            let iface = builtin.interface();
+            let mut call = Call {
+                name: "headlock", tool: function, package: builtin.package, title: builtin.spec.title, reserved: &[], fields: &plain, own: None, gone: &gone,
+                callable: iface.callables.iter().find(|c| c.name == function).unwrap(), doc: &doc, lock: &lock, stand: &stand, pickup: None, inline: &[], enhanced: None,
+            };
+            let whole = crate::enhance::compile_project_prompt(&call).unwrap().unwrap();
+            assert!(whole.prompt.contains("leather armor") && whole.media.len() == 4, "{slug}: {whole:?}");
+            let Some(close) = crate::enhance::compile_faces(&call, &whole) else {
+                assert!(!able, "{slug}");
+                continue;
+            };
+            let mut shaped = plain.clone();
+            shaped.insert("aspect_ratio".into(), json!("9:16"));
+            for fields in [&fields, &shaped] {
+                assert!(able && crate::enhance::compile_faces(&Call { fields, ..call }, &whole).is_none(), "{slug}: {fields:?}");
+            }
+            let close = json!(close);
+            assert_eq!(close["asked"], raw_prompt);
+            let rewrite = EnhancedPrompt { prompt: close["prompt"].as_str().map(str::to_owned), faces: true, ..Default::default() };
+            call.enhanced = Some(&rewrite);
+            let bound = bind(&call).unwrap();
+            assert!(bound.warnings.is_empty(), "{slug}: {:?}", bound.warnings);
+            for sent in [&close["media"], &bound.payload["prompt"]["references"]] {
+                let files: Vec<_> = sent.as_array().unwrap().iter().map(|one| one.get("asset").or(one.get("file")).unwrap().clone()).collect();
+                assert_eq!(files, ['a', 'b', 'd'].map(|c| json!(hash(c))), "{slug}");
+            }
+            assert!(!close.to_string().contains("leather armor") && !bound.payload["prompt"].to_string().contains("leather armor"), "{slug}");
+        }
+
         // 3. FLUX.3 Klein: natural ordinal aliases (`second image`, `third image`) survive cleanly
         //    while word-boundary check rejects `"image 20"` spoofing `"image 2"`.
         let klein_rewrite = "In the first image, replace the seated woman with the warrior from the second image and third image, and replace the standing woman with the woman from image 4 in a stone dungeon.";
@@ -3180,6 +3214,7 @@ mod tests {
             callable,fields:&fields,reserved:&[],doc:&doc,own:Some(shot),lock:&lock,stand:&stand,
             gone:&BTreeSet::new(),pickup:None,inline:&[],enhanced:None};
         let canonical = crate::enhance::compile_project_prompt(&call).unwrap().unwrap();
+        assert!(crate::enhance::compile_faces(&call, &canonical).is_none(), "Jay stays whole in a video");
         let media = canonical.media.iter().map(|m| m.asset.clone()).collect::<Vec<_>>();
         assert_eq!(media, ['d','a','b','c'].map(hash));
         assert!(!serde_json::to_string(&canonical).unwrap().contains("tutu"));

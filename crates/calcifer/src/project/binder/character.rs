@@ -1,7 +1,7 @@
 //! Bind a Character mention once to an approved snapshot. Each sheet travels as
 //! an ordinary image. Keep the grouping until edit promotion determines labels.
 use super::{
-    Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
+    Binder, HashMap, MentionRole, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
 };
 
 use api::canonical_prompt::{contains_media_label, six_section};
@@ -10,6 +10,8 @@ pub(super) struct Subject {
     asset: usize,
     face: String,
     body: Option<String>,
+    /// The whole Character was asked for, and the edit shows no more than the face (`EnhancedPrompt::faces`).
+    close: bool,
     description: String,
 }
 
@@ -32,7 +34,12 @@ impl Binder<'_> {
             return Err(why);
         }
         let asset = &self.call.doc.assets[j];
-        let take = asset.character_reference(mention, self.call.lock)?;
+        let close = self.call.enhanced.is_some_and(|rewrite| rewrite.faces) && mention.role.is_reference();
+        let mut mention = *mention;
+        if close {
+            mention.role = MentionRole::Slot("face");
+        }
+        let take = asset.character_reference(&mention, self.call.lock)?;
         let face_only = take.body.is_none();
         if let Some((other, scope)) = self.selected_looks.get(&j) {
             if other != take.look || *scope != face_only {
@@ -70,6 +77,7 @@ impl Binder<'_> {
             asset: j,
             face,
             body,
+            close,
             description: take.description,
         };
         let token = subject.token();
@@ -168,6 +176,10 @@ impl PromptBindState {
             } else {
                 faces.push(n);
                 let face = &labels[&subject.face];
+                if subject.close {
+                    definitions.push(format!("{name} is one person. Use the face and hair from {face}. Show this person once, without the sheet layout."));
+                    continue;
+                }
                 let mut text = format!("{name} is one person. Use {face} for facial identity only. Show this person once, without the sheet layout.");
                 if editing {
                     text.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");

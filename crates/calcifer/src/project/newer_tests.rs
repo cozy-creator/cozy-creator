@@ -103,7 +103,7 @@ fn film() -> Version {
 fn boxes() -> Vec<Boxed> {
     let rewrite = EnhancedPrompt {
         prompt: Some("A brass lamp glows in sea fog.".into()), negative_prompt: Some("rain".into()), active: true, basis: Some("0123".into()), rewriter: Some("qwen4".into()),
-        rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: BTreeMap::from([("steps".into(), json!(8))]),
+        rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), faces: true, inferred_params: BTreeMap::from([("steps".into(), json!(8))]),
     };
     let timeline = json!({
         "version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "source": {"at": 0, "in": 0, "out": 120, "take_id": "take-1", "sha256": sha('1')},

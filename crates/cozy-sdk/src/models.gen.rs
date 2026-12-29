@@ -1029,6 +1029,14 @@ pub struct PromptEnhancerEnhanceMediaItem {
     pub description: Option<String>,
 }
 
+/// Structured field payload for `PromptEnhancerEnhanceFaces`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerEnhanceFaces {
+    pub asked: String,
+    pub prompt: String,
+    pub media: Vec<Value>,
+}
+
 /// Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptEnhancerEnhanceRequest {
@@ -1040,6 +1048,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<MediaInput>>,
+    /// The same request with only the face sheet of each person, and the words as they were typed (`{ asked, prompt, media }`). Qwen-4 looks at the picture to edit and rewrites this one if the edit shows no more of them; `faces` in the result says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<PromptEnhancerEnhanceFaces>,
     /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,

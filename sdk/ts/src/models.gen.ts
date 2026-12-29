@@ -1113,6 +1113,8 @@ export interface PromptEnhancerEnhanceRequest {
   media?: Array<{ slot?: number; role?: string; kind?: string; label?: string; asset?: string; description?: string | null }>;
   /** Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`). */
   images?: ModelMediaInput[];
+  /** The same request with only the face sheet of each person, and the words as they were typed (`{ asked, prompt, media }`). Qwen-4 looks at the picture to edit and rewrites this one if the edit shows no more of them; `faces` in the result says so. */
+  faces?: null | { asked: string; prompt: string; media: JsonValue[] };
   /** Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide). */
   guide?: string | null;
   /** Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler). */

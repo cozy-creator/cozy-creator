@@ -181,7 +181,8 @@ fn an_official_rewriter_is_sent_its_checkpoint_by_name() {
         let (made, empty) = (made.as_object().unwrap().clone(), Map::new());
         let prompt = PromptFor {
             package: builtin.package, entrypoint, model_target: target, callable, interface: Some(&interface), made: &made,
-            canonical: &canonical, explicit_inputs: &empty, explicit_fields: None, mode: EnhancerMode::Official,
+            canonical: &canonical,
+            faces: None, explicit_inputs: &empty, explicit_fields: None, mode: EnhancerMode::Official,
         };
         prompt.rewriting().unwrap().input["checkpoint"].as_str().unwrap().to_owned()
     };

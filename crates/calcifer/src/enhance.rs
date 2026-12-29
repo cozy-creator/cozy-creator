@@ -67,6 +67,8 @@ pub(crate) struct EnhancedResult {
     pub checkpoint: String,
     pub reused: bool,
     pub timing_ms: u64,
+    /// Written for [`Faces`]: only the face sheet of each Character goes with it.
+    pub faces: bool,
     /// Sanitized invocation parameters inferred for user-unset inferable fields (`xs-291`).
     pub params: BTreeMap<String, Value>,
 }
@@ -84,6 +86,7 @@ impl EnhancedResult {
             checkpoint: (!self.checkpoint.is_empty()).then(|| self.checkpoint.clone()),
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
+            faces: self.faces,
             inferred_params: self.params.clone(),
         }
     }
@@ -97,6 +100,7 @@ pub(crate) struct EnhancerPackageReply {
     pub rewriter: Option<String>,
     pub rewriter_label: Option<String>,
     pub checkpoint: String,
+    pub faces: bool,
     pub params: BTreeMap<String, Value>,
 }
 
@@ -153,6 +157,7 @@ impl EnhancerPackageReply {
             rewriter,
             rewriter_label,
             checkpoint,
+            faces: obj.get("faces").and_then(Value::as_bool).unwrap_or_default(),
             params,
         })
     }
@@ -180,12 +185,22 @@ pub(crate) struct PromptFor<'a> {
     pub interface: Option<&'a Interface>,
     pub made: &'a Map<String, Value>,
     pub canonical: &'a CanonicalPrompt,
+    /// What Qwen4 may rewrite instead, if the edit shows no more than faces.
+    pub faces: Option<&'a Faces>,
     /// Raw inputs for this call (used to detect an `edit_frame` and derive explicit user-locked keys when `explicit_fields` is `None`).
     pub explicit_inputs: &'a Map<String, Value>,
     /// Optional pre-captured set of user-explicit fields (taken before schema defaults or
     /// normalization, e.g. on direct `cozy run`). When `None`, derived from `explicit_inputs`.
     pub explicit_fields: Option<&'a BTreeSet<String>>,
     pub mode: EnhancerMode,
+}
+
+/// An edit's request with only the face sheet of each Character, and its words as they were typed (xs-294).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct Faces {
+    asked: String,
+    prompt: String,
+    media: Vec<CanonicalMedia>,
 }
 
 /// A rewrite as its package is asked for it: all it takes, so a run that waits for its own keeps it (cl-1578).
@@ -329,7 +344,7 @@ pub(crate) fn rewriting_ahead(package: &str, entrypoint: &str, interface: &Inter
     let target = format!("{package}/{entrypoint}");
     let prompt = PromptFor {
         package, entrypoint, model_target: &target, callable, interface: Some(interface), made, canonical: &canonical,
-        explicit_inputs: &Map::new(), explicit_fields: None, mode,
+        faces: None, explicit_inputs: &Map::new(), explicit_fields: None, mode,
     };
     prompt.rewriting()
 }
@@ -569,6 +584,7 @@ impl EnhancerService {
                 checkpoint: reply.checkpoint,
                 reused: false,
                 timing_ms,
+                faces: reply.faces,
                 params: validated_params,
             })
         };
@@ -758,10 +774,13 @@ impl PromptFor<'_> {
             collect_inferable_params(self.callable, self.explicit_inputs, explicit_fields);
         let inferable_sig = serde_json::to_string(&inferable_params).unwrap_or_default();
 
+        // Only Cozy's own enhancer is asked which it takes, and Qwen4 is what chooses.
+        let faces = self.faces.filter(|_| mode == EnhancerMode::Qwen4);
         let cache_sig = guide_sha256(&format!(
-            "{enhancer_target}|{guide_sig}|{}|{}|{inferable_sig}",
+            "{enhancer_target}|{guide_sig}|{}|{}|{inferable_sig}{}",
             checkpoint_override.as_deref().unwrap_or(""),
-            loras_override.join(",")
+            loras_override.join(","),
+            if faces.is_some() { "|faces" } else { "" }
         ));
         let cache_key = self
             .canonical
@@ -773,7 +792,7 @@ impl PromptFor<'_> {
             self.package.trim().strip_prefix("_/").unwrap_or(self.package.trim()),
             self.entrypoint
         );
-        let input = build_enhancer_input(
+        let mut input = build_enhancer_input(
             self.canonical,
             pkg_mode,
             &target_model,
@@ -782,6 +801,7 @@ impl PromptFor<'_> {
             loras_override,
             &inferable_params,
         );
+        input.extend(faces.map(|faces| ("faces".to_owned(), json!(faces))));
         let builtin = ::api::builtins::find(self.package);
         Some(Rewriting {
             target: enhancer_target,
@@ -1036,6 +1056,22 @@ pub(crate) fn compile_project_prompt(
     });
     let edits = plate.map(|plate| ("video", plate));
     Ok(canonical(call.callable, &bound.payload, call.fields, edits, &explicit_fields))
+}
+
+/// What Qwen4 may rewrite instead of `whole`, which `call` compiled to. None: its model isn't known to go better so (`face_alone`), it edits no
+/// picture or gives it another frame or shape, which may show more of a person than Qwen4 sees, or no Character's body sheet goes with it.
+pub(crate) fn compile_faces(call: &binder::Call<'_>, whole: &CanonicalPrompt) -> Option<Faces> {
+    whole.media.iter().find(|one| one.role == "edit").filter(|one| one.kind == "image")?;
+    let framed = [binder::EDIT_FRAME_FIELD, "aspect_ratio"].iter().any(|at| call.fields.get(*at).is_some_and(|set| !set.is_null()));
+    let able = ::api::guides::for_tool(call.package, None, None).is_some_and(|guide| guide.capabilities.iter().any(|can| can == "face_alone"));
+    if framed || !able {
+        return None;
+    }
+    let faces = EnhancedPrompt { faces: true, ..Default::default() };
+    let bound = binder::bind(&binder::Call { enhanced: Some(&faces), ..*call }).ok()?;
+    let close = canonical(call.callable, &bound.payload, call.fields, None, &collect_explicit_fields(call.fields)).filter(|close| close.media.len() < whole.media.len())?;
+    let asked = words_of(call.fields.get(binder::primary_prompt_field(call.callable)?))?;
+    Some(Faces { asked, prompt: close.prompt, media: close.media })
 }
 
 /// Compiles an already-bound `cozy run` request payload into a [`CanonicalPrompt`] for direct CLI
@@ -1334,6 +1370,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
+                        faces: false,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1506,6 +1543,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
+                        faces: false,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1528,6 +1566,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
+                        faces: false,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1552,7 +1591,7 @@ mod tests {
             }));
             assert!((&mut ahead).now_or_never().is_none());
             let mut render = Box::pin(svc.enhance_with(key, &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async {
-                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), params: BTreeMap::new() })
+                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), faces: false, params: BTreeMap::new() })
             }));
             assert!((&mut render).now_or_never().is_none());
             gate.notify_one();
@@ -1596,6 +1635,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
+                        faces: false,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1622,6 +1662,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
+                        faces: false,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1659,6 +1700,7 @@ mod tests {
                     rewriter: Some("qwen4".into()),
                     rewriter_label: Some("Qwen-4".into()),
                     checkpoint: "ckpt".into(),
+                    faces: false,
                     params: BTreeMap::new(),
                 })
             })
@@ -1753,7 +1795,7 @@ mod tests {
             tokio::spawn(async move {
                 let run = || async move {
                     let words = answer.await.unwrap().map_err(|why| Error::new(Kind::Unavailable, "failed", why))?;
-                    Ok(EnhancerPackageReply { prompt: words.into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), params: BTreeMap::new() })
+                    Ok(EnhancerPackageReply { prompt: words.into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), faces: false, params: BTreeMap::new() })
                 };
                 match service.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen4".into(), force, false, run).await.unwrap() {
                     EnhanceOutcome::Enhanced(result) => result.prompt,
@@ -2037,6 +2079,7 @@ mod tests {
             interface: Some(&qwen2_iface),
             made: &Map::new(),
             canonical: &canonical,
+            faces: None,
             explicit_inputs: &unset_inputs,
             explicit_fields: None,
             mode: EnhancerMode::Qwen4,
@@ -2062,6 +2105,7 @@ mod tests {
             interface: Some(&qwen2_iface),
             made: &Map::new(),
             canonical: &canonical,
+            faces: None,
             explicit_inputs: &locked_inputs,
             explicit_fields: None,
             mode: EnhancerMode::Qwen4,
@@ -2090,6 +2134,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
+                        faces: false,
                         params: BTreeMap::from([
                             ("aspect_ratio".into(), json!("16:9")),
                             ("turbo".into(), json!(false)),
@@ -2187,6 +2232,7 @@ mod tests {
             interface: Some(&h3_iface),
             made: &Map::new(),
             canonical: &gen_unset,
+            faces: None,
             explicit_inputs: &gen_unset_payload,
             explicit_fields: Some(&gen_unset_explicit),
             mode: EnhancerMode::Qwen4,
@@ -2213,6 +2259,7 @@ mod tests {
             interface: Some(&h3_iface),
             made: &Map::new(),
             canonical: &gen_unset,
+            faces: None,
             explicit_inputs: pickup_inputs.as_ref(),
             explicit_fields: Some(&gen_unset_explicit),
             mode: EnhancerMode::Qwen4,
@@ -2244,6 +2291,7 @@ mod tests {
             interface: Some(&h3_iface),
             made: &Map::new(),
             canonical: &gen_unset,
+            faces: None,
             explicit_inputs: pickup_inputs.as_ref(),
             explicit_fields: Some(&explicit_with_carried),
             mode: EnhancerMode::Qwen4,
