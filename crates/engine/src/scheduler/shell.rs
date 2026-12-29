@@ -6,7 +6,7 @@
 //! and immediate EOF/exit (`Event::WorkerExited`) straight into the reactor inbox.
 //! Status and liveness polls read lock-free `RwLock` / `AtomicBool` snapshots without touching `Core`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1102,7 +1102,6 @@ enum InboxMsg {
     },
     KillAllNonblocking { reply: mpsc::Sender<usize> },
     Replay { from_seq: Option<u64>, reply: mpsc::Sender<io::Result<ReplayReport>> },
-    FlushPendingWal,
     AttachArbiter(Arc<ArbiterClient>),
     ExternalLeaseGranted(ExternalGpuLease),
     ExternalLeaseAcquireDone {
@@ -1123,9 +1122,12 @@ enum InboxMsg {
     ArbiterDisconnected { reason: String },
     ArbiterReconnected,
     #[cfg(test)]
-    InjectWalFailure { pred: Box<dyn FnMut(&CoreEvent) -> bool + Send>, reply: mpsc::Sender<()> },
+    BeforeEachEvent(BeforeEachEvent),
     Shutdown { reply: mpsc::Sender<()> },
 }
+
+#[cfg(test)]
+type BeforeEachEvent = Box<dyn FnMut(&CoreEvent) + Send>;
 
 /// Verify Option B worker `Hello` identity strictly fail-closed (`cl-1444`).
 pub(crate) fn verify_worker_hello(
@@ -1204,7 +1206,7 @@ impl NodeScheduler {
         spawner: Arc<dyn WorkerSpawner>, wal_path: Option<PathBuf>, zero_trace: bool,
         leases: Arc<WorkerLeaseTable>,
     ) -> io::Result<Arc<Self>> {
-        let wal = SchedulerEventLog::open(wal_path.as_deref(), zero_trace)?;
+        let wal = SchedulerEventLog::open(wal_path.as_deref(), zero_trace);
         let limit = host_budget.total_budget_bytes();
         let shared_pool = SharedHostWeightPool::with_host_ram_budget(limit, Arc::clone(&host_budget));
         let (tx, rx) = mpsc::channel();
@@ -1232,9 +1234,8 @@ impl NodeScheduler {
             boot_at: Instant::now(),
             core: Core::new(),
             wal,
-            wal_error: None,
-            pending_wal_events: VecDeque::new(),
-            wal_retry_scheduled: false,
+            #[cfg(test)]
+            before_each_event: None,
             gpu_info: gpus.iter().map(|g| (g.gpu.clone(), g.clone())).collect(),
             multi_gpu: gpus.len() > 1,
             spawner,
@@ -1284,7 +1285,7 @@ impl NodeScheduler {
             ended_for_ram: None,
         };
         let tick = reactor.now_tick();
-        let boot_cmds = reactor.wal.apply_and_record(&mut reactor.core, tick, CoreEvent::BootTopology { gpus, topology, host_budget_limit_bytes: limit })?;
+        let boot_cmds = reactor.wal.apply_and_record(&mut reactor.core, tick, CoreEvent::BootTopology { gpus, topology, host_budget_limit_bytes: limit });
         reactor.execute_commands(boot_cmds);
         reactor.publish_snapshots();
 
@@ -1636,10 +1637,10 @@ impl NodeScheduler {
         let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::WarmModelsUpdated { gpu, worker_incarnation, warm_models }));
     }
 
+    /// `does` runs on the scheduler's thread before it takes up an event.
     #[cfg(test)]
-    pub(crate) fn inject_next_wal_failure_when(&self, pred: impl FnMut(&CoreEvent) -> bool + Send + 'static) {
-        let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::InjectWalFailure { pred: Box::new(pred), reply }).is_ok() { let _ = rx.recv(); }
+    pub(crate) fn before_each_event(&self, does: impl FnMut(&CoreEvent) + Send + 'static) {
+        let _ = self.inbox.send(InboxMsg::BeforeEachEvent(Box::new(does)));
     }
 
     pub(crate) fn forget_project(&self, project: &str) {
@@ -1911,9 +1912,8 @@ struct Reactor {
     boot_at: Instant,
     core: Core,
     wal: SchedulerEventLog,
-    wal_error: Option<String>,
-    pending_wal_events: VecDeque<(Tick, CoreEvent)>,
-    wal_retry_scheduled: bool,
+    #[cfg(test)]
+    before_each_event: Option<BeforeEachEvent>,
     gpu_info: BTreeMap<PhysicalGpuId, GpuDeviceInfo>,
     multi_gpu: bool,
     spawner: Arc<dyn WorkerSpawner>,
@@ -2208,8 +2208,7 @@ impl Reactor {
         let Some(arbiter) = self.arbiter.clone() else {
             return;
         };
-        // While the scheduler's log takes no writes, what is decided here wouldn't be applied: `FlushPendingWal` comes back to it.
-        if self.stopped.load(Ordering::Acquire) || arbiter.is_parked() || !self.pending_wal_events.is_empty() {
+        if self.stopped.load(Ordering::Acquire) || arbiter.is_parked() {
             return;
         }
         // While the arbiter socket is disconnected, leave paused/queued work waiting cleanly so
@@ -2764,11 +2763,6 @@ impl Reactor {
                     }
                     let _ = reply.send(killed);
                 }
-                InboxMsg::FlushPendingWal => {
-                    self.wal_retry_scheduled = false;
-                    if !self.pending_wal_events.is_empty() { self.flush_pending_wal_events(); }
-                    self.maybe_request_external_lease();
-                }
                 InboxMsg::AttachArbiter(client) => {
                     self.arbiter = Some(client);
                     self.arbiter_disconnected_reason = None;
@@ -2928,20 +2922,9 @@ impl Reactor {
                     self.arbiter_disconnected_reason = None;
                     self.maybe_request_external_lease();
                 }
-                InboxMsg::Replay { from_seq, reply } => {
-                    if !self.pending_wal_events.is_empty() {
-                        self.flush_pending_wal_events();
-                    }
-                    let _ = reply.send(match &self.wal_error {
-                        Some(err) => Err(io::Error::other(format!("scheduler WAL failed closed: {err}"))),
-                        None => self.wal.replay(from_seq),
-                    });
-                }
+                InboxMsg::Replay { from_seq, reply } => drop(reply.send(self.wal.replay(from_seq))),
                 #[cfg(test)]
-                InboxMsg::InjectWalFailure { pred, reply } => {
-                    self.wal.inject_next_failure_when(pred);
-                    let _ = reply.send(());
-                }
+                InboxMsg::BeforeEachEvent(does) => self.before_each_event = Some(does),
                 InboxMsg::Shutdown { reply } => {
                     self.shutdown_all();
                     let _ = reply.send(());
@@ -3206,93 +3189,23 @@ impl Reactor {
         }
     }
 
-    fn fail_wal_submission(&mut self, job_id: JobId, msg: &str) {
-        self.yield_flags.remove(&job_id);
-        if let Some(pending) = self.pending_jobs.remove(&job_id) {
-            let e = io::Error::other(format!("scheduler WAL write failed: {msg}"));
-            match pending.action {
-                JobAction::GangInvoke { reply, .. } => { let _ = reply.send(Err(e)); }
-                JobAction::ExclusiveLease { reply } => { let _ = reply.send(Err(e)); }
-                JobAction::OnDispatch(cb) => cb(Err(format!("scheduler WAL write failed: {msg}"))),
-            }
-        }
-    }
-
     fn finish_applied_event(&mut self, cmds: Vec<CoreCommand>) {
         self.execute_commands(cmds);
         self.publish_snapshots();
         self.check_pending_external_yield();
     }
 
-    /// Flush ordered unpersisted WAL events (`B5`) before allowing new scheduling transitions.
-    fn flush_pending_wal_events(&mut self) -> bool {
-        while let Some((tick, ev)) = self.pending_wal_events.front().cloned() {
-            match self.wal.apply_and_record(&mut self.core, tick, ev) {
-                Ok(cmds) => { self.pending_wal_events.pop_front(); self.finish_applied_event(cmds); }
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.wal_error = Some(msg.clone());
-                    tracing::error!(pending = self.pending_wal_events.len(), error = %msg, "scheduler WAL retry failed; admissions remain halted");
-                    return false;
-                }
-            }
-        }
-        self.wal_error = None;
-        true
-    }
-
     fn apply_event(&mut self, ev: CoreEvent) {
+        #[cfg(test)]
+        if let Some(does) = &mut self.before_each_event { does(&ev); }
         match &ev {
             CoreEvent::ResidencyReport { gpu, .. } | CoreEvent::NvmlFreeUpdated { gpu, .. } => drop(self.known.insert(gpu.clone(), Instant::now())),
             CoreEvent::SubmitJob(_) | CoreEvent::WorkerRegistered { .. } | CoreEvent::GpuRecovered { .. } => self.take_readings(),
             _ => {}
         }
         let tick = self.now_tick();
-        if !self.pending_wal_events.is_empty() && !self.flush_pending_wal_events() {
-            let msg = self.wal_error.clone().unwrap_or_else(|| "pending WAL recovery".into());
-            match ev {
-                CoreEvent::SubmitJob(spec) => self.fail_wal_submission(spec.id, &msg),
-                CoreEvent::ParentGpuReleased { job_id, .. } => {
-                    self.suspended_parent_jobs.retain(|_, j| *j != job_id);
-                    if let Some(w) = self.parent_release_waiters.remove(&job_id) {
-                        let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
-                    }
-                }
-                CoreEvent::ParentGpuReacquireRequested { job_id, .. } => {
-                    if let Some(w) = self.parent_reacquire_waiters.remove(&job_id) {
-                        let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
-                    }
-                }
-                other => self.pending_wal_events.push_back((tick, other)),
-            }
-            return;
-        }
-        match self.wal.apply_and_record(&mut self.core, tick, ev.clone()) {
-            Ok(cmds) => { self.wal_error = None; self.finish_applied_event(cmds); }
-            Err(err) => {
-                let msg = err.to_string();
-                self.wal_error = Some(msg.clone());
-                tracing::error!(error = %msg, "scheduler WAL write failed; failing closed");
-                match ev {
-                    CoreEvent::SubmitJob(spec) => self.fail_wal_submission(spec.id, &msg),
-                    CoreEvent::ParentGpuReleased { job_id, .. } => {
-                        self.suspended_parent_jobs.retain(|_, j| *j != job_id);
-                        if let Some(w) = self.parent_release_waiters.remove(&job_id) {
-                            let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
-                        }
-                    }
-                    CoreEvent::ParentGpuReacquireRequested { job_id, .. } => {
-                        if let Some(w) = self.parent_reacquire_waiters.remove(&job_id) {
-                            let _ = w.send(Err(format!("scheduler WAL write failed: {msg}")));
-                        }
-                    }
-                    other => {
-                        self.pending_wal_events.push_back((tick, other));
-                        if !self.wal_retry_scheduled { self.wal_retry_scheduled = true; let _ = self.inbox_tx.send(InboxMsg::FlushPendingWal); }
-                    }
-                }
-            }
-        }
+        let cmds = self.wal.apply_and_record(&mut self.core, tick, ev);
+        self.finish_applied_event(cmds);
     }
 
     fn execute_commands(&mut self, cmds: Vec<CoreCommand>) {
@@ -5181,6 +5094,7 @@ mod tests {
     use super::*;
     use crate::scheduler::types::Priority;
     use executor_api::{Memory, Outcome, ResidencyTier, ResidentModel, ResultRef, ShortAt, Shortage};
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicU64;
     use std::sync::Condvar;
     use std::time::Duration;
@@ -6460,64 +6374,73 @@ mod tests {
         sched.stop();
     }
 
-    #[test]
-    fn b5_wal_write_failure_on_job_finished_and_worker_exited_recovers_with_replay_equality() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal = dir.path().join(crate::scheduler::SCHEDULER_WAL_FILE);
+    /// Runs before and after the log at `dir` can't be written any more, one that spans that moment, a worker that dies, and a start
+    /// in that state.
+    fn runs_go_on_without_a_log(dir: &Path, unwritable: impl FnOnce(&Path)) {
+        let wal = dir.join(crate::scheduler::SCHEDULER_WAL_FILE);
+        let start = |spawner: &Arc<MockSpawner>| {
+            let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
+            let sched = NodeScheduler::boot_with_wal(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone(), Some(wal.clone()), false).expect("boot");
+            assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+            sched
+        };
+        let submit = |sched: &NodeScheduler, id: u64| {
+            let (tx, rx) = mpsc::channel();
+            let spec = JobSpec { id: JobId(id), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() };
+            sched.submit_job(spec, JobMeta::default(), JobAction::ExclusiveLease { reply: tx });
+            rx
+        };
+        let runs = |rx: mpsc::Receiver<io::Result<_>>| rx.recv_timeout(Duration::from_secs(5)).expect("an answer").expect("it runs");
+        let replays = |sched: &NodeScheduler| {
+            assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
+            let replay = sched.replay(None).expect("replay");
+            assert!(replay.hash_matches && replay.events_replayed > 0, "{replay:?}");
+            replay
+        };
+
         let spawner = MockSpawner::new();
-        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
-        let sched = NodeScheduler::boot_with_wal(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone(), Some(wal), false).expect("boot");
-        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
-
-        // (a) One-shot WAL failure on JobFinished(1) while Job 2 is queued -> exactly one release, zero duplicate dispatch, replay equality!
-        let (tx1, rx1) = mpsc::channel();
-        sched.submit_job(JobSpec { id: JobId(1), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx1 });
-        let lease1 = rx1.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
-        let dispatches_j2 = Arc::new(AtomicU64::new(0));
-        let d2_clone = Arc::clone(&dispatches_j2);
-        let (tx2, rx2) = mpsc::channel();
-        sched.submit_job(
-            JobSpec { id: JobId(2), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
-            JobMeta::default(),
-            JobAction::OnDispatch(Box::new(move |res| { if res.is_ok() { d2_clone.fetch_add(1, Ordering::AcqRel); } let _ = tx2.send(res); })),
-        );
-        let fired = Arc::new(AtomicBool::new(false));
-        let f_clone = Arc::clone(&fired);
-        sched.inject_next_wal_failure_when(move |ev| matches!(ev, CoreEvent::JobFinished { job_id: JobId(1), .. }) && !f_clone.swap(true, Ordering::AcqRel));
-        lease1.finish(true, "");
-        let grant2 = rx2.recv_timeout(Duration::from_secs(3)).expect("j2 dispatched after WAL recovery").expect("j2 ok");
-        assert!(fired.load(Ordering::Acquire));
-        assert_eq!(dispatches_j2.load(Ordering::Acquire), 1, "exactly one dispatch after JobFinished WAL recovery");
-        grant2.finish(true, "");
-        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
-        let rep1 = sched.replay(None).expect("replay after JobFinished recovery");
-        assert!(rep1.hash_matches && rep1.mismatches.is_empty(), "rep1={rep1:?}");
-
-        // (b) Persistent WAL failure halts new SubmitJob admissions cleanly until cleared!
-        let (tx3, rx3) = mpsc::channel();
-        sched.submit_job(JobSpec { id: JobId(3), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx3 });
-        let lease3 = rx3.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
-        let hold_fail = Arc::new(AtomicBool::new(true));
-        let hf_clone = Arc::clone(&hold_fail);
-        sched.inject_next_wal_failure_when(move |ev| matches!(ev, CoreEvent::JobFinished { job_id: JobId(3), .. }) && hf_clone.load(Ordering::Acquire));
-        lease3.finish(true, "");
-        std::thread::sleep(Duration::from_millis(40));
-        let (tx4, rx4) = mpsc::channel();
-        sched.submit_job(JobSpec { id: JobId(4), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx4 });
-        assert!(rx4.recv_timeout(Duration::from_secs(2)).expect("j4 reply").is_err(), "new admissions must halt while WAL recovery is pending");
-        hold_fail.store(false, Ordering::Release);
-        assert!(sched.replay(None).expect("replay after halt recovery").hash_matches);
-        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
-
-        // (c) One-shot WAL failure on WorkerExited(gpu 0, inc 1) -> retained & flushed, exact respawn at inc 2, replay equality!
-        let fired_exit = Arc::new(AtomicBool::new(false));
-        let fe_clone = Arc::clone(&fired_exit);
-        sched.inject_next_wal_failure_when(move |ev| matches!(ev, CoreEvent::WorkerExited { worker_incarnation: 1, .. }) && !fe_clone.swap(true, Ordering::AcqRel));
+        let sched = start(&spawner);
+        let spans = runs(submit(&sched, 1));
+        let (second, third) = (submit(&sched, 2), submit(&sched, 3));
+        unwritable(&wal);
+        spans.finish(true, "");
+        runs(second).finish(true, "");
+        runs(third).finish(true, "");
+        runs(submit(&sched, 4)).finish(true, "");
+        replays(&sched);
         let _ = spawner.peer_streams.lock().unwrap().get(&(gpu_id(0), 1)).unwrap().lock().unwrap().shutdown(std::net::Shutdown::Both);
-        assert!(wait_until(Duration::from_secs(3), || fired_exit.load(Ordering::Acquire) && sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
-        let rep2 = sched.replay(None).expect("replay after WorkerExited recovery");
-        assert!(rep2.hash_matches && rep2.mismatches.is_empty(), "rep2={rep2:?}");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
+        runs(submit(&sched, 5)).finish(true, "");
+        replays(&sched);
         sched.stop();
+
+        let sched = start(&MockSpawner::new());
+        runs(submit(&sched, 1)).finish(true, "");
+        replays(&sched);
+        sched.stop();
+    }
+
+    #[test]
+    fn a_log_that_cant_be_written_stops_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        runs_go_on_without_a_log(dir.path(), |wal| {
+            let refuses = "CREATE TRIGGER full BEFORE INSERT ON events BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END";
+            rusqlite::Connection::open(wal).unwrap().execute_batch(refuses).unwrap();
+        });
+    }
+
+    /// The same on a disk that is full.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a disk of its own, e.g. `sudo mount -t tmpfs -o size=4m,mode=777 none /mnt/small`, named by COZY_TEST_SMALL_DISK"]
+    fn a_full_disk_stops_no_run() {
+        use std::io::Write as _;
+        let disk = PathBuf::from(std::env::var_os("COZY_TEST_SMALL_DISK").expect("COZY_TEST_SMALL_DISK"));
+        let dir = tempfile::tempdir_in(&disk).unwrap();
+        let mut rest = std::fs::File::create(dir.path().join("rest")).unwrap();
+        let full = |error: io::Error| assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        runs_go_on_without_a_log(dir.path(), |_| (0..1 << 14).try_for_each(|_| rest.write_all(&[7; 4096])).map_or_else(full, |()| panic!("{} is too large", disk.display())));
+        full(std::fs::write(dir.path().join("more"), [7; 4096]).unwrap_err());
     }
 
     #[test]

@@ -27,21 +27,23 @@ pub struct EventRecord { pub seq: u64, pub boot_id: u64, pub tick_ms: u64, pub e
 pub struct CoreSnapshot { pub boot_id: u64, pub seq: u64, pub state_hash: u64, pub core_json: String }
 
 enum Backend {
-    Sqlite { conn: Connection, active_boot_id: u64, next_seq: u64, since_snap: usize },
-    Memory { boots: VecDeque<BootBoundary>, records: VecDeque<EventRecord>, snapshots: VecDeque<CoreSnapshot>, active_boot_id: u64, next_seq: u64, since_snap: usize },
+    Sqlite(Connection),
+    Memory { records: VecDeque<EventRecord>, snapshots: VecDeque<CoreSnapshot> },
 }
 
-/// Exclusive single-writer scheduler WAL backed by SQLite (persistent) or a `VecDeque` ring (`zero_trace`).
+/// Exclusive single-writer scheduler WAL backed by SQLite (persistent) or a `VecDeque` ring (`zero_trace`, or a file that can't be
+/// written). Only `cozy machine replay` reads it, so it never holds up or refuses what it records.
 pub struct SchedulerEventLog {
     backend: Backend,
+    active_boot_id: u64,
+    next_seq: u64,
+    since_snap: usize,
     max_events: usize,
     snapshot_interval: usize,
     /// Ephemeral in-memory map of `(redacted_reason, raw_reason)` for currently-running jobs whose
     /// `Event::CancelJob` stored a redacted `RunningJob.canceling` in `Core` state. Never persisted
     /// to SQLite, `snapshots.core_json`, or `Core::state_hash()`; cleared on job termination or boot.
     pending_cancel_reasons: BTreeMap<JobId, (String, String)>,
-    #[cfg(test)]
-    fail_next_matching: Option<Box<dyn FnMut(&Event) -> bool + Send>>,
 }
 
 fn db_io(e: rusqlite::Error) -> io::Error { io::Error::other(format!("scheduler WAL sqlite error: {e}")) }
@@ -191,98 +193,99 @@ fn restore_raw_command_reasons(restore: RawReasonRestore, wal_ev: &Event, core: 
     }
 }
 
-fn resolve_boot(ev: &Event, active_boot_id: u64) -> io::Result<(u64, Option<BootBoundary>)> {
-    match ev {
-        Event::BootTopology { topology, host_budget_limit_bytes, .. } => {
-            let boot_id = active_boot_id.saturating_add(1);
-            Ok((boot_id, Some(BootBoundary { boot_id, started_unix_ms: unix_now_ms(), host_budget_bytes: *host_budget_limit_bytes, topology: topology.clone() })))
-        }
-        _ if active_boot_id > 0 => Ok((active_boot_id, None)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "scheduler WAL has no active boot boundary")),
-    }
-}
-
-fn put_snapshot_sqlite(tx: &rusqlite::Transaction<'_>, boot_id: u64, seq: u64, hash: u64, core: &Core) -> io::Result<()> {
+fn put_snapshot_sqlite(tx: &rusqlite::Transaction<'_>, snap: &CoreSnapshot) -> io::Result<()> {
     tx.execute("INSERT OR REPLACE INTO snapshots (boot_id, seq, state_hash, core_json) VALUES (?1, ?2, ?3, ?4)",
-        params![boot_id as i64, seq as i64, hash as i64, serde_json::to_string(core).map_err(json_io)?]).map_err(db_io)?;
+        params![snap.boot_id as i64, snap.seq as i64, snap.state_hash as i64, snap.core_json]).map_err(db_io)?;
     Ok(())
 }
 
+/// Opens the file, with the last boot and the last entry in it.
+fn open_sqlite(db_path: &Path) -> io::Result<(Connection, u64, u64)> {
+    if let Some(p) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(p)?; }
+    let conn = Connection::open(db_path).map_err(db_io)?;
+    platform::durable::set_mode(db_path, 0o600)?;
+    // A record of decisions for `cozy machine replay`, never read to run anything: a power loss may cost its last events,
+    // so no decision waits for the disk.
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+         CREATE TABLE IF NOT EXISTS boots (boot_id INTEGER PRIMARY KEY, started_unix_ms INTEGER NOT NULL, host_budget_bytes INTEGER NOT NULL, topology_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, boot_id INTEGER NOT NULL, tick_ms INTEGER NOT NULL, event_json TEXT NOT NULL, post_state_hash INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_events_boot_seq ON events(boot_id, seq);
+         CREATE TABLE IF NOT EXISTS snapshots (boot_id INTEGER NOT NULL, seq INTEGER NOT NULL, state_hash INTEGER NOT NULL, core_json TEXT NOT NULL, PRIMARY KEY (boot_id, seq));",
+    ).map_err(db_io)?;
+    let max_u64 = |sql: &str| -> io::Result<u64> { Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0)).map_err(db_io)?.max(0) as u64) };
+    let boot_id = max_u64("SELECT COALESCE(MAX(boot_id), 0) FROM boots")?;
+    let seq = max_u64("SELECT COALESCE(MAX(seq), 0) FROM events")?.max(max_u64("SELECT COALESCE(MAX(seq), 0) FROM snapshots")?);
+    Ok((conn, boot_id, seq))
+}
+
+fn say_unwritten(error: &io::Error) {
+    tracing::warn!(%error, "the scheduler's log can't be written: runs go on, and what `cozy machine replay` reads is kept in memory until the next start");
+}
+
+fn snapshot(rec: &EventRecord, core: &Core) -> io::Result<CoreSnapshot> {
+    Ok(CoreSnapshot { boot_id: rec.boot_id, seq: rec.seq, state_hash: rec.post_state_hash, core_json: serde_json::to_string(core).map_err(json_io)? })
+}
+
 impl SchedulerEventLog {
-    pub fn open(path: Option<&Path>, zero_trace: bool) -> io::Result<Self> { Self::open_with_limits(path, zero_trace, MAX_WAL_EVENTS, SNAPSHOT_INTERVAL_EVENTS) }
-    pub fn in_memory() -> Self { Self::open_with_limits(None, true, MAX_WAL_EVENTS, SNAPSHOT_INTERVAL_EVENTS).expect("in-memory WAL") }
+    pub fn open(path: Option<&Path>, zero_trace: bool) -> Self { Self::open_with_limits(path, zero_trace, MAX_WAL_EVENTS, SNAPSHOT_INTERVAL_EVENTS) }
 
-    pub fn open_with_limits(path: Option<&Path>, zero_trace: bool, max_events: usize, snapshot_interval: usize) -> io::Result<Self> {
+    pub fn open_with_limits(path: Option<&Path>, zero_trace: bool, max_events: usize, snapshot_interval: usize) -> Self {
         let (max_events, snapshot_interval) = (max_events.max(1), snapshot_interval.clamp(1, (max_events / 2).max(1)));
-        let backend = match (zero_trace, path) {
-            (false, Some(db_path)) => {
-                if let Some(p) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(p)?; }
-                let conn = Connection::open(db_path).map_err(db_io)?;
-                platform::durable::set_mode(db_path, 0o600)?;
-                // A record of decisions for `cozy machine replay`, never read to run anything: a power loss may cost its last events,
-                // so no decision waits for the disk.
-                conn.execute_batch(
-                    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
-                     CREATE TABLE IF NOT EXISTS boots (boot_id INTEGER PRIMARY KEY, started_unix_ms INTEGER NOT NULL, host_budget_bytes INTEGER NOT NULL, topology_json TEXT NOT NULL);
-                     CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, boot_id INTEGER NOT NULL, tick_ms INTEGER NOT NULL, event_json TEXT NOT NULL, post_state_hash INTEGER NOT NULL);
-                     CREATE INDEX IF NOT EXISTS idx_events_boot_seq ON events(boot_id, seq);
-                     CREATE TABLE IF NOT EXISTS snapshots (boot_id INTEGER NOT NULL, seq INTEGER NOT NULL, state_hash INTEGER NOT NULL, core_json TEXT NOT NULL, PRIMARY KEY (boot_id, seq));",
-                ).map_err(db_io)?;
-                let max_u64 = |sql: &str| -> io::Result<u64> { Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0)).map_err(db_io)?.max(0) as u64) };
-                let active_boot_id = max_u64("SELECT COALESCE(MAX(boot_id), 0) FROM boots")?;
-                let next_seq = max_u64("SELECT COALESCE(MAX(seq), 0) FROM events")?.max(max_u64("SELECT COALESCE(MAX(seq), 0) FROM snapshots")?).saturating_add(1);
-                Backend::Sqlite { conn, active_boot_id, next_seq, since_snap: 0 }
-            }
-            _ => Backend::Memory { boots: VecDeque::new(), records: VecDeque::new(), snapshots: VecDeque::new(), active_boot_id: 0, next_seq: 1, since_snap: 0 },
-        };
-        Ok(Self {
-            backend,
-            max_events,
-            snapshot_interval,
-            pending_cancel_reasons: BTreeMap::new(),
-            #[cfg(test)]
-            fail_next_matching: None,
-        })
+        let file = path.filter(|_| !zero_trace).and_then(|path| open_sqlite(path).inspect_err(say_unwritten).ok());
+        let (backend, active_boot_id, last_seq) = file.map_or_else(|| (Backend::Memory { records: VecDeque::new(), snapshots: VecDeque::new() }, 0, 0), |(conn, boot_id, seq)| (Backend::Sqlite(conn), boot_id, seq));
+        Self { backend, active_boot_id, next_seq: last_seq.saturating_add(1), since_snap: 0, max_events, snapshot_interval, pending_cancel_reasons: BTreeMap::new() }
     }
 
-    #[cfg(test)]
-    pub fn inject_next_failure_when(&mut self, pred: impl FnMut(&Event) -> bool + Send + 'static) {
-        self.fail_next_matching = Some(Box::new(pred));
-    }
+    pub fn active_boot_id(&self) -> u64 { self.active_boot_id }
 
-    pub fn active_boot_id(&self) -> u64 {
-        match &self.backend { Backend::Sqlite { active_boot_id, .. } | Backend::Memory { active_boot_id, .. } => *active_boot_id }
-    }
-
-    /// Atomically apply `event` to `core` at `tick` and record `post_state_hash`.
-    /// Fails closed on any disk write error without mutating `core` or advancing sequence counters.
-    pub fn apply_and_record(&mut self, core: &mut Core, tick: Tick, event: Event) -> io::Result<Vec<Command>> {
-        #[cfg(test)]
-        if let Some(pred) = self.fail_next_matching.as_mut() {
-            if pred(&event) {
-                return Err(io::Error::other("injected scheduler WAL write failure"));
-            }
-        }
+    /// Applies `event` to `core` at `tick` and records it with the state it left. An entry the file doesn't take is no reason to stop:
+    /// from then on the log is kept in memory, beginning with that state.
+    pub fn apply_and_record(&mut self, core: &mut Core, tick: Tick, event: Event) -> Vec<Command> {
         let wal_event = redact_event_for_wal(&event);
-        let event_json = serde_json::to_string(&wal_event).map_err(json_io)?;
         let (core_event, restore) = split_event_for_core_apply(event, &wal_event);
-        let (max_events, snap_int) = (self.max_events, self.snapshot_interval);
-        let mut cmds = match &mut self.backend {
-            Backend::Memory { boots, records, snapshots, active_boot_id, next_seq, since_snap } => {
-                let (boot_id, new_boot) = resolve_boot(&core_event, *active_boot_id)?;
-                let (cmds, post_hash, seq) = (core.apply(tick, core_event), core.state_hash(), *next_seq);
-                if let Some(b) = new_boot { boots.push_back(b); *active_boot_id = boot_id; *since_snap = 0; }
-                records.push_back(EventRecord { seq, boot_id, tick_ms: tick.0, event_json, post_state_hash: post_hash });
-                (*next_seq, *since_snap) = (seq.saturating_add(1), *since_snap + 1);
-                if *since_snap >= snap_int {
-                    snapshots.push_back(CoreSnapshot { boot_id, seq, state_hash: post_hash, core_json: serde_json::to_string(core).map_err(json_io)? });
-                    *since_snap = 0;
-                }
-                if records.len() > max_events { boots.retain(|b| b.boot_id == boot_id); records.retain(|r| r.boot_id == boot_id); snapshots.retain(|s| s.boot_id == boot_id); }
+        let boot = match &wal_event {
+            Event::BootTopology { topology, host_budget_limit_bytes, .. } => {
+                (self.active_boot_id, self.since_snap) = (self.active_boot_id.saturating_add(1), 0);
+                Some(BootBoundary { boot_id: self.active_boot_id, started_unix_ms: unix_now_ms(), host_budget_bytes: *host_budget_limit_bytes, topology: topology.clone() })
+            }
+            _ => None,
+        };
+        let mut cmds = core.apply(tick, core_event);
+        if let Err(error) = self.record(core, tick, &wal_event, boot.as_ref()) {
+            say_unwritten(&error);
+            self.keep_in_memory(core);
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        restore_raw_command_reasons(restore, &wal_event, core, &mut self.pending_cancel_reasons, &mut cmds);
+        cmds
+    }
+
+    /// The log goes on in memory, from `core` as it is after the entry that wasn't written.
+    fn keep_in_memory(&mut self, core: &Core) {
+        let now = EventRecord { seq: self.next_seq, boot_id: self.active_boot_id, tick_ms: 0, event_json: String::new(), post_state_hash: core.state_hash() };
+        self.backend = Backend::Memory { records: VecDeque::new(), snapshots: snapshot(&now, core).into_iter().collect() };
+        self.since_snap = 0;
+    }
+
+    fn record(&mut self, core: &Core, tick: Tick, wal_event: &Event, boot: Option<&BootBoundary>) -> io::Result<()> {
+        let rec = EventRecord {
+            seq: self.next_seq, boot_id: self.active_boot_id, tick_ms: tick.0,
+            event_json: serde_json::to_string(wal_event).map_err(json_io)?, post_state_hash: core.state_hash(),
+        };
+        let (boot_id, seq) = (rec.boot_id, rec.seq);
+        let snap = (self.since_snap + 1 >= self.snapshot_interval).then(|| snapshot(&rec, core)).transpose()?;
+        self.since_snap = if snap.is_some() { 0 } else { self.since_snap + 1 };
+        let max_events = self.max_events;
+        match &mut self.backend {
+            Backend::Memory { records, snapshots } => {
+                records.push_back(rec.clone());
+                snapshots.extend(snap);
+                if records.len() > max_events { records.retain(|r| r.boot_id == boot_id); snapshots.retain(|s| s.boot_id == boot_id); }
                 if records.len() > max_events {
                     let cut = match snapshots.iter().find(|s| records.iter().filter(|r| r.seq > s.seq).count() <= max_events).map(|s| s.seq) {
                         Some(c) => c,
-                        None => { snapshots.push_back(CoreSnapshot { boot_id, seq, state_hash: post_hash, core_json: serde_json::to_string(core).map_err(json_io)? }); seq }
+                        None => { snapshots.push_back(snapshot(&rec, core)?); seq }
                     };
                     records.retain(|r| r.seq > cut);
                     snapshots.retain(|s| s.seq >= cut);
@@ -290,45 +293,37 @@ impl SchedulerEventLog {
                 while snapshots.len() > 3 {
                     if records.front().is_some_and(|first| snapshots.front().is_some_and(|s| s.seq < first.seq)) { snapshots.remove(1); } else { snapshots.pop_front(); }
                 }
-                cmds
             }
-            Backend::Sqlite { conn, active_boot_id, next_seq, since_snap } => {
-                let (boot_id, new_boot) = resolve_boot(&core_event, *active_boot_id)?;
-                let mut next_core = core.clone();
-                let (cmds, post_hash, seq) = (next_core.apply(tick, core_event), next_core.state_hash(), *next_seq);
-                let mut next_since = if new_boot.is_some() { 1 } else { *since_snap + 1 };
+            Backend::Sqlite(conn) => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_io)?;
-                if let Some(ref b) = new_boot {
+                if let Some(b) = boot {
                     tx.execute("INSERT INTO boots (boot_id, started_unix_ms, host_budget_bytes, topology_json) VALUES (?1, ?2, ?3, ?4)",
                         params![b.boot_id as i64, b.started_unix_ms as i64, b.host_budget_bytes as i64, serde_json::to_string(&b.topology).map_err(json_io)?]).map_err(db_io)?;
                 }
                 tx.execute("INSERT INTO events (seq, boot_id, tick_ms, event_json, post_state_hash) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![seq as i64, boot_id as i64, tick.0 as i64, event_json, post_hash as i64]).map_err(db_io)?;
-                if next_since >= snap_int { put_snapshot_sqlite(&tx, boot_id, seq, post_hash, &next_core)?; next_since = 0; }
-                let compacted = compact_sqlite(&tx, boot_id, seq, post_hash, &next_core, max_events)?;
+                    params![seq as i64, boot_id as i64, tick.0 as i64, rec.event_json, rec.post_state_hash as i64]).map_err(db_io)?;
+                if let Some(snap) = &snap { put_snapshot_sqlite(&tx, snap)?; }
+                let compacted = compact_sqlite(&tx, &rec, core, max_events)?;
                 tx.commit().map_err(db_io)?;
                 if compacted { let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())); }
-                (*core, *active_boot_id, *next_seq, *since_snap) = (next_core, boot_id, seq.saturating_add(1), next_since);
-                cmds
             }
-        };
-        restore_raw_command_reasons(restore, &wal_event, core, &mut self.pending_cancel_reasons, &mut cmds);
-        Ok(cmds)
+        }
+        Ok(())
     }
 
     pub fn replay(&self, from_seq: Option<u64>) -> io::Result<ReplayReport> { self.replay_boot(None, from_seq) }
 
     pub fn replay_boot(&self, boot_id: Option<u64>, from_seq: Option<u64>) -> io::Result<ReplayReport> {
         let (target, records, snapshots) = match &self.backend {
-            Backend::Memory { boots, records, snapshots, .. } => {
-                let target = boot_id.or_else(|| boots.back().map(|b| b.boot_id)).or_else(|| records.iter().map(|r| r.boot_id).max()).unwrap_or(0);
+            Backend::Memory { records, snapshots } => {
+                let target = boot_id.unwrap_or(self.active_boot_id);
                 let mut evs: Vec<_> = records.iter().filter(|r| r.boot_id == target).cloned().collect();
                 let mut snaps: Vec<_> = snapshots.iter().filter(|s| s.boot_id == target).cloned().collect();
                 evs.sort_by_key(|r| r.seq);
                 snaps.sort_by_key(|s| s.seq);
                 (target, evs, snaps)
             }
-            Backend::Sqlite { conn, .. } => {
+            Backend::Sqlite(conn) => {
                 let target = match boot_id { Some(id) => id, None => conn.query_row("SELECT COALESCE(MAX(boot_id), 0) FROM boots", [], |r| r.get::<_, i64>(0)).map_err(db_io)?.max(0) as u64 };
                 let mut stmt = conn.prepare("SELECT seq, boot_id, tick_ms, event_json, post_state_hash FROM events WHERE boot_id = ?1 ORDER BY seq ASC").map_err(db_io)?;
                 let evs = stmt.query_map(params![target as i64], |r| Ok(EventRecord {
@@ -347,7 +342,8 @@ impl SchedulerEventLog {
     }
 }
 
-fn compact_sqlite(tx: &rusqlite::Transaction<'_>, boot_id: u64, seq: u64, post_hash: u64, core: &Core, max_events: usize) -> io::Result<bool> {
+fn compact_sqlite(tx: &rusqlite::Transaction<'_>, rec: &EventRecord, core: &Core, max_events: usize) -> io::Result<bool> {
+    let boot_id = rec.boot_id;
     let total = tx.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)).map_err(db_io)?.max(0) as usize;
     let mut compacted = total > max_events;
     if compacted {
@@ -362,7 +358,7 @@ fn compact_sqlite(tx: &rusqlite::Transaction<'_>, boot_id: u64, seq: u64, post_h
             "SELECT s.seq FROM snapshots s WHERE s.boot_id = ?1 AND (SELECT COUNT(*) FROM events e WHERE e.boot_id = ?1 AND e.seq > s.seq) <= ?2 ORDER BY s.seq ASC LIMIT 1",
             params![boot_id as i64, max_events as i64], |r| r.get::<_, i64>(0).map(|v| v as u64),
         ).optional().map_err(db_io)?;
-        let cut = match cut_seq { Some(c) => c, None => { put_snapshot_sqlite(tx, boot_id, seq, post_hash, core)?; seq } };
+        let cut = match cut_seq { Some(c) => c, None => { put_snapshot_sqlite(tx, &snapshot(rec, core)?)?; rec.seq } };
         tx.execute("DELETE FROM events WHERE boot_id = ?1 AND seq <= ?2", params![boot_id as i64, cut as i64]).map_err(db_io)?;
         tx.execute("DELETE FROM snapshots WHERE boot_id = ?1 AND seq < ?2", params![boot_id as i64, cut as i64]).map_err(db_io)?;
     }
@@ -428,17 +424,17 @@ mod tests {
     fn sqlite_multi_boot_compaction_replay_and_tamper_rejection() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join(SCHEDULER_WAL_FILE);
-        let (mut core1, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 10, 4).unwrap());
-        for (t, ev) in [(0, boot_ev(1)), (1, reg_ev(0)), (2, Event::SubmitJob(job_spec(1))), (5, Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() })] { log.apply_and_record(&mut core1, Tick(t), ev).unwrap(); }
+        let (mut core1, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 10, 4));
+        for (t, ev) in [(0, boot_ev(1)), (1, reg_ev(0)), (2, Event::SubmitJob(job_spec(1))), (5, Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() })] { log.apply_and_record(&mut core1, Tick(t), ev); }
         assert_eq!(log.active_boot_id(), 1);
         drop(log);
 
-        let (mut core2, mut log2) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 10, 4).unwrap());
-        log2.apply_and_record(&mut core2, Tick(0), boot_ev(2)).unwrap();
-        for i in 0..2 { log2.apply_and_record(&mut core2, Tick(1 + u64::from(i)), reg_ev(i)).unwrap(); }
+        let (mut core2, mut log2) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 10, 4));
+        log2.apply_and_record(&mut core2, Tick(0), boot_ev(2));
+        for i in 0..2 { log2.apply_and_record(&mut core2, Tick(1 + u64::from(i)), reg_ev(i)); }
         for i in 1..=6u64 {
-            log2.apply_and_record(&mut core2, Tick(10 * i), Event::SubmitJob(job_spec(100 + i))).unwrap();
-            log2.apply_and_record(&mut core2, Tick(10 * i + 5), Event::JobFinished { job_id: JobId(100 + i), ok: true, detail: String::new() }).unwrap();
+            log2.apply_and_record(&mut core2, Tick(10 * i), Event::SubmitJob(job_spec(100 + i)));
+            log2.apply_and_record(&mut core2, Tick(10 * i + 5), Event::JobFinished { job_id: JobId(100 + i), ok: true, detail: String::new() });
         }
         let report = log2.replay(None).unwrap();
         assert_eq!((report.boot_id, report.hash_matches, report.final_state_hash, report.expected_state_hash), (2, true, core2.state_hash(), core2.state_hash()));
@@ -460,12 +456,12 @@ mod tests {
     #[test]
     fn zero_trace_never_touches_disk_and_replays_ring_buffer() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&dir.path().join(SCHEDULER_WAL_FILE)), true, 8, 4).unwrap());
-        log.apply_and_record(&mut core, Tick(0), boot_ev(1)).unwrap();
-        log.apply_and_record(&mut core, Tick(1), reg_ev(0)).unwrap();
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&dir.path().join(SCHEDULER_WAL_FILE)), true, 8, 4));
+        log.apply_and_record(&mut core, Tick(0), boot_ev(1));
+        log.apply_and_record(&mut core, Tick(1), reg_ev(0));
         for i in 1..=6u64 {
-            log.apply_and_record(&mut core, Tick(10 * i), Event::SubmitJob(job_spec(i))).unwrap();
-            log.apply_and_record(&mut core, Tick(10 * i + 2), Event::JobFinished { job_id: JobId(i), ok: true, detail: String::new() }).unwrap();
+            log.apply_and_record(&mut core, Tick(10 * i), Event::SubmitJob(job_spec(i)));
+            log.apply_and_record(&mut core, Tick(10 * i + 2), Event::JobFinished { job_id: JobId(i), ok: true, detail: String::new() });
         }
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "zero_trace must create ZERO disk files");
         let report = log.replay(None).unwrap();
@@ -474,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn pure_replay_from_isolates_latest_boot_and_fail_closed_on_write_error() {
+    fn pure_replay_from_isolates_latest_boot() {
         let (mut c1, mut c2, e1, e2) = (Core::new(), Core::new(), boot_ev(1), boot_ev(2));
         c1.apply(Tick(0), e1.clone());
         c2.apply(Tick(0), e2.clone());
@@ -483,19 +479,46 @@ mod tests {
         let rep = replay_from(&[r1, r2], None, None);
         assert_eq!((rep.boot_id, rep.events_replayed, rep.hash_matches, rep.final_state_hash), (2, 1, true, c2.state_hash()));
 
+    }
+
+    /// The file can't be opened, or takes no entry any more: everything is decided as without a log, and what followed is replayed.
+    #[test]
+    fn a_log_that_cant_be_written_changes_no_decision() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(SchedulerEventLog::open(Some(dir.path()), false).is_err());
-        let (mut mem, mut c) = (SchedulerEventLog::in_memory(), Core::new());
-        let before = c.state_hash();
-        assert!(mem.apply_and_record(&mut c, Tick(1), Event::SubmitJob(job_spec(9))).is_err());
-        assert_eq!(c.state_hash(), before);
+        let events = |from: u64| (from..from + 40).flat_map(|i| [(10 * i, Event::SubmitJob(job_spec(i))), (10 * i + 5, Event::JobFinished { job_id: JobId(i), ok: true, detail: String::new() })]);
+        // A folder lies where the file should be.
+        let nowhere = dir.path().join("folder");
+        std::fs::create_dir(&nowhere).unwrap();
+        let db = dir.path().join(SCHEDULER_WAL_FILE);
+        for path in [&nowhere, &db] {
+            let (mut core, mut alone) = (Core::new(), Core::new());
+            let mut log = SchedulerEventLog::open_with_limits(Some(path), false, 16, 4);
+            let mut takes = |log: &mut SchedulerEventLog, at: u64, event: Event| assert_eq!(log.apply_and_record(&mut core, Tick(at), event.clone()), alone.apply(Tick(at), event));
+            takes(&mut log, 0, boot_ev(1));
+            takes(&mut log, 1, reg_ev(0));
+            events(1).for_each(|(at, event)| takes(&mut log, at, event));
+            if let Backend::Sqlite(conn) = &log.backend {
+                conn.execute_batch("CREATE TRIGGER full BEFORE INSERT ON events BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END").unwrap();
+            }
+            events(50).for_each(|(at, event)| takes(&mut log, at, event));
+            assert!(matches!(log.backend, Backend::Memory { .. }));
+            let report = log.replay(None).unwrap();
+            assert_eq!((report.boot_id, report.hash_matches, report.final_state_hash), (1, true, core.state_hash()));
+            assert!(report.events_replayed > 0);
+        }
+        // The next start goes on in the file.
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 16, 4));
+        Connection::open(&db).unwrap().execute_batch("DROP TRIGGER full").unwrap();
+        log.apply_and_record(&mut core, Tick(0), boot_ev(1));
+        assert!(matches!(log.backend, Backend::Sqlite(_)));
+        assert_eq!((log.active_boot_id(), log.replay(None).unwrap().hash_matches), (2, true));
     }
 
     #[test]
     fn wal_redacts_private_project_failure_text_while_preserving_replay_determinism() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join(SCHEDULER_WAL_FILE);
-        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 2).unwrap());
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 2));
 
         let sentinels = [
             "SECRET_PRIVATE_PROMPT_ALPHA_991",
@@ -506,54 +529,54 @@ mod tests {
             "SECRET_NCCL_ERR_ZETA_446",
         ];
 
-        log.apply_and_record(&mut core, Tick(0), boot_ev(1)).unwrap();
-        log.apply_and_record(&mut core, Tick(1), reg_ev(0)).unwrap();
+        log.apply_and_record(&mut core, Tick(0), boot_ev(1));
+        log.apply_and_record(&mut core, Tick(1), reg_ev(0));
 
         // 1. JobFinished with private-project failure text: WAL redacts it, while caller FailJob keeps detail!
-        log.apply_and_record(&mut core, Tick(2), Event::SubmitJob(job_spec(1))).unwrap();
+        log.apply_and_record(&mut core, Tick(2), Event::SubmitJob(job_spec(1)));
         let fail_cmds = log.apply_and_record(&mut core, Tick(3), Event::JobFinished {
             job_id: JobId(1),
             ok: false,
             detail: format!("executor stderr: failed rendering {}", sentinels[0]),
-        }).unwrap();
+        });
         assert!(fail_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(1), reason } if reason.contains(sentinels[0]))));
 
         // 2. PlanFailed with private path/error text.
         log.apply_and_record(&mut core, Tick(4), Event::PlanFailed {
             job_id: JobId(99),
             reason: format!("plan error in /private/{}", sentinels[1]),
-        }).unwrap();
+        });
 
         // 3. CancelJob on a running job (stored in Core::running.canceling -> hits snapshots.core_json!).
-        log.apply_and_record(&mut core, Tick(5), Event::SubmitJob(job_spec(2))).unwrap();
+        log.apply_and_record(&mut core, Tick(5), Event::SubmitJob(job_spec(2)));
         log.apply_and_record(&mut core, Tick(6), Event::CancelJob {
             job_id: JobId(2),
             reason: format!("user canceled {}", sentinels[2]),
-        }).unwrap();
+        });
         log.apply_and_record(&mut core, Tick(7), Event::JobFinished {
             job_id: JobId(2),
             ok: false,
             detail: format!("canceled with stderr {}", sentinels[0]),
-        }).unwrap();
+        });
 
         // 4. GpuFault and WorkerExited (stored in GpuState::Out -> hits snapshots.core_json!).
         log.apply_and_record(&mut core, Tick(8), Event::GpuFault {
             gpu: gpu(0),
             reason: format!("nvml xid during {}", sentinels[3]),
-        }).unwrap();
-        log.apply_and_record(&mut core, Tick(9), Event::GpuRecovered { gpu: gpu(0) }).unwrap();
+        });
+        log.apply_and_record(&mut core, Tick(9), Event::GpuRecovered { gpu: gpu(0) });
         log.apply_and_record(&mut core, Tick(10), Event::WorkerExited {
             gpu: gpu(0),
             worker_incarnation: 1,
             reason: format!("sigkill trace {}", sentinels[4]),
-        }).unwrap();
+        });
         log.apply_and_record(&mut core, Tick(11), Event::WorkerRegistered {
             gpu: gpu(0), worker_incarnation: 2, step_yield: true, nccl_version: 22300,
-        }).unwrap();
+        });
         log.apply_and_record(&mut core, Tick(12), Event::NcclInitFailed {
             comm_id: 1, comm_generation: 1, gang_gpus: vec![gpu(0)], gpu: gpu(0), worker_incarnation: 2,
             detail: format!("nccl err {}", sentinels[5]),
-        }).unwrap();
+        });
 
         // Replay must remain 100% deterministic with exact state_hash equality!
         let report = log.replay(None).unwrap();
@@ -585,56 +608,56 @@ mod tests {
     fn wal_preserves_user_visible_reasons_on_cancel_fault_and_exit_while_keeping_disk_redacted() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join(SCHEDULER_WAL_FILE);
-        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 2).unwrap());
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 2));
         let sentinels = ["PRIVATE_QUEUED_CANCEL_101", "PRIVATE_CUDA_XID_202", "PRIVATE_STDERR_303", "PRIVATE_RUNNING_CANCEL_404"];
         let start_gang = |log: &mut SchedulerEventLog, core: &mut Core, id: u64, t: u64| -> (u64, u64) {
             let spec = JobSpec { id: JobId(id), priority: Priority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() };
-            let mint = log.apply_and_record(core, Tick(t), Event::SubmitJob(spec)).unwrap();
+            let mint = log.apply_and_record(core, Tick(t), Event::SubmitJob(spec));
             let (cid, cgen) = mint.iter().find_map(|c| match c { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => Some((*comm_id, *comm_generation)), _ => None }).expect("mint");
             let gpus = vec![gpu(0), gpu(1)];
-            log.apply_and_record(core, Tick(t + 1), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), unique_id_b64: "uid".into(), worker_incarnation: 1 }).unwrap();
-            for i in 0..2 { log.apply_and_record(core, Tick(t + 2 + u64::from(i)), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), gpu: gpu(i), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }).unwrap(); }
+            log.apply_and_record(core, Tick(t + 1), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), unique_id_b64: "uid".into(), worker_incarnation: 1 });
+            for i in 0..2 { log.apply_and_record(core, Tick(t + 2 + u64::from(i)), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), gpu: gpu(i), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }); }
             (cid, cgen)
         };
 
-        for (t, ev) in [(0, boot_ev(2)), (1, reg_ev(0)), (2, reg_ev(1))] { log.apply_and_record(&mut core, Tick(t), ev).unwrap(); }
+        for (t, ev) in [(0, boot_ev(2)), (1, reg_ev(0)), (2, reg_ev(1))] { log.apply_and_record(&mut core, Tick(t), ev); }
 
         // 1. Queued CancelJob preserves raw reason on FailJob.
         let (cid1, cgen1) = start_gang(&mut log, &mut core, 10, 3);
-        log.apply_and_record(&mut core, Tick(8), Event::SubmitJob(job_spec(11))).unwrap();
+        log.apply_and_record(&mut core, Tick(8), Event::SubmitJob(job_spec(11)));
         let raw_q_cancel = format!("user canceled queued job {}", sentinels[0]);
-        let q_cmds = log.apply_and_record(&mut core, Tick(9), Event::CancelJob { job_id: JobId(11), reason: raw_q_cancel.clone() }).unwrap();
+        let q_cmds = log.apply_and_record(&mut core, Tick(9), Event::CancelJob { job_id: JobId(11), reason: raw_q_cancel.clone() });
         assert!(q_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(11), reason } if *reason == raw_q_cancel)));
 
         // 2. GpuFault preserves raw CUDA Xid on FailJob + surviving-rank CancelWorkerJob + AbortNcclComm, keeping Core redacted.
         let raw_fault = format!("CUDA Xid 79 fallen off bus ({})", sentinels[1]);
         let fault_msg = format!("gpu {} fault: {raw_fault}", gpu(0));
-        let f_cmds = log.apply_and_record(&mut core, Tick(10), Event::GpuFault { gpu: gpu(0), reason: raw_fault.clone() }).unwrap();
+        let f_cmds = log.apply_and_record(&mut core, Tick(10), Event::GpuFault { gpu: gpu(0), reason: raw_fault.clone() });
         assert!(f_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(10), reason } if *reason == fault_msg)));
         assert!(f_cmds.iter().any(|c| matches!(c, Command::CancelWorkerJob { job_id: JobId(10), gpu: g, reason, .. } if *g == gpu(1) && *reason == fault_msg)));
         assert!(f_cmds.iter().any(|c| matches!(c, Command::AbortNcclComm { gpu: g, reason, .. } if *g == gpu(1) && *reason == raw_fault)));
         assert!(matches!(core.gpu_state(&gpu(0)), Some(GpuState::Out { reason }) if reason == "gpu_hardware_fault"));
 
-        log.apply_and_record(&mut core, Tick(11), Event::NcclCommAborted { comm_id: cid1, comm_generation: cgen1, gang_gpus: vec![gpu(0), gpu(1)], gpu: gpu(1), worker_incarnation: 1 }).unwrap();
-        log.apply_and_record(&mut core, Tick(12), Event::GpuRecovered { gpu: gpu(0) }).unwrap();
+        log.apply_and_record(&mut core, Tick(11), Event::NcclCommAborted { comm_id: cid1, comm_generation: cgen1, gang_gpus: vec![gpu(0), gpu(1)], gpu: gpu(1), worker_incarnation: 1 });
+        log.apply_and_record(&mut core, Tick(12), Event::GpuRecovered { gpu: gpu(0) });
 
         // 3. WorkerExited preserves raw stderr crash on FailJob + surviving-rank CancelWorkerJob + AbortNcclComm, keeping Core redacted.
         let _ = start_gang(&mut log, &mut core, 12, 13);
         let raw_exit = format!("worker exited with SIGSEGV: stderr {}", sentinels[2]);
         let exit_msg = format!("gpu {} fault: {raw_exit}", gpu(1));
-        let e_cmds = log.apply_and_record(&mut core, Tick(20), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: raw_exit.clone() }).unwrap();
+        let e_cmds = log.apply_and_record(&mut core, Tick(20), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: raw_exit.clone() });
         assert!(e_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(12), reason } if *reason == exit_msg)));
         assert!(e_cmds.iter().any(|c| matches!(c, Command::CancelWorkerJob { job_id: JobId(12), gpu: g, reason, .. } if *g == gpu(0) && *reason == exit_msg)));
         assert!(e_cmds.iter().any(|c| matches!(c, Command::AbortNcclComm { gpu: g, reason, .. } if *g == gpu(0) && *reason == raw_exit)));
         assert!(matches!(core.gpu_state(&gpu(1)), Some(GpuState::Out { reason }) if reason == "worker_exited"));
 
         // 4. Running CancelJob + JobFinished preserve raw cancel reason on CancelWorkerJob & FailJob while Core.canceling stays redacted.
-        log.apply_and_record(&mut core, Tick(21), Event::SubmitJob(job_spec(13))).unwrap();
+        log.apply_and_record(&mut core, Tick(21), Event::SubmitJob(job_spec(13)));
         let raw_run_cancel = format!("user canceled active job {}", sentinels[3]);
-        let rc_cmds = log.apply_and_record(&mut core, Tick(22), Event::CancelJob { job_id: JobId(13), reason: raw_run_cancel.clone() }).unwrap();
+        let rc_cmds = log.apply_and_record(&mut core, Tick(22), Event::CancelJob { job_id: JobId(13), reason: raw_run_cancel.clone() });
         assert!(rc_cmds.iter().any(|c| matches!(c, Command::CancelWorkerJob { job_id: JobId(13), gpu: g, reason, .. } if *g == gpu(0) && *reason == raw_run_cancel)));
         assert_eq!(core.running.get(&JobId(13)).and_then(|r| r.canceling.as_deref()), Some("canceled"));
-        let fin_cmds = log.apply_and_record(&mut core, Tick(23), Event::JobFinished { job_id: JobId(13), ok: false, detail: "worker stopped".into() }).unwrap();
+        let fin_cmds = log.apply_and_record(&mut core, Tick(23), Event::JobFinished { job_id: JobId(13), ok: false, detail: "worker stopped".into() });
         assert!(fin_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(13), reason } if *reason == raw_run_cancel)));
         assert!(log.pending_cancel_reasons.is_empty());
 
@@ -664,7 +687,7 @@ mod tests {
     fn wal_replay_determinism_across_unified_pause_expand_and_shrink_with_snapshots() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join(SCHEDULER_WAL_FILE);
-        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 3).unwrap());
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 3));
         let h3 = JobSpec {
             id: JobId(2), priority: Priority::Normal, model_key: "minimax-h3".into(),
             allowed_widths: vec![1, 2], is_gang_capable: true, total_steps: Some(20),
@@ -674,25 +697,25 @@ mod tests {
         let mut blk = job_spec(1);
         blk.preferred_gpus = vec![gpu(0)];
         for (t, ev) in [(0, boot_ev(2)), (1, reg_ev(0)), (2, reg_ev(1)), (3, Event::SubmitJob(blk)), (4, Event::SubmitJob(h3))] {
-            log.apply_and_record(&mut core, Tick(t), ev).unwrap();
+            log.apply_and_record(&mut core, Tick(t), ev);
         }
-        log.apply_and_record(&mut core, Tick(5), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: executor_api::StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) }).unwrap();
+        log.apply_and_record(&mut core, Tick(5), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: executor_api::StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) });
         // GPU 0 finishes -> H3 yields to expand [1] -> [0, 1].
-        let fin = log.apply_and_record(&mut core, Tick(10), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() }).unwrap();
+        let fin = log.apply_and_record(&mut core, Tick(10), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
         assert!(fin.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(2), .. })));
-        let p1 = log.apply_and_record(&mut core, Tick(11), Event::JobPaused { job_id: JobId(2), state_bytes: 20 << 20, next_step: 2, total_steps: 20 }).unwrap();
+        let p1 = log.apply_and_record(&mut core, Tick(11), Event::JobPaused { job_id: JobId(2), state_bytes: 20 << 20, next_step: 2, total_steps: 20 });
         let (cid, cgen) = p1.iter().find_map(|c| match c { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => Some((*comm_id, *comm_generation)), _ => None }).expect("mint");
-        log.apply_and_record(&mut core, Tick(12), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 }).unwrap();
+        log.apply_and_record(&mut core, Tick(12), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 });
         for i in 0..2 {
-            log.apply_and_record(&mut core, Tick(13 + u64::from(i)), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], gpu: gpu(i), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }).unwrap();
+            log.apply_and_record(&mut core, Tick(13 + u64::from(i)), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], gpu: gpu(i), worker_incarnation: 1, comm_vram_bytes: 64 << 20 });
         }
-        log.apply_and_record(&mut core, Tick(16), Event::JobProgress { job_id: JobId(2), gpu: gpu(0), phase: executor_api::StagePhase::Denoise, step_ms: Some(1_200), remaining_ms: Some(20_400) }).unwrap();
+        log.apply_and_record(&mut core, Tick(16), Event::JobProgress { job_id: JobId(2), gpu: gpu(0), phase: executor_api::StagePhase::Denoise, step_ms: Some(1_200), remaining_ms: Some(20_400) });
         // Interactive job arrives -> H3 shrinks [0, 1] -> [0].
         let mut inter = job_spec(3);
         inter.priority = Priority::Interactive;
-        let shrink = log.apply_and_record(&mut core, Tick(20), Event::SubmitJob(inter)).unwrap();
+        let shrink = log.apply_and_record(&mut core, Tick(20), Event::SubmitJob(inter));
         assert!(shrink.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(2), .. })));
-        let p2 = log.apply_and_record(&mut core, Tick(22), Event::JobPaused { job_id: JobId(2), state_bytes: 20 << 20, next_step: 4, total_steps: 20 }).unwrap();
+        let p2 = log.apply_and_record(&mut core, Tick(22), Event::JobPaused { job_id: JobId(2), state_bytes: 20 << 20, next_step: 4, total_steps: 20 });
         assert!(p2.iter().any(|c| matches!(c, Command::DispatchGangRank { job_id: JobId(3), .. })));
         assert!(p2.iter().any(|c| matches!(c, Command::DispatchGangRank { job_id: JobId(2), world_size: 1, resume_checkpoint: true, .. })));
         let report = log.replay(None).unwrap();
