@@ -12,7 +12,6 @@ import { ratioWords } from "./ratios"
 import {
   aspectOf,
   faceOf,
-  holdsPictures,
   madeHere,
   paints,
   ratioOf,

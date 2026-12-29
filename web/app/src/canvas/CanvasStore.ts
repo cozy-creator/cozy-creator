@@ -81,7 +81,6 @@ import { addPhotos, editLook, update as updateCharacter } from "./character/edit
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
-  holdsPictures,
   bodyBox,
   bodyWidth,
   canvasBox,
@@ -147,6 +146,7 @@ import {
   comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
+  holdsPictures,
   migratePromptField,
   readsBox,
   readsFrom,

@@ -2,7 +2,7 @@ import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { addOnsOf, modelsOf, takenOff, wordOf } from "./checkpoints"
 import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
 import { angleOf, baseOf, framePointOf, isEditMention, mentionRoleOf } from "./ranges"
-import { holdsPictures, madeHere, toolName } from "./shown"
+import { madeHere, toolName } from "./shown"
 import { indefiniteArticle, mentionsIn, rowsIn, textsIn } from "./text"
 import { toolFitsNode } from "./palette"
 import { isAutoTool } from "./autoRoute"
@@ -214,6 +214,9 @@ export function hiddenFieldsClearedOnSwitch(
   return cleared
 }
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
+
+/** Whether the container already holds a file or a version. A box of words is its words, whatever versions a tool wrote on it (xs-204). */
+export const holdsPictures = (asset: Asset) => asset.kind !== "text" && Boolean(asset.prefixes?.some((version) => !version.failure) || asset.sha256)
 
 function rowBack(asset: Asset): Partial<Asset> {
   const { tool, kind, noun, standing, fields, prefixes, versions, version, approved, status, timeline } = asset
