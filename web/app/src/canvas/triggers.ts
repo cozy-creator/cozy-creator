@@ -31,7 +31,7 @@ export function useTriggers(store: CanvasStore, name: string): string[] {
   const { client } = useConnection()
   const refs = lorasOn(store, name)
   const details = useQueries({
-    queries: refs.map((ref) => ({ queryKey: ["model", ref], queryFn: ({ signal }: { signal: AbortSignal }) => client.model(ref, signal), staleTime: 60_000, retry: false })),
+    queries: refs.map((ref) => ({ queryKey: ["kept-model", ref], queryFn: ({ signal }: { signal: AbortSignal }) => client.keptModel(ref, signal), staleTime: 60_000, retry: false })),
   })
   return [...new Set(details.flatMap((detail) => detail.data?.triggers ?? []))]
 }

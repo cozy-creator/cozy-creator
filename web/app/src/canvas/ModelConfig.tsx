@@ -71,7 +71,7 @@ function Strength({ name, reference, value, onChange }: { name: string; referenc
   const [dragging, setDragging] = useState<number | null>(null)
   const [typed, setTyped] = useState<string | null>(null)
   const { data } = useQuery({
-    queryKey: ["model", reference.split("@")[0]], queryFn: ({ signal }) => client.model(reference.split("@")[0], signal),
+    queryKey: ["kept-model", reference.split("@")[0]], queryFn: ({ signal }) => client.keptModel(reference.split("@")[0], signal),
     staleTime: 60_000, retry: false,
   })
   const recommended = data?.strength ?? 1
@@ -97,7 +97,7 @@ function Triggers({ box, reference }: { box: string; reference: string }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const id = reference.split("@")[0]
-  const { data } = useQuery({ queryKey: ["model", id], queryFn: ({ signal }) => client.model(id, signal), staleTime: 60_000, retry: false })
+  const { data } = useQuery({ queryKey: ["kept-model", id], queryFn: ({ signal }) => client.keptModel(id, signal), staleTime: 60_000, retry: false })
   const [all, setAll] = useState(false)
   const words = data?.triggers ?? []
   if (!words.length) return null
