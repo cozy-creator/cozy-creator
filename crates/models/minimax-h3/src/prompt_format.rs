@@ -577,7 +577,7 @@ pub fn segment_call(
         .filter_map(|r| r.voice_owner.as_ref().map(|o| (r.name.clone(), index.speaker_tag(&work, o))))
         .collect();
 
-    let own = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
+    let (own, named_only) = apply_author_subject_def_edits(&mut work, &sections, &index, &used_names);
     work = index.renumber(&work, &child);
 
     let (mut definitions, mut retention, mut tasks) = (Vec::new(), Vec::new(), BTreeSet::new());
@@ -621,13 +621,23 @@ pub fn segment_call(
             }
             continue;
         }
-        let mut def = if let Some(ref owner) = r.voice_owner {
+        // The text says what it is. What H3 still has to be told is which one it is.
+        let of_text = named_only.get(&r.name);
+        let voice_of = r.voice_owner.as_ref().map(|owner| {
             let spk = voiced.get(&r.name).map(String::as_str).unwrap_or("");
             let canonical_owner = index
                 .lookup(owner)
                 .map(|i| index.pool[i].name.as_str())
                 .unwrap_or(owner.as_str());
-            format!("{slot} is the voice-timbre reference for <{canonical_owner}>{spk}.")
+            format!("the voice-timbre reference for <{canonical_owner}>{spk}")
+        });
+        let mut def = if let Some(line) = of_text {
+            // By the name as the text writes it, and with whose voice it is where the text names nobody.
+            let name = leading_mention(line).map_or(r.name.as_str(), |(name, _)| name);
+            let whose = voice_of.filter(|_| find_mentions(line).len() < 2).map_or_else(String::new, |of| format!(", {of}"));
+            format!("<{name}> is {} in {slot}{whose}.", if r.kind == K::Audio { "heard" } else { "shown" })
+        } else if let Some(voice_of) = voice_of {
+            format!("{slot} is {voice_of}.")
         } else {
             match r.kind {
                 K::Audio => format!("{slot} is the supplied audio reference for <{}>.", r.name),
@@ -659,7 +669,7 @@ pub fn segment_call(
                 _ => format!("<{}> is the {} shown in {slot}.", r.name, r.kind.role_name()),
             }
         };
-        if !r.description.trim().is_empty() {
+        if !r.description.trim().is_empty() && !of_text.is_some_and(|line| line.contains(r.description.trim())) {
             def.push_str(&format!(" {}\n", r.description.trim()));
         }
         definitions.push(def);
@@ -882,7 +892,9 @@ fn apply_author_subject_def_edits(
     sections: &BTreeMap<&'static str, SectionSpan>,
     index: &RefIndex,
     used_names: &BTreeSet<String>,
-) -> BTreeSet<(String, &'static str)> {
+) -> (BTreeSet<(String, &'static str)>, BTreeMap<String, String>) {
+    // Clips and sounds that a line defines by their name alone, with that line: H3 knows them by their label (cr-812).
+    let mut named_only: BTreeMap<String, String> = BTreeMap::new();
     let mut own: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
@@ -921,11 +933,11 @@ fn apply_author_subject_def_edits(
             let mut slot_bound_on_line: BTreeSet<usize> = BTreeSet::new();
             let mut slot_bound_images: BTreeSet<usize> = BTreeSet::new();
             for &(_, _, inner) in &mentions {
-                if let Some(label) = parse_media_label(&name_key(inner))
-                    && let Some(&idx) = index.by_slot.get(&label)
+                if parse_media_label(&name_key(inner)).is_some()
+                    && let Some(idx) = index.lookup(inner)
                     && used_names.contains(&index.pool[idx].name)
                 {
-                    own.entry((index.pool[idx].name.clone(), label.0)).or_insert(line_end);
+                    own.entry(index.part(inner, idx)).or_insert(line_end);
                     slot_bound_on_line.insert(idx);
                     if index.pool[idx].kind.ref_kind() == RefKind::Image {
                         slot_bound_images.insert(idx);
@@ -979,7 +991,7 @@ fn apply_author_subject_def_edits(
                     && used_names.contains(&r.name)
                     && r.kind.ref_kind() != RefKind::Image
                 {
-                    own.entry(index.part(first, ref_idx)).or_insert(line_end);
+                    named_only.entry(r.name.clone()).or_insert_with(|| trimmed.to_owned());
                 }
             }
         }
@@ -996,7 +1008,7 @@ fn apply_author_subject_def_edits(
     for (s, e, rep) in edits {
         work.replace_range(s..e, &rep);
     }
-    own.into_keys().collect()
+    (own.into_keys().collect(), named_only)
 }
 
 fn format_media_tag(slot_kind: &str, num: usize) -> String {

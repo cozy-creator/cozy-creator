@@ -1111,6 +1111,11 @@ impl PlanLadder {
         self.rungs.len() - 1
     }
 
+    /// Whether the plan at `at` computes one block while it copies the next, or copies none.
+    pub(crate) fn copies_ahead(&self, at: usize) -> bool {
+        self.rungs[at].0.ring_slots != 1
+    }
+
     /// How much of all blocks a run by the plan at `at` copies onto the card: those that don't stay.
     pub(crate) fn copied_share(&self, at: usize) -> f64 {
         let resident = self.rungs[at].0.resident;

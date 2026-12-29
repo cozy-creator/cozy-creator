@@ -23,6 +23,7 @@ pub mod guides;
 pub mod hub;
 pub mod interface;
 pub mod ids;
+pub mod invocation_plan;
 pub mod machine;
 pub mod model_ref;
 pub mod names;

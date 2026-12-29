@@ -271,14 +271,18 @@ impl Pool {
             });
         }
         let warm_on_gpu = self.level(&item.predicted.plan.construction) == Some(Level::Gpu);
-        let state = item.state.lock().unwrap();
+        // Not held while files are looked at: a run that takes the GPU asks for it (`yield_to`).
+        let (staged, held_back) = {
+            let state = item.state.lock().unwrap();
+            (state.staged.clone(), state.held_back.clone())
+        };
         if warm_on_gpu {
             return at("loaded", String::new()).map(|loaded| api::machine::Readiness {
                 done: item.need,
                 ..loaded
             });
         }
-        if let Some(stage) = state.staged.as_ref().filter(|s| s.done() > 0 || !s.ended()) {
+        if let Some(stage) = staged.filter(|s| s.done() > 0 || !s.ended()) {
             let (name, done) = match stage.ended() {
                 false => ("staging", stage.done()),
                 true => ("staged", stage.resident()),
@@ -287,12 +291,12 @@ impl Pool {
                 stage: name.into(),
                 done,
                 total: stage.total(),
-                reason: state.held_back.clone(),
+                reason: held_back,
                 ..Default::default()
             });
         }
-        if !state.held_back.is_empty() {
-            return at("ready", state.held_back.clone());
+        if !held_back.is_empty() {
+            return at("ready", held_back);
         }
         None
     }
@@ -359,7 +363,7 @@ impl Pool {
                     _ => state.held_back.clone(),
                 }
             };
-            let chunks = crate::stage::ordered(&self.store, &item.selected());
+            let chunks = self.to_stage(&item.selected());
             if chunks.is_empty() {
                 continue;
             }
@@ -435,6 +439,9 @@ impl Pool {
             .any(|selected| !crate::access::whole(&self.store, &selected.manifest, &selected.components));
         if absent {
             return Err(("its weights aren't all here".into(), false));
+        }
+        if !self.can_be_read(plan) {
+            return Err((AWAY.into(), false));
         }
         if gpu_request_queued(engine, None) {
             return Err(("a run is waiting for the GPU".into(), true));

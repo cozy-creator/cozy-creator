@@ -1,16 +1,22 @@
 //! What a request asks for, and which part of the checkpoint goes where.
 
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::ltx_2_5::{GenerateInput, SPEC};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use strassen::DenoiseGeometry;
-use strassen::adapter::ModelWorkload;
+use strassen::adapter::{LoraSet, ModelWorkload};
 use strassen::author::CheckpointMount;
+use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen_media::fit::FrameGrid;
+use strassen_media::mux::Mp4Reader;
+use strassen_model::adapters::load_peft_lora_from_checkpoint;
 use strassen_model::{
-    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, ModelError, Result as ModelResult, SlotMountKind, TypedEntrypointPackage,
+    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, HeldAdapters, ModelError, ResolvedRequestAdapters, Result as ModelResult, SlotMountKind, TypedEntrypointPackage,
     TypedPrepareCtx, WeightSlots, slot_config_extractor,
 };
 use tensorfs::format::{COZY_ARCH_LTX_2_5_DIT, Component};
@@ -19,7 +25,7 @@ use crate::config::{ConnectorsConfig, FRAMES, PIXELS, TransformerConfig};
 use crate::generate::{FPS, GENERATE_REGISTRATION};
 use crate::model::least_step_bytes;
 use crate::sound::{SpectrogramConfig, VoiceConfig};
-use crate::video_vae::{DecoderConfig, UpsamplerConfig};
+use crate::video_vae::{DecoderConfig, EncoderConfig, UpsamplerConfig};
 
 pub(crate) const TRANSFORMER: &str = "transformer";
 pub(crate) const CONNECTORS: &str = "connectors";
@@ -28,6 +34,11 @@ pub(crate) const UPSAMPLER: &str = "latent_upsampler";
 pub(crate) const VAE: &str = "vae";
 pub(crate) const AUDIO_VAE: &str = "audio_vae";
 pub(crate) const VOCODER: &str = "vocoder";
+const GUIDE_LORA: &str = "guide_lora";
+/// How much smaller than the video a guide clip is, `usize`, with the request's adapters.
+pub(crate) const GUIDE_SCALE: &str = "guide_scale";
+/// With the request's adapters if the person brought a LoRA of their own.
+pub(crate) const OWN_LORA: &str = "own_lora";
 
 /// A video in latents: frames, lines and columns of its picture, and rows of its sound, 25 a second.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,6 +75,14 @@ impl Clip {
 pub(crate) struct Plan {
     pub(crate) clip: Clip,
     pub(crate) seed: u64,
+    /// A clip that the video follows.
+    pub(crate) guide: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VideoVae {
+    pub(crate) encoder: EncoderConfig,
+    pub(crate) decoder: DecoderConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,17 +95,17 @@ pub(crate) struct Voices {
 const LONGEST_AT_1080P: f64 = 12.0;
 
 /// The size nearest to `ratio` with about as many pixels as `resolution` has at 16:9. Half of it has to be whole tokens, so its
-/// sides are multiples of 64.
-fn size(resolution: &str, ratio: f64) -> (usize, usize) {
+/// sides are multiples of 64; of 128 (`parts` is 2) with a guide clip that is half as large as the first video.
+fn size(resolution: &str, ratio: f64, parts: usize) -> (usize, usize) {
     let pixels = match resolution {
         "540p" => 960.0 * 540.0,
         "1080p" => 1920.0 * 1080.0,
         _ => 1280.0 * 720.0,
     };
-    let step = 2 * PIXELS;
+    let step = 2 * PIXELS * parts;
     let near = |side: f64| {
         let below = (side / step as f64).floor() as usize;
-        (below.saturating_sub(1).max(4)..=below.max(4) + 2).map(move |n| n * step)
+        (below.saturating_sub(1).max(4 / parts)..=below.max(4 / parts) + 2).map(move |n| n * step)
     };
     let off = |&(width, height): &(usize, usize)| {
         let (width, height) = (width as f64, height as f64);
@@ -104,11 +123,18 @@ fn prepare_generate(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> ModelRe
     if !input.prompt.references.is_empty() {
         return Err(ModelError::InvalidInput("LTX 2.5 makes videos from text alone so far, without pictures, clips or sounds in the prompt".into()));
     }
-    let ratio = input.aspect_ratio.as_ref().map_or(16.0 / 9.0, |ratio| ratio.ratio());
     if input.resolution == "1080p" && input.duration_s > LONGEST_AT_1080P {
         return Err(ModelError::InvalidInput(format!("LTX 2.5 makes videos of up to {LONGEST_AT_1080P} seconds at 1080p, and of up to 20 at 720p and 540p")));
     }
-    let clip = Clip::new(input.duration_s, size(&input.resolution, ratio));
+    // Its file isn't there yet when the request is only looked at.
+    let guide = input.guide.as_ref().and_then(|guide| guide.resolved()).and_then(|guide| guide.path()).map(PathBuf::from);
+    let own = guide.as_ref().and_then(|guide| Mp4Reader::probe(guide).ok()).filter(|found| found.width > 0 && found.height > 0);
+    let ratio = match (&input.aspect_ratio, own) {
+        (Some(ratio), _) => ratio.ratio(),
+        (None, Some(own)) => f64::from(own.width) / f64::from(own.height),
+        _ => 16.0 / 9.0,
+    };
+    let clip = Clip::new(input.duration_s, size(&input.resolution, ratio, if input.guide.is_some() { 2 } else { 1 }));
     let seed = input.seed.unwrap_or(42);
     let (width, height) = clip.size();
     let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
@@ -119,7 +145,7 @@ fn prepare_generate(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> ModelRe
     hints.output_meta.width = width as u32;
     hints.output_meta.height = height as u32;
     hints.output_meta.seed = seed;
-    hints.set_prepared_state(Plan { clip, seed });
+    hints.set_prepared_state(Plan { clip, seed, guide });
     Ok(hints)
 }
 
@@ -172,7 +198,7 @@ fn mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
             part(TRANSFORMER, COZY_ARCH_LTX_2_5_DIT, |c| TransformerConfig::from_json(&config(c))),
             part(CONNECTORS, "cozy.ltx_2_5.connectors/1", |c| ConnectorsConfig::from_json(&config(c))),
             part(UPSAMPLER, "cozy.ltx_2_5.latent_upsampler/1", |c| UpsamplerConfig::from_json(&config(c))),
-            part(VAE, "cozy.ltx_2_5.video_vae/1", |c| DecoderConfig::from_json(&config(c))),
+            part(VAE, "cozy.ltx_2_5.video_vae/1", |c| Ok(VideoVae { encoder: EncoderConfig::from_json(&config(c))?, decoder: DecoderConfig::from_json(&config(c))? })),
             part(AUDIO_VAE, "cozy.ltx_2_5.audio_vae/1", |c| SpectrogramConfig::from_json(&config(c))),
             slot(VOCODER, voices),
             slot(TEXT_ENCODER, SlotMountKind::NativeTextEncoder { max_layers: None, fallback_template: None }),
@@ -184,12 +210,53 @@ fn mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
     .with_warm_key_from_slots(weights)
 }
 
+/// The adapter through which the transformer reads a guide clip, and how much smaller than the video that clip is.
+fn guide_adapter(hints: &EntrypointPrepareHints, weights: &WeightSlots, held: &mut HeldAdapters<'_>) -> ModelResult<Option<ResolvedRequestAdapters>> {
+    let wanted = hints.prepared_state::<Plan>().is_some_and(|plan| plan.guide.is_some());
+    let found = wanted.then(|| weights.checkpoint_and_component_by_leaf(GUIDE_LORA)).flatten().map(|(checkpoint, _)| checkpoint);
+    if wanted && found.is_none() {
+        return Err(ModelError::Weights("LTX 2.5 reads a guide clip only through an adapter, and none came".into()));
+    }
+    let fingerprint: Vec<String> = found.iter().map(|adapter| format!("guide:{}", adapter.id().sha256)).collect();
+    if held.serve(&fingerprint) {
+        return Ok(None);
+    }
+    let (mut loras, mut resources) = (LoraSet::empty(), BTreeMap::new());
+    if let Some(adapter) = found {
+        let scale = adapter.components().iter().find_map(|part| part.config.get("reference_downscale_factor")).and_then(whole_number);
+        let scale = scale.ok_or_else(|| ModelError::Weights("this adapter doesn't say how large a guide clip it wants (reference_downscale_factor), so it isn't made for one".into()))?;
+        if adapter.components().iter().filter_map(|part| part.config.get("reference_temporal_scale_factor")).any(|every| whole_number(every) != Some(1)) {
+            return Err(ModelError::Weights("this adapter wants a guide clip with fewer frames than the video (reference_temporal_scale_factor), which Cozy doesn't make yet".into()));
+        }
+        let name = format!("{GUIDE_LORA}:{}", adapter.id().sha256);
+        let lora = load_peft_lora_from_checkpoint(&name, adapter, 1.0, str::to_owned)?;
+        loras.push(lora.ok_or_else(|| ModelError::Weights("the guide adapter has no LoRA in it".into()))?);
+        resources.insert(GUIDE_SCALE.to_owned(), Arc::new(scale) as Arc<dyn Any + Send + Sync>);
+        // One of the person's own comes with the checkpoint, and is put on top of these.
+        if brings_own_lora(weights) {
+            resources.insert(OWN_LORA.to_owned(), Arc::new(()));
+        }
+    }
+    Ok(Some(ResolvedRequestAdapters { fingerprint, loras: Arc::new(loras), resources }))
+}
+
+fn brings_own_lora(weights: &WeightSlots) -> bool {
+    weights.checkpoints().flat_map(|(_, checkpoint)| checkpoint.components()).any(|part| part.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+}
+
+fn whole_number(value: &Json) -> Option<usize> {
+    let n = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
+    (1..=8).contains(&n).then_some(n as usize)
+}
+
 pub fn package() -> TypedEntrypointPackage {
     gemma_lm::register_global_architectures();
     TypedEntrypointPackage::new(&SPEC)
         .with_entrypoint(&GENERATE_REGISTRATION, prepare_generate)
         .with_workload(ModelWorkload::VideoDit)
         .with_wire_policy(BoundaryWirePolicy::strict())
+        .with_resolve_request_adapters(guide_adapter)
+        .with_is_excluded_adapter_slot(|slot| slot == GUIDE_LORA)
         .with_mount_plan(|weights, _| Ok(mount_plan(weights)))
 }
 
@@ -200,8 +267,9 @@ mod tests {
     #[test]
     fn sizes_are_whole_tokens_at_half_size_and_near_what_was_asked() {
         for (resolution, ratio, wanted) in [("720p", 16.0 / 9.0, (1280, 704)), ("1080p", 16.0 / 9.0, (1920, 1088)), ("540p", 16.0 / 9.0, (1024, 576)), ("720p", 9.0 / 16.0, (704, 1280)), ("720p", 1.0, (960, 960))] {
-            assert_eq!(size(resolution, ratio), wanted, "{resolution} at {ratio}");
+            assert_eq!(size(resolution, ratio, 1), wanted, "{resolution} at {ratio}");
         }
+        assert_eq!((size("720p", 16.0 / 9.0, 2), size("540p", 16.0 / 9.0, 2)), ((1408, 768), (896, 512)));
         let clip = Clip::new(5.0, (1280, 704));
         assert_eq!((clip.frames, clip.rows, clip.columns, clip.sounds, clip.pictures(), clip.size()), (16, 22, 40, 126, 121, (1280, 704)));
     }

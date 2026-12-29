@@ -6,10 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     AssemblyPlan, AudioLane, AudioPiece, AudioPieceSource, Rate, VideoPieceSource,
 };
 use crate::mux::{ffmpeg_file_arg, reject_if_symlink, run_ffmpeg_checked};
+use crate::resize::{CropRegion, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 use crate::{
     MediaError, Mp4Probe, Mp4Reader, Rational, Result, encode_png_rgb, ffmpeg_input_args,
     ffmpeg_passthrough_args,
@@ -17,6 +20,171 @@ use crate::{
 
 /// 3 ms micro-ramp at 48 kHz (`144` samples) across non-contiguous hard-cut audio splices.
 const SPLICE_RAMP_MS: f64 = 0.003;
+
+/// Normalized `0..=1000` crop box applied at native resolution before `watch_shot` downscaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchFrameCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WatchFrameCrop {
+    /// Validate `0..=1000` coordinates with minimum 50×50 box size staying strictly inside `0..=1000`.
+    pub fn validate(self) -> std::result::Result<(), String> {
+        if self.x > 1000 || self.y > 1000 {
+            return Err("Crop x/y must be in 0..=1000.".into());
+        }
+        if !(50..=1000).contains(&self.width) || !(50..=1000).contains(&self.height) {
+            return Err("Crop width/height must be in 50..=1000.".into());
+        }
+        if self.x.saturating_add(self.width) > 1000 || self.y.saturating_add(self.height) > 1000 {
+            return Err("Crop box (x + width, y + height) must stay within 0..=1000.".into());
+        }
+        Ok(())
+    }
+
+    /// Resolve to pixel `(x, y, width, height)` inside an image of `img_w x img_h`.
+    pub fn to_pixels(self, img_w: usize, img_h: usize) -> (usize, usize, usize, usize) {
+        let px = ((self.x as u64 * img_w as u64) / 1000) as usize;
+        let py = ((self.y as u64 * img_h as u64) / 1000) as usize;
+        let pw = (((self.width as u64 * img_w as u64) + 500) / 1000).max(1) as usize;
+        let ph = (((self.height as u64 * img_h as u64) + 500) / 1000).max(1) as usize;
+        let x = px.min(img_w.saturating_sub(1));
+        let y = py.min(img_h.saturating_sub(1));
+        let w = pw.min(img_w.saturating_sub(x)).max(1);
+        let h = ph.min(img_h.saturating_sub(y)).max(1);
+        (x, y, w, h)
+    }
+}
+
+/// Deterministic CPU audio diagnostics returned alongside `watch_shot` frames (`cl-1848`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioDiagnostics {
+    pub has_audio: bool,
+    pub audio_duration_s: f64,
+    pub av_duration_delta_ms: i64,
+    pub rms_db_per_s: Vec<f64>,
+    pub silence_spans_s: Vec<[f64; 2]>,
+    pub clipping_samples: u64,
+    pub speech_energy_spans_s: Vec<[f64; 2]>,
+}
+
+/// Compute `AudioDiagnostics` purely from planar stereo PCM slices (`left`, `right`) at `sample_rate`.
+pub fn compute_audio_diagnostics_from_pcm(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+    video_duration_s: f64,
+) -> AudioDiagnostics {
+    let n = left.len().min(right.len());
+    if n == 0 || sample_rate == 0 {
+        return AudioDiagnostics {
+            has_audio: false,
+            audio_duration_s: 0.0,
+            av_duration_delta_ms: -(video_duration_s.max(0.0) * 1000.0).round() as i64,
+            rms_db_per_s: Vec::new(),
+            silence_spans_s: if video_duration_s > 0.0 {
+                vec![[0.0, (video_duration_s * 100.0).round() / 100.0]]
+            } else {
+                Vec::new()
+            },
+            clipping_samples: 0,
+            speech_energy_spans_s: Vec::new(),
+        };
+    }
+
+    let sr = sample_rate as usize;
+    let audio_duration_s = n as f64 / f64::from(sample_rate);
+    let av_duration_delta_ms = ((audio_duration_s - video_duration_s) * 1000.0).round() as i64;
+    let mut clipping_samples = 0u64;
+    for i in 0..n {
+        if left[i].abs() >= 0.999 || right[i].abs() >= 0.999 {
+            clipping_samples += 1;
+        }
+    }
+
+    let sec_buckets = n.div_ceil(sr);
+    let mut rms_db_per_s = Vec::with_capacity(sec_buckets);
+    for b in 0..sec_buckets {
+        let start = b * sr;
+        let end = (start + sr).min(n);
+        let mut sum_sq = 0.0f64;
+        for i in start..end {
+            let mono = 0.5 * (f64::from(left[i]) + f64::from(right[i]));
+            sum_sq += mono * mono;
+        }
+        let rms = (sum_sq / (end - start).max(1) as f64).sqrt();
+        let db = if rms <= 1e-5 {
+            -96.0
+        } else {
+            (20.0 * rms.log10()).clamp(-96.0, 0.0)
+        };
+        rms_db_per_s.push((db * 10.0).round() / 10.0);
+    }
+
+    let win = (sr / 5).max(1);
+    let win_s = win as f64 / f64::from(sample_rate);
+    let mut silence_spans_s: Vec<[f64; 2]> = Vec::new();
+    let mut speech_energy_spans_s: Vec<[f64; 2]> = Vec::new();
+    let mut cur_silence: Option<f64> = None;
+    let mut cur_speech: Option<f64> = None;
+
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let num_windows = n.div_ceil(win);
+    for w in 0..num_windows {
+        let start = w * win;
+        let end = (start + win).min(n);
+        let t0 = w as f64 * win_s;
+        let t1 = (end as f64 / f64::from(sample_rate)).min(audio_duration_s);
+        let mut sum_sq = 0.0f64;
+        for i in start..end {
+            let mono = 0.5 * (f64::from(left[i]) + f64::from(right[i]));
+            sum_sq += mono * mono;
+        }
+        let rms = (sum_sq / (end - start).max(1) as f64).sqrt();
+        let db = if rms <= 1e-5 { -96.0 } else { 20.0 * rms.log10() };
+        let is_silent = db < -45.0;
+        let is_speech = db >= -32.0;
+
+        match (cur_silence, is_silent) {
+            (None, true) => cur_silence = Some(t0),
+            (Some(s), false) => {
+                silence_spans_s.push([round2(s), round2(t0)]);
+                cur_silence = None;
+            }
+            _ => {}
+        }
+        match (cur_speech, is_speech) {
+            (None, true) => cur_speech = Some(t0),
+            (Some(s), false) => {
+                speech_energy_spans_s.push([round2(s), round2(t0)]);
+                cur_speech = None;
+            }
+            _ => {}
+        }
+        if w + 1 == num_windows {
+            if let Some(s) = cur_silence.take() {
+                silence_spans_s.push([round2(s), round2(t1)]);
+            }
+            if let Some(s) = cur_speech.take() {
+                speech_energy_spans_s.push([round2(s), round2(t1)]);
+            }
+        }
+    }
+
+    AudioDiagnostics {
+        has_audio: true,
+        audio_duration_s: (audio_duration_s * 1000.0).round() / 1000.0,
+        av_duration_delta_ms,
+        rms_db_per_s,
+        silence_spans_s,
+        clipping_samples,
+        speech_energy_spans_s,
+    }
+}
 
 /// Extract exact 0-based `frame_idx` from `video_path` as an in-memory PNG via
 /// `Mp4Reader::read_video_frames_at` (~5 ms CPU, respects color_space & non-square SAR).
@@ -37,6 +205,137 @@ pub fn extract_single_frame_png(video_path: &Path, frame_idx: usize) -> Result<V
         )));
     }
     encode_png_rgb(&decoded.data, decoded.width, decoded.height)
+}
+
+/// An RGB picture as PNG, its long edge at most `max_long_edge`.
+fn png_within(mut rgb: Vec<u8>, mut w: usize, mut h: usize, max_long_edge: u32) -> Result<Vec<u8>> {
+    let (long_edge, edge_cap) = (w.max(h), max_long_edge.max(64) as usize);
+    if long_edge > edge_cap {
+        let scale = edge_cap as f64 / long_edge as f64;
+        let dst_w = ((w as f64 * scale).round() as usize).max(2);
+        let dst_h = ((h as f64 * scale).round() as usize).max(2);
+        rgb = resize_bilinear_rgb8(&rgb, w, h, dst_w, dst_h, RoundingMode::TiesToEven)?;
+        (w, h) = (dst_w, dst_h);
+    }
+    encode_png_rgb(&rgb, w as u32, h as u32)
+}
+
+/// Picture file `path` as `extract_watch_frames_png` gives a film's frames, what's transparent on white.
+pub fn watch_picture_png(path: &Path, max_long_edge: u32) -> Result<Vec<u8>> {
+    let (w, h, rgb) = crate::image::decode_image_file_rgb(path)?;
+    png_within(rgb, w as usize, h as usize, max_long_edge)
+}
+
+/// Extract sampled inspection frames for `watch_shot` (`cl-1848`):
+/// decodes requested timestamps in one CPU pass via `Mp4Reader::read_video_frames_at`,
+/// applies optional normalized `0..=1000` `crop` at native resolution first, downscales
+/// to `max_long_edge` px (e.g. 768 px), and encodes each frame as PNG.
+pub fn extract_watch_frames_png(
+    video_path: &Path,
+    timestamps_s: &[f64],
+    max_long_edge: u32,
+    crop: Option<WatchFrameCrop>,
+) -> Result<Vec<(f64, Vec<u8>)>> {
+    if !video_path.is_file() {
+        return Err(MediaError::Config(format!(
+            "No local video at {}",
+            video_path.display()
+        )));
+    }
+    if timestamps_s.is_empty() {
+        return Err(MediaError::Config(
+            "watch_shot requires at least one timestamp.".into(),
+        ));
+    }
+    if let Some(c) = crop {
+        c.validate().map_err(MediaError::Config)?;
+    }
+    let times = Mp4Reader::video_frame_times(video_path)?;
+    if times.is_empty() {
+        return Err(MediaError::Geometry(format!(
+            "Video {} has no decodable frames.",
+            video_path.display()
+        )));
+    }
+    let mut index_set = BTreeSet::new();
+    for &t in timestamps_s {
+        if !t.is_finite() || t < 0.0 {
+            return Err(MediaError::Config(format!(
+                "Invalid watch timestamp {t}s."
+            )));
+        }
+        let pos = times.partition_point(|&pt| pt <= t);
+        let idx = if pos == 0 {
+            0
+        } else if pos >= times.len() {
+            times.len() - 1
+        } else if (times[pos] - t).abs() < (t - times[pos - 1]).abs() {
+            pos
+        } else {
+            pos - 1
+        };
+        index_set.insert(idx);
+    }
+    let ordered_indices: Vec<usize> = index_set.iter().copied().collect();
+    let decoded = Mp4Reader::read_video_frames_at(video_path, &index_set)?;
+    if decoded.frame_count != ordered_indices.len() {
+        return Err(MediaError::Geometry(format!(
+            "Expected {} watch frames from {}, decoded {}.",
+            ordered_indices.len(),
+            video_path.display(),
+            decoded.frame_count
+        )));
+    }
+    let mut out = Vec::with_capacity(decoded.frame_count);
+    for (slot, &frame_idx) in ordered_indices.iter().enumerate() {
+        let mut rgb = decoded
+            .frame(slot)
+            .ok_or_else(|| MediaError::Geometry(format!("Missing decoded frame slot {slot}.")))?
+            .to_vec();
+        let mut w = decoded.width as usize;
+        let mut h = decoded.height as usize;
+        if let Some(c) = crop {
+            let (cx, cy, cw, ch) = c.to_pixels(w, h);
+            rgb = crop_rgb_u8(
+                &rgb,
+                w,
+                h,
+                CropRegion {
+                    x: cx,
+                    y: cy,
+                    width: cw,
+                    height: ch,
+                },
+            )?;
+            w = cw;
+            h = ch;
+        }
+        let png = png_within(rgb, w, h, max_long_edge)?;
+        let actual_t = (times[frame_idx] * 1000.0).round() / 1000.0;
+        out.push((actual_t, png));
+    }
+    Ok(out)
+}
+
+/// Pure-Rust CPU audio diagnostics for `watch_shot` (`cl-1848`): detects silent renders,
+/// clipping samples, A/V duration drift, and active speech/sound spans.
+pub fn analyze_audio_diagnostics(
+    video_path: &Path,
+    video_duration_s: f64,
+) -> Result<AudioDiagnostics> {
+    if !video_path.is_file() {
+        return Err(MediaError::Config(format!(
+            "No local video at {}",
+            video_path.display()
+        )));
+    }
+    let decoded = Mp4Reader::read_audio_stereo_f32(video_path, 16_000, None, None)?;
+    Ok(compute_audio_diagnostics_from_pcm(
+        &decoded.left,
+        &decoded.right,
+        decoded.sample_rate,
+        video_duration_s,
+    ))
 }
 
 /// Slice `[start_s, end_s)` from a time-aligned audio file into `output` (WAV PCM stereo 48 kHz)

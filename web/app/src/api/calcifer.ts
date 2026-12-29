@@ -182,6 +182,14 @@ rewriter?: string | null,
  */
 inferred_params?: { [key in string]: JsonValue },
 /**
+ * Semantic reference IDs selected for the model invocation (`cl-1851`).
+ */
+selected_references?: Array<string>,
+/**
+ * Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+ */
+omitted_references?: Array<string>,
+/**
  * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
  */
 shot?: string | null, };
@@ -203,6 +211,14 @@ detail: string,
  * What it downloads: `19 GB`.
  */
 size: string,
+/**
+ * That in bytes, and of which models: what a yes to it says again (`Downloads`).
+ */
+bytes: number, models: Array<string>,
+/**
+ * What this computer's disk lacks for it, whatever they agree to: there is nothing to agree to then. 0: it has the room.
+ */
+short_bytes: number,
 /**
  * The budget to agree to, or to change. None: there's one.
  */
@@ -379,7 +395,11 @@ unseen?: Array<number>,
 /**
  * Its drafts on this computer; none if it had none since the project was opened.
  */
-drafts?: Drafts | null, };
+drafts?: Drafts | null,
+/**
+ * Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
+ */
+enhancing?: EnhancingNow | null, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -953,13 +973,66 @@ export type Digest = string;
 
 export type DirectorCleared = { box_id: string, cleared: number, };
 
+export type DirectorLoopCandidateFilm = { shot_id: string, film_id: string, attempt: number, video_sha256?: string | null, video_path?: string | null, thumb_url?: string | null, video_url?: string | null, diagnosis?: string | null, plays: boolean, };
+
+/**
+ * A machine that a loop could go on on, and what it costs.
+ */
+export type DirectorLoopMachine = { name: string,
+/**
+ * None: it costs nothing.
+ */
+usd_micros_per_hour?: number | null,
+/**
+ * None: nothing here says how long a render takes there.
+ */
+estimated_per_render_usd_micros?: number | null, };
+
+export type DirectorLoopResume = {
+/**
+ * The loop that was paused; another one isn't gone on with.
+ */
+proposal_id?: string | null,
+/**
+ * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
+ */
+on?: Array<On>, usd_micros_per_hour?: number | null,
+/**
+ * The most it may cost in all from now on; none: as approved. A loop that cost nothing until now needs one on a rental.
+ */
+max_usd_micros?: number | null, hub?: string, };
+
+export type DirectorLoopShot = { id: string, label?: string | null, };
+
+export type DirectorLoopStart = { proposal_id?: string | null, max_usd_micros?: number | null, max_renders?: number | null, max_retries_per_shot?: number | null, on?: Array<On>, hub?: string, };
+
+export type DirectorLoopStatus = "proposed" | "running" | "pausing" | "paused" | "stopped" | "completed" | "budget_reached" | "needs_choice";
+
+export type DirectorLoopToggle = { enabled: boolean, };
+
+export type DirectorLoopToggled = { box_id: string, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
+
+export type DirectorLoopView = { box_id: string, proposal_id: string, status: DirectorLoopStatus, shots: Array<DirectorLoopShot>, max_renders: number, renders_used: number, max_retries_per_shot: number, attempts_by_shot?: { [key in string]: number },
+/**
+ * What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+ */
+estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, target_machine?: string | null, default_max_usd_micros?: number | null, max_usd_micros: number, spent_usd_micros: number, in_flight_reserved_usd_micros: number, rationale?: string, status_message?: string, message_undo_tag?: string | null, candidate_films?: Array<DirectorLoopCandidateFilm>, current_shot_id?: string | null,
+/**
+ * It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
+ */
+other_machine?: DirectorLoopMachine | null, };
+
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 
-export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
+export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
 
 export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
 
-export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null, timeline_etag: string, };
+export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null,
+/**
+ * What the message under way waits for its person's word on: it goes on by itself once they agree (`Downloads`).
+ */
+asks?: Asks | null, timeline_etag: string, loop_enabled: boolean, loop_state?: DirectorLoopView | null, };
 
 export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, pasted?: Array<[number, number]>, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, undo_tag?: string | null, };
 
@@ -989,6 +1062,27 @@ export type Ended = { machine: Machine, changed: boolean,
  * Outputs of its runs that had not landed when `force` ended it, given up: `run 12 big`.
  */
 abandoned?: Array<string>, };
+
+/**
+ * Live status of a box's queued or in-progress speculative prompt enhancement (`cl-1855`).
+ */
+export type EnhancingNow = {
+/**
+ * `"queued"` while waiting behind an active job on a busy GPU, or `"enhancing"` while actively running.
+ */
+phase: string,
+/**
+ * Human-readable rewriter label (e.g. `"Qwen-4"`, `"Official"`).
+ */
+rewriter_label: string,
+/**
+ * Active model key this enhancement targets (prevents leaking status across model switches).
+ */
+model_key: string,
+/**
+ * Machine hosting the queued/running enhancement, if placed.
+ */
+machine?: string | null, };
 
 /**
  * A package environment the machine holds for this controller.
@@ -2974,9 +3068,13 @@ metadata?: { [key in string]: JsonValue }, };
 
 /**
  * `PUT /v1/projects/{id}/machines` (cl-873): the machines the project's runs and renders go to, each to the one of them that finishes
- * it soonest, unless a run names its own; none: any machine. Answered as kept: each by its name, once.
+ * it soonest, unless a run names its own, which is binding; none: any machine. Answered as kept: each by its name, once.
  */
-export type ProjectMachines = { machines: Array<string>, };
+export type ProjectMachines = { machines: Array<string>,
+/**
+ * Answered: which of them takes nothing of this project, and why, as it's passed over then.
+ */
+said?: Array<string>, };
 
 /**
  * A project renamed, or moved to the trash: where it is now.
@@ -3934,6 +4032,10 @@ rewriter?: string | null,
  */
 downloads?: boolean,
 /**
+ * Nobody is there to make room for it: where none of its machines can run it and no room comes by itself, it ends with why instead of waiting.
+ */
+unattended?: boolean,
+/**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean, };
@@ -4815,6 +4917,14 @@ routed?: AutoRouteProvenance | null,
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
 inferred_params?: { [key in string]: JsonValue },
+/**
+ * Semantic reference IDs selected for the model invocation (`cl-1851`).
+ */
+selected_references?: Array<string>,
+/**
+ * Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+ */
+omitted_references?: Array<string>,
 /**
  * Why this attempt failed, when its run ended with an error rather than a file.
  */

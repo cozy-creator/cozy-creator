@@ -51,6 +51,8 @@ export interface TakeDetailsData {
   enhancedPrompt: TakeEnhancedPromptDetail | null
   negativePrompt: string | null
   seed: string | null
+  selectedReferences: string[]
+  omittedReferences: string[]
   routed: AutoRouteProvenance | null
   inferredParams: InferredParamChip[]
 }
@@ -380,17 +382,27 @@ function extractPrimaryModelRefFromFields(fields: Record<string, unknown>): stri
   return entries[0]?.ref ?? null
 }
 
-/**
- * Extracts the enhanced prompt provenance entry that actually generated `take` from `fields.enhanced`.
- * Returns `null` when absent, explicitly disabled (`fields.rewriter` is off/raw/none), empty,
- * or identical (trimmed) to `originalPrompt`.
- */
-export function extractEnhancedPrompt(
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== "string") continue
+    const trimmed = item.trim()
+    const key = trimmed.toLowerCase()
+    if (trimmed && !seen.has(key)) {
+      seen.add(key)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
+
+function selectMatchedEnhancedEntry(
   take: NodeTakeSnapshot,
   fields: Record<string, unknown>,
   effectiveToolId?: string | null,
-  originalPrompt?: string | null,
-): TakeEnhancedPromptDetail | null {
+): { entry: Record<string, unknown>; text: string } | null {
   if (typeof fields.rewriter === "string" && /^(off|raw|none)$/i.test(fields.rewriter.trim())) {
     return null
   }
@@ -457,6 +469,21 @@ export function extractEnhancedPrompt(
     }
   }
 
+  return selected ? { entry: selected.entry, text: selected.text } : null
+}
+
+/**
+ * Extracts the enhanced prompt provenance entry that actually generated `take` from `fields.enhanced`.
+ * Returns `null` when absent, explicitly disabled (`fields.rewriter` is off/raw/none), empty,
+ * or identical (trimmed) to `originalPrompt`.
+ */
+export function extractEnhancedPrompt(
+  take: NodeTakeSnapshot,
+  fields: Record<string, unknown>,
+  effectiveToolId?: string | null,
+  originalPrompt?: string | null,
+): TakeEnhancedPromptDetail | null {
+  const selected = selectMatchedEnhancedEntry(take, fields, effectiveToolId)
   if (!selected) return null
 
   const trimmedOriginal = originalPrompt?.trim() ?? ""
@@ -500,10 +527,20 @@ export function extractTakeDetails(
   const toolObj = lookupTool(tools, effectiveToolId, takeKind(take, fields))
   const { model, loras } = extractModelAndLoras(take, fields, tools)
   const originalPrompt = extractOriginalPrompt(fields, toolObj)
+  const matchedEnhanced = selectMatchedEnhancedEntry(take, fields, effectiveToolId)
   const enhancedPrompt = extractEnhancedPrompt(take, fields, effectiveToolId, originalPrompt)
   const negativePrompt = extractNegativePrompt(fields)
   const seed = extractClientSeed(fields)
   const inferredParams = formatInferredParamChips(take.inferred_params, toolObj?.fields)
+  const takeSelected = normalizeStringList(take.selected_references)
+  const takeOmitted = normalizeStringList(take.omitted_references)
+  const hasTakeRefRecord = takeSelected.length > 0 || takeOmitted.length > 0
+  const selectedReferences = hasTakeRefRecord
+    ? takeSelected
+    : normalizeStringList(matchedEnhanced?.entry.selected_references)
+  const omittedReferences = hasTakeRefRecord
+    ? takeOmitted
+    : normalizeStringList(matchedEnhanced?.entry.omitted_references)
 
   if (
     !model &&
@@ -512,7 +549,9 @@ export function extractTakeDetails(
     !enhancedPrompt &&
     !negativePrompt &&
     !seed &&
-    inferredParams.length === 0
+    inferredParams.length === 0 &&
+    selectedReferences.length === 0 &&
+    omittedReferences.length === 0
   ) {
     return null
   }
@@ -524,6 +563,8 @@ export function extractTakeDetails(
     enhancedPrompt,
     negativePrompt,
     seed,
+    selectedReferences,
+    omittedReferences,
     routed: take.routed ?? null,
     inferredParams,
   }

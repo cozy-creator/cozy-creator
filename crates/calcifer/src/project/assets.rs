@@ -451,6 +451,8 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                 routed: version.routed.clone(),
                 inferred_params: version.inferred_params.clone(),
+                selected_references: version.selected_references.clone(),
+                omitted_references: version.omitted_references.clone(),
                 failure: version.failure.clone(),
             })
             .collect();
@@ -469,7 +471,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     let package = Host::new(&api).foreseen(&hub, &doc.target(i), &project.folder.dir, &on).await?;
                     let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
                     let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
-                    let (fields, reserved, stand, title) = (doc.inputs_of(i), package.reserved(), &model.stand, package.title());
+                    let (fields, reserved, stand, title) = (doc.inputs_for(i, &callable), package.reserved(), &model.stand, package.title());
                     // Missing/deleted references warn and still bind the call (Owner decision 2026-12-18);
                     // bare `<self>` remains refused and is reported in `call_warnings`.
                     let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
@@ -548,6 +550,17 @@ pub(super) async fn patch(
         }).map_err(Refusal)?;
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
+        }
+        let words = asked.tool.is_some() || fields.contains(format::PROMPT);
+        let settings = fields.iter().any(|field| !matches!(*field, format::ENHANCED | "starred"));
+        if (words || settings)
+            && let Ok(Some(box_id)) = folder.reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
+        {
+            // New words are asked for as their person pauses or leaves them; nobody asks again for a setting.
+            match words {
+                true => drop(api.enhancer.cancel_box(&project.id, &box_id)),
+                false => super::vlm_routes::follow(&api, &project, &name, &box_id),
+            }
         }
         Ok(Json(patched))
     }).await
@@ -927,9 +940,15 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         let gone = AssetDeleted { name, at };
         // Its answer is kept with it, in its transaction (cl-885): an undo that puts a box back this way says its own after.
         super::keyed::answering(StatusCode::OK, &gone);
-        Ok(gone)
+        let cancel_id = if box_id.is_empty() {
+            format!("name:{}", name_key(&gone.name))
+        } else {
+            box_id
+        };
+        Ok((gone, cancel_id))
     });
-    let gone = gone.map_err(Refusal)?;
+    let (gone, cancel_id) = gone.map_err(Refusal)?;
+    api.enhancer.cancel_box(&project.id, &cancel_id);
     project.walker.lock().expect("walker lock").readings.values_mut().for_each(|reading| reading.moved(&gone.name));
     project.asked.notify_one();
     super::draft_takes::boxes_moved(project);

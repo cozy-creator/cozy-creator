@@ -328,7 +328,7 @@ pub(crate) fn build_tool_catalog(
                 .iter()
                 .filter(|f| {
                     !f.hidden
-                        || (f.inferable && f.when.is_none())
+                        || (f.inferable && f.when.is_none() && f.field != ::api::param_inference::KEEP_SIZE)
                         || matches!(f.field.as_str(), "first_frame" | "last_frame")
                 })
                 .map(|f| CatalogToolField {

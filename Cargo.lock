@@ -2509,6 +2509,7 @@ dependencies = [
  "strassen-media",
  "strassen-model",
  "tensorfs",
+ "tracing",
 ]
 
 [[package]]

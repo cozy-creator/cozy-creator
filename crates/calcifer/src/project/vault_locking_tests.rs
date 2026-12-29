@@ -433,6 +433,29 @@ async fn a_lock_goes_on_past_what_cozy_reads_for_a_moment() {
     }
 }
 
+/// A request of Cozy's own that waits for something slow, a Hub that doesn't answer, say, holds the project longer than a lock waits its turn. The lock
+/// isn't refused: it goes on once that's over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_lock_goes_on_past_a_request_that_waits() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "asks", "secret-passphrase-asks");
+    let (has, holds) = tokio::sync::oneshot::channel();
+    let root = vault.root.clone();
+    let asks = tokio::spawn(async move {
+        let _read = admit_root(&root).await.unwrap();
+        has.send(()).unwrap();
+        tokio::time::sleep(LOCK_DRAIN + Duration::from_secs(2)).await;
+    });
+    holds.await.unwrap();
+    let began = Instant::now();
+    let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+    assert_eq!(changed.unwrap_or_else(|refused| panic!("{refused:?}")).vault.state, "locked");
+    assert!(began.elapsed() > LOCK_DRAIN && began.elapsed() < LOCK_FORCE && !vault.mount.forced_end.load(Ordering::Acquire), "{:?}", began.elapsed());
+    asks.await.unwrap();
+}
+
 /// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -613,6 +636,36 @@ async fn a_lock_waits_for_no_machine() {
         assert_eq!((ended.state, ended.reason.map(|reason| reason.message).as_deref()), (crate::store::State::Settled, Some("canceled: the project was locked")), "{name}");
         super::super::copied_tests::off(&api).await;
     }
+}
+
+/// A rewrite made ahead that its machine has begun, but which has no GPU, only stands in line there: it holds neither of the project's
+/// clocks, however long the films before it take, and as the project locks its machine hears that it's over (cl-1855).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_that_stands_in_line_keeps_no_project_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = super::super::copied_tests::computer(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "stands-in-line", "one");
+    clocks_off(&vault.root);
+    let (run, told) = runs_silently(&api, &vault, "silent", temp.path().join("pod.key")).await;
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    let begun = api::machine::RunState { id: run.to_string(), number: 1, state: "running".into(), started_at_ms: super::super::now_ms() as _, ..Default::default() };
+    super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().accept(run.as_str(), "silent", &begun).unwrap();
+    drop(project);
+    let holds = || at_work(&api, &vault.root).map(|work| hold_code(work.held));
+    let gpu = |has: bool| crate::lock(&api.calcifer.live).entry(run.clone()).or_default().had_gpu = has;
+    assert_eq!(holds(), Some(hold_code(Hold::Working)), "a run like any other");
+    api.calcifer.mark_speculative_rewrite(&run);
+    assert_eq!(holds(), None);
+    gpu(true);
+    assert_eq!(holds(), Some(hold_code(Hold::Working)), "Qwen4 is at it");
+    gpu(false);
+    let began = Instant::now();
+    lapsed_and_opened(&api, &vault).await;
+    assert!(began.elapsed() < Duration::from_secs(10), "it waits for no machine: {:?}", began.elapsed());
+    assert_eq!(run_row(&api, &vault, &run).state, crate::store::State::Settled);
+    assert!(told.canceled.lock().unwrap().iter().any(|id| id == run.as_str()), "its machine goes on with it");
+    super::super::copied_tests::off(&api).await;
 }
 
 /// A render that was just being sent as its project locks says that the lock ended it, as those in line do, and its box hasn't failed.
@@ -880,6 +933,57 @@ async fn a_lock_takes_no_file_from_another_program() {
     assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
     assert!(vault.mount.forced_end.load(Ordering::Acquire));
     super::super::copied_tests::off(&api).await;
+}
+
+/// Another program that reads the project's database keeps that from being closed. The lock is refused and names it: it isn't Cozy's own work, which
+/// would end by itself.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_names_the_program_that_reads_the_database() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "its-database", "one");
+    clocks_off(&vault.root);
+    let database = platform::durable::canonical(&vault.mount.view).unwrap().join(db::DB);
+    // Its read, and it: a program with the file open that's no child of this process.
+    let reads = rusqlite::Connection::open(&database).unwrap();
+    reads.execute_batch("CREATE TABLE IF NOT EXISTS of_a_test (n); INSERT INTO of_a_test VALUES (1); BEGIN").unwrap();
+    assert_eq!(reads.query_row("SELECT count(*) FROM of_a_test", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    let other = std::process::Command::new("sh").args(["-c", "sleep 60 < \"$0\" > /dev/null 2>&1 & echo $!"]).arg(&database).output().unwrap();
+    let other: u32 = String::from_utf8(other.stdout).unwrap().trim().parse().unwrap();
+
+    let busy = operated(&api, &vault, "lock", None).err().expect("it says that it locks by itself");
+    assert!(busy.code == "project_busy" && busy.message.contains(&format!("sleep ({other})")) && !busy.message.contains(&format!("({})", std::process::id())), "{busy:?}");
+    drop(reads);
+    assert!(std::process::Command::new("kill").arg(other.to_string()).status().unwrap().success());
+    while fs::read_link(format!("/proc/{other}/fd/0")).is_ok() { std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
+}
+
+/// A program that reads the project's database where Cozy can't see whose files are open, as on macOS and Windows: the lock is refused at once all the
+/// same, and doesn't take it for Cozy's own work. Once the read is over the project locks by itself, long before it would be forced to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_is_refused_over_a_reader_it_cant_see() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "read-unseen", "one");
+    // In this process, whose own files the look leaves out.
+    let reads = rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap();
+    reads.execute_batch("CREATE TABLE IF NOT EXISTS of_a_test (n); INSERT INTO of_a_test VALUES (1); BEGIN").unwrap();
+    assert_eq!(reads.query_row("SELECT count(*) FROM of_a_test", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+
+    let busy = operated(&api, &vault, "lock", None).err().expect("it says that it locks by itself");
+    let whose = if cfg!(target_os = "linux") { "a program that Cozy can't see still has" } else { "another program still has" };
+    assert!(busy.code == "project_busy" && busy.message.contains(whose), "{busy:?}");
+    drop(reads);
+    let over = Instant::now();
+    while held(&vault.root).is_some() {
+        assert!(over.elapsed() < LOCK_FORCE / 3, "it doesn't lock by itself");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(status(&vault.root).state == "locked" && !vault.mount.forced_end.load(Ordering::Acquire));
 }
 
 /// What Cozy itself still has open in a project is never the program to close: the lock waits for it, and says what it is if it stays. A program
@@ -1590,6 +1694,8 @@ async fn a_project_with_readable_files_copied_into_its_folder_is_not_locked() {
 /// The views a test has on the mount table, and those it lets end.
 pub(super) static ON_TABLE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 pub(super) static ENDS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// Those of them that a program has in use.
+pub(super) static IN_USE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// A view that Calcifer couldn't take over as it started is still served: the project isn't locked, and no second view of it opens.
 #[cfg(unix)]
@@ -1635,6 +1741,11 @@ async fn a_project_with_a_view_nobody_took_over_is_not_locked() {
         // This one can't be ended here, so the lock doesn't say that it is.
         ask("lock", None).unwrap_err();
         assert_eq!(left(), expected);
+        // In use, it's no work of Cozy's that ends by itself: nothing takes this view up later, so the lock says so at once.
+        IN_USE.lock().unwrap().insert(at.clone());
+        let refused = ask("lock", None).unwrap_err();
+        IN_USE.lock().unwrap().remove(&at);
+        assert_eq!((refused.code.as_str(), left()), ("project_busy", expected.clone()), "{refused:?}");
         // Once it can, its end is announced as what the project is then.
         let copy = change_left(root, None);
         let mut heard = crate::events::heard();

@@ -12,6 +12,8 @@ const PARAM_ORDER: Readonly<Record<string, number>> = {
   duration_s: 0,
   duration: 1,
   aspect_ratio: 2,
+  megapixels: 2,
+  keep_size: 2,
   edit: 3,
   generate_audio: 4,
   hear_source_audio: 5,
@@ -60,6 +62,13 @@ function formatParamLabel(key: string, value: unknown, field?: ToolField): strin
   }
   if (key === "aspect_ratio" && typeof value === "string") {
     return value.trim()
+  }
+  if (key === "megapixels" && typeof value === "number") {
+    // 3840 × 2160 are 7.91, which everybody calls 8.
+    return `${Math.abs(value - Math.round(value)) < 0.1 ? Math.round(value) : formatNumber(value)} MP`
+  }
+  if (key === "keep_size" && typeof value === "boolean") {
+    return value ? "Same size as the original" : "Another size than the original"
   }
 
   const name = field?.label ?? fieldWords(key)
@@ -139,6 +148,8 @@ export function formatInferredParamChips(
     const value = params[key]
     if (value === undefined || value === null) continue
     const field = byName.get(key)
+    // As large as the original says it all.
+    if (key === "megapixels" && params.keep_size === true) continue
     // On tools where source audio defaults to off (e.g. minimax-h3/generate), omit redundant
     // `hear_source_audio: false` when `generate_audio` already conveys the audio state.
     if (key === "hear_source_audio" && value === false && field?.default !== true && hasGenerateAudio) {

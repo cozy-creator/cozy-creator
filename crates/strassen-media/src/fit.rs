@@ -2,7 +2,7 @@
 //! snapping/clamping rules (`cr-357`, `cr-366`).
 
 use crate::resize::{
-    RoundingMode, center_crop_rgb_u8, resize_cover_crop_rgb8, resize_lanczos3_rgb8,
+    RoundingMode, bilinear_interpolate_planes_f32, center_crop_rgb_u8, resize_cover_crop_rgb8, resize_lanczos3_rgb8,
 };
 use crate::{MediaError, Result};
 
@@ -193,6 +193,17 @@ pub fn cover(
     )
 }
 
+fn cover_nearest_four(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Vec<u8>> {
+    let scale = (f64::from(dst_h) / f64::from(src_h)).max(f64::from(dst_w) / f64::from(src_w));
+    let scaled = |side: u32| (f64::from(side) * scale).ceil() as u32;
+    let (width, height) = (scaled(src_w), scaled(src_h));
+    let planes: Vec<f32> = (0..3).flat_map(|colour| src.iter().skip(colour).step_by(3).map(|&value| f32::from(value))).collect();
+    let made = bilinear_interpolate_planes_f32(&planes, 3, src_h as usize, src_w as usize, height as usize, width as usize, false)?;
+    let pixels = width as usize * height as usize;
+    let packed: Vec<u8> = (0..pixels).flat_map(|at| [0, 1, 2].map(|colour| made[colour * pixels + at].round() as u8)).collect();
+    center_crop_rgb_u8(&packed, width, height, dst_w, dst_h)
+}
+
 /// Center-crop an RGB8 image to stay within `[1 / max_ratio ..= max_ratio]` aspect ratio when
 /// needed, then uniformly scale & center-crop via [`cover`] to `(dst_w, dst_h)`.
 pub fn cover_within_aspect(
@@ -221,6 +232,8 @@ pub enum FrameFit {
     CoverWithin(u32),
     /// Scaled to the shape itself, all of it kept: scaled back, every pixel is where it was.
     Stretch,
+    /// [`Self::Cover`] by the four nearest pixels alone, unsmoothed, as PyTorch's `interpolate` does: for a model trained on that.
+    CoverNearestFour,
 }
 
 /// Cap a reference video's `(src_w, src_h)` to at most the canvas envelope defined by
@@ -313,7 +326,7 @@ pub fn fit_capped_reference_rgb8_frames(
     }
     let (eff_w, eff_h) = match fit {
         FrameFit::CoverWithin(max_ratio) => clamp_aspect_dims(src_w, src_h, max_ratio.max(1)),
-        FrameFit::Cover | FrameFit::Stretch => (src_w, src_h),
+        FrameFit::Cover | FrameFit::Stretch | FrameFit::CoverNearestFour => (src_w, src_h),
     };
     let mut dst_size = cap_reference_video_size(eff_w, eff_h, max_canvas.0, max_canvas.1, multiple);
     if let FrameFit::CoverWithin(max_ratio) = fit {
@@ -381,6 +394,7 @@ pub fn fit_resampled_rgb8_frames(
         let slice = &raw_frames[src_idx * src_frame_len..(src_idx + 1) * src_frame_len];
         let fitted = match fit {
             FrameFit::Cover => cover(slice, src_w, src_h, dst_w, dst_h)?,
+            FrameFit::CoverNearestFour => cover_nearest_four(slice, src_w, src_h, dst_w, dst_h)?,
             FrameFit::CoverWithin(max_r) => {
                 cover_within_aspect(slice, src_w, src_h, dst_w, dst_h, max_r)?
             }
@@ -716,6 +730,17 @@ mod tests {
         assert_eq!(&resampled[..4 * 4 * 3], &resampled[4 * 4 * 3..2 * 4 * 4 * 3]);
         assert!(resampled[2 * 4 * 4 * 3] > 180);
         assert!(fit_resampled_rgb8_frames(&two_frames, 2, &[2], (8, 8), (4, 4), FrameFit::Cover).is_err());
+    }
+
+    /// The numbers are those of `resize_and_center_crop` in Lightricks' `ltx_pipelines`, rounded.
+    #[test]
+    fn a_frame_by_its_four_nearest_pixels_is_pytorchs() {
+        let picture: Vec<u8> = (0..7).flat_map(|y| (0..10).flat_map(move |x| (0..3).map(move |c| ((x * x * 7 + y * 31 + c * 50) % 256) as u8))).collect();
+        let fitted = |size| fit_resampled_rgb8_frames(&picture, 1, &[0], (10, 7), size, FrameFit::CoverNearestFour).unwrap();
+        assert_eq!(fitted((4, 2)), [26, 76, 126, 96, 146, 196, 125, 69, 97, 178, 100, 86, 98, 148, 198, 168, 218, 12, 70, 120, 170, 59, 109, 159]);
+        assert_eq!(fitted((3, 4)), [
+            40, 90, 140, 107, 157, 207, 180, 113, 56, 94, 144, 194, 162, 212, 80, 160, 61, 111, 148, 198, 248, 216, 116, 60, 65, 115, 165, 202, 92, 46, 99, 64, 114, 119, 169, 166,
+        ]);
     }
 
     #[test]

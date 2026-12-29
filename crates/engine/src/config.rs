@@ -6,7 +6,6 @@ use crate::machine::{
     endpoint::Endpoint,
     grant::{Grant, Lifetime},
 };
-use executor_api::DisplayPace;
 use api::{
     config::{self as shared, EncryptObjects, Loaded, MachineConfig, MachineMode},
     env::{self, RENTAL_ENV},
@@ -62,9 +61,6 @@ pub(crate) struct Config {
     pub models_budget: Option<u64>,
     /// How it shares its computer: `machine.mode`, else a rental dedicated and anything else shared.
     pub mode: MachineMode,
-    /// How a call shares a GPU that drives a display: `machine.display_pace` on a shared machine
-    /// (absent: the default), none on a dedicated one or when it never pauses.
-    pub display_pace: Option<DisplayPace>,
     /// The provider's public mapping of this pod's ports: where other computers reach it.
     pub endpoint: Option<Endpoint>,
     /// The provider's names, for [`crate::machine::provider::ProviderSelf::take`] (rentals only).
@@ -136,7 +132,6 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         gpu_memory_limit: machine.gpu_memory_limit,
         models_budget: machine.models_budget,
         mode,
-        display_pace: display_pace(mode, machine),
         endpoint: None,
         provider: BTreeMap::new(),
         provider_api_origin: None,
@@ -167,7 +162,6 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
     config.gpu_memory_limit = loaded.config.machine.gpu_memory_limit;
     config.models_budget = loaded.config.machine.models_budget;
     config.mode = mode(config.grant.lifetime, &loaded.config.machine);
-    config.display_pace = display_pace(config.mode, &loaded.config.machine);
     config.gpu_samples = loaded.config.dev.then(|| loaded.config.machine.gpu_samples.clone()).flatten();
     config.dev = loaded.config.dev;
     config.vault_enabled =
@@ -183,12 +177,6 @@ fn encrypt_objects(lifetime: Lifetime, machine: &MachineConfig) -> EncryptObject
         Lifetime::Rental => EncryptObjects::Ephemeral,
         Lifetime::Local => EncryptObjects::Off,
     })
-}
-
-/// `machine.display_pace` (absent: the default) on a shared machine whose pace pauses at all.
-fn display_pace(mode: MachineMode, machine: &MachineConfig) -> Option<DisplayPace> {
-    let pace = machine.display_pace.unwrap_or_default();
-    (mode == MachineMode::Shared && pace.pause_ms > 0).then_some(pace)
 }
 
 /// `machine.mode`, else a rental dedicated and anything else shared.
@@ -229,7 +217,6 @@ fn from_loaded(
         gpu_memory_limit: machine.gpu_memory_limit,
         models_budget: machine.models_budget,
         mode: mode(lifetime, machine),
-        display_pace: display_pace(mode(lifetime, machine), machine),
         endpoint: rental.then(|| crate::machine::endpoint::from_env(provider.clone())).flatten(),
         provider,
         provider_api_origin: loaded.config.dev.then(|| machine.provider_api_origin.clone()).flatten(),

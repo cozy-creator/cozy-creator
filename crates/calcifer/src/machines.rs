@@ -410,6 +410,14 @@ impl Machines {
             .and_then(|seen| seen.frame.clone())
     }
 
+    /// Whether all that machine `name` has to do was asked for ahead (`Priority::Batch`), which any render goes before; one sent there that
+    /// its Status doesn't show yet counts.
+    pub(crate) fn only_ahead(&self, name: &str) -> bool {
+        let ahead = lock(&self.seen).get(name).and_then(|seen| seen.frame.as_ref()?.queue.as_ref())
+            .is_some_and(|queue| !queue.is_empty() && queue.iter().all(|job| job.priority == v1::Priority::Batch));
+        ahead && self.calcifer.each_store(|store| store.asked_there(name)).is_ok_and(|asked| asked.into_iter().flatten().all(|priority| priority == v1::Priority::Batch))
+    }
+
     /// Whether this computer is the only machine there is.
     pub(crate) fn only_here(&self) -> bool {
         self.store().machines().is_ok_and(|rows| rows.iter().all(|row| row.name == "local" || row.state == MachineState::Ended))
@@ -437,8 +445,11 @@ impl Machines {
     /// `record_test_frame` of a machine whose Status stream is open. What this computer says itself is no longer followed.
     #[cfg(test)]
     pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
-        if name == "local" && let Some((_, _, task)) = lock(&self.watching).remove(name) {
+        let followed = (name == "local").then(|| lock(&self.watching).remove(name)).flatten();
+        if let Some((_, _, task)) = followed {
             task.abort();
+            // It ends at its next pause only: what it's just writing down would come after this frame.
+            tokio::task::block_in_place(|| while !task.is_finished() { std::thread::sleep(Duration::from_millis(1)) });
         }
         self.record_test_frame(name, frame);
         let mut seen = lock(&self.seen);
@@ -1832,6 +1843,16 @@ impl Machines {
         self.picture_for(row, &[])
     }
 
+    /// Whether `name` is ready (`MachineState::Ready`, serving — whether idle or busy).
+    pub(crate) fn ready(&self, name: &str) -> bool {
+        let picture = || {
+            let row = self.store().machine(name).map_err(internal)?;
+            let load = self.calcifer.machine_load(true).map_err(internal)?;
+            row.map(|row| self.picture_for_with_load(&row, &[], &load)).transpose()
+        };
+        picture().ok().flatten().is_some_and(|machine| machine.state == MachineState::Ready)
+    }
+
     /// Whether `name` is ready and runs nothing. What it's just stopping doesn't count (cl-1766): one look at the runs says both, or one
     /// that ends between two would count as work.
     pub(crate) fn idle(&self, name: &str) -> bool {
@@ -1937,20 +1958,38 @@ impl Machines {
             status.runs = held.into_iter().filter_map(|run| self.held(run, projects, &queue)).collect();
             let mut waiters = vec![];
             // A project's runs execute in its own engine (or wait to be sent): listed from its journal, as the machine holds them (cl-811).
-            for project_run in self.calcifer.project_runs_on(&row.name).into_iter().filter(|run| !listed.contains(run.id.as_str())) {
+            for project_run in self
+                .calcifer
+                .project_runs_on(&row.name)
+                .into_iter()
+                .filter(|run| !listed.contains(run.id.as_str()))
+            {
                 let default_state = match project_run.state {
                     crate::store::State::Accepted => "running",
                     _ => "queued",
                 };
                 // A locked project's (cl-1130): its state there, nothing of its project's.
                 if crate::project::vault::hidden(&project_run.out_dir) {
-                    let state = project_run.machine_state.clone().unwrap_or_else(|| default_state.into());
+                    let mut state = project_run.machine_state.clone().unwrap_or_else(|| default_state.into());
+                    let gpus = self.live_run_gpus(&project_run.id, &state, &queue);
+                    if self.hide_canceled_waiting_rewrite(&project_run, &gpus, &queue) {
+                        continue;
+                    }
+                    if self.run_waiting_for_gpu(&project_run.id, &state, &gpus, &queue) {
+                        state = "queued".into();
+                    }
                     let mut locked = wire::LiveRun::locked(state);
-                    locked.gpus = self.live_run_gpus(&project_run.id, &locked.state, &queue);
+                    locked.gpus = gpus;
                     status.runs.push(locked);
                     continue;
                 }
-                let Ok(run) = self.calcifer.record(&project_run) else { continue };
+                let Ok(mut run) = self.calcifer.record(&project_run) else { continue };
+                let outside = outside(&project_run, projects);
+                let mut state = run.machine_state.clone().unwrap_or_else(|| default_state.into());
+                let gpus = self.live_run_gpus(&project_run.id, &state, &queue);
+                if self.hide_canceled_waiting_rewrite(&project_run, &gpus, &queue) {
+                    continue;
+                }
                 if let Some(progress) = run.progress.as_ref().filter(|progress| !progress.waiting_on.is_empty() && projects.contains(&project_run.owner)) {
                     waiters.push(Waiter {
                         id: project_run.id.as_str().to_owned(),
@@ -1960,13 +1999,19 @@ impl Machines {
                         on: progress.waiting_on.clone(),
                     });
                 }
-                let outside = outside(&project_run, projects);
-                let state = run.machine_state.clone().unwrap_or_else(|| default_state.into());
-                let gpus = self.live_run_gpus(&project_run.id, &state, &queue);
+                let mut waiting = if outside { String::new() } else { run.waiting.clone().unwrap_or_default() };
+                if self.run_waiting_for_gpu(&project_run.id, &state, &gpus, &queue) {
+                    state = "queued".into();
+                    run.machine_state = Some("queued".into());
+                    if !outside && waiting.is_empty() {
+                        waiting = "waiting for a GPU".into();
+                        run.waiting = Some(waiting.clone());
+                    }
+                }
                 status.runs.push(wire::LiveRun {
                     id: project_run.id.to_string(),
                     state,
-                    waiting: if outside { String::new() } else { run.waiting.clone().unwrap_or_default() },
+                    waiting,
                     run: Some(if outside { run.outsider() } else { run }),
                     locked: false,
                     gpus,
@@ -2080,6 +2125,89 @@ impl Machines {
         resolve_live_run_gpus(id.as_str(), state, self.calcifer.live_gpus(id), queue)
     }
 
+    /// Whether a degree-0 orchestrator run (e.g. `_/prompt-enhancer/enhance`) whose engine state
+    /// is `"running"` on CPU is actually waiting for a GPU grant behind another active job
+    /// (`cl-1855`). Derived purely from existing engine `StatusFrame.queue` fields and Calcifer's
+    /// live enhancer stage without adding any extra engine reporting channel.
+    fn run_waiting_for_gpu(
+        &self,
+        id: &RunId,
+        state: &str,
+        gpus: &[u32],
+        queue: &[v1::Queued],
+    ) -> bool {
+        if state != "running" || !gpus.is_empty() {
+            return false;
+        }
+        if self
+            .calcifer
+            .api()
+            .is_some_and(|api| api.enhancer.is_run_waiting(id))
+        {
+            return true;
+        }
+        let Some(mine) = queue
+            .iter()
+            .find(|q| !q.run.is_empty() && crate::store::calcifer_id(&q.run) == id.as_str())
+        else {
+            return false;
+        };
+        if mine.gpu_waits {
+            return true;
+        }
+        mine.running
+            && !mine.widths.is_empty()
+            && mine.width == 0
+            && mine.gpu_at_unix_ms == 0
+            && queue.iter().any(|other| {
+                other.running
+                    && !other.gpus.is_empty()
+                    && crate::store::calcifer_id(&other.run) != id.as_str()
+            })
+    }
+
+    /// Whether `row` is a speculative prompt-enhancement rewrite (`Priority::Batch`, never
+    /// chat summarization or shot division).
+    pub(crate) fn is_speculative_rewrite(&self, row: &crate::store::RunRow) -> bool {
+        if self.calcifer.is_speculative_rewrite(&row.id) {
+            return true;
+        }
+        // Calcifer has started again since.
+        if row.spec.priority != v1::Priority::Batch {
+            return false;
+        }
+        let target = row.target.trim().split('@').next().unwrap_or_default();
+        let target = target.strip_prefix("_/").unwrap_or(target);
+        target == "prompt-enhancer/enhance"
+    }
+
+    /// Whether `id` currently holds a GPU or was granted one on this machine.
+    fn run_holds_or_had_gpu(&self, id: &RunId, gpus: &[u32], queue: &[v1::Queued]) -> bool {
+        if !gpus.is_empty() || self.calcifer.had_gpu(id) {
+            return true;
+        }
+        queue.iter().any(|q| {
+            !q.run.is_empty()
+                && crate::store::calcifer_id(&q.run) == id.as_str()
+                && (!q.gpus.is_empty() || q.width > 0 || q.gpu_at_unix_ms > 0)
+        })
+    }
+
+    /// Only a canceled speculative prompt-enhancement rewrite that was still waiting for a GPU
+    /// (never granted one) disappears immediately from Machine Queue. Any canceled run still
+    /// holding a GPU — and any non-speculative-rewrite `Batch` run (such as chat summarization
+    /// or shot division) — stays listed as `"Canceling"` until settled (`cl-1855`).
+    fn hide_canceled_waiting_rewrite(
+        &self,
+        row: &crate::store::RunRow,
+        gpus: &[u32],
+        queue: &[v1::Queued],
+    ) -> bool {
+        row.cancel_requested
+            && self.is_speculative_rewrite(row)
+            && !self.run_holds_or_had_gpu(&row.id, gpus, queue)
+    }
+
     /// A run the machine holds for this controller, with this controller's record of it: Calcifer's own or an open project's, a locked
     /// one's by its state alone, an encrypted one's to a reader not showing `projects` its own as an outsider may know it (cl-1242).
     fn held(&self, run:v1::RunState, projects:&[String], queue:&[v1::Queued])->Option<wire::LiveRun> {
@@ -2093,17 +2221,41 @@ impl Machines {
         } else {
             self.live_run_gpus(&row.id, &run.state, queue)
         };
+        if self.hide_canceled_waiting_rewrite(&row, &gpus, queue) {
+            return None;
+        }
+        let mut state = run.state;
+        let waiting_gpu = self.run_waiting_for_gpu(&row.id, &state, &gpus, queue);
+        if waiting_gpu {
+            state = "queued".into();
+        }
         // A locked project's (cl-1130): its state there, nothing of its project's.
         if crate::project::vault::hidden(&row.out_dir) {
-            let mut locked = wire::LiveRun::locked(run.state);
+            let mut locked = wire::LiveRun::locked(state);
             locked.gpus = gpus;
             return Some(locked);
         }
         if outside(&row, projects) {
-            return Some(wire::LiveRun {run:self.calcifer.record(&row).ok().map(|run| run.outsider()),id:run.id,state:run.state,waiting:String::new(),locked:false,gpus});
+            let mut out = self.calcifer.record(&row).ok().map(|run| run.outsider());
+            if waiting_gpu && let Some(r) = out.as_mut() {
+                r.machine_state = Some("queued".into());
+            }
+            return Some(wire::LiveRun {run:out,id:run.id,state,waiting:String::new(),locked:false,gpus});
         }
-        let waiting = self.calcifer.runs_named_for(&run.waiting, Some(row.id.as_str()));
-        Some(wire::LiveRun {run:self.calcifer.record(&row).ok(),id:run.id,state:run.state,waiting,locked:false,gpus})
+        let mut waiting = self.calcifer.runs_named_for(&run.waiting, Some(row.id.as_str()));
+        let mut record = self.calcifer.record(&row).ok();
+        if waiting_gpu {
+            if waiting.is_empty() {
+                waiting = "waiting for a GPU".into();
+            }
+            if let Some(r) = record.as_mut() {
+                r.machine_state = Some("queued".into());
+                if r.waiting.as_deref().unwrap_or_default().is_empty() {
+                    r.waiting = Some(waiting.clone());
+                }
+            }
+        }
+        Some(wire::LiveRun {run:record,id:run.id,state,waiting,locked:false,gpus})
     }
 
     /// `text` with each run it names as people know it (`Calcifer::runs_named`).
@@ -2427,7 +2579,7 @@ impl Machines {
         }
     }
 
-    fn observe(&self, name: &str, mut frame: v1::StatusFrame) {
+    pub(crate) fn observe(&self, name: &str, mut frame: v1::StatusFrame) {
         if let Some(text) = frame.machine_log.take() {
             self.keep_log(name, &text);
         }
@@ -2621,6 +2773,9 @@ impl Machines {
         seen.unreachable.clone().filter(|_| seen.failed.is_some_and(|at| at.elapsed() < CUT_OFF))
     }
 
+    /// `name` was asked and gave no answer, connected or not, and has given none since.
+    pub(crate) fn no_answer(&self, name: &str) -> bool { lock(&self.seen).get(name).is_some_and(|seen| seen.unreachable.is_some()) }
+
     /// Why `name` isn't answering its frame, and whether it answered none of its attempts (no job waits for it); none while it answers.
     pub(crate) fn not_answering(&self, name: &str) -> Option<(String, bool)> {
         let seen = lock(&self.seen);
@@ -2707,7 +2862,7 @@ impl Machines {
         });
     }
 
-    fn unreachable(&self, name: &str, reason: String) {
+    pub(crate) fn unreachable(&self, name: &str, reason: String) {
         self.calcifer.observe_downloads(name, &[]);
         {
             let mut seen = lock(&self.seen);

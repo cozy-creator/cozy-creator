@@ -57,10 +57,11 @@ it("goes by what Calcifer has once it says so, and by this page's own until then
 
 it("puts a message that Calcifer refuses back where it was written, before what's been typed since", async () => {
   const queue = [], notes = []
-  const client = { lineUp: async () => { throw new ApiError(422, { kind: "validation", code: "chat_empty", message: "No." }) } }
+  const sent = []
+  const client = { lineUp: async (_project, _name, said) => { sent.push(said.on); throw new ApiError(422, { kind: "validation", code: "chat_empty", message: "No." }) } }
   const store = new CanvasStore(client, { add: (action) => queue.push(action), giveUp: () => false }, "p")
   store.attach(new Proxy({}, { get: () => () => undefined }))
-  store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }
+  store.ports = { ...store.ports, readAgain() {}, onFirstRead() {}, machines: () => ["chosen"] }
   store.note = (said) => notes.push(said)
   const field = { field: "prompt", type: "prompt", role: "prompt" }
   store.addTools([{ id: "a/chat", package: "a", function: "chat", makes: "text", fields: [field, { field: "messages", type: "json", role: "chat_history" }] }])
@@ -73,6 +74,8 @@ it("puts a message that Calcifer refuses back where it was written, before what'
   const action = queue.find((one) => one.uses?.length === 2)
   await action.send(new AbortController().signal, "k", () => {}).then(assert.fail, (error) => action.refused(error))
   assert.deepEqual([store.get("chat").ui.chat.line, store.valueOf("chat", "prompt"), notes], [[], "and then?\n\nhalf a thought", ["Couldn't send that to chat"]])
+  // The project's machine is a preference, which Calcifer reads itself: only one a person picks is named.
+  assert.deepEqual(sent, [[]])
   // What was pasted into either still is.
   assert.deepEqual(store.get("chat").ui.chat.pasted, [[4, 8], [11, 15]])
 })

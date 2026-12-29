@@ -120,6 +120,16 @@ pub(crate) fn may_leave_ram(row: &crate::store::MachineRow, frame: &v1::StatusFr
     }
 }
 
+/// Refusal of an encrypted project's work whose person named only machines it doesn't go to: `why`, each of them, and `others`, the
+/// person's own machines that could take it. It never goes there unasked.
+fn named_refusal(peers: bool, why: &[String], others: &[On]) -> Error {
+    let (kind, code) = if peers { (Kind::Forbidden, "encrypted_project_peer_forbidden") } else { (Kind::Unavailable, "machine_swaps") };
+    let names: Vec<String> = others.iter().map(ToString::to_string).collect();
+    let refused = Error::new(kind, code, why.join(" "))
+        .remedy(format!("Nothing was sent. Run it on {} instead, or on a new machine with `--on new:<card>`.", names.join(" or ")));
+    names.iter().take(2).fold(refused, |refused, name| refused.next(format!("… --on {name}")))
+}
+
 /// Refusal when `why`, each of the machines that could take an encrypted project's work is one whose memory may leave it.
 fn swaps_refusal(why: &[String]) -> Error {
     Error::new(Kind::Unavailable, "machine_swaps", why.join(" ")).remedy("Rent another machine with `--on new:<card>`.").next("cozy machine rent")
@@ -174,8 +184,8 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 ///    Fails closed (returns an error) if `work.project` cannot be resolved. Nor is a machine whose memory can go to a disk (`may_leave_ram`).
 /// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines, the pinned ones without those that are gone
 ///    (`Machines::gone`): if a peer, or one whose memory may leave it, is
-///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
-///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
+///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains, named ones are refused, saying
+///    what else could take it, and pinned ones fall back to the user's own machines (or refuse, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
 pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, Error> {
     let encrypted = match work.project {
@@ -290,6 +300,10 @@ pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, 
             if usable_own_pool.is_empty() {
                 return Err(if skipped.is_empty() { swaps_refusal(&warnings) } else { encrypted_peer_refusal(&skipped) });
             }
+            // A machine named with `--on` is binding; the project's own choice is a preference, and the warnings say it was passed over.
+            if !work.named.is_empty() {
+                return Err(named_refusal(!skipped.is_empty(), &warnings, &usable_own_pool));
+            }
             usable_own_pool
         } else {
             kept
@@ -330,6 +344,8 @@ pub(crate) struct Job {
     pub priority: v1::Priority,
     /// The machines it may go to.
     pub on: Vec<On>,
+    /// Its person named them (`--on`): with none that can take it, it's refused, never sent to another.
+    pub named: bool,
     /// Its project's scope: its history (`prior`) and what `local` holds of it (`scoped_picture`) are read in its project alone. None:
     /// no project, or a locked one, read machine-wide only.
     pub scope: Option<crate::private_io::Scope>,
@@ -430,6 +446,8 @@ pub(crate) struct Roomless {
     pub waits: bool,
     /// Least recently used first, and last those Cozy never removes by itself (`api::builtins::stays`).
     pub models: Vec<Removable>,
+    /// What each model has that Cozy doesn't clear now, as something uses it.
+    pub used: Vec<(String, u64)>,
     /// Those here that aren't offered as the job needs them itself, by their labels.
     pub own: Vec<String>,
     /// The job's prompt rewriter by its name, where it's that which has no room and not a model of its own.
@@ -456,7 +474,7 @@ impl Roomless {
             total: disk.total_bytes,
             disk: room::Disk { free: disk.free_bytes, clears: disk.reclaimable_bytes, taken, leaves },
             budget, short,
-            needs, waits: alone == 0, models: vec![], own: vec![], rewriter: None, kept: None, divider: None,
+            needs, waits: alone == 0, models: vec![], used: vec![], own: vec![], rewriter: None, kept: None, divider: None,
         };
         if held.never() {
             return Some(held);
@@ -467,6 +485,8 @@ impl Roomless {
         // What makes way within a budget by itself is counted as gone already: removing it helps nobody.
         let helps = |model: &&v1::Model| budget.is_none() || model.checkpoints.iter().all(|held| held.going_bytes == 0);
         held.models = removable(frame.models.iter().filter(goes).filter(helps));
+        let going = |model: &v1::Model| model.checkpoints.iter().map(|held| held.going_bytes).sum::<u64>();
+        held.used = frame.models.iter().filter(goes).map(|model| (model.model.clone(), model.unique_bytes.saturating_sub(going(model)))).collect();
         held.keep(reads.iter().map(|read| read.model.as_str()));
         Some(held)
     }
@@ -480,6 +500,13 @@ impl Roomless {
         }
     }
 
+    /// Whether the room comes by itself: other downloads take it now, or models that Cozy clears `here` once nothing uses them, but for those
+    /// `waited_for`, which others without room read. `clears`: Cozy clears there what was used lately.
+    pub(crate) fn comes(&self, here: bool, clears: bool, waited_for: &HashSet<&String>) -> bool {
+        let goes = |name: &String| self.models.iter().any(|model| model.model == *name) && !(here && api::builtins::stays(name)) && !waited_for.contains(name);
+        self.waits || clears && self.used.iter().filter(|(name, _)| goes(name)).map(|(_, bytes)| bytes).sum::<u64>() >= self.short
+    }
+
     /// The budget that would have the room.
     pub(crate) fn raises(&self) -> Option<Budget> {
         self.budget.filter(|_| !self.waits).map(|(most, take)| room::budget(most + self.short, 0, self.disk.free, take))
@@ -491,10 +518,13 @@ impl Roomless {
     }
 
     /// Even empty it couldn't hold them.
-    fn never(&self) -> bool {
+    pub(crate) fn never(&self) -> bool {
         self.budget.is_none() && self.total < self.disk.leaves.saturating_add(self.needs)
     }
 }
+
+/// The code of a job whose machine's disk has no room for its models.
+const DISK_FULL: &str = "machine_disk_full";
 
 impl Offer {
     /// Its machine has no GPU, or none that Cozy can use, and nothing measured says its job runs without one (`api::estimate::NO_GPU`,
@@ -523,6 +553,17 @@ impl Offer {
     /// its files. Nothing of it is ever sent there.
     pub(crate) fn unable(&self) -> bool {
         self.short_bytes > 0 || self.no_gpu() || self.insufficient_gpus() || self.memory_small()
+    }
+
+    /// The code of a refusal that says `unable_line`.
+    pub(crate) fn unable_code(&self) -> &'static str {
+        match () {
+            _ if self.gpu_unusable() => "machine_gpu_unusable",
+            _ if self.no_gpu() => "machine_no_gpu",
+            _ if self.insufficient_gpus() => api::estimate::INSUFFICIENT_GPUS,
+            _ if self.memory_small() => api::estimate::MEMORY_SMALL,
+            _ => DISK_FULL,
+        }
     }
 
     /// What it needs that its machine hasn't, on its box: `Needs <this>`.
@@ -1094,8 +1135,8 @@ pub(crate) fn soonest(offers: &[Offer], now: i64) -> Option<&Offer> {
 
 /// Where a job goes that no machine of `on` quoted a finish for. A run named to one place goes there, which refuses it as it does;
 /// of several machines, the first, a rental before this computer, that can take a run at all (one booting or updating waits there).
-/// With none of them, where a run naming none would go, said once (fix, don't refuse; cl-1066): the soonest of those to finish `job`
-/// as each quotes it, so never one that can't run it (cl-1279). Refused only when nothing can take it.
+/// With none of them, where a run naming none would go, said once, unless its person named them (`Job::named`): the soonest of those to
+/// finish `job` as each quotes it, so never one that can't run it (cl-1279). Refused only when nothing it may go to can take it.
 pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer], job: Option<&Job>) -> Result<(On, Option<String>), Error> {
     // One that can't run it is never sent it (cl-1175, cl-1279): nothing of it would start to download there.
     let unable = |machine: &On| offers.iter().any(|offer| offer.unable() && offer.machine == *machine);
@@ -1132,7 +1173,7 @@ pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer], job: Opti
         .into_iter()
         .filter(|other| !on.contains(other) && matches!(other, On::Machine(_)))
         .collect();
-    if let (Some(job), false) = (job, others.is_empty()) {
+    if let (Some(job), false) = (job.filter(|job| !job.named), others.is_empty()) {
         let (quoted, _) = Box::pin(self::offers(api, std::slice::from_ref(&Job { on: others, ..job.clone() }), false)).await;
         if let Some(offer) = quoted.first().and_then(|quoted| soonest(quoted, now_ms())) {
             return Ok((offer.machine.clone(), Some(format!("{said} It goes to {}.", offer.machine))));
@@ -1329,17 +1370,28 @@ pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
 }
 
 /// Why `job`'s prompt can't be rewritten on any of its machines for want of room, though it could be made there: it waits as one whose own
-/// models have none. Those aren't offered for removal, as it needs them right after. None: it can, or nothing says it can't.
-pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) -> Option<Offer> {
-    let rewrite = job.rewrite.as_ref()?;
+/// models have none. Those aren't offered for removal, as it needs them right after. Each machine's offer, `roomless` says which it waits
+/// with. Empty: it can, or nothing says it can't.
+pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) -> Vec<Offer> {
+    let Some(rewrite) = job.rewrite.as_ref() else { return vec![] };
     let on = pictures.iter().filter(|picture| job.on.contains(&picture.on));
-    let offers: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&rewrite.job, Prior::default())], now)).collect();
-    let mut short = roomless(&offers).filter(|_| offers.iter().all(Offer::unable))?.clone();
-    if let Some(disk) = short.roomless.as_mut().map(Arc::make_mut) {
+    let mut offers: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&rewrite.job, Prior::default())], now)).collect();
+    if roomless(&offers).is_none() || !offers.iter().all(Offer::unable) {
+        return vec![];
+    }
+    for disk in offers.iter_mut().filter_map(|offer| offer.roomless.as_mut()).map(Arc::make_mut) {
         disk.keep(job.models.iter().map(|read| read.model.as_str()));
         disk.rewriter = Some(rewrite.rewriter.clone());
     }
-    Some(short)
+    offers
+}
+
+/// Whether the machine of `offer`, which can't run its job, won't later by itself: it's no matter of its disk, or nothing runs or downloads
+/// there (`frame`) and no room comes (`Roomless::comes`).
+pub(crate) fn stays_unable(offer: &Offer, frame: &v1::StatusFrame, clears: bool, waited_for: &HashSet<&String>) -> bool {
+    let busy = frame.queue.as_ref().is_some_and(|queue| !queue.is_empty()) || !frame.runs.is_empty() || !frame.activity.is_empty();
+    let comes = busy || offer.roomless.as_ref().is_some_and(|disk| disk.comes(offer.machine.is_local(), clears, waited_for));
+    offer.unable() && (offer.unable_code() != DISK_FULL || !comes)
 }
 
 /// What a person is asked before `job`, whose render goes to their own computer as `picture` has it: how much Cozy's models may take of it
@@ -1350,7 +1402,7 @@ pub(crate) fn asks(job: &Job, picture: &Picture, within: Option<u64>, coming: &H
     let each: Vec<(String, u64)> = brings(job, &picture.frame).into_iter().filter(|(model, _)| !coming.contains(model)).collect();
     let bytes = each.iter().map(|(_, bytes)| bytes).sum();
     let models: Vec<String> = each.iter().map(|(model, _)| crate::display_label::human_model_label("", model, None)).collect();
-    (bytes >= room::LARGE).then(|| room::asks(bytes, &models, disk.models_bytes, disk.free_bytes, within))
+    (bytes >= room::LARGE).then(|| room::asks(bytes, &models, disk.models_bytes, disk.free_bytes, disk.reclaimable_bytes, within))
 }
 
 /// What `job`'s render downloads first to this computer, whose `frame` it is: each model that isn't there whole, and its bytes, the
@@ -1370,14 +1422,15 @@ pub(crate) fn brings(job: &Job, frame: &v1::StatusFrame) -> Vec<(String, u64)> {
     each
 }
 
-/// Those of `job`'s machines that have room for what divides its words beside its own models, as its run needs both there. None has: why.
-pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRef>), pictures: &[Picture], now: i64) -> (Option<Offer>, Vec<On>) {
+/// Those of `job`'s machines that have room for what divides its words beside its own models, as its run needs both there. None has: why,
+/// each machine's offer.
+pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRef>), pictures: &[Picture], now: i64) -> (Vec<Offer>, Vec<On>) {
     let both = Job { models: [&job.models[..], &models[..]].concat(), ..job.clone() };
     let on = pictures.iter().filter(|picture| job.on.contains(&picture.on));
     let mut short: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&both, Prior::default())], now)).filter(|offer| offer.short_bytes > 0).collect();
     let roomy: Vec<On> = job.on.iter().filter(|on| !short.iter().any(|offer| offer.machine == **on)).cloned().collect();
     short.iter_mut().filter_map(|offer| offer.roomless.as_mut()).for_each(|disk| Arc::make_mut(disk).divider = Some(divider.clone()));
-    (roomless(&short).filter(|_| roomy.is_empty()).cloned(), roomy)
+    (if roomy.is_empty() { short } else { vec![] }, roomy)
 }
 
 /// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,
@@ -1845,8 +1898,7 @@ pub(crate) mod tests {
         let unnamed = candidates(&api, &Work::for_project(Some(&plain_str))).unwrap().machines;
         assert!(peers.iter().all(|peer| unnamed.contains(peer)), "{unnamed:?}");
 
-        // 2. Named `--on peer-compute` and `--on peer-vault` on encrypted project:
-        //    skipped with exact warning and falls back to `local`, or refused where this computer can't render.
+        // 2. Named `--on peer-compute` and `--on peer-vault` on encrypted project: refused, and `local` offered where it can render.
         for peer in ["peer-compute", "peer-vault"] {
             let named = [On::Machine(peer.into())];
             let res = candidates(&api, &Work::named(Some(&enc_str), &named));
@@ -1856,18 +1908,9 @@ pub(crate) mod tests {
                 assert!(err.message.contains("--on new:<card>"), "{}", err.message);
                 continue;
             }
-            let res = res.unwrap();
-            assert_eq!(
-                res.warnings,
-                vec![format!(
-                    "{peer} is someone else's computer, so this encrypted project's work stays on yours."
-                )]
-            );
-            assert!(
-                !res.machines.iter().any(|m| m == &On::Machine(peer.into())),
-                "peer {peer} must not remain in candidates"
-            );
-            assert_eq!(res.machines, vec![On::Machine("local".into())]);
+            let err = res.unwrap_err();
+            assert_eq!((err.code.as_str(), err.message.as_str()), ("encrypted_project_peer_forbidden", encrypted_peer_warning(peer).as_str()));
+            assert!(err.remedy.as_ref().is_some_and(|remedy| remedy.contains("Run it on local")));
         }
 
         // 3. cl-1585: nor does it get one of its own machines whose memory can go to a disk, or that doesn't say. Any other project does.
@@ -1880,12 +1923,19 @@ pub(crate) mod tests {
             let row = calcifer.store().machine("rental").unwrap().unwrap();
             assert!(may_leave_ram(&row, &engine_before_both).is_some() && may_leave_ram(&row, &Default::default()).is_none(), "it's still starting");
             let named = std::slice::from_ref(&rental);
-            for work in [Work::for_project(Some(&enc_str)), Work::named(Some(&enc_str), named)] {
-                let got = candidates(&api, &work).unwrap();
-                assert_eq!(got.machines.contains(&rental), goes, "{swap:?}");
-                // Said without being named too, as only this computer is left.
-                assert_eq!(got.warnings.iter().filter(|said| said.starts_with("rental ")).count(), usize::from(!goes), "{swap:?}: {:?}", got.warnings);
-                assert_eq!(got.warnings.iter().any(|said| said.contains("`cozy machine update rental`")), swap.is_none(), "{swap:?}: {:?}", got.warnings);
+            let got = candidates(&api, &Work::for_project(Some(&enc_str))).unwrap();
+            assert_eq!(got.machines.contains(&rental), goes, "{swap:?}");
+            // Said without being named too, as only this computer is left.
+            assert_eq!(got.warnings.iter().filter(|said| said.starts_with("rental ")).count(), usize::from(!goes), "{swap:?}: {:?}", got.warnings);
+            assert_eq!(got.warnings.iter().any(|said| said.contains("`cozy machine update rental`")), swap.is_none(), "{swap:?}: {:?}", got.warnings);
+            // Named, it's that one or none; beside one that can take it, that one.
+            match candidates(&api, &Work::named(Some(&enc_str), named)) {
+                Ok(got) => assert_eq!((goes, got.machines), (true, named.to_vec()), "{swap:?}"),
+                Err(e) => assert!(!goes && e.code == "machine_swaps" && e.message.starts_with("rental "), "{swap:?}: {e:?}"),
+            }
+            if platform::Os::CURRENT.local_inference() {
+                let both = [rental.clone(), On::Machine("local".into())];
+                assert_eq!(candidates(&api, &Work::named(Some(&enc_str), &both)).unwrap().machines, both[usize::from(!goes)..], "{swap:?}");
             }
             assert!(candidates(&api, &Work::named(Some(&plain_str), named)).unwrap().machines.contains(&rental));
         }

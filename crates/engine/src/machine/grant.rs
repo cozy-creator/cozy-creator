@@ -100,6 +100,9 @@ pub(crate) struct Layout {
     /// The datacenter volume the Hub mounted (`COZY_TENSORFS_CACHE`): the machine's one Fetcher
     /// reads it before the Hub when it is a mount point.
     pub cache: Option<PathBuf>,
+    /// The TensorFS store of models that others keep and this machine only reads (`machine.base_store`), before the Hub and in place of
+    /// `cache`.
+    pub base_store: Option<PathBuf>,
 }
 impl Layout {
     pub(crate) fn new(root: &Path, store: Option<PathBuf>) -> Self {
@@ -109,6 +112,7 @@ impl Layout {
             state: root.join("var/lib/cozy/machine"),
             store: store.unwrap_or_else(|| root.join(STORE)),
             cache: None,
+            base_store: None,
         }
     }
     /// This service's execution journal and package generations.
@@ -235,7 +239,7 @@ impl Grant {
             layout_root_writable(Path::new("/"), raw.store.as_deref())
         });
         clean_absolute(&root, "machine.root")?;
-        for (path, name) in [(&raw.store, "machine.store"), (&raw.cache, "machine.cache")] {
+        for (path, name) in [(&raw.store, "machine.store"), (&raw.cache, "machine.cache"), (&raw.base_store, "machine.base_store")] {
             if let Some(path) = path {
                 clean_absolute(path, name)?;
             }
@@ -305,7 +309,7 @@ impl Grant {
         };
         Ok(Self {
             lifetime,
-            layout: Layout { cache: raw.cache.clone(), ..Layout::new(&root, store) },
+            layout: Layout { cache: raw.cache.clone(), base_store: raw.base_store.clone(), ..Layout::new(&root, store) },
             listen_host,
             configured_listen_host,
             worker_id,
