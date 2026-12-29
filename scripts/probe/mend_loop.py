@@ -20,6 +20,16 @@ def stacks(h):
         calls = [re.sub(r"^#\d+ +(0x[0-9a-f]+ in )?", "", l).split(" (")[0][:110] for l in block.splitlines() if l.startswith("#")]; ours = [c for c in calls if re.search("calcifer|engine|platform|tensorfs|sqlite|fsync|fdatasync|pwrite", c)][:9]
         if ours: seen.setdefault(" < ".join(ours), []).append(1)
     for calls, k in sorted(seen.items(), key=lambda x: -len(x[1])): print("   B", len(k), calls[:700], flush=True)
+def where(h):
+    """Where each of Cozy's own threads stands, by its calls; the download's and the idle ones left out. It stands still while that's read."""
+    t = time.time(); o = subprocess.run(["sudo", "gdb", "-p", str(h.pid()), "-batch", "-ex", "set print frame-arguments none", "-ex", "thread apply all bt 60"], capture_output=True, text=True, timeout=300); seen = {}
+    for block in o.stdout.split("\nThread ")[1:]:
+        name = (re.findall(r'"([^"]+)"', block) or ["?"])[0]; calls = [re.sub(r"^#\d+ +(0x[0-9a-f]+ in )?", "", l).split(" (")[0][:100] for l in block.splitlines() if l.startswith("#")]
+        ours = [c for c in calls if re.search("calcifer|engine::|platform|rusqlite|tracing|pwrite|write|fsync|fdatasync|Mutex|lock_contended", c)]
+        if name.startswith("tensorfs") or not ours or not any(re.search("calcifer|engine::|platform", c) for c in ours): continue
+        seen.setdefault((name.split("-")[0], " < ".join(ours[:14])), []).append(1)
+    say("  WHERE, read in", round(time.time() - t, 1), "s", len(o.stdout), o.stderr[-300:].replace("\n", " "))
+    for (name, calls), k in sorted(seen.items(), key=lambda x: -len(x[1]))[:40]: print("   W", len(k), name, calls[:1300], flush=True)
 def once(n, side, upto):
     h = Home(f"home{n}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); store = v.at / f"store{n}"; h.cozy("config", "set", "machine.store", store); h.cozy("config", "set", "machine.models_budget", "200GB"); h.start()
     p = Project(h, f"harbour{n}", True); p.cozy("machine", "use", "local"); subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=json.dumps({"film": {"kind": "video", "rewriter": "off", "minimax-h3/generate": PROMPT}, "boat": FLUX}), text=True, capture_output=True)
@@ -42,6 +52,7 @@ def once(n, side, upto):
         while not over.is_set():
             t = time.time(); f = open(p.dir / "probe-save", "wb"); f.write(b"x" * 4096); f.flush(); os.fdatasync(f.fileno()); f.close(); saves.append(time.time() - t); time.sleep(.3)
     disk = threading.Thread(target=saving); disk.start(); time.sleep(2); before = size(store); t = time.time(); got = []; stop = threading.Thread(target=lambda: got.append(ask(h, "POST", at + "/stop", {}))); stop.start(); stop.join(12)
+    if stop.is_alive() and side == "mine": where(h)
     if stop.is_alive(): say("  dirty:", " ".join(re.findall(r"(?:Dirty|Writeback): +\d+ kB", open("/proc/meminfo").read()))); stop.join(400)
     said = got[0]; took = time.time() - t; over.set(); [l.join(300) for l in looks]; going.join(300); disk.join(300)
     rows.append((side, took, max(saves), before, size(store))); say(f"S. {n} {side} at {upto} GB: Stop took {took:.1f} s ({said[0]}); a save of 4 KB meanwhile: median {sorted(saves)[len(saves) // 2]:.2f}, slowest {max(saves):.1f} s; a read of the chat: slowest {max(reads):.1f} s; a save of a box: slowest {max(w[0] for w in writes):.1f} s, {sorted(set(w[1] for w in writes))}; models {before:.1f} -> {size(store):.1f} GB; the message ended {str(ends.get('send'))[:120]}")
@@ -52,6 +63,6 @@ def once(n, side, upto):
             time.sleep(wait); again = []; sends = threading.Thread(target=lambda: again.append(ask(h, "POST", at, {"message": "And make it dusk.", "on": ["local"], "hub": ""}))); sends.start(); sends.join(8)
             words = str(again[0]) if again else "it waits: " + str((ask(h, "GET", at)[1] or {}).get("asks")); say(f"R. {n} {side}, {wait} s later: {words[:420]}"); ask(h, "POST", at + "/stop", {}); sends.join(60); say("  then:", disk())
     h.kill(); shutil.rmtree(store, ignore_errors=True); subprocess.run(["sync"]); time.sleep(3)
-n = 0
+subprocess.run("sudo apt-get update -qq > /dev/null 2>&1; sudo apt-get install -y -qq gdb > /dev/null 2>&1", shell=True); n = 0
 for upto, side in ((12, "rc"), (12, "mine"), (12, "mine"), (12, "rc"), (12, "rc"), (12, "mine"), (12, "mine"), (12, "rc")): n += 1; once(n, side, upto)
 for side in ("rc", "mine"): say(f"S. all of {side}, Stop:", [round(r[1], 1) for r in rows if r[0] == side])
