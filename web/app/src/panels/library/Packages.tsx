@@ -474,7 +474,8 @@ export function PackageDrawer() {
               ))}
           </select>
         </OnMachine>
-        <Remove name={name} onHub={Boolean(data) && !error} />
+        {/* One of the person's own is known here alone, and was never published. */}
+        <Remove name={name} onHub={!error && Boolean(data?.releases.some((row) => row.published))} />
       </Section>
       <Section title="Releases">
         <table className="grid">
