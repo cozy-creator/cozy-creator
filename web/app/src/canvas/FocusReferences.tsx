@@ -25,12 +25,20 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { it
   const titleParts = [item.displayName, badgeText]
   if (item.missing) titleParts.push("Missing asset")
   else if (item.unused) titleParts.push(item.unused)
+  else if (item.skippedLabel) titleParts.push(`${item.skippedLabel} by prompt enhancer`)
   else if (item.making) titleParts.push("Generating")
   if (item.clickable) titleParts.push("Click to inspect in Focus")
 
   const hasThumb = Boolean(item.sha256 && (item.kind === "image" || item.kind === "video" || item.kind === "audio"))
   const showKindBadge = !hasThumb
-  const hasAnyBadge = Boolean(item.roleLabel || showKindBadge || item.making || item.missing || (!item.missing && item.unused))
+  const hasAnyBadge = Boolean(
+    item.roleLabel ||
+      showKindBadge ||
+      item.making ||
+      item.missing ||
+      (!item.missing && item.unused) ||
+      (!item.missing && !item.unused && item.skippedLabel),
+  )
 
   const content = (
     <>
@@ -64,6 +72,11 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { it
             {item.making && <span className="focus-ref-badge state making">Making</span>}
             {item.missing && <span className="focus-ref-badge state missing">Missing</span>}
             {!item.missing && item.unused && <span className="focus-ref-badge state unused">Unused</span>}
+            {!item.missing && !item.unused && item.skippedLabel && (
+              <span className="focus-ref-badge state skipped" data-ref-skipped="true">
+                {item.skippedLabel}
+              </span>
+            )}
           </span>
         )}
       </span>
@@ -72,7 +85,7 @@ const FocusReferenceRow = memo(function FocusReferenceRow({ item, remove }: { it
 
   return (
     <li
-      className={`focus-ref-row ${item.missing ? "is-missing" : ""} ${item.unused ? "is-unused" : ""}`}
+      className={`focus-ref-row ${item.missing ? "is-missing" : ""} ${item.unused ? "is-unused" : ""} ${item.skippedLabel ? "is-skipped" : ""}`}
       data-ref-name={item.targetName}
       data-ref-kind={item.kind}
       data-ref-role={item.role}

@@ -533,7 +533,7 @@ mod tests {
     fn resolve_prompt_guide_prefers_tensorhub_override_over_builtin() {
         let builtin_guide = resolve_prompt_guide("minimax-h3-image", None)
             .expect("minimax-h3-image ships PROMPT_GUIDE_IMAGE.md");
-        assert!(builtin_guide.contains("<Picture 1>"));
+        assert!(builtin_guide.contains("MiniMax-H3-Image"));
         assert!(builtin_guide.contains("<Subject 1>"));
 
         let mut override_iface = Interface::default();
