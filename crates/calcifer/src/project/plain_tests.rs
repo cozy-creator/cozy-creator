@@ -1146,6 +1146,43 @@ fn a_rewrite_made_ahead_outlasts_its_asker_and_follows_its_box() {
     });
 }
 
+/// A render that may go to several machines waits here for a free GPU, but not for rewrites made ahead, which would follow each other
+/// there: it goes as soon as there's nothing else before it (cl-1855).
+#[test]
+fn a_render_for_several_machines_waits_for_no_rewrite_made_ahead() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        for (name, n) in [("rental", 1), ("other", 2)] { super::files_room_tests::rental(&api, name, n, Some(1 << 40)); }
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let does = |jobs: &[(&str, Priority)]| for name in ["rental", "other"] {
+            let mut frame = api.machines.live_frame(name).unwrap();
+            let now = super::now_ms() as i64;
+            frame.queue = Some(jobs.iter().enumerate().map(|(i, (run, priority))| v1::Queued {
+                run: (*run).into(), function: "_/minimax-h3/generate".into(), widths: vec![1], running: i == 0, width: u32::from(i == 0),
+                started_at_unix_ms: if i == 0 { now } else { 0 }, gpu_at_unix_ms: if i == 0 { now } else { 0 }, priority: *priority, ..Default::default()
+            }).collect());
+            api.machines.stream_test_frame(name, frame);
+            api.machines.arrivals.send_modify(|n| *n += 1);
+        };
+        does(&[("film", Priority::Normal), ("first", Priority::Batch), ("second", Priority::Batch)]);
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = || store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().any(|row| row.target.contains("minimax-h3/generate"));
+        super::render(&api, &project.id, serde_json::from_value(json!({"names": ["Shot"], "on": ["rental", "other"], "no_enhance": true, "downloads": true})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!sent(), "another's film is on both");
+        does(&[("first", Priority::Batch), ("second", Priority::Batch)]);
+        for _ in 0..500 {
+            if sent() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let plan = || project.walker.lock().unwrap().placed.values().map(|placed| format!("{:?}", placed.soonest)).collect::<Vec<_>>();
+        assert!(sent(), "it goes before the second: {:?}", plan());
+        api.down().await.unwrap();
+    });
+}
+
 /// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
 #[test]
 fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {

@@ -410,6 +410,12 @@ impl Machines {
             .and_then(|seen| seen.frame.clone())
     }
 
+    /// Whether all that machine `name` has to do was asked for ahead (`Priority::Batch`), which any render goes before.
+    pub(crate) fn only_ahead(&self, name: &str) -> bool {
+        lock(&self.seen).get(name).and_then(|seen| seen.frame.as_ref()?.queue.as_ref())
+            .is_some_and(|queue| !queue.is_empty() && queue.iter().all(|job| job.priority == v1::Priority::Batch))
+    }
+
     /// Whether this computer is the only machine there is.
     pub(crate) fn only_here(&self) -> bool {
         self.store().machines().is_ok_and(|rows| rows.iter().all(|row| row.name == "local" || row.state == MachineState::Ended))

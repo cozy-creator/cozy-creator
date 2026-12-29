@@ -7646,6 +7646,7 @@ impl Walk {
         let lock = Arc::new(self.folder().lock()?);
         let mut asks: HashMap<String, Arc<Ask>> = HashMap::new();
         let (mut acts, mut waits) = (vec![], vec![]);
+        let api = self.host.api();
         {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let Walker { graph, readings, names, placed, .. } = &mut *walker;
@@ -7680,8 +7681,11 @@ impl Walk {
                 let gone = |name: &str| names.as_ref().is_some_and(|names| !names.contains(&name_key(name)));
                 // With several machines it stays here while its planned machine has no GPU for it, or is still on its way (a rental
                 // booting, whose boot counts as its preparation: no wait past it), so nothing commits early to the wrong queue or to a
-                // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends.
-                if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| placed.soonest.ready_at_ms.is_some() || placed.soonest.waits_ms(now_ms()) != Some(0)) {
+                // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends. Behind
+                // rewrites made ahead alone it doesn't stay: they'd follow each other there, and it goes before all but the one that runs (cl-1855).
+                let held_for = |soonest: &Offer| soonest.ready_at_ms.is_some()
+                    || (soonest.waits_ms(now_ms()) != Some(0) && !(soonest.fits && api.machines.only_ahead(&soonest.machine.to_string())));
+                if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| held_for(&placed.soonest)) {
                     acts.push(Act::Held { id });
                     continue;
                 }
