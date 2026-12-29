@@ -37,10 +37,10 @@ describe("a box's words say what its model does", () => {
     store.attach(new Proxy({}, { get: () => () => undefined }))
     store.ports = { ...store.ports, readAgain() {}, onFirstRead() {} }
     store.tools.set(new Map([H3, LTX, SHARP, AGAIN].map((one) => [one.id, one])))
-    store.applyCanvas({ shot: { x: 0, y: 0 }, Clip: { x: 500, y: 0 }, Second: { x: 900, y: 0 }, Photo: { x: 0, y: 500 } })
+    store.applyCanvas({ shot: { x: 0, y: 0 }, Clip: { x: 500, y: 0 }, Second: { x: 900, y: 0 }, Photo: { x: 0, y: 500 }, last: { x: 500, y: 500 } })
     store.applyState({
       id: "p", name: "p", queue: [], entities: [], heads: ["h1"], seq: 1,
-      assets: [box("shot", shot), ...["Clip", "Second"].map((name) => box(name, { prefixes: [take()], versions: 1 })), box("Photo", { kind: "image", prefixes: [take("image")], versions: 1 })],
+      assets: [box("shot", shot), ...["Clip", "Second", "last"].map((name) => box(name, { prefixes: [take()], versions: 1 })), box("Photo", { kind: "image", prefixes: [take("image")], versions: 1 })],
     })
     return { store, queue, words: () => store.valueOf("shot", "prompt"), tool: () => store.get("shot").asset.tool }
   }
@@ -86,10 +86,12 @@ describe("a box's words say what its model does", () => {
     const { fieldsOf } = await vite.ssrLoadModule("/src/canvas/controls.ts")
     const field = (name) => ({ field: name, type: "choice", label: name, options: ["a", "b"] })
     const model = { ...H3, fields: [prompt, field("aspect_ratio"), field("edit")] }
-    const tools = new Map([model, tool("minimax-h3/generate", [prompt, field("aspect_ratio")]), tool("minimax-h3/edit", [slot("plate"), prompt, field("edit")], { workflows: [EDIT] }), SHARP].map((one) => [one.id, one]))
+    const tools = new Map([model, tool("minimax-h3/generate", [prompt, field("aspect_ratio")]), tool("minimax-h3/edit", [slot("plate"), prompt, field("edit")], { workflows: [EDIT, { ...MOTION, sets: { edit: "b" } }] }), SHARP].map((one) => [one.id, one]))
     const shown = (runs) => fieldsOf(box("shot", { tool: H3.id, runs: runs && { tool: runs } }), tools).map((one) => one.field)
     assert.deepEqual(shown("minimax-h3/generate"), ["prompt", "aspect_ratio"])
     assert.deepEqual(shown("minimax-h3/edit"), ["prompt", "edit"])
+    const kind = (keyword) => fieldsOf(box("shot", { tool: H3.id, runs: { tool: "minimax-h3/edit", keyword } }), tools).find((one) => one.field === "edit").default
+    assert.deepEqual([kind("Motion"), kind("Edit")], ["b", undefined], "a word's own setting is the one shown")
     assert.deepEqual(shown(SHARP.id), ["prompt"], "its words stay, whatever it runs")
     assert.deepEqual(shown(undefined), ["prompt", "aspect_ratio", "edit"])
   })
@@ -100,6 +102,7 @@ describe("a box's words say what its model does", () => {
 
   it("the model's keywords are offered for what they take, and one that needs more than the file isn't", () => {
     const { store } = of("")
+    // Not for the clip called last: <Motion:last> is a frame of a box called Motion.
     assert.deepEqual(store.namesLike("Mo", "shot"), ["Motion:Clip", "Motion:Second"])
     assert.deepEqual(store.namesLike("Motion:S", "shot"), ["Motion:Second"])
     assert.deepEqual(store.namesLike("upscale:", "shot"), ["Upscale:Clip", "Upscale:Second"])

@@ -2965,6 +2965,10 @@ fn known_packages(api: &Arc<Api>, doc: &Doc, dir: &FsPath) -> HeardOf {
 /// What asset `i`'s text mentions that its tool can't use, as its binder finds it: none until its package is heard of.
 fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     let Reading { doc, lock, stand, known, .. } = *reading;
+    // Its words can't be made at all, which is said by itself (`box_runs`).
+    if doc.assets[i].refused.is_some() {
+        return vec![];
+    }
     let target = doc.target(i);
     let Some((heard, callable)) = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none()).and_then(|heard| Some((heard, heard.callable.as_ref()?))) else {
         return vec![];

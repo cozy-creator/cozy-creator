@@ -5903,7 +5903,8 @@ export class CanvasStore {
       })()
     const keywords = this.keywordsOf(besides)
     const asked = role.kind === "reference" || slotMode ? [] : keywords.filter((flow) => flow.keyword.toLowerCase() === (role.kind === "edit" ? "edit" : role.raw.toLowerCase()))
-    const takes = (flow: (typeof keywords)[number], name: string) => flow.kinds.includes(this.wordKindOf(name, besides) ?? "")
+    // `<Motion:last>` is a frame of a box called Motion.
+    const takes = (flow: (typeof keywords)[number], name: string) => flow.kinds.includes(this.wordKindOf(name, besides) ?? "") && mentionRoleOf(`${flow.keyword}:${name}`).kind !== "reference"
     if (asked.length && !rest.includes(".") && !rest.includes(":")) {
       const boxes = this.boxesLike(nameKey(rest), besides)
       const own = !rest || SELF.startsWith(nameKey(rest)) ? numbersOf(this.get(besides)?.asset).slice(-1).map((number) => `${SELF}.${number}`) : []
