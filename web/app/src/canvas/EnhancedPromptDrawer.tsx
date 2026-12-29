@@ -220,8 +220,9 @@ export function EnhancedPromptDrawer({
   const models = JSON.stringify(rawModels)
   const toolObj = lookupTool(tools, tool, view.asset?.kind)
   const inferredChips = useMemo(
-    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields),
-    [entry?.inferred_params, toolObj?.fields],
+    // What was set by hand since counts instead, and megapixels over the original's size, too.
+    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields).filter((chip) => [chip.key, ...(chip.key === "keep_size" ? ["megapixels"] : [])].every((field) => store.valueOf(name, field) == null)),
+    [entry?.inferred_params, toolObj?.fields, store, name, view.asset?.fields],
   )
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)

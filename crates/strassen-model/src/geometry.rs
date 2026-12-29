@@ -1,6 +1,6 @@
 //! Shared image sizing and placement. Keep model-specific presets in the plugin.
 use cozy_plugin_spec::{AspectRatio, EditFrame as CatalogEditFrame};
-use strassen_media::aspect::{BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS};
+use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS};
 use strassen_media::edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
     crop_edit_frame_overlap_rgba8, prepare_edit_frame_rgba8_with_fill,
@@ -146,6 +146,14 @@ pub(crate) fn patch_token_count(width: u32, height: u32, patch_px: u32) -> u32 {
 }
 
 impl ImageCanvasSpec {
+    /// What it makes of an edited picture that keeps its size.
+    pub fn makes(&self) -> AspectGridSpec {
+        AspectGridSpec {
+            grid: self.override_grid, min_side: self.min_side, max_side: self.override_max_side,
+            min_megapixels: 0.0, max_megapixels: self.max_pixels as f64 / BINARY_MEGAPIXEL, min_aspect: 1.0 / 16.0, max_aspect: 16.0,
+        }
+    }
+
     #[inline]
     pub fn token_count(&self, width: u32, height: u32) -> u32 {
         patch_token_count(width, height, self.patch_px)

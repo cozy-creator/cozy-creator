@@ -5368,6 +5368,7 @@ pub(crate) mod tests {
                     max_ratio: Some(4.0),
                     allowed_ratios: vec![],
                     default: None,
+                    keeps: None,
                 },
                 InferableParamSpec {
                     name: "steps".into(),
@@ -5382,6 +5383,7 @@ pub(crate) mod tests {
                     max_ratio: None,
                     allowed_ratios: vec![],
                     default: None,
+                    keeps: None,
                 },
             ],
             ref_limits: None,

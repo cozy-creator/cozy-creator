@@ -32,7 +32,7 @@ use ::api::{
     },
     machine::Priority,
     param_inference::{
-        InferableParamSpec, collect_explicit_fields, collect_inferable_params,
+        InferableParamSpec, KEEP_SIZE, collect_explicit_fields, collect_inferable_params, sized_by_hand,
         is_param_locked, sanitize_param_value,
     },
 };
@@ -2325,7 +2325,9 @@ fn build_prompt_bundle(
                         | Type::Tree
                         | Type::Pickup(_)
                 )
-                && field.name != "seed";
+                && field.name != "seed"
+                // No words differ for a size (cl-1806).
+                && !["megapixels", KEEP_SIZE].contains(&field.name.as_str());
             (is_prose_param || is_inferable_scalar)
                 && ::api::param_inference::is_param_locked(callable, &field.name, explicit_fields)
         })
@@ -2513,7 +2515,8 @@ pub(crate) fn apply_inferred_params_to_payload(
             Some(c) => is_param_locked(c, key, explicit_fields),
             None => explicit_fields.contains(key),
         };
-        if locked || (key == "aspect_ratio" && (has_edit_frame || has_first_frame)) {
+        let sized = key == KEEP_SIZE && (has_edit_frame || has_first_frame || callable.is_some_and(|c| sized_by_hand(c, explicit_fields)));
+        if locked || sized || (key == "aspect_ratio" && (has_edit_frame || has_first_frame)) {
             continue;
         }
         let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
@@ -3329,10 +3332,7 @@ mod tests {
     #[tokio::test]
     async fn inferable_params_cache_key_validation_and_user_locked_precedence() {
         let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
-        let mut qwen2_iface = qwen2.interface();
-        for field in qwen2_iface.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
-            field.extra.insert("inferable".into(), json!(true));
-        }
+        let qwen2_iface = qwen2.interface();
         let qwen2_call = qwen2_iface
             .callables
             .iter()
@@ -3349,7 +3349,7 @@ mod tests {
             hear_source_audio: None,
         };
 
-        // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
+        // 1. What's unset is asked about; a shape and a size set by hand aren't, nor whether to keep the original's
         //    and produces a distinct cache key.
         let unset_inputs = Map::from_iter([("prompt".into(), json!("a wide panoramic sunset"))]);
         let rw_unset = PromptFor {
@@ -3370,13 +3370,14 @@ mod tests {
         .expect("rewriting built");
         assert_eq!(
             rw_unset.inferable_params.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["aspect_ratio"]
+            vec!["aspect_ratio", "megapixels", "keep_size"]
         );
         assert!(rw_unset.input.contains_key("inferable_params"));
 
         let locked_inputs = Map::from_iter([
             ("prompt".into(), json!("a wide panoramic sunset")),
             ("aspect_ratio".into(), json!("1:1")),
+            ("megapixels".into(), json!(2)),
         ]);
         let rw_locked = PromptFor {
             package: qwen2.package,
@@ -3450,6 +3451,13 @@ mod tests {
             inferred
         );
         assert_eq!(payload["aspect_ratio"], json!("16:9"));
+
+        // Megapixels set by hand win over the original's size, which was read before they were.
+        let kept = BTreeMap::from([("megapixels".into(), json!(1.98)), ("keep_size".into(), json!(true))]);
+        payload.clear();
+        assert_eq!(apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &kept, allowed, &BTreeSet::new()), kept);
+        payload = Map::from_iter([("megapixels".into(), json!(8))]);
+        assert!(apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &kept, allowed, &BTreeSet::from(["megapixels".to_owned()])).is_empty());
 
         // Alias lock (`duration=` blocks inferred `duration_s` on `minimax-h3/generate`).
         let h3_iface = ::api::builtins::find("minimax-h3").expect("minimax-h3").interface();

@@ -384,7 +384,7 @@ impl MinimaxH3ImageConfig {
         self.vae_decoder.validate()
     }
 
-    fn aspect_grid_spec(&self) -> strassen_media::aspect::AspectGridSpec {
+    pub(crate) fn aspect_grid_spec(&self) -> strassen_media::aspect::AspectGridSpec {
         strassen_media::aspect::AspectGridSpec {
             grid: self.grid,
             min_side: self.min_side,

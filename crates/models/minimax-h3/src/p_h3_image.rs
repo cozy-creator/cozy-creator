@@ -211,8 +211,8 @@ impl PH3ImageConfig {
         self.vae_decoder.validate()
     }
 
-    pub fn snap_canvas(&self, aspect_w: f64, aspect_h: f64, megapixels: f64) -> Result<(u32, u32)> {
-        let spec = strassen_media::aspect::AspectGridSpec {
+    pub(crate) fn aspect_grid_spec(&self) -> strassen_media::aspect::AspectGridSpec {
+        strassen_media::aspect::AspectGridSpec {
             grid: self.grid,
             min_side: self.min_side,
             max_side: self.max_side,
@@ -220,8 +220,12 @@ impl PH3ImageConfig {
             max_megapixels: self.max_megapixels,
             min_aspect: self.min_aspect,
             max_aspect: self.max_aspect,
-        };
-        spec.snap_canvas(aspect_w, aspect_h, megapixels)
+        }
+    }
+
+    pub fn snap_canvas(&self, aspect_w: f64, aspect_h: f64, megapixels: f64) -> Result<(u32, u32)> {
+        self.aspect_grid_spec()
+            .snap_canvas(aspect_w, aspect_h, megapixels)
             .map_err(|e| MinimaxH3Error::InvalidRequest(format!("p-h3-image {e}")))
     }
 }
