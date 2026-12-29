@@ -143,6 +143,7 @@ import {
   goingOn,
   hiddenFieldsClearedOnSwitch,
   holdsPictures,
+  leavesTimeline,
   migratePromptField,
   readsBox,
   readsFrom,
@@ -433,6 +434,7 @@ const UPLOADS_AGAIN = 3
 /** What was held of a file went since it was looked for: moved by another import, or dropped after a day. */
 const notHeld = (error: unknown) => error instanceof ApiError && error.body.code === "file_not_held"
 
+const nowUses = (name: string, tool: Tool, lost: string[]) => `${name} now uses ${toolName(tool)}${lost.length ? `, which doesn't take ${lost.join(" or ")}` : ""}`
 const lostSaid = (lost: string[]) => lost.map((said) => `${said}.`).join(" ")
 const SAYS_ITSELF = ["it stands", "nothing to do", "stays pinned"]
 const stood = (job: Job) =>
@@ -4321,7 +4323,7 @@ export class CanvasStore {
       rec.id,
       key,
       step,
-      `${name} now uses ${toolName(tool)}${step.lost.length ? `, which doesn't take ${step.lost.join(" or ")}` : ""}`,
+      nowUses(name, tool, step.lost),
     )
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
@@ -5602,6 +5604,7 @@ export class CanvasStore {
     const toTool = lookupTool(this.tools.get(), tool, rec.asset.kind)
     const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
     const edit = this.stepNode(key, `Switched ${key} to ${label}`)
+    let lost: string[] = []
     const currentFields: Record<string, unknown> = valuesOf(rec)
     const sendFields: Record<string, JsonValue> = {
       ...hiddenFieldsClearedOnSwitch(currentFields, fromTool, toTool),
@@ -5614,7 +5617,8 @@ export class CanvasStore {
         sendFields[field] = value as JsonValue
       }
       if (!isAutoTool(tool)) {
-        const { kept: addOns } = addOnsOn(currentFields, fromTool, toTool)
+        const { kept: addOns, lost: off } = addOnsOn(currentFields, fromTool, toTool)
+        lost = off
         if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(currentFields.lora)) {
           sendFields.lora = (addOns.lora ?? null) as JsonValue
         }
@@ -5629,6 +5633,7 @@ export class CanvasStore {
     }
     const pruneTyped = this.pruneTouchedFields(rec.id, new Set(Object.keys(sendFields)))
     const changed = Object.keys(sendFields).length > 0
+    let note = 0
     this.patch(
       key,
       { tool, ...(changed ? { fields: nextFields } : {}) },
@@ -5640,10 +5645,13 @@ export class CanvasStore {
           pruneTyped()
           answer.warnings?.forEach((line) => this.note(line))
         },
+        refused: () => removePast(note),
       },
     )
     this.syncActiveDraftFromLive(rec.id)
     this.reshape(key)
+    // What else goes shows on the box's page, where the model is picked. Its shots don't.
+    if (toTool && leavesTimeline(currentFields, toTool.id)) note = this.offer(edit, nowUses(name, toTool, [...lost, "its timeline"]))
   }
 
   pinAutoSetup(name: string, patch: PinSetupPatch) {

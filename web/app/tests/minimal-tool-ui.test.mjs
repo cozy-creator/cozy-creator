@@ -694,6 +694,33 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     assert.deepEqual(undone[1].target, { edit: star.edit })
   })
 
+  it("says that its timeline goes, dropped on or picked from its menu, and one Undo brings it back", async () => {
+    const { notes } = await vite.ssrLoadModule("/src/ui/notes.ts")
+    const plan = { version: 2, frames: 120, shots: [{ id: "s1", frames: 120, prompt: "a heron lands" }] }
+    const lora = [{ ref: "someone/ink-wash", scale: 1 }]
+    for (const [way, change] of [
+      ["dropped", (store) => store.putTool("shot", LTX_GENERATE)],
+      ["picked", (store) => store.setTool("shot", LTX_GENERATE.id)],
+    ]) {
+      const { store, queue, undone } = createStoreHarness("shot", H3_GENERATE.id, { video_timeline: plan, lora })
+      change(store)
+      const said = notes.get().at(-1)
+      assert.equal(said?.message, "shot now uses LTX 2.5, which doesn't take the LoRA ink-wash or its timeline", way)
+      assert.equal(store.valueOf("shot", "video_timeline"), undefined, way)
+      const { edit } = queue.shift()
+      said.action.run()
+      assert.deepEqual([store.get("shot").asset.tool, store.valueOf("shot", "video_timeline"), store.valueOf("shot", "lora")], [H3_GENERATE.id, plan, lora], way)
+      await queue.shift().send("u1", "a2", 2)
+      assert.deepEqual(undone[0].target, { edit }, way)
+    }
+
+    const { store, queue } = createStoreHarness("shot", H3_GENERATE.id, { video_timeline: plan })
+    const before = notes.get().length
+    store.setTool("shot", "cozy/auto")
+    assert.deepEqual([notes.get().length, store.valueOf("shot", "video_timeline")], [before, plan], "Auto keeps it")
+    queue.length = 0
+  })
+
   it("a refused Undo says only that it was refused, and the box's edit is still there to undo", async () => {
     const { notes, past, unread } = await vite.ssrLoadModule("/src/ui/notes.ts")
     const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
