@@ -108,8 +108,10 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
             let kinds = asked["inferable_params"].as_array().unwrap().iter().find(|one| one["name"] == "edit").unwrap()["choices"].clone();
             assert_eq!((kinds, asked.get("edit_mode")), (json!(["character_swap", "motion_transfer", "style_transfer", "vfx_edit"]), None), "{name}");
             assert_eq!(payload(&run)["edit"], "character_swap", "{name}");
-            let says = said(&run).contains(&format!("{name}'s Edit was Head swap, which MiniMax H3 no longer has. The prompt rewriter chose Character swap."));
-            assert_eq!(says, name == "Rewritten", "{name}, whose person never chose: {}", said(&run));
+            // Kept with the take, for whoever wasn't watching.
+            let told = project.folder.walk_now().unwrap().pending.values().find(|sent| sent.run == run.number).unwrap().version.warnings.join("\n");
+            let says = told.contains(&format!("{name}'s Edit was Head swap, which MiniMax H3 no longer has. The prompt rewriter chose Character swap."));
+            assert_eq!(says, name == "Rewritten", "{name}: {told}");
         }
         // Both shots are changed, so both are to be made: none is before the first one's edit is chosen, and the page's button says so.
         let mut plan = node(&api, &project, "Movie").await["video_timeline"].clone();
