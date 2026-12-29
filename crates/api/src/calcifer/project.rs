@@ -2950,6 +2950,9 @@ pub struct DirectorLoopStart {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DirectorLoopResume {
+    /// The loop that was paused; another one isn't gone on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
     /// Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<On>,

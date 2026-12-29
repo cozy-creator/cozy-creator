@@ -986,6 +986,10 @@ estimated_per_render_usd_micros?: number | null, };
 
 export type DirectorLoopResume = {
 /**
+ * The loop that was paused; another one isn't gone on with.
+ */
+proposal_id?: string | null,
+/**
  * Another machine than the loop's own: the one it was offered (`DirectorLoopView::other_machine`), with the price that was shown.
  */
 on?: Array<On>, usd_micros_per_hour?: number | null,

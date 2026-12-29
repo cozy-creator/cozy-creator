@@ -160,11 +160,14 @@ export function DirectorLoopBar({
     setBusy(true)
     setError(null)
     try {
-      const next = await client.resumeDirectorLoop(projectId, boxName, there && other ? {
-        on: [other.name],
-        usd_micros_per_hour: loop.other_machine?.usd_micros_per_hour,
-        max_usd_micros: other.needsSum ? otherSum : undefined,
-      } : {})
+      const next = await client.resumeDirectorLoop(projectId, boxName, {
+        proposal_id: loop.proposal_id,
+        ...(there && other && {
+          on: [other.name],
+          usd_micros_per_hour: loop.other_machine?.usd_micros_per_hour,
+          max_usd_micros: other.needsSum ? otherSum : undefined,
+        }),
+      })
       onChange?.(next)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not resume director loop.")

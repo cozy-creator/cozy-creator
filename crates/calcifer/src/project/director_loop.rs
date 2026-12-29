@@ -91,7 +91,6 @@ pub(super) const NO_READY_MACHINE_MSG: &str =
 
 /// Its machine went while it worked. Go on looks for one again.
 const ITS_MACHINE_IS_GONE: &str = "The loop's machine isn't ready any more. Go on looks for one that is, and starts none by itself.";
-const NONE_IS_READY: &str = "No GPU machine is ready now, and the loop doesn't rent any. Go on once one is, or Stop to end it.";
 
 /// Hard ceiling on renders allowed in any single approved loop.
 pub(super) const MAX_LOOP_RENDERS: u32 = 30;
@@ -2777,6 +2776,9 @@ pub(super) async fn prepare_resume(
             "This director loop is not paused.",
         ));
     }
+    if req.proposal_id.as_ref().is_some_and(|asked| *asked != state.proposal_id) {
+        return Err(Error::new(Kind::Conflict, "director_loop_replaced", "Another director loop is paused here by now. Look at it, then go on."));
+    }
     if state.allowed_shots.is_empty() {
         return Err(Error::new(
             Kind::Validation,
@@ -2797,7 +2799,7 @@ pub(super) async fn prepare_resume(
     }
     if quote.target_machine.is_none() {
         state.other_machine = None;
-        state.status_message = NONE_IS_READY.to_owned();
+        state.status_message = format!("{} isn't ready any more, and neither is another. The loop doesn't rent any: Go on once one is, or Stop to end it.", state.target_machine.as_deref().unwrap_or("Its machine"));
         return waits(project, state);
     }
     known_price(&quote)?;

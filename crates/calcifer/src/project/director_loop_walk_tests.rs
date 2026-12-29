@@ -29,11 +29,12 @@ struct Qwen4 {
     told: Mutex<String>,
     at: String,
     project: Arc<super::Project>,
+    api: Arc<crate::api::Api>,
 }
 
 impl Qwen4 {
     fn says(film: &Film, answers: impl IntoIterator<Item = (Option<(Method, String, Value)>, DirectorModelReply)>) -> Arc<Self> {
-        Arc::new(Self { answers: Mutex::new(answers.into_iter().collect()), told: Mutex::default(), at: film.at.clone(), project: film.project.clone() })
+        Arc::new(Self { answers: Mutex::new(answers.into_iter().collect()), told: Mutex::default(), at: film.at.clone(), project: film.project.clone(), api: film.api.clone() })
     }
 
     fn was_told(&self, words: &str) -> bool { self.told.lock().unwrap().contains(words) }
@@ -53,6 +54,10 @@ impl DirectorModel for Qwen4 {
             let mut reply = reply;
             reply.calls.iter_mut().for_each(|call| call.arguments = named(std::mem::take(&mut call.arguments)));
             if let Some((how, what, body)) = first {
+                if what == GOES {
+                    stands(&self.api, body.as_str().unwrap(), api::calcifer::MachineState::Ended);
+                    return Ok(reply);
+                }
                 let what = named(what);
                 let done = reqwest::Client::new().request(how, format!("{}/{what}", self.at)).json(&body).send().await.unwrap();
                 assert!(done.status().is_success(), "{}", done.text().await.unwrap());
@@ -70,6 +75,24 @@ fn calls(name: &str, args: Value) -> (Option<(Method, String, Value)>, DirectorM
 
 fn after(first: (Method, &str, Value), answer: (Option<(Method, String, Value)>, DirectorModelReply)) -> (Option<(Method, String, Value)>, DirectorModelReply) {
     (Some((first.0, first.1.to_owned(), first.2)), answer.1)
+}
+
+/// As what is asked first: machine `body` goes.
+const GOES: &str = "GOES";
+
+fn stands(api: &Arc<crate::api::Api>, name: &str, state: api::calcifer::MachineState) {
+    let store = api.calcifer.store();
+    store.put_machine(&crate::store::MachineRow { state, ..store.machine(name).unwrap().unwrap() }).unwrap();
+}
+
+/// "second", a rental at $2 an hour.
+async fn second(film: &Film, root: &std::path::Path) {
+    let _ = silent_machine(&film.api, "second", root.join("second.key")).await;
+    director_loop::costs("second", None, 2_000_000);
+}
+
+async fn goes_on(film: &Film, asked: DirectorLoopResume, qwen4: Arc<Qwen4>) -> Result<(DirectorLoopView, Option<Ends>), Error> {
+    director_loop::spawn_resume_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await
 }
 
 const GOOD: &str = "The ferry leaves as it should.";
@@ -395,18 +418,13 @@ fn go_on_offers_another_machine_and_waits_for_the_click() {
         proposes(&film, &[S1]).await;
         let end = starts(&film, Qwen4::says(&film, [])).await;
         assert_eq!(ends(&film, end).await.status, DirectorLoopStatus::Paused);
-        let stands = |name: &str, state| {
-            let store = film.api.calcifer.store();
-            store.put_machine(&crate::store::MachineRow { state, ..store.machine(name).unwrap().unwrap() }).unwrap();
-        };
-        let asks = async |asked: DirectorLoopResume, qwen4: Arc<Qwen4>| director_loop::spawn_resume_with(&film.api, &film.project, "Movie", asked, move |_, _, _, _, _| qwen4, Arc::new(CalciferLoopExecutor)).await.unwrap();
+        let asks = async |asked: DirectorLoopResume, qwen4: Arc<Qwen4>| goes_on(&film, asked, qwen4).await.unwrap();
 
-        stands("rental", api::calcifer::MachineState::Ended);
+        stands(&film.api, "rental", api::calcifer::MachineState::Ended);
         let (none, began) = asks(DirectorLoopResume::default(), Qwen4::says(&film, [])).await;
-        assert!(began.is_none() && none.status == DirectorLoopStatus::Paused && none.other_machine.is_none(), "{none:?}");
+        assert!(began.is_none() && none.status == DirectorLoopStatus::Paused && none.other_machine.is_none() && none.status_message.starts_with("rental isn't ready any more"), "{none:?}");
 
-        let _second = silent_machine(&film.api, "second", root.path().join("second.key")).await;
-        director_loop::costs("second", None, 2_000_000);
+        second(&film, root.path()).await;
         let (offered, began) = asks(DirectorLoopResume::default(), Qwen4::says(&film, [])).await;
         let other = offered.other_machine.clone().unwrap();
         assert!(began.is_none() && offered.status == DirectorLoopStatus::Paused, "it began by itself: {offered:?}");
@@ -416,6 +434,8 @@ fn go_on_offers_another_machine_and_waits_for_the_click() {
         let (anew, began) = asks(there(1_000_000), Qwen4::says(&film, [])).await;
         assert!(began.is_none() && anew.other_machine == Some(other), "another price than the one that was shown is taken for agreed: {anew:?}");
 
+        let old = DirectorLoopResume { proposal_id: Some("another".into()), ..there(2_000_000) };
+        assert_eq!(goes_on(&film, old, Qwen4::says(&film, [])).await.err().unwrap().code, "director_loop_replaced");
         let (goes, began) = asks(there(2_000_000), Qwen4::says(&film, [render(S1), watch(S1), accept(S1)])).await;
         assert_eq!((goes.status, goes.target_machine.as_deref(), goes.max_usd_micros, goes.other_machine), (DirectorLoopStatus::Running, Some("second"), 5_000_000, None));
         film.accepted(1).await;
@@ -423,6 +443,56 @@ fn go_on_offers_another_machine_and_waits_for_the_click() {
         assert_eq!(store.run_by_number(1).unwrap().unwrap().machine.as_deref(), Some("second"));
         film.asks(Method::POST, "assets/Movie/director/stop", json!({})).await;
         assert_eq!(ends(&film, began.unwrap()).await.status, DirectorLoopStatus::Stopped);
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The machine goes while the loop works: it's paused, not ended, its shot is counted once, and it can go on elsewhere.
+#[test]
+fn a_loop_whose_machine_goes_is_paused_and_counts_once() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let gone = after((Method::POST, GOES, json!("rental")), render("s2"));
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1), accept(S1), gone])).await;
+        film.makes(1).await;
+        let paused = ends(&film, end).await;
+        let after_one = paused.spent_usd_micros;
+        assert_eq!((paused.status, paused.renders_used, paused.in_flight_reserved_usd_micros, film.runs().await), (DirectorLoopStatus::Paused, 1, 0, 1), "{}", paused.status_message);
+        assert!(after_one > 0, "the shot that was made cost nothing: {paused:?}");
+        second(&film, root.path()).await;
+        let (offered, began) = goes_on(&film, DirectorLoopResume::default(), Qwen4::says(&film, [])).await.unwrap();
+        assert_eq!((began.is_none(), offered.spent_usd_micros, offered.other_machine.map(|other| other.name)), (true, after_one, Some("second".into())));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// From a computer of one's own, where it cost nothing, to a rental: nothing is sent before the person has set a sum, and that sum holds.
+#[test]
+fn a_loop_that_cost_nothing_needs_a_sum_on_a_rental() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let store = film.api.calcifer.store();
+        store.put_machine(&crate::store::MachineRow { kind: api::calcifer::MachineKind::Peer, ..store.machine("rental").unwrap().unwrap() }).unwrap();
+        proposes(&film, &[S1]).await;
+        let end = director_loop::spawn_start_with(&film.api, &film.project, "Movie", DirectorLoopStart::default(), {
+            let qwen4 = Qwen4::says(&film, []);
+            move |_, _, _, _, _| qwen4
+        }, Arc::new(CalciferLoopExecutor)).await.unwrap().1.unwrap();
+        let paused = ends(&film, end).await;
+        assert_eq!((paused.status, paused.max_usd_micros, paused.is_local_machine), (DirectorLoopStatus::Paused, 0, true));
+        stands(&film.api, "rental", api::calcifer::MachineState::Ended);
+        second(&film, root.path()).await;
+        let there = |sum| DirectorLoopResume { on: vec![api::calcifer::On::Machine("second".into())], usd_micros_per_hour: Some(2_000_000), max_usd_micros: sum, ..Default::default() };
+        for no_sum in [None, Some(0)] {
+            assert_eq!(goes_on(&film, there(no_sum), Qwen4::says(&film, [render(S1)])).await.err().unwrap().code, "director_loop_sum_missing");
+        }
+        assert_eq!((film.runs().await, view(&film).await.status), (0, DirectorLoopStatus::Paused));
+        let (goes, began) = goes_on(&film, there(Some(400_000)), Qwen4::says(&film, [])).await.unwrap();
+        assert_eq!((goes.status, goes.max_usd_micros, goes.is_local_machine), (DirectorLoopStatus::Running, 400_000, false));
+        ends(&film, began.unwrap()).await;
         film.api.down().await.unwrap();
     });
 }
