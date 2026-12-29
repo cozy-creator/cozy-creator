@@ -132,6 +132,12 @@
   width: 20px;
   height: 20px;
 }
+.focus-heading > .onto-timeline {
+  border-color: transparent;
+  background: none;
+  color: var(--mute);
+  font-size: 16px;
+}
 .focus-heading-actions {
   flex: none;
   display: inline-flex;
