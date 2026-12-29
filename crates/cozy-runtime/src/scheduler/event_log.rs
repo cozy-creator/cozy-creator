@@ -115,7 +115,8 @@ fn redact_event_for_wal(ev: &Event) -> Event {
         Event::NcclCommInvalidated { reason, .. } => {
             *reason = redact_reason_code(reason, "nccl_comm_invalidated");
         }
-        Event::ExternalLeaseYieldRequested { reason, .. } => {
+        Event::ExternalLeaseYieldRequested { reason, .. }
+        | Event::ExternalLeasePartialYieldRequested { reason, .. } => {
             *reason = redact_reason_code(reason, "external_arbiter_yield");
         }
         _ => {}

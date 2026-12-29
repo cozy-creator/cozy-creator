@@ -2436,7 +2436,11 @@ impl Pool {
             .or_else(|| self.devices.get(ordinal).and_then(|d| d.memory.as_ref()).and_then(|m| m.free()))?;
         let active_cap = external_vram_cap
             .filter(|&c| c > 0)
-            .or_else(|| self.scheduler.active_external_lease().map(|l| l.vram_cap_bytes));
+            .or_else(|| {
+                self.scheduler
+                    .active_external_lease()
+                    .map(|l| l.vram_cap_for_gpu(ordinal as u32))
+            });
         let (eff_free, eff_need) = match effective_gpu_limit(self.config.gpu_memory_limit, active_cap) {
             Some(cap) => {
                 let tracked = self.tracked_resident_bytes_on(ordinal, pid);
@@ -5725,10 +5729,11 @@ impl Pool {
             .native_executor
             .as_ref()
             .and_then(|n| n.wasm_module());
-        let effective_gpu_limit = effective_gpu_limit(
-            self.config.gpu_memory_limit,
-            grant.external_vram_cap_bytes,
-        );
+        // Pass only the node-wide configured `--gpu-memory-limit` on `start_template` /
+        // `invoke_template`: `run_single_rank` merges each rank's own per-GPU external lease cap
+        // (`DispatchedRank::external_vram_cap_bytes`), so a heterogeneous multi-GPU lease (e.g.
+        // after `ExpandAvailable`) never smears the tightest GPU's cap onto wider sibling GPUs.
+        let node_gpu_limit = self.config.gpu_memory_limit.filter(|&l| l > 0);
         let start_template = Start {
             devices: "0".into(),
             application: held.record.application.clone(),
@@ -5739,7 +5744,7 @@ impl Pool {
                 process_bytes: -1,
                 entry_bytes: crate::memo::ENTRY_BYTES,
             }),
-            gpu_memory_limit: effective_gpu_limit,
+            gpu_memory_limit: node_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
@@ -5859,7 +5864,7 @@ impl Pool {
             worker_incarnation: hello.worker_incarnation,
             gpus: ordinals.clone(),
             group_generation: 0,
-            vram_budget: effective_gpu_limit,
+            vram_budget: node_gpu_limit,
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
@@ -7171,14 +7176,9 @@ impl Pool {
                     b
                 })
                 .collect();
-            let effective_gpu_limit = effective_gpu_limit(
-                self.config.gpu_memory_limit,
-                grant.external_vram_cap_bytes,
-            );
-            let prewarm_vram_budget = grant
-                .external_vram_cap_bytes
-                .filter(|&c| c > 0)
-                .and(effective_gpu_limit);
+            // Pass only the node-wide configured limit on templates; `run_single_rank` applies
+            // each rank's own per-GPU external lease cap.
+            let node_gpu_limit = self.config.gpu_memory_limit.filter(|&l| l > 0);
             let payload = GangInvokePayload {
                 construction: plan.construction.clone(),
                 start_template: Start {
@@ -7191,7 +7191,7 @@ impl Pool {
                         process_bytes: -1,
                         entry_bytes: crate::memo::ENTRY_BYTES,
                     }),
-                    gpu_memory_limit: effective_gpu_limit,
+                    gpu_memory_limit: node_gpu_limit,
                     shared: self.config.host.mode == HostMode::Shared,
                     ..Start::default()
                 },
@@ -7247,7 +7247,7 @@ impl Pool {
                     worker_incarnation: 0,
                     gpus: Vec::new(),
                     group_generation: 0,
-                    vram_budget: prewarm_vram_budget,
+                    vram_budget: node_gpu_limit,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
@@ -14390,6 +14390,7 @@ mod option_b_pool_tests {
                 gpu_indices: vec![0],
                 vram_cap_bytes: 6 * GIB,
                 time_slice_ms: 10_000,
+                ..Default::default()
             },
         ));
         assert_eq!(
@@ -14450,6 +14451,7 @@ mod option_b_pool_tests {
                 gpu_indices: vec![0],
                 vram_cap_bytes: 16 * GIB,
                 time_slice_ms: 10_000,
+                ..Default::default()
             },
         ));
 
