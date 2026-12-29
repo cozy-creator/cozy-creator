@@ -689,3 +689,27 @@ fn nothing_is_left_of_a_deleted_videos_films() {
         film.api.down().await.unwrap();
     });
 }
+
+/// A shot that goes on from another by 39 frames says so to both: the one before keeps that many for it.
+#[test]
+fn both_shots_are_told_how_many_frames_go_on() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["continue_from"] = json!({"shot_id": "s1", "carried_frames": 39})).await;
+        film.renders().await;
+        film.makes(1).await;
+        // As H3 gives it: the film before it, and it.
+        let joined = root.path().join("joined.mp4");
+        filmed(&joined, "testsrc2=", 11);
+        film.makes_a(2, &joined).await;
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        let sent = [1, 2].map(|number| serde_json::from_str::<Value>(store.run_by_number(number).unwrap().unwrap().spec.payload.as_ref().unwrap().get()).unwrap());
+        assert_eq!(sent.each_ref().map(|sent| &sent["carried_frames"]), [&json!(39), &json!(39)], "{sent:?}");
+        assert!(sent[0]["pickup"].is_null() && !sent[1]["pickup"].is_null(), "{sent:?}");
+        film.lands(1).await;
+        assert_eq!(film.takes(), [1, 1]);
+        film.api.down().await.unwrap();
+    });
+}
