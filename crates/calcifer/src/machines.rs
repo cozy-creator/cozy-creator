@@ -407,6 +407,22 @@ impl Machines {
             .and_then(|seen| seen.frame.clone())
     }
 
+    /// Whether this computer is the only machine there is.
+    pub(crate) fn only_here(&self) -> bool {
+        self.store().machines().is_ok_and(|rows| rows.iter().all(|row| row.name == "local" || row.state == MachineState::Ended))
+    }
+
+    /// The models on this computer, as its machine last said them, else as its store holds them.
+    pub(crate) async fn models_here(self: &Arc<Self>) -> Vec<v1::Model> {
+        match self.frame("local") {
+            Some(frame) => frame.models,
+            None => {
+                let machines = self.clone();
+                tokio::task::spawn_blocking(move || machines.local.models()).await.unwrap_or_default()
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn record_test_frame(&self, name: &str, frame: v1::StatusFrame) {
         let mut seen = lock(&self.seen);
