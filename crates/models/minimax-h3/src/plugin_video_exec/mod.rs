@@ -1149,7 +1149,7 @@ async fn encode_h3_prompt_conditioning<'r>(
 
     let (hidden, token_tags) = encode_h3_qwen3vl_on_request(
         req,
-        &eff_req.effective_prompt,
+        &eff_req.effective_prompt.replace("TRIAL-CLOCK ", ""),
         &fresh.decoded_refs,
         &fl2va_anchors,
         text_dim,
@@ -2014,6 +2014,10 @@ fn assemble_h3_denoise_plan<'r>(
         eff_req.generate_audio,
     )
     .map_err(|e| invalid_op("Ref2VaPackedPlan::build_with_audio", e))?;
+    if eff_req.effective_prompt.contains("TRIAL-CLOCK ") {
+        let moved = plan.share_clock(&conds.ref_entries);
+        tracing::info!(moved, "cr-803's trial: reference clips share the result's clock");
+    }
 
     let seen = conds.ref_entries.iter().filter(|entry| entry.visual_shape.is_some());
     let vis_views: Vec<VisualConditionLatent<'_>> = conds

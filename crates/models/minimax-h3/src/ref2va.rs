@@ -765,6 +765,25 @@ impl Ref2VaPackedPlan {
         })
     }
 
+    /// cr-803's trial, never to be merged: reference clips start at the result's own beginning instead of lying before it.
+    /// Their soundtracks stay where they are, as in TARA.
+    pub fn share_clock(&mut self, references: &[RefLayoutEntry]) -> usize {
+        let origin = self.position_ids[self.video_indices[self.num_condition_video_rows]][0];
+        let (mut at, mut moved) = (0, 0);
+        for r in references {
+            let rows = r.video_rows(self.patch_size);
+            if r.is_public_video() && rows > 0 {
+                let delta = origin - self.position_ids[self.video_indices[at]][0];
+                for &row in &self.video_indices[at..at + rows] {
+                    self.position_ids[row][0] += delta;
+                }
+                moved += rows;
+            }
+            at += rows;
+        }
+        moved
+    }
+
     #[inline]
     pub fn total_tokens(&self) -> usize {
         self.token_tags.len()
