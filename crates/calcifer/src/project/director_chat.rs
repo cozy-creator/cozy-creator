@@ -1953,7 +1953,7 @@ async fn execute_director_loop(
         }
         let final_loop_enabled = director_loop::is_loop_enabled(&project, &box_id).unwrap_or(false);
         let loop_state = if final_loop_enabled {
-            director_loop::read_view(&api, &project, &box_id, &final_name).await
+            director_loop::read_view(&api, &project, &box_id, &final_name)
                 .ok()
                 .flatten()
         } else {
@@ -2236,6 +2236,8 @@ pub(super) async fn read(
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Json<DirectorThread>, Refusal> {
     let project = api.projects.get(&api, &id)?;
+    // The thread is read all the same if nobody can say what its loop would cost now.
+    let _ = director_loop::requote(&api, &project, &name).await;
     let _access = vault::admit_root(&project.root).await.map_err(Refusal)?;
     project.require_view().map_err(Refusal)?;
     let (box_id, box_name, timeline_etag) = resolve_video_box(&project, &name).map_err(Refusal)?;
@@ -2263,7 +2265,7 @@ pub(super) async fn read(
     }
     let loop_enabled = director_loop::is_loop_enabled(&project, &box_id).map_err(Refusal)?;
     let loop_state = if loop_enabled {
-        director_loop::read_view(&api, &project, &box_id, &box_name).await.map_err(Refusal)?
+        director_loop::read_view(&api, &project, &box_id, &box_name).map_err(Refusal)?
     } else {
         None
     };

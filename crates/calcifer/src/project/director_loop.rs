@@ -163,7 +163,7 @@ pub(super) async fn toggle_loop(
     project.require_view()?;
     set_loop_enabled(project, &box_id, enabled)?;
     let loop_state = if enabled {
-        read_view(api, project, &box_id, &live_name).await?
+        read_view(api, project, &box_id, &live_name)?
     } else {
         None
     };
@@ -739,15 +739,24 @@ fn is_rendering(project: &Project, box_id: &str, name: &str) -> Result<bool, Err
         || walk.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| name_key(&take.asset) == key)))
 }
 
+/// Cozy or the project is being closed. The loop writes nothing any more then: what it was at is kept as it was, and goes on or is counted once it's back.
+fn closing(api: &Api, project: &Project) -> bool {
+    *api.stop_signal().borrow() || vault::hidden(&project.root)
+}
+
+fn closed() -> Error {
+    Error::internal("director_loop_closing", "Cozy is closing.")
+}
+
 /// Waits until `over`, looking each time the project moves. False: it was stopped meanwhile.
 async fn wait_until(api: &Api, project: &Project, cancel: &mut watch::Receiver<bool>, mut over: impl FnMut() -> Result<bool, Error>) -> Result<bool, Error> {
-    let (mut edits, mut closing) = (crate::events::edits(), api.stop_signal());
+    let (mut edits, mut stops) = (crate::events::edits(), api.stop_signal());
     loop {
         if *cancel.borrow() {
             return Ok(false);
         }
-        if vault::hidden(&project.root) || *closing.borrow() {
-            return Err(Error::internal("director_loop_closing", "Cozy is closing."));
+        if closing(api, project) {
+            return Err(closed());
         }
         if over()? {
             return Ok(true);
@@ -755,7 +764,7 @@ async fn wait_until(api: &Api, project: &Project, cancel: &mut watch::Receiver<b
         tokio::select! {
             _ = edits.changed() => {}
             _ = cancel.changed() => {}
-            _ = closing.changed() => {}
+            _ = stops.changed() => {}
         }
     }
 }
@@ -826,9 +835,33 @@ fn count_ended(api: &Api, project: &Project, state: &mut DirectorLoopState) {
     }
 }
 
+/// Box `name` as it's called now, and its loop.
+async fn kept(api: &Api, project: &Project, name: &str) -> Result<Option<(String, DirectorLoopState)>, Error> {
+    let _access = vault::admit_root(&project.root).await?;
+    project.require_view()?;
+    let (box_id, name, _) = director_chat::resolve_video_box(project, name)?;
+    Ok(load_and_reconcile(api, project, &box_id)?.map(|state| (name, state)))
+}
+
+/// Says anew what the loop proposed for box `name` would cost. The project isn't held while that's asked: a silent Hub takes its time.
+pub(super) async fn requote(api: &Arc<Api>, project: &Project, name: &str) -> Result<(), Error> {
+    let Some((name, asked)) = kept(api, project, name).await?.filter(|(_, state)| state.status == DirectorLoopStatus::Proposed) else { return Ok(()) };
+    let quote = quote_ready_machine_for_box(api, project, &name, &asked.allowed_shots, &[]).await?;
+    let _access = vault::admit_root(&project.root).await?;
+    project.require_view()?;
+    if let Some(mut state) = load_and_reconcile(api, project, &asked.box_id)?.filter(|state| *state == asked) {
+        let renders = state.max_renders;
+        state.quoted(quote, renders);
+        if state != asked {
+            save_state(project, &state)?;
+        }
+    }
+    Ok(())
+}
+
 /// Read the current `DirectorLoopView` for `GET .../director`, refreshing live ready-machine
 /// estimates while in `Proposed` state and enriching side-by-side candidate film previews.
-pub(super) async fn read_view(
+pub(super) fn read_view(
     api: &Arc<Api>,
     project: &Project,
     box_id: &str,
@@ -838,10 +871,6 @@ pub(super) async fn read_view(
         return Ok(None);
     };
     if state.status == DirectorLoopStatus::Proposed {
-        if let Ok(quote) = quote_ready_machine_for_box(api, project, box_name, &state.allowed_shots, &[]).await {
-            let renders = state.max_renders;
-            state.quoted(quote, renders);
-        }
         if let Ok((_, _, Some(tl))) = director_chat::current_box_by_id(project, box_id, box_name) {
             for id in &state.allowed_shots {
                 if let Some(shot) = tl.shot(id) {
@@ -1133,7 +1162,7 @@ pub(super) async fn execute_propose_loop(
         ));
     }
 
-    let _access = vault::admit_root(&project.root).await?;
+    let access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     if !is_loop_enabled(project, box_id)? {
         return Ok(Did::failed(
@@ -1184,7 +1213,10 @@ pub(super) async fn execute_propose_loop(
         .unwrap_or(default_renders)
         .clamp(1, MAX_LOOP_RENDERS);
 
+    drop(access);
     let quote = quote_ready_machine_for_box(api, project, &live_name, &allowed_shots, &[]).await?;
+    let _access = vault::admit_root(&project.root).await?;
+    project.require_view()?;
     let default_max_usd_micros = sum_for(&quote, max_renders);
 
     let proposal_id = new_key();
@@ -2076,8 +2108,8 @@ impl LoopExecutor for CalciferLoopExecutor {
                     stop_shot(api, project, &take_key);
                 }
 
-                if vault::hidden(&project.root) || *stop_sig.borrow() {
-                    break;
+                if closing(api, project) {
+                    return Err(closed());
                 }
                 let walk_now = match project.folder.walk_now() {
                     Ok(w) => w,
@@ -2086,8 +2118,9 @@ impl LoopExecutor for CalciferLoopExecutor {
                 if captured_run_id.is_none()
                     && let Some(pending) = walk_now
                         .pending
-                        .values()
-                        .find(|p| p.job == take_key && p.run > 0)
+                        .iter()
+                        .find(|(key, sent)| sent.job_of(key) == take_key && sent.run > 0)
+                        .map(|(_, sent)| sent)
                     && let Ok(store) = api.calcifer.project_store(&project.id)
                     && let Ok(Some(row)) = store.run_by_number(pending.run)
                 {
@@ -2486,6 +2519,12 @@ pub(super) async fn prepare_start(
     api::calcifer::machine_set(&req.on)?;
     reject_any_rent(&req.on)?;
 
+    let asked = kept(api, project, box_name).await?;
+    let quote = match &asked {
+        Some((name, state)) => quote_ready_machine_for_box(api, project, name, &state.allowed_shots, &req.on).await?,
+        None => ready_machine(api, project, &req.on)?,
+    };
+
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     let (box_id, live_name, _) = director_chat::resolve_video_box(project, box_name)?;
@@ -2510,9 +2549,8 @@ pub(super) async fn prepare_start(
             "This director loop is not waiting for approval; ask the Director to propose a new loop.",
         ));
     }
-    if let Some(ref wanted_id) = req.proposal_id
-        && !wanted_id.is_empty()
-        && *wanted_id != state.proposal_id
+    if req.proposal_id.as_ref().is_some_and(|wanted| !wanted.is_empty() && *wanted != state.proposal_id)
+        || asked.is_none_or(|(_, asked)| asked.proposal_id != state.proposal_id)
     {
         return Err(Error::new(
             Kind::Conflict,
@@ -2528,7 +2566,6 @@ pub(super) async fn prepare_start(
         ));
     }
 
-    let quote = quote_ready_machine_for_box(api, project, &live_name, &state.allowed_shots, &req.on).await?;
     if quote.target_machine.is_none() {
         state.status = DirectorLoopStatus::Stopped;
         state.status_message = NO_READY_MACHINE_MSG.to_owned();
@@ -2654,6 +2691,14 @@ pub(super) async fn prepare_resume(
     api::calcifer::machine_set(&req.on)?;
     reject_any_rent(&req.on)?;
 
+    let quote = match kept(api, project, box_name).await? {
+        Some((name, state)) => {
+            let on = if req.on.is_empty() { &state.target_on } else { &req.on };
+            quote_ready_machine_for_box(api, project, &name, &state.allowed_shots, on).await?
+        }
+        None => ready_machine(api, project, &req.on)?,
+    };
+
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     let (box_id, live_name, _) = director_chat::resolve_video_box(project, box_name)?;
@@ -2693,12 +2738,6 @@ pub(super) async fn prepare_resume(
         ));
     }
 
-    let requested_on = if req.on.is_empty() {
-        &state.target_on
-    } else {
-        &req.on
-    };
-    let quote = quote_ready_machine_for_box(api, project, &live_name, &state.allowed_shots, requested_on).await?;
     if quote.target_machine.is_none() {
         state.status = DirectorLoopStatus::Stopped;
         state.status_message = NO_READY_MACHINE_MSG.to_owned();
@@ -3389,7 +3428,7 @@ async fn execute_autonomous_loop_inner(
     )
     .await;
     let Err(why) = ran else { return Ok(state.to_view()) };
-    if *api.stop_signal().borrow() || vault::hidden(&project.root) {
+    if closing(&api, &project) {
         return Err(why);
     }
     {
@@ -3632,6 +3671,7 @@ async fn run_approved_loop(
                     state.in_flight_run_id = None;
                     reply
                 }
+                Err(err) if closing(&api, &project) => return Err(err),
                 Err(_) if *cancel_rx.borrow() => {
                     let dispatched = vlm_dispatched_run
                         .lock()
@@ -3963,27 +4003,14 @@ async fn run_approved_loop(
                                         "Render budget reached",
                                     )
                                 } else {
-                                    let (uncached_cutouts, shot_render_est) = {
-                                        let _access = vault::admit_root(&project.root).await?;
-                                        project.require_view()?;
-                                        let uncached = count_uncached_cutouts_for_shot(
-                                            &api,
-                                            &project,
-                                            &box_id,
-                                            &box_name,
-                                            &args.shot_id,
-                                        );
-                                        let est = quote_ready_machine_for_box(
-                                            &api,
-                                            &project,
-                                            &box_name,
-                                            std::slice::from_ref(&args.shot_id),
-                                            &state.target_on,
-                                        )
+                                    let shot_render_est = quote_ready_machine_for_box(&api, &project, &box_name, std::slice::from_ref(&args.shot_id), &state.target_on)
                                         .await?
                                         .estimated_per_render_usd_micros
                                         .unwrap_or(state.dearest_render_usd_micros);
-                                        (uncached, est)
+                                    let uncached_cutouts = {
+                                        let _access = vault::admit_root(&project.root).await?;
+                                        project.require_view()?;
+                                        count_uncached_cutouts_for_shot(&api, &project, &box_id, &box_name, &args.shot_id)
                                     };
                                     let est_next = shot_render_est.saturating_add(
                                         state
@@ -4085,6 +4112,7 @@ async fn run_approved_loop(
                                                     NO_READY_MACHINE_MSG,
                                                 )
                                             }
+                                            Err(err) if closing(&api, &project) => return Err(err),
                                             // Its render goes on without the loop: that's kept, and counted once it's over.
                                             Err(err) if goes_on(&project, &box_id) => return Err(err),
                                             Err(err) => {
@@ -4540,6 +4568,7 @@ async fn run_approved_loop(
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                 .clone();
                                             match cut_res {
+                                                _ if closing(&api, &project) => return Err(closed()),
                                                 Err(err) if err.code == "director_loop_no_ready_machine" => {
                                                     state.in_flight_reserved_usd_micros = 0;
                                                     state.in_flight_run_id = None;

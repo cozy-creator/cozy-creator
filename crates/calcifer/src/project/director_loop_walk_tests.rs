@@ -158,9 +158,10 @@ fn a_restart_loses_neither_the_shot_nor_what_it_cost() {
         let film = Film::of(&at).await;
         proposes(&film, &[S1]).await;
         let qwen4 = Qwen4::says(&film, [calls("render_shot", json!({"shot_id": S1}))]);
-        let _end = starts(&film, qwen4).await;
+        let end = starts(&film, qwen4).await;
         film.accepted(1).await;
         super::chat_fit_tests::exits(&film.api).await;
+        assert!(!matches!(end.await, Ok(Ok(_))), "Cozy closing is told as an end of the loop's own");
     });
     let at = root.path().to_owned();
     deep(async move {
