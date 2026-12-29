@@ -315,6 +315,20 @@ impl GangGrant {
         self.ranks.iter().map(|r| (r.client.gpu.clone(), r.client.incarnation, r.pid)).collect()
     }
 
+    /// Per-GPU external arbiter VRAM cap (bytes) for `gpu`, falling back to the grant-wide cap
+    /// only for single-GPU grants (where `ranks` may be empty for standalone execution) and
+    /// returning `None` for multi-rank grants without a matching rank record so callers resolve
+    /// the per-ordinal lease cap instead of smearing the gang-wide minimum across siblings.
+    pub(crate) fn external_vram_cap_for_gpu(&self, gpu: &PhysicalGpuId) -> Option<u64> {
+        if let Some(rank) = self.ranks.iter().find(|r| &r.client.gpu == gpu) {
+            return rank.external_vram_cap_bytes.filter(|&c| c > 0);
+        }
+        (self.gang_gpus.len() <= 1)
+            .then_some(self.external_vram_cap_bytes)
+            .flatten()
+            .filter(|&c| c > 0)
+    }
+
     /// Fan out `Start`/`Load`/`PrepareRequest`/`Invoke` across all `W` permanent gang workers.
     pub(crate) fn execute_gang(self, payload: GangInvokePayload) -> io::Result<Frame> {
         match self.execute_gang_with_stderr_end(payload)? {
@@ -3164,13 +3178,15 @@ impl Reactor {
                 });
             }
         }
-        let idle_ready = self
-            .pending_idle_lease_release
-            .as_ref()
-            .is_some_and(|_| full_drained);
-        if idle_ready {
-            if let Some(pending) = self.pending_idle_lease_release.take() {
-                let _ = pending.reply.send(Some(pending.lease_id));
+        if let Some(pending) = self.pending_idle_lease_release.as_ref() {
+            if pending.lease_id.is_none() && self.core.has_active_or_waiting_work() {
+                if let Some(pending) = self.pending_idle_lease_release.take() {
+                    let _ = pending.reply.send(None);
+                }
+            } else if full_drained {
+                if let Some(pending) = self.pending_idle_lease_release.take() {
+                    let _ = pending.reply.send(Some(pending.lease_id));
+                }
             }
         }
         let partial_ready = self
@@ -4048,13 +4064,12 @@ impl Reactor {
                     gpu_uuids,
                     vram_cap_bytes,
                 } => {
-                    let lease_held = self.core.external_lease.as_ref().is_some_and(|l| {
-                        l.lease_id == lease_id
-                            && self.core.external_lease_yielding.is_none()
-                            && self.core.external_lease_yielding_gpus.is_empty()
+                    let can_expand = self.core.external_lease.as_ref().is_some_and(|l| {
+                        l.lease_id == lease_id && self.core.external_lease_yielding.is_none()
                     }) && !self.external_yield_reply_pending
-                        && !self.external_partial_yield_reply_pending;
-                    if !lease_held {
+                        && !self.external_partial_yield_reply_pending
+                        && self.core.external_lease_yielding_gpus.is_empty();
+                    if !can_expand {
                         continue;
                     }
                     self.record_arbiter_gpu_uuids(&gpu_indices, &gpu_uuids);
@@ -4069,12 +4084,18 @@ impl Reactor {
                     }
                 }
                 InboxMsg::TryBeginIdleLeaseRelease { reply } => {
+                    let has_aborting_comm = self
+                        .core
+                        .comms
+                        .values()
+                        .any(|st| matches!(st, super::types::CommState::Aborting { .. }));
                     let busy = self.core.has_active_or_waiting_work()
                         || self.core.external_lease_yielding.is_some()
                         || !self.core.external_lease_yielding_gpus.is_empty()
                         || self.external_yield_reply_pending
                         || self.external_partial_yield_reply_pending
-                        || self.pending_idle_lease_release.is_some();
+                        || self.pending_idle_lease_release.is_some()
+                        || (self.core.external_lease.is_none() && has_aborting_comm);
                     if busy {
                         let _ = reply.send(None);
                     } else {
@@ -4095,14 +4116,7 @@ impl Reactor {
                                     reason: "idle_vram_release".into(),
                                 });
                             }
-                            if self.core.is_drained_for_full_external_release()
-                                || (lease_id.is_none()
-                                    && !self
-                                        .core
-                                        .comms
-                                        .values()
-                                        .any(|st| matches!(st, super::types::CommState::Aborting { .. })))
-                            {
+                            if self.core.is_drained_for_full_external_release() || lease_id.is_none() {
                                 let _ = reply.send(Some(lease_id));
                             } else {
                                 // Wait for in-flight `AbortNcclComm` acks to free communicator VRAM
@@ -6681,6 +6695,7 @@ mod tests {
         ignore_release: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         hello_hooks: Arc<Mutex<BTreeMap<PhysicalGpuId, Box<dyn FnOnce() + Send>>>>,
         init_nccl_hooks: Arc<Mutex<BTreeMap<PhysicalGpuId, Box<dyn FnOnce() + Send>>>>,
+        abort_nccl_hooks: Arc<Mutex<BTreeMap<PhysicalGpuId, Box<dyn FnOnce() + Send>>>>,
         fail_next_init_nccl: Arc<Mutex<BTreeMap<PhysicalGpuId, (Option<bool>, String)>>>,
         hang_next_init_nccl: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         progress_steps_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, (usize, u64)>>>,
@@ -6728,6 +6743,7 @@ mod tests {
                 ignore_release: Arc::new(Mutex::new(BTreeSet::new())),
                 hello_hooks: Arc::new(Mutex::new(BTreeMap::new())),
                 init_nccl_hooks: Arc::new(Mutex::new(BTreeMap::new())),
+                abort_nccl_hooks: Arc::new(Mutex::new(BTreeMap::new())),
                 fail_next_init_nccl: Arc::new(Mutex::new(BTreeMap::new())),
                 hang_next_init_nccl: Arc::new(Mutex::new(BTreeSet::new())),
                 progress_steps_on_next_invoke: Arc::new(Mutex::new(BTreeMap::new())),
@@ -6852,9 +6868,10 @@ mod tests {
                 ..Hello::default()
             };
 
-            let (g_clone, aborts, inits_seen, invokes_seen, yield_cmds_seen, request_gates, resumed_with) = (
+            let (g_clone, aborts, abort_nccl_hooks, inits_seen, invokes_seen, yield_cmds_seen, request_gates, resumed_with) = (
                 gpu.clone(),
                 Arc::clone(&self.aborts),
+                Arc::clone(&self.abort_nccl_hooks),
                 Arc::clone(&self.inits_seen),
                 Arc::clone(&self.invokes_seen),
                 Arc::clone(&self.yield_cmds_seen),
@@ -7138,6 +7155,10 @@ mod tests {
                     let Ok(cmd) = WireCommand::decode(&raw) else { continue };
                     let oob_reply: Option<Frame> = match cmd {
                         WireCommand::AbortNcclComm(a) => {
+                            let hook = abort_nccl_hooks.lock().unwrap().remove(&g_clone);
+                            if let Some(hook) = hook {
+                                hook();
+                            }
                             live_comms.lock().unwrap().remove(&a.comm_id);
                             aborts.lock().unwrap().push((g_clone.clone(), a.comm_id, a.comm_generation));
                             Some(Frame { event: Some(WireEvent::NcclCommAborted), reply: "abort_nccl_comm".into(), ok: true, quiescent: true, comm_id: a.comm_id, comm_generation: a.comm_generation, gang_gpus: a.gang_gpus, hello: Hello { gpu_uuid: g_clone.0.clone(), worker_incarnation: incarnation, ..Hello::default() }, ..Frame::default() })
@@ -13719,6 +13740,10 @@ mod tests {
         );
         let grant = grant_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(grant.gang_gpus.len(), 4);
+        assert_eq!(grant.external_vram_cap_for_gpu(&gpu_id(0)), Some(63 * GIB));
+        assert_eq!(grant.external_vram_cap_for_gpu(&gpu_id(1)), Some(63 * GIB));
+        assert_eq!(grant.external_vram_cap_for_gpu(&gpu_id(2)), Some(63 * GIB));
+        assert_eq!(grant.external_vram_cap_for_gpu(&gpu_id(3)), Some(24 * GIB));
         let mut payload = make_gang_payload("run-hetero-4x", "minimax-h3-4x");
         payload.start_template.application = "minimax_h3:hetero_app".into();
         payload.start_template.gpu_memory_limit = None;
@@ -14214,5 +14239,100 @@ mod tests {
         done_tx.send(()).unwrap();
         sched.stop();
         srv.join().unwrap();
+    }
+
+    /// When no external lease is held (`lease_id == None`) and a communicator is in
+    /// `CommState::Aborting`, `release_external_lease_if_idle()` must return `None` immediately
+    /// instead of parking on `pending_idle_lease_release` (which would wedge the heartbeat thread
+    /// if new work arrives before the abort acks finish).
+    #[cfg(unix)]
+    #[test]
+    fn idle_lease_release_returns_none_without_wedging_when_unleased_comm_is_aborting() {
+        let spawner = MockSpawner::new();
+        let sched = NodeScheduler::boot(
+            vec![
+                GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 96 * GIB },
+                GpuDeviceInfo { gpu: gpu_id(1), ordinal: 1, total_vram_bytes: 96 * GIB },
+            ],
+            PairwiseTopology::NvSwitchFull,
+            Arc::new(HostRamBudget::new(256 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 2-GPU scheduler");
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.gpu_occupancy().iter().filter(|o| !o.out_of_service).count() == 2
+        }));
+
+        // Run a 2-GPU gang job to create a cached Ready NCCL communicator on [0, 1].
+        let (r_tx, r_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(930),
+                priority: Priority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![2],
+                is_gang_capable: true,
+                explicit_width: true,
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-aborting-idle", "minimax-h3"),
+                reply: r_tx,
+            },
+        );
+        let reply = r_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(reply.ok);
+        let (comm_id, comm_generation) = {
+            let inv = spawner.invokes_seen.lock().unwrap();
+            let bs = inv[0].3.as_ref().expect("nccl bootstrap");
+            (bs.comm_id, bs.comm_generation)
+        };
+
+        // Hold AbortNcclComm on GPU 1 so the communicator stays in CommState::Aborting.
+        let (abort_entered_tx, abort_entered_rx) = mpsc::channel::<()>();
+        let (abort_release_tx, abort_release_rx) = mpsc::channel::<()>();
+        spawner.abort_nccl_hooks.lock().unwrap().insert(
+            gpu_id(1),
+            Box::new(move || {
+                let _ = abort_entered_tx.send(());
+                let _ = abort_release_rx.recv_timeout(Duration::from_secs(5));
+            }),
+        );
+
+        // Invalidate the cached communicator while unleased (`external_lease == None`).
+        sched
+            .inbox
+            .send(InboxMsg::CoreEvent(CoreEvent::NcclCommInvalidated {
+                comm_id,
+                comm_generation,
+                gang_gpus: vec![gpu_id(0), gpu_id(1)],
+                reason: "test_abort_in_flight".into(),
+            }))
+            .unwrap();
+        abort_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("GPU 1 should enter AbortNcclComm");
+
+        // Call release_external_lease_if_idle on a background thread with a tight timeout: it
+        // must return `None` promptly instead of blocking until the abort completes!
+        let sched_probe = Arc::clone(&sched);
+        let (probe_tx, probe_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = probe_tx.send(sched_probe.release_external_lease_if_idle());
+        });
+        let probe = probe_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("release_external_lease_if_idle must not wedge while unleased comm is aborting");
+        assert_eq!(probe, None);
+
+        // Release GPU 1's abort hook so teardown finishes cleanly before stop.
+        let _ = abort_release_tx.send(());
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.reported_vram_used_bytes() == 0
+        }));
+        sched.stop();
     }
 }

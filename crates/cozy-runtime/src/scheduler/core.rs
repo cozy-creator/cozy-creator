@@ -966,6 +966,39 @@ impl Core {
         }
     }
 
+    /// Sum (`saturating_add`) of `CommState::Ready` VRAM bytes spanning `gpu`, optionally
+    /// excluding one specific `(key, comm_id, comm_generation)` communicator.
+    fn ready_nccl_comm_bytes(
+        &self,
+        gpu: &PhysicalGpuId,
+        exclude: Option<(&CommKey, u64, u64)>,
+    ) -> u64 {
+        self.comms
+            .iter()
+            .filter(|(k, _)| k.0.contains(gpu))
+            .filter_map(|(k, st)| match *st {
+                CommState::Ready {
+                    comm_id,
+                    comm_generation,
+                    comm_vram_bytes,
+                } if exclude != Some((k, comm_id, comm_generation)) => Some(comm_vram_bytes),
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Recompute `GpuRecord.nccl_comm` on `gpu` from remaining `CommState::Ready` communicators.
+    fn recount_gpu_nccl_comm(
+        &mut self,
+        gpu: &PhysicalGpuId,
+        exclude: Option<(&CommKey, u64, u64)>,
+    ) {
+        let total = self.ready_nccl_comm_bytes(gpu, exclude);
+        if let Some(r) = self.gpus.get_mut(gpu) {
+            r.nccl_comm = total;
+        }
+    }
+
     /// Compute the [`ExternalLeaseRequestSpec`] for the highest-priority waiting (paused or queued)
     /// job when requesting a lease from an external GPU arbiter.
     ///
@@ -1851,15 +1884,15 @@ impl Core {
                     return cmds;
                 }
                 ready_ranks.insert(gpu.clone());
-                if let Some(r) = self.gpus.get_mut(&gpu) {
-                    r.nccl_comm = r.nccl_comm.max(comm_vram_bytes);
-                }
                 if ready_ranks.len() == key.len() {
                     let jobs = std::mem::take(waiting_jobs);
                     self.comms.insert(
                         key.clone(),
                         CommState::Ready { comm_id, comm_generation, comm_vram_bytes },
                     );
+                    for g in &key.0 {
+                        self.recount_gpu_nccl_comm(g, None);
+                    }
                     self.touch_comm_used(&key);
                     if self.active_comm_init.as_ref() == Some(&key) {
                         self.active_comm_init = None;
@@ -1882,6 +1915,11 @@ impl Core {
                         }
                     }
                     self.pump_all(at, &mut cmds);
+                } else {
+                    let ready_sum = self.ready_nccl_comm_bytes(&gpu, None);
+                    if let Some(r) = self.gpus.get_mut(&gpu) {
+                        r.nccl_comm = ready_sum.saturating_add(comm_vram_bytes);
+                    }
                 }
             }
             Event::NcclInitFailed {
@@ -1968,17 +2006,20 @@ impl Core {
             } => {
                 let key = CommKey::new(gang_gpus);
                 if self.gpus.get(&gpu).is_some_and(|r| r.incarnation == worker_incarnation) {
-                    let mut should_pump = self
+                    let matched_init_abort = self
                         .aborting_init_gpus
                         .get(&gpu)
                         .is_some_and(|&ids| ids == (comm_id, comm_generation))
                         && self.aborting_init_gpus.remove(&gpu).is_some();
-                    if self.aborting_ranks.get_mut(&key).is_some_and(|(c, g, p)| {
+                    let mut should_pump = matched_init_abort;
+                    let mut matched_abort_rank = false;
+                    let abort_done = self.aborting_ranks.get_mut(&key).is_some_and(|(c, g, p)| {
                         (*c, *g) == (comm_id, comm_generation) && {
-                            p.remove(&gpu);
+                            matched_abort_rank = p.remove(&gpu);
                             p.is_empty()
                         }
-                    }) {
+                    });
+                    if abort_done {
                         self.aborting_ranks.remove(&key);
                         if matches!(
                             self.comms.get(&key),
@@ -1990,17 +2031,13 @@ impl Core {
                         }
                         should_pump = true;
                     }
-                    let remaining_nccl = self
-                        .comms
-                        .iter()
-                        .filter(|(k, _)| *k != &key && k.0.contains(&gpu))
-                        .filter_map(|(_, st)| match *st {
-                            CommState::Ready { comm_vram_bytes, .. } => Some(comm_vram_bytes),
-                            _ => None,
-                        })
-                        .fold(0u64, u64::max);
-                    if let Some(r) = self.gpus.get_mut(&gpu) {
-                        r.nccl_comm = remaining_nccl;
+                    let matched_ready = matches!(
+                        self.comms.get(&key),
+                        Some(CommState::Ready { comm_id: c, comm_generation: g, .. })
+                            if (*c, *g) == (comm_id, comm_generation)
+                    );
+                    if matched_init_abort || matched_abort_rank || matched_ready {
+                        self.recount_gpu_nccl_comm(&gpu, Some((&key, comm_id, comm_generation)));
                     }
                     if should_pump {
                         self.pump_all(at, &mut cmds);
@@ -2419,7 +2456,6 @@ impl Core {
                     }
                     let mut added = Vec::new();
                     for ord in gpu_indices {
-                        self.external_lease_yielding_gpus.remove(&ord);
                         if !lease.gpu_indices.contains(&ord) {
                             lease.gpu_indices.push(ord);
                             added.push(ord);
@@ -3842,6 +3878,7 @@ impl Core {
                     let r = &self.gpus[g];
                     r.is_live()
                         && r.concurrent_llm
+                        && self.lease_has_gpus(std::slice::from_ref(g))
                         && !self.coresident_by_gpu.contains_key(g)
                         && spec.needs_vram_bytes.is_none_or(|needs| r.avail_vram() >= needs)
                         && matches!(
@@ -7336,5 +7373,212 @@ mod tests {
             assert_eq!(dispatched(&d2), vec![JobId(41)]);
             assert_eq!(c.external_lease.as_ref().unwrap().gpu_indices, vec![0, 1]);
         }
+    }
+
+    /// `Event::NcclCommAborted` and `Event::NcclCommReady` maintain accurate per-GPU
+    /// `nccl_comm_bytes`:
+    /// (a) stale/duplicate `NcclCommAborted` for an older `(comm_id, comm_generation)` never
+    ///     zeroes a replacement `Ready` communicator on the same gang;
+    /// (b) an interleaved `NcclCommAborted` on rank 0 while a sibling communicator is
+    ///     `Initializing` still yields accurate `nccl_comm_bytes` on every rank once `Ready`;
+    /// (c) two coexisting `Ready` communicators on the same GPU sum via `saturating_add`.
+    #[test]
+    fn nccl_comm_recount_ignores_stale_abort_sums_coexisting_and_refreshes_all_ranks_on_ready() {
+        const MIB: u64 = 1 << 20;
+
+        // (a) Stale NcclCommAborted after replacement comm is Ready does NOT zero nccl_comm_bytes.
+        {
+            let mut c = boot(2, PairwiseTopology::NvSwitchFull, 96, 256);
+            let mut g1 = job(1, Priority::Normal, "h3", vec![2]);
+            g1.explicit_width = true;
+            let m1 = c.apply(Tick(5), Event::SubmitJob(g1));
+            let (cid1, cgen1, gpus01) = match &m1[0] {
+                Command::MintNcclUniqueId { comm_id, comm_generation, gang_gpus, .. } => {
+                    (*comm_id, *comm_generation, gang_gpus.clone())
+                }
+                other => panic!("expected MintNcclUniqueId, got {other:?}"),
+            };
+            let _ = c.apply(Tick(6), Event::NcclUniqueIdMinted { comm_id: cid1, comm_generation: cgen1, gang_gpus: gpus01.clone(), unique_id_b64: "U1".into(), worker_incarnation: 1 });
+            let _ = c.apply(Tick(7), Event::NcclCommReady { comm_id: cid1, comm_generation: cgen1, gang_gpus: gpus01.clone(), gpu: gpus01[0].clone(), worker_incarnation: 1, comm_vram_bytes: 300 * MIB });
+            let _ = c.apply(Tick(8), Event::NcclCommReady { comm_id: cid1, comm_generation: cgen1, gang_gpus: gpus01.clone(), gpu: gpus01[1].clone(), worker_incarnation: 1, comm_vram_bytes: 300 * MIB });
+            let _ = c.apply(Tick(9), ends(1));
+
+            // Invalidate & abort comm 1 cleanly.
+            let _ = c.apply(Tick(10), Event::NcclCommInvalidated { comm_id: cid1, comm_generation: cgen1, gang_gpus: gpus01.clone(), reason: "reset".into() });
+            for g in &gpus01 {
+                let _ = c.apply(Tick(11), Event::NcclCommAborted { comm_id: cid1, comm_generation: cgen1, gang_gpus: gpus01.clone(), gpu: g.clone(), worker_incarnation: 1 });
+            }
+            assert_eq!(c.gpu_status_overlays()[&gpu(0)].nccl_comm_bytes, 0);
+
+            // Replacement comm 2 on the same [0, 1] gang becomes Ready with 380 MiB.
+            let mut g2 = job(2, Priority::Normal, "h3", vec![2]);
+            g2.explicit_width = true;
+            let m2 = c.apply(Tick(12), Event::SubmitJob(g2));
+            let (cid2, cgen2) = match &m2[0] {
+                Command::MintNcclUniqueId { comm_id, comm_generation, .. } => (*comm_id, *comm_generation),
+                other => panic!("expected replacement MintNcclUniqueId, got {other:?}"),
+            };
+            assert_ne!((cid1, cgen1), (cid2, cgen2));
+            let _ = c.apply(Tick(13), Event::NcclUniqueIdMinted { comm_id: cid2, comm_generation: cgen2, gang_gpus: gpus01.clone(), unique_id_b64: "U2".into(), worker_incarnation: 1 });
+            let _ = c.apply(Tick(14), Event::NcclCommReady { comm_id: cid2, comm_generation: cgen2, gang_gpus: gpus01.clone(), gpu: gpus01[0].clone(), worker_incarnation: 1, comm_vram_bytes: 380 * MIB });
+            let _ = c.apply(Tick(15), Event::NcclCommReady { comm_id: cid2, comm_generation: cgen2, gang_gpus: gpus01.clone(), gpu: gpus01[1].clone(), worker_incarnation: 1, comm_vram_bytes: 380 * MIB });
+            assert_eq!(c.gpu_status_overlays()[&gpu(0)].nccl_comm_bytes, 380 * MIB);
+
+            // Late/duplicate NcclCommAborted for obsolete (cid1, cgen1) MUST be ignored!
+            let _ = c.apply(Tick(16), Event::NcclCommAborted { comm_id: cid1, comm_generation: cgen1, gang_gpus: gpus01.clone(), gpu: gpu(0), worker_incarnation: 1 });
+            assert_eq!(
+                c.gpu_status_overlays()[&gpu(0)].nccl_comm_bytes,
+                380 * MIB,
+                "stale NcclCommAborted for older (comm_id, comm_generation) must not zero replacement Ready comm"
+            );
+        }
+
+        // (b) Interleaved NcclCommAborted while sibling comm is Initializing refreshes all ranks once Ready.
+        {
+            let mut c = boot(4, PairwiseTopology::NvSwitchFull, 96, 256);
+            let mut g4 = job(10, Priority::Normal, "h3", vec![4]);
+            g4.explicit_width = true;
+            let m4 = c.apply(Tick(5), Event::SubmitJob(g4));
+            let (cid4, cgen4, gpus4) = match &m4[0] {
+                Command::MintNcclUniqueId { comm_id, comm_generation, gang_gpus, .. } => {
+                    (*comm_id, *comm_generation, gang_gpus.clone())
+                }
+                other => panic!("expected 4-GPU MintNcclUniqueId, got {other:?}"),
+            };
+            let _ = c.apply(Tick(6), Event::NcclUniqueIdMinted { comm_id: cid4, comm_generation: cgen4, gang_gpus: gpus4.clone(), unique_id_b64: "U4".into(), worker_incarnation: 1 });
+            for g in &gpus4 {
+                let _ = c.apply(Tick(7), Event::NcclCommReady { comm_id: cid4, comm_generation: cgen4, gang_gpus: gpus4.clone(), gpu: g.clone(), worker_incarnation: 1, comm_vram_bytes: 400 * MIB });
+            }
+            let _ = c.apply(Tick(8), ends(10));
+
+            // Start aborting [0, 1, 2, 3] AND start initializing sibling [0, 1] comm.
+            let _ = c.apply(Tick(9), Event::NcclCommInvalidated { comm_id: cid4, comm_generation: cgen4, gang_gpus: gpus4.clone(), reason: "shrink".into() });
+            let mut g2 = job(11, Priority::Normal, "h3", vec![2]);
+            g2.explicit_width = true;
+            g2.preferred_gpus = vec![gpu(0), gpu(1)];
+            let m2 = c.apply(Tick(10), Event::SubmitJob(g2));
+            let (cid2, cgen2, gpus2) = match &m2[0] {
+                Command::MintNcclUniqueId { comm_id, comm_generation, gang_gpus, .. } => {
+                    (*comm_id, *comm_generation, gang_gpus.clone())
+                }
+                other => panic!("expected 2-GPU MintNcclUniqueId, got {other:?}"),
+            };
+            let _ = c.apply(Tick(11), Event::NcclUniqueIdMinted { comm_id: cid2, comm_generation: cgen2, gang_gpus: gpus2.clone(), unique_id_b64: "U2".into(), worker_incarnation: 1 });
+            // Rank 0 reports Ready for [0, 1] FIRST.
+            let _ = c.apply(Tick(12), Event::NcclCommReady { comm_id: cid2, comm_generation: cgen2, gang_gpus: gpus2.clone(), gpu: gpus2[0].clone(), worker_incarnation: 1, comm_vram_bytes: 250 * MIB });
+            // Interleaved NcclCommAborted for [0, 1, 2, 3] arrives on rank 0 while [0, 1] is still Initializing.
+            let _ = c.apply(Tick(13), Event::NcclCommAborted { comm_id: cid4, comm_generation: cgen4, gang_gpus: gpus4.clone(), gpu: gpus2[0].clone(), worker_incarnation: 1 });
+            // Rank 1 completes [0, 1] -> promotes to Ready; BOTH ranks must report 250 MiB!
+            let _ = c.apply(Tick(14), Event::NcclCommReady { comm_id: cid2, comm_generation: cgen2, gang_gpus: gpus2.clone(), gpu: gpus2[1].clone(), worker_incarnation: 1, comm_vram_bytes: 250 * MIB });
+            assert_eq!(c.gpu_status_overlays()[&gpus2[0]].nccl_comm_bytes, 250 * MIB);
+            assert_eq!(c.gpu_status_overlays()[&gpus2[1]].nccl_comm_bytes, 250 * MIB);
+        }
+
+        // (c) Two coexisting Ready communicators on GPU 0 sum via saturating_add and decrement cleanly.
+        {
+            let mut c = boot(4, PairwiseTopology::NvSwitchFull, 96, 256);
+            // Comm A on [0, 1] (200 MiB).
+            let mut ga = job(20, Priority::Normal, "h3", vec![2]);
+            ga.explicit_width = true;
+            ga.preferred_gpus = vec![gpu(0), gpu(1)];
+            let ma = c.apply(Tick(5), Event::SubmitJob(ga));
+            let (cida, cgena, gpusa) = match &ma[0] {
+                Command::MintNcclUniqueId { comm_id, comm_generation, gang_gpus, .. } => {
+                    (*comm_id, *comm_generation, gang_gpus.clone())
+                }
+                other => panic!("expected comm A MintNcclUniqueId, got {other:?}"),
+            };
+            let _ = c.apply(Tick(6), Event::NcclUniqueIdMinted { comm_id: cida, comm_generation: cgena, gang_gpus: gpusa.clone(), unique_id_b64: "UA".into(), worker_incarnation: 1 });
+            for g in &gpusa {
+                let _ = c.apply(Tick(7), Event::NcclCommReady { comm_id: cida, comm_generation: cgena, gang_gpus: gpusa.clone(), gpu: g.clone(), worker_incarnation: 1, comm_vram_bytes: 200 * MIB });
+            }
+            let _ = c.apply(Tick(8), ends(20));
+
+            // Comm B on [0, 1, 2, 3] (350 MiB), coexisting with Comm A on GPUs 0 and 1.
+            let mut gb = job(21, Priority::Normal, "h3", vec![4]);
+            gb.explicit_width = true;
+            let mb = c.apply(Tick(9), Event::SubmitJob(gb));
+            let (cidb, cgenb, gpusb) = match &mb[0] {
+                Command::MintNcclUniqueId { comm_id, comm_generation, gang_gpus, .. } => {
+                    (*comm_id, *comm_generation, gang_gpus.clone())
+                }
+                other => panic!("expected comm B MintNcclUniqueId, got {other:?}"),
+            };
+            let _ = c.apply(Tick(10), Event::NcclUniqueIdMinted { comm_id: cidb, comm_generation: cgenb, gang_gpus: gpusb.clone(), unique_id_b64: "UB".into(), worker_incarnation: 1 });
+            for g in &gpusb {
+                let _ = c.apply(Tick(11), Event::NcclCommReady { comm_id: cidb, comm_generation: cgenb, gang_gpus: gpusb.clone(), gpu: g.clone(), worker_incarnation: 1, comm_vram_bytes: 350 * MIB });
+            }
+            assert_eq!(c.gpu_status_overlays()[&gpu(0)].nccl_comm_bytes, 550 * MIB);
+            assert_eq!(c.gpu_status_overlays()[&gpu(1)].nccl_comm_bytes, 550 * MIB);
+            assert_eq!(c.gpu_status_overlays()[&gpu(2)].nccl_comm_bytes, 350 * MIB);
+            let _ = c.apply(Tick(12), ends(21));
+
+            // Abort Comm B -> GPUs 0 and 1 recount down to Comm A's 200 MiB, GPUs 2 and 3 to 0.
+            let _ = c.apply(Tick(13), Event::NcclCommInvalidated { comm_id: cidb, comm_generation: cgenb, gang_gpus: gpusb.clone(), reason: "evict".into() });
+            for g in &gpusb {
+                let _ = c.apply(Tick(14), Event::NcclCommAborted { comm_id: cidb, comm_generation: cgenb, gang_gpus: gpusb.clone(), gpu: g.clone(), worker_incarnation: 1 });
+            }
+            assert_eq!(c.gpu_status_overlays()[&gpu(0)].nccl_comm_bytes, 200 * MIB);
+            assert_eq!(c.gpu_status_overlays()[&gpu(1)].nccl_comm_bytes, 200 * MIB);
+            assert_eq!(c.gpu_status_overlays()[&gpu(2)].nccl_comm_bytes, 0);
+            assert_eq!(c.gpu_status_overlays()[&gpu(3)].nccl_comm_bytes, 0);
+        }
+    }
+
+    /// A queued co-resident multiplexed LLM job must NOT be dispatched onto a GPU currently
+    /// draining for a partial external arbiter yield (preventing `PartialReleased` starvation).
+    #[test]
+    fn multiplexed_coresident_job_does_not_dispatch_onto_partial_yield_draining_gpu() {
+        let mut c = leased(2, 2, 24);
+        for ord in 0..2 {
+            let _ = c.apply(
+                Tick(4),
+                Event::WorkerLlmConcurrency {
+                    gpu: gpu(ord),
+                    worker_incarnation: 1,
+                    enabled: true,
+                },
+            );
+        }
+
+        // Run a non-yieldable multiplexed LLM job on GPU 1 and keep GPU 0 busy with a different model.
+        let mut other = job(50, Priority::Normal, "klein", vec![1]);
+        other.yieldable = false;
+        other.preferred_gpus = vec![gpu(0)];
+        assert_eq!(dispatched(&c.apply(Tick(5), Event::SubmitJob(other))), vec![JobId(50)]);
+
+        let mut llm1 = job(51, Priority::Interactive, "qwen4", vec![1]);
+        llm1.yieldable = false;
+        llm1.preferred_gpus = vec![gpu(1)];
+        assert_eq!(dispatched(&c.apply(Tick(6), Event::SubmitJob(llm1))), vec![JobId(51)]);
+
+        // Request partial yield draining GPU 1; llm1 is non-yieldable so GPU 1 stays Busy(yielding=false).
+        let _ = c.apply(
+            Tick(7),
+            Event::ExternalLeasePartialYieldRequested {
+                lease_id: "lease-a".into(),
+                gpu_indices: vec![1],
+                reason: "peer_arrived".into(),
+            },
+        );
+        assert!(!c.are_ordinals_drained_for_partial_release(&[1]));
+
+        // Submitting a second same-model multiplexed LLM job must NOT co-reside onto draining GPU 1.
+        let mut llm2 = job(52, Priority::Interactive, "qwen4", vec![1]);
+        llm2.yieldable = false;
+        llm2.preferred_gpus = vec![gpu(1)];
+        let d = c.apply(Tick(8), Event::SubmitJob(llm2));
+        assert!(
+            dispatched(&d).is_empty(),
+            "queued multiplexed LLM job must not co-reside onto a partial-yield draining GPU: {d:?}"
+        );
+        assert_eq!(c.queued_len(), 1);
+
+        // Once llm1 finishes, GPU 1 drains cleanly without llm2 jumping onto it!
+        let _ = c.apply(Tick(9), ends(51));
+        assert!(
+            c.are_ordinals_drained_for_partial_release(&[1]),
+            "GPU 1 must drain cleanly once llm1 completes"
+        );
     }
 }

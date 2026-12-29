@@ -185,6 +185,7 @@ pub enum ServerMsg {
     /// have been reserved on `lease_id` for `Resize(W -> W + K)`.
     ExpandAvailable {
         lease_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gpu_uuids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         gpu_indices: Vec<u32>,
@@ -2704,6 +2705,15 @@ mod tests {
                 ServerMsg::ExpandAvailable {
                     lease_id: "L1".into(),
                     gpu_uuids: vec!["GPU-2".into(), "GPU-3".into()],
+                    gpu_indices: vec![2, 3],
+                    vram_cap_bytes: 47 << 30,
+                },
+            ),
+            (
+                r#"{"type":"expand_available","lease_id":"L1","gpu_indices":[2,3],"vram_cap_bytes":50465865728}"#,
+                ServerMsg::ExpandAvailable {
+                    lease_id: "L1".into(),
+                    gpu_uuids: vec![],
                     gpu_indices: vec![2, 3],
                     vram_cap_bytes: 47 << 30,
                 },
