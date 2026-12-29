@@ -1495,7 +1495,7 @@ fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Res
     let Some(guard) = off_the_workers(|| block_on(Some(until), lock.write_owned())) else {
         // It gave up: what it held back goes on, and the clock looks again.
         wake_clock();
-        return Err(Error::new(Kind::Conflict, "project_busy", format!("{} is still running; retry after it finishes", holding(api, root))));
+        return Err(Error::new(Kind::Conflict, "project_busy", format!("Cozy is still finishing {}", holding(api, root))).remedy("Try again in a moment."));
     };
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();
@@ -1785,6 +1785,15 @@ fn holds_by(root: &FsPath, what: &'static str, by: String) {
 }
 
 fn holding_now(root: &FsPath) -> (&'static str, String) { HOLDING.lock().expect("vault holders").get(root).cloned().unwrap_or_default() }
+
+/// A lock waits for Cozy's own: the runs it `ended`, else what `busy` says still goes on, a request that waits for a Hub, say. That's no reason to
+/// refuse, and nothing a person could close: its view is revoked, and the vault clock locks it once that's over, at the latest after `LOCK_FORCE`.
+fn still_own(root: &FsPath, ended: bool, busy: &Error) {
+    match ended {
+        true => holds(root, RUNS),
+        false => holds_by(root, OWN, busy.message.trim_end_matches('.').to_owned()),
+    }
+}
 
 /// That its files are in use, and by which programs, or by what of Cozy itself.
 pub(super) fn used_by(root: &FsPath) -> Option<String> {
@@ -3830,8 +3839,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         (cut, deferred) = stop_saves(api, root)?;
         // A request still holds the project: its view is revoked, and the sweeper locks once it ends.
         if let Some(busy) = busy.filter(|_| !unanswered) {
-            if ended.is_empty() { return Err(busy); }
-            holds(root, RUNS);
+            still_own(root, !ended.is_empty(), &busy);
             progress.readable = readable_token(root);
             return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] });
         }
@@ -3853,8 +3861,8 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let closes = if matches!(ask.action.as_str(), "lock" | "decrypt") { Closing::Closes } else { Closing::Stays };
     let transition = match transition(api, root, closes, Instant::now() + LOCK_DRAIN) {
         Ok(transition) => transition,
-        Err(busy) if settling && busy.code == "project_busy" && holding_now(root).0 != FILES => {
-            holds(root, RUNS);
+        Err(busy) if (settling || ask.action == "lock") && busy.code == "project_busy" && holding_now(root).0 != FILES => {
+            still_own(root, settling, &busy);
             progress.readable = readable_token(root);
             return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] });
         }
@@ -3873,7 +3881,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let mut changed = match made {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
         // Another program's file is no work of its own: the lock says whose it is, as without a run. Cozy's own is closed in a moment.
-        Err(busy) if busy.code == "project_busy" && (settling && holding_now(root).0 != FILES || ask.action == "lock" && holding_now(root).0 == OWN) => { if holding_now(root).0 != OWN { holds(root, RUNS); } VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] } },
+        Err(busy) if busy.code == "project_busy" && (settling || ask.action == "lock") && holding_now(root).0 != FILES => { if holding_now(root).0 != OWN { still_own(root, settling, &busy); } VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] } },
         changed => changed.map_err(failed)?,
     };
     changed.ended = ended;
