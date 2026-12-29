@@ -27,7 +27,7 @@ def older(route):
 def old_yes(name, button):
     """A yes to an older figure is refused, and the question stays."""
     was, had = gone(), budget(); p.route("**/downloads", older); button.click(); p.wait_for_timeout(2500); words = p.inner_text("body"); s.shot(f"{name}-old-figure"); p.unroute("**/downloads", older)
-    check(f"{name}: a yes to another figure is refused and says so", "changed since you agreed" in words, words[-500:].replace("\n", " ")); check(f"{name}: the page sends what it showed", bool(sent) and sent[-1]["bytes"] > 7e9 and bool(sent[-1]["models"]), sent[-1:])
+    check(f"{name}: a yes to another figure is refused and says so", "not what you agreed to" in words, words[-500:].replace("\n", " ")); check(f"{name}: the page sends what it showed", bool(sent) and sent[-1]["bytes"] > 7e9 and bool(sent[-1]["models"]), sent[-1:])
     check(f"{name}: nothing is set or fetched, and it still asks", budget() == had and gone() < was + 0.3 and note().count() == 1, (budget(), gone()))
 # The chat of a video, with no Qwen4 here and no budget.
 p.goto(f"{s.base}/nodes/film", timeout=120000); p.get_by_role("button", name="Timeline", exact=True).first.click(timeout=60000); p.locator("#tab-chat").click(timeout=60000); type_in = p.locator(".director-composer [contenteditable]").first; type_in.click(); type_in.type("Make it rain in the second half."); s.shot("chat-0-typed")
