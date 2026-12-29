@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import type { DirectorLoopCandidateFilm, DirectorLoopView } from "../../api/calcifer"
 import type { Client } from "../../api/client"
 import type { Playback } from "../../api/transport"
+import { useAskedImage } from "../../app/media"
 import {
   canPauseLoop,
   canResumeLoop,
@@ -25,42 +26,9 @@ function CandidateTakePreview({
   film: DirectorLoopCandidateFilm
 }) {
   const media = useMemo(() => candidateFilmMedia(projectId, film), [projectId, film])
-  const thumbPath = useMemo(
-    () => (media.videoSha256 ? client.thumb(projectId, media.videoSha256) : media.thumbUrl),
-    [client, media.thumbUrl, media.videoSha256, projectId],
-  )
+  const sha256 = media.videoSha256 ?? undefined
+  const poster = useAskedImage(projectId, sha256 ?? "", sha256 && client.thumb(projectId, sha256))
   const videoRef = useRef<HTMLVideoElement>(null)
-  const [posterUrl, setPosterUrl] = useState<string | undefined>(undefined)
-
-  useEffect(() => {
-    let active = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    if (!thumbPath) {
-      setPosterUrl(undefined)
-      return
-    }
-    const probe = async (attemptsLeft: number) => {
-      try {
-        const res = await client.transport.fetch(thumbPath, { method: "HEAD" })
-        if (!active) return
-        if (res.status === 202 && attemptsLeft > 0) {
-          timer = setTimeout(() => void probe(attemptsLeft - 1), 250)
-          return
-        }
-        if (res.ok && res.status === 200) {
-          const src = await client.transport.src(thumbPath)
-          if (active) setPosterUrl(src)
-        }
-      } catch {
-        if (active) setPosterUrl(undefined)
-      }
-    }
-    void probe(12)
-    return () => {
-      active = false
-      if (timer) clearTimeout(timer)
-    }
-  }, [client, thumbPath])
 
   useEffect(() => {
     const el = videoRef.current
@@ -95,15 +63,15 @@ function CandidateTakePreview({
           muted
           playsInline
           preload="auto"
-          poster={posterUrl}
+          poster={poster.src}
         />
       </div>
     )
   }
-  if (posterUrl) {
+  if (poster.src) {
     return (
       <div className="dl-take-media">
-        <img className="dl-take-thumb" src={posterUrl} alt={`Attempt ${film.attempt} preview`} />
+        <img className="dl-take-thumb" src={poster.src} alt={`Attempt ${film.attempt} preview`} onLoad={poster.onLoad} onError={poster.onError} />
       </div>
     )
   }
