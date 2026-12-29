@@ -256,7 +256,11 @@ fn run_machine(
     let lifetime = identity::open_as(&layout, told.as_ref())?;
     let hosted = told.is_some();
     let rental = grant.lifetime == Lifetime::Rental;
-    let readiness = receipt::Readiness::open(Some(layout.bootstrap.join("readiness.json")), rental)?;
+    let readiness = receipt::Readiness::open_with_arbiter(
+        Some(layout.bootstrap.join("readiness.json")),
+        rental,
+        gpu_arbiter_socket.is_some(),
+    )?;
     if let Some(facts) = readiness.facts() {
         if receipt::boot_id(&facts).as_deref() != Some(lifetime.boot_id.as_str()) {
             return Err(io::Error::other("the retained readiness facts name another boot than this machine root"));
@@ -286,11 +290,12 @@ fn run_machine(
     api.set_nonblocking(true)?;
     let booting = runtime.spawn(crate::api::booting(api.try_clone()?, &identity, boot.clone(), hosted)?);
     boot.at("store");
-    let lifecycle = crate::machine::lifecycle::Lifecycle::open(
+    let lifecycle = crate::machine::lifecycle::Lifecycle::open_with_arbiter(
         layout.state.join("idle.json"),
         rental,
         fresh,
         grant.idle_ms,
+        gpu_arbiter_socket.is_some(),
     )?;
     let engine = layout.engine();
     let generations = engine.join("generations");
@@ -488,6 +493,7 @@ fn run_machine(
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
             "memory_root": service.engine.memory_root(),
             "programs_root": programs,
+            "arbiter_managed": gpu_arbiter_socket.is_some(),
         });
         let config = serde_json::from_value::<crate::gpu_service::GpuConfig>(config)
             .map_err(io::Error::other)?
@@ -555,6 +561,7 @@ fn run_machine(
                 socket = %socket_path.display(),
                 server = %client.welcome().server_version,
                 heartbeat_ms = client.welcome().heartbeat_interval_ms,
+                vram_share_mib = ?client.vram_share_bytes().map(|b| b >> 20),
                 idle_vram_release_secs = ?idle_vram_release_secs,
                 idle_exit_secs = ?idle_exit_secs,
                 "connected to external GPU lease arbiter"

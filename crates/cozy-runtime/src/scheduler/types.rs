@@ -211,6 +211,12 @@ pub struct JobSpec {
     /// Uncapped per-rank VRAM demand (weights + KV cache / activation & runtime overhead).
     #[serde(default)]
     pub concurrent_vram_bytes: u64,
+    /// Total GPU-resident encoded + activation VRAM across all bound slots in the plan
+    /// (including bound `on_demand` pipeline components such as text encoders or upsamplers).
+    /// Used when sizing external GPU arbiter lease requests without altering non-arbiter
+    /// local scheduling (`per_rank_vram_bytes` / `concurrent_vram_bytes`).
+    #[serde(default)]
+    pub bound_slots_vram_bytes: u64,
     pub per_rank_host_ram_bytes: u64,
     #[serde(default)]
     pub per_rank_host_ram_credit_bytes: u64,
@@ -253,6 +259,7 @@ impl Default for JobSpec {
             per_rank_vram_bytes: 0,
             needs_vram_bytes: None,
             concurrent_vram_bytes: 0,
+            bound_slots_vram_bytes: 0,
             per_rank_host_ram_bytes: 0,
             per_rank_host_ram_credit_bytes: 0,
             shared_slab_key: None,

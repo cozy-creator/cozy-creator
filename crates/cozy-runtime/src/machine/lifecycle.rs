@@ -143,6 +143,11 @@ pub(crate) struct Lifecycle {
     /// It keeps projects: left unused it goes to sleep, and its rental goes on (`release_when_idle`).
     sleeps: AtomicBool,
     rental: bool,
+    /// When `true` (`--gpu-arbiter-socket`), sleep and park lifecycle is owned by the external
+    /// arbiter (`ParkNow` / `--idle-exit-secs`), so any stale `idle.json` is unlinked on boot and
+    /// the engine's autonomous idle-release timer is bypassed while broken-driver release remains
+    /// active.
+    arbiter_managed: bool,
     /// The idle window: `IDLE_GRACE_MS` unless the grant names another.
     pub(super) grace: i64,
     path: PathBuf,
@@ -254,7 +259,38 @@ impl Lifecycle {
     /// ledger. Each start of this computer's machine is a use: its clock starts again, and an
     /// exit it took is over.
     pub(crate) fn open(path: PathBuf, rental: bool, fresh: bool, grace: i64) -> io::Result<Arc<Self>> {
-        let fresh = fresh || !rental;
+        Self::open_with_arbiter(path, rental, fresh, grace, false)
+    }
+
+    /// Open the machine's idle lifecycle ledger with explicit arbiter-managed mode.
+    ///
+    /// When `arbiter_managed` is `true` (`--gpu-arbiter-socket`), sleep and park lifecycle is
+    /// owned by the external arbiter: any stale `idle.json` left inside a persistent volume across
+    /// park/wake cycles is removed on boot and the engine's autonomous idle-release timer is
+    /// bypassed (broken/wedged-driver release stays active).
+    pub(crate) fn open_with_arbiter(
+        path: PathBuf,
+        rental: bool,
+        fresh: bool,
+        grace: i64,
+        arbiter_managed: bool,
+    ) -> io::Result<Arc<Self>> {
+        if arbiter_managed {
+            match std::fs::remove_file(&path) {
+                Ok(()) => tracing::info!(
+                    target: crate::config::MACHINE,
+                    path = %path.display(),
+                    "removed stale idle.json on arbiter-managed boot"
+                ),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    target: crate::config::MACHINE,
+                    path = %path.display(),
+                    "failed to remove stale idle.json on arbiter-managed boot: {e}"
+                ),
+            }
+        }
+        let fresh = fresh || !rental || arbiter_managed;
         let mut ledger: Ledger = match std::fs::read(&path) {
             // Unreadable, the idle clock starts over: at worst a rental waits one more grace.
             Ok(raw) if !fresh => serde_json::from_slice(&raw).unwrap_or_else(|e| {
@@ -271,6 +307,7 @@ impl Lifecycle {
         let initial_ended_ms = ledger.last_job_ended_ms;
         let lifecycle = Arc::new(Self {
             rental,
+            arbiter_managed,
             grace,
             path,
             state: Mutex::new(State {
@@ -300,6 +337,9 @@ impl Lifecycle {
     }
 
     fn save(&self, ledger: &Ledger) -> io::Result<()> {
+        if self.arbiter_managed {
+            return Ok(());
+        }
         super::identity::write_atomic(&self.path, &serde_json::to_vec(ledger)?, 0o600)
     }
 
@@ -386,7 +426,13 @@ impl Lifecycle {
     }
 
     fn due(&self, state: &State, now: i64) -> bool {
-        state.ledger.released || (!state.jobs.working && now >= self.idle_end(state))
+        if state.ledger.released {
+            return true;
+        }
+        if self.arbiter_managed && self.broken.get().is_none() {
+            return false;
+        }
+        !state.jobs.working && now >= self.idle_end(state)
     }
 
     /// A job is queued or running, an update is in progress, a call that may queue one is in
@@ -400,8 +446,11 @@ impl Lifecycle {
             || state.sampled != self.epoch()
     }
 
-    /// The deadline a caller is told: none (0) while working.
+    /// The deadline a caller is told: none (0) while working or when arbiter-managed.
     fn deadline(&self, state: &State) -> i64 {
+        if self.arbiter_managed && self.broken.get().is_none() && !state.ledger.released {
+            return 0;
+        }
         match self.working(state) && !state.ledger.released {
             true => 0,
             false => self.idle_end(state),
@@ -1430,5 +1479,66 @@ mod tests {
         // Forced release succeeds EVEN THOUGH `working == true`, so the rental never bills forever.
         assert!(lifecycle.claim_for_broken_driver().unwrap());
         assert!(lifecycle.released());
+    }
+
+    /// When `--gpu-arbiter-socket` is configured (`arbiter_managed == true`), sleep and park
+    /// lifecycle is owned by the external arbiter. A stale persisted `idle.json` from a previous
+    /// run is removed on boot and does not trigger autonomous idle self-termination, while
+    /// non-arbiter rental mode continues to honor persisted `idle.json`.
+    #[test]
+    fn arbiter_managed_boot_removes_stale_idle_json_and_bypasses_idle_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_payload =
+            br#"{"idle_since_ms":1000000,"last_job_ended_ms":0,"keepalive_streak_start_ms":0,"released":true}"#;
+
+        // 1. Non-arbiter rental (`arbiter_managed == false`): honors persisted released ledger.
+        let standalone_path = dir.path().join("standalone-idle.json");
+        std::fs::write(&standalone_path, stale_payload).unwrap();
+        let standalone =
+            Lifecycle::open_with_arbiter(standalone_path.clone(), true, false, IDLE_GRACE_MS, false)
+                .unwrap();
+        assert!(standalone.released(), "non-arbiter rental must honor persisted released state");
+        assert!(standalone_path.exists());
+        assert_eq!(
+            standalone.admit().err().expect("non-arbiter rental must refuse released state").code,
+            "machine_released"
+        );
+        assert!(standalone.claim_at(now_ms()).unwrap());
+
+        // 2. Arbiter-managed (`arbiter_managed == true`): removes stale `idle.json` on boot,
+        //    admits work, and does not self-release on idle.
+        let arbiter_path = dir.path().join("arbiter-idle.json");
+        std::fs::write(&arbiter_path, stale_payload).unwrap();
+        let managed =
+            Lifecycle::open_with_arbiter(arbiter_path.clone(), true, false, IDLE_GRACE_MS, true)
+                .unwrap();
+        assert!(
+            !arbiter_path.exists(),
+            "arbiter-managed boot must remove stale idle.json"
+        );
+        assert!(!managed.released());
+        assert_eq!(managed.deadline_ms(), 0);
+        let _adm = managed
+            .admit()
+            .expect("arbiter-managed boot must admit work even after stale idle.json");
+        drop(_adm);
+        let epoch = managed.epoch();
+        managed.observe(Jobs { working: false, ended_ms: 0 }, epoch);
+        assert!(!managed.claim_at(now_ms() + 10 * IDLE_GRACE_MS).unwrap());
+        assert!(!managed.released());
+        assert_eq!(managed.renew_at(now_ms()).unwrap(), 0);
+        assert!(
+            !arbiter_path.exists(),
+            "arbiter-managed lifecycle must not rewrite stale idle.json"
+        );
+
+        // Broken / wedged-driver escalation remains active under arbiter management.
+        managed.mark_driver_wedged("GPU driver wedged (NVML unresponsive >120s)");
+        assert_eq!(
+            managed.admit().err().expect("broken arbiter instance must refuse admission").code,
+            "machine_broken"
+        );
+        assert!(managed.claim_for_broken_driver().unwrap());
+        assert!(managed.released());
     }
 }
