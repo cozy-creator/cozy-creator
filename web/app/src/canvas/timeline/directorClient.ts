@@ -1,7 +1,7 @@
 // Typed node-scoped Qwen-4 Director API client aligned with `cl-1846` (#6406)
 // HTTP routes (`GET/POST/DELETE /v1/projects/{id}/assets/{name}/director` and `POST .../director/stop`),
 // degrading gracefully on 404/405/501 when `cl-1846` routes are not yet active.
-import type { Agreed, Called, DirectorLoopView, JsonValue, On } from "../../api/calcifer"
+import type { Agreed, Asks, Called, DirectorLoopView, JsonValue, On } from "../../api/calcifer"
 import { ApiError, type Client } from "../../api/client"
 import { rateOf, shotById, shotDisplayLabel, type VideoPlanV2 } from "./videoPlan"
 
@@ -45,6 +45,8 @@ export interface DirectorThread {
   readonly sync_cursor?: TimelineSyncCursor | null
   readonly running: boolean
   readonly active_turn_id?: string | null
+  /** What the message under way waits for the person's word on; it goes on by itself once they agree. */
+  readonly asks?: Asks | null
   readonly timeline_etag: string
   readonly loop_enabled?: boolean
   readonly loop_state?: DirectorLoopView | null

@@ -447,7 +447,7 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
     if !scaled.is_finite() || scaled >= 18_446_744_073_709_551_616.0_f64 {
         return Err(format!("{text:?} overflows the maximum size"));
     }
-    Ok(scaled as u64)
+    Ok(scaled.round() as u64)
 }
 
 fn split(text: &str) -> Vec<String> {

@@ -213,6 +213,10 @@ impl Walk {
             })?;
         }
         let api = self.host.api();
+        // Another shot of this render was refused the same model: its person is being asked, once for both.
+        if !films.is_empty() && self.project.walker.lock().expect("walker lock").asked.contains_key(job) {
+            return Err(Error::new(Kind::Unavailable, UNMADE, "Its person is asked first."));
+        }
         for (film, whom) in films {
             let names = whom.iter().map(|one| one.name.as_str()).collect::<Vec<_>>().join(", ");
             let _row = self.films(name, &format!("looking for {names} in another shot"));

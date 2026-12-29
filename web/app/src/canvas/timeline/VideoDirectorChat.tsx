@@ -1,5 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import type { DirectorLoopView } from "../../api/calcifer"
+import type { Asks, DirectorLoopView } from "../../api/calcifer"
 import { useConnection } from "../../app/Connection"
 import { Icon } from "../../ui/Icon"
 import { Markdown } from "../../ui/Markdown"
@@ -7,6 +7,7 @@ import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { MentionText, type ExtraMentionOption } from "../MentionText"
+import { AsksNotice } from "../NoRoom"
 import { counted, type Pasted, pastedIn } from "../pasted"
 import { framePointToken } from "../ranges"
 import { valueIn } from "../shown"
@@ -49,6 +50,8 @@ interface InFlightDirectorSend {
   readonly startedAt: number
   readonly listeners: Set<() => void>
   done: boolean
+  /** What it waits for the person's word on. */
+  asks?: Asks
   stopRequested?: boolean
   reply?: DirectorSendReply | null
   recoveredThread?: DirectorThread | null
@@ -120,6 +123,8 @@ export function VideoDirectorChat({
 
   const [turns, setTurns] = useState<DisplayDirectorTurn[]>([])
   const [remoteRunning, setRemoteRunning] = useState(false)
+  /** What the message under way waits for the person's word on. */
+  const [asks, setAsks] = useState<Asks>()
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
   const [loopEnabled, setLoopEnabled] = useState(false)
   const [loopState, setLoopState] = useState<DirectorLoopView | null>(null)
@@ -163,10 +168,12 @@ export function VideoDirectorChat({
       readonly turns: readonly DirectorTurnView[]
       readonly running: boolean
       readonly active_turn_id?: string | null
+      readonly asks?: Asks | null
       readonly timeline_etag: string
       readonly loop_enabled?: boolean
       readonly loop_state?: DirectorLoopView | null
     }) => {
+      setAsks(thread.asks ?? undefined)
       setTurns(hydrateTurns(thread.turns))
       setRemoteRunning(Boolean(thread.running))
       setActiveTurnId(thread.active_turn_id ?? null)
@@ -183,7 +190,7 @@ export function VideoDirectorChat({
       const currentName = currentRec?.localName ?? name
       if (thread.running) {
         wasRunningRef.current = true
-        store.setTabBadge(currentName, { chat: "working" })
+        store.setTabBadge(currentName, { chat: thread.asks ? "asks" : "working" })
       } else {
         if (wasRunningRef.current) {
           wasRunningRef.current = false
@@ -229,6 +236,7 @@ export function VideoDirectorChat({
     const active = trackedFlight
     if (!active) return
     const onUpdate = () => {
+      setAsks(active.done ? undefined : active.asks)
       if (!active.done) return
       setTrackedFlight((cur) => (cur === active ? null : cur))
       setStopping(false)
@@ -260,6 +268,7 @@ export function VideoDirectorChat({
       onUpdate()
       return
     }
+    setAsks(active.asks)
     active.listeners.add(onUpdate)
     return () => {
       active.listeners.delete(onUpdate)
@@ -363,6 +372,21 @@ export function VideoDirectorChat({
     store.setTabBadge(currentName, { chat: "working" })
 
     const served = store.servedName(currentName)
+    // It's answered by its own request. Until then it looks whether the person is asked something, on whichever tab they are.
+    const looks = setInterval(() => {
+      const now = store.getById(nodeId)?.localName ?? currentName
+      void director
+        .readThread(projectId, store.servedName(now))
+        .then((thread) => {
+          if (flight.done || flight.stopRequested || !thread) return
+          if (Boolean(thread.asks) !== Boolean(flight.asks)) store.setTabBadge(now, { chat: thread.asks ? "asks" : "working" })
+          flight.asks = thread.asks ?? undefined
+          notify()
+        })
+        .catch(() => {
+          // The next look tries again
+        })
+    }, POLL_INTERVAL_MS)
     void director
       .sendMessage(projectId, served, {
         message: text,
@@ -470,6 +494,7 @@ export function VideoDirectorChat({
           notify()
         }
       })
+      .finally(() => clearInterval(looks))
   }
 
   const stopDirector = async () => {
@@ -713,9 +738,12 @@ export function VideoDirectorChat({
 
         {showPendingFlight && localInFlight && (
           <article key={localInFlight.id} className="director-turn" data-status="pending">
-            <div className="director-asked">
-              <p>{localInFlight.userText}</p>
-            </div>
+            {/* Read with the thread already, after another tab. */}
+            {!turns.some((t) => t.turn_id === activeTurnId) && (
+              <div className="director-asked">
+                <p>{localInFlight.userText}</p>
+              </div>
+            )}
             <div className="director-answer">
               <p className="director-note director-running-note" role="status">
                 <span className="tab-badge-dot working" aria-hidden />
@@ -735,6 +763,8 @@ export function VideoDirectorChat({
             </div>
           </article>
         )}
+
+        {asks && isBusy && !stopping && <AsksNotice name={name} asks={asks} chat />}
 
         {sendError && (
           <p className="director-error" role="alert">
