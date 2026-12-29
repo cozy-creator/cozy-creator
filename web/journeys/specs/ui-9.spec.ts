@@ -142,6 +142,26 @@ test("UI-9: in Focus a part of a clip is picked on the clip and made anew", asyn
   }
 })
 
+test("UI-9: the time beside Render names a length only where the prompt still chooses one", async ({ page }) => {
+  const scratch = createScratchProject("ui9_time")
+  try {
+    const box = (name: string, words: string) => `${name}:\n  kind: video\n  minimax-h3:\n    prompt: ${JSON.stringify(words)}\n`
+    runCozy(["apply", "-f", "-"], scratch.projectDir, filed(scratch, "harbour", "video", "testsrc2=size=640x360:rate=24") + box("quay", "A quay at noon.") + box("rain", "<Edit:harbour> in the rain"))
+    // Nothing is timed on a runner: the time is given, the words beside it are the page's.
+    await page.route("**/fit", async (route) => {
+      const { names } = route.request().postDataJSON() as { names: string[] }
+      await route.fulfill({ json: { tools: [], estimates: names.map((name) => ({ name, machine: "local", card: "", run_ms: 120_000, basis: "measured" })) } })
+    })
+    for (const [name, says] of [["quay", /^about 2 min for \d+ s$/], ["rain", /^about 2 min$/]] as const) {
+      await page.goto(`${scratch.url}/nodes/${name}`)
+      await expect(page.locator(".focus-viewport .render-time")).toHaveText(says)
+    }
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("UI-9: a finger gets the same menu by selecting the box", async ({ browser, baseURL }: { browser: Browser; baseURL?: string }, info) => {
   const context = await browser.newContext({ baseURL, hasTouch: true, viewport: { width: 1024, height: 768 } })
   const page = await context.newPage()
