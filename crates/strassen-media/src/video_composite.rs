@@ -47,8 +47,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::edit_preserve::{
-    OWN_COLOUR_DELTA_E, SAME_DELTA_E, apart, edge_map, euclidean_distance_transform_sq, fades,
-    gaussian_blur_chw, linear_to_srgb, match_edges, mean_rgb_gray, srgb_to_linear,
+    OWN_COLOUR_DELTA_E, Rim, SAME_DELTA_E, SAME_STRUCTURE, apart, edge_map, euclidean_distance_transform_sq,
+    fades, gaussian_blur_chw, goes_on, goes_over, in_gaps, linear_to_srgb, match_edges, mean_rgb_gray, srgb_to_linear,
+    structures,
 };
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{
@@ -723,61 +724,39 @@ struct PerFrameRaw {
     raw_soft: Vec<f32>,
     cleaned_core: Vec<bool>,
     de_corr: Vec<f32>,
-    /// What the step to the right and the one down cost on a way over the ground ([`steps_over_ground`]).
-    steps: Vec<[f32; 2]>,
+    /// `[3, h, w]` each (Lab): the source, and the generated picture without the grade's part of its drift.
+    labs: [Vec<f32>; 2],
+    /// Where light and dark lie as in the source.
+    same_structure: Vec<bool>,
     dit_active: Option<Vec<bool>>,
     safe_roi: MeasurementDecodedRoi,
     stats: FrameStats,
 }
 
-/// How far the colour steps from each place of the generated picture (`lab`) to the one at its right and to the one below, in ΔE
-/// above the ground's own grain.
-fn steps_over_ground(lab: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
-    const GRAIN: f32 = 1.0;
-    let hw = w * h;
-    let at = |i: usize| [lab[i], lab[hw + i], lab[2 * hw + i]];
-    let step = |i: usize, there: bool, k: usize| if there { (apart(at(i), at(k)) - GRAIN).max(0.0) } else { f32::INFINITY };
-    (0..hw).map(|i| [step(i, i % w + 1 < w, i + 1), step(i, i + w < hw, i + w)]).collect()
+/// What a frame needs to take the drift out of its generated picture, for each place: how much of it goes into the source's light, whatever its pixels are; how
+/// much if the pixel says so; and the generated picture's colour around it (Lab, by [`packed`]), of what goes there.
+type DriftMap = Vec<[u8; 5]>;
+
+fn packed(lab: [f32; 3]) -> [u8; 3] {
+    [lab[0] * 2.55, lab[1] + 128.0, lab[2] + 128.0].map(|v| (v + 0.5) as u8)
 }
 
-/// How far a frame takes the drift out of the generated picture at each place, from 0 to 255: around the edit, in the `rim` of so many
-/// places that the edit was grown by, and as far as the ground goes on from beside the edit without an edge, such as the wall behind a
-/// thing that was taken away. The rest was painted anew and keeps the colour that was asked for.
-fn drift_map(frame: &PerFrameRaw, alpha: &[u8], rim: f32, w: usize, h: usize) -> Vec<u8> {
-    let reach = VIDEO_COMPOSITE_CHANGED_DELTA_E - SAME_DELTA_E;
-    let same = |i: usize| fades(frame.de_corr[i], SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
+/// As for pictures ([`Rim`]): the drift goes out beside the edit, of the ground that goes on from there, and of gaps in a new thing. What was painted anew keeps
+/// the colour that was asked for.
+fn drift_map(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize) -> Result<DriftMap> {
+    let [source, moved] = &frame.labs;
+    let colour = |of: &[f32], i: usize| [0, 1, 2].map(|c| of[c * h * w + i]);
+    let off = &frame.de_corr;
     // Beyond what was decoded there's nothing of the model's to go on from.
-    let beside = |i: usize| alpha[i] < 255 && same(i) > 0.0 && frame.safe_roi.contains(i % w, i / w);
-    // A way over the ground costs each step in colour on it, so a little noise changes it a little.
-    let over_ground = spread(|i| if beside(i) { (1.0 - same(i)) * reach } else { f32::INFINITY }, |i, k| frame.steps[i][usize::from(k > i + 1)], w, h);
-    // In the rim what's still the source's counts too, however much detail it has. Deeper in, a new thing may only look like it.
-    let through_rim = spread(|i| if beside(i) { 0.0 } else { f32::INFINITY }, |i, k| if same(i).min(same(k)) > 0.0 { 1.0 } else { f32::INFINITY }, w, h);
-    let part = |i: usize| fades(over_ground[i], 0.0, reach).max(fades(through_rim[i], rim, 2.0 * rim) * same(i));
-    (0..w * h).map(|i| if beside(i) { 255 } else { (part(i) * 255.0 + 0.5) as u8 }).collect()
-}
-
-/// The cheapest way to each place from where `from` starts, by `step` from a place to the one at its right or below it, and back.
-fn spread(from: impl Fn(usize) -> f32, step: impl Fn(usize, usize) -> f32, w: usize, h: usize) -> Vec<f32> {
-    let mut far: Vec<f32> = (0..w * h).map(from).collect();
-    for _ in 0..2 {
-        for i in 0..w * h {
-            if i % w > 0 { far[i] = far[i].min(far[i - 1] + step(i - 1, i)); }
-            if i >= w { far[i] = far[i].min(far[i - w] + step(i - w, i)); }
-        }
-        for i in (0..w * h).rev() {
-            if i % w + 1 < w { far[i] = far[i].min(far[i + 1] + step(i, i + 1)); }
-            if i + w < w * h { far[i] = far[i].min(far[i + w] + step(i, i + w)); }
-        }
-    }
-    far
-}
-
-/// The most of `map` within two places of each. An outline is softer in `map` than in the full picture, so that near ground each pixel
-/// is asked by itself. Farther off none is: the source's own picture would show in what was painted over it.
-fn most_nearby(map: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let most = |of: &[u8], at: usize, n: usize, first: usize, by: usize| (at.saturating_sub(2)..(at + 3).min(n)).map(|k| of[first + k * by]).max().unwrap_or(0);
-    let across: Vec<u8> = (0..w * h).map(|i| most(map, i % w, w, i / w * w, 1)).collect();
-    (0..w * h).map(|i| most(&across, i / w, h, i % w, w)).collect()
+    let within = |i: usize| frame.safe_roi.contains(i % w, i / w);
+    let still = |i: usize| alpha[i] < 255 && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E && within(i);
+    let painted = |i: usize| alpha[i] == 255 && within(i);
+    let gaps = in_gaps(source, moved, |i| painted(i) && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E, |i| frame.same_structure[i], painted, h, w);
+    let ground = goes_on(|i| colour(moved, i), |i| colour(source, i), still, within, h, w);
+    let over = goes_over(|i| colour(moved, i), |i| off[i] <= VIDEO_COMPOSITE_CHANGED_DELTA_E, |i| if still(i) { 1.0 } else { gaps[i] }, within, [0.25 * reach, 3.0 * reach], h, w);
+    let part: Vec<f32> = ground.iter().zip(&over).map(|(ground, over)| ground.0.max(*over)).collect();
+    let rim = Rim::of(&part, moved, h, w)?;
+    Ok((0..w * h).map(|i| { let [l, a, b] = packed(colour(&rim.beside, i)); [(rim.whole[i] * 255.0 + 0.5) as u8, (rim.asked[i] * 255.0 + 0.5) as u8, l, a, b] }).collect())
 }
 
 #[inline]
@@ -1120,7 +1099,8 @@ fn analyze_measurement_frame(
             raw_soft: vec![0.0_f32; hw],
             cleaned_core: vec![false; hw],
             de_corr: vec![0.0_f32; hw],
-            steps: vec![[0.0; 2]; hw],
+            labs: [Vec::new(), Vec::new()],
+            same_structure: Vec::new(),
             dit_active,
             safe_roi,
             stats: FrameStats {
@@ -1419,7 +1399,7 @@ fn analyze_measurement_frame(
         raw_core
     };
 
-    let steps = steps_over_ground(&gen_lab, mw, mh);
+    let same_structure = structures(&orig_chw, &gen_chw, mh, mw).into_iter().map(|alike| alike.is_some_and(|alike| alike > SAME_STRUCTURE)).collect();
     Ok(PerFrameRaw {
         orig_rgb,
         gen_rgb,
@@ -1427,7 +1407,8 @@ fn analyze_measurement_frame(
         raw_soft,
         cleaned_core,
         de_corr,
-        steps,
+        labs: [orig_lab, corr_lab],
+        same_structure,
         dit_active,
         safe_roi,
         stats: FrameStats {
@@ -1495,7 +1476,7 @@ fn finalize_window_frame(
     mw: usize,
     mh: usize,
     cfg: &VideoCompositeConfig,
-) -> (Vec<u8>, Vec<u8>, FrameGrade, Option<[f32; 3]>, f64) {
+) -> Result<(Vec<u8>, DriftMap, FrameGrade, Option<[f32; 3]>, f64)> {
     let hw = mw * mh;
     let n = window.len();
     let r_mask = cfg.temporal_mask_radius;
@@ -1517,7 +1498,7 @@ fn finalize_window_frame(
     let cur = &window[center];
     let smoothed_grade = smooth_grade_window(window, center, cfg.color_ema_radius);
     if cur.stats.skipped_by_dit {
-        return (vec![0u8; hw], vec![0u8; hw], smoothed_grade, None, 0.0);
+        return Ok((vec![0u8; hw], vec![[0; 5]; hw], smoothed_grade, None, 0.0));
     }
 
     let mut core = vec![false; hw];
@@ -1567,7 +1548,7 @@ fn finalize_window_frame(
     }
 
     if core_count == 0 {
-        return (vec![0u8; hw], vec![0u8; hw], smoothed_grade, None, 0.0);
+        return Ok((vec![0u8; hw], vec![[0; 5]; hw], smoothed_grade, None, 0.0));
     }
 
     // 2. Gentle isotropic L2 morphological closing (fills interior holes inside edited subjects
@@ -1740,8 +1721,8 @@ fn finalize_window_frame(
         }
     };
 
-    let drift = drift_map(cur, &alpha_u8, core_pad.max(1.0), mw, mh);
-    (alpha_u8, drift, smoothed_grade, raw_ring, edited_frac)
+    let drift = drift_map(cur, &alpha_u8, total_reach.max(1.0), mw, mh)?;
+    Ok((alpha_u8, drift, smoothed_grade, raw_ring, edited_frac))
 }
 
 /// Compute frame `t`'s exact bidirectional `±radius` EMA-smoothed annular Lab boundary-ring
@@ -1795,7 +1776,7 @@ fn smooth_ring_lab_sequence(raw: &[Option<[f32; 3]>], radius: usize) -> Vec<Opti
 
 struct Pass1Result {
     alpha_maps: Vec<Vec<u8>>,
-    drift_maps: Vec<Vec<u8>>,
+    drift_maps: Vec<DriftMap>,
     grades: Vec<FrameGrade>,
     ring_labs: Vec<Option<[f32; 3]>>,
     stats: Vec<FrameStats>,
@@ -1814,7 +1795,7 @@ struct Pass1Runner<'a> {
     /// Index inside `window` of the next frame waiting to be finalized.
     next_to_finalize: usize,
     alpha_maps: Vec<Vec<u8>>,
-    drift_maps: Vec<Vec<u8>>,
+    drift_maps: Vec<DriftMap>,
     grades: Vec<FrameGrade>,
     raw_rings: Vec<Option<[f32; 3]>>,
     stats: Vec<FrameStats>,
@@ -1893,29 +1874,28 @@ impl<'a> Pass1Runner<'a> {
             self.stats.push(item.stats);
             self.window.push_back(item);
         }
-        self.drain_ready(false);
-        Ok(())
+        self.drain_ready(false)
     }
 
-    fn drain_ready(&mut self, flush_all: bool) {
+    fn drain_ready(&mut self, flush_all: bool) -> Result<()> {
         let ready_end = if flush_all {
             self.window.len()
         } else {
             self.window.len().saturating_sub(self.win_radius)
         };
         if ready_end <= self.next_to_finalize {
-            return;
+            return Ok(());
         }
         let slice = self.window.make_contiguous();
         let mw = self.mw;
         let mh = self.mh;
         let cfg = self.cfg;
-        let results: Vec<(Vec<u8>, Vec<u8>, FrameGrade, Option<[f32; 3]>, f64)> = (self.next_to_finalize
+        let results: Result<Vec<_>> = (self.next_to_finalize
             ..ready_end)
             .into_par_iter()
             .map(|center| finalize_window_frame(slice, center, mw, mh, &cfg))
             .collect();
-        for (alpha, drift, grade, ring, efrac) in results {
+        for (alpha, drift, grade, ring, efrac) in results? {
             self.alpha_maps.push(alpha);
             self.drift_maps.push(drift);
             self.grades.push(grade);
@@ -1929,10 +1909,11 @@ impl<'a> Pass1Runner<'a> {
             self.window.drain(..keep_from);
             self.next_to_finalize -= keep_from;
         }
+        Ok(())
     }
 
-    fn finish(mut self) -> Pass1Result {
-        self.drain_ready(true);
+    fn finish(mut self) -> Result<Pass1Result> {
+        self.drain_ready(true)?;
         self.window.clear();
         let n = self.alpha_maps.len();
         let ring_labs = smooth_ring_lab_sequence(&self.raw_rings, self.cfg.color_ema_radius);
@@ -1941,14 +1922,14 @@ impl<'a> Pass1Runner<'a> {
         } else {
             0.0
         };
-        Pass1Result {
+        Ok(Pass1Result {
             alpha_maps: self.alpha_maps,
             drift_maps: self.drift_maps,
             grades: self.grades,
             ring_labs,
             stats: self.stats,
             mean_edited_fraction,
-        }
+        })
     }
 }
 
@@ -2148,7 +2129,7 @@ fn composite_single_frame_native_roi(
     orig_rgb: &[u8],
     gen_rgb: &[u8],
     alpha_small: &[u8],
-    drift_small: &[u8],
+    drift_small: &[[u8; 5]],
     grade: FrameGrade,
     lab_shift: Option<[f32; 3]>,
     geom: &CompositeGeometry,
@@ -2256,7 +2237,6 @@ fn composite_single_frame_native_roi(
     let identity_color = grade.is_near_identity() && lab_shift.is_none();
     let inv_255 = 1.0_f32 / 255.0_f32;
 
-    let near_small = if identity_color { Vec::new() } else { most_nearby(drift_small, mw, geom.mh) };
 
     let max_rx = r.width - 1;
     let max_ry = r.height - 1;
@@ -2314,7 +2294,7 @@ fn composite_single_frame_native_roi(
             let op = x * 3;
             let in_x = x >= r.x && x < rx_end;
             let corners = [my0 * mw + mx0, my0 * mw + mx1, my1 * mw + mx0, my1 * mw + mx1];
-            let has_drift = !identity_color && corners.iter().any(|&i| near_small[i] > 0);
+            let has_drift = !identity_color && corners.iter().any(|&i| drift_small[i][1] > 0);
             // The model's own colour in linear light, and the same without the grade's part of the drift.
             let (mut gen_lin, graded) = if in_x && in_y {
                 let gp = (rx - gen_x_off) * 3;
@@ -2355,17 +2335,23 @@ fn composite_single_frame_native_roi(
             // The drift goes out of what is still the source's and of the ground that goes on from it. What was painted anew keeps
             // the model's colour: it's the one that was asked for.
             if has_drift {
-                let here = |of: &[u8]| {
-                    let [v00, v01, v10, v11] = corners.map(|i| f32::from(of[i]) * inv_255);
+                let here = |k: usize| {
+                    let [v00, v01, v10, v11] = corners.map(|i| f32::from(drift_small[i][k]));
                     let (top, bot) = (v00 + (v01 - v00) * wx, v10 + (v11 - v10) * wx);
                     top + (bot - top) * wy
                 };
                 let mut without = linear_rgb_to_lab(graded);
+                let (mut part, asked) = (here(0) * inv_255, here(1) * inv_255);
+                let beside = [here(2) / 2.55, here(3) - 128.0, here(4) - 128.0];
+                let like_beside = if asked > part { fades(apart(without, beside), SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E) } else { 0.0 };
                 if let Some(shift) = lab_shift {
                     for c in 0..3 { without[c] += shift[c]; }
                 }
-                let source = linear_rgb_to_lab(std::array::from_fn(|c| srgb_lin[usize::from(orig_row[op + c])]));
-                let part = here(drift_small).max(here(&near_small) * fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, OWN_COLOUR_DELTA_E));
+                if asked > part {
+                    let source = linear_rgb_to_lab(std::array::from_fn(|c| srgb_lin[usize::from(orig_row[op + c])]));
+                    let still_its = fades(apart(without, source), VIDEO_COMPOSITE_CHANGED_DELTA_E, OWN_COLOUR_DELTA_E);
+                    part = part.max(asked * still_its.max(like_beside));
+                }
                 if part >= 1.0 {
                     gen_lin = lab_to_linear_rgb(without);
                 } else if part > 0.0 {
@@ -2561,7 +2547,7 @@ pub fn composite_video_rgb8_frames_with_dit_mask(
             .collect();
         pass1.push_measurement_batch(batch?)?;
     }
-    let p1 = pass1.finish();
+    let p1 = pass1.finish()?;
     let bypass = evaluate_clip_bypass(&p1.stats, p1.mean_edited_fraction, cfg);
     if let Some(reason) = bypass.bypass_reason {
         return Ok((
@@ -3622,7 +3608,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
         orig: Arc<Vec<u8>>,
         gen_rgb: Vec<u8>,
         alpha: Vec<u8>,
-        drift: Vec<u8>,
+        drift: DriftMap,
         grade: FrameGrade,
         ring_lab: Option<[f32; 3]>,
     }
@@ -3823,7 +3809,7 @@ fn run_streaming_composite_worker<S: CompositedChunkSink>(
 
     // Flush the remaining Pass 1 tail (`<= win_radius = 4` frames) and evaluate the clip-wide
     // bypass gate BEFORE emitting the final frames so Auto-bypassed clips skip tail compositing.
-    pass1.drain_ready(true);
+    pass1.drain_ready(true)?;
     let mean_edited_fraction = pass1.edited_frac_sum / total_frames as f64;
     let bypass = evaluate_clip_bypass(&pass1.stats, mean_edited_fraction, &cfg);
 
@@ -5090,7 +5076,7 @@ mod tests {
             orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
         )
         .unwrap();
-        let p1_res = p1.finish();
+        let p1_res = p1.finish().unwrap();
         assert_eq!(
             p1_res.alpha_maps[3][22 * w + 160],
             255,
@@ -5133,7 +5119,7 @@ mod tests {
         let cfg = VideoCompositeConfig::forced();
         let mut p1 = Pass1Runner::new(w, h, cfg, None);
         p1.push_measurement_batch(vec![(orig.clone(), gen_halo)]).unwrap();
-        let res = p1.finish();
+        let res = p1.finish().unwrap();
         if let Some([dl, da, db]) = res.ring_labs[0] {
             assert!(
                 dl.abs() <= MAX_RING_LAB_CHANNEL_SHIFT + 1e-4
@@ -5319,7 +5305,7 @@ mod tests {
                     alpha[my * geom.mw + mx] = if edge { 112 } else { 255 };
                 }
             }
-            let drift: Vec<u8> = (0..geom.mw * geom.mh).map(|i| [0, 1, 128, 255][(i / 7 + i / geom.mw / 5) % 4]).collect();
+            let drift: DriftMap = (0..geom.mw * geom.mh).map(|i| [[0; 5], [0, 90, 120, 128, 128], [128, 200, 150, 140, 120], [255; 5]][(i / 7 + i / geom.mw / 5) % 4]).collect();
             let grade = FrameGrade {
                 gain: [0.91, 0.94, 0.96],
                 bias: [0.05, 0.03, 0.02],
@@ -6501,7 +6487,7 @@ mod tests {
             orig_owned.iter().cloned().zip(gen_owned.iter().cloned()).collect(),
         )
         .unwrap();
-        let p1_res = p1.finish();
+        let p1_res = p1.finish().unwrap();
         for c in 0..3 {
             let g = p1_res.grades[1].gain[c];
             assert!(
