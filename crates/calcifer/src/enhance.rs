@@ -186,9 +186,10 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
+    /// `unagreed`: it would download more to a person's own computer than they agreed to, as its machine says (`vlm::unagreed`).
     /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended. `refused`:
     /// its rewriter gave no usable answer, and why.
-    Skipped { note: String, no_room: bool, unsent: Option<Error>, refused: Option<String> },
+    Skipped { note: String, no_room: bool, unagreed: Option<Error>, unsent: Option<Error>, refused: Option<String> },
     /// The same, for a model that reads its prompt in a form of its own: nothing is sent to it until a person says so (cl-1819).
     Unwritten(Error),
     Off,
@@ -246,6 +247,11 @@ pub(crate) struct Rewriting {
 pub(crate) const UNWRITTEN: &str = "prompt_unwritten";
 
 impl Rewriting {
+    /// What its model is called.
+    pub(crate) fn reads(&self) -> String {
+        if self.mode == EnhancerMode::Qwen4 { "Qwen4".into() } else { self.label.clone() }
+    }
+
     /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
     pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
 
@@ -264,6 +270,8 @@ pub(crate) struct Place {
     /// Nobody named the machine in `on` for it: were that one lost, the rewrite is placed again.
     pub placed: bool,
     pub hub: String,
+    /// `RunRequest::downloads`.
+    pub downloads: ::api::machine::Allowed,
     /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
     pub priority: Priority,
     pub cancel: Option<watch::Receiver<bool>>,
@@ -344,6 +352,21 @@ pub(crate) fn rewriters(mode: &EnhancerMode, target: &str) -> Vec<String> {
     let slots = [config.slots_for(false), config.slots_for(true)].concat();
     let own = callable.models.iter().filter(|slot| slots.iter().any(|name| slot.param.eq_ignore_ascii_case(name)));
     own.filter_map(|slot| slot.default.as_deref().map(named)).collect()
+}
+
+/// What rewrites a prompt for `entrypoint` of `package` in `mode`, asked before there is one: its models are the same for every prompt,
+/// but for whether it has `pictures`.
+pub(crate) fn rewriting_ahead(package: &str, entrypoint: &str, interface: &Interface, made: &Map<String, Value>, pictures: bool, mode: EnhancerMode) -> Option<Rewriting> {
+    let callable = interface.callables.iter().find(|callable| callable.name == entrypoint)?;
+    let picture = json!({"slot": 1, "role": "edit", "kind": "image", "label": "<image1>", "asset": "sha256:0"});
+    let media = if pictures { vec![picture] } else { vec![] };
+    let canonical = serde_json::from_value(json!({"prompt": "-", "media": media})).ok()?;
+    let target = format!("{package}/{entrypoint}");
+    let prompt = PromptFor {
+        package, entrypoint, model_target: &target, callable, interface: Some(interface), made, canonical: &canonical,
+        bundle: None, pinned_references: &[], explicit_inputs: &Map::new(), explicit_fields: None, mode,
+    };
+    prompt.rewriting()
 }
 
 /// Built-in LLM and enhancer packages that must never recursively enhance their own prompts.
@@ -561,6 +584,7 @@ impl EnhancerService {
                     note: fail.note,
                     no_room: ["machine_disk_full", crate::project::UNSENT].contains(&fail.error.code.as_str()),
                     refused: (fail.error.code == vlm::REFUSED).then(|| fail.error.message.clone()),
+                    unagreed: Some(&fail.error).filter(|error| error.code == vlm::UNAGREED).cloned(),
                     unsent: Some(fail.error).filter(|error| error.code == crate::project::UNSENT),
                 }),
             };
@@ -680,9 +704,8 @@ impl EnhancerService {
 
     /// What `rewriting` comes to ([`Self::enhance`]).
     ///
-    /// Returns a type-erased [`BoxFuture`] to break the async `Send` auto-trait cycle between
-    /// `runs::prepare_scoped` (pre-placement synchronous rewrite for `needs`-referenced inferable
-    /// fields) and `vlm::submit_internal_run` -> `runs::request_vlm`.
+    /// Returns a type-erased [`BoxFuture`] to break the async `Send` auto-trait cycle with
+    /// `vlm::submit_internal_run` -> `runs::request_vlm`.
     pub(crate) fn rewritten<'a>(
         &'a self,
         api: &Arc<Api>,
@@ -716,7 +739,7 @@ impl EnhancerService {
                 EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, began, ..place }, &target, input).await?)
             })
             .await?;
-            let EnhanceOutcome::Skipped { refused: Some(why), no_room, unsent, .. } = outcome else {
+            let EnhanceOutcome::Skipped { refused: Some(why), no_room, unagreed, unsent, .. } = outcome else {
                 if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
                     self.refused.lock().expect("refused lock").remove(&key);
                 }
@@ -726,7 +749,7 @@ impl EnhancerService {
             let headline = format!("The prompt couldn't be rewritten for {}", if model.is_empty() { "its model" } else { &model });
             Ok(match in_form {
                 true => EnhanceOutcome::Unwritten(Error::new(Kind::Validation, UNWRITTEN, format!("{headline}.")).remedy(why)),
-                false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unsent, refused: Some(why) },
+                false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unagreed, unsent, refused: Some(why) },
             })
         }
         .boxed()

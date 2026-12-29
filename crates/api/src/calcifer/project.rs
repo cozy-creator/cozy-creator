@@ -222,6 +222,9 @@ pub struct Queued {
     /// None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_machine: Option<NoMachine>,
+    /// It waits for a person's word before it downloads anything to their computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Asks>,
     /// It waits for rewrites: its own prompt's, or those of others it goes with.
     #[serde(default)]
     pub rewriting: bool,
@@ -268,9 +271,57 @@ pub struct NoRoom {
     /// (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
+    /// It's what the models may take that has no room for it, not the disk: the budget that would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
     /// The machine that was rented for it and never came up, until it's sent again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed: Option<MissedRental>,
+}
+
+/// A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
+/// may take of it; after that only where they allowed less than Cozy needs to run well. A rental never waits for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Asks {
+    /// `Cozy keeps its models on this computer, up to 100 GB.` Or `This downloads 19 GB first (FLUX.3 Klein).`
+    pub line: String,
+    /// What is free, what the models take, and what this render downloads.
+    pub detail: String,
+    /// What it downloads: `19 GB`.
+    pub size: String,
+    #[serde(skip)]
+    pub bytes: u64,
+    /// The budget to agree to, or to change. None: there's one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
+    /// `NoRoom::missed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<MissedRental>,
+}
+
+/// What Cozy's models may take in all on a person's own computer (`machine.models_budget`), as it's offered to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Budget {
+    pub offered_bytes: u64,
+    /// The disk allows no more.
+    pub most_bytes: u64,
+    /// With less than this Cozy asks before each download.
+    pub enough_bytes: u64,
+}
+
+/// What a run or render that nobody can be asked about ends with, where it would download something large before there's a budget.
+pub const NO_BUDGET: &str = "models_budget_unset";
+
+/// `POST /v1/projects/{id}/assets/{name}/downloads`: its renders that wait (`Asks`, `NoRoom::budget`) may download what they need.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct Downloads {
+    /// Cozy's models may take this much of the computer from now on. None: as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
 }
 
 /// A rental that ended before it ever came up, though nobody ended it (cl-1799).
@@ -1747,6 +1798,9 @@ pub struct Runs {
     /// This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
+    /// Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downloads: bool,
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,

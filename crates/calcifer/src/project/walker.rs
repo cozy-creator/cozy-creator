@@ -138,6 +138,11 @@ impl Graph {
         self.by_key.get(key).copied()
     }
 
+    /// The render that job `key` is of.
+    pub(crate) fn id_ask(&self, key: &str) -> Option<String> {
+        self.id(key).map(|id| self.jobs[id].ask.clone())
+    }
+
     /// Whether render `ask` has anything left.
     pub(crate) fn owes(&self, ask: &str) -> bool {
         self.left.get(ask).is_some_and(|left| *left > 0)

@@ -1,12 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import type { Appearance } from "../api/calcifer"
-import { appearanceQuery } from "../api/queries"
+import { useState } from "react"
+import type { Appearance, Settings as SettingsDocument } from "../api/calcifer"
+import { appearanceQuery, machinesQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { say } from "../ui/notes"
 import { ShowNsfw, useShowNsfw } from "../ui/Tags"
 import { THEMES, type Theme, optionOf, themeOf } from "../ui/theme"
+import { BudgetField } from "../canvas/NoRoom"
 import { DrawerFrame } from "./Drawer"
 import { Failure, Section, useAsk } from "./common"
+import { diskBytes } from "./format"
 import "./Settings.css"
 
 /** A theme and its own options, each a row of choices (cl-1097). */
@@ -37,6 +40,52 @@ export function AppearanceChoice({ value, onChange, label }: { value: Appearance
         </div>
       ))}
     </div>
+  )
+}
+
+const GB = 1e9
+
+/** How much of this computer Cozy's models may take (cl-1762), with what they take now. */
+function ModelsBudget({ settings }: { settings?: SettingsDocument }) {
+  const { client } = useConnection()
+  const queries = useQueryClient()
+  const { data } = useQuery(machinesQuery(client))
+  const ask = useAsk()
+  const [written, setWritten] = useState<string>()
+  const status = data?.machines.find((machine) => machine.kind === "local")?.status
+  const set = Number(settings?.entries?.find((entry) => entry.key === "machine.models_budget")?.value ?? 0)
+  const now = set ? String(Math.floor(set / GB)) : ""
+  const value = written ?? now
+  const gb = Number(value)
+  const save = () => {
+    void ask.run(async () => {
+      queries.setQueryData(["settings"], await client.changeSetting("machine.models_budget", `${gb}GB`))
+      setWritten(undefined)
+    })
+  }
+  return (
+    <>
+      <form
+        className="row center"
+        onSubmit={(event) => {
+          event.preventDefault()
+          save()
+        }}
+      >
+        <span>
+          Cozy keeps its models on this computer, up to <BudgetField value={value} onChange={setWritten} />
+        </span>
+        <button type="submit" className="tb" disabled={!settings || !gb || value === now}>
+          Save
+        </button>
+      </form>
+      <p className="muted">
+        {status?.disk_total_bytes ? `They take ${diskBytes(status.disk_models_bytes ?? 0)} now, and ${diskBytes(status.disk_free_bytes ?? 0)} is free. ` : ""}
+        {!set && "Not set yet: Cozy tells you before the first large download. "}
+        {gb > 0 && gb < 100 ? "Running well on your own computer takes about 100 GB. With less, Cozy asks before each download." : "50 GB always stay free. When a new model needs room, the one unused longest goes, but never Qwen4 or MiniMax H3."}
+      </p>
+      <Failure error={ask.error} lead="Couldn't save the setting" />
+    </>
   )
 }
 
@@ -114,6 +163,11 @@ export function Settings() {
           </>
         )}
       </Section>
+      {!client.transport.channel && (
+        <Section title="Models on this computer">
+          <ModelsBudget settings={settings} />
+        </Section>
+      )}
     </DrawerFrame>
   )
 }

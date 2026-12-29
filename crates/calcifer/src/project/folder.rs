@@ -1113,6 +1113,13 @@ pub(crate) struct Ask {
     /// On `new:<sku>`, the one rental it agreed to (cl-1066): its walk orders it as it sends, and its work goes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<crate::rentals::RenderOrder>,
+    /// `Runs::downloads`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub downloads: bool,
+    /// How much a person let each of its jobs download to their own computer (`downloads`), by key; what they let a job only ask for on its
+    /// way, by `beside` it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agreed: BTreeMap<String, api::machine::Allowed>,
 }
 
 impl Ask {

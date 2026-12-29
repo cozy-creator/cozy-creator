@@ -26,6 +26,7 @@ import type {
   MainFile,
   ModelDetail,
   NoMachine,
+  Asks,
   NoRoom,
   Returned,
   Run,
@@ -2273,6 +2274,7 @@ export class CanvasStore {
     const rewriting = new Set((state.queue ?? []).filter((item) => item.rewriting).map((item) => item.name))
     const fetching = new Map((state.queue ?? []).flatMap((item) => (item.fetching ? [[item.name, item.fetching] as const] : [])))
     const noMachine = new Map((state.queue ?? []).flatMap((item) => (item.no_machine ? [[item.name, item.no_machine] as const] : [])))
+    const asks = new Map((state.queue ?? []).flatMap((item) => (item.asks ? [[item.name, item.asks] as const] : [])))
     const warnings = warningsOf(state).byElement
     const standing = new Map(state.assets.map((asset) => [asset.name, asset.failure ? ("failed" as const) : asset.standing]))
     const entityLinked = new Map(entities.map((entity) => [entity.name, worst(linksOf(entity).map((n) => standing.get(n)))]))
@@ -2285,6 +2287,7 @@ export class CanvasStore {
       queued,
       noRoom,
       noMachine,
+      asks,
       rewriting,
       fetching,
       warnings,
@@ -2373,7 +2376,7 @@ export class CanvasStore {
     }
 
     // Spawn genuinely fresh server assets & entities.
-    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noMachine?: NoMachine; rewriting?: boolean; fetching?: string; warnings?: string[] }> = [
+    const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noMachine?: NoMachine; asks?: Asks; rewriting?: boolean; fetching?: string; warnings?: string[] }> = [
       // One whose file has just come from here is a box of this page's, whatever Calcifer called it: the answer says which.
       ...result.freshAssets.filter((asset) => !this.arriving.has(hexOf(asset.sha256 ?? ""))).map((asset) => ({
         name: asset.name,
@@ -2381,6 +2384,7 @@ export class CanvasStore {
         queued: snapshot.queued.has(asset.name),
         noRoom: snapshot.noRoom.get(asset.name),
         noMachine: snapshot.noMachine.get(asset.name),
+        asks: snapshot.asks.get(asset.name),
         rewriting: snapshot.rewriting.has(asset.name),
         fetching: snapshot.fetching.get(asset.name),
         warnings: snapshot.warnings.get(asset.name),
@@ -2570,6 +2574,7 @@ export class CanvasStore {
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoMachine = snapshot.noMachine.get(asset.name)
+    const nextAsks = snapshot.asks.get(asset.name)
     const nextRewriting = snapshot.rewriting.has(asset.name)
     const nextFetching = snapshot.fetching.get(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
@@ -2608,6 +2613,7 @@ export class CanvasStore {
       Boolean(cur.ui.queued) !== nextQueued ||
       cur.ui.noRoom !== nextNoRoom ||
       cur.ui.noMachine !== nextNoMachine ||
+      cur.ui.asks !== nextAsks ||
       Boolean(cur.ui.rewriting) !== nextRewriting ||
       cur.ui.fetching !== nextFetching ||
       warningsChanged ||
@@ -2630,6 +2636,7 @@ export class CanvasStore {
             queued: nextQueued,
             noRoom: nextNoRoom,
             noMachine: nextNoMachine,
+            asks: nextAsks,
             rewriting: nextRewriting,
             fetching: nextFetching,
             ...(warningsChanged ? { warnings: nextWarnings } : {}),
@@ -2712,6 +2719,7 @@ export class CanvasStore {
       queued?: boolean
       noRoom?: NoRoom
       noMachine?: NoMachine
+      asks?: Asks
       rewriting?: boolean
       fetching?: string
       warnings?: string[]
@@ -2819,6 +2827,7 @@ export class CanvasStore {
         queued?: boolean
         noRoom?: NoRoom
         noMachine?: NoMachine
+        asks?: Asks
         rewriting?: boolean
         fetching?: string
         warnings?: string[]
@@ -2870,6 +2879,7 @@ export class CanvasStore {
           queued: item.queued,
           noRoom: item.noRoom,
           noMachine: item.noMachine,
+          asks: item.asks,
           rewriting: item.rewriting,
           fetching: item.fetching,
           warnings: item.warnings,
@@ -4667,6 +4677,18 @@ export class CanvasStore {
       changes: [],
       atOnce: true,
       send: (served, write) => this.client.asWritten(this.projectId!, served, write.once),
+      refused: (error) => this.note(`Couldn't render ${name}`, error),
+    })
+  }
+
+  /** Box `name`'s waiting render may download to this computer; with `budget`, Cozy's models may take that many bytes of it from now on. */
+  agreeToDownloads(name: string, budget?: number) {
+    const rec = this.get(name)
+    if (!rec) return
+    this.act(rec.id, {
+      changes: [],
+      atOnce: true,
+      send: (served, write) => this.client.agreeToDownloads(this.projectId!, served, budget, write.once),
       refused: (error) => this.note(`Couldn't render ${name}`, error),
     })
   }

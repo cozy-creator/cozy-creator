@@ -44,6 +44,8 @@ crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | w
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
 crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
 crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
+crates/calcifer/src/project/fit.rs | given | elapsed_cmp | KEPT | n | cache freshness window for the lane the Hub gives a machine
+crates/calcifer/src/project/fit.rs | given | tokio::timeout | HUB_LATE | a | single-call Hub lane lookup with the model's least lane as fallback
 crates/calcifer/src/project/fit.rs | listed | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
 crates/calcifer/src/project/fit.rs | listed | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | need_of | tokio::timeout | HUB_LATE | a | single-call Hub package need lookup with local fallback

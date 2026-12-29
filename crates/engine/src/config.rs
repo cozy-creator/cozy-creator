@@ -58,6 +58,8 @@ pub(crate) struct Config {
     pub visible_devices: Option<String>,
     /// The most memory each GPU offers (`machine.gpu_memory_limit`).
     pub gpu_memory_limit: Option<u64>,
+    /// The most that models may take of a person's own computer (`machine.models_budget`).
+    pub models_budget: Option<u64>,
     /// How it shares its computer: `machine.mode`, else a rental dedicated and anything else shared.
     pub mode: MachineMode,
     /// How a call shares a GPU that drives a display: `machine.display_pace` on a shared machine
@@ -132,6 +134,7 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         logs: grant.layout.state.join("logs"),
         visible_devices: machine.visible_devices.clone(),
         gpu_memory_limit: machine.gpu_memory_limit,
+        models_budget: machine.models_budget,
         mode,
         display_pace: display_pace(mode, machine),
         endpoint: None,
@@ -162,6 +165,7 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
     }
     .map_err(|e| invalid(&named(&e.message)))?;
     config.gpu_memory_limit = loaded.config.machine.gpu_memory_limit;
+    config.models_budget = loaded.config.machine.models_budget;
     config.mode = mode(config.grant.lifetime, &loaded.config.machine);
     config.display_pace = display_pace(config.mode, &loaded.config.machine);
     config.gpu_samples = loaded.config.dev.then(|| loaded.config.machine.gpu_samples.clone()).flatten();
@@ -223,6 +227,7 @@ fn from_loaded(
         logs: grant.layout.state.join("logs"),
         visible_devices: machine.visible_devices.clone(),
         gpu_memory_limit: machine.gpu_memory_limit,
+        models_budget: machine.models_budget,
         mode: mode(lifetime, machine),
         display_pace: display_pace(mode(lifetime, machine), machine),
         endpoint: rental.then(|| crate::machine::endpoint::from_env(provider.clone())).flatten(),

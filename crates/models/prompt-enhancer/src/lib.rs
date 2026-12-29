@@ -867,6 +867,20 @@ fn read_official(
     ))
 }
 
+/// What `op` answers. Until then the run is where its call is: its model loading, or answering.
+async fn answer_of(req: &mut Request<'_>, op: LlmAskChildOp, env: ChildCallEnvelope) -> Result<ChildCallResponse> {
+    let call = req.spawn(op, env);
+    let mut events = call.events();
+    let mut said = String::new();
+    while let Some(event) = events.next().await? {
+        if let ChildEvent::Progress { message, .. } = event && !message.is_empty() && message != said {
+            req.stage(&message);
+            said = message;
+        }
+    }
+    call.await
+}
+
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
 pub mod ops {
     use super::*;
@@ -887,7 +901,7 @@ pub mod ops {
             payload.insert("seed".into(), attempt.into());
             let env = ChildCallEnvelope::new(Value::Object(payload))
                 .with_models(build_child_model_override("model", checkpoint, &[]));
-            let reply = req.spawn(QWEN4_ASK_OP, env).await?;
+            let reply = answer_of(req, QWEN4_ASK_OP, env).await?;
             let read = check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string())
                 .and_then(|()| divide::answered(reply.raw_text(), &input.prompt, input.segments.len(), &input.pictures));
             match read {
@@ -1071,7 +1085,7 @@ pub mod ops {
                 let env = ChildCallEnvelope::new(Value::Object(payload))
                     .with_models(build_child_model_override("model", &plan.checkpoint, &plan.loras))
                     .with_saved(saved_files.clone());
-                match read_official(&canonical, asked, form, plan.unwrap, &req.spawn(op, env).await?, &inferable_specs) {
+                match read_official(&canonical, asked, form, plan.unwrap, &answer_of(req, op, env).await?, &inferable_specs) {
                     Ok((prompt, params)) => {
                         return Ok(EnhanceOutput {
                             prompt,
@@ -1252,7 +1266,7 @@ pub mod ops {
                 question.insert("max_tokens".into(), json!(200));
                 for attempt in 0..2u64 {
                     question.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
-                    let answer = match req.spawn(QWEN4_ASK_OP, ask(&question)).await {
+                    let answer = match answer_of(req, QWEN4_ASK_OP, ask(&question)).await {
                         Ok(answer) => answer,
                         Err(err) if is_grammar_truncation_error(&err) => continue,
                         Err(err) => return Err(err),
@@ -1288,7 +1302,7 @@ pub mod ops {
                     );
                     payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
                 }
-                let reply = match req.spawn(QWEN4_ASK_OP, ask(&payload)).await {
+                let reply = match answer_of(req, QWEN4_ASK_OP, ask(&payload)).await {
                     Ok(reply) => reply,
                     Err(err) if is_grammar_truncation_error(&err) => {
                         unused = Unused::from("it was cut off at its token limit");
@@ -1409,9 +1423,17 @@ mod tests {
             let again = self.captured.lock().unwrap().len() > 1;
             let response = self.response.lock().unwrap();
             let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
-            Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
+            let (call, completer) = PendingChild::channel(call_index, child_cancel, || {});
+            for stage in CALLS_STAGES {
+                completer.push_event(ChildEvent::Progress { step: 0, total: 0, message: stage.into() });
+            }
+            completer.complete(Ok(body));
+            Ok(call)
         }
     }
+
+    /// Where Qwen4 is on the way to its answer. An enhancer's run says so for each of its calls.
+    const CALLS_STAGES: [&str; 2] = ["loading qwen4 (23.3GB) on GPU 0", "answering"];
 
     fn run_enhance_with_dispatcher(
         input_json: Value,
@@ -1460,6 +1482,7 @@ mod tests {
             .map(|out| out.value)
         };
         let captured = std::mem::take(&mut *dispatcher.captured.lock().unwrap());
+        assert_eq!(harness.sink.stages, CALLS_STAGES.repeat(captured.len()));
         (res, captured)
     }
 

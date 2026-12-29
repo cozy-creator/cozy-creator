@@ -205,6 +205,7 @@ fn run_machine(
         grant,
         visible_devices,
         gpu_memory_limit,
+        models_budget,
         mode,
         display_pace,
         endpoint,
@@ -283,7 +284,7 @@ fn run_machine(
     }
     let zero_trace = !lifecycle.is_local();
     let (_owner_lock, store_writer, store) = own(&engine, &layout.store, zero_trace, holder.as_deref())?;
-    if lifecycle.is_local() { crate::reclaim::share(&store); }
+    if lifecycle.is_local() { crate::reclaim::share(&store, models_budget); }
     if holder.is_some() {
         take_over_install_locks(&generations);
     }

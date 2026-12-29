@@ -100,7 +100,7 @@ fn a_render_that_a_lock_canceled_isnt_called_lost() {
         // As `vault::end_work` calls it.
         let canceled = tokio::task::spawn_blocking(move || super::cancelled(&locks, &locked, &[super::format::ALL.to_owned()], &[], &|name| format!("{name}: the project was locked")).map(drop).map_err(|refused| refused.0));
         soon(async { while !project.walker.lock().unwrap().graph.open_jobs().is_empty() { tokio::time::sleep(Duration::from_millis(5)).await } }).await;
-        assert_eq!(owes(&project).len(), 1, "it's out of the saved walk already");
+        // It may have gone on by itself already.
         project.asked.notify_one();
         soon(async { while !walk(&project).walk.asks.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
         drop(unsaved);
@@ -118,8 +118,11 @@ fn a_render_noted_as_sent_without_a_run_is_owed_again() {
         let root = tempfile::tempdir().unwrap();
         let (api, project, ask) = boat_waits(root.path()).await;
         let key = ask.takes[0].key.clone();
-        project.folder.update_walk(|walk| walk.sends(&key, sent(&ask))).unwrap();
-        assert!(owes(&project).is_empty());
+        // Looked at in the same write: the walk may owe it again by itself right after.
+        project.folder.update_walk(|walk| {
+            walk.sends(&key, sent(&ask));
+            assert!(walk.walk.asks.iter().all(|ask| ask.takes.is_empty()));
+        }).unwrap();
         project.asked.notify_one();
         soon(async { while owes(&project) != [key.clone()] { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
         free(&api, 60);

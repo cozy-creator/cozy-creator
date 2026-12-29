@@ -2074,7 +2074,7 @@ fn a_run_no_one_waits_for_is_canceled_as_it_is_recorded() {
         let vlm = VlmBackend::resolve_with(&chat.api, Some(&chat.project.id), vec![On::Machine("rental".into())], String::new(), None).unwrap();
         let ask = ChatRequest {
             system: String::new(), user: "A fox".into(), plain: true, images: vec![], max_edge: None, max_tokens: 16, temperature: 0.0, top_p: None, top_k: None,
-            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, cancel: None,
+            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, downloads: Default::default(), cancel: None,
         };
         let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
         let recorded = async { while store.run_by_number(1).unwrap().is_none() { tokio::task::yield_now().await } };

@@ -165,7 +165,7 @@ use api::{
     machine as v1,
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
-        MissedRental, NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
+        Asks, Downloads, MissedRental, NO_BUDGET, NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
         TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
     },
 };
@@ -449,6 +449,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
+        .route("/v1/projects/{id}/assets/{name}/downloads", post(downloads))
         .route("/v1/projects/{id}/assets/{name}/work", post(chat_work::say))
         .route("/v1/projects/{id}/assets/{name}/messages", post(chat_line::add))
         .route("/v1/projects/{id}/assets/{name}/messages/{take}", get(chat_line::read).patch(chat_line::change))
@@ -2117,6 +2118,23 @@ struct Unsent {
     rewriter: EnhancerMode,
 }
 
+/// What a job waits for its person's word on.
+struct Unagreed {
+    asks: Asks,
+    /// It's for what it asks for on its way (its prompt's rewrite, Auto's choice), which goes here wherever its own run goes.
+    beside: bool,
+}
+
+/// Whether what a person `agreed` to lets `bytes` come: a hundredth more is what a machine read to say how much.
+fn covers(agreed: Option<&v1::Allowed>, bytes: u64) -> bool {
+    agreed.is_some_and(|agreed| bytes <= agreed.bytes.saturating_add(agreed.bytes / 100))
+}
+
+/// What a person let job `key` only ask for on its way (`Ask::agreed`): its prompt's rewrite, Auto's choice.
+fn beside(key: &str) -> String {
+    format!("{key} beside")
+}
+
 /// Where a job whose turn is next goes: what each of its machines would do with it, and where the plan placed it.
 #[derive(Clone)]
 struct Placed {
@@ -2160,8 +2178,14 @@ struct Walker {
     /// Ready jobs every machine of which doesn't answer its frame while each is asked again, by key: they wait for one to.
     waiting: HashSet<String>,
     /// Jobs none of whose machines can run them, by key, with the offer that says why (`placement::unable`): no room on its disk for
-    /// their weights (cl-1175), or no GPU (cl-1279). They wait for one that can or a rental, nothing of them sent or downloaded.
+    /// their weights (cl-1175), or no GPU (cl-1279); or that wait for a person's word (`HeldBack::asks`). They wait for one that can, that
+    /// word or a rental, nothing of them sent or downloaded.
     unable: HashMap<String, HeldBack>,
+    /// Jobs that this computer's machine wouldn't download something for without their person's word (`Walk::waits_for_word`), by key: nothing
+    /// is sent for them until that.
+    asked: HashMap<String, Unagreed>,
+    /// What Auto chose for each job, by key: asked again after a question, it might choose otherwise.
+    routes: HashMap<String, crate::router::AutoRoutePlan>,
     /// What became of the rental that a job was to go to, if that never came up, by key: said on its box until it's sent (cl-1799).
     missed: HashMap<String, MissedRental>,
     /// What the walk log last said of each machine not answering, by name: said again only when it changes.
@@ -2196,19 +2220,38 @@ struct Walker {
 /// What sends a waiting take of `name` to other machines (cl-1676).
 fn elsewhere(name: &str) -> String { format!("To send {name} elsewhere, render it again the same way with --on <machine>.") }
 
-/// A job none of the machines it may go to can run.
+/// A job none of the machines it may go to can run, or that waits for a person's word.
 struct HeldBack {
     offer: Offer,
+    /// It could be made on this computer, but downloads something large first that the person hasn't been told of (cl-1762).
+    asks: Option<Asks>,
     on: Vec<On>,
     /// Whether it was said. One that waits for what it reads has it on its box only, until its turn.
     said: bool,
 }
 
 impl HeldBack {
-    fn line(&self) -> String { placement::unable_line(&self.offer, "render") }
+    fn line(&self) -> String {
+        match &self.asks {
+            Some(asks) => format!("{} {}", asks.line, asks.detail),
+            None => placement::unable_line(&self.offer, "render"),
+        }
+    }
 
     /// What its box shows of it: its line, and what can be removed for it.
     fn shows(&self) -> (String, Option<&[api::calcifer::project::Removable]>) { (self.line(), self.offer.roomless.as_ref().map(|disk| &*disk.models)) }
+
+    /// What a terminal can do about it.
+    fn ways(&self) -> String {
+        match &self.asks {
+            Some(asks) => match &asks.budget {
+                Some(budget) => format!(" To agree: `{}`.", ::api::room::sets(budget)),
+                None => " Agree to it on its box.".into(),
+            },
+            None if self.offer.short_bytes > 0 => placement::ways_out(&self.offer, now_ms()),
+            None => String::new(),
+        }
+    }
 }
 
 impl Walker {
@@ -4450,7 +4493,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
-    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes: takes.into(), order: None };
+    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes: takes.into(), order: None, downloads: asked.downloads, agreed: BTreeMap::new() };
     actions::answers(&mut ask, &doc, &lock, vec![]);
     Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join && asked.target_video_shot().is_none(), lines: lines.into_inner() })
 }
@@ -4660,7 +4703,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -4705,15 +4748,17 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
     let row = |id: usize| {
         let job = &graph.jobs[id];
         let run = runs.get(job.key.as_str()).copied();
-        let held = walker.unable.get(&job.key).map(|held| &held.offer);
+        let asks = asks_of(&walker, &job.key).cloned().map(|asks| Asks { missed: walker.missed.get(&job.key).cloned(), ..asks });
+        let held = walker.unable.get(&job.key).filter(|held| held.asks.is_none()).map(|held| &held.offer);
         let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| {
             let (why, detail) = placement::no_room_why(short);
             let models = short.roomless.as_ref().map(|disk| disk.models.clone()).unwrap_or_default();
             let waits = short.roomless.as_ref().is_some_and(|disk| disk.waits);
             NoRoom {
                 line: placement::no_room_line(short, "render"), why, detail, ways: placement::no_room_ways(short, "render"),
-                short: if waits { String::new() } else { ::api::room::bytes(short.short_bytes) }, machine: short.machine.to_string(), models,
+                short: if waits { String::new() } else { ::api::room::bytes(short.roomless.as_ref().map_or(short.short_bytes, |disk| disk.short)) }, machine: short.machine.to_string(), models,
                 rewriter: short.roomless.as_ref().and_then(|disk| disk.spared()),
+                budget: short.roomless.as_ref().and_then(|disk| disk.raises()),
                 missed: walker.missed.get(&job.key).cloned(),
             }
         });
@@ -4721,7 +4766,7 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: format!("{missed}{}", placement::unable_line(offer, "render")) });
         let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
         let fetching = project.fetching.lock().expect("fetching lock").get(&job.key).cloned();
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting, fetching }
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, asks, rewriting, fetching }
     };
     // A stopped one is over, though its sender may be a moment behind. Its run, if it has one, goes until its machine ends it.
     let over = |id: &usize| graph.jobs[*id].canceled && runs.get(graph.jobs[*id].key.as_str()).is_none_or(|run| *run == 0);
@@ -4757,6 +4802,46 @@ async fn as_written(State(api): State<Arc<Api>>, Path((id, name)): Path<(String,
     };
     let takes = |walk: &mut folder::Owed| walk.asks.iter_mut().flat_map(|ask| &mut ask.takes).filter(|take| waiting.contains(&take.key)).for_each(|take| take.no_enhance = true);
     project.folder.update_walk(|walk| takes(&mut walk.walk)).map_err(Refusal)?;
+    project.asked.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What job `key` waits for its person's word on: this computer's machine said how much, or the plan foresaw it. The larger, so that one word
+/// is enough.
+fn asks_of<'a>(walker: &'a Walker, key: &str) -> Option<&'a Asks> {
+    let planned = walker.unable.get(key).and_then(|held| held.asks.as_ref());
+    planned.into_iter().chain(walker.asked.get(key).map(|asked| &asked.asks)).max_by_key(|asks| asks.bytes)
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/downloads`: a person lets its waiting renders download what they need, and with `budget_bytes`
+/// says how much Cozy's models may take of this computer from now on (cl-1762).
+async fn downloads(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, body: Result<Bytes, BytesRejection>) -> Result<StatusCode, Refusal> {
+    let asked: Downloads = parse(&body?)?;
+    let project = api.projects.get(&api, &id)?;
+    // Each question by whose it is: a job's own, or one of what it asks for on its way.
+    let waiting: Vec<(String, String, u64)> = {
+        let walker = project.walker.lock().expect("walker lock");
+        let own = walker.graph.jobs.iter().filter(|job| name_key(&job.asset) == name_key(&name));
+        own.filter_map(|job| {
+            let asks = asks_of(&walker, &job.key)?;
+            let on_its_way = walker.asked.get(&job.key).is_some_and(|asked| asked.beside && std::ptr::eq(&asked.asks, asks));
+            Some((job.ask.clone(), if on_its_way { beside(&job.key) } else { job.key.clone() }, asks.bytes))
+        }).collect()
+    };
+    let agree = |walk: &mut folder::Owed| {
+        for ask in &mut walk.asks {
+            for (_, key, bytes) in waiting.iter().filter(|(of, ..)| *of == ask.id) {
+                ask.agreed.insert(key.clone(), v1::Allowed { bytes: *bytes, word: new_key() });
+            }
+        }
+    };
+    project.folder.update_walk(|walk| agree(&mut walk.walk)).map_err(Refusal)?;
+    if let Some(bytes) = asked.budget_bytes {
+        let machines = api.machines.clone();
+        let set = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some(bytes.to_string()) };
+        let set = tokio::task::spawn_blocking(move || machines.patch_setting(&set)).await;
+        set.map_err(|e| Refusal(Error::new(Kind::Internal, "settings_write", e.to_string())))?.map_err(Refusal)?;
+    }
     project.asked.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -5475,7 +5560,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         None => None,
     };
     let request = several.map(|goes| Value::Object(goes.go(false).0)).or(request);
-    let models = crate::stages::stage("models", fit::checkpoints(&api, hub, &package, &renderer.function, &made, request.as_ref())).await;
+    let models = crate::stages::stage("models", fit::checkpoints(&api, hub, &package, &renderer.function, &made, request.as_ref(), None)).await;
     // Its size and cost as its function's estimate reads its render's request (cl-1286); its made fields guessed where none is known.
     let cost = match request.as_ref() {
         Some(req) => {
@@ -5501,7 +5586,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         false => 0,
     };
     let refused = request.as_ref().and_then(|request| placement::request_refused(&package.name, &renderer.function, "", request, &[]));
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], refused, rewrite: None, divider, here: vec![] };
     Ok((job, package))
 }
 
@@ -5515,9 +5600,43 @@ async fn divider_of(host: &Host, dir: &FsPath, on: &[On], hub: &str, goes: &api:
     let divider = api::calcifer::goes::DIVIDER;
     let package = host.foreseen(hub, divider, dir, on).await.ok()?;
     let function = divider.rsplit('/').next().unwrap_or_default();
-    let models = fit::checkpoints(&host.api(), hub, &package, function, &Map::new(), Some(&Value::Object(goes.asks()))).await;
+    let models = fit::checkpoints(&host.api(), hub, &package, function, &Map::new(), Some(&Value::Object(goes.asks())), None).await;
     let name = crate::display_label::human_model_label("", &models.first()?.model, None);
     Some(Arc::new((name, models)))
+}
+
+/// The package of `rewriting`, and the models it reads.
+async fn rewriter_models(host: &Host, hub: &str, dir: &FsPath, rewriting: &crate::enhance::Rewriting, here: Option<&v1::StatusFrame>) -> Option<(Package, Vec<v1::ModelRef>)> {
+    let package = host.foreseen(hub, &rewriting.target, dir, &[]).await.ok()?;
+    let function = rewriting.target.rsplit('/').next().unwrap_or_default();
+    let models = fit::checkpoints(&host.api(), hub, &package, function, &Map::new(), Some(&Value::Object(rewriting.input.clone())), here).await;
+    Some((package, models))
+}
+
+/// What a render of box `name` downloads to this computer (`placement::Job::here`), as `asking` has the box and `made` its choices: its own
+/// models, what divides its words over the goes of `job`, and what rewrites its prompt with `rewriter`, unless it's rewritten already. The Hub
+/// is asked only for what isn't here. Empty: it's all here, this computer hasn't said yet what it has, or the Hub doesn't say how much it is.
+#[allow(clippy::too_many_arguments)]
+async fn reads_here(host: &Host, dir: &FsPath, hub: &str, asking: &Asking, name: &str, made: &Map<String, Value>, rewriter: &EnhancerMode, package: &Package, job: &placement::Job) -> Vec<v1::ModelRef> {
+    let (Some(at), Ok(Some(renderer))) = (asking.doc.find(name), package.maker()) else { return vec![] };
+    let (asset, interface, api) = (&asking.doc.assets[at], package.interface(), host.api());
+    let picture = placement::pictures(&api, &[On::Machine("local".into())], false, now_ms()).await.into_iter().flatten().next();
+    let Some(here) = picture.map(|picture| picture.frame) else { return vec![] };
+    let whole = asking.request(name, package, &renderer.function);
+    let pictures = whole.as_ref().is_some_and(|request| request.to_string().contains("sha256:"));
+    // One of several goes reads what its first does.
+    let several = package.callable(&renderer.function).zip(whole.as_ref().and_then(Value::as_object)).and_then(|(callable, whole)| crate::runs::goes::of(&callable, whole, &[], false));
+    let request = several.map(|goes| Value::Object(goes.go(false).0)).or(whole);
+    let mut reads = fit::checkpoints(&api, hub, package, &renderer.function, made, request.as_ref(), Some(&here)).await;
+    reads.extend(job.divider.iter().flat_map(|divider| divider.1.iter().cloned()));
+    // One Cozy has no prompt guide for is only rewritten by what its box names.
+    let guided = ::api::builtins::find(&package.name).is_some() || interface.prompt_guide.is_some() || asset.rewriter.is_some();
+    if guided && job.goes <= 1 && asking.doc.enhanced_in_force(at, &asking.stand).is_none()
+        && let Some(rewriting) = crate::enhance::rewriting_ahead(&package.name, &renderer.function, &interface, &asset.made, pictures, rewriter.clone())
+    {
+        reads.extend(rewriter_models(host, hub, dir, &rewriting, Some(&here)).await.map(|(_, models)| models).unwrap_or_default());
+    }
+    reads
 }
 
 /// What rewrites the prompt of `asset`'s render `take`: its own, its box's, else what Settings say.
@@ -6008,6 +6127,85 @@ impl Walk {
         Ok(Some(machine))
     }
 
+    /// The render that asked for job `key`.
+    fn ask_of(&self, key: &str) -> Option<Ask> {
+        let walk = self.folder().walk_now().map(|walk| walk.walk.asks).unwrap_or_default();
+        let ask = self.project.walker.lock().expect("walker lock").graph.id_ask(key);
+        walk.into_iter().find(|mine| Some(&mine.id) == ask.as_ref())
+    }
+
+    /// What job `key`, or what it asks for `on_its_way`, may download to this computer (`RunSpec::downloads`): what its person agreed to, or
+    /// whatever their budget has room for where a terminal asked, which is told of it. A yes for the job holds for both, together; one for
+    /// what it asks for on its way isn't one for the job.
+    fn may_download(&self, key: &str, on_its_way: bool) -> v1::Allowed {
+        let Some(ask) = self.ask_of(key).filter(|_| self.host.api().machines.models_budget().is_some()) else { return v1::Allowed::default() };
+        if ask.downloads {
+            return v1::Allowed::any();
+        }
+        let agreed = on_its_way.then(|| ask.agreed.get(&beside(key))).flatten().or_else(|| ask.agreed.get(key));
+        agreed.cloned().unwrap_or_default()
+    }
+
+    /// Job `key` was asked for in a terminal, where nobody is there to agree on its box: it ends with what its machine says.
+    fn asks_nobody(&self, key: &str) -> bool {
+        self.ask_of(key).is_some_and(|ask| ask.downloads)
+    }
+
+    /// Job `key` waits for its person's word: this computer's machine wouldn't download `bytes` of `models` for it, or what it asked for on its
+    /// way, without one. Its next turn comes once they agree, or it needn't go here any more (`Walk::released`). What they had agreed to is used up.
+    fn waits_for_word(&self, key: &str, name: &str, bytes: u64, models: &[String], on_its_way: bool) -> Result<(), Error> {
+        self.folder().update_walk(|walk| {
+            for ask in &mut walk.walk.asks {
+                ask.agreed.retain(|of, _| of != key && (!on_its_way || *of != beside(key)));
+            }
+        })?;
+        let api = self.host.api();
+        let disk = api.machines.frame("local").and_then(|frame| frame.disk).unwrap_or_default();
+        let asks = ::api::room::asks(bytes, models, disk.models_bytes, disk.free_bytes, api.machines.models_budget());
+        let said = asks.budget.as_ref().map_or_else(|| " Agree to it on its box.".to_owned(), |budget| format!(" To agree: `{}`.", ::api::room::sets(budget)));
+        self.say(Told::Warning { message: format!("{name}: {} {}{said}", asks.line, asks.detail), name: Some(name.to_owned()) });
+        self.project.walker.lock().expect("walker lock").asked.insert(key.to_owned(), Unagreed { asks, beside: on_its_way });
+        crate::events::project_settled(&self.folder().dir);
+        Ok(())
+    }
+
+    /// What waited for a word that isn't needed any more has its turn again: its person agreed, or allows Cozy's models what they need, or it
+    /// goes elsewhere now.
+    fn released(&self) -> Result<(), Error> {
+        if self.project.walker.lock().expect("walker lock").asked.is_empty() {
+            return Ok(());
+        }
+        let within = self.host.api().machines.models_budget();
+        let walk = self.folder().walk_now()?;
+        let held: Vec<(String, u64, bool, Option<String>)> = {
+            let walker = self.project.walker.lock().expect("walker lock");
+            walker.asked.iter().map(|(key, asked)| (key.clone(), asked.asks.bytes, asked.beside, walker.graph.id_ask(key))).collect()
+        };
+        let waits = |(key, bytes, on_its_way, ask): &(String, u64, bool, Option<String>)| {
+            let Some(ask) = walk.walk.asks.iter().find(|mine| Some(&mine.id) == ask.as_ref()) else { return false };
+            let here = self.may_go(&ask.id, ask.goes(key)).map_or(true, |on| on.iter().any(On::is_local));
+            let agreed = on_its_way.then(|| ask.agreed.get(&beside(key))).flatten().or_else(|| ask.agreed.get(key));
+            let agreed = within.is_some() && covers(agreed, *bytes);
+            here && !agreed && within.is_none_or(|within| within < ::api::room::ENOUGH)
+        };
+        for (key, ..) in held.iter().filter(|held| !waits(held)) {
+            self.project.walker.lock().expect("walker lock").asked.remove(key);
+        }
+        Ok(())
+    }
+
+    /// Where the prompt of job `key` is rewritten, of `on`: not on this computer, if the job itself goes elsewhere and Qwen4 would have to come
+    /// here for it. Only to spare a question (cl-1762).
+    fn rewrites_on(&self, key: &str, on: &[On]) -> Vec<On> {
+        let api = self.host.api();
+        let elsewhere = self.project.walker.lock().expect("walker lock").placed.get(key).is_some_and(|placed| !placed.soonest.machine.is_local());
+        let qwen4 = crate::vlm::default_qwen4_checkpoint().split('@').next().unwrap_or_default();
+        let has = || api.machines.frame("local").is_some_and(|frame| frame.models.iter().any(|model| model.model == qwen4));
+        let away: Vec<On> = on.iter().filter(|on| !on.is_local()).cloned().collect();
+        let asks = api.machines.models_budget().is_none_or(|within| within < ::api::room::ENOUGH);
+        if elsewhere && asks && !away.is_empty() && !has() { away } else { on.to_vec() }
+    }
+
     /// Which of `on` render `ask` may still send to.
     fn sending(&self, ask: &str, on: &[On]) -> Result<Vec<On>, Error> {
         let on = self.live(ask, on)?;
@@ -6443,12 +6641,13 @@ impl Walk {
     fn ahead_jobs(&self) -> Vec<(String, String, Wanted)> {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let walker = self.project.walker.lock().expect("walker lock");
-        let Walker { graph, readings, placed, foreseen, unable, past, .. } = &*walker;
+        let Walker { graph, readings, placed, foreseen, unable, asked, past, .. } = &*walker;
         let mut jobs = vec![];
         for id in graph.open_jobs() {
             let job = &graph.jobs[id];
-            // One none of whose machines can run it fetches nothing ahead anywhere (cl-1175, cl-1279), nor does one past those that are planned.
-            if job.node == usize::MAX || job.state != walker::State::Waiting || matches!(job.kind, JobKind::Free) || unable.contains_key(&job.key) || past.contains(&id) {
+            // One none of whose machines can run it, or that waits for its person's word, fetches nothing ahead anywhere (cl-1175, cl-1279), nor
+            // does one past those that are planned.
+            if asked.contains_key(&job.key) || job.node == usize::MAX || job.state != walker::State::Waiting || matches!(job.kind, JobKind::Free) || unable.contains_key(&job.key) || past.contains(&id) {
                 continue;
             }
             let Some(ask) = walk.walk.asks.iter().find(|ask| ask.id == job.ask) else { continue };
@@ -6525,7 +6724,7 @@ impl Walk {
     /// Job `key` as its machines `on` quote it: the function its tool names, with `made`'s choices, its package read with nothing done on
     /// any machine for it (`job_of`); else why not. `asked`: its box, whose render's request its needs rules read (cl-1103).
     #[allow(clippy::too_many_arguments)]
-    async fn quotable(&self, key: String, on: Vec<On>, hub: &str, with: &str, made: Map<String, Value>, asked: Option<(&Asking, &str)>) -> Result<placement::Job, Unquoted> {
+    async fn quotable(&self, key: String, on: Vec<On>, hub: &str, with: &str, made: Map<String, Value>, asked: Option<(&Asking, &str)>, rewriter: &EnhancerMode) -> Result<placement::Job, Unquoted> {
         let (began, job, dir) = (std::time::Instant::now(), key.clone(), self.folder().dir.clone());
         let stages = Arc::new(Mutex::new(crate::stages::Stages::default()));
         // A read that may answer if asked again is, as any call (retry-standard-api-practice): backing off, each attempt said.
@@ -6541,7 +6740,14 @@ impl Walk {
                     }
                     Err(Unquotable::Again(why)) => break Err(Unquoted { why: format!("Cozy couldn't get an estimate from its machines after {QUOTE_ATTEMPTS} tries: {}", inner(&why)), gave_up: true, silent: vec![] }),
                     Err(Unquotable::Not(why)) => break Err(Unquoted { why, gave_up: false, silent: vec![] }),
-                    Ok((job, _)) => break Ok(job),
+                    Ok((mut job, package)) => {
+                        // Asked of a person only where it goes to their own computer, and its models have less than Cozy needs.
+                        let asks = self.host.api().machines.models_budget().is_none_or(|within| within < ::api::room::ENOUGH);
+                        if let Some((asking, name)) = asked.filter(|_| asks && job.on.iter().any(On::is_local)) {
+                            job.here = reads_here(&self.host, &dir, hub, asking, name, &made, rewriter, &package, &job).await;
+                        }
+                        break Ok(job);
+                    }
                 }
             }
         };
@@ -6870,6 +7076,11 @@ impl Walk {
             walker.waiting.remove(&unsent.key);
             rooms |= walker.unable.remove(&unsent.key).is_some();
         }
+        // The models of what was sent to this computer already, or is just being sent: nobody is asked for them twice.
+        let sends = walker.placed.iter().filter(|(key, _)| going.contains(*key)).map(|(key, placed)| (key, &placed.soonest));
+        let mut coming: HashSet<String> = (walker.sent.iter().chain(sends).filter(|(_, offer)| offer.machine.is_local()))
+            .flat_map(|(key, _)| walker.reads.get(key).into_iter().flatten().cloned())
+            .collect();
         for (((at, job), placement), rewrite) in jobs.iter().zip(placed).zip(rewrites) {
             let unsent = &unsent[*at];
             let rewriters = crate::enhance::rewriters(&unsent.rewriter, &unsent.with);
@@ -6905,7 +7116,7 @@ impl Walk {
                 if let Some(offer) = rewrite.as_ref().or(unable.as_ref()) {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
-                    let held = HeldBack { offer: offer.clone(), on: job.on.clone(), said: unsent.ready || said_already };
+                    let held = HeldBack { offer: offer.clone(), asks: None, on: job.on.clone(), said: unsent.ready || said_already };
                     rooms |= was.is_none_or(|was| was.shows() != held.shows());
                     if unsent.ready {
                         walker.waiting.remove(&unsent.key);
@@ -6913,8 +7124,7 @@ impl Walk {
                             if named {
                                 info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(rewrite.as_ref().map_or(&placement.offers[..], std::slice::from_ref)));
                             }
-                            let ways = if held.offer.short_bytes > 0 { placement::ways_out(&held.offer, now_ms()) } else { String::new() };
-                            roomless.push(Told::Warning { message: format!("{}: {}{ways}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
+                            roomless.push(Told::Warning { message: format!("{}: {}{}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
                         }
                     }
                     walker.unable.insert(unsent.key.clone(), held);
@@ -6952,8 +7162,46 @@ impl Walk {
                 continue;
             };
             walker.waiting.remove(&unsent.key);
-            let was_held = walker.unable.remove(&unsent.key).map(|held| held.offer);
+            let goes_here = well_placed(&api, &placement.offers, &chosen, None, "", now).machine.is_local();
+            if goes_here {
+                let ask = walk.walk.asks.iter().find(|ask| ask.id == unsent.ask);
+                // A terminal asks nobody: its render goes on within a budget, saying what it downloads, and ends without one, with what sets it.
+                let asks_nobody = ask.is_some_and(|ask| ask.downloads);
+                let agreed = ask.and_then(|ask| ask.agreed.get(&unsent.key));
+                let within = api.machines.models_budget();
+                // So the person is asked before anything is sent, for all of it at once. Where this counts too little, this computer's machine
+                // refuses what it would download (`Walk::roomless`).
+                let here = pictures.iter().find(|picture| picture.on.is_local());
+                let asks = here.and_then(|picture| placement::asks(job, picture, within, &coming)).filter(|asks| within.is_none() || !covers(agreed, asks.bytes));
+                let (told, asks) = if asks_nobody && within.is_some() { (asks, None) } else { (None, asks) };
+                if let Some(told) = told.filter(|_| unsent.ready && !walker.placed.contains_key(&unsent.key)) {
+                    roomless.push(Told::Said { message: format!("{}: {} {}", unsent.asset, told.line, told.detail), name: Some(unsent.asset.clone()) });
+                }
+                if let Some(asks) = asks {
+                    let was = walker.unable.remove(&unsent.key);
+                    let said_already = was.as_ref().is_some_and(|was| was.said);
+                    if asks_nobody {
+                        let why = format!("{} {} To agree: `{}`, and render it again", asks.line, asks.detail, asks.budget.as_ref().map(::api::room::sets).unwrap_or_default());
+                        walker.placed.remove(&unsent.key);
+                        walker.unquoted.insert(unsent.key.clone(), Unquoted { why, gave_up: true, silent: vec![] });
+                        continue;
+                    }
+                    let held = HeldBack { offer: chosen, asks: Some(asks), on: job.on.clone(), said: unsent.ready || said_already };
+                    rooms |= was.is_none_or(|was| was.shows() != held.shows());
+                    if unsent.ready && !said_already {
+                        roomless.push(Told::Warning { message: format!("{}: {}{}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
+                    }
+                    walker.placed.remove(&unsent.key);
+                    walker.starts.remove(&unsent.key);
+                    walker.foreseen.remove(&unsent.key);
+                    walker.unable.insert(unsent.key.clone(), held);
+                    continue;
+                }
+                coming.extend(job.models.iter().chain(&job.here).map(|model| model.model.clone()));
+            }
+            let was_held = walker.unable.remove(&unsent.key);
             rooms |= was_held.is_some();
+            let was_held = was_held.filter(|held| held.asks.is_none()).map(|held| held.offer);
             let fits = placement.offers.iter().filter(|offer| offer.fits).map(|offer| offer.machine.to_string()).collect();
             walker.starts.insert(unsent.key.clone(), (chosen.start_at_ms, fits));
             if !unsent.ready {
@@ -6998,6 +7246,8 @@ impl Walk {
         walker.foreseeing.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
         walker.unquoted.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.waiting.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
+        let Walker { routes, graph, .. } = &mut *walker;
+        routes.retain(|key, _| graph.id(key).is_some_and(|id| !matches!(graph.jobs[id].state, walker::State::Ended(_))));
         let before = walker.unable.len();
         walker.unable.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         rooms |= walker.unable.len() != before;
@@ -7029,7 +7279,7 @@ impl Walk {
                 let (key, hub, with) = (&unsent.key, &unsent.target.hub, &unsent.with);
                 let asked = asking.as_deref().map(|asking| (asking, unsent.asset.as_str()));
                 let quotable = match self.may_go(&unsent.ask, &unsent.target) {
-                    Ok(on) => self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked).await.map(|job| {
+                    Ok(on) => self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked, &unsent.rewriter).await.map(|job| {
                         // What it needs is all there only once it's ready.
                         placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
                     }),
@@ -7100,9 +7350,8 @@ impl Walk {
         let Some(rewriting) = rewriting else { return false };
         let api = self.host.api();
         let hub = crate::runs::hub(&api, &target.hub);
-        let Ok(package) = self.host.foreseen(&hub, &rewriting.target, &self.folder().dir, &[]).await else { return false };
+        let Some((package, models)) = rewriter_models(&self.host, &hub, &self.folder().dir, &rewriting, None).await else { return false };
         let function = rewriting.target.rsplit('/').next().unwrap_or_default();
-        let models = fit::checkpoints(&api, &hub, &package, function, &Map::new(), Some(&Value::Object(rewriting.input))).await;
         let rewriter = match (&rewriting.mode, models.first()) {
             (::api::canonical_prompt::EnhancerMode::Qwen4, Some(model)) => crate::display_label::human_model_label("", &model.model, None),
             _ => rewriting.label,
@@ -7295,7 +7544,8 @@ impl Walk {
     /// The ready jobs, as many as there is room for, each given its turn; whether there were any.
     async fn turns<'a>(&'a self, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, first: &mut Option<Error>) -> Result<bool, Error> {
         // A render joins the walk on its own task. What it brings during this round has its turn in the next, with a plan that knows it (cl-1788).
-        let holds = |walker: &Walker| walker.unable.len() + walker.waiting.len();
+        self.released()?;
+        let holds = |walker: &Walker| walker.unable.len() + walker.waiting.len() + walker.asked.len();
         let (mut ready, held_before): (HashSet<usize>, usize) = {
             let walker = self.project.walker.lock().expect("walker lock");
             (walker.graph.ready(usize::MAX).into_iter().collect(), holds(&walker))
@@ -7408,7 +7658,10 @@ impl Walk {
         // What can start now goes without a job whose quote is being read: that one goes once it's in, with what's ready then (owner,
         // cl-973). One whose quote couldn't be had after every attempt fails now.
         let told: Vec<Told> = {
-            let walker = self.project.walker.lock().expect("walker lock");
+            let mut walker = self.project.walker.lock().expect("walker lock");
+            // One that another machine takes now needn't wait for a word on what it would download here.
+            let Walker { asked, placed, .. } = &mut *walker;
+            asked.retain(|key, asked| asked.beside || placed.get(key).is_none_or(|placed| placed.soonest.machine.is_local()));
             for act in &mut acts {
                 if let Act::Send { id, key, .. } = act
                     && walker.quoting.contains(key.as_str())
@@ -7416,7 +7669,7 @@ impl Walk {
                     let id = *id;
                     *act = Act::Quoting { id };
                 } else if let Act::Send { id, key, .. } = act
-                    && (walker.waiting.contains(key.as_str()) || walker.unable.contains_key(key.as_str()))
+                    && (walker.waiting.contains(key.as_str()) || walker.unable.contains_key(key.as_str()) || walker.asked.contains_key(key.as_str()))
                 {
                     let id = *id;
                     *act = Act::Held { id };
@@ -8046,17 +8299,22 @@ impl Walk {
                     images,
                 };
                 let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
-                member.leave();
-                let plan = crate::router::route_with_api(
-                    &api,
-                    &backend,
-                    &self.project.id,
-                    &target.hub,
-                    route_input,
-                    false,
-                    cancel,
-                )
-                .await?;
+                let chosen = self.project.walker.lock().expect("walker lock").routes.get(&key).cloned();
+                let plan = match chosen {
+                    Some(plan) => plan,
+                    None => {
+                        member.leave();
+                        let routed = crate::router::route_with_api(&api, &backend, &self.project.id, &target.hub, route_input, false, self.may_download(&key, true), cancel).await;
+                        if let Err(why) = &routed && let Some(bytes) = crate::vlm::unagreed(why).filter(|_| !self.asks_nobody(&key)) {
+                            self.waits_for_word(&key, &name, bytes, &["Qwen4".to_owned()], true)?;
+                            self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                            return Ok(());
+                        }
+                        let plan = routed?;
+                        self.project.walker.lock().expect("walker lock").routes.insert(key.clone(), plan.clone());
+                        plan
+                    }
+                };
                 // Say what Auto chose on the render log.
                 let mut picked_summary = plan.tool.clone();
                 if let Some(ckpt) = plan.provenance.checkpoint.as_deref() {
@@ -8303,8 +8561,9 @@ impl Walk {
                             let (in_line, is_in_line) = tokio::sync::oneshot::channel();
                             let place = crate::enhance::Place {
                                 project: Some(self.project.id.clone()),
-                                on: target.on.clone(),
+                                on: self.rewrites_on(&key, &target.on),
                                 hub: target.hub.clone(),
+                                downloads: self.may_download(&key, true),
                                 cancel,
                                 in_line: Some(in_line),
                                 ..Default::default()
@@ -8337,6 +8596,16 @@ impl Walk {
                                     active_enhanced = Some(ep);
                                 }
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
+                                // Its rewriter would download something large here: its person is asked, as for its own models.
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { unagreed: Some(why), .. }) => {
+                                    if self.asks_nobody(&key) {
+                                        return Err(why);
+                                    }
+                                    let bytes = crate::vlm::unagreed(&why).unwrap_or_default();
+                                    self.waits_for_word(&key, &name, bytes, &prompt().rewriting().map(|rewriting| rewriting.reads()).into_iter().collect::<Vec<_>>(), true)?;
+                                    self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                                    return Ok(());
+                                }
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent, .. }) => {
                                     let waits = self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await;
                                     if let Some(mut unsent) = unsent {
@@ -8601,8 +8870,11 @@ impl Walk {
             () = self.canceled(&key) => return Ok(()),
         };
         match &sent {
-            // The summary it waited for saw the stop first.
-            Err(error) if error.code == chat_fit::STOPPED => return Ok(()),
+            // The summary it waited for saw the stop first. A lock ends the runs before it cancels what else goes on: caught by that, the question
+            // ends as anything does that's just being sent (`failed_of`), whatever hides the project by now.
+            Err(error) if error.code == chat_fit::STOPPED => {
+                return if vault::hidden(&self.project.root) { Err(Error::new(Kind::Conflict, "project_locked", BY_LOCK)) } else { Ok(()) };
+            }
             // What it asked on its way, its prompt's rewrite or Auto's choice, came back from a machine that ended (cl-1799): it's still owed,
             // has its turn again, and the next plan says what it waits for. As often as a new rental never comes, else a few times.
             Err(error) if error.code == UNSENT && (error.metadata.is_some() || self.place_again(&key)) => {
@@ -9528,6 +9800,7 @@ impl Walk {
             inputs,
             models,
             priority,
+            downloads: self.may_download(job, false),
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
@@ -9888,12 +10161,39 @@ impl Walk {
     /// counted less than the machine says now, so it waits for that much room as any other take without room does. So is one that no machine
     /// took (`taken_back`): its box says what became of the rental it was to go to.
     fn roomless(&self, key: &str, run: &Run) -> Result<bool, Error> {
-        let Some(reason) = run.reason.as_ref().filter(|_| run.started_at_ms.is_none()) else { return Ok(false) };
+        let Some(reason) = run.reason.as_ref().filter(|reason| run.started_at_ms.is_none() || reason.code == crate::vlm::UNAGREED) else { return Ok(false) };
         let Some(job) = self.folder().walk_now()?.pending.get(key).map(|pending| pending.job_of(key).to_owned()) else { return Ok(false) };
         if reason.code == UNSENT {
             let missed = self.host.api().machines.never_came(run);
             let mut walker = self.project.walker.lock().expect("walker lock");
             match missed { Some(missed) => walker.missed.insert(job, missed), None => walker.missed.remove(&job) };
+        } else if reason.code == crate::vlm::UNAGREED {
+            // Another person's computer, or another of theirs, is agreed to there: its run says how.
+            if run.machine.as_deref().is_some_and(|machine| machine != "local") {
+                return Ok(false);
+            }
+            if self.asks_nobody(&job) {
+                return Ok(false);
+            }
+            let name = self.folder().walk_now()?.pending.get(key).map(|pending| pending.asset.clone()).unwrap_or_default();
+            let api = self.host.api();
+            let frame = api.machines.frame("local");
+            let mut foreseen = {
+                let walker = self.project.walker.lock().expect("walker lock");
+                walker.quotables.get(&job).zip(frame).map(|(quoted, frame)| placement::brings(quoted, &frame)).unwrap_or_default()
+            };
+            // More than that comes: what its run takes from elsewhere, whose size no plan knows.
+            if foreseen.iter().map(|(_, bytes)| bytes).sum::<u64>() / 100 * 101 < reason.needs_bytes {
+                let sent = api.calcifer.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str())).ok().flatten();
+                let models = sent.map(|sent| sent.spec.models).unwrap_or_default();
+                let sources = models.into_iter().flat_map(|choice| std::iter::once(choice.source).chain(choice.adapters.into_iter().map(|adapter| adapter.source)));
+                foreseen.splice(0..0, sources.filter(|source| !source.is_empty()).map(|source| (source, 0)));
+            }
+            let models: Vec<String> = foreseen.iter().map(|(model, _)| match model.starts_with("civitai://") {
+                true => "a model from Civitai".to_owned(),
+                false => crate::display_label::human_model_label("", model, None),
+            }).collect();
+            self.waits_for_word(&job, &name, reason.needs_bytes, &models, false)?;
         } else {
             let needs = reason.needs_bytes;
             let Some(frame) = run.machine.as_deref().filter(|_| needs > 0).and_then(|machine| self.host.api().machines.frame(machine)) else { return Ok(false) };
@@ -10848,7 +11148,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             let read = Host::new(api).read_published(&hub, &release.name(), &first).await.ok();
             // What its request waits for, by its function's needs rules on its payload (cl-1103).
             let models = match &read {
-                Some(read) => fit::checkpoints(api, &hub, read, function, &made, Some(&payload)).await,
+                Some(read) => fit::checkpoints(api, &hub, read, function, &made, Some(&payload), None).await,
                 None => vec![],
             };
             let gpu = read.as_ref().and_then(|read| api::interface::Interface::parse(read.document()).ok()).is_some_and(|interface| {
@@ -10895,6 +11195,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         refused: None,
         rewrite: None,
         divider: None,
+        here: vec![],
     };
     let (offers, said) = Box::pin(placement::offers(api, std::slice::from_ref(&job), true)).await;
     let offers = offers.into_iter().next().unwrap_or_default();
@@ -10927,16 +11228,46 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], cost: Option<Arc<::needs::Cost>>, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
-    let models = fit::checkpoints(api, hub, read, function, &made, request).await;
+    let models = fit::checkpoints(api, hub, read, function, &made, request, None).await;
     let named = read.estimated(function);
     let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), refused: None, rewrite: None, divider: None })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), refused: None, rewrite: None, divider: None, here: vec![] })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;
     (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said, !models.is_empty())
+}
+
+/// What a run of `read`'s `function`, as `run_on` has it, says before it downloads something large to this computer, its prompt's `rewriter`
+/// counted, where models have less than Cozy needs (cl-1762). Refused as long as nobody has said how much they may take. None: nothing to say.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn downloads_here(api: &Arc<Api>, hub: &str, dir: &FsPath, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], rewriter: Option<&crate::enhance::Rewriting>) -> Result<Option<String>, Error> {
+    let within = api.machines.models_budget();
+    if within.is_some_and(|within| within >= ::api::room::ENOUGH) {
+        return Ok(None);
+    }
+    let here = On::Machine("local".into());
+    let picture = loop {
+        match placement::pictures(api, std::slice::from_ref(&here), false, now_ms()).await.remove(0) {
+            Ok(picture) => break picture,
+            // It says so once it serves.
+            Err(_) if api.machines.frame("local").is_some_and(|frame| frame.booting.is_some()) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Err(_) => return Ok(None),
+        }
+    };
+    let mut reads = fit::checkpoints(api, hub, read, function, &chosen_models(chosen), request, Some(&picture.frame)).await;
+    if let Some(rewriter) = rewriter {
+        reads.extend(rewriter_models(&Host::new(api), hub, dir, rewriter, Some(&picture.frame)).await.map(|(_, models)| models).unwrap_or_default());
+    }
+    let job = placement::Job { function: read.estimated(function), here: reads, on: vec![here], ..Default::default() };
+    let Some(asks) = placement::asks(&job, &picture, within, &HashSet::new()) else { return Ok(None) };
+    let said = format!("{} {}", asks.line, asks.detail);
+    match &asks.budget {
+        Some(budget) => Err(Error::new(Kind::Conflict, NO_BUDGET, said).remedy("Agree to that, or to another figure, and run it again.").next(::api::room::sets(budget))),
+        None => Ok(Some(said)),
+    }
 }
 
 /// The machines the project `named` pins its runs to (cl-873), excluding ended ones. It's opened as for any request if nothing has it

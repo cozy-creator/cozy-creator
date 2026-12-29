@@ -332,6 +332,8 @@ fn list(store: Option<&Store>, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&A
             tree: tree.id(),
             bytes,
             held_bytes,
+            // As last measured, once it's told (`reclaim::going`).
+            going_bytes: 0,
             drive_bytes,
             components,
         });

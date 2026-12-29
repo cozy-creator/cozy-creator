@@ -51,7 +51,7 @@ fn sized(path: &std::path::Path, length: u64) {
 }
 
 /// The project's file `hex`, of `length`, on this computer or not, as a version of `name`: its digest.
-fn made(project: &Project, name: &str, kind: &str, hex: &str, length: u64, here: bool) -> String {
+pub(super) fn made(project: &Project, name: &str, kind: &str, hex: &str, length: u64, here: bool) -> String {
     let ending = if kind == "image" { "png" } else { "mp4" };
     let (sha, path) = (format!("sha256:{hex}"), format!("{}/{hex}.{ending}", folder::FILES));
     if here {
