@@ -465,7 +465,8 @@ fn the_boxs_settings_reach_its_shots() {
     });
 }
 
-/// A box saved in the old form renders as it did until its timeline is changed: over a source by its own fields, a section only by its name.
+/// A box saved in the old form renders as it did until its timeline is changed: over a source by its own fields, a section only by its name, and the
+/// whole of it only for who was shown what that makes.
 #[test]
 fn an_old_plan_over_a_source_is_made_only_by_a_sections_name() {
     let goes = super::video_timeline::uses_timeline_executor;
@@ -481,6 +482,40 @@ fn an_old_plan_over_a_source_is_made_only_by_a_sections_name() {
     assert!(!goes(Some(&plan(json!([]), source)), None));
     assert!(!goes(Some(&plan(json!([span("fog", 0, 360)]), Value::Null)), None));
     assert!(goes(Some(&plan(json!([span("fog", 0, 120), span("rain", 120, 360)]), Value::Null)), None), "several shots of their own were refused before");
+}
+
+/// The timeline's own button on such a box: it's shown what that makes, and gets that. Render elsewhere makes the box as it did.
+#[test]
+fn an_old_plan_over_a_source_is_made_for_who_was_shown_it() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let clip = root.path().join("quay.mp4");
+        filmed(&clip, "testsrc2=", 15);
+        let source = project.folder.keep(&clip).unwrap();
+        let old = json!({
+            "version": 1, "frames": 360, "fps": {"num": 24, "den": 1}, "source": {"at": 0, "in": 0, "out": 360, "sha256": source},
+            "generate": [{"id": "fog", "start": 120, "end": 240, "cut": true, "prompt": "Fog fills the room"}],
+        });
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "tool": "_/minimax-h3/generate", "fields": {"prompt": "A quay at noon.", "video_timeline": old}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let film = Film { at: served(&api, &project).await, api, project, told: Default::default(), clip };
+        let will = film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["will_make"]["video"].clone();
+        assert_eq!(will, json!({"shots": ["fog"]}));
+        let store = film.api.projects.store(&film.api, &film.project.id).await.unwrap();
+        for (number, more, tool, words) in [(1, json!({"no_enhance": true}), "minimax-h3/generate", "A quay at noon."), (2, json!({"video_makes": ["fog"]}), "minimax-h3/edit", "Fog fills the room")] {
+            let mut ask = json!({"names": ["Movie"], "on": ["rental"]});
+            ask.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+            let sent = async { while store.run_by_number(number).unwrap().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), sent).await.unwrap_or_else(|_| panic!("run {number} isn't sent: {:?}", film.project.jobs.board().ended));
+            let run = store.run_by_number(number).unwrap().unwrap();
+            let sent = run.spec.payload.as_ref().unwrap().get();
+            assert!(run.target.contains(tool) && sent.contains(words), "{}: {sent}", run.target);
+        }
+        film.api.down().await.unwrap();
+    });
 }
 
 /// An old plan's words can be corrected by typing alone, though its project still holds it in the old form.
