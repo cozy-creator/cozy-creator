@@ -726,8 +726,6 @@ struct PerFrameRaw {
     de_corr: Vec<f32>,
     /// `[3, h, w]` each (Lab): the source, and the generated picture without the grade's part of its drift.
     labs: [Vec<f32>; 2],
-    /// Where light and dark lie as in the source.
-    same_structure: Vec<bool>,
     dit_active: Option<Vec<bool>>,
     safe_roi: MeasurementDecodedRoi,
     stats: FrameStats,
@@ -741,45 +739,93 @@ fn packed(lab: [f32; 3]) -> [u8; 3] {
     [lab[0] * 2.55, lab[1] + 128.0, lab[2] + 128.0].map(|v| (v + 0.5) as u8)
 }
 
-/// How much of each place goes into the source's light, as for pictures ([`Rim`]): the drift goes out beside the edit, of the ground that goes on from there, and of gaps in a new thing. What was painted anew keeps
-/// the colour that was asked for.
-fn drift_goes(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize) -> Vec<f32> {
-    let [source, moved] = &frame.labs;
-    let colour = |of: &[f32], i: usize| [0, 1, 2].map(|c| of[c * h * w + i]);
-    let off = &frame.de_corr;
-    // Beyond what was decoded there's nothing of the model's to go on from.
-    let within = |i: usize| frame.safe_roi.contains(i % w, i / w);
-    let still = |i: usize| alpha[i] < 255 && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E && within(i);
-    let painted = |i: usize| alpha[i] == 255 && within(i);
-    let gaps = in_gaps(source, moved, |i| painted(i) && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E, |i| frame.same_structure[i], still, painted, h, w);
-    let ground = goes_on(|i| colour(moved, i), |i| colour(source, i), still, within, h, w);
-    let over = goes_over(|i| colour(moved, i), |i| off[i] <= VIDEO_COMPOSITE_CHANGED_DELTA_E, |i| if still(i) { 1.0 } else { gaps[i] }, within, [0.25 * reach, 3.0 * reach], h, w);
-    ground.iter().zip(&over).map(|(ground, over)| ground.0.max(*over)).collect()
+/// The part of a frame's small picture in which the edit lies, and a little around it. Nothing else is composited.
+#[derive(Clone, Copy)]
+struct Around { x: usize, y: usize, w: usize, h: usize, of: usize }
+
+impl Around {
+    fn edit(alpha: &[u8], w: usize, h: usize) -> Option<Self> {
+        /// Enough for the blurs, and for some of the ground that's kept on each side.
+        const BESIDE: usize = 12;
+        let (x0, x1, y0, y1) = active_alpha_bounds(alpha, w, h)?;
+        let ([x0, y0], [x1, y1]) = ([x0, y0].map(|v| v.saturating_sub(BESIDE)), [(x1 + BESIDE + 1).min(w), (y1 + BESIDE + 1).min(h)]);
+        Some(Self { x: x0, y: y0, w: x1 - x0, h: y1 - y0, of: w })
+    }
+
+    /// Where in the whole small picture place `i` of this part lies.
+    fn whole(self, i: usize) -> usize {
+        (self.y + i / self.w) * self.of + self.x + i % self.w
+    }
+
+    /// This part of `[3, h, w]`.
+    fn cut(self, planes: &[f32]) -> Vec<f32> {
+        let hw = planes.len() / 3;
+        (0..3).flat_map(|c| (self.y..self.y + self.h).flat_map(move |y| &planes[c * hw + y * self.of + self.x..][..self.w])).copied().collect()
+    }
 }
 
-/// `part` follows the frame before slowly wherever the picture stays as it was, or has moved by a place, so that a gap that's just too small in one frame doesn't
+/// How much of each place goes into the source's light, as for pictures ([`Rim`]): the drift goes out beside the edit, of the ground that goes on from there, and
+/// of gaps in a new thing. What was painted anew keeps the colour that was asked for.
+fn drift_goes(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize) -> Vec<f32> {
+    let mut goes = vec![1.0; w * h];
+    let Some(part) = Around::edit(alpha, w, h) else { return goes };
+    let [source, moved] = [0, 1].map(|k| part.cut(&frame.labs[k]));
+    let hw = part.w * part.h;
+    let colour = |of: &[f32], i: usize| [0, 1, 2].map(|c| of[c * hw + i]);
+    let off: Vec<f32> = (0..hw).map(|i| frame.de_corr[part.whole(i)]).collect();
+    // Beyond what was decoded there's nothing of the model's to go on from.
+    let within: Vec<bool> = (0..hw).map(|i| frame.safe_roi.contains(part.whole(i) % w, part.whole(i) / w)).collect();
+    let within = |i: usize| within[i];
+    let new: Vec<bool> = (0..hw).map(|i| alpha[part.whole(i)] == 255).collect();
+    let still = |i: usize| !new[i] && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E && within(i);
+    let painted = |i: usize| new[i] && within(i);
+    let linear = srgb_u8_to_linear_lut();
+    let brightness = |rgb: &[u8]| -> Vec<f64> { (0..hw).map(|i| { let at = part.whole(i) * 3; f64::from(linear_rgb_to_lab([0, 1, 2].map(|c| linear[usize::from(rgb[at + c])]))[0]) }).collect() };
+    let structure = structures(&brightness(&frame.orig_rgb), &brightness(&frame.gen_rgb), part.h, part.w);
+    let its = |i: usize| painted(i) && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E;
+    let gaps = in_gaps(&source, &moved, its, |i| structure[i].is_some_and(|alike| alike > SAME_STRUCTURE), still, painted, part.h, part.w, h.max(w));
+    let ground = goes_on(|i| colour(&moved, i), |i| colour(&source, i), still, within, part.h, part.w);
+    let over = goes_over(|i| colour(&moved, i), |i| off[i] <= VIDEO_COMPOSITE_CHANGED_DELTA_E, |i| if still(i) { 1.0 } else { gaps[i] }, within, [0.25 * reach, 3.0 * reach], part.h, part.w);
+    for (i, (ground, over)) in ground.iter().zip(&over).enumerate() { goes[part.whole(i)] = ground.0.max(*over); }
+    goes
+}
+
+/// `goes` follows the frame before slowly wherever the picture stays as it was, or has moved by a place, so that a gap that's just too small in one frame doesn't
 /// blink.
-fn steady(part: &mut [f32], frame: &PerFrameRaw, before: &[f32], frame_before: &PerFrameRaw, w: usize, h: usize) {
+fn steady(goes: &mut [f32], alpha: &[u8], frame: &PerFrameRaw, before: &[f32], frame_before: &PerFrameRaw, w: usize, h: usize) {
     /// So much of the frame before stays: half of a change is through after three frames.
     const STAYS: f32 = 0.8;
     let hw = w * h;
+    let Some(part) = Around::edit(alpha, w, h) else { return };
     if frame.labs[1].len() != 3 * hw || frame_before.labs[1].len() != 3 * hw || before.len() != hw { return; }
     let colour = |of: &PerFrameRaw, i: usize| [0, 1, 2].map(|c| of.labs[1][c * hw + i]);
-    part.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, part) in row.iter_mut().enumerate() {
+    goes[part.y * w..(part.y + part.h) * w].par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let y = part.y + y;
+        for x in part.x..part.x + part.w {
             let is = colour(frame, y * w + x);
-            let around = (y.saturating_sub(1)..(y + 2).min(h)).flat_map(|y| (x.saturating_sub(1)..(x + 2).min(w)).map(move |x| y * w + x));
-            let (off, was) = around.map(|k| (apart(is, colour(frame_before, k)), before[k])).fold((f32::INFINITY, 0.0), |a, b| if b.0 < a.0 { b } else { a });
-            *part += (was - *part) * STAYS * fades(off, SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
+            let mut best = (apart(is, colour(frame_before, y * w + x)), before[y * w + x]);
+            if best.0 > SAME_DELTA_E {
+                for k in (y.saturating_sub(1)..(y + 2).min(h)).flat_map(|y| (x.saturating_sub(1)..(x + 2).min(w)).map(move |x| y * w + x)) {
+                    let off = apart(is, colour(frame_before, k));
+                    if off < best.0 { best = (off, before[k]); }
+                }
+            }
+            row[x] += (best.1 - row[x]) * STAYS * fades(best.0, SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
         }
     });
 }
 
-fn drift_map(frame: &PerFrameRaw, part: &[f32], w: usize, h: usize) -> Result<DriftMap> {
-    let hw = w * h;
-    if part.iter().all(|&part| part <= 0.0) { return Ok(vec![[0; 5]; hw]); }
-    let rim = Rim::of(part, &frame.labs[1], h, w)?;
-    Ok((0..hw).map(|i| { let [l, a, b] = packed([0, 1, 2].map(|c| rim.beside[c * hw + i])); [(rim.whole[i] * 255.0 + 0.5) as u8, (rim.asked[i] * 255.0 + 0.5) as u8, l, a, b] }).collect())
+fn drift_map(frame: &PerFrameRaw, alpha: &[u8], goes: &[f32], w: usize, h: usize) -> Result<DriftMap> {
+    let mut map = vec![[0; 5]; w * h];
+    let Some(part) = Around::edit(alpha, w, h) else { return Ok(map) };
+    let hw = part.w * part.h;
+    let goes: Vec<f32> = (0..hw).map(|i| goes[part.whole(i)]).collect();
+    let rim = Rim::of(&goes, &part.cut(&frame.labs[1]), part.h, part.w, h.max(w))?;
+    for i in 0..hw {
+        let [l, a, b] = packed([0, 1, 2].map(|c| rim.beside[c * hw + i]));
+        map[part.whole(i)] = [(rim.whole[i] * 255.0 + 0.5) as u8, (rim.asked[i] * 255.0 + 0.5) as u8, l, a, b];
+    }
+    Ok(map)
 }
 
 #[inline]
@@ -1123,7 +1169,6 @@ fn analyze_measurement_frame(
             cleaned_core: vec![false; hw],
             de_corr: vec![0.0_f32; hw],
             labs: [Vec::new(), Vec::new()],
-            same_structure: Vec::new(),
             dit_active,
             safe_roi,
             stats: FrameStats {
@@ -1422,7 +1467,6 @@ fn analyze_measurement_frame(
         raw_core
     };
 
-    let same_structure = structures(&orig_chw, &gen_chw, mh, mw).into_iter().map(|alike| alike.is_some_and(|alike| alike > SAME_STRUCTURE)).collect();
     Ok(PerFrameRaw {
         orig_rgb,
         gen_rgb,
@@ -1431,7 +1475,6 @@ fn analyze_measurement_frame(
         cleaned_core,
         de_corr,
         labs: [orig_lab, corr_lab],
-        same_structure,
         dit_active,
         safe_roi,
         stats: FrameStats {
@@ -1521,7 +1564,7 @@ fn finalize_window_frame(
     let cur = &window[center];
     let smoothed_grade = smooth_grade_window(window, center, cfg.color_ema_radius);
     if cur.stats.skipped_by_dit {
-        return (vec![0u8; hw], vec![0.0; hw], smoothed_grade, None, 0.0);
+        return (vec![0u8; hw], vec![1.0; hw], smoothed_grade, None, 0.0);
     }
 
     let mut core = vec![false; hw];
@@ -1571,7 +1614,7 @@ fn finalize_window_frame(
     }
 
     if core_count == 0 {
-        return (vec![0u8; hw], vec![0.0; hw], smoothed_grade, None, 0.0);
+        return (vec![0u8; hw], vec![1.0; hw], smoothed_grade, None, 0.0);
     }
 
     // 2. Gentle isotropic L2 morphological closing (fills interior holes inside edited subjects
@@ -1920,7 +1963,7 @@ impl<'a> Pass1Runner<'a> {
         let results: Vec<_> = (first..ready_end).into_par_iter().map(|center| finalize_window_frame(slice, center, mw, mh, &cfg)).collect();
         let mut parts = Vec::with_capacity(results.len());
         for (center, (alpha, mut part, grade, ring, efrac)) in (first..).zip(results) {
-            if center > 0 { steady(&mut part, &slice[center], &self.part_before, &slice[center - 1], mw, mh); }
+            if center > 0 { steady(&mut part, &alpha, &slice[center], &self.part_before, &slice[center - 1], mw, mh); }
             self.part_before.clone_from(&part);
             parts.push(part);
             self.alpha_maps.push(alpha);
@@ -1928,7 +1971,7 @@ impl<'a> Pass1Runner<'a> {
             self.raw_rings.push(ring);
             self.edited_frac_sum += efrac;
         }
-        let maps: Result<Vec<DriftMap>> = parts.par_iter().zip(first..ready_end).map(|(part, center)| drift_map(&slice[center], part, mw, mh)).collect();
+        let maps: Result<Vec<DriftMap>> = parts.par_iter().zip(first..ready_end).zip(&self.alpha_maps[self.drift_maps.len()..]).map(|((part, center), alpha)| drift_map(&slice[center], alpha, part, mw, mh)).collect();
         self.drift_maps.extend(maps?);
         self.next_to_finalize = ready_end;
 

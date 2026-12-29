@@ -465,7 +465,7 @@ fn compute_keep_plan(
 
     // Beyond an outpaint's mask everything is new, and that's no difference of the original's rim.
     let within: Vec<f32> = moved.iter().zip(&small_source).enumerate().map(|(i, (new, own))| if is_valid(i % shw) { *new } else { *own }).collect();
-    let structure = structures(&small_source, &within, sh, sw);
+    let structure = structures(&brightness(&small_source), &brightness(&within), sh, sw);
     let restructured: Vec<bool> = structure.iter().map(|alike| alike.is_some_and(|alike| alike < 0.35)).collect();
     let compared = |i: usize| is_valid(i) && nearest(i) == i && !restructured[i];
     let off = |line: [[f32; 2]; 3], most: f32| -> Vec<f32> {
@@ -577,7 +577,7 @@ fn compute_keep_plan(
     let shade = cfg.shade_match.then(|| {
         let still = |i: usize| !core[i] && is_valid(i) && de_corr[i] < cfg.still_delta_e;
         let its = |i: usize| core[i] && is_valid(i) && de_corr[i] < cfg.still_delta_e;
-        let gaps = in_gaps(&lab_source, &lab_moved, its, |i| structure[nearest(i)].is_some_and(|alike| alike > SAME_STRUCTURE), still, |i| core[i] && is_valid(i), sh, sw);
+        let gaps = in_gaps(&lab_source, &lab_moved, its, |i| structure[nearest(i)].is_some_and(|alike| alike > SAME_STRUCTURE), still, |i| core[i] && is_valid(i), sh, sw, sh.max(sw));
         Shade::of(&lab_source, &lab_moved, even, &de_corr, still, |i| gaps[i], is_valid, total_reach, sh, sw)
     }).transpose()?;
 
@@ -2049,7 +2049,7 @@ impl Shade {
             }
         }
         let part: Vec<f32> = ground.iter().zip(&beside).map(|(ground, beside)| ground.0.max(*beside)).collect();
-        let rim = Rim::of(&part, moved, h, w)?;
+        let rim = Rim::of(&part, moved, h, w, h.max(w))?;
         near[3 * hw..4 * hw].copy_from_slice(&rim.whole);
         near.extend(rim.asked);
         Ok(Self { even, near, beside: rim.beside, h, w })
@@ -2134,9 +2134,9 @@ pub(crate) struct Rim {
 }
 
 impl Rim {
-    /// `part` is how much of each place goes there, `moved` the model's picture (Lab).
-    pub(crate) fn of(part: &[f32], moved: &[f32], h: usize, w: usize) -> Result<Self> {
-        let (hw, rim) = (h * w, (RIM * h.max(w) / 512).max(1));
+    /// `part` is how much of each place goes there, `moved` the model's picture (Lab), `side` the longer side of the whole small picture.
+    pub(crate) fn of(part: &[f32], moved: &[f32], h: usize, w: usize, side: usize) -> Result<Self> {
+        let (hw, rim) = (h * w, (RIM * side / 512).max(1));
         let nearby = |pick: fn(f32, f32) -> f32| {
             let over = |of: &[f32], line: &dyn Fn(usize) -> (usize, usize, usize, usize)| -> Vec<f32> {
                 (0..hw).map(|i| { let (at, n, first, by) = line(i); let [from, to] = around(at, n, rim); (from..to).map(|k| of[first + k * by]).reduce(pick).unwrap_or(0.0) }).collect()
@@ -2155,10 +2155,11 @@ pub(crate) const SAME_STRUCTURE: f64 = 0.8;
 
 /// How far each place within what was `painted` is the original's all the same (`its`): between the legs of somebody new there's still the original's floor. It
 /// has the `same_structure`, so it's no new thing that only looks like it; or it's like the original's up to its edges, as a plain wall is, or like what's
-/// `kept` beside it.
-pub(crate) fn in_gaps(source: &[f32], moved: &[f32], its: impl Fn(usize) -> bool, same_structure: impl Fn(usize) -> bool, kept: impl Fn(usize) -> bool, painted: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<f32> {
+/// `kept` beside it. `side` is the longer side of the whole small picture.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn in_gaps(source: &[f32], moved: &[f32], its: impl Fn(usize) -> bool, same_structure: impl Fn(usize) -> bool, kept: impl Fn(usize) -> bool, painted: impl Fn(usize) -> bool, h: usize, w: usize, side: usize) -> Vec<f32> {
     let colour = |of: &[f32], i: usize| [0, 1, 2].map(|c| of[c * h * w + i]);
-    let mut gaps = whole_gaps(|i| colour(moved, i), |i| colour(source, i), &its, kept, painted, h, w);
+    let mut gaps = whole_gaps(|i| colour(moved, i), |i| colour(source, i), &its, kept, painted, h, w, side);
     (0..h * w).filter(|&i| its(i) && same_structure(i)).for_each(|i| gaps[i] = 1.0);
     gaps
 }
@@ -2170,9 +2171,10 @@ const EDGE_DELTA_E: f32 = 2.0;
 /// or right, above or below: the wall behind somebody new, also where somebody else stood before it. Or one gets anywhere in it from what's `alike` in the
 /// original without an edge there (`was`) either, also into a shadow. A new thing of which a part happens to look like what was there has the original's edges
 /// under it.
-fn whole_gaps(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], alike: impl Fn(usize) -> bool, kept: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<f32> {
+#[allow(clippy::too_many_arguments)]
+fn whole_gaps(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], alike: impl Fn(usize) -> bool, kept: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, h: usize, w: usize, side: usize) -> Vec<f32> {
     // Anything smaller stands for nothing: 5 pixels by 5 of 512.
-    let least = (5 * h.max(w) / 512).pow(2);
+    let least = (5 * side / 512).pow(2);
     let beside = |i: usize| [(i % w > 0, i.wrapping_sub(1)), (i % w + 1 < w, i + 1), (i >= w, i.wrapping_sub(w)), (i + w < h * w, i + w)].into_iter().filter(|(inside, _)| *inside).map(|(_, k)| k);
     // Everything one gets to from `area` by the steps that `goes` allows.
     let all = |mut area: Vec<usize>, seen: &mut [bool], goes: &dyn Fn(usize, usize) -> bool| -> Vec<usize> {
@@ -2317,12 +2319,12 @@ fn handed_back(own: &[f32], made: &[f32], h: usize, w: usize, line: [[f32; 2]; 3
     Ok((0.6..1.4).contains(&(middle(&after) / middle(&before))))
 }
 
-/// How alike light and dark lie in two pictures (`[3, h, w]` sRGB) around each pixel, from -1 to 1, whatever light or colour each is in. Nothing where neither
+/// How alike light and dark (L*) lie in two pictures around each pixel, from -1 to 1, whatever light each is in. Nothing where neither
 /// has any structure, as on a wall or in a sky.
-pub(crate) fn structures(a: &[f32], b: &[f32], h: usize, w: usize) -> Vec<Option<f64>> {
+pub(crate) fn structures(a: &[f64], b: &[f64], h: usize, w: usize) -> Vec<Option<f64>> {
     /// The least that brightness has to vary to be a structure.
     const STRUCTURE: f64 = 9.0;
-    alike(&brightness(a), &brightness(b), h, w, 6).into_iter().map(|(varies, alike)| (varies > STRUCTURE).then_some(alike)).collect()
+    alike(a, b, h, w, 6).into_iter().map(|(varies, alike)| (varies > STRUCTURE).then_some(alike)).collect()
 }
 
 /// `enlarged` (`[3, h, w]` sRGB) is an original enlarged from the size `own`. Scaled down to that again it stays the original; what's finer comes from
