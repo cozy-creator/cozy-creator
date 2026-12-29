@@ -751,23 +751,28 @@ fn drift_goes(frame: &PerFrameRaw, alpha: &[u8], reach: f32, w: usize, h: usize)
     let within = |i: usize| frame.safe_roi.contains(i % w, i / w);
     let still = |i: usize| alpha[i] < 255 && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E && within(i);
     let painted = |i: usize| alpha[i] == 255 && within(i);
-    let gaps = in_gaps(source, moved, |i| painted(i) && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E, |i| frame.same_structure[i], painted, h, w);
+    let gaps = in_gaps(source, moved, |i| painted(i) && off[i] < VIDEO_COMPOSITE_STILL_DELTA_E, |i| frame.same_structure[i], still, painted, h, w);
     let ground = goes_on(|i| colour(moved, i), |i| colour(source, i), still, within, h, w);
     let over = goes_over(|i| colour(moved, i), |i| off[i] <= VIDEO_COMPOSITE_CHANGED_DELTA_E, |i| if still(i) { 1.0 } else { gaps[i] }, within, [0.25 * reach, 3.0 * reach], h, w);
     ground.iter().zip(&over).map(|(ground, over)| ground.0.max(*over)).collect()
 }
 
-/// `part` follows the frame before slowly wherever the picture stays as it was, so that a gap that's just too small in one frame doesn't blink.
-fn steady(part: &mut [f32], frame: &PerFrameRaw, before: &[f32], frame_before: &PerFrameRaw) {
+/// `part` follows the frame before slowly wherever the picture stays as it was, or has moved by a place, so that a gap that's just too small in one frame doesn't
+/// blink.
+fn steady(part: &mut [f32], frame: &PerFrameRaw, before: &[f32], frame_before: &PerFrameRaw, w: usize, h: usize) {
     /// So much of the frame before stays: half of a change is through after three frames.
     const STAYS: f32 = 0.8;
-    let hw = part.len();
+    let hw = w * h;
     if frame.labs[1].len() != 3 * hw || frame_before.labs[1].len() != 3 * hw || before.len() != hw { return; }
-    for i in 0..hw {
-        let colour = |of: &PerFrameRaw| [0, 1, 2].map(|c| of.labs[1][c * hw + i]);
-        let stays = STAYS * fades(apart(colour(frame), colour(frame_before)), SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
-        part[i] += (before[i] - part[i]) * stays;
-    }
+    let colour = |of: &PerFrameRaw, i: usize| [0, 1, 2].map(|c| of.labs[1][c * hw + i]);
+    part.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, part) in row.iter_mut().enumerate() {
+            let is = colour(frame, y * w + x);
+            let around = (y.saturating_sub(1)..(y + 2).min(h)).flat_map(|y| (x.saturating_sub(1)..(x + 2).min(w)).map(move |x| y * w + x));
+            let (off, was) = around.map(|k| (apart(is, colour(frame_before, k)), before[k])).fold((f32::INFINITY, 0.0), |a, b| if b.0 < a.0 { b } else { a });
+            *part += (was - *part) * STAYS * fades(off, SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
+        }
+    });
 }
 
 fn drift_map(frame: &PerFrameRaw, part: &[f32], w: usize, h: usize) -> Result<DriftMap> {
@@ -1915,7 +1920,7 @@ impl<'a> Pass1Runner<'a> {
         let results: Vec<_> = (first..ready_end).into_par_iter().map(|center| finalize_window_frame(slice, center, mw, mh, &cfg)).collect();
         let mut parts = Vec::with_capacity(results.len());
         for (center, (alpha, mut part, grade, ring, efrac)) in (first..).zip(results) {
-            if center > 0 { steady(&mut part, &slice[center], &self.part_before, &slice[center - 1]); }
+            if center > 0 { steady(&mut part, &slice[center], &self.part_before, &slice[center - 1], mw, mh); }
             self.part_before.clone_from(&part);
             parts.push(part);
             self.alpha_maps.push(alpha);

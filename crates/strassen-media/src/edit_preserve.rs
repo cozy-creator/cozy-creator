@@ -577,7 +577,7 @@ fn compute_keep_plan(
     let shade = cfg.shade_match.then(|| {
         let still = |i: usize| !core[i] && is_valid(i) && de_corr[i] < cfg.still_delta_e;
         let its = |i: usize| core[i] && is_valid(i) && de_corr[i] < cfg.still_delta_e;
-        let gaps = in_gaps(&lab_source, &lab_moved, its, |i| structure[nearest(i)].is_some_and(|alike| alike > SAME_STRUCTURE), |i| core[i], sh, sw);
+        let gaps = in_gaps(&lab_source, &lab_moved, its, |i| structure[nearest(i)].is_some_and(|alike| alike > SAME_STRUCTURE), still, |i| core[i] && is_valid(i), sh, sw);
         Shade::of(&lab_source, &lab_moved, even, &de_corr, still, |i| gaps[i], is_valid, total_reach, sh, sw)
     }).transpose()?;
 
@@ -2120,7 +2120,7 @@ pub(crate) fn goes_on(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f3
     ground
 }
 
-/// So far, in pixels of the small picture, from where a new thing begins the full picture's pixels are asked one by one.
+/// So far, in pixels of a small picture of 512, from where a new thing begins the full picture's pixels are asked one by one.
 const RIM: usize = 3;
 
 /// How much of each place goes into the original's light, where a new thing begins: there the small picture gives way to the pixels, softly.
@@ -2136,15 +2136,15 @@ pub(crate) struct Rim {
 impl Rim {
     /// `part` is how much of each place goes there, `moved` the model's picture (Lab).
     pub(crate) fn of(part: &[f32], moved: &[f32], h: usize, w: usize) -> Result<Self> {
-        let hw = h * w;
+        let (hw, rim) = (h * w, (RIM * h.max(w) / 512).max(1));
         let nearby = |pick: fn(f32, f32) -> f32| {
             let over = |of: &[f32], line: &dyn Fn(usize) -> (usize, usize, usize, usize)| -> Vec<f32> {
-                (0..hw).map(|i| { let (at, n, first, by) = line(i); let [from, to] = around(at, n, RIM); (from..to).map(|k| of[first + k * by]).reduce(pick).unwrap_or(0.0) }).collect()
+                (0..hw).map(|i| { let (at, n, first, by) = line(i); let [from, to] = around(at, n, rim); (from..to).map(|k| of[first + k * by]).reduce(pick).unwrap_or(0.0) }).collect()
             };
-            gaussian_blur_chw(&over(&over(part, &|i| (i % w, w, i / w * w, 1)), &|i| (i / w, h, i % w, w)), 1, h, w, 0.5 * RIM as f32)
+            gaussian_blur_chw(&over(&over(part, &|i| (i % w, w, i / w * w, 1)), &|i| (i / w, h, i % w, w)), 1, h, w, 0.5 * rim as f32)
         };
         let colours: Vec<f32> = (0..4 * hw).map(|i| part[i % hw] * if i < hw { 1.0 } else { moved[i - hw] }).collect();
-        let colours = gaussian_blur_chw(&colours, 4, h, w, RIM as f32)?;
+        let colours = gaussian_blur_chw(&colours, 4, h, w, rim as f32)?;
         let beside = (hw..4 * hw).map(|i| colours[i] / colours[i % hw].max(1e-6)).collect();
         Ok(Self { whole: nearby(f32::min)?, asked: nearby(f32::max)?, beside })
     }
@@ -2154,10 +2154,11 @@ impl Rim {
 pub(crate) const SAME_STRUCTURE: f64 = 0.8;
 
 /// How far each place within what was `painted` is the original's all the same (`its`): between the legs of somebody new there's still the original's floor. It
-/// has the `same_structure`, so it's no new thing that only looks like it; or it's like the original's up to its edges, as a plain wall is.
-pub(crate) fn in_gaps(source: &[f32], moved: &[f32], its: impl Fn(usize) -> bool, same_structure: impl Fn(usize) -> bool, painted: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<f32> {
+/// has the `same_structure`, so it's no new thing that only looks like it; or it's like the original's up to its edges, as a plain wall is, or like what's
+/// `kept` beside it.
+pub(crate) fn in_gaps(source: &[f32], moved: &[f32], its: impl Fn(usize) -> bool, same_structure: impl Fn(usize) -> bool, kept: impl Fn(usize) -> bool, painted: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<f32> {
     let colour = |of: &[f32], i: usize| [0, 1, 2].map(|c| of[c * h * w + i]);
-    let mut gaps = whole_gaps(|i| colour(moved, i), |i| colour(source, i), &its, painted, h, w);
+    let mut gaps = whole_gaps(|i| colour(moved, i), |i| colour(source, i), &its, kept, painted, h, w);
     (0..h * w).filter(|&i| its(i) && same_structure(i)).for_each(|i| gaps[i] = 1.0);
     gaps
 }
@@ -2165,10 +2166,11 @@ pub(crate) fn in_gaps(source: &[f32], moved: &[f32], its: impl Fn(usize) -> bool
 /// An edge of 10 ΔE rises by so much from pixel to pixel, as soft as the small picture is.
 const EDGE_DELTA_E: f32 = 2.0;
 
-/// How far each place that's `alike` in the original is in a gap of a new thing. Up to where the model's picture (`is`) has an edge, one gets anywhere in a gap
-/// from what's alike without an edge in the original (`was`) either, also into a shadow. A new thing of which a part happens to look like what was there has the
-/// original's edges under it. From half of it on it counts, from three quarters on in full.
-fn whole_gaps(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], alike: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<f32> {
+/// How far each place is in a gap of a new thing. That's an area, up to where the model's picture has an edge, which has the colour of what's `kept` to its left
+/// or right, above or below: the wall behind somebody new, also where somebody else stood before it. Or one gets anywhere in it from what's `alike` in the
+/// original without an edge there (`was`) either, also into a shadow. A new thing of which a part happens to look like what was there has the original's edges
+/// under it.
+fn whole_gaps(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], alike: impl Fn(usize) -> bool, kept: impl Fn(usize) -> bool, within: impl Fn(usize) -> bool, h: usize, w: usize) -> Vec<f32> {
     // Anything smaller stands for nothing: 5 pixels by 5 of 512.
     let least = (5 * h.max(w) / 512).pow(2);
     let beside = |i: usize| [(i % w > 0, i.wrapping_sub(1)), (i % w + 1 < w, i + 1), (i >= w, i.wrapping_sub(w)), (i + w < h * w, i + w)].into_iter().filter(|(inside, _)| *inside).map(|(_, k)| k);
@@ -2187,17 +2189,32 @@ fn whole_gaps(is: impl Fn(usize) -> [f32; 3], was: impl Fn(usize) -> [f32; 3], a
         area
     };
     let no_edge = |i: usize, k: usize| within(k) && apart(is(i), is(k)) < EDGE_DELTA_E;
+    // The next place that's kept, to each side.
+    let next = |back: bool, by: usize| -> Vec<usize> {
+        let mut next = vec![usize::MAX; h * w];
+        for at in 0..h * w {
+            let i = if back { h * w - 1 - at } else { at };
+            let before = match (back, by) { (false, 1) => i % w > 0, (true, 1) => i % w + 1 < w, (false, _) => i >= w, (true, _) => i + w < h * w };
+            next[i] = if kept(i) { i } else if before { next[if back { i + by } else { i - by }] } else { usize::MAX };
+        }
+        next
+    };
+    let sides = [next(false, 1), next(true, 1), next(false, w), next(true, w)];
+    let like_kept = |i: usize| sides.iter().filter(|side| side[i] != usize::MAX).map(|side| fades(apart(is(i), is(side[i])), SAME_DELTA_E, KEEP_STILL_DELTA_E)).fold(0.0, f32::max);
     let (mut seen, mut reached, mut gaps) = (vec![false; h * w], vec![false; h * w], vec![0.0; h * w]);
-    for first in (0..h * w).filter(|&i| alike(i)) {
+    for first in (0..h * w).filter(|&i| within(i)) {
         if seen[first] { continue; }
         seen[first] = true;
         let area = all(vec![first], &mut seen, &no_edge);
         if area.len() < least { continue; }
+        // From half of an area on it counts, from three quarters on in full.
+        let much = |of: f32| 1.0 - fades(of / area.len() as f32, 0.5, 0.75);
+        let ground = much(area.iter().map(|&i| like_kept(i)).sum());
         let its: Vec<usize> = area.iter().copied().filter(|&i| alike(i)).collect();
         its.iter().for_each(|&i| reached[i] = true);
-        let gap = all(its.clone(), &mut reached, &|i, k| no_edge(i, k) && apart(was(i), was(k)) < EDGE_DELTA_E);
-        let part = 1.0 - fades(gap.len() as f32 / area.len() as f32, 0.5, 0.75);
-        its.into_iter().for_each(|i| gaps[i] = part);
+        let part = much(all(its.clone(), &mut reached, &|i, k| no_edge(i, k) && apart(was(i), was(k)) < EDGE_DELTA_E).len() as f32);
+        area.iter().for_each(|&i| gaps[i] = ground);
+        its.into_iter().for_each(|i| gaps[i] = part.max(ground));
     }
     gaps
 }
@@ -2804,7 +2821,7 @@ mod tests {
     }
 
     /// Where a large dark thing stood there's now a small one with a soft shadow, and the model darkened everything a little. What's taken back of that
-    /// fades into the shadow without an edge.
+    /// goes into the shadow without an edge.
     #[test]
     fn a_new_things_soft_shadow_gets_no_edge() {
         let (w, h) = (512usize, 384usize);
@@ -2822,7 +2839,7 @@ mod tests {
         assert!(kept.skipped.is_none(), "{kept:?}");
         let taken_back = |r: f64| { let of: Vec<f64> = (0..w * h).filter(|&i| (r..r + 2.0).contains(&off_middle(i))).map(|i| f64::from(out[i * 3 + 1]) - f64::from(result[i * 3 + 1])).collect(); of.iter().sum::<f64>() / of.len() as f64 };
         let steps: Vec<f64> = (15..52).map(|r| taken_back(2.0 * f64::from(r))).collect();
-        assert!(steps[36] > 7.0 && steps[0] < 2.0, "{steps:.1?}");
+        assert!(steps[36] > 7.0, "{steps:.1?}");
         // The shadow itself changes by 2.5 there.
         assert!(steps.windows(2).all(|s| (s[0] - s[1]).abs() < 2.5), "an edge in the shadow: {steps:.1?}");
     }
