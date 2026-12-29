@@ -11,12 +11,16 @@ export interface ApprovalSummary {
 /** A machine as a person reads it. */
 const machineName = (name: string) => (name === "local" ? "this computer" : name)
 
+const capital = (words: string) => words.charAt(0).toUpperCase() + words.slice(1)
+
 /** Build the plain-sight approval summary shown BEFORE clicking Start (never hidden in a tooltip). */
 export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary {
   const shotsText = loop.shots.map((s) => (s.label?.trim() ? `${s.label.trim()} (${s.id})` : s.id)).join(", ") || "No shots selected"
   const tries = loop.max_retries_per_shot
   const again = tries === 0 ? "no second tries" : tries === 1 ? "one second try per shot" : `${tries} more tries per shot`
   const each = loop.shots.map((s) => `${s.label?.trim() || s.id} ${about(s.render_ms ?? 0)}`).join(", ")
+  const parts = loop.shots.length > 1 ? `: ${each}${loop.answers_counted ? ", and Qwen4's looks" : ""}` : loop.answers_counted ? " with Qwen4's looks" : ""
+  const onTop = [!loop.answers_counted && "Qwen4's looks", tries > 0 && "second tries"].filter(Boolean).join(" and ")
   return {
     shotsText,
     mayRewriteScriptsText: loop.shots.length > 0 ? `Qwen4 may change the words of: ${shotsText}` : shotsText,
@@ -25,7 +29,7 @@ export function describeApprovalSummary(loop: DirectorLoopView): ApprovalSummary
       ? "Not known yet: no GPU machine is ready, and this never rents one"
       : loop.left_ms == null
         ? `Not known yet on ${machineName(loop.target_machine)}`
-        : `${loop.shots.length > 1 ? `${each}; ` : ""}${about(loop.left_ms)}${loop.shots.length > 1 ? " in all" : ""} on ${machineName(loop.target_machine)}, ${loop.answers_counted ? "with Qwen4's looks and without second tries" : "without second tries and Qwen4's looks"}`,
+        : `${capital(about(loop.left_ms))} on ${machineName(loop.target_machine)}${parts}.${onTop && ` Longer with ${onTop}.`}`,
   }
 }
 

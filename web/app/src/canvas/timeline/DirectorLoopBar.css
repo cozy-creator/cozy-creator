@@ -45,7 +45,13 @@
   gap: 8px;
 }
 
+.dl-scope .dl-row {
+  align-items: baseline;
+  flex-wrap: nowrap;
+}
+
 .dl-label {
+  flex: none;
   color: var(--mute, inherit);
   font-weight: 500;
 }

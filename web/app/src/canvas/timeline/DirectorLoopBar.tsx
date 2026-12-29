@@ -231,7 +231,7 @@ export function DirectorLoopBar({
             <span data-testid="director-loop-max-renders">{approval.limitText}</span>
           </div>
           <div className="dl-row">
-            <span className="dl-label">Rendering takes:</span>
+            <span className="dl-label">It takes:</span>
             <span data-testid="director-loop-estimate">{approval.timeText}</span>
           </div>
           {loop.status_message && <div className="dl-msg" role="status">{loop.status_message}</div>}
