@@ -48,7 +48,7 @@ impl From<RemoveBackgroundFormat> for ImageFormat {
 pub struct RemoveBackgroundInput {
     #[cozy(staged_media(image), alias = "picture", alias = "input")]
     pub image: StagedMedia,
-    #[cozy(choice, default, alias = "mode")]
+    #[cozy(choice, default, alias = "mode", extra_json = "{\"label\":\"Background\"}")]
     pub output_mode: RemoveBackgroundMode,
     #[cozy(choice, default, hidden)]
     pub output_format: RemoveBackgroundFormat,
