@@ -289,6 +289,14 @@ fn key(source: &Path, range: Range, fps: f64) -> Option<String> {
     Some(hex::encode(Sha256::digest(named.as_bytes()))[..16].to_owned())
 }
 
+/// How much of its source's name a clip's has.
+const STEM: usize = 48;
+
+/// Whether the clip called `name` was cut from the project's file of this hash.
+pub(crate) fn is_of(name: &str, sha256: &str) -> bool {
+    sha256.trim_start_matches("sha256:").get(..STEM).is_some_and(|start| name.starts_with(start))
+}
+
 /// The source's name, as a clip's file name starts.
 fn stem(source: &Path) -> String {
     let stem = source
@@ -304,13 +312,14 @@ fn stem(source: &Path) -> String {
                 '_'
             }
         })
-        .take(48)
+        .take(STEM)
         .collect();
     if kept.is_empty() { "clip".into() } else { kept }
 }
 
-/// Removes clips not sent for `UNUSED`.
+/// Removes clips not sent for `UNUSED`. A project's stay: they tell which of its files are pieces of a film, for when that is deleted (`project/copies.rs`).
 fn sweep(dir: &Path) {
+    if dir.parent().is_some_and(|parent| parent.ends_with(crate::private_io::OWN)) { return; }
     let before = SystemTime::now() - UNUSED;
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let unused = entry

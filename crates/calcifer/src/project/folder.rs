@@ -26,6 +26,7 @@ use tracing::{info, warn};
 use tensorfs::err::{Code, Refusal};
 
 use super::{
+    copies::Copies,
     db::{self, CardRow, Extra, Stored},
     graph::name_key,
     owed::{List, OnItsWay},
@@ -42,6 +43,9 @@ pub(super) const UNREAD: &str = "unread";
 const MACHINES: &str = "machines";
 /// Those of `MACHINES` that ended last, while no run has said so.
 const MACHINES_ENDED: &str = "machines_ended";
+/// `meta`'s key of the copies of what was deleted for good (`copies`): none, from a Cozy that left them, `owed` or `gone`.
+const COPIES: &str = "copies";
+const COPIES_GONE: &str = "gone";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
 const APPEARANCE: &str = "appearance";
 
@@ -2184,6 +2188,32 @@ impl Folder {
         })
     }
 
+    /// `copies`: whether what was deleted for good still has some.
+    pub(super) fn copies(&self) -> Result<Copies, Error> {
+        let kept = self.reading_db(|conn| db::try_meta(conn, COPIES))?.map_err(|why| Error::new(Kind::Unavailable, "project_db", why.to_string()))?;
+        Ok(match kept.as_deref() {
+            None => Copies::NeverLooked,
+            Some(COPIES_GONE) => Copies::Gone,
+            Some(_) => Copies::Owed,
+        })
+    }
+
+    /// In the act that takes a file out of `files/`: its copies are to follow, by the next Cozy if this one stops.
+    pub(super) fn owe_copies(&self) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((COPIES.to_owned(), Some("owed".to_owned())));
+            Ok(())
+        })
+    }
+
+    pub(super) fn copies_gone(&self) -> Result<(), Error> {
+        self.write_past(|conn| db::set_meta(conn, &self.db(), COPIES, Some(COPIES_GONE)))
+    }
+
+    /// As a Cozy left it that knew nothing of the copies.
+    #[cfg(test)]
+    pub(super) fn copies_unknown(&self) { self.write_past(|conn| db::set_meta(conn, &self.db(), COPIES, None)).unwrap(); }
+
     /// Its last machines, `named`, have ended: it has none chosen, which its next run says ([`Self::machines_ended`]).
     pub(crate) fn end_machines(&self, named: &[String]) -> Result<(), Error> {
         self.act(|| {
@@ -3500,7 +3530,7 @@ impl Folder {
         })?;
         self.drop_unused(&gone)?;
         let here = self.lock()?.files;
-        super::purge::forget_derived(&self.dir, &gone.into_iter().filter(|sha256| !here.contains_key(sha256)).collect(), &[]);
+        super::purge::forget_derived(&self.dir, &gone.into_iter().filter(|sha256| !here.contains_key(sha256)).collect());
         Ok(())
     }
 

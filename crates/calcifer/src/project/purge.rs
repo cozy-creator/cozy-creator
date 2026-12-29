@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use super::{
-    Doc, cut_name, draft_takes,
+    Doc, copies::{self, Left}, cut_name, draft_takes,
     folder::{Folder, Lock, RunFile, TOMBSTONE},
     graph, history, media_refs, now_ms, vault,
 };
@@ -90,7 +90,7 @@ pub(crate) fn forget(store: &crate::store::Store, id: &str) {
 /// loaded it again for a purge).
 pub(crate) fn opened(id: &str, folder: &Folder) {
     let set_aside = folder.reading_lock(|lock| lock.assets.keys().any(|key| key.contains(TOMBSTONE)));
-    if !matches!(set_aside, Ok(false)) {
+    if !matches!(set_aside, Ok(false)) || !matches!(folder.copies(), Ok(copies::Copies::Gone)) {
         due(id, now_ms());
     }
     if let Ok(Some(at)) = draft_takes::settle(folder, now_ms()) {
@@ -180,7 +180,18 @@ pub(crate) fn start(api: Arc<Api>) {
                     Ok(Some(project)) => match vault::try_admit_root(&project.path) {
                         Ok(Some(access)) => {
                             let (held, id, path) = (api.clone(), id.clone(), project.path);
-                            tokio::task::spawn_blocking(move || purged(&held, &id, &path, access.here())).await.unwrap_or(again)
+                            let (its, at) = (id.clone(), path.clone());
+                            let (next, left) = tokio::task::spawn_blocking(move || purged(&held, &its, &at, access.here())).await.unwrap_or((again, Left::Nothing));
+                            match left {
+                                Left::Nothing => next,
+                                Left::Machine { gone, waits } => match copies::clear_machine(&api, &id, &path, gone, waits).await {
+                                    Ok(true) => next,
+                                    owed => {
+                                        if let Err(error) = owed { warn!(code = %error.code, "what the machine has of a project's deleted files stays for now"); }
+                                        next.into_iter().chain(again).min()
+                                    }
+                                },
+                            }
                         }
                         // Its storage changing now (an unlock's own open asks for this purge, cl-1010): looked at again once it's done.
                         Ok(None) => {
@@ -207,29 +218,29 @@ pub(crate) fn start(api: Arc<Api>) {
     });
 }
 
-/// Where Calcifer's clips of every project's files are.
+/// Where Calcifer's clips are that are in no project.
 pub(super) fn caches(api: &Api) -> [PathBuf; 2] {
     let home = api.machines.hubs.home();
     [home.cache_dir().join("clips"), home.root().join("cache").join("clips")]
 }
 
-/// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later.
-fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64> {
+/// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later. And what's left of the
+/// copies.
+fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> (Option<i64>, Left) {
     let again = || Some(now_ms() + AGAIN.as_millis() as i64);
-    let Ok(dir) = vault::resolve_path(path) else { return again() };
-    let caches = caches(api);
+    let Ok(dir) = vault::resolve_path(path) else { return (again(), Left::Nothing) };
     let folder = Folder::at(&dir);
-    let next = purge(&folder, now_ms(), &caches);
+    let next = purge(&folder, now_ms());
     // After it: its writer makes the table of a project no earlier one opened.
     let drafts = draft_takes::settle(&folder, now_ms());
     if let Some(project) = api.projects.open_now(id) {
         draft_takes::forget(&project);
     }
-    match next.and_then(|next| Ok(next.into_iter().chain(drafts?).min())) {
-        Ok(next) => next,
+    match next.and_then(|next| Ok((next.into_iter().chain(drafts?).min(), copies::clear(api, &folder)?))) {
+        Ok(done) => done,
         Err(error) => {
             warn!(code = %error.code, "a project's deleted boxes' files stay for now");
-            again()
+            (again(), Left::Nothing)
         }
     }
 }
@@ -246,14 +257,14 @@ pub(crate) fn renders(dir: &Path) -> bool {
 pub(crate) async fn past_undo(dir: &Path) {
     let over = async { while renders(dir) { tokio::time::sleep(Duration::from_millis(20)).await } };
     assert!(tokio::time::timeout(Duration::from_secs(60), over).await.is_ok(), "its renders aren't over");
-    purge(&Folder::at(dir), now_ms() + window_ms() + 1, &[]).unwrap();
+    purge(&Folder::at(dir), now_ms() + window_ms() + 1).unwrap();
 }
 
 /// `folder`'s deleted boxes whose undo window ended by `now`, gone for good: each file of theirs that no box still there, nothing on its
-/// way, no run's output and no box Undo can still bring back holds, from `files/`, its record and the `caches` named by its hash, and a
-/// cut's film at the root. A box keeps its name, its id and when, so an Undo of it says its files were removed, until the history no
+/// way, no run's output and no box Undo can still bring back holds, from `files/`, its record and the thumbnails named by its hash, and a
+/// cut's film at the root. Its copies follow (`copies`). A box keeps its name, its id and when, so an Undo of it says its files were removed, until the history no
 /// longer reaches it. When the next is due, if any is.
-pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Option<i64>, Error> {
+pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
     let window = window_ms();
     // Held throughout: a file kept meanwhile isn't deleted.
     let _collecting = folder.collecting();
@@ -317,6 +328,7 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
             .map(|held| cut_name(&held.name))
             .collect();
         let next = std::cell::Cell::new(None);
+        if !gone.is_empty() || !stray.is_empty() { folder.owe_copies()?; }
         folder.update_lock(|lock| {
             for (key, held) in lock.assets.iter_mut().filter(|(key, _)| set_aside(key)) {
                 if gone.contains(key) {
@@ -339,14 +351,9 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         return Ok(next);
     }
     // What's made of them first, so once a file is gone, all of it is.
-    forget_derived(&folder.dir, &freed, caches);
+    forget_derived(&folder.dir, &freed);
     for path in &paths {
-        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
-            && let Err(error) = std::fs::remove_file(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(kind = %error.kind(), "a deleted box's file stays");
-        }
+        remove(path);
     }
     for name in &films {
         let mut comps = Path::new(name).components();
@@ -360,6 +367,16 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         }
     }
     Ok(next)
+}
+
+/// The file at `path` goes; one that can't is said.
+pub(super) fn remove(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+        && let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(kind = %error.kind(), "a file that was deleted for good stays");
+    }
 }
 
 /// Every file something still in the project holds: its boxes' versions, discarded too, their pins and a cut's clips, what's on its way,
@@ -460,22 +477,12 @@ impl Used {
     }
 }
 
-/// What Calcifer made of each of `freed` and keeps by its hash, gone: thumbnails, posters and previews (`<hex>-…`) in the project's own
-/// store, and clips (`<hex>.…`) in Calcifer's caches and a private project's.
-pub(super) fn forget_derived(dir: &Path, freed: &BTreeSet<String>, caches: &[PathBuf]) {
-    if freed.is_empty() {
-        return;
-    }
-    let scope = crate::private_io::of_path(dir).ok().flatten();
-    let private = scope.iter().flat_map(|scope| caches.iter().filter_map(move |cache| crate::private_io::cache(Some(scope), cache.clone(), "clips").ok()));
-    let dirs: Vec<PathBuf> = caches.iter().cloned().chain(private).chain([dir.join(super::thumbs::STORE)]).collect();
+/// What Calcifer made of each of `freed` and keeps by its hash in the project's own store, gone: thumbnails, posters and previews (`<hex>-…`).
+pub(super) fn forget_derived(dir: &Path, freed: &BTreeSet<String>) {
+    if freed.is_empty() { return; }
     let hexes: Vec<&str> = freed.iter().map(|sha256| sha256.trim_start_matches("sha256:")).collect();
-    for cache in dirs {
-        for entry in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if hexes.iter().any(|hex| name.strip_prefix(hex).is_some_and(|rest| rest.starts_with(['-', '.']))) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
+    for entry in std::fs::read_dir(dir.join(super::thumbs::STORE)).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if hexes.iter().any(|hex| name.strip_prefix(hex).is_some_and(|rest| rest.starts_with(['-', '.']))) { remove(&entry.path()); }
     }
 }

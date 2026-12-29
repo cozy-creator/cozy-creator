@@ -1970,6 +1970,13 @@ impl Engine {
         let live = self.with_journal(|j| j.live_runs(&scope.project_id, since_ms))?;
         crate::project_objects::on(&scope, |project| crate::project_objects::needed(project, since_ms, &live))
     }
+    /// `project_objects::forget`, of the project in use. Whether anything is kept for a run that's unfinished or being sent.
+    /// Caller MUST hold `self.hold_objects()`, so no run comes to use one between the looks.
+    pub(crate) fn forget_objects(&self, scope: &api::machine::LocalPrivateStorage, since_ms: i64, gone: &[String]) -> io::Result<bool> {
+        let live = self.with_journal(|j| j.unfinished_project_runs(&scope.project_id))?;
+        let used = crate::project_objects::on(scope, |project| crate::project_objects::forget(project, since_ms, gone, &live))?;
+        Ok(used || !live.is_empty())
+    }
     /// See `Journal::object_releasable`.
     pub(crate) fn object_releasable(&self, sha256: &str, before_ms: i64) -> io::Result<bool> {
         let Some(scope) = crate::private_io::current() else { return self.with_journal(|j| j.object_releasable(sha256, before_ms)) };
