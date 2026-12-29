@@ -553,6 +553,7 @@ pub(crate) async fn install(api: &Arc<Api>, asked: InstallPackageRequest) -> Res
         .await
         .map_err(|e| Error::internal("package_install_task", e.to_string()))??;
     installed.note = note;
+    crate::project::package_came(api);
     Ok(installed)
 }
 

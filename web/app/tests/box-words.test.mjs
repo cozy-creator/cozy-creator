@@ -97,7 +97,12 @@ describe("a box's words say what its model does", () => {
   })
 
   it("an upscale of another package says whose it is", () => {
-    assert.deepEqual(of("<Upscale:Clip>").store.wordsTakenFor("shot"), { clips: [], keyword: "Upscale", by: "SeedVR2" })
+    const says = (runs, text = "<Upscale:Clip>") => project({ tool: H3.id, fields: { prompt: text }, runs }).store.runsElsewhere("shot")
+    assert.deepEqual(says({ tool: SHARP.id, by: "keyword", keyword: "Upscale", on: "Clip" }), { keyword: "Upscale", by: "SeedVR2" })
+    assert.deepEqual(says({ tool: "acme/clean/sharpen", by: "keyword", keyword: "Enhance", on: "Clip" }), { keyword: "Enhance", by: "acme/clean" })
+    assert.equal(says({ tool: "minimax-h3/edit", by: "keyword", keyword: "Edit", on: "Clip" }, "<Edit:Clip>"), null)
+    // Only Calcifer says what runs.
+    assert.equal(says(undefined), null)
   })
 
   it("the model's keywords are offered for what they take, and one that needs more than the file isn't", () => {

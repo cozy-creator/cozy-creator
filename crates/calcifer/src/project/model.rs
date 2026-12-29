@@ -10,7 +10,7 @@ use std::{
 use api::{
     calcifer::StreamEvent,
     error::{Error, Kind},
-    calcifer::project::{Asset as Row, Cut, EnhancingNow, MessageNow, Standing as RowStanding, State as ProjectState, SumNow, TakeNow, WorkNow},
+    calcifer::project::{Asset as Row, Cut, DirectorNow, EnhancingNow, MessageNow, Standing as RowStanding, State as ProjectState, SumNow, TakeNow, WorkNow},
 };
 
 use super::{
@@ -93,6 +93,8 @@ struct Going {
     messages: HashMap<String, Vec<MessageNow>>,
     /// Active speculative prompt enhancements, by immutable box id (`cl-1855`).
     enhancing: HashMap<String, EnhancingNow>,
+    /// Whose Director Chat waits for a person's word, by box id.
+    asks: std::collections::BTreeSet<String>,
 }
 
 impl Going {
@@ -106,6 +108,7 @@ impl Going {
             sums: super::chat_fit::sums_now(project, walk),
             messages: super::chat_line::messages_now(walk),
             enhancing: project.enhancer.enhancing_for_project(&project.id),
+            asks: project.director_asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect(),
         }
     }
 
@@ -173,6 +176,9 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let box_ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect();
     let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
     let doc = Doc::of(folder, &written, &lock)?;
+    if super::workflows::learns(api, folder, &doc) {
+        return read_model(api, project, rev, heard, prev);
+    }
     let heads = (*heads).clone();
     let stand = doc.stand(&lock);
     let mut warnings = Vec::from_iter(folder.unread_said(&lock)?);
@@ -241,9 +247,10 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
         }
         None => vec![],
     };
+    let directed = folder.director_boxes()?;
     let rows: Vec<Row> = (0..doc.assets.len())
         .map(|i| {
-            let row = if let Some(prev) = reuse
+            let mut row = if let Some(prev) = reuse
                 && !changed_assets[i]
                 && !doc.upstream[i].iter().any(|&u| changed_assets[u])
                 && !doc.assets[i].reads.iter().any(|r| changed_assets[r.asset])
@@ -258,6 +265,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                 row.etag = etags.get(&name_key(&row.name)).cloned();
                 row
             };
+            row.director = directed.contains(&row.id).then_some(DirectorNow::Begun);
             if stand[i].state == Stand::Missing && doc.makes(i) {
                 missing.push(row.name.clone());
             }
@@ -291,6 +299,9 @@ fn overlaid(row: &mut Row, key: &str, going: &Going, ids: &HashMap<String, Strin
     row.messages = ids.get(&name_key(&row.name)).and_then(|id| going.messages.get(id)).cloned().unwrap_or_default();
     row.enhancing = ids.get(&name_key(&row.name)).and_then(|id| going.enhancing.get(id)).cloned();
     row.rendering = going.rendering.get(&row.name).copied();
+    if going.asks.contains(&row.id) {
+        row.director = Some(DirectorNow::Asks);
+    }
     if row.rendering.is_some() {
         row.standing = RowStanding::Making;
     }
@@ -545,7 +556,7 @@ fn changed(was: &Told, now: &Told) -> (Vec<String>, Vec<String>) {
     let before: HashMap<&str, &Row> = was.model.rows.iter().map(|row| (row.name.as_str(), row)).collect();
     let after: std::collections::HashSet<&str> = now.model.rows.iter().map(|row| row.name.as_str()).collect();
     let moved = |row: &&Row| before.get(row.name.as_str()).is_none_or(|old| old != row) || !was.going.same(&now.going, &row.name)
-        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row) || was.drafts_of(old) != now.drafts_of(row) || was.messages_of(old) != now.messages_of(row) || was.enhancing_of(old) != now.enhancing_of(row));
+        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row) || was.drafts_of(old) != now.drafts_of(row) || was.messages_of(old) != now.messages_of(row) || was.enhancing_of(old) != now.enhancing_of(row) || was.going.asks.contains(&old.id) != now.going.asks.contains(&row.id));
     let assets = now.model.rows.iter().filter(moved).map(|row| row.name.clone()).collect();
     let gone = was.model.rows.iter().filter(|row| !after.contains(row.name.as_str())).map(|row| row.name.clone()).collect();
     (assets, gone)

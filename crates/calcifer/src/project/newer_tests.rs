@@ -31,7 +31,7 @@ const WRITTEN_ANEW: [&str; 10] = [
     "document.history.*.record.uid", "document.identity.name", "lock_files.record.ext", "walk.record.walk.messages[].text",
 ];
 /// Rows made of the document's, which each commit writes with it.
-const OF_THE_DOCUMENT: [&str; 7] = ["head", "boxes", "fields", "canvas", "ops", "crdt_document", "crdt_changes"];
+const OF_THE_DOCUMENT: [&str; 6] = ["head", "boxes", "fields", "canvas", "crdt_document", "crdt_tail"];
 
 fn sha(digit: char) -> String {
     format!("sha256:{}", digit.to_string().repeat(64))
@@ -168,7 +168,7 @@ fn full(dir: &Path) {
     let lock = Lock {
         files: BTreeMap::from(['1', '2', '3', '4', '5'].map(file)), assets: BTreeMap::from([(BOX.into(), asset)]),
         runs: vec![RunFile { id: "row-1".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') }],
-        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), workflows: BTreeMap::from([("painter".into(), api::workflow::Workflows { ordinary: BTreeMap::from([("image".into(), "image".into())]), flows: vec![], slots: BTreeMap::new() })]), ..Lock::default()
+        reserved: BTreeMap::from([("painter".into(), vec!["glow".into()])]), makes: BTreeMap::from([("painter/image".into(), "image".into())]), releases: BTreeMap::from([("painter@1 hub".into(), "digest".into())]), workflows: BTreeMap::from([("painter".into(), api::workflow::Workflows { ordinary: BTreeMap::from([("image".into(), "image".into())]), flows: vec![], files: vec!["first_frame".into()], slots: BTreeMap::new() })]), ..Lock::default()
     };
     let card = Card { x: 1.0, y: 2.0, w: Some(3.0), attached_to: Some("pier".into()), collapsed: true };
     let written = Written { head: vec![("defaults".into(), json!({"image": {"tone-1": "warm"}}))], boxes: boxes() };
@@ -326,8 +326,7 @@ impl Visit {
         // The rows stand at the document they were made of.
         if self.at.is_some() && doc.pending_ops() > 0 {
             doc.commit();
-            let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-            conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+            db::set_document(&conn, &mut doc);
             conn.execute("DELETE FROM meta WHERE key = 'rows_at'", []).unwrap();
         }
         self
@@ -457,8 +456,7 @@ pub(super) fn unreadable(dir: &Path, of: &str, take: &str) {
     doc.put(&shape, "in", "another shape").unwrap();
     doc.put(&shape, "uses", sha('2')).unwrap();
     doc.commit();
-    let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-    conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+    db::set_document(&conn, &mut doc);
 }
 
 /// A version that this Cozy can't read is said on its box, and neither a save nor a rename takes it from the project.
@@ -604,8 +602,7 @@ async fn a_take_is_read_alike_before_and_after_a_save() {
         let held = ["assets", "box-1", "versions", "take-1"].iter().fold(ROOT, |held, key| doc.get(&held, *key).unwrap().unwrap().1);
         doc.put(&held, "seed", "a word").unwrap();
         doc.commit();
-        let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
-        conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+        db::set_document(&conn, &mut doc);
     });
     let folder = &project.folder;
     let takes = || {

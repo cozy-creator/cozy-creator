@@ -1263,14 +1263,7 @@ fn strip_assets_namespace_for_legacy_db(dir: &FsPath) {
     let mut doc = db::document(&conn, &at).unwrap();
     doc.doc.delete(automerge::ROOT, "assets").unwrap();
     doc.doc.commit();
-    let bytes = doc.doc.save();
-    let heads: Vec<String> = doc.doc.get_heads().iter().map(ToString::to_string).collect();
-    let heads_json = serde_json::to_string(&heads).unwrap();
-    conn.execute(
-        "UPDATE crdt_document SET snapshot = ?1, heads = ?2 WHERE id = 1",
-        rusqlite::params![bytes, heads_json],
-    )
-    .unwrap();
+    db::set_document(&conn, &mut doc.doc);
     // Clear ROWS_AT so any subsequent load/integrity sees the exact state cleanly without stale digest.
     conn.execute("DELETE FROM meta WHERE key = 'rows_at'", []).unwrap();
 }

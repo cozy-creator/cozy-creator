@@ -4483,29 +4483,29 @@ export class CanvasStore {
     return said && characterOf(this.valueOf(said.name, "character")) ? "character" : this.kindOf(mention, name)
   }
 
-  /** What the words of box `name` are taken for, where they don't say it: the clips they only mention, which a new video is made with, and whether one of
-   *  them could be changed itself; or the package that a keyword runs with, where it isn't the box's own. */
-  wordsTakenFor(name: string): { clips: string[]; change?: string; keyword?: string; by?: string } | null {
+  /** The clips that the words of box `name` only mention, which a new video is made with, and the word that has the one clip itself changed. */
+  wordsTakenFor(name: string): { clips: string[]; change?: string } | null {
     const rec = this.get(name)
     const flows = this.keywordsOf(name)
     if (!rec?.asset?.tool || !flows.length) return null
     const said = mentionsIn(String(textsIn(valuesOf(rec)[this.promptOf(rec.asset.tool, rec.asset.kind)]).join(" ")))
-    const keyword = (mention: string) => flows.find((flow) => {
-      const role = mentionRoleOf(mention)
-      const word = role.kind === "edit" ? "edit" : role.kind === "slot" ? role.raw.toLowerCase() : null
-      return flow.keyword.toLowerCase() === word && flow.kinds.includes(this.wordKindOf(mention, name) ?? "")
-    })
-    const asked = said.map(keyword).find(Boolean)
-    if (asked) {
-      const other = asked.function.includes("/") ? undefined : [...this.tools.get().values()].find((tool) => tool.function && tool.workflows?.includes(asked))
-      return other && other.package !== lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)?.package ? { clips: [], keyword: asked.keyword, by: other.package_title || other.package } : null
-    }
+    if (rec.asset.runs?.by === "keyword") return null
     const reads = mainText(this.toolFieldsOf(name))
     if (rec.asset.kind !== "video" || (reads?.takes && !reads.takes.includes("video"))) return null
     const clips = said.filter((mention) => mentionRoleOf(mention).kind === "reference" && !framePointOf(mention) && this.wordKindOf(mention, name) === "video")
     const names = new Set(clips.map(baseOf))
     const change = names.size === 1 ? flows.find((flow) => flow.bare && flow.kinds.includes("video"))?.keyword : undefined
     return clips.length ? { clips: [...names], change } : null
+  }
+
+  /** The word that box `name` runs another package by, and whose it is, as Calcifer says it. */
+  runsElsewhere(name: string): { keyword: string; by: string } | null {
+    const asset = this.get(name)?.asset
+    const { tool, keyword } = asset?.runs ?? {}
+    if (!asset?.tool || !tool || !keyword) return null
+    const runs = lookupTool(this.tools.get(), tool, asset.kind)
+    const by = runs?.package || tool.split("/").slice(0, -1).join("/")
+    return by === (lookupTool(this.tools.get(), asset.tool, asset.kind)?.package ?? asset.tool) ? null : { keyword, by: runs?.package_title || by }
   }
 
   /** The one clip that box `name` mentions is what it changes from now on, trim and all: `<Edit:Clip>`. */

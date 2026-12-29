@@ -487,8 +487,6 @@ fn local(asking: &Asking, folder: &Folder, i: usize, out: &mut Target, full: boo
         }
     }
     out.request = full.then_some(Value::Object(fields));
-    out.estimate.cost_usd_micros = Some(0);
-    out.estimate.cost_basis = Some("local_composition".into());
 }
 
 // Prompt text, file payloads and arbitrary nested settings are opt-in.
@@ -931,7 +929,6 @@ mod tests {
         assert!(required.contains(&"transformer_ref"), "{required:?}");
         assert!(!required.contains(&"transformer"));
         assert!(target.estimate.run_ms.is_none());
-        assert!(target.estimate.cost_usd_micros.is_none());
     }
 
     #[test]

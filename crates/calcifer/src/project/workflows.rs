@@ -1,14 +1,18 @@
 //! A box holds a model, and its words say which function of it runs (`api::workflow`). What a box says becomes that function's call here, as
 //! the project is read, so that everything after it finds a function with its fields, as if they had been written.
 
-use api::workflow::{By, Flow, Gets, Mentioned, Runs, WorkflowChoice, Workflows};
+use std::sync::Arc;
+
+use ::api::workflow::{self, By, Flow, Gets, Mentioned, Runs, WorkflowChoice, Workflows};
 use serde_json::{Map, Value, json};
 
 use super::{
-    folder::Lock,
+    folder::{Folder, Lock},
     format::{Asset, Doc, PROMPT, made_here},
     graph,
+    written::Written,
 };
+use crate::api::Api;
 use ::api::error::Error;
 
 /// What a box says itself, where its call isn't just that.
@@ -46,6 +50,32 @@ fn kind_of<'a>(flows: &'a Workflows, node_kind: Option<&str>) -> Option<&'a str>
 
 fn model<'a>(held: &'a std::collections::BTreeMap<String, Workflows>, plain: &str) -> Option<&'a Workflows> {
     Workflows::builtin(plain).or_else(|| held.get(plain))
+}
+
+/// The project a render is asked with, knowing the words of the packages installed here.
+pub(super) fn asked(api: &Arc<Api>, folder: &Folder, written: &Written) -> Result<Doc, Error> {
+    let doc = Doc::asked(folder, written)?;
+    if learns(api, folder, &doc) { Doc::asked(folder, written) } else { Ok(doc) }
+}
+
+/// Keeps in the project the installed packages that do what its boxes ask for and nothing it knows does, `<Enhance:Photo>`: the best ranked for each
+/// word. It's kept on this computer, like all that a project has read of a package. Whether there was one.
+pub(super) fn learns(api: &Arc<Api>, folder: &Folder, doc: &Doc) -> bool {
+    let mut found = std::collections::BTreeMap::new();
+    for (i, asset) in doc.assets.iter().enumerate().filter(|(_, asset)| asset.refused.is_some()) {
+        let raw = graph::mentions_in(&Value::Object(asset.inputs.clone()));
+        for word in raw.iter().filter_map(|raw| doc.word(i, raw)) {
+            let installed = api.packages.installed_manifests();
+            let does = installed.iter().filter(|(package, _)| !doc.workflows.contains_key(*package)).flat_map(|(package, (_, interface))| {
+                let its = workflow::finishing_of(package, interface).into_iter().filter(|(_, flow)| flow.asked(&word, &asset.kind));
+                its.map(move |(rank, _)| (rank, package, interface))
+            });
+            if let Some((_, package, interface)) = does.min_by_key(|(rank, package, _)| (std::cmp::Reverse(*rank), *package)) {
+                found.insert(package.clone(), Workflows::of(interface));
+            }
+        }
+    }
+    !found.is_empty() && folder.update_lock(|lock| lock.workflows.extend(found)).is_ok()
 }
 
 impl Asset {
@@ -104,7 +134,10 @@ impl Doc {
         // A clip put into the field that only an edit has asks for the edit.
         let filled = |flow: &&Flow| flow.workflow.bare && flow.gets == Gets::Marked && said.inputs.get(&flow.workflow.field).is_some_and(|value| !value.is_null());
         let named = named.or_else(|| flows.flows.iter().find(filled).map(|flow| flow.function.as_str()));
-        let Some(runs) = flows.runs(kind, named, &words, chosen)? else { return Ok(None) };
+        let installed: Vec<Flow> = self.workflows.iter().flat_map(|(package, its)| {
+            its.flows.iter().filter(|flow| flow.workflow.on_take).map(move |flow| Flow { function: format!("{package}/{}", flow.function), ..flow.clone() })
+        }).collect();
+        let Some(runs) = flows.runs_among(&installed, kind, named, &words, chosen)? else { return Ok(None) };
         let own = !runs.function.contains('/');
         let mut called = Called {
             target: match (own, said.tool.as_deref() == Some(package)) {
@@ -200,7 +233,7 @@ pub(crate) fn takes(inputs: &mut Map<String, Value>, flow: &Flow, on: &str, chos
     let mut put = |raw: &str| {
         let (role, name) = graph::strip_role(raw);
         let prefix = &raw[..raw.len() - name.len()];
-        let its = name == on && (prefix.trim_end_matches(':').eq_ignore_ascii_case(keyword) || chosen && role.is_reference());
+        let its = name.eq_ignore_ascii_case(on) && (prefix.trim_end_matches(':').eq_ignore_ascii_case(keyword) || chosen && role.is_reference());
         // `<edit:…>` stays as it's written: every model reads it so.
         (its && !(role.is_edit() && flow.gets == Gets::Marked)).then(|| match flow.gets {
             Gets::Marked => format!("<edit:{on}>"),

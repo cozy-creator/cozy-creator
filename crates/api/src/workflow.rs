@@ -93,10 +93,16 @@ pub struct Workflows {
     pub ordinary: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flows: Vec<Flow>,
+    /// The files that those functions take in a field of their own, which a mention may name too: `<first-frame:Photo>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// The model slots of each function that a box's words can lead to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, Vec<String>>,
 }
+
+/// A Character's face alone: `<Face:Mia>`.
+const FACE: &str = "face";
 
 /// The one prefix that every model reads (`<edit:…>`): where no workflow takes what it stands before, it's the model's own matter.
 const EDIT: &str = "edit";
@@ -108,6 +114,11 @@ impl Flow {
 
     fn takes(&self, kind: &str) -> bool {
         self.workflow.kinds.iter().any(|takes| takes == kind)
+    }
+
+    /// Whether `word` asks for it, in a box of `kind`.
+    pub fn asked(&self, word: &Mentioned, kind: &str) -> bool {
+        word.prefix.is_some_and(|prefix| self.is(prefix)) && self.takes(word.kind) && self.makes == kind
     }
 
     /// Whether `words` mention what it needs beside `on`.
@@ -154,6 +165,23 @@ impl Flow {
     }
 }
 
+fn takes_file(ty: &Type) -> bool {
+    match ty {
+        Type::Asset(_) | Type::Media { .. } | Type::Pickup(_) => true,
+        Type::List(one) => takes_file(one.plain()),
+        _ => false,
+    }
+}
+
+/// What `package` does with something finished, whatever model a box has, each with its `router_priority`.
+pub fn finishing_of(package: &str, interface: &Interface) -> Vec<(i32, Flow)> {
+    let of = |callable: &Callable| {
+        let rank = callable.tool.as_ref().map_or(0, |tool| tool.router_priority);
+        flows(callable, &format!("{package}/{}", callable.name)).into_iter().filter(|flow| flow.workflow.on_take).map(move |flow| (rank, flow))
+    };
+    interface.callables.iter().flat_map(of).collect()
+}
+
 /// Each built-in's, by its name.
 static BUILTINS: LazyLock<BTreeMap<&'static str, Workflows>> = LazyLock::new(|| {
     builtins::BUILTINS.iter().map(|package| (display_package(package.package), Workflows::of(&package.interface()))).collect()
@@ -161,14 +189,7 @@ static BUILTINS: LazyLock<BTreeMap<&'static str, Workflows>> = LazyLock::new(|| 
 
 /// What works on something finished, whatever model a box has, each once: the first in `router_priority`, then in the packages' order.
 static FINISHING: LazyLock<Vec<Flow>> = LazyLock::new(|| {
-    let mut ranked: Vec<(i32, Flow)> = vec![];
-    for package in builtins::BUILTINS {
-        for callable in &package.interface().callables {
-            let rank = callable.tool.as_ref().map_or(0, |tool| tool.router_priority);
-            let named = flows(callable, &format!("{}/{}", display_package(package.package), callable.name));
-            ranked.extend(named.into_iter().filter(|flow| flow.workflow.on_take).map(|flow| (rank, flow)));
-        }
-    }
+    let mut ranked: Vec<(i32, Flow)> = builtins::BUILTINS.iter().flat_map(|package| finishing_of(display_package(package.package), &package.interface())).collect();
     ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     ranked.into_iter().map(|(_, flow)| flow).collect()
 });
@@ -198,10 +219,12 @@ impl Workflows {
             }
         }
         let flows = interface.callables.iter().flat_map(|callable| flows(callable, &callable.name)).collect();
-        let mut its = Self { ordinary, flows, slots: BTreeMap::new() };
+        let mut its = Self { ordinary, flows, files: vec![], slots: BTreeMap::new() };
         for callable in interface.callables.iter().filter(|callable| its.leads(&callable.name)).collect::<Vec<_>>() {
             let slots = callable.models.iter().map(|slot| slot.param.clone()).chain(interface.call_slots(callable).into_iter().map(|slot| slot.path.clone()));
             its.slots.insert(callable.name.clone(), slots.collect());
+            let files = callable.request.fields.iter().filter(|field| takes_file(field.ty.plain())).map(|field| field.name.clone());
+            its.files.extend(files.filter(|name| !its.files.contains(name)).collect::<Vec<_>>());
         }
         its
     }
@@ -217,15 +240,28 @@ impl Workflows {
     ///
     /// Asked with each of `open` as `chosen`, it says what that keyword would run, and changes nothing.
     pub fn runs(&self, kind: &str, named: Option<&str>, words: &[Mentioned], chosen: Option<&WorkflowChoice>) -> Result<Option<Runs>, Error> {
+        self.runs_among(&[], kind, named, words, chosen)
+    }
+
+    /// The same, with the words of `installed` packages for something finished, after the built-in ones.
+    pub fn runs_among(&self, installed: &[Flow], kind: &str, named: Option<&str>, words: &[Mentioned], chosen: Option<&WorkflowChoice>) -> Result<Option<Runs>, Error> {
         let mut asked: Option<(Flow, &Mentioned)> = None;
         for word in words {
             let Some(prefix) = word.prefix else { continue };
             let own: Vec<&Flow> = self.flows.iter().filter(|flow| flow.is(prefix) && flow.makes == kind).collect();
             let Some(flow) = own.iter().find(|flow| flow.takes(word.kind)).map(|flow| (*flow).clone()).or_else(|| {
-                FINISHING.iter().find(|flow| flow.is(prefix) && flow.takes(word.kind) && flow.makes == kind).cloned()
+                FINISHING.iter().chain(installed).find(|flow| flow.is(prefix) && flow.takes(word.kind) && flow.makes == kind).cloned()
             }) else {
-                if own.is_empty() || prefix.eq_ignore_ascii_case(EDIT) {
+                // Any model reads it, or it's one of the function's own files.
+                if prefix.eq_ignore_ascii_case(EDIT) || named.is_some() || own.is_empty() && self.has_file(prefix) {
                     continue;
+                }
+                let own = if own.is_empty() { FINISHING.iter().chain(installed).filter(|flow| flow.is(prefix) && flow.makes == kind).collect() } else { own };
+                if own.is_empty() {
+                    if let Some(other) = self.flows.iter().chain(FINISHING.iter()).chain(installed).find(|flow| flow.is(prefix)) {
+                        return Err(refused(format!("{} makes {}, so it needs a box of its own.", other.workflow.keyword, article(&other.makes))));
+                    }
+                    return Err(refused(format!("Nothing here knows {prefix}.")).remedy(format!("Write <{}> to mention it.", word.name)));
                 }
                 let kinds: Vec<&str> = own.iter().flat_map(|flow| flow.workflow.kinds.iter().map(|kind| article(kind))).collect();
                 return Err(refused(format!("{} takes {}, and {} is {}.", own[0].workflow.keyword, kinds.join(" or "), word.name, article(word.kind))));
@@ -240,6 +276,11 @@ impl Workflows {
             // A function that's named runs, whatever the words say: an upscale asked for on a take stays one.
             if let Some(named) = named.filter(|named| *named != flow.function) {
                 return Ok(Some(Runs { function: named.to_owned(), by: By::Named, flow: None }));
+            }
+            // Edits of several are told apart as they're bound, where two spellings of one clip count once.
+            let several = |other: &&Mentioned| other.prefix.is_some_and(|prefix| flow.is(prefix)) && !other.name.eq_ignore_ascii_case(word.name);
+            if !flow.is(EDIT) && words.iter().any(|other| several(&other)) {
+                return Err(refused(format!("{keyword} takes one {}.", article(word.kind).trim_start_matches("a "))).remedy("Give each a box of its own."));
             }
             if !flow.has_beside(words, word.name) {
                 let needs: Vec<&str> = flow.workflow.beside.iter().map(|kind| article(kind)).collect();
@@ -258,6 +299,11 @@ impl Workflows {
             Some(Runs { function: flow.function.clone(), by: By::Chosen, flow: Some((flow.clone(), on.to_owned())) })
         });
         Ok(kept.or_else(|| Some(Runs { function: self.ordinary.get(kind)?.clone(), by: By::Ordinary, flow: None })))
+    }
+
+    fn has_file(&self, prefix: &str) -> bool {
+        let key = |name: &str| name.replace(['-', '_'], "").to_ascii_lowercase();
+        key(prefix) == FACE || self.files.iter().any(|name| key(name) == key(prefix))
     }
 
     /// The function that a model is first of all: what its boxes run where nothing says more.
@@ -406,6 +452,13 @@ mod tests {
             (None, vec![word("Edit:Video1.3:0-240", "video")], None, "edit Keyword Video1.3:0-240 Marked {}"),
             (None, vec![word("Motion:Video1", "video")], None, "Motion also needs a picture or a character."),
             (None, vec![word("Motion:Mia", "character")], None, "Motion takes a video, and Mia is a character."),
+            (None, vec![word("Enhance:Photo", "image")], None, "Nothing here knows Enhance."),
+            (None, vec![word("FirstFrame:Photo", "image"), word("Face:Mia", "character")], None, "generate Ordinary"),
+            (None, vec![word("Caption:Photo", "image")], None, "Caption makes a text, so it needs a box of its own."),
+            (None, vec![word("Motion:Video1", "video"), word("Motion:Video2", "video"), mia], None, "Motion takes one video."),
+            (None, vec![word("Upscale:Video1", "video"), word("Upscale:Video2", "video")], None, "Upscale takes one video."),
+            // Whoever names a function is told by it.
+            (Some("generate"), vec![word("Enhance:Photo", "image")], None, "generate Named"),
             (None, vec![word("Motion:Video1", "video"), word("Style:Video1", "video"), mia], None, "Motion and Style can't go together in one prompt."),
         ] {
             assert_eq!(say(&h3, named, &words, chosen), runs, "{named:?} {words:?} {chosen:?}");
@@ -413,11 +466,27 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_packages_word_counts_in_any_models_box_after_the_built_in_ones() {
+        let named = |package: &str, keyword: &str| {
+            let mut flow = finishing()[0].clone();
+            (flow.function, flow.makes, flow.workflow.keyword, flow.workflow.kinds) = (format!("{package}/sharpen"), "video".into(), keyword.into(), vec!["video".into()]);
+            flow
+        };
+        let installed = [named("acme/clean", "Enhance"), named("acme/large", "Upscale")];
+        let says = |keyword: &str| of("ltx-2.5").runs_among(&installed, "video", None, &[Mentioned { prefix: Some(keyword), name: "Video1", kind: "video" }], None).unwrap().unwrap().function;
+        assert_eq!(says("Enhance"), "acme/clean/sharpen");
+        assert_eq!(says("Upscale"), of("ltx-2.5").runs("video", None, &[word("Upscale:Video1", "video")], None).unwrap().unwrap().function);
+    }
+
+    #[test]
     fn a_model_without_an_upscaler_uses_the_first_there_is() {
         let ltx = of("ltx-2.5");
         assert!(say(&ltx, None, &[word("Upscale:Video1", "video")], None).ends_with("/upscale Keyword Video1 Field {}"));
         // Another model's own keyword is none of its.
-        assert_eq!(say(&ltx, None, &[word("Motion:Video1", "video")], None), "generate Ordinary");
+        assert_eq!(say(&ltx, None, &[word("Motion:Video1", "video")], None), "Nothing here knows Motion.");
+        // One clip named twice is one clip.
+        let twice = [word("Upscale:Video1", "video"), word("Upscale:video1", "video")];
+        assert!(say(&ltx, None, &twice, None).ends_with("/upscale Keyword Video1 Field {}"));
     }
 
     #[test]

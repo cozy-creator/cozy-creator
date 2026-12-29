@@ -77,7 +77,7 @@ A word before a mention asks a model for more than a new picture or video. A pac
 | `<Style:Clip>` | The whole clip in another look, told in words or shown by a picture |
 | `<Swap:Clip> <Mia>` | Mia in the place of the person in the clip |
 
-In any model's box: `<Upscale:Clip>`, `<Cutout:Photo>` (no background), `<Orbit:Mia>` (once round), `<Caption:Photo>`. The model's own function does it, else the first package that can. `<Clip>` alone is a reference for something new. The range and the version stay: `<Edit:Clip.3:0-240>`. Two different keywords in one prompt are refused, and so is one without what it needs beside it. A project's state says what each box runs (`runs`).
+In any model's box: `<Upscale:Clip>`, `<Cutout:Photo>` (no background), `<Orbit:Mia>` (once round), `<Caption:Photo>`. The model's own function does it, else the best ranked built-in package that can, else an installed one that declares the word, which the project then keeps on that computer. A word that nothing knows is refused. `<Clip>` alone is a reference for something new. The range and the version stay: `<Edit:Clip.3:0-240>`. Two different keywords in one prompt are refused, and so is one without what it needs beside it. A project's state says what each box runs (`runs`).
 
 ## Mentions
 
