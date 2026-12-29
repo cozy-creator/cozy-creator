@@ -1519,7 +1519,7 @@ mod tests {
             seed: 1, turbo: true, upscale: false, denoise: 1.0, has_edit_target: true,
             edit_frame: Some(EditFrame::rect(0.0, 0.0, 2.0, 1.0).with_preserve_interior(true)),
             references: vec![crate::prepare::ResolvedImageRef { artifact_id: "a".into(), digest: String::new(), is_edit: true, src_width: side, src_height: side, prep_width: side, prep_height: side }],
-            init_artifact_id: None, init_digest: None, single_ref_crop_box: None, total_ref_tokens: 0,
+            init_artifact_id: None, init_digest: None, single_ref_crop_box: None, kept_size: None, total_ref_tokens: 0,
         };
         let mask: Vec<u8> = (0..height * width).map(|i| if i % width < 64 { 0 } else { 255 }).collect();
         let canvas = SourceImage::rgba8(128, 64, [200, 40, 40, 255].repeat(128 * 64)).unwrap();
