@@ -1966,11 +1966,12 @@ impl Calcifer {
             .collect())
     }
 
-    /// Cancels run `id`, which nobody waits for any more. While that can't be saved, as another program has its project's file, it's tried again: in
-    /// the line, the run would go to a machine for nobody.
+    /// Cancels run `id`, which nobody waits for any more. While that can't be saved, as another program has its project's file, its machine hears it
+    /// all the same, and it's tried again: in the line, the run would go to a machine for nobody.
     pub(crate) fn let_go(self: &Arc<Self>, id: &RunId) {
         let Err(why) = self.cancel(id) else { return };
-        warn!(run = %id, "nobody waits for it any more, and its cancel isn't saved: {why}");
+        warn!("what nobody waits for any more is canceled once that can be saved");
+        self.stop_at_machine(id);
         if !matches!(why, Error::Store(_)) || tokio::runtime::Handle::try_current().is_err() { return }
         let (me, id) = (self.clone(), id.clone());
         self.spawn_task(async move {

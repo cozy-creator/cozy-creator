@@ -210,7 +210,8 @@ fn a_stop_that_is_refused_ends_nothing() {
     });
 }
 
-/// What a box asked, and doesn't wait for any more, is canceled also if another program has the project's file at that moment.
+/// What a box asked, and doesn't wait for any more, ends at its machine also while another program has the project's file, and is canceled once the
+/// file is free.
 #[test]
 fn a_question_nobody_waits_for_is_canceled_once_the_file_is_free() {
     deep(async {
@@ -222,9 +223,10 @@ fn a_question_nobody_waits_for_is_canceled_once_the_file_is_free() {
         other.busy_timeout(Duration::from_secs(5)).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
         two.api.calcifer.let_go(&question.id);
+        two.hears("Film", &question).await;
+        run_that("the question", &two.api, project, |now| now.id == question.id && !now.cancel_requested).await;
         other.execute_batch("ROLLBACK").unwrap();
         run_that("its cancel", &two.api, project, |now| now.id == question.id && now.cancel_requested).await;
-        two.hears("Film", &question).await;
         two.api.down().await.unwrap();
     });
 }
