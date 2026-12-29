@@ -114,6 +114,47 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
             let says = told.contains(&format!("{name}'s Edit was Head swap, which MiniMax H3 no longer has. The prompt rewriter chose Character swap."));
             assert_eq!(says, name == "Rewritten", "{name}: {told}");
         }
+        // Taking over an old take's settings saves the kind that's gone with its words; another word there is a mistake.
+        patched(&api, &project, "Rewritten", json!({"edit": "head_swap", "prompt": "<Performer>'s face is his."})).await;
+        let typo = axum::body::Bytes::from(json!({"fields": {"edit": "head_swop"}}).to_string());
+        assert!(super::assets::patch(State(api.clone()), Path((project.id.clone(), "Rewritten".to_owned())), Ok(typo)).await.is_err());
+        // Qwen4 leaves out what isn't called for: that's no choice, and it isn't made as the default.
+        let ask = json!({"names": ["Rewritten"], "on": ["rental"]});
+        let before: BTreeSet<u64> = runs(&api, &project).await.iter().map(|run| run.number).collect();
+        super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let mut ended = BTreeSet::new();
+        let failed = async {
+            loop {
+                for run in runs(&api, &project).await.into_iter().filter(|run| !before.contains(&run.number)) {
+                    assert!(run.target.contains("prompt-enhancer"), "{} was sent: {}", run.target, payload(&run));
+                    if run.status.is_none() && ended.insert(run.number) { rewrite_ends(&api, &store, &run, Ok(json!({"prompt": "His face is <Performer>'s."}))) }
+                }
+                if let Some(failed) = project.folder.lock().unwrap().asset("Rewritten").and_then(|held| held.failed.clone()) { return failed.error.message.clone() }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let why = tokio::time::timeout(Duration::from_secs(60), failed).await.expect("it's refused after its rewrite");
+        assert_eq!((why, ended.len()), (format!("Rewritten can't render until you choose its Edit {kinds}"), 1));
+
+        // The whole project written to a file and applied again changes only what was changed in it, beside a head swap nobody touched.
+        let asked = Query(serde_json::from_value(json!({})).unwrap());
+        let read = serde_json::to_value(nodes::read(State(api.clone()), Path(project.id.clone()), asked).await.unwrap().0).unwrap();
+        let mut file = read["nodes"].clone();
+        for node in file.as_object_mut().unwrap().values_mut() { node.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "approved" | "takes")) }
+        file["Plain"]["minimax-h3/edit"]["prompt"] = json!("As a woodcut.");
+        let applied = super::apply::apply(State(api.clone()), Path(project.id.clone()), Ok(axum::body::Bytes::from(json!({"nodes": file}).to_string()))).await.map_err(|refused| refused.0).unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        let now = |node: Value| (node["minimax-h3/edit"]["edit"].clone(), node["minimax-h3/edit"]["prompt"].clone());
+        assert_eq!(now(node(&api, &project, "Rewritten").await), (json!("head_swap"), json!("<Performer>'s face is his.")));
+        assert_eq!(now(node(&api, &project, "Plain").await), (json!("style_transfer"), json!("As a woodcut.")));
+
+        // Of several boxes the others are rendered, and it's said which one isn't.
+        patched(&api, &project, "Own", json!({"edit": "head_swap"})).await;
+        let ask = json!({"names": ["Own", "Plain"], "on": ["rental"]});
+        let asked = super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+        assert!(serde_json::to_string(&asked).unwrap().contains("Own can't render until you choose its Edit"), "{asked:?}");
+
         // Both shots are changed, so both are to be made: none is before the first one's edit is chosen, and the page's button says so.
         let mut plan = node(&api, &project, "Movie").await["video_timeline"].clone();
         for shot in 0..2 { plan["shots"][shot]["prompt"] = json!("In the rain, by <Performer>.") }

@@ -91,7 +91,7 @@ pub(crate) struct Bound {
     /// Invocation parameters actually applied from `enhanced.inferred_params` for user-unset
     /// inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
-    /// Why this isn't to be sent yet: a choice that was saved is gone, and no rewriter was asked for another (cl-1901). Whoever sends it refuses.
+    /// Why this isn't to be sent yet: a choice that was saved is gone, and no rewriter has named another (cl-1901). Whoever sends it refuses.
     pub unchosen: Option<Error>,
 }
 
@@ -595,10 +595,10 @@ impl<'a> Binder<'a> {
         self.call.own.is_some() && api::param_inference::gone_choice(field, value)
     }
 
-    /// The choice `was`, saved for `field`, is gone: says what the rewriter chose, `inferred` or by leaving it out. Without one, nobody has.
+    /// The choice `was`, saved for `field`, is gone: says what the rewriter chose. Leaving it out is no choice, so then nobody has.
     fn says_gone(&mut self, field: &Field, was: &Value, inferred: Option<&Value>) {
         let word = |value| api::calcifer::tool::option_word(field, value);
-        let Some(chosen) = inferred.or(field.default.as_ref()).filter(|_| self.call.enhanced.is_some()) else {
+        let Some(chosen) = inferred else {
             self.bound.unchosen = Some(unchosen(self.call.name, self.call.title, field, was));
             return;
         };

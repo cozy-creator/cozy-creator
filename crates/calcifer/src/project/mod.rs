@@ -4349,13 +4349,13 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             return Err(Refusal(Error::new(Kind::Conflict, "video_makes_more", said).remedy("Render again if that's right.")));
         }
     }
-    // Before a machine is waited for or rented: what nobody is there to choose.
-    for name in &asked.names {
-        if let Some(why) = doc.find(name).and_then(|i| unchosen(&api, &doc, &lock, &stand, i, &asked)) { return Err(Refusal(why)) }
-    }
     // What the ask finds is its answer's: the walk it joins or begins says only what it does.
     let lines = std::cell::RefCell::new(Vec::<Said>::new());
     let say = |message: String| lines.borrow_mut().push(Said { level: NoteLevel::Warning, message, names: vec![] });
+    // Before a machine is waited for or rented: what nobody is there to choose. Of several boxes the others go.
+    let held: Vec<Error> = asked.names.iter().filter_map(|name| unchosen(&api, &doc, &lock, &stand, doc.find(name)?, &asked)).collect();
+    if held.len() == asked.names.len() && let Some(why) = held.first() { return Err(Refusal(why.clone())) }
+    held.iter().for_each(|why| say(why.message.clone()));
     for warning in placement_warnings.into_iter().chain(project.folder.machines_ended().filter(|_| any)) {
         say(warning);
     }
@@ -9341,6 +9341,7 @@ impl Walk {
                         enhanced: None,
                     };
                     let mut bound = binder::bind(&call)?;
+                    if let Some(why) = bound.unchosen.take() { return Err(why) }
                     self.cut(&mut bound, &lock_snap)
                         .await
                         .map_err(|why| cannot(&name_clone, why))?;

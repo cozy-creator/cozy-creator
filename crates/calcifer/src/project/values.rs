@@ -78,6 +78,10 @@ fn number(field: &ToolField, value: &Value) -> Option<(Value, Vec<String>)> {
 
 /// One of its options: the option itself. Presets also take a number within a thousandth of one as that one (29.97 is NTSC's
 /// 30000/1001), and keep what their tool can use, said; anything else is refused.
+/// Choices that a tool had once, by field. One is saved as it is, in a file that somebody applies again or with the settings of an old take, and its
+/// render asks for another; another word is a mistake.
+const GONE: &[(&str, &str)] = &[("edit", "head_swap")];
+
 fn choice(field: &ToolField, value: &Value, reads: Reads) -> Result<(Value, Vec<String>), String> {
     let options = field.options.as_deref().unwrap_or_default();
     let near = |option: &&Value| canonical(option) == canonical(value) || field.presets && value.as_f64().zip(option.as_f64()).is_some_and(|(a, b)| (a - b).abs() < 1e-3);
@@ -94,6 +98,9 @@ fn choice(field: &ToolField, value: &Value, reads: Reads) -> Result<(Value, Vec<
         return Ok((value.clone(), vec![format!("{} {} isn't one of {}'s presets ({}), so it's used as it is", field.field, shown(value), field.label, or_list(&listed))]));
     }
     let words: Vec<String> = options.iter().map(shown).collect();
+    if value.as_str().is_some_and(|was| GONE.contains(&(field.field.as_str(), was))) {
+        return Ok((value.clone(), vec![format!("{} is no longer available. Choose {} before you render it", shown(value), or_list(&words))]));
+    }
     let fix = value.as_str().and_then(|said| node::near(said, words.iter().map(String::as_str))).map_or_else(String::new, |near| format!(". Did you mean {near}?"));
     Err(format!("{}, not {value}{fix}", or_list(&words)))
 }
