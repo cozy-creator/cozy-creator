@@ -392,6 +392,7 @@ mod tests {
             agreed: None,
             rewriter: None,
             no_enhance: false,
+            downloads: true,
         };
 
         let code = submit(&ctx, &project, &args, runs).await.unwrap();

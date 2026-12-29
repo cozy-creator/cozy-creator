@@ -712,6 +712,16 @@ impl Film {
     /// What run `number` was sent.
     async fn sent(&self, number: u64) -> Value { serde_json::from_str(self.run(number).await.spec.payload.as_ref().unwrap().get()).unwrap() }
 
+    /// Its machine downloads nothing for run `number` without a word: it would be `bytes`.
+    async fn would_download(&self, number: u64, bytes: u64) {
+        let run = self.run(number).await;
+        let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
+        let reason = json!({"code": crate::vlm::UNAGREED, "message": "This downloads 37 GB first.", "needs_bytes": bytes});
+        let events = store.settle(run.id.as_str(), &serde_json::from_value(json!({"status": "failed", "reason": reason})).unwrap(), 1).unwrap();
+        self.api.calcifer.publish(&run.id, events);
+        self.api.calcifer.wake(&run.id);
+    }
+
     /// Its machine has searched for run `number`: with `picture`, it's of the first it was asked for; with none, nobody is in the film. Err: it failed.
     async fn searched(&self, number: u64, picture: Result<Option<&std::path::Path>, ()>) {
         let run = self.run(number).await;
@@ -915,6 +925,62 @@ fn a_search_no_machine_took_leaves_its_video_owed() {
         assert_eq!(walk.walk.asks.iter().map(|ask| ask.takes.len()).collect::<Vec<_>>(), [1], "the video is owed: {:?}", film.project.jobs.board().ended);
         assert!(film.project.folder.lock().unwrap().asset("Movie").is_none_or(|held| held.failed.is_none()) && film.takes() == [1, 0]);
         film.api.down().await.unwrap();
+    });
+}
+
+/// On a person's own computer, with less than Cozy needs for its models, a search that would download its model asks first, as the video's own
+/// models do: nothing is made and nobody looked for again until they agree, then both once. In a terminal nobody is asked: the render ends.
+#[test]
+fn a_search_asks_before_it_downloads_its_model_here() {
+    if without_ffmpeg() { return }
+    const GB: u64 = 1_000_000_000;
+    deep(async {
+        for terminal in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let film = Film::of(root.path()).await;
+            let _runs = super::called_models_tests::here(&film.api, 300, 26);
+            let frame = film.api.machines.frame("local").unwrap();
+            let told = silent_machine(&film.api, "local", root.path().join("local.key")).await;
+            film.api.machines.stream_test_frame("local", frame);
+            let film = Film { told, ..film };
+            let small = api::calcifer::ConfigSetRequest { key: "machine.models_budget".into(), value: Some("60GB".into()) };
+            let _ = crate::settings::patch(State(film.api.clone()), axum::Json(small)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            film.changes(with_mara).await;
+            let ask = json!({"names": ["Movie"], "on": ["local"], "downloads": terminal});
+            super::render(&film.api, &film.project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0).unwrap();
+            film.makes(1).await;
+            let search = film.run(2).await;
+            assert!(search.target.contains("character/find_in_video"), "{}", search.target);
+            film.would_download(2, 37 * GB).await;
+            if terminal {
+                film.is_over().await;
+                let told = film.told();
+                assert!(told.iter().any(|(state, why)| *state == JobState::Failed && why.contains("This downloads 37 GB first.")), "{told:?}");
+                assert_eq!((film.runs().await, film.takes()), (2, [1, 0]));
+                film.api.down().await.unwrap();
+                continue;
+            }
+            assert_eq!(search.spec.downloads.bytes, 0, "nobody has agreed yet");
+            let asked = async { loop {
+                let row = super::queue(&film.project, &film.project.folder.walk_now().unwrap()).into_iter().find_map(|row| row.asks);
+                if let Some(asks) = row { break asks }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            } };
+            let asks = tokio::time::timeout(Duration::from_secs(60), asked).await.unwrap_or_else(|_| panic!("its box doesn't ask: {:?}", film.project.jobs.board().ended));
+            assert_eq!((asks.bytes, asks.budget.is_none()), (37 * GB, true), "{} {}", asks.line, asks.detail);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let owed = film.project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes.len()).collect::<Vec<_>>();
+            assert_eq!((film.runs().await, film.takes(), owed), (2, [1, 0], vec![1]), "it went on without a word");
+
+            film.asks(Method::POST, "assets/Movie/downloads", json!({})).await;
+            let again = film.run(3).await;
+            assert_eq!((&again.target, again.spec.downloads.bytes), (&search.target, 37 * GB));
+            film.searched(3, Ok(Some(&still_at(root.path())))).await;
+            film.makes(4).await;
+            film.lands(1).await;
+            assert_eq!((film.runs().await, film.takes()), (4, [1, 1]));
+            film.api.down().await.unwrap();
+        }
     });
 }
 

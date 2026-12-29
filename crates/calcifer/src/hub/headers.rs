@@ -259,6 +259,13 @@ pub(super) async fn show(
     }))
 }
 
+/// The lane the Hub at `hub` gives a machine like `hardware` of `model`'s `release` (none named: the newest), as Engine asks for it. None:
+/// it doesn't say.
+pub(crate) async fn lane_for(api: &Api, hub: &str, model: &ModelId, release: Option<&str>, hardware: &Hardware) -> Option<String> {
+    let endpoint = distribution(&api.machines.hubs.reader(hub).ok()?, &::api::config::Origin::parse(hub).ok()?).await.ok()?;
+    endpoint.resolve(&model.to_string(), release, None, hardware).await.ok().map(|resolved| resolved.lane)
+}
+
 /// The release and lane `gpus` resolve the asked release (none named: the newest) to, through the Hub's resolve Engine asks
 /// for a slot that takes encoded weights: its GPUs' capability and the components it reads, memory unasked (cl-1076).
 async fn resolve(endpoint: &Endpoint, model: &ModelId, ask: &Ask, gpus: &str) -> Result<(String, ResolvedLane), Refusal> {

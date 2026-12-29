@@ -49,6 +49,7 @@ export function Disk({ machine, status }: { machine: Machine; status: MachineSta
             <li key={kind} data-kind={kind}>
               <i className={`dpart ${kind}`} />
               {label} <b>{bytes(parts[kind])}</b>
+              {kind === "models" && status.disk_budget_bytes > 0 && ` of the ${bytes(status.disk_budget_bytes)} they may take`}
             </li>
           ))}
         </ul>

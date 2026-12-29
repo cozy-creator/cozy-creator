@@ -174,6 +174,8 @@ fn warm(hub: &Origin, on: On, agreed: Option<Agreed>, target: String, made: Made
         models: std::iter::once(made.choice).chain(made.base).chain(made.adds).collect(),
         inputs: made.files,
         weights_destination: destination,
+        // Its person named it.
+        downloads: v1::Allowed::any(),
         ..Default::default()
     };
     SubmitRun { project: None,

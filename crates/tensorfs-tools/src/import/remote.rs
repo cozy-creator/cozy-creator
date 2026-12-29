@@ -70,7 +70,7 @@ fn config(path: &str) -> bool {
 
 /// What `select` keeps besides the weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Files {
+pub enum Files {
     /// Every other file of the source, byte-exact: configs, tokenizers, README, LICENSE, code,
     /// assets. Only other serializations of the weights are dropped.
     All,
@@ -212,7 +212,7 @@ pub(crate) fn recorded(spec: &Spec, (pinned, exact): (&str, bool), taken: &[Memb
 /// What the import takes: the named file, else the weights of the layout under the root (a
 /// Diffusers pipeline's indexed components, a Transformers model's root files, or every weights
 /// file), one variant per folder, and the other files `files` asks for.
-pub(crate) fn select(
+pub fn select(
     listing: Listing,
     variant: Option<&str>,
     files: Files,

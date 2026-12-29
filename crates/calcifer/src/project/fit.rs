@@ -597,6 +597,43 @@ async fn listed(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> Opti
     found
 }
 
+/// What a machine is to the Hub that gives it a model's lane (`headers::lane_for`), by its status: its first GPU's compute capability;
+/// none: its CPU.
+fn hardware_of(frame: &api::machine::StatusFrame) -> tensorfs::fetch::Hardware {
+    let family = frame.gpus.first().map(|gpu| gpu.family.clone()).filter(|family| !family.is_empty());
+    let capability = |family: String| match family.strip_prefix("sm").filter(|digits| digits.len() > 1) {
+        Some(digits) => format!("{}.{}", &digits[..digits.len() - 1], &digits[digits.len() - 1..]),
+        None => family,
+    };
+    tensorfs::fetch::Hardware { gpus: family.map(capability).into_iter().collect(), ..Default::default() }
+}
+
+/// Whether `components` of model `written` (none: all of it) are on the machine whose status is `frame`, in any of its releases and lanes.
+fn whole(frame: &api::machine::StatusFrame, written: &str, components: &[String]) -> bool {
+    let named = repository(written);
+    let mut held = frame.models.iter().filter(|model| model.model.eq_ignore_ascii_case(&named)).flat_map(|model| &model.checkpoints);
+    held.any(|held| {
+        let all = held.complete == Some(true) || held.bytes > 0 && held.held_bytes >= held.bytes;
+        all || !components.is_empty() && api::machine::parts(&held.components, components).is_some_and(|(_, missing, _)| missing == 0)
+    })
+}
+
+/// The lane of `written` that a machine like `hardware` gets for a slot that reads `components`, kept a while. None: the Hub doesn't say, or
+/// it names a checkpoint, which is one lane.
+async fn given(api: &Api, hub: &str, written: &str, components: &[String], hardware: &tensorfs::fetch::Hardware) -> Option<String> {
+    static GIVEN: LazyLock<Mutex<HashMap<String, (Instant, String)>>> = LazyLock::new(Mutex::default);
+    let ModelRef::Hub { model, release } = ModelRef::parse(written).ok()? else { return None };
+    let key = format!("{hub}\n{written}\n{}\n{}", components.join(" "), hardware.gpus.join(" "));
+    if let Some((_, lane)) = GIVEN.lock().expect("given lock").get(&key).filter(|(at, _)| at.elapsed() < KEPT) {
+        return Some(lane.clone());
+    }
+    let hardware = tensorfs::fetch::Hardware { components: components.to_vec(), ..hardware.clone() };
+    let release = release.map(|release| release.to_string());
+    let lane = tokio::time::timeout(HUB_LATE, crate::hub::headers::lane_for(api, hub, &model, release.as_deref(), &hardware)).await.ok()??;
+    GIVEN.lock().expect("given lock").insert(key, (Instant::now(), lane.clone()));
+    Some(lane)
+}
+
 /// The Hub's word on model `written` of `bytes`, for a test that asks no Hub.
 #[cfg(test)]
 pub(super) fn weighs(hub: &str, written: &str, bytes: u64) {
@@ -611,8 +648,10 @@ pub(super) fn weighs(hub: &str, written: &str, bytes: u64) {
 /// it calls included (`super::called`), and the bytes of the chunks its components read, each object once across checkpoints (a
 /// fine-tune composed of a base's parts shares them). A header that can't be read counts its checkpoint whole. A machine's estimate
 /// counts the fetch of what it lacks of these (cl-816, cl-1047): exactly the call's needs less what it has. Its extras are no part of
-/// it, as no call waits for them; what the Hub doesn't say in time is left out.
-pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, request: Option<&Value>) -> Vec<api::machine::ModelRef> {
+/// it, as no call waits for them; what the Hub doesn't say in time is left out. A slot that names no lane counts its model's least. With
+/// `here`, only what that machine lacks: the Hub is asked for nothing that's there whole, and gives the lane that machine gets, which can be
+/// twice as large (cl-1762).
+pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, request: Option<&Value>, here: Option<&api::machine::StatusFrame>) -> Vec<api::machine::ModelRef> {
     let called = Arc::new(super::called(package, function));
     let wanted = match request {
         Some(req) => {
@@ -625,7 +664,7 @@ pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, 
         }
         None => super::wants(package, &called, function, None),
     };
-    held(api, hub, package, &called, function, made, request, wanted).await
+    held(api, hub, package, &called, function, made, request, wanted, here).await
 }
 
 /// Reads ahead what a quote of any request of `function` reads of the Hub (its slots' cards and headers, whatever its rules say), so
@@ -634,7 +673,7 @@ pub(super) async fn read_ahead(api: &Api, hub: &str, package: &super::Package, f
     let called = super::called(package, function);
     let mut wanted = super::wants(package, &called, function, None);
     wanted.needed.extend(wanted.either.drain(..).flatten().chain(wanted.extras.drain(..).flat_map(|(_, slots)| slots)));
-    held(api, hub, package, &called, function, made, None, wanted).await;
+    held(api, hub, package, &called, function, made, None, wanted, None).await;
 }
 
 /// The LoRAs a box's `models` and `lora` (`made`) put on each slot of `function`, by the slot's path: bound as its render binds them
@@ -661,7 +700,7 @@ fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String, Arc<Value>)], function: &str, made: &Map<String, Value>, request: Option<&Value>, wanted: ::needs::Wants) -> Vec<api::machine::ModelRef> {
+async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String, Arc<Value>)], function: &str, made: &Map<String, Value>, request: Option<&Value>, wanted: ::needs::Wants, here: Option<&api::machine::StatusFrame>) -> Vec<api::machine::ModelRef> {
     let Ok(interface) = Interface::parse(package.document()) else { return vec![] };
     let theirs: Vec<(&String, Interface)> = called.iter().filter_map(|(name, document)| Some((name, Interface::parse(document).ok()?))).collect();
     let on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
@@ -693,8 +732,24 @@ async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String,
     let mut stacked: Vec<&String> = asked.iter().flat_map(|(path, ..)| loras.get(*path).into_iter().flatten()).collect();
     stacked.sort_unstable();
     stacked.dedup();
+    if let Some(here) = here {
+        asked.retain(|(_, slot, written, ..)| {
+            let (model, components) = api::model_ref::components(written);
+            !whole(here, model, &if components.is_empty() { slot.fetched_components() } else { components })
+        });
+        stacked.retain(|written| !whole(here, written, &[]));
+    }
+    let hardware = here.map(hardware_of);
+    let hardware = hardware.as_ref();
     let (cards, lora_cards) = crate::stages::stage("cards", futures_util::future::join(
-        futures_util::future::join_all(asked.iter().map(|(_, _, written, lane, _)| checkpoint(api, hub, api::model_ref::components(written).0, lane.as_deref()))),
+        futures_util::future::join_all(asked.iter().map(|(_, slot, written, lane, _)| async move {
+            let (written, chosen) = api::model_ref::components(written);
+            let theirs = match hardware.filter(|_| lane.is_none()) {
+                Some(hardware) => given(api, hub, written, if chosen.is_empty() { &slot.components } else { &chosen }, hardware).await,
+                None => None,
+            };
+            checkpoint(api, hub, written, theirs.as_deref().or(lane.as_deref())).await
+        })),
         futures_util::future::join_all(stacked.iter().map(|written| checkpoint(api, hub, written, None))),
     ))
     .await;
@@ -744,6 +799,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The Hub is asked for a card's lane by its compute capability, which a machine's status names as its family.
+    #[test]
+    fn a_machine_is_asked_for_by_its_gpus_compute_capability() {
+        let of = |family: &str| {
+            let gpus = vec![api::machine::Gpu { family: family.into(), ..Default::default() }];
+            hardware_of(&api::machine::StatusFrame { gpus, ..Default::default() }).gpus
+        };
+        assert_eq!((of("sm89"), of("sm120"), of("apple9"), of("")), (vec!["8.9".to_owned()], vec!["12.0".into()], vec!["apple9".into()], vec![]));
+    }
 
     /// Two boxes that nothing has timed: the one that runs a model says so, the one of a package that needs no GPU says nothing (cl-1822).
     #[test]

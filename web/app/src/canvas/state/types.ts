@@ -1,7 +1,7 @@
 import type { ChatUi } from "../chat"
 import type { Pasted } from "../pasted"
 import { same } from "../words"
-import type { Agreed, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asks, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -195,6 +195,8 @@ export interface NodeUiState {
   readonly queued?: boolean
   readonly noRoom?: NoRoom
   readonly noMachine?: NoMachine
+  /** It waits for the person's word before it downloads anything to this computer. */
+  readonly asks?: Asks
   readonly rewriting?: boolean
   /** What it downloads before it begins, and from where. */
   readonly fetching?: string

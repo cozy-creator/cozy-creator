@@ -3191,6 +3191,7 @@ impl Calcifer {
             on: vec![On::Machine(machine.to_owned())],
             placed: !run.pinned,
             hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            downloads: run.spec.downloads.clone(),
             // `Batch` would leave the prompt as typed while its machine is busy.
             priority: run.spec.priority.max(::api::machine::Priority::Normal),
             ..Place::default()
@@ -3206,6 +3207,12 @@ impl Calcifer {
             }
         };
         self.not_waiting(id);
+        let ends = |error: &::api::error::Error, message: String| {
+            let reason = Reason { code: error.code.clone(), message, ..Default::default() };
+            let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
+            self.publish(id, events);
+            Ok(true)
+        };
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
                 let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
@@ -3220,6 +3227,8 @@ impl Calcifer {
                 });
                 (payload, "info", said)
             }
+            // More to download than its person agreed to, as its machine says, and how to agree.
+            Ok(EnhanceOutcome::Skipped { unagreed: Some(error), .. }) => return ends(&error, error.message.clone()),
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note, .. }) => {
                 let leaves = match api.machines.gone(machine) {
@@ -3234,11 +3243,7 @@ impl Calcifer {
             }
             Ok(EnhanceOutcome::Unwritten(error)) => {
                 let why = error.remedy.as_deref().unwrap_or_default();
-                let message = format!("{} {why} Run it again, or with --no-enhance to send your prompt as you wrote it.", error.message);
-                let reason = Reason { code: error.code.clone(), message, ..Default::default() };
-                let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
-                self.publish(id, events);
-                return Ok(true);
+                return ends(&error, format!("{} {why} Run it again, or with --no-enhance to send your prompt as you wrote it.", error.message));
             }
             Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
@@ -3308,6 +3313,7 @@ impl Calcifer {
             on: vec![On::Machine(machine.to_owned())],
             placed: !run.pinned,
             hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            downloads: run.spec.downloads.clone(),
             priority: run.spec.priority.max(v1::Priority::Normal),
             ..Default::default()
         };
@@ -4262,7 +4268,9 @@ impl Calcifer {
             sent.push((own, (row.sent_id(), spec)));
         }
         let at = sent.iter().position(|(own, _)| *own).expect("its own run is sent");
-        let mut runs: Vec<(store::Sent, v1::RunSpec)> = sent.into_iter().map(|(_, request)| request).collect();
+        // A person's word on what may be downloaded is for this computer (cl-1762).
+        let told = |spec: v1::RunSpec| if machine == "local" { spec } else { v1::RunSpec { downloads: Default::default(), ..spec } };
+        let mut runs: Vec<(store::Sent, v1::RunSpec)> = sent.into_iter().map(|(_, (id, spec))| (id, told(spec))).collect();
         // A render that is a request its machine was told it may get (cl-1123): that item stays listed until the machine answers.
         let predicted: Vec<String> = runs.iter().filter_map(|(_, spec)| spec.predicted.clone()).collect();
         let unpin = |machines: Option<Arc<machines::Machines>>| {
