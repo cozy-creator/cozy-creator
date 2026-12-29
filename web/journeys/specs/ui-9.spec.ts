@@ -152,9 +152,13 @@ test("UI-9: with no machine, an upscale and a removed background each go to a ne
     const card = { name: "rtx-5090", accelerator_model: "RTX 5090", base_worker_profile: "cuda", compute_capability: "12.0", vram_gb: 32, widths: [width] }
     const line = "This computer has no GPU. On a rented RTX 5090 at $0.79/h, about 40 s a render."
     const asked: { route: string; body: Record<string, unknown> }[] = []
-    await page.route("**/v1/status", async (route) => {
-      const answer = await route.fetch()
-      return route.fulfill({ response: answer, json: { ...(await answer.json()), signed_in: true, local_usable: false } })
+    await page.addInitScript(() => {
+      const own = window.fetch
+      window.fetch = async (...asked) => {
+        const answer = await own(...asked)
+        if (!answer.ok || new URL(answer.url).pathname !== "/v1/status") return answer
+        return new Response(JSON.stringify({ ...(await answer.json()), signed_in: true, local_usable: false }), answer)
+      }
     })
     await page.route("**/v1/machines", (route) => (route.request().method() === "GET" ? route.fulfill({ json: { machines: [], hubs: [], unanswered: [], signed_out: [], rentals: { count: 0, usd_micros_per_hour: 0 } } }) : route.abort()))
     await page.route("**/v1/rental-skus*", (route) => route.fulfill({ json: { rental_skus: [card] } }))
@@ -209,20 +213,22 @@ test("UI-9: a take says why its upscale failed, in its list of sizes", async ({ 
   try {
     // No runner upscales anything, so what Calcifer would say of a failed one is put on what it answers.
     const failed = { id: "project-0123456789abcdef0123456789abcdef", run: 7, error: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory while it upscaled this picture to 4 megapixels." } }
-    const marked = (value: unknown): unknown => {
-      if (Array.isArray(value)) return value.map(marked)
-      if (!value || typeof value !== "object") return value
-      const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
-      if (held.name === "lamp" && Array.isArray(held.prefixes)) held.prefixes = held.prefixes.map((take) => ({ ...(take as object), upscale_failed: failed }))
-      return held
-    }
-    await page.route("**/v1/projects/**", async (route) => {
-      const answer = await route.fetch().catch(() => null)
-      if (!answer) return route.abort()
-      if (!answer.headers()["content-type"]?.includes("application/json")) return route.fulfill({ response: answer })
-      const body = await answer.text()
-      return route.fulfill({ response: answer, body: body.includes('"prefixes"') ? JSON.stringify(marked(JSON.parse(body))) : body })
-    })
+    await page.addInitScript((failed) => {
+      const marked = (value: unknown): unknown => {
+        if (Array.isArray(value)) return value.map(marked)
+        if (!value || typeof value !== "object") return value
+        const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
+        if (held.name === "lamp" && Array.isArray(held.prefixes)) held.prefixes = held.prefixes.map((take) => ({ ...(take as object), upscale_failed: failed }))
+        return held
+      }
+      const own = window.fetch
+      window.fetch = async (...asked) => {
+        const answer = await own(...asked)
+        if (!answer.ok || !answer.url.includes("/v1/projects/") || !answer.headers.get("Content-Type")?.includes("application/json")) return answer
+        const body = await answer.text()
+        return new Response(body.includes('"prefixes"') ? JSON.stringify(marked(JSON.parse(body))) : body || null, answer)
+      }
+    }, failed)
     await opens(page, scratch)
     await page.goto(`${scratch.url}/nodes/lamp`)
     const sign = page.locator(".focus-heading .upscale-sign")
@@ -237,7 +243,6 @@ test("UI-9: a take says why its upscale failed, in its list of sizes", async ({ 
     await shots.snap(page, "failed")
     await expect(page.locator(".failed-take-panel"), "the take itself didn't fail").toHaveCount(0)
   } finally {
-    await page.unrouteAll({ behavior: "ignoreErrors" })
     await page.close()
     scratch.cleanup()
   }
