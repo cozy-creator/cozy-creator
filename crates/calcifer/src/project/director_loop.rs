@@ -295,6 +295,9 @@ pub(super) struct DirectorLoopState {
     pub max_usd_micros: u64,
     #[serde(default)]
     pub spent_usd_micros: u64,
+    /// What the dearest of its renders cost: what the next one is reckoned at where nothing else says.
+    #[serde(default)]
+    pub dearest_render_usd_micros: u64,
     #[serde(default)]
     pub in_flight_reserved_usd_micros: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -800,6 +803,7 @@ fn settle_shot(api: &Api, project: &Project, state: &mut DirectorLoopState) -> R
     let cost = run.map_or(0, |run| meter_run_usd_micros(api, project, &run, state.estimated_per_render_usd_micros.unwrap_or(0)));
     let searches = meter_cutout_runs_since(api, project, shot.after_run, &shot.searched, state.estimated_per_cutout_usd_micros);
     state.spent_usd_micros = state.spent_usd_micros.saturating_add(cost).saturating_add(searches);
+    state.dearest_render_usd_micros = state.dearest_render_usd_micros.max(cost.saturating_add(searches));
     match film {
         Some(film) => state.made(&shot.shot_id, &film.id),
         None if !sent => state.unasked(&shot.shot_id),
@@ -1205,6 +1209,7 @@ pub(super) async fn execute_propose_loop(
         default_max_usd_micros,
         max_usd_micros: default_max_usd_micros.unwrap_or(0),
         spent_usd_micros: 0,
+        dearest_render_usd_micros: 0,
         in_flight_reserved_usd_micros: 0,
         in_flight_run_id: None,
         in_flight_shot: None,
@@ -2563,6 +2568,7 @@ pub(super) async fn prepare_start(
     );
     state.renders_used = 0;
     state.spent_usd_micros = 0;
+    state.dearest_render_usd_micros = 0;
     state.nothing_in_flight();
     state.attempts_by_shot.clear();
     state.candidate_films.clear();
@@ -3976,7 +3982,7 @@ async fn run_approved_loop(
                                         )
                                         .await?
                                         .estimated_per_render_usd_micros
-                                        .unwrap_or(0);
+                                        .unwrap_or(state.dearest_render_usd_micros);
                                         (uncached, est)
                                     };
                                     let est_next = shot_render_est.saturating_add(
@@ -4131,6 +4137,7 @@ async fn run_approved_loop(
                                                 };
                                                 state.spent_usd_micros =
                                                     state.spent_usd_micros.saturating_add(actual_cost);
+                                                state.dearest_render_usd_micros = state.dearest_render_usd_micros.max(actual_cost);
                                                 state.nothing_in_flight();
 
                                                 if let Some(ref fid) = outcome.film_id {

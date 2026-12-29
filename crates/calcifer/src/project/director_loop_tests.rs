@@ -920,7 +920,7 @@ fn failed_and_stopped_runs_meter_actual_run_journal_cost_not_previous_take() {
             "Movie",
             DirectorLoopStart {
                 proposal_id: Some(prop.proposal_id),
-                max_usd_micros: Some(200_000),
+                max_usd_micros: Some(100_000),
                 ..Default::default()
             },
             {
@@ -938,7 +938,7 @@ fn failed_and_stopped_runs_meter_actual_run_journal_cost_not_previous_take() {
         assert_eq!(
             executor.dispatched(),
             vec!["s1".to_owned()],
-            "failed run's $0.06 cost must count against $0.20 cap and block $0.15 s2 render"
+            "what the failed run cost counts, and with as much again the next one would be past $0.10"
         );
 
         api.down().await.unwrap();
@@ -2150,8 +2150,8 @@ fn real_shot_aware_quote_and_qwen4_cost_metering() {
         // Each shot is asked about as H3 gets it: its own length and settings, not its box's.
         let asked = |shot: &str| {
             let asking = super::Asking::of_shot(&project.folder, "Movie", shot).unwrap();
-            let made = asking.doc.assets[asking.doc.find("Movie").unwrap()].made.clone();
-            ["duration_s", "quality", "turbo"].map(|field| made.get(field).cloned().unwrap_or_default())
+            let sent = asking.doc.inputs_of(asking.doc.find("Movie").unwrap());
+            ["duration_s", "quality", "turbo"].map(|field| sent.get(field).cloned().unwrap_or_default())
         };
         assert_eq!(asked("fast_5s"), [json!(5.0), json!("480p"), json!(true)]);
         assert_eq!(asked("heavy_15s"), [json!(15.0), json!("1080p"), json!(false)]);
@@ -2522,7 +2522,22 @@ fn replace_plan_and_scope_guard_reject_unapproved_shot_and_track_mutations() {
         let loop_model = Arc::new(ScriptedLoopModel::new([
             DirectorModelReply {
                 calls: vec![
-                    // 1. replace_plan trying to drop/alter unapproved s2's seed & quality -> REJECTED!
+                    // 0. replace_plan that says the same of s2, whose seed & quality it leaves out: they're kept, and it's allowed.
+                    call(
+                        "same_s2",
+                        "edit_video_timeline",
+                        json!({
+                            "summary": "Replace plan, s2 as it is",
+                            "ops": [{
+                                "op": "replace_plan",
+                                "shots": [
+                                    { "id": "s1", "label": "Approved Shot", "duration_s": 5.0, "prompt": "integrated_multimodal_description:\n[Shot 1] [0:00] A ferry departs in golden light. Every visible person remains silent with lips closed.\noverall_soundscape:\nHarbor water.\nnon_diegetic_music:\nN/A" },
+                                    { "id": "s2", "label": "Unapproved Shot", "duration_s": 5.0, "prompt": "integrated_multimodal_description:\n[Shot 1] [0:00] Gulls wheel above the lighthouse. Every visible person remains silent with lips closed.\noverall_soundscape:\nOcean wind.\nnon_diegetic_music:\nN/A" }
+                                ]
+                            }]
+                        }),
+                    ),
+                    // 1. replace_plan with other words for unapproved s2 -> REJECTED!
                     call(
                         "bad_replace_s2",
                         "edit_video_timeline",
@@ -2532,7 +2547,7 @@ fn replace_plan_and_scope_guard_reject_unapproved_shot_and_track_mutations() {
                                 "op": "replace_plan",
                                 "shots": [
                                     { "id": "s1", "label": "Approved Shot", "duration_s": 5.0, "prompt": "integrated_multimodal_description:\n[Shot 1] [0:00] A ferry departs in golden light. Every visible person remains silent with lips closed.\noverall_soundscape:\nHarbor water.\nnon_diegetic_music:\nN/A" },
-                                    { "id": "s2", "label": "Unapproved Shot", "duration_s": 5.0, "prompt": "integrated_multimodal_description:\n[Shot 1] [0:00] Gulls wheel above the lighthouse. Every visible person remains silent with lips closed.\noverall_soundscape:\nOcean wind.\nnon_diegetic_music:\nN/A" }
+                                    { "id": "s2", "label": "Unapproved Shot", "duration_s": 5.0, "prompt": "integrated_multimodal_description:\n[Shot 1] [0:00] Gulls sleep on the lighthouse. Every visible person remains silent with lips closed.\noverall_soundscape:\nOcean wind.\nnon_diegetic_music:\nN/A" }
                                 ]
                             }]
                         }),
@@ -2640,6 +2655,8 @@ fn replace_plan_and_scope_guard_reject_unapproved_shot_and_track_mutations() {
             let c = all_calls.iter().find(|c| c.id == bad_id).unwrap();
             assert!(c.failed, "call `{bad_id}` MUST be rejected by loop edit scope guard");
         }
+        let same = all_calls.iter().find(|c| c.id == "same_s2").unwrap();
+        assert!(!same.failed, "a plan that changes nothing of s2 is allowed: {}", same.did);
         let good = all_calls.iter().find(|c| c.id == "good_edit_s1").unwrap();
         assert!(!good.failed, "valid upsert_shot on approved s1 must succeed");
 
