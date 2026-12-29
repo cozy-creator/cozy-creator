@@ -122,7 +122,9 @@ fn make_clip_mp4(path: &Path) {
     filmed(path, "testsrc2=", 5);
 }
 
-fn make_still_png(path: &Path) {
+fn make_still_png(path: &Path) { filmed_still(path, "color=c=blue:s=64x64") }
+
+fn filmed_still(path: &Path, pattern: &str) {
     let status = std::process::Command::new("ffmpeg")
         .args([
             "-v",
@@ -131,7 +133,7 @@ fn make_still_png(path: &Path) {
             "-f",
             "lavfi",
             "-i",
-            "color=c=blue:s=64x64",
+            pattern,
             "-frames:v",
             "1",
         ])
@@ -1716,6 +1718,33 @@ fn snapshot_tree_files(dir: &Path) -> BTreeSet<PathBuf> {
     out
 }
 
+/// What only one test's project has: its film and pictures by their hashes, and words nobody else writes. Other tests watch films beside it, in the same `/tmp`.
+struct Marks {
+    hashes: BTreeSet<String>,
+    words: Vec<&'static str>,
+}
+
+impl Marks {
+    fn hash(bytes: &[u8]) -> String { hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)) }
+
+    /// The files of `now` that aren't in `before` nor under `except` and have something of the project: a hash or word of it in their name or text, or one of its
+    /// pictures as their content, whatever they're called.
+    fn found(&self, now: BTreeSet<PathBuf>, before: &BTreeSet<PathBuf>, except: &[&Path]) -> Vec<(PathBuf, String)> {
+        let marks = || self.hashes.iter().map(String::as_str).chain(self.words.iter().copied());
+        now.into_iter().filter(|file| !before.contains(file) && !except.iter().any(|at| file.starts_with(at))).filter_map(|file| {
+            let name = file.to_string_lossy().into_owned();
+            // What another test took away meanwhile has nothing to say.
+            let bytes = std::fs::read(&file).unwrap_or_default();
+            let why = match marks().find(|mark| name.contains(mark)) {
+                Some(mark) => format!("{mark} in its name"),
+                None if self.hashes.contains(&Self::hash(&bytes)) => "it's one of its pictures or films".to_owned(),
+                None => format!("{} in it", marks().find(|mark| bytes.windows(mark.len()).any(|part| part == mark.as_bytes()))?),
+            };
+            Some((file, why))
+        }).collect()
+    }
+}
+
 /// Requirement 10: Encrypted project — ZERO leakage of extracted watch frames, cutouts, notes,
 /// or box names outside the encrypted project folder both while open AND after locking!
 #[test]
@@ -1735,8 +1764,11 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
 
         let clip = root.path().join("source_clip.mp4");
         let still = root.path().join("source_still.png");
-        make_clip_mp4(&clip);
-        make_still_png(&still);
+        // A film and a picture that no other test has.
+        let mut seed = [0u8; 4];
+        getrandom::fill(&mut seed).unwrap();
+        filmed(&clip, &format!("gradients=seed={}:", u32::from_le_bytes(seed) >> 1), 5);
+        filmed_still(&still, &format!("color=c=0x{:02x}{:02x}{:02x}:s=64x64", seed[0], seed[1], seed[2]));
         let mut plan = three_shot_timeline();
         plan["shots"][1]["prompt"] = json!(plan["shots"][1]["prompt"].as_str().unwrap().replace("Gulls circle", "Mara watches as gulls circle"));
         create_video_box(&api, &project, canary_box, plan).await;
@@ -1820,6 +1852,7 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             },
         ]));
 
+        let asked = loop_model.clone();
         let executor = Arc::new(
             MockLoopExecutor::succeeding(clip.clone(), 150_000, 2).with_still(still.clone(), 30_000),
         );
@@ -1860,18 +1893,26 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             open_cache_new.is_empty(),
             "encrypted project leaked files into global cache while open: {open_cache_new:?}"
         );
-        let open_tmp_leaks: Vec<_> = snapshot_tree_files(&tmp_dir)
-            .difference(&before_tmp)
-            .filter(|p| {
-                let s = p.to_string_lossy();
-                s.contains("-watch-") || s.contains(canary_box) || s.contains("timeline-cutouts")
-            })
-            .cloned()
-            .collect();
-        assert!(
-            open_tmp_leaks.is_empty(),
-            "encrypted project leaked files into /tmp while open: {open_tmp_leaks:?}"
-        );
+        // What Qwen4 was sent names this project's pictures.
+        let watched: BTreeSet<String> = asked.seen_requests.lock().unwrap().iter().flat_map(|asked| &asked.messages)
+            .flat_map(|message| message["images"].as_array().cloned().unwrap_or_default())
+            .map(|sha| sha.as_str().unwrap().trim_start_matches("sha256:").to_owned()).collect();
+        assert_eq!(watched.len(), 3, "the frames that were watched");
+        let mut marks = Marks { hashes: watched.clone(), words: vec![canary_box, canary_note, canary_diag] };
+        marks.hashes.extend([&clip, &still].map(|file| Marks::hash(&std::fs::read(file).unwrap())));
+        let view = project.folder.dir.clone();
+        let leaks = marks.found(snapshot_tree_files(&tmp_dir), &before_tmp, &[&view]);
+        assert!(leaks.is_empty(), "encrypted project leaked files into {} while open: {leaks:?}", tmp_dir.display());
+
+        // The search isn't blind: one of those very frames, under a name that says nothing, is found.
+        let times = director_loop::default_watch_timestamps(5.0, Some(3));
+        let frame = strassen_media::timeline::extract_watch_frames_png(&clip, &times, director_loop::WATCH_FRAME_MAX_EDGE, None).unwrap().remove(1).1;
+        assert!(watched.contains(&Marks::hash(&frame)), "the frame isn't one of those that were watched");
+        let mut stray = tempfile::NamedTempFile::new_in(&tmp_dir).unwrap();
+        std::io::Write::write_all(&mut stray, &frame).unwrap();
+        let found = marks.found(snapshot_tree_files(&tmp_dir), &before_tmp, &[&view]);
+        assert_eq!(found.iter().map(|(file, _)| file.as_path()).collect::<Vec<_>>(), [stray.path()], "a watched frame in {} isn't found: {found:?}", tmp_dir.display());
+        drop(stray);
 
         // Release project handle & lock the encrypted vault!
         drop(project);
@@ -1887,6 +1928,10 @@ fn encrypted_project_zero_leakage_while_open_and_after_locking() {
             locked_cache_new.is_empty(),
             "encrypted project leaked files into global cache after locking: {locked_cache_new:?}"
         );
+        // The mount is a pretended one here: its folder stays, where a real one is gone.
+        let backing = vault.root.join("project.vault.data");
+        let leaks = marks.found(snapshot_tree_files(&tmp_dir), &before_tmp, &[&view, &backing]);
+        assert!(leaks.is_empty(), "encrypted project leaked files into {} after locking: {leaks:?}", tmp_dir.display());
         // 2. Scan every readable file under `vault.root` EXCEPT the encrypted backing file
         //    (`project.vault.data`) and assert ZERO plaintext canary strings or watch PNGs exist!
         for file in snapshot_tree_files(&vault.root) {
