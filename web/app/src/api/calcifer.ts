@@ -399,7 +399,11 @@ drafts?: Drafts | null,
 /**
  * Live status of a queued or in-progress prompt enhancement for this box (`cl-1855`).
  */
-enhancing?: EnhancingNow | null, };
+enhancing?: EnhancingNow | null,
+/**
+ * Its chat with Qwen4 about its timeline, once somebody has written there.
+ */
+director?: DirectorNow | null, };
 
 /**
  * What `DELETE /v1/projects/{id}/assets/{name}` took, and where its box sat: undo puts it back, its versions with it.
@@ -1021,6 +1025,11 @@ estimated_per_render_usd_micros?: number | null, is_local_machine: boolean, targ
  * It's paused, its machine isn't ready any more, and this one is: Go on there takes the person's click (`DirectorLoopResume::on`).
  */
 other_machine?: DirectorLoopMachine | null, };
+
+/**
+ * The chat about a video's timeline, as far as its box shows it: somebody has written there, or it waits for a person's word.
+ */
+export type DirectorNow = "begun" | "asks";
 
 export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
 

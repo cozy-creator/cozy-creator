@@ -26,8 +26,10 @@ export function isNewVideo(view: NodeRecord): boolean {
 
 export const hasTimeline = (view: NodeRecord | undefined): boolean => view?.asset?.kind === "video" && !view.asset.timeline && valueIn(view, FIELD) != null
 
-/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out. */
-export const onTimeline = (view: NodeRecord | undefined): boolean => hasTimeline(view) || Boolean(view?.ui.newTimeline && makesShots(view.asset))
+/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out; false: its person went back to
+ * the words. An empty box whose chat with Qwen4 has begun opens on it by itself, or nobody would see what Qwen4 asks. */
+export const onTimeline = (view: NodeRecord | undefined): boolean =>
+  hasTimeline(view) || Boolean(view && makesShots(view.asset) && (view.ui.newTimeline ?? (view.asset?.director && isNewVideo(view))))
 
 /** Whether Focus shows `view`'s timeline or its chat, and not a failed take or an orbit of it. */
 export function isVideoTimelineNode(view: NodeRecord | undefined): boolean {

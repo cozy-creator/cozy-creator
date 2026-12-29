@@ -1572,6 +1572,16 @@ pub(super) fn read_director_turns(conn: &Connection, at: &Path, box_id: &str) ->
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| sql(at, e))
 }
 
+/// The boxes with a Director Chat.
+pub(super) fn director_boxes(conn: &Connection, at: &Path) -> Result<BTreeSet<String>, Error> {
+    if !has_table(conn, "director_turns").map_err(|e| sql(at, e))? {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare("SELECT DISTINCT box_id FROM director_turns").map_err(|e| sql(at, e))?;
+    let boxes = stmt.query_map([], |row| row.get(0)).map_err(|e| sql(at, e))?;
+    boxes.collect::<rusqlite::Result<_>>().map_err(|e| sql(at, e))
+}
+
 /// Read persisted Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
 pub(super) fn read_director_loop(conn: &Connection, at: &Path, box_id: &str) -> Result<Option<String>, Error> {
     if !has_table(conn, "director_loop").map_err(|e| sql(at, e))? {

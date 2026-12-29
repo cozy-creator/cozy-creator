@@ -63,6 +63,12 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
     assert.ok(onTimeline(box({}, {}, { newTimeline: true })))
   })
 
+  it("an empty one whose chat with Qwen4 has begun, unless its person went back to the words", () => {
+    assert.ok(onTimeline(box({}, { director: "begun" })) && onTimeline(box({}, { director: "asks" })))
+    assert.ok(!onTimeline(box({}, { director: "begun" }, { newTimeline: false })))
+    assert.ok(!onTimeline(box({ prompt: "Fog" }, { director: "begun" })), "its words would be hidden")
+  })
+
   it("a new one that gets another model isn't on it any more", () => {
     assert.ok(!onTimeline(box({}, { tool: "_/ltx-2.5/generate" }, { newTimeline: true })))
   })
