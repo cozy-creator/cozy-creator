@@ -931,6 +931,31 @@ async fn a_lock_names_the_program_that_reads_the_database() {
     assert_eq!(operated(&api, &vault, "lock", None).unwrap().vault.state, "locked");
 }
 
+/// A program that reads the project's database where Cozy can't see whose files are open, as on macOS and Windows: the lock is refused at once all the
+/// same, and doesn't take it for Cozy's own work. Once the read is over the project locks by itself, long before it would be forced to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_is_refused_over_a_reader_it_cant_see() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "read-unseen", "one");
+    // In this process, whose own files the look leaves out.
+    let reads = rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap();
+    reads.execute_batch("CREATE TABLE IF NOT EXISTS of_a_test (n); INSERT INTO of_a_test VALUES (1); BEGIN").unwrap();
+    assert_eq!(reads.query_row("SELECT count(*) FROM of_a_test", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+
+    let busy = operated(&api, &vault, "lock", None).err().expect("it says that it locks by itself");
+    let whose = if cfg!(target_os = "linux") { "a program that Cozy can't see still has" } else { "another program still has" };
+    assert!(busy.code == "project_busy" && busy.message.contains(whose), "{busy:?}");
+    drop(reads);
+    let over = Instant::now();
+    while held(&vault.root).is_some() {
+        assert!(over.elapsed() < LOCK_FORCE / 3, "it doesn't lock by itself");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(status(&vault.root).state == "locked" && !vault.mount.forced_end.load(Ordering::Acquire));
+}
+
 /// What Cozy itself still has open in a project is never the program to close: the lock waits for it, and says what it is if it stays. A program
 /// that only works in the view's folder is named.
 #[cfg(target_os = "linux")]
