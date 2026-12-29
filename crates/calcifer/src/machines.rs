@@ -2427,7 +2427,7 @@ impl Machines {
         }
     }
 
-    fn observe(&self, name: &str, mut frame: v1::StatusFrame) {
+    pub(crate) fn observe(&self, name: &str, mut frame: v1::StatusFrame) {
         if let Some(text) = frame.machine_log.take() {
             self.keep_log(name, &text);
         }
@@ -2621,6 +2621,9 @@ impl Machines {
         seen.unreachable.clone().filter(|_| seen.failed.is_some_and(|at| at.elapsed() < CUT_OFF))
     }
 
+    /// `name` was asked and gave no answer, connected or not, and has given none since.
+    pub(crate) fn no_answer(&self, name: &str) -> bool { lock(&self.seen).get(name).is_some_and(|seen| seen.unreachable.is_some()) }
+
     /// Why `name` isn't answering its frame, and whether it answered none of its attempts (no job waits for it); none while it answers.
     pub(crate) fn not_answering(&self, name: &str) -> Option<(String, bool)> {
         let seen = lock(&self.seen);
@@ -2707,7 +2710,7 @@ impl Machines {
         });
     }
 
-    fn unreachable(&self, name: &str, reason: String) {
+    pub(crate) fn unreachable(&self, name: &str, reason: String) {
         self.calcifer.observe_downloads(name, &[]);
         {
             let mut seen = lock(&self.seen);
