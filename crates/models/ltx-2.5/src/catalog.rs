@@ -22,7 +22,7 @@ pub struct GenerateInput {
     /// Read through an adapter that was trained for it, and that says how much smaller the clip has to be.
     #[cozy(staged_media(video), extra_json = "{\"label\":\"Guide clip\",\"description\":\"The video follows its movement: a clip of edges, depth or poses for Union Control\"}")]
     pub guide: Option<StagedMedia>,
-    #[cozy(default = false, advanced, extra_json = "{\"label\":\"Leave out still parts\",\"description\":\"Doesn't read the parts of the guide clip in which nothing changes. Faster, and the video may follow less closely\",\"visible_when\":\"guide\"}")]
+    #[cozy(default = false, advanced, hidden, extra_json = "{\"label\":\"Leave out still parts\",\"description\":\"Doesn't read the parts of the guide clip in which nothing changes. The video may follow less closely\",\"visible_when\":\"guide\"}")]
     pub thin_guide: bool,
 }
 
