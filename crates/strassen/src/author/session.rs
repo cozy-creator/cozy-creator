@@ -2576,7 +2576,7 @@ impl AuthorSession {
         // With room for one slot the card waits for each block it copies. If blocks that bring their own along leave room for two, that
         // is faster. A block of leeway, as less may be free than was counted, and nobody's RAM is taken for it (cr-808).
         let ahead = |ladder: &PlanLadder, taken: u64| Some(ladder.start(room.saturating_sub(taken), None)).filter(|&at| ladder.copies_ahead(at));
-        if graph.leaving.is_empty() && !graph.travels.is_empty() && ahead(ladder, kept.saturating_add(ladder.largest_block())).is_none() {
+        if !graph.travels.is_empty() && ahead(ladder, kept.saturating_add(ladder.largest_block())).is_none() {
             let beside = self.backend.kept_bytes(&tensors_of(inputs), &planned_tensors(graph, inputs)).saturating_add(surviving_bytes(graph, output_bindings));
             if let Ok((with_blocks, ..)) = self.resolve_beside(graph, self.steps_own(graph, inputs))
                 && let Some(at) = ahead(&with_blocks.ladder, beside)
