@@ -551,8 +551,8 @@ pub(super) async fn patch(
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
         }
-        let words = asked.tool.is_some() || asked.typed.is_some() || asked.fields.contains_key(format::PROMPT);
-        let settings = asked.fields.keys().any(|key| !matches!(key.as_str(), format::ENHANCED | "starred"));
+        let words = asked.tool.is_some() || fields.contains(format::PROMPT);
+        let settings = fields.iter().any(|field| !matches!(*field, format::ENHANCED | "starred"));
         if (words || settings)
             && let Ok(Some(box_id)) = folder.reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
         {

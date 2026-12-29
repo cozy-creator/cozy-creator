@@ -694,10 +694,10 @@ impl Drop for Driving {
 }
 
 /// The machines with a run in `store` not yet settled, and their names for each.
-fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<String, Vec<String>>, Error> {
+fn unsettled_by_machine(store: &impl store::RunJournal, which: impl Fn(&store::RunRow) -> bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
     let mut machines: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for id in store.unsettled()? {
-        if let Some(row) = store.run(id.as_str())? && let Some(machine) = row.machine.clone() {
+        if let Some(row) = store.run(id.as_str())?.filter(&which) && let Some(machine) = row.machine.clone() {
             machines.entry(machine).or_default().push(row.sent_id().as_str().to_owned());
         }
     }
@@ -708,13 +708,13 @@ fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<Strin
 /// project's own store, or a lock's transition's (cl-1259), whose journal methods are the same. Its driver let go, its events
 /// published; the machine cancels each when it next answers, before anything else is sent to it. Its numbers.
 macro_rules! cancel_unanswered {
-    ($calcifer:expr, $store:expr, $machine:expr) => { cancel_unanswered!($calcifer, $store, $machine, |_: &RunId| true) };
+    ($calcifer:expr, $store:expr, $machine:expr) => { cancel_unanswered!($calcifer, $store, $machine, |_: &store::RunRow| true) };
     ($calcifer:expr, $store:expr, $machine:expr, $which:expr) => {{
         let (calcifer, store, machine, which) = ($calcifer, $store, $machine, $which);
         let mut canceled = vec![];
         for id in store.unsettled()? {
             let Some(row) = store.run(id.as_str())? else { continue };
-            if row.machine.as_deref() != Some(machine) || !which(&id) { continue; }
+            if row.machine.as_deref() != Some(machine) || !which(&row) { continue; }
             let mut events = store.cancel_for_lock(id.as_str())?;
             events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains_key(&id) { lock(&calcifer.let_go).insert(id.clone()); }
@@ -1544,7 +1544,7 @@ impl Calcifer {
     /// constructs a public run response or admits another execution.
     /// Ends `project`'s runs their machines haven't begun, as its vault locks past its deadline (cl-1082): each in one guarded
     /// transaction (`Store::end_unstarted`), so a run begun meanwhile is never touched. A rewrite made ahead that stands in line on its
-    /// machine, begun there or not, settles here at once: nobody is owed its answer, and the machine may be long at others' work (cl-1855).
+    /// machine, begun there or not, is told to stop as an explicit lock tells a render (cl-1855).
     pub(crate) fn end_unstarted(&self, project: &str) -> Result<Vec<u64>, Error> {
         let Some(owner) = self.owner_of(project) else { return Ok(vec![]) };
         let store = owner.store()?;
@@ -1556,9 +1556,11 @@ impl Calcifer {
             self.wake(&id);
             if let Some(row) = store.run(id.as_str())? { ended.push(row.number); }
         }
-        for machine in unsettled_by_machine(&store)?.into_keys() {
-            let settled: Result<Vec<u64>, Error> = cancel_unanswered!(self, &store, machine.as_str(), |id: &RunId| self.rewrite_stands_in_line(id));
-            ended.extend(settled?);
+        for id in store.unsettled()? {
+            let Some(row) = store.run(id.as_str())?.filter(|row| self.rewrite_in_line(row)) else { continue };
+            self.publish(&id, store.cancel_for_lock(id.as_str())?);
+            self.wake(&id);
+            ended.push(row.number);
         }
         Ok(ended)
     }
@@ -1578,17 +1580,17 @@ impl Calcifer {
 
     /// Whether `project` has a run on `machine` not yet settled.
     pub(crate) fn unsettled_on(&self, project: &str, machine: &str) -> Result<bool, Error> {
-        Ok(self.unsettled_by_machine(project)?.contains_key(machine))
+        Ok(self.unsettled_by_machine(project, |_| true)?.contains_key(machine))
     }
 
     /// [`Self::unsettled_on`] inside a lock's own transition, through its store (`cancel_unanswered_sealing`).
     pub(crate) fn unsettled_on_sealing(&self, store: &crate::project::journal::SealingStore<'_>, machine: &str) -> Result<bool, Error> {
-        Ok(unsettled_by_machine(store)?.contains_key(machine))
+        Ok(unsettled_by_machine(store, |_| true)?.contains_key(machine))
     }
 
     /// The machines with runs of `project` not yet settled, and their names for each.
-    pub(crate) fn unsettled_by_machine(&self, project: &str) -> Result<BTreeMap<String, Vec<String>>, Error> {
-        self.owner_of(project).map_or(Ok(BTreeMap::new()), |owner| unsettled_by_machine(&owner.store()?))
+    pub(crate) fn unsettled_by_machine(&self, project: &str, which: impl Fn(&store::RunRow) -> bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        self.owner_of(project).map_or(Ok(BTreeMap::new()), |owner| unsettled_by_machine(&owner.store()?, which))
     }
 
     /// Whether a run of `project` is driven here still, other than those a lock let go of (`cancel_unanswered_for_lock`).
@@ -1598,10 +1600,10 @@ impl Calcifer {
 
     /// A lock ends `project`'s runs on `machine`, which doesn't answer (cl-1064): each settles here as canceled, never waiting for
     /// it; the machine cancels them when it next answers, before anything else is sent to it.
-    pub(crate) fn cancel_unanswered_for_lock(&self, project: &str, machine: &str) -> Result<Vec<u64>, Error> {
+    pub(crate) fn cancel_unanswered_for_lock(&self, project: &str, machine: &str, which: impl Fn(&store::RunRow) -> bool) -> Result<Vec<u64>, Error> {
         let Some(owner) = self.owner_of(project) else { return Ok(vec![]) };
         let store = owner.store()?;
-        cancel_unanswered!(self, &store, machine)
+        cancel_unanswered!(self, &store, machine, which)
     }
 
     /// [`Self::cancel_unanswered_for_lock`] inside the lock's own transition (`vault::close`), through its store: the project's
@@ -3091,9 +3093,9 @@ impl Calcifer {
             .is_some_and(|l| l.speculative_rewrite)
     }
 
-    /// Whether `id` is a rewrite made ahead that has no GPU yet: its machine may have begun it, but it only stands in line there.
-    pub(crate) fn rewrite_stands_in_line(&self, id: &RunId) -> bool {
-        self.is_speculative_rewrite(id) && !self.had_gpu(id)
+    /// Whether `row` is a rewrite made ahead that has no GPU yet: its machine may have begun it, but it only stands in line there.
+    pub(crate) fn rewrite_in_line(&self, row: &store::RunRow) -> bool {
+        !self.had_gpu(&row.id) && self.machines().is_some_and(|machines| machines.is_speculative_rewrite(row))
     }
 
     pub(crate) fn had_gpu(&self, id: &RunId) -> bool {

@@ -645,6 +645,8 @@ pub(super) async fn enhance_asset(
         parse(&raw_body)?
     };
     if !asked.speculative {
+        let project = api.projects.get(&api, &id)?;
+        let _asked = api.projects.track_submit(&api, &project.root);
         return Box::pin(enhance(api, id, name, asked)).await.map(Json);
     }
     ahead(api, id, name, asked).await.unwrap_or_else(|error| Err(Refusal(super::unfinished(&error, "enhance")))).map(Json)

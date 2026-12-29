@@ -410,10 +410,12 @@ impl Machines {
             .and_then(|seen| seen.frame.clone())
     }
 
-    /// Whether all that machine `name` has to do was asked for ahead (`Priority::Batch`), which any render goes before.
+    /// Whether all that machine `name` has to do was asked for ahead (`Priority::Batch`), which any render goes before; one sent there that
+    /// its Status doesn't show yet counts.
     pub(crate) fn only_ahead(&self, name: &str) -> bool {
-        lock(&self.seen).get(name).and_then(|seen| seen.frame.as_ref()?.queue.as_ref())
-            .is_some_and(|queue| !queue.is_empty() && queue.iter().all(|job| job.priority == v1::Priority::Batch))
+        let ahead = lock(&self.seen).get(name).and_then(|seen| seen.frame.as_ref()?.queue.as_ref())
+            .is_some_and(|queue| !queue.is_empty() && queue.iter().all(|job| job.priority == v1::Priority::Batch));
+        ahead && self.calcifer.each_store(|store| store.asked_there(name)).is_ok_and(|asked| asked.into_iter().flatten().all(|priority| priority == v1::Priority::Batch))
     }
 
     /// Whether this computer is the only machine there is.
@@ -2163,12 +2165,13 @@ impl Machines {
 
     /// Whether `row` is a speculative prompt-enhancement rewrite (`Priority::Batch`, never
     /// chat summarization or shot division).
-    fn is_speculative_rewrite(&self, row: &crate::store::RunRow) -> bool {
-        if row.spec.priority != v1::Priority::Batch {
-            return false;
-        }
+    pub(crate) fn is_speculative_rewrite(&self, row: &crate::store::RunRow) -> bool {
         if self.calcifer.is_speculative_rewrite(&row.id) {
             return true;
+        }
+        // Calcifer has started again since.
+        if row.spec.priority != v1::Priority::Batch {
+            return false;
         }
         let target = row.target.trim().split('@').next().unwrap_or_default();
         let target = target.strip_prefix("_/").unwrap_or(target);
