@@ -1334,9 +1334,8 @@ mod linux {
 
                 self.submit_and_reap_wave(
                     &wave,
-                    |idx| {
+                    |idx, done| {
                         let (off, buf) = &mut slices[idx];
-                        let done = progress[idx];
                         let rem = &mut buf[done..];
                         IoUringSqe {
                             opcode: IORING_OP_READ,
@@ -1383,9 +1382,8 @@ mod linux {
 
                 self.submit_and_reap_wave(
                     &wave,
-                    |op_idx| {
+                    |op_idx, done| {
                         let (slot_idx, off, len) = ops[op_idx];
-                        let done = progress[op_idx];
                         let rem = &mut slots[slot_idx].as_mut_slice()[done..len];
                         IoUringSqe {
                             opcode: IORING_OP_READ_FIXED,
@@ -1407,7 +1405,7 @@ mod linux {
         fn submit_and_reap_wave(
             &mut self,
             wave: &[usize],
-            mut build_sqe: impl FnMut(usize) -> IoUringSqe,
+            mut build_sqe: impl FnMut(usize, usize) -> IoUringSqe,
             progress: &mut [usize],
             total_bytes: &mut u64,
         ) -> Result<(), UringReadError> {
@@ -1442,7 +1440,9 @@ mod linux {
                 let slot = tail & sq_mask;
                 // SAFETY: `slot < sq_entries`; we exclusively own this queue and wave <= sq_entries.
                 unsafe {
-                    self.sqes_ptr.add(slot as usize).write(build_sqe(req_idx));
+                    self.sqes_ptr
+                        .add(slot as usize)
+                        .write(build_sqe(req_idx, progress[req_idx]));
                     sq_array.add(slot as usize).write(slot);
                 }
                 tail = tail.wrapping_add(1);
