@@ -2120,6 +2120,7 @@ impl PluginHost {
                     run_ctx.writer_mut(),
                     Arc::clone(&cancel_token),
                 );
+                let mut answering = false;
                 let stream_res = worker.submit_and_stream(job, |heard| {
                     let delta = match heard {
                         strassen_model::Heard::Words(delta) => delta,
@@ -2132,6 +2133,10 @@ impl PluginHost {
                     };
                     if chunk.is_empty() {
                         return;
+                    }
+                    // The worker says no stages. With the first word of its answer the model is loaded and has read what it was asked.
+                    if part_kind == "text" && !std::mem::replace(&mut answering, true) {
+                        progress_sink.on_stage("answering");
                     }
                     let index = if text_output_field == "texts" {
                         (delta.item as u32).saturating_add(1)
