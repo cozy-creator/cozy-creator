@@ -551,16 +551,16 @@ pub(super) async fn patch(
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
         }
-        let invalidates_enhance = asked.tool.is_some()
-            || asked.typed.is_some()
-            || asked
-                .fields
-                .keys()
-                .any(|key| !matches!(key.as_str(), format::ENHANCED | "starred"));
-        if invalidates_enhance
+        let words = asked.tool.is_some() || asked.typed.is_some() || asked.fields.contains_key(format::PROMPT);
+        let settings = asked.fields.keys().any(|key| !matches!(key.as_str(), format::ENHANCED | "starred"));
+        if (words || settings)
             && let Ok(Some(box_id)) = folder.reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
         {
-            api.enhancer.cancel_box(&project.id, &box_id);
+            // New words are asked for as their person pauses or leaves them; nobody asks again for a setting.
+            match words {
+                true => drop(api.enhancer.cancel_box(&project.id, &box_id)),
+                false => super::vlm_routes::follow(&api, &project, &name, &box_id),
+            }
         }
         Ok(Json(patched))
     }).await

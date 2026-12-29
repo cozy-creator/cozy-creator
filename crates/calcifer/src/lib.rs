@@ -708,12 +708,13 @@ fn unsettled_by_machine(store: &impl store::RunJournal) -> Result<BTreeMap<Strin
 /// project's own store, or a lock's transition's (cl-1259), whose journal methods are the same. Its driver let go, its events
 /// published; the machine cancels each when it next answers, before anything else is sent to it. Its numbers.
 macro_rules! cancel_unanswered {
-    ($calcifer:expr, $store:expr, $machine:expr) => {{
-        let (calcifer, store, machine) = ($calcifer, $store, $machine);
+    ($calcifer:expr, $store:expr, $machine:expr) => { cancel_unanswered!($calcifer, $store, $machine, |_: &RunId| true) };
+    ($calcifer:expr, $store:expr, $machine:expr, $which:expr) => {{
+        let (calcifer, store, machine, which) = ($calcifer, $store, $machine, $which);
         let mut canceled = vec![];
         for id in store.unsettled()? {
             let Some(row) = store.run(id.as_str())? else { continue };
-            if row.machine.as_deref() != Some(machine) { continue; }
+            if row.machine.as_deref() != Some(machine) || !which(&id) { continue; }
             let mut events = store.cancel_for_lock(id.as_str())?;
             events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains_key(&id) { lock(&calcifer.let_go).insert(id.clone()); }
@@ -1542,7 +1543,8 @@ impl Calcifer {
     /// Existing accepted work can settle after viewing closes. This never
     /// constructs a public run response or admits another execution.
     /// Ends `project`'s runs their machines haven't begun, as its vault locks past its deadline (cl-1082): each in one guarded
-    /// transaction (`Store::end_unstarted`), so a run begun meanwhile is never touched.
+    /// transaction (`Store::end_unstarted`), so a run begun meanwhile is never touched. A rewrite made ahead that stands in line on its
+    /// machine, begun there or not, settles here at once: nobody is owed its answer, and the machine may be long at others' work (cl-1855).
     pub(crate) fn end_unstarted(&self, project: &str) -> Result<Vec<u64>, Error> {
         let Some(owner) = self.owner_of(project) else { return Ok(vec![]) };
         let store = owner.store()?;
@@ -1553,6 +1555,10 @@ impl Calcifer {
             self.publish(&id, events);
             self.wake(&id);
             if let Some(row) = store.run(id.as_str())? { ended.push(row.number); }
+        }
+        for machine in unsettled_by_machine(&store)?.into_keys() {
+            let settled: Result<Vec<u64>, Error> = cancel_unanswered!(self, &store, machine.as_str(), |id: &RunId| self.rewrite_stands_in_line(id));
+            ended.extend(settled?);
         }
         Ok(ended)
     }
@@ -3083,6 +3089,11 @@ impl Calcifer {
         lock(&self.live)
             .get(id)
             .is_some_and(|l| l.speculative_rewrite)
+    }
+
+    /// Whether `id` is a rewrite made ahead that has no GPU yet: its machine may have begun it, but it only stands in line there.
+    pub(crate) fn rewrite_stands_in_line(&self, id: &RunId) -> bool {
+        self.is_speculative_rewrite(id) && !self.had_gpu(id)
     }
 
     pub(crate) fn had_gpu(&self, id: &RunId) -> bool {

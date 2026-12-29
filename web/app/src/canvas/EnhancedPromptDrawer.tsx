@@ -241,7 +241,6 @@ export function EnhancedPromptDrawer({
   const [note, setNote] = useState<string | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
-  const coalescedSpeculativeRef = useRef<AbortController | null>(null)
   const idleTimerRef = useRef<number | null>(null)
   const lastRequestedRef = useRef<string>("")
   const prevBlurRef = useRef(blurTick)
@@ -254,43 +253,31 @@ export function EnhancedPromptDrawer({
     }
   }, [])
 
+  const askRef = useRef<(opts: { speculative: boolean; force: boolean }) => Promise<void>>(async () => {})
+
+  // Whoever goes on to another box is still owed the rewrite of what they typed here: Calcifer keeps its place in line (cl-1855).
   useEffect(() => {
     return () => {
+      const typed = idleTimerRef.current !== null
       clearIdleTimer()
-      abortRef.current?.abort()
-      abortRef.current = null
-      coalescedSpeculativeRef.current?.abort()
-      coalescedSpeculativeRef.current = null
+      if (typed) void askRef.current({ speculative: true, force: false })
     }
   }, [clearIdleTimer])
 
   const triggerEnhance = useCallback(
-    async (opts: { speculative: boolean; force: boolean; promoteQueued?: boolean; pinnedReferences?: string[] }) => {
+    async (opts: { speculative: boolean; force: boolean; takesPlace?: boolean; pinnedReferences?: string[] }) => {
       const projectId = store.projectId
       const trimmed = prompt.trim()
       if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits) return
-      if (!opts.force && !opts.promoteQueued && reqKey === lastRequestedRef.current) return
+      if (!opts.force && !opts.takesPlace && reqKey === lastRequestedRef.current) return
       clearIdleTimer()
-      const promotingSameKey = Boolean(
-        !opts.speculative && reqKey === lastRequestedRef.current && abortRef.current,
-      )
       lastRequestedRef.current = reqKey
-
-      if (promotingSameKey) {
-        // Keep the existing speculative HTTP request alive until Calcifer handles the explicit
-        // Refresh (coalescing if already computing, or withdrawing the waiting Batch run and
-        // re-asking at Interactive) so aborting first does not cancel in-progress GPU work (`cl-1855`).
-        coalescedSpeculativeRef.current?.abort()
-        coalescedSpeculativeRef.current = abortRef.current
-      } else {
-        abortRef.current?.abort()
-        coalescedSpeculativeRef.current?.abort()
-        coalescedSpeculativeRef.current = null
-      }
+      // Only its answer is no longer listened to. What Calcifer has in line goes on until the box's words change.
+      abortRef.current?.abort()
       const controller = new AbortController()
       abortRef.current = controller
       setBusy(true)
-      if (opts.force || opts.promoteQueued) setNote(null)
+      if (opts.force || opts.takesPlace) setNote(null)
       try {
         await store.ready(name)
         if (controller.signal.aborted || readsUnmade(store.get(name)?.asset)) return
@@ -323,8 +310,6 @@ export function EnhancedPromptDrawer({
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null
-          coalescedSpeculativeRef.current?.abort()
-          coalescedSpeculativeRef.current = null
           setBusy(false)
         }
       }
@@ -332,12 +317,12 @@ export function EnhancedPromptDrawer({
     [clearIdleTimer, store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, client],
   )
 
+  askRef.current = triggerEnhance
+
   const cancelEnhance = useCallback(() => {
     clearIdleTimer()
     abortRef.current?.abort()
     abortRef.current = null
-    coalescedSpeculativeRef.current?.abort()
-    coalescedSpeculativeRef.current = null
     // Keep `reqKey` marked as handled so neither a pending idle timer nor a subsequent blur
     // resurrects the canceled rewrite until the user edits the prompt or clicks Refresh (`cl-1855`).
     lastRequestedRef.current = reqKey
@@ -356,16 +341,12 @@ export function EnhancedPromptDrawer({
     if (enhancerMode === "off" || waits || !trimmed || !store.projectId || !tool || serverTool !== tool) {
       // Its own end resets `busy`; asked for again if it's wanted again.
       abortRef.current?.abort()
-      coalescedSpeculativeRef.current?.abort()
-      coalescedSpeculativeRef.current = null
       lastRequestedRef.current = ""
       setNote(null)
       return
     }
     if (lastRequestedRef.current && reqKey !== lastRequestedRef.current) {
       abortRef.current?.abort()
-      coalescedSpeculativeRef.current?.abort()
-      coalescedSpeculativeRef.current = null
       lastRequestedRef.current = ""
       setNote(null)
     }
@@ -527,7 +508,7 @@ export function EnhancedPromptDrawer({
                 void triggerEnhance({
                   speculative: false,
                   force: !isQueued,
-                  promoteQueued: isQueued,
+                  takesPlace: isQueued,
                 })
               }
             >

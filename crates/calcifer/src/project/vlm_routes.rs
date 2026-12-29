@@ -644,7 +644,34 @@ pub(super) async fn enhance_asset(
     } else {
         parse(&raw_body)?
     };
+    if !asked.speculative {
+        return Box::pin(enhance(api, id, name, asked)).await.map(Json);
+    }
+    ahead(api, id, name, asked).await.unwrap_or_else(|error| Err(Refusal(super::unfinished(&error, "enhance")))).map(Json)
+}
 
+/// A rewrite made ahead is Calcifer's own: whoever asked for it only listens, and it keeps its place in line once they have gone on to
+/// another box or closed the page. New words, another tool, a Cancel, the box's end or the project's lock end it.
+fn ahead(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetRequest) -> tokio::task::JoinHandle<Result<Value, Refusal>> {
+    tokio::spawn(crate::private_io::context(crate::private_io::current(), Box::pin(enhance(api, id, name, asked))))
+}
+
+/// Box `name` was changed, but not its words: a rewrite it has waiting is asked for as the box is now. The same one keeps its place.
+pub(super) fn follow(api: &Arc<Api>, project: &super::Project, name: &str, box_id: &str) {
+    let Some(was) = api.enhancer.ahead(&project.id, box_id) else { return };
+    let asking = ahead(api.clone(), project.id.clone(), name.to_owned(), EnhanceAssetRequest { speculative: true, ..Default::default() });
+    let (api, project, box_id) = (api.clone(), project.id.clone(), box_id.to_owned());
+    tokio::spawn(async move {
+        let answer = asking.await;
+        // It needs none any more, or can't have one: the old one's words are no longer the box's.
+        let goes_on = matches!(&answer, Ok(Ok(said)) if matches!(said["status"].as_str(), Some("enhanced" | "superseded" | "canceled")));
+        if !goes_on && api.enhancer.ahead(&project, &box_id) == Some(was) {
+            api.enhancer.cancel_box(&project, &box_id);
+        }
+    });
+}
+
+async fn enhance(api: Arc<Api>, id: String, name: String, asked: EnhanceAssetRequest) -> Result<Value, Refusal> {
     let project = api.projects.get(&api, &id)?;
     let prepared = {
         let _access = vault::admit_root(project.folder_root())
@@ -678,25 +705,25 @@ pub(super) async fn enhance_asset(
             .or_else(|| asset.rewriter.as_deref().and_then(EnhancerMode::parse_lenient))
             .unwrap_or_else(|| api.machines.prompt_enhancer());
         if mode == EnhancerMode::Off {
-            return Ok(Json(json!({ "status": "off" })));
+            return Ok(json!({ "status": "off" }));
         }
 
         let Some(tool_id) = asset.tool.as_deref().filter(|t| !t.trim().is_empty()) else {
-            return Ok(Json(json!({ "status": "skipped", "note": "No tool selected on this box." })));
+            return Ok(json!({ "status": "skipped", "note": "No tool selected on this box." }));
         };
         if ::api::calcifer::tool::is_auto(tool_id)
             || tool_id == ::api::calcifer::tool::EDIT
             || asset.kind == format::TEXT
         {
-            return Ok(Json(json!({ "status": "off" })));
+            return Ok(json!({ "status": "off" }));
         }
         let Some((package, title, entrypoint, iface)) =
             resolve_tool_interface(&api, tool_id)
         else {
-            return Ok(Json(json!({
+            return Ok(json!({
                 "status": "skipped",
                 "note": format!("Tool schema for {tool_id} is not available locally.")
-            })));
+            }));
         };
         let callable = iface
             .callables
@@ -751,7 +778,7 @@ pub(super) async fn enhance_asset(
             if !existing.pinned_references.is_empty() {
                 reply["pinned_references"] = json!(existing.pinned_references);
             }
-            return Ok(Json(reply));
+            return Ok(reply);
         }
 
         let reserved = callable
@@ -780,7 +807,7 @@ pub(super) async fn enhance_asset(
         let Some((bundle, canonical)) =
             compile_project_bundle(&call, &effective_pinned).map_err(Refusal)?
         else {
-            return Ok(Json(json!({ "status": "skipped", "note": "Write a prompt first." })));
+            return Ok(json!({ "status": "skipped", "note": "Write a prompt first." }));
         };
 
         let made = asset.made.clone();
@@ -843,7 +870,7 @@ pub(super) async fn enhance_asset(
         mode,
     };
     let Some(rewriting) = prompt.rewriting() else {
-        return Ok(Json(json!({ "status": "off" })));
+        return Ok(json!({ "status": "off" }));
     };
     let rewriting = if asked.force { rewriting.anew() } else { rewriting };
     let cache_key = rewriting.cache_key().to_owned();
@@ -872,11 +899,11 @@ pub(super) async fn enhance_asset(
             })
             .collect();
         if ready_machines.is_empty() {
-            return Ok(Json(json!({
+            return Ok(json!({
                 "status": "skipped",
                 "model_key": model_key,
                 "note": "No ready GPU machine is available; prompt enhancement will run when you press Render.",
-            })));
+            }));
         }
         let initial_phase = if ready_machines.iter().any(|name| api.machines.idle(name)) {
             crate::enhance::SpeculativePhase::Enhancing
@@ -902,13 +929,13 @@ pub(super) async fn enhance_asset(
         let turn = tokio::select! {
             biased;
             _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
-                return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
+                return Ok(json!({ "status": "superseded", "model_key": model_key }));
             }
             Ok(_) = claim.entered_rx.wait_for(|entered| *entered) => None,
             guard = claim.turn.clone().lock_owned() => Some(Arc::new(guard)),
         };
         if *claim.cancel_rx.borrow() {
-            return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
+            return Ok(json!({ "status": "superseded", "model_key": model_key }));
         }
         let phase_enhancer = api.enhancer.clone();
         let phase_project = project.id.clone();
@@ -942,7 +969,7 @@ pub(super) async fn enhance_asset(
         let outcome = tokio::select! {
             biased;
             _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
-                return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
+                return Ok(json!({ "status": "superseded", "model_key": model_key }));
             }
             outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, pins_changed, false)) => {
                 outcome.map_err(Refusal)?
@@ -985,21 +1012,21 @@ pub(super) async fn enhance_asset(
     };
 
     match outcome {
-        EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Canceled { .. } => Ok(Json(json!({
+        EnhanceOutcome::Off => Ok(json!({ "status": "off" })),
+        EnhanceOutcome::Canceled { .. } => Ok(json!({
             "status": "canceled",
             "model_key": model_key,
-        }))),
-        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
+        })),
+        EnhanceOutcome::Skipped { note, .. } => Ok(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,
-        }))),
-        EnhanceOutcome::Unwritten(error) => Ok(Json(json!({
+        })),
+        EnhanceOutcome::Unwritten(error) => Ok(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": format!("{} {}", error.message, error.remedy.as_deref().unwrap_or_default()),
-        }))),
+        })),
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {
                 let entry = res.to_crdt_entry(current_basis.clone());
@@ -1032,7 +1059,7 @@ pub(super) async fn enhance_asset(
             if !res.pinned_references.is_empty() {
                 reply["pinned_references"] = json!(res.pinned_references);
             }
-            Ok(Json(reply))
+            Ok(reply)
         }
     }
 }

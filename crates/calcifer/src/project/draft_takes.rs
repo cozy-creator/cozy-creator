@@ -73,7 +73,7 @@ pub(super) fn stored(folder: &Folder, gone: &[(String, String)]) -> Result<Vec<S
     Ok(kept.into_iter().filter(|(held, _)| !gone.contains(held)).map(|(_, record)| record).collect())
 }
 
-fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<(String, Drafts), Error> {
+fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<Drafts, Error> {
     let held = project.folder.reading_boxes(|written| written.get(name).map(id_of))?;
     let held = held.ok_or_else(|| Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project.")))?;
     let mut kept = project.draft_takes.lock().expect("drafts lock");
@@ -82,10 +82,10 @@ fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &st
         Ok(rows(tx, Some(&held))?.remove(&held).unwrap_or_default())
     });
     let drafts = Drafts { rev: rev(), takes: takes.map_err(|_| unavailable())? };
-    kept.insert(held.clone(), drafts.clone());
+    kept.insert(held, drafts.clone());
     drop(kept);
     crate::events::project_settled(&project.folder.dir);
-    Ok((held, drafts))
+    Ok(drafts)
 }
 
 /// `PUT /v1/projects/{id}/assets/{name}/drafts/{draft}`: this draft of the box, whole. An active one makes the box's others inactive.
@@ -98,7 +98,7 @@ pub(super) async fn put(State(api): State<Arc<Api>>, Path((id, name, draft)): Pa
     let project = api.projects.get(&api, &id)?;
     project.require_view().map_err(Refusal)?;
     let record = serde_json::to_string(&(&asked.tool, &asked.fields)).expect("a draft is JSON");
-    let (held, drafts) = write(&project, &name, |tx, held| {
+    let drafts = write(&project, &name, |tx, held| {
         if asked.active {
             tx.execute("UPDATE project_drafts SET active = 0 WHERE box = ?1", [held])?;
         }
@@ -108,10 +108,8 @@ pub(super) async fn put(State(api): State<Arc<Api>>, Path((id, name, draft)): Pa
             params![held, draft, asked.number, asked.at_ms, asked.active, record],
         )?;
         Ok(())
-    })
-    .map_err(Refusal)?;
-    api.enhancer.cancel_box(&project.id, &held);
-    Ok(Json(drafts))
+    });
+    Ok(Json(drafts.map_err(Refusal)?))
 }
 
 /// `DELETE /v1/projects/{id}/assets/{name}/drafts/{draft}`: gone, or never there.
@@ -119,14 +117,8 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, name, draft)):
     let _view = api.projects.store(&api, &id).await.map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     project.require_view().map_err(Refusal)?;
-    let (held, drafts) = write(&project, &name, |tx, held| {
-        tx.execute("DELETE FROM project_drafts WHERE box = ?1 AND id = ?2", [held, &draft])
-            .map(drop)
-            .map_err(Into::into)
-    })
-    .map_err(Refusal)?;
-    api.enhancer.cancel_box(&project.id, &held);
-    Ok(Json(drafts))
+    let drafts = write(&project, &name, |tx, held| tx.execute("DELETE FROM project_drafts WHERE box = ?1 AND id = ?2", [held, &draft]).map(drop).map_err(Into::into));
+    Ok(Json(drafts.map_err(Refusal)?))
 }
 
 /// The drafts of boxes that are gone, by now: noted as gone, and forgotten once Undo no longer brings a box back whole (`purge`). When the

@@ -342,7 +342,6 @@ impl Asked {
     /// Awaits its run's end; an error if it failed.
     async fn ended(mut self) -> Result<Run, Error> {
         let project = self.run.project_id.clone();
-        let mut had_gpu_wait = self.run.waiting.as_deref().is_some_and(|w| !w.is_empty());
         let report_phase = |phase: &Option<crate::enhance::PhaseCallback>,
                             next: crate::enhance::SpeculativePhase,
                             machine: Option<&str>| {
@@ -402,21 +401,11 @@ impl Asked {
                     }
                     self.run = run;
                 }
-                Ok((id, Event::Waiting { reason, gpus, .. })) if id == self.guard.id => {
+                Ok((id, Event::Waiting { reason, .. })) if id == self.guard.id => {
                     if reason.is_empty() {
-                        // Only treat a cleared wait as active GPU computation once the run has
-                        // actually been granted a GPU (or started on an idle machine and is
-                        // already `InProgress`). Clearing pre-send waits like `"sending to ..."`
-                        // or CPU-side `"importing ..."` while the machine is busy must NOT flip a
-                        // queued speculative rewrite into `Computing` / `Enhancing` (`cl-1855`).
-                        let has_gpu = self.guard.api.calcifer.had_gpu(&self.guard.id);
-                        if has_gpu
-                            || (!self.started_busy
-                                && !had_gpu_wait
-                                && self.run.status == Status::InProgress)
-                        {
+                        // A cleared wait (`"sending to ..."`, `"importing ..."`) isn't the GPU yet: it computes once it has that (`cl-1855`).
+                        if self.guard.api.calcifer.had_gpu(&self.guard.id) {
                             mark_computing(&self.stage)?;
-                            had_gpu_wait = false;
                             self.started_busy = false;
                             report_phase(
                                 &self.phase,
@@ -425,7 +414,6 @@ impl Asked {
                             );
                         }
                     } else {
-                        had_gpu_wait |= gpus.is_some();
                         report_phase(
                             &self.phase,
                             crate::enhance::SpeculativePhase::Queued,
@@ -434,15 +422,8 @@ impl Asked {
                     }
                 }
                 Ok((id, Event::Progress { progress, .. })) if id == self.guard.id => {
-                    let has_gpu = self.guard.api.calcifer.had_gpu(&self.guard.id);
-                    if progress.waiting_on.is_empty()
-                        && (has_gpu
-                            || (!self.started_busy
-                                && !had_gpu_wait
-                                && self.run.status == Status::InProgress))
-                    {
+                    if progress.waiting_on.is_empty() && self.guard.api.calcifer.had_gpu(&self.guard.id) {
                         mark_computing(&self.stage)?;
-                        had_gpu_wait = false;
                         self.started_busy = false;
                         report_phase(
                             &self.phase,
@@ -458,7 +439,6 @@ impl Asked {
                     | Event::ReasoningTextDelta { .. },
                 )) if id == self.guard.id => {
                     mark_computing(&self.stage)?;
-                    had_gpu_wait = false;
                     self.started_busy = false;
                     report_phase(
                         &self.phase,
@@ -471,11 +451,9 @@ impl Asked {
                     let has_gpu = run.gpu_width.is_some()
                         || self.guard.api.calcifer.had_gpu(&self.guard.id);
                     if run.waiting.as_deref().is_some_and(|w| !w.is_empty()) {
-                        had_gpu_wait = true;
                         report_phase(&self.phase, crate::enhance::SpeculativePhase::Queued, machine);
-                    } else if has_gpu || (!self.started_busy && !had_gpu_wait) {
+                    } else if has_gpu {
                         mark_computing(&self.stage)?;
-                        had_gpu_wait = false;
                         self.started_busy = false;
                         report_phase(&self.phase, crate::enhance::SpeculativePhase::Enhancing, machine);
                     }
@@ -1121,17 +1099,8 @@ async fn submit_internal_run(
                     .waiting
                     .as_deref()
                     .is_some_and(|w| !w.is_empty());
+                // Only what the page says: it computes from its GPU on, so that a render of its box can take its place until then (cl-1855).
                 let queued_initially = busy_now || waiting || machine.is_none();
-                if !queued_initially
-                    && let Some(stage) = &stage
-                    && !stage.mark_computing()
-                {
-                    return Err(Error::new(
-                        Kind::Conflict,
-                        crate::enhance::WITHDRAWN,
-                        "Speculative enhancement was withdrawn for a higher-priority request.",
-                    ));
-                }
                 if let Some(cb) = &phase {
                     let initial = if queued_initially {
                         crate::enhance::SpeculativePhase::Queued

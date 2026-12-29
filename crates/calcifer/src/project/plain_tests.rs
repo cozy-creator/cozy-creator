@@ -1081,6 +1081,71 @@ fn joined_render_records_take_note_when_in_flight_rewrite_is_canceled_cl1855() {
     });
 }
 
+/// The newest rewrite recorded for the box whose words are `words`, at `priority`, other than `but`.
+async fn rewrite_of(api: &Arc<Api>, project: &Project, words: &str, priority: Priority, but: &[&crate::RunId]) -> crate::store::RunRow {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let of_it = |row: &crate::store::RunRow| row.target.contains("prompt-enhancer/enhance") && row.spec.priority == priority && !but.contains(&&row.id)
+        && row.spec.payload.as_ref().is_some_and(|payload| payload.get().contains(words));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let found = store.runs(&RunFilter { limit: 20, ..Default::default() }).unwrap().0.into_iter().find(of_it);
+            if let Some(row) = found.filter(|row| api.enhancer.run_display_label(&row.id).is_some()) { return row; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("no rewrite of {words:?} at {priority:?}"))
+}
+
+/// A rewrite made ahead is Calcifer's: it keeps its place once whoever asked has gone on to another box, and a changed setting asks for it as
+/// the box is then. New words end it, and a render takes its place as long as it has no GPU, though its machine had nothing to do (cl-1855).
+#[test]
+fn a_rewrite_made_ahead_outlasts_its_asker_and_follows_its_box() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        has_qwen4(&api);
+        for (name, words) in [("One", "A lit street."), ("Two", "A dark lake.")] {
+            let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": words}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let ended = async |id: &crate::RunId| {
+            for _ in 0..500 {
+                if store.run(id.as_str()).unwrap().unwrap().cancel_requested { return true; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        };
+        let patch = async |fields: Value| {
+            let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "One".into())), Ok(Bytes::from(json!({"fields": fields}).to_string()))).await.unwrap();
+        };
+        let mut first = vec![];
+        for (name, words) in [("One", "A lit street."), ("Two", "A dark lake.")] {
+            let ask = json!({"mode": "qwen4", "speculative": true}).to_string();
+            let asker = tokio::spawn(super::vlm_routes::enhance_asset(State(api.clone()), Path((project.id.clone(), name.into())), Ok(Bytes::from(ask))));
+            first.push(rewrite_of(&api, &project, words, Priority::Batch, &[]).await);
+            asker.abort();
+            let _ = asker.await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(first.iter().all(|row| !store.run(row.id.as_str()).unwrap().unwrap().cancel_requested), "both keep their place");
+        assert!(api.enhancer.is_run_waiting(&first[0].id), "no GPU yet: it only stands in line, on an idle machine too");
+
+        patch(json!({"aspect_ratio": "9:16"})).await;
+        let as_it_is = rewrite_of(&api, &project, "A lit street.", Priority::Batch, &[&first[0].id]).await;
+        assert!(as_it_is.spec.payload.as_ref().unwrap().get().contains("9:16") && ended(&first[0].id).await);
+        patch(json!({"starred": true})).await;
+        super::render(&api, &project.id, serde_json::from_value(json!({"names": ["One"], "on": ["rental"]})).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        rewrite_of(&api, &project, "A lit street.", Priority::Normal, &[]).await;
+        assert!(ended(&as_it_is.id).await, "the render asks for it itself");
+
+        assert!(!store.run(first[1].id.as_str()).unwrap().unwrap().cancel_requested, "the other box's still stands");
+        let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "Two".into())), Ok(Bytes::from(json!({"fields": {"prompt": "Rain."}}).to_string()))).await.unwrap();
+        assert!(ended(&first[1].id).await, "new words end it");
+        api.down().await.unwrap();
+    });
+}
+
 /// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
 #[test]
 fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {

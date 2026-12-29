@@ -302,7 +302,7 @@ const STAGE_WITHDRAWN: u8 = 2;
 
 /// Lock-free execution stage for one in-flight enhancement run (`cl-1855`).
 ///
-/// Coordinates withdraw-and-reask vs coalesce cleanly in Calcifer without engine priority-promotion:
+/// Coordinates withdraw-and-reask vs coalesce cleanly in Calcifer without the engine changing a priority:
 /// - While `Waiting` (queued behind an active render), a higher-priority caller (`Normal` Render
 ///   or `Interactive` Refresh) atomically transitions `Waiting -> Withdrawn` via
 ///   [`Self::try_withdraw`], cancels the queued `Batch` run, and asks again at its own priority.
@@ -688,9 +688,9 @@ impl EnhancerService {
             let meta = self.run_meta.lock().expect("enhancer run_meta lock");
             meta.get(id)
                 .filter(|m| !m.box_id.is_empty())
-                .map(|m| (m.project_id.clone(), m.box_id.clone(), m.generation))
+                .map(|m| (m.project_id.clone(), m.box_id.clone(), m.generation, m.key.clone()))
         };
-        let Some((project_id, box_id, generation)) = target else {
+        let Some((project_id, box_id, generation, rewrites)) = target else {
             return false;
         };
         let key = (project_id, box_id);
@@ -698,7 +698,7 @@ impl EnhancerService {
             let mut slots = self.slots.lock().expect("enhancer slots lock");
             let matches = slots
                 .get(&key)
-                .is_some_and(|slot| generation.is_none_or(|g| slot.generation == g));
+                .is_some_and(|slot| generation.map_or_else(|| owned(&key.0, &slot.cache_key) == rewrites, |g| slot.generation == g));
             if matches { slots.remove(&key) } else { None }
         };
         self.prune_unused_turn(&key);
@@ -720,6 +720,19 @@ impl EnhancerService {
         cache.order.retain(|key| !key.starts_with(&its));
         drop(cache);
         self.refused.lock().expect("refused lock").retain(|key| !key.starts_with(&its));
+        self.cancel_project(project);
+        self.turns
+            .lock()
+            .expect("enhancer turns lock")
+            .retain(|(proj, _), _| proj != project);
+        self.run_meta
+            .lock()
+            .expect("enhancer run_meta lock")
+            .retain(|_, meta| meta.project_id != project);
+    }
+
+    /// Ends every rewrite made ahead for `project`.
+    pub(crate) fn cancel_project(&self, project: &str) {
         let canceled: Vec<(watch::Sender<bool>, Option<Arc<dyn Fn() + Send + Sync>>)> = {
             let mut slots = self.slots.lock().expect("enhancer slots lock");
             let keys: Vec<(String, String)> = slots
@@ -732,14 +745,6 @@ impl EnhancerService {
                 .map(|slot| (slot.cancel_tx, slot.on_change))
                 .collect()
         };
-        self.turns
-            .lock()
-            .expect("enhancer turns lock")
-            .retain(|(proj, _), _| proj != project);
-        self.run_meta
-            .lock()
-            .expect("enhancer run_meta lock")
-            .retain(|_, meta| meta.project_id != project);
         for (tx, on_change) in canceled {
             let _ = tx.send(true);
             if let Some(cb) = on_change {
@@ -948,8 +953,13 @@ impl EnhancerService {
         }
     }
 
+    /// The rewrite made ahead that a box has now, by its number. None: it has none.
+    pub(crate) fn ahead(&self, project_id: &str, box_id: &str) -> Option<u64> {
+        self.slots.lock().expect("enhancer slots lock").get(&(project_id.to_owned(), box_id.to_owned())).map(|slot| slot.generation)
+    }
+
     /// Cancels and removes any active speculative enhancement slot for `(project_id, box_id)`
-    /// (on prompt/tool/model edit, draft switch, box deletion, or explicit Cancel, `cl-1855`).
+    /// (on new words, another tool, box deletion, or explicit Cancel, `cl-1855`).
     pub(crate) fn cancel_box(&self, project_id: &str, box_id: &str) -> bool {
         let key = (project_id.to_owned(), box_id.to_owned());
         let removed = {
@@ -968,7 +978,7 @@ impl EnhancerService {
     }
 
     /// Cancels `(project_id, box_id)`'s active speculative slot only if it targets a different
-    /// `cache_key` (used by explicit Refresh so matching `Batch` runs stay alive to coalesce & promote).
+    /// `cache_key` (used by explicit Refresh: a matching `Batch` run is joined, or withdrawn and asked for anew).
     pub(crate) fn cancel_box_if_different(
         &self,
         project_id: &str,
@@ -1207,9 +1217,10 @@ impl EnhancerService {
             enum Action {
                 Join(Shared<Rewrite>),
                 Start(Shared<Rewrite>),
-                YieldAndRetry,
             }
 
+            // What this one doesn't join is let go of after the lock: were it the last to hold it, its end (`InFlight`) takes the lock itself.
+            let mut let_go = None;
             let action = {
                 let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
                 let existing = in_flight.get(&cache_key).and_then(|entry| {
@@ -1225,6 +1236,7 @@ impl EnhancerService {
                         if existing_prio == Priority::Batch && priority > Priority::Batch =>
                     {
                         if existing_stage.try_withdraw() {
+                            let_go = Some(going);
                             in_flight.remove(&cache_key);
                             let Some((fallback_label, allowed_params, bundle, pinned_references, run_enhancer)) = asks.take() else {
                                 return Ok(EnhanceOutcome::Canceled { note: canceled_note() });
@@ -1252,8 +1264,6 @@ impl EnhancerService {
                                 },
                             );
                             Action::Start(rewrite)
-                        } else if existing_stage.is_withdrawn() {
-                            Action::YieldAndRetry
                         } else {
                             // Already computing on GPU: coalesce and wait (zero duplicate compute!).
                             drop(in_line.take());
@@ -1266,7 +1276,8 @@ impl EnhancerService {
                         drop(in_line.take());
                         Action::Join(going)
                     }
-                    _ => {
+                    other => {
+                        let_go = other.map(|(_, _, going)| going);
                         let Some((fallback_label, allowed_params, bundle, pinned_references, run_enhancer)) = asks.take() else {
                             return Ok(EnhanceOutcome::Canceled { note: canceled_note() });
                         };
@@ -1296,14 +1307,11 @@ impl EnhancerService {
                     }
                 }
             };
+            drop(let_go);
             self.mark_speculative_entered(project, &raw_cache_key);
             let (rewrite, joined) = match action {
                 Action::Join(r) => (r, true),
                 Action::Start(r) => (r, false),
-                Action::YieldAndRetry => {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
             };
             return match rewrite.await {
                 Ok(done) if joined => Ok(reused(done)),

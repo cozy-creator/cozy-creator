@@ -3643,7 +3643,10 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         // A run its machine hasn't begun doesn't keep it open past its deadline (cl-1082): it ends before anything else, before a queued
         // run can begin. An explicit lock (closing) has ended the project's runs its own way.
         let clocked = unanswered || held(root).is_some_and(|session| { let session = entered(&session); !session.closing && expired(&session) });
-        if let Some(id) = project_id(root).filter(|_| clocked)
+        let id = project_id(root).filter(|_| clocked);
+        // So do its rewrites made ahead, those that stand in line on their machine too (cl-1855).
+        if let Some(id) = &id { api.enhancer.cancel_project(id); }
+        if let Some(id) = id
             && let Err(failure) = api.calcifer.end_unstarted(&id).map_err(refused("run_cancel", "the project's runs not begun could not be ended"))
         {
             lock_failed(root, &failure);
@@ -4353,10 +4356,12 @@ fn at_work(api: &Arc<Api>, root: &FsPath) -> Option<Work> {
     };
     // A run its machine began holds both clocks (owner 11-11: "runs count as activity"), and so does a driver whose run did: one
     // settling or handing on its outputs (cl-1060).
-    if !here.is_empty() || sent.len() > unstarted.len() { return running("runs not settled", true); }
+    // A rewrite made ahead that only stands in line on its machine is as one that isn't begun, however long the films before it take (cl-1855).
+    let begun = |id: &crate::RunId| !unstarted.contains(id) && !api.calcifer.rewrite_stands_in_line(id);
+    if !here.is_empty() || sent.iter().any(begun) { return running("runs not settled", true); }
     let driven = api.calcifer.driven_into(&project.id);
-    if driven.iter().any(|id| !unstarted.contains(id)) { return running("a run not yet settled", false); }
-    if !unstarted.is_empty() || !driven.is_empty() || following || submitting { waiting } else { None }
+    if driven.iter().any(begun) { return running("a run not yet settled", false); }
+    if !sent.is_empty() || !driven.is_empty() || following || submitting { waiting } else { None }
 }
 
 /// A sweeper's reason, said at most every 10 seconds per project: a test's diagnostics name what kept a vault open.

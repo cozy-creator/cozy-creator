@@ -136,6 +136,11 @@ async fn project_of(api: &Arc<Api>, parts: &mut axum::http::request::Parts) -> R
     api.projects.get(api, &named).map(Some)
 }
 
+/// Whether such a request may wait for its run's turn on a machine, behind others' films even: it's no work that holds a project's maximum.
+fn waits_for_its_run(method: &Method, path: &str) -> bool {
+    path.ends_with("/runs/submit") || path.ends_with("/caption") || (method == Method::POST && (path.ends_with("/director") || path.ends_with("/enhance")))
+}
+
 /// Around every project route: a write with an `Idempotency-Key` is answered once, and again as it was. It goes on in a task of its own to
 /// its answer, kept: an asker gone before it (a page's try cut off as Calcifer came back) leaves nothing half done, and the next try of the
 /// same key waits for it and hears what it said.
@@ -150,10 +155,7 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
             let store=match api.projects.store(&api,&project.id).await {Ok(store)=>store,Err(error)=>return Refusal(error).into_response()};
             let root=store.execution_scope().1;
             let path = parts.uri.path();
-            let async_wait = path.ends_with("/runs/submit")
-                || path.ends_with("/caption")
-                || (parts.method == Method::POST && path.ends_with("/director"));
-            activity = Some(if async_wait { api.projects.track_submit(&api, root) } else { api.projects.track_request(&api, root) });
+            activity = Some(if waits_for_its_run(&parts.method, path) { api.projects.track_submit(&api, root) } else { api.projects.track_request(&api, root) });
         }
         request=Request::from_parts(parts,body);
     }
@@ -394,6 +396,13 @@ fn replay(kept: Option<(u16, String, Vec<u8>)>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_waits_for_a_machine_s_turn_is_no_work_of_its_own() {
+        let waits = |method: Method, path: &str| waits_for_its_run(&method, &format!("/v1/projects/film{path}"));
+        assert!(waits(Method::POST, "/assets/Shot/enhance") && waits(Method::POST, "/runs/submit"));
+        assert!(!waits(Method::DELETE, "/assets/Shot/enhance") && !waits(Method::PATCH, "/assets/Shot"));
+    }
 
     #[test]
     fn render_actions_path_matches_only_project_collection_route() {
