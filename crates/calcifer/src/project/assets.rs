@@ -474,7 +474,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                     // bare `<self>` remains refused and is reported in `call_warnings`.
                     let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
                     let bound = binder::bind(&call)?;
-                    if let Some(why) = bound.unchosen.filter(|_| super::rewriter_of(None, asset, &api.machines.prompt_enhancer()) == ::api::canonical_prompt::EnhancerMode::Off) { return Err(why) }
+                    if let Some(why) = bound.unchosen.filter(|_| super::rewriter_of(None, &doc.assets[i], &api.machines.prompt_enhancer()) == ::api::canonical_prompt::EnhancerMode::Off) { return Err(why) }
                     let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
                     Ok::<_, Error>((bound.payload, bound.warnings.into_iter().chain(unused).collect::<Vec<String>>()))
                 };
