@@ -1126,7 +1126,7 @@ fn resolve_guide_for_mode(
     interface: Option<&Interface>,
 ) -> Option<String> {
     if matches!(mode, EnhancerMode::Custom(_)) {
-        return resolve_prompt_guide(package, interface);
+        return resolve_prompt_guide(package, interface).map(|guide| ::api::guides::for_plain_text(package, guide));
     }
     resolve_guide_override(package, interface)
 }

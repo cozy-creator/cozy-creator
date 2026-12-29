@@ -8,6 +8,7 @@
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
+use cozy_plugin_spec::PromptForm;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -393,8 +394,16 @@ pub fn find(lineage: &str) -> Option<&'static LineageGuide> {
     all().iter().find(|guide| guide.lineage == canonical)
 }
 
-/// The rewriter answers with an object of sections, and this computer writes H3's text from it. A person writes the text.
-const BY_HAND: &str = "**Written by hand,** the prompt is plain text and no JSON: each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. `references` and `params` are the node's own fields.\n\n";
+const IN_PLAIN_TEXT: &str = "**The finished prompt is plain text and no JSON:** each section's name as a heading with a colon, then its text (`overall_soundscape: Wind in the trees.`), a blank line between sections. `references` and `params` aren't part of it.\n\n";
+
+/// `guide` for whoever writes `package`'s prompt itself, a person or a rewriter from outside. Qwen4 answers with an object of H3's sections,
+/// from which Cozy writes the text; these write the text.
+pub fn for_plain_text(package: &str, guide: String) -> String {
+    match builtins::find(package).and_then(|builtin| builtin.spec.prompting.form) {
+        Some(PromptForm::H3Sections) => format!("{IN_PLAIN_TEXT}{guide}"),
+        _ => guide,
+    }
+}
 
 /// What to write a prompt by for `asked`: a lineage, a built-in model or one of its tools. Its rules are the ones the rewriter on
 /// this computer follows (`resolve_prompt_guide`). A checkpoint's dialect (`sdxl:pony-v6`) keeps its own.
@@ -406,10 +415,7 @@ pub fn for_writing(asked: &str) -> Option<LineageGuide> {
         && let Some(builtin) = builtins::find(&package_query_for_lineage(&guide.lineage))
         && let Some(rules) = resolve_prompt_guide(builtin.package, Some(&builtin.interface()))
     {
-        guide.prompting.rules = rules;
-        if guide.prompting.dialect == "six_section" {
-            guide.prompting.rules.insert_str(0, BY_HAND);
-        }
+        guide.prompting.rules = for_plain_text(builtin.package, rules);
     }
     Some(guide)
 }
@@ -534,11 +540,13 @@ mod tests {
             ("qwen-image-2", include_str!("../../models/qwen-image-2/PROMPT_GUIDE.md")),
             ("ideogram-4.6/image", include_str!("../../models/ideogram-4-6/PROMPT_GUIDE.md")),
         ] {
-            assert_eq!(for_writing(asked).unwrap().prompting.rules, own.trim(), "{asked}");
+            let before = if own == h3 { IN_PLAIN_TEXT } else { "" };
+            assert_eq!(for_writing(asked).unwrap().prompting.rules, format!("{before}{}", own.trim()), "{asked}");
         }
         for builtin in builtins::all() {
             let Some(guide) = for_writing(builtin.package).filter(|guide| !guide.lineage.contains(':')) else { continue };
-            assert_eq!(Some(guide.prompting.rules), resolve_prompt_guide(builtin.package, Some(&builtin.interface())), "{}", builtin.package);
+            let rules = resolve_prompt_guide(builtin.package, Some(&builtin.interface())).map(|rules| for_plain_text(builtin.package, rules));
+            assert_eq!(Some(guide.prompting.rules), rules, "{}", builtin.package);
         }
         // Auto routing and catalog listings (`find`) keep concise single-line rules, while
         // `for_writing` (`cozy explain --guide`) serves the full `PROMPT_GUIDE.md` verbatim.
