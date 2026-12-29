@@ -20,12 +20,12 @@ crates/calcifer/src/lib.rs | Calcifer::follow | elapsed_cmp | BATCH_MAX_AGE | n 
 crates/calcifer/src/lib.rs | Calcifer::tick | elapsed_cmp | SLOW_EVERY | n | periodic slow-housekeeping cadence check
 crates/calcifer/src/local.rs | Local::serving | tokio::timeout | SERVING_CHECK | n | sampling cadence slice waiting for local engine ready file
 crates/calcifer/src/local.rs | stuck_now | recv_timeout | LOOK | a | bounded filesystem probe to avoid blocking on hung mount
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::builder | http2_keep_alive_timeout | dyn | c | HTTP/2 PING keepalive timeout (PROBE * PROBES)
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::ensure_rental_audience | timeout | STATUS_WAIT | a | single-call machine status/audience HTTP bound
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::pair_leave | timeout | 5s | e | best-effort unpair notification on leave
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::probe_pinned_connect | tokio::timeout | timeout | a | single-call TCP/TLS connect probe bound
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status | timeout | STATUS_WAIT | a | single-call machine status probe bound
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status#2 | timeout | STATUS_WAIT | a | single-call machine status probe bound
+crates/calcifer/src/machine_client.rs | builder | http2_keep_alive_timeout | dyn | c | HTTP/2 PING keepalive timeout (PROBE * PROBES)
+crates/calcifer/src/machine_client.rs | Machine::ensure_rental_audience | timeout | STATUS_WAIT | a | single-call machine status/audience HTTP bound
+crates/calcifer/src/machine_client.rs | Machine::pair_leave | timeout | 5s | e | best-effort unpair notification on leave
+crates/calcifer/src/machine_client.rs | probe_pinned_connect | tokio::timeout | timeout | a | single-call TCP/TLS connect probe bound
+crates/calcifer/src/machine_client.rs | Machine::status | timeout | STATUS_WAIT | a | single-call machine status probe bound
+crates/calcifer/src/machine_client.rs | Machine::status#2 | timeout | STATUS_WAIT | a | single-call machine status probe bound
 crates/calcifer/src/machine_client.rs | Machine::ensure_spki_id | timeout | STATUS_WAIT | a | single-call TLS SPKI identity pre-probe bound
 crates/calcifer/src/machines.rs | Machines::cut_off | elapsed_cmp | CUT_OFF | n | freshness of the last failed connection: a quote believes it that long instead of trying again
 crates/calcifer/src/machines.rs | Machines::follow_status | instant_deadline | hub_pause | n | next Hub refresh wake target
@@ -43,7 +43,6 @@ crates/calcifer/src/project/db.rs | BusyTimeoutGuard::drop | busy_timeout | wait
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | wait | a | restore SQLite busy_timeout on explicit release
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
 crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
-crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
 crates/calcifer/src/project/fit.rs | given | elapsed_cmp | KEPT | n | cache freshness window for the lane the Hub gives a machine
 crates/calcifer/src/project/fit.rs | given | tokio::timeout | HUB_LATE | a | single-call Hub lane lookup with the model's least lane as fallback
 crates/calcifer/src/project/fit.rs | listed | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
@@ -51,6 +50,7 @@ crates/calcifer/src/project/fit.rs | listed | tokio::timeout | HUB_LATE | a | si
 crates/calcifer/src/project/fit.rs | need_of | tokio::timeout | HUB_LATE | a | single-call Hub package need lookup with local fallback
 crates/calcifer/src/project/fit.rs | offers | elapsed_cmp | KEPT | n | cache freshness window for the Hub's cards and prices
 crates/calcifer/src/project/fit.rs | offers | tokio::timeout | HUB_LATE | a | single-call read of the Hub's cards and prices with the last ones as fallback
+crates/calcifer/src/project/fit.rs | timed | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
 crates/calcifer/src/project/folder.rs | Ring::until | wait_timeout | left | n | condvar wake slice for file-watcher event ring
 crates/calcifer/src/project/guess.rs | guess | elapsed_cmp | dyn | n | debounce/settle interval for project asset guesser
 crates/calcifer/src/project/guess.rs | keep | elapsed_cmp | SETTLE | n | settle debounce window for asset guesser
@@ -140,8 +140,8 @@ crates/cozy-runtime/src/child_dispatch.rs | IpcChildDispatcher::submit_wire | re
 crates/cozy-runtime/src/model_need.rs | InFlight::wait | wait_timeout | 15ms | n | condvar wake slice to observe cancellation while awaiting model fetch
 crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting engine object RPC
 crates/cozy-runtime/src/quantize.rs | execute | recv_timeout | 250ms | n | sampling cadence slice forwarding quantization progress frames
-crates/cozy-runtime/src/server.rs | with_worker_state::await_pending_child | wait_timeout | wait_dur | b | condvar wake slice observing cancellation or optional caller deadline while awaiting PendingChild
-crates/cozy-runtime/src/server.rs | with_worker_state::on_invoke_wasm | instant_deadline | d | b | caller-supplied Invoke.deadline_s bound on wasm execution
+crates/cozy-runtime/src/server.rs | await_pending_child | wait_timeout | wait_dur | b | condvar wake slice observing cancellation or optional caller deadline while awaiting PendingChild
+crates/cozy-runtime/src/server.rs | ExecutorSession::on_invoke_wasm | instant_deadline | d | b | caller-supplied Invoke.deadline_s bound on wasm execution
 crates/cozy-runtime/src/stage_memo.rs | StageMemoIpcTransport::send_request | recv_timeout | IPC_POLL_INTERVAL | n | channel wake slice to observe cancellation while awaiting stage memo IPC answer
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn | wait_timeout | wait_dur | b | sleep until optional caller-supplied wasm execution deadline or cancel poll slice
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn#2 | wait_timeout | poll_interval | n | condvar wake slice polling external cancel flag during unbounded wasm run
@@ -267,8 +267,8 @@ crates/tensorfs-tools/src/bin/tfs/main.rs | run | elapsed_cmp | 2s | n | tfs CLI
 crates/tensorfs-tools/src/bin/tfs/repack.rs | run | elapsed_cmp | 2s | n | tfs repack CLI progress display throttle
 crates/tensorfs-tools/src/import/mod.rs | land | elapsed_cmp | 250ms | n | import progress emission throttle
 crates/tensorfs/src/fetch/ask.rs | just_unreached | elapsed_cmp | CONNECT | n | how long the asks of a person's own computer know that no connection came about
-crates/tensorfs/src/fetch/download.rs | Shared::new::congested | elapsed_cmp | WINDOW | n | peer hedging congestion measurement window
-crates/tensorfs/src/fetch/download.rs | Shared::new::tail | tokio::sleep_until | dyn | n | peer hedging stagger delay for slow tail ranges
+crates/tensorfs/src/fetch/download.rs | Shared::congested | elapsed_cmp | WINDOW | n | peer hedging congestion measurement window
+crates/tensorfs/src/fetch/download.rs | Shared::tail | tokio::sleep_until | dyn | n | peer hedging stagger delay for slow tail ranges
 crates/tensorfs/src/fetch/grant.rs | Granted::renewable | elapsed_cmp | FRESH | c | download grant lease freshness window before renewal
 crates/tensorfs/src/fetch/grant.rs | unrouted | elapsed_cmp | UNROUTED | n | short negative-cache window for unrouted fetch source
 crates/tensorfs/src/fetch/net.rs | Answer::frame | tokio::timeout | STALL | a | per-frame body read silence bound (range retries from held bytes)

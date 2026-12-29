@@ -357,7 +357,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "ltx-2.5",
     function: "generate",
     title: "LTX 2.5",
-    summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.",
+    summary: "LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -533,7 +533,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "prompt-enhancer",
     function: "enhance",
     title: "Prompt Enhancer",
-    summary: "Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.",
+    summary: "Plan a generative model invocation ({ references, params, prompt }) using Qwen-4 with JSON Schema constrained decoding and the target model's PROMPT_GUIDE.md, or the target model's declared official upsampler, capping attached reference images at 1024 px.",
     runtime: "strassen",
     output: "multi",
     internal: false,
@@ -913,13 +913,15 @@ export interface Ideogram46QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds. */
+/** Request payload for `ltx-2.5/generate`: LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds. */
 export interface Ltx25GenerateRequest {
   prompt?: ModelPromptInput;
   duration_s?: number;
   aspect_ratio?: string | null;
   resolution?: "540p" | "720p" | "1080p";
   seed?: number | null;
+  /** Read through an adapter that was trained for it, and that says how much smaller the clip has to be. */
+  guide?: ModelMediaInput | null;
 }
 
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
@@ -1105,13 +1107,21 @@ export interface PromptEnhancerDivideRequest {
   checkpoint?: string | null;
 }
 
-/** Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation. */
+/** Request payload for `prompt-enhancer/enhance`: Plan a generative model invocation ({ references, params, prompt }) using Qwen-4 with JSON Schema constrained decoding and the target model's PROMPT_GUIDE.md, or the target model's declared official upsampler, capping attached reference images at 1024 px. */
 export interface PromptEnhancerEnhanceRequest {
-  /** Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`). */
+  /** Human prompt (semantic `<id>` / `<group>` mentions for Qwen-4; compiled native labels for official upsamplers). */
   prompt: string;
-  /** Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`). */
+  /** Ordered 1-indexed legacy media descriptors (`{ slot, role, kind, label, asset, description? }`). */
   media?: Array<{ slot?: number; role?: string; kind?: string; label?: string; asset?: string; description?: string | null }>;
-  /** Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`). */
+  /** Semantic available-asset descriptors (`{ id, group?, kind, role, asset, description?, mentioned?, locked_edit?, locked_include?, slot_only? }`) for `cl-1851` reference selection. */
+  available_assets?: Array<{ id: string; group?: string | null; kind?: string; role?: string; asset?: string; description?: string | null; mentioned?: boolean; locked_edit?: boolean; locked_include?: boolean; slot_only?: boolean; asset_type?: string | null; metadata?: Record<string, JsonValue> }>;
+  /** Target model's declared prompt form (`"words"`, `"json"`, or `"h3_sections"`). */
+  prompt_form?: string | null;
+  /** Explicit user-locked invocation parameters (never overwritten by Qwen-4). */
+  locked_params?: Record<string, JsonValue> | null;
+  /** Model reference modality caps (`{ max_images?, max_videos?, max_audios?, max_total? }`). */
+  ref_limits?: Record<string, JsonValue> | null;
+  /** Optional attached reference images staged for VLM inspection (in slot/asset order; omitted when digests are supplied only via `available_assets[].asset` / `media[].asset`). */
   images?: ModelMediaInput[];
   /** Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide). */
   guide?: string | null;

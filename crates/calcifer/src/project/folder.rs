@@ -418,6 +418,12 @@ pub(crate) struct Version {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, serde_json::Value>,
+    /// Semantic reference IDs selected for the model invocation (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_references: Vec<String>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
@@ -1110,6 +1116,9 @@ pub(crate) struct Ask {
     /// `Runs::downloads`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub downloads: bool,
+    /// `Runs::unattended`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unattended: bool,
     /// How much a person let each of its jobs download to their own computer (`downloads`), by key; what they let a job only ask for on its
     /// way, by `beside` it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2118,7 +2127,8 @@ impl Folder {
             };
             let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
                 .map_err(|e| self.refusal().unwrap_or_else(|| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}."))))?;
-            if occupied != 0 { return Err(busy()); }
+            // Calcifer's own readers have closed.
+            if occupied != 0 { return Err(busy().cause(super::vault::READ_ELSEWHERE)); }
         }
         let writing = writer.take();
         self.shared.durable.reset_dir_sync();
@@ -2696,6 +2706,24 @@ impl Folder {
     pub(super) fn director_turns(&self, box_id: &str) -> Result<Vec<db::DirectorTurnRow>, Error> {
         let db_path = self.db();
         self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
+    }
+
+    /// Read persisted Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
+    pub(super) fn director_loop(&self, box_id: &str) -> Result<Option<String>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::read_director_loop(conn, &db_path, box_id))?
+    }
+
+    /// Persist Autonomous Director Loop state JSON for `box_id` durably in `project.db` (`cl-1848`).
+    pub(super) fn save_director_loop(&self, box_id: &str, record: &str) -> Result<(), Error> {
+        let db_path = self.db();
+        self.write_past(|conn| db::write_director_loop(conn, &db_path, box_id, record))
+    }
+
+    /// Delete persisted Autonomous Director Loop state for `box_id` (`cl-1848`).
+    pub(super) fn delete_director_loop(&self, box_id: &str) -> Result<(), Error> {
+        let db_path = self.db();
+        self.write_past(|conn| db::delete_director_loop(conn, &db_path, box_id))
     }
 
     /// The connection that writes, opened at the first write, once the project's first open has made `project.db`.

@@ -290,8 +290,12 @@ pub struct Asks {
     pub detail: String,
     /// What it downloads: `19 GB`.
     pub size: String,
-    #[serde(skip)]
+    /// That in bytes, and of which models: what a yes to it says again (`Downloads`).
     pub bytes: u64,
+    pub models: Vec<String>,
+    /// What this computer's disk lacks for it, whatever they agree to: there is nothing to agree to then. 0: it has the room.
+    #[serde(default)]
+    pub short_bytes: u64,
     /// The budget to agree to, or to change. None: there's one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
@@ -319,6 +323,10 @@ pub const NO_BUDGET: &str = "models_budget_unset";
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
 pub struct Downloads {
+    /// What the person was shown as they agreed (`Asks`): if more or something else is asked for by now, nothing is agreed to. 0: nothing was
+    /// asked, and they only allow Cozy's models more.
+    pub bytes: u64,
+    pub models: Vec<String>,
     /// Cozy's models may take this much of the computer from now on. None: as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_bytes: Option<u64>,
@@ -1725,6 +1733,12 @@ pub struct Version {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, Value>,
+    /// Semantic reference IDs selected for the model invocation (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_references: Vec<String>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,
@@ -1795,6 +1809,9 @@ pub struct Runs {
     /// Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloads: bool,
+    /// Nobody is there to make room for it: where none of its machines can run it and no room comes by itself, it ends with why instead of waiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
@@ -2739,8 +2756,15 @@ pub struct DirectorThread {
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
+    /// What the message under way waits for its person's word on: it goes on by itself once they agree (`Downloads`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Asks>,
     #[serde(default)]
     pub timeline_etag: String,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<DirectorLoopView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2774,6 +2798,10 @@ pub struct DirectorSendReply {
     #[serde(default)]
     pub timeline_etag: String,
     pub sync_cursor: TimelineSyncCursor,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<DirectorLoopView>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2790,4 +2818,124 @@ pub struct DirectorStopped {
     pub stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopShot {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DirectorLoopStatus {
+    #[default]
+    Proposed,
+    Running,
+    Pausing,
+    Paused,
+    Stopped,
+    Completed,
+    BudgetReached,
+    NeedsChoice,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopCandidateFilm {
+    pub shot_id: String,
+    pub film_id: String,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<String>,
+    #[serde(default)]
+    pub plays: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopView {
+    pub box_id: String,
+    pub proposal_id: String,
+    pub status: DirectorLoopStatus,
+    #[serde(default)]
+    pub shots: Vec<DirectorLoopShot>,
+    pub max_renders: u32,
+    pub renders_used: u32,
+    pub max_retries_per_shot: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attempts_by_shot: BTreeMap<String, u32>,
+    /// What a render of one of its shots is estimated to cost, on average. None: nothing here says how long one takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_per_render_usd_micros: Option<u64>,
+    pub is_local_machine: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_usd_micros: Option<u64>,
+    pub max_usd_micros: u64,
+    pub spent_usd_micros: u64,
+    pub in_flight_reserved_usd_micros: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_undo_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_films: Vec<DirectorLoopCandidateFilm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_shot_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopToggle {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopToggled {
+    pub box_id: String,
+    pub loop_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_state: Option<DirectorLoopView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_renders: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries_per_shot: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorLoopResume {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
 }

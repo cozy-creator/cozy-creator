@@ -259,6 +259,14 @@
   color: var(--mute);
   font: var(--small) / 1.4 var(--sans);
 }
+.take-details-refs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.take-details-refs-skipped {
+  color: var(--ood);
+}
 
 .take-details-meta {
   display: flex;

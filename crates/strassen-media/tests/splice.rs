@@ -219,28 +219,37 @@ fn a_pickup_keeps_the_source_up_to_it_and_ends_with_the_new_part() {
     }
 }
 
-/// The most memory an FFmpeg that `work` starts holds, in KB: the kernel's own high-water mark.
+/// The most memory an FFmpeg that `work` starts holds, in KB: the kernel's own high-water mark. And how it got there, and whose it was
+/// (cr-811: once 762 MB, unexplained).
 #[cfg(target_os = "linux")]
-fn peak_kb(work: impl FnOnce() + Send) -> u64 {
+fn peak_kb(work: impl FnOnce() + Send) -> (u64, String) {
+    let began = std::time::Instant::now();
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let working = scope.spawn(move || {
             tell.send(std::fs::canonicalize("/proc/thread-self").unwrap().join("children")).unwrap();
             work();
         });
-        let (children, mut peak) = (told.recv().unwrap(), 0);
+        let (children, mut peak, mut rise) = (told.recv().unwrap(), 0, String::new());
         while !working.is_finished() {
             for child in std::fs::read_to_string(&children).unwrap().split_whitespace() {
                 let status = std::fs::read_to_string(format!("/proc/{child}/status")).unwrap_or_default();
                 // Until it is FFmpeg, a child has this process's memory.
                 let Some(status) = status.strip_prefix("Name:\tffmpeg\n") else { continue };
                 let held = status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.parse().ok());
-                peak = peak.max(held.unwrap_or(0));
+                let held = held.unwrap_or(0);
+                if held > peak + peak / 4 {
+                    let read = |what: &str| std::fs::read_to_string(what).unwrap_or_default();
+                    let (command, own) = (read(&format!("/proc/{child}/cmdline")).replace('\0', " "), read("/proc/self/status"));
+                    let own = own.lines().find(|line| line.starts_with("VmHWM:")).unwrap_or_default();
+                    rise += &format!("\n{:?}: {held} KB, process {child}, this one's own {own}, {command}", began.elapsed());
+                }
+                peak = peak.max(held);
             }
             std::thread::yield_now();
         }
         working.join().unwrap();
-        peak
+        (peak, rise)
     })
 }
 
@@ -254,9 +263,9 @@ fn a_retake_late_in_a_long_clip_holds_no_more_frames_than_an_early_one() {
         let at = SpliceAt { start_s, end_s: Some(start_s + 2.0), overlap_s: 0.0 };
         peak_kb(|| drop(splice_video(&source, &part, &dir.path().join("out.mp4"), at).unwrap()))
     };
-    let (early, late) = (peak(2.0), peak(36.0));
+    let ((early, _), (late, rise)) = (peak(2.0), peak(36.0));
     let frame = 640 * 360 * 3 / 2 / 1024;
-    assert!(early > 0 && late < early + 100 * frame, "{early} KB, then {late} KB: {} frames more", late.saturating_sub(early) / frame);
+    assert!(early > 0 && late < early + 100 * frame, "{early} KB, then {late} KB: {} frames more{rise}", late.saturating_sub(early) / frame);
 }
 
 /// A phone's clip: its frames come unevenly, and slow down in the dark.

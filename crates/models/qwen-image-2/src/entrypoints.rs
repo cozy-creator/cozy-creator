@@ -26,7 +26,7 @@ use strassen_media::edit_frame::{
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::rgba8_to_rgb8;
 use strassen_media::kept_size::Fit;
-use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
+use strassen_media::resize::{RoundingMode, resize_cover_crop_plane_u8};
 use strassen_model::diffusion::{
     ImageDitEditFinish, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     compress_staged_ref_latents, compute_aspect_snapped_size, concat_optional_tensors,
@@ -1417,10 +1417,10 @@ fn qwen2_from_turbo(i: &GenerateTurboInput) -> ImageDitRequestInput {
 fn qwen2_from_image(i: &ImageInput) -> ImageDitRequestInput {
     ImageDitRequestInput { keep_size: i.keep_size, ..ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame)) }
 }
-/// Gives `rgba` the alpha of `picture`, resized to it.
+/// Gives `rgba` the alpha of `picture`, cropped and resized as `resize_rgba8_and_white_rgb8` does it for the model, so the two lie on each other.
 fn keep_outline(rgba: &mut [u8], (out_w, out_h): (usize, usize), picture: &[u8], (w, h): (usize, usize)) -> Result<()> {
     let alpha: Vec<u8> = picture.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
-    let alpha = resize_lanczos3_plane_u8(&alpha, w, h, out_w, out_h, RoundingMode::TiesToEven)
+    let alpha = resize_cover_crop_plane_u8(&alpha, w, h, out_w, out_h, RoundingMode::TiesToEven)
         .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::keep_outline".into(), detail: e.to_string() })?;
     for (px, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
         px[3] = alpha;
@@ -1995,6 +1995,14 @@ mod tests {
         let half = [[0, 0, 0, 0], [0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 255]].concat();
         keep_outline(&mut made, (4, 4), &half, (2, 2)).unwrap();
         assert!(made.chunks_exact(16).all(|row| row[3] == 0 && row[15] == 255 && row[7] < row[11]));
+        // A picture that isn't of the canvas's shape is cropped for the model, and its outline with it (cr-729).
+        for ((w, h), (out_w, out_h)) in [((250, 175), (608, 432)), ((175, 250), (432, 608))] {
+            let cutout: Vec<u8> = (0..w * h).flat_map(|i| [200, 30, 30, if (w / 10..w * 9 / 10).contains(&(i % w)) && (h / 10..h * 9 / 10).contains(&(i / w)) { 255 } else { 0 }]).collect();
+            let (seen, _) = resize_rgba8_and_white_rgb8(&cutout, w as u32, h as u32, out_w as u32, out_h as u32, RoundingMode::TiesToEven, "test").unwrap();
+            let mut made = [9, 9, 9, 128].repeat(out_w * out_h);
+            keep_outline(&mut made, (out_w, out_h), &cutout, (w, h)).unwrap();
+            assert!(made.chunks_exact(4).zip(seen.chunks_exact(4)).all(|(made, seen)| made[3] == seen[3]), "{w}x{h}: the outline has slipped");
+        }
 
         assert_eq!(
             calculate_qwen2_reference_dimensions(1500, 2000).unwrap(),

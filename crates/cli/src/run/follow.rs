@@ -539,6 +539,21 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
         }
         record = record.field("routed", summary);
     }
+    if let Some(prompt) = run.request.as_ref().map(|r| &r.prompt)
+        && (!prompt.selected_references.is_empty() || !prompt.omitted_references.is_empty())
+    {
+        let used = if prompt.selected_references.is_empty() {
+            "none".to_owned()
+        } else {
+            prompt.selected_references.join(", ")
+        };
+        let summary = if prompt.omitted_references.is_empty() {
+            used
+        } else {
+            format!("{used} (skipped: {})", prompt.omitted_references.join(", "))
+        };
+        record = record.field("refs", summary);
+    }
     if let Some(gpu) = &run.gpu {
         record = record.field("gpu", gpu);
     }
@@ -841,6 +856,12 @@ impl View {
                     && self.named.insert(item.id.clone())
                 {
                     self.line(&format!("  {}  {}", item_name(item), checkpoint(reference)));
+                }
+            }
+            // Surface concise enhancer reference-selection notes (e.g. `Refs: ... (skipped: ...)`).
+            Event::Log { level, text, .. } if level == "info" && text.contains("Refs:") => {
+                if self.warned.insert(text.clone()) {
+                    self.line(&format!("  {text}"));
                 }
             }
             // A stage the run entered shows in its progress line as it goes.

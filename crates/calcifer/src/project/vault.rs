@@ -1495,7 +1495,7 @@ fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Res
     let Some(guard) = off_the_workers(|| block_on(Some(until), lock.write_owned())) else {
         // It gave up: what it held back goes on, and the clock looks again.
         wake_clock();
-        return Err(Error::new(Kind::Conflict, "project_busy", format!("{} is still running; retry after it finishes", holding(api, root))));
+        return Err(Error::new(Kind::Conflict, "project_busy", format!("Cozy is still finishing {}", holding(api, root))).remedy("Try again in a moment."));
     };
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();
@@ -1785,6 +1785,15 @@ fn holds_by(root: &FsPath, what: &'static str, by: String) {
 }
 
 fn holding_now(root: &FsPath) -> (&'static str, String) { HOLDING.lock().expect("vault holders").get(root).cloned().unwrap_or_default() }
+
+/// A lock waits for Cozy's own: the runs it `ended`, else what `busy` says still goes on, a request that waits for a Hub, say. That's no reason to
+/// refuse, and nothing a person could close: its view is revoked, and the vault clock locks it once that's over, at the latest after `LOCK_FORCE`.
+fn still_own(root: &FsPath, ended: bool, busy: &Error) {
+    match ended || holding_now(root).0 == RUNS {
+        true => holds(root, RUNS),
+        false => holds_by(root, OWN, busy.message.trim_end_matches('.').to_owned()),
+    }
+}
 
 /// That its files are in use, and by which programs, or by what of Cozy itself.
 pub(super) fn used_by(root: &FsPath) -> Option<String> {
@@ -2178,6 +2187,8 @@ fn end_left_open(root: &FsPath) -> Result<(), Error> {
 fn end_left(view: &FsPath) -> project_mount::Result<()> {
     #[cfg(test)]
     if locking_tests::ENDS.lock().unwrap().contains(view) { locking_tests::ON_TABLE.lock().unwrap().remove(view); return Ok(()); }
+    #[cfg(test)]
+    if locking_tests::IN_USE.lock().unwrap().contains(view) { return Err(project_mount::Error::Busy(view.to_owned())); }
     project_mount::end_left(view)
 }
 
@@ -2790,7 +2801,7 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
         // Every reader of Calcifer's has closed: one outside it holds the WAL, and can't be waited for.
         if busy != 0 {
             once(root, "checkpoint", "busy", || "a database reader outside Cozy keeps a project.db from being checkpointed".into());
-            return Err(Error::new(Kind::Conflict, "project_busy", "a database reader is preventing its verified storage snapshot"));
+            return Err(Error::new(Kind::Conflict, "project_busy", "a database reader is preventing its verified storage snapshot").cause(READ_ELSEWHERE));
         }
     }
     Ok(())
@@ -3037,6 +3048,26 @@ fn free_of_others(api: &Api, root: &FsPath, silent: bool) -> Result<(), Error> {
     Err(Error::new(Kind::Conflict, "project_busy", format!("{by} still has a file of the project open{silent}.")).remedy("Close it, then try again."))
 }
 
+/// Why a project's database couldn't be closed: something other than this Calcifer reads it.
+pub(super) const READ_ELSEWHERE: &str = "database_read_elsewhere";
+
+/// That lock's refusal, in place of `error`: it names the program, or says that Cozy can't see it, as over any other file. Only another `cozy` ends its
+/// read by itself.
+fn read_elsewhere(api: &Api, root: &FsPath, silent: bool, error: Error) -> Error {
+    let Some(view) = held(root).filter(|_| encrypted(root)).map(|session| entered(&session).mount.view().to_owned()) else { return error };
+    if let Err(named) = free_of_others(api, root, silent) { return named.cause(READ_ELSEWHERE); }
+    let database = view.join(super::db::DB).to_string_lossy().into_owned();
+    let open: Vec<InUse> = open_in(&view).into_iter()
+        .filter(|(pid, _, open)| *pid != std::process::id() && open.iter().any(|to| to.to_string_lossy().starts_with(&database))).collect();
+    if let Some(own) = own_work(&open, &view) {
+        holds_by(root, OWN, own.clone());
+        return Error::new(Kind::Conflict, "project_busy", format!("{own}.")).remedy("It ends that by itself. Try again in a moment.");
+    }
+    let by = held_by(&open, &view);
+    holds_by(root, FILES, by.clone());
+    Error::new(Kind::Conflict, "project_busy", format!("{by} still has a file of the project open")).cause(READ_ELSEWHERE).remedy("Close it, then try again.")
+}
+
 fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
     // A lock never waits on a machine that doesn't answer (cl-1064): the project's runs on local settle here as the lock ends them,
     // and what local ran in its view is owed a clean-up for when it answers.
@@ -3045,6 +3076,9 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     // It also locks while the disk refuses what it saved last: whoever opens it next takes from its log what is there.
     forget(api, root, transition).or_else(|error| match error.code == super::folder::DISK_FAILED || stays_shut(api, root, &error) {
         true => forget_with(api, root, transition, false),
+        false if error.cause.as_deref() == Some(READ_ELSEWHERE) => Err(read_elsewhere(api, root, unanswered, error)),
+        // Another program with a file open there is named at once, whatever of Cozy's own goes on as well.
+        false if error.code == "project_busy" && holding_now(root).0 != RUNS => Err(free_of_others(api, root, unanswered).err().unwrap_or(error)),
         false => Err(error),
     })?;
     // Its view gone already, there's nothing to ask its machine: what that has of it is cleaned up as for one that doesn't answer.
@@ -3655,15 +3689,17 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         // Another program with a file open in its view says nothing as it lets go, so no stir can tell; its close is forced at the bound.
         // Cozy's own file there ends with its use, which stirs: tried again then.
         let view = held(root).map(|session| entered(&session).mount.view().to_owned());
-        let files = holding_now(root).0 == FILES && !view.is_some_and(|view| own_files(&view));
+        // One that reads its database is looked at again as well: its read ends without a sound.
+        let reads = failure.cause.as_deref() == Some(READ_ELSEWHERE) && Instant::now() < until;
+        let files = holding_now(root).0 == FILES && !reads && !view.is_some_and(|view| own_files(&view));
         // Another `cozy` ends its own without a stir.
         let own = holding_now(root).0 == OWN && Instant::now() < until;
-        if own || timed_out_slice && !files {
+        if own || reads || timed_out_slice && !files {
             // Discard stirs from inside the timed-out slice before dropping `operating(root)`, so we genuinely
             // yield for `pause` instead of waking immediately and stealing `operating(root)` back from a waiting unlock.
             stirs.borrow_and_update();
             drop(operation);
-            let pause = until.min(Instant::now() + Duration::from_millis(if own { 250 } else { 50 }));
+            let pause = until.min(Instant::now() + Duration::from_millis(if own || reads { 250 } else { 50 }));
             let _ = block_on(Some(pause), stirs.changed());
             if !still_needs() { return; }
             continue;
@@ -3830,8 +3866,8 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         (cut, deferred) = stop_saves(api, root)?;
         // A request still holds the project: its view is revoked, and the sweeper locks once it ends.
         if let Some(busy) = busy.filter(|_| !unanswered) {
-            if ended.is_empty() { return Err(busy); }
-            holds(root, RUNS);
+            if ended.is_empty() && busy.code != "project_busy" { return Err(busy); }
+            still_own(root, !ended.is_empty(), &busy);
             progress.readable = readable_token(root);
             return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] });
         }
@@ -3844,6 +3880,8 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     // open when it's asked.
     if ask.action == "decrypt" && held(root).is_some() { view(root)?; }
     let settling = !ended.is_empty() && !unanswered;
+    // The vault clock takes up what goes on, if the project has a session. A view that none has ends only as it's asked for.
+    let taken_up = settling || ask.action == "lock" && held(root).is_some();
     // Stop active exporters cleanly before a storage change closes the machine's side (`cl-1374` §6).
     if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate") {
         let (more_cut, more_deferred) = stop_saves(api, root)?;
@@ -3853,8 +3891,8 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let closes = if matches!(ask.action.as_str(), "lock" | "decrypt") { Closing::Closes } else { Closing::Stays };
     let transition = match transition(api, root, closes, Instant::now() + LOCK_DRAIN) {
         Ok(transition) => transition,
-        Err(busy) if settling && busy.code == "project_busy" && holding_now(root).0 != FILES => {
-            holds(root, RUNS);
+        Err(busy) if taken_up && busy.code == "project_busy" && holding_now(root).0 != FILES => {
+            still_own(root, settling, &busy);
             progress.readable = readable_token(root);
             return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] });
         }
@@ -3873,7 +3911,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let mut changed = match made {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
         // Another program's file is no work of its own: the lock says whose it is, as without a run. Cozy's own is closed in a moment.
-        Err(busy) if busy.code == "project_busy" && (settling && holding_now(root).0 != FILES || ask.action == "lock" && holding_now(root).0 == OWN) => { if holding_now(root).0 != OWN { holds(root, RUNS); } VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] } },
+        Err(busy) if busy.code == "project_busy" && taken_up && holding_now(root).0 != FILES => { if holding_now(root).0 != OWN { still_own(root, settling, &busy); } VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] } },
         changed => changed.map_err(failed)?,
     };
     changed.ended = ended;

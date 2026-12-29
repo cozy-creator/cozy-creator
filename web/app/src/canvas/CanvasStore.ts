@@ -47,8 +47,7 @@ import { dismiss, removePast, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
-import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
-import { activeEnhancedModelKey, enhancerModeOf, readEnhancedMap, selectActiveEnhancedEntry } from "./enhancedEntry"
+import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -1125,7 +1124,7 @@ export class CanvasStore {
   private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
     const usual = this.usualShapeOf(rec)
     const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
-    const mode = enhancerModeOf(String(valueIn(rec, "rewriter") ?? "").trim(), this.rewriter)
+    const mode = resolveEnhancerMode(valueIn(rec, "rewriter"), this.rewriter)
     if (!usual.ratio || !control?.inferable || mode === "off") return usual
     const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
     const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
@@ -4697,15 +4696,16 @@ export class CanvasStore {
     })
   }
 
-  /** Box `name`'s waiting render may download to this computer; with `budget`, Cozy's models may take that many bytes of it from now on. */
-  agreeToDownloads(name: string, budget?: number) {
+  /** Box `name`'s waiting render may download what the person was `shown` to this computer; with `budget`, Cozy's models may take that many
+   *  bytes of it from now on. If something else is asked for by now, that's refused, and its box asks anew. */
+  agreeToDownloads(name: string, shown?: Pick<Asks, "bytes" | "models">, budget?: number) {
     const rec = this.get(name)
     if (!rec) return
     this.act(rec.id, {
       changes: [],
       atOnce: true,
-      send: (served, write) => this.client.agreeToDownloads(this.projectId!, served, budget, write.once),
-      refused: (error) => this.note(`Couldn't render ${name}`, error),
+      send: (served, write) => this.client.agreeToDownloads(this.projectId!, served, shown, budget, write.once),
+      refused: (error) => this.note(`Couldn't go on with ${name}`, error),
     })
   }
 

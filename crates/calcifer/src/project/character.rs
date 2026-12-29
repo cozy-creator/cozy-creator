@@ -280,7 +280,40 @@ fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {
             return Err(invalid("Each Look needs a unique id."));
         }
         let sent = look["takes"].as_array().ok_or_else(|| invalid("A Look needs a list of takes."))?;
-        let Some(was) = previous.iter().find(|v| v["id"] == id) else {
+        let was = previous.iter().find(|v| v["id"] == id);
+        // Existing saved Looks named "Face" or "Body" remain readable and editable in place,
+        // while creating or renaming a Look (or adding an alias) to "Face" or "Body" is refused
+        // so new Look names never collide with `<Character.face>` / `<Character.body>` (`cl-1851`).
+        let mut prior_names = std::collections::HashSet::new();
+        if let Some(prev) = was {
+            if let Some(n) = prev["name"].as_str() {
+                prior_names.insert(graph::name_key(n));
+            }
+            if let Some(aliases) = prev["aliases"].as_array() {
+                for alias in aliases.iter().filter_map(Value::as_str) {
+                    prior_names.insert(graph::name_key(alias));
+                }
+            }
+        }
+        let next_names = look["name"]
+            .as_str()
+            .into_iter()
+            .chain(
+                look["aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+        for name in next_names {
+            let key = graph::name_key(name);
+            if matches!(key.as_str(), "body" | "face") && !prior_names.contains(&key) {
+                return Err(invalid(
+                    "Look names \"Face\" and \"Body\" are reserved. Choose another Look name.",
+                ));
+            }
+        }
+        let Some(was) = was else {
             if !sent.is_empty() || !look["approved"].is_null() {
                 return Err(invalid("A new Look starts without generated takes."));
             }

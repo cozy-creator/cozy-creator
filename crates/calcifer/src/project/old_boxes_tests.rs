@@ -193,7 +193,8 @@ async fn unseen(api: &Arc<Api>, project: &Project, found: &BTreeMap<u64, Value>)
     let ready = new.map(|row| (api.calcifer.prompt(&row).unwrap(), row)).filter(|(prompt, row)| {
         prompt.unwritten.is_none() && prompt.goes.as_ref().is_none_or(|goes| !goes.waits(row.attempt))
     });
-    ready.map(|(prompt, row)| (row, prompt)).collect()
+    // Its words are written with its prompt: the row is read after it.
+    ready.map(|(prompt, row)| (store.run(row.id.as_str()).unwrap().unwrap(), prompt)).collect()
 }
 
 /// The requests of one render by the function they ask for, so that one more or less moves no other.

@@ -24,6 +24,7 @@ mod crdt;
 mod crop;
 mod cutouts;
 mod director_chat;
+mod director_loop;
 mod director_sync;
 mod timeline_diff;
 mod timeline_edit;
@@ -59,11 +60,15 @@ mod picture_size_tests;
 #[cfg(test)]
 mod timeline_kept_tests;
 #[cfg(test)]
+mod director_loop_walk_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod director_tests;
 #[cfg(test)]
 mod old_boxes_tests;
+#[cfg(test)]
+mod director_loop_tests;
 #[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
@@ -327,6 +332,10 @@ pub(crate) struct Project {
     working: Mutex<HashMap<String, bool>>,
     /// Video node `box_id`s with an active node-scoped Director Chat turn in flight (`cl-1846`).
     director_active: Mutex<HashMap<String, director_chat::ActiveDirector>>,
+    /// Video node `box_id`s with an active Autonomous Director Loop in flight (`cl-1848`).
+    director_loop_active: Mutex<HashMap<String, director_loop::ActiveDirectorLoop>>,
+    /// What such a turn waits for its person's word on, by the same id.
+    director_asks: Mutex<HashMap<String, director_chat::Asking>>,
     /// The summaries of its chats under way (`chat_fit`).
     sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
@@ -446,6 +455,10 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
         .route("/v1/projects/{id}/assets/{name}/director", get(director_chat::read).post(director_chat::send).delete(director_chat::clear))
         .route("/v1/projects/{id}/assets/{name}/director/stop", post(director_chat::stop))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/start", post(director_chat::loop_start))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/pause", post(director_chat::loop_pause))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/resume", post(director_chat::loop_resume))
+        .route("/v1/projects/{id}/assets/{name}/director/loop/toggle", post(director_chat::loop_toggle))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
@@ -456,6 +469,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/films/{film}", post(films::choose).delete(films::discard))
+        .route("/v1/projects/{id}/assets/{name}/shots/{shot}/refs/{index}/picture", get(cutouts::picture))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}/seen", post(unseen::seen))
         .route("/v1/projects/{id}/assets/{name}/drafts/{draft}", put(draft_takes::put).delete(draft_takes::delete))
@@ -762,6 +776,8 @@ impl Projects {
                     unsaid: Mutex::default(),
                     working: Mutex::default(),
                     director_active: Mutex::default(),
+                    director_loop_active: Mutex::default(),
+                    director_asks: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
@@ -1216,12 +1232,24 @@ impl Holding {
         }
     }
 
+    /// The frame of one of this project's films that the director loop had cut out to look at, by its hash, for `field`.
+    pub(crate) async fn watched_frame(&self, field: &str, written: &str, home: &platform::paths::Home, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Ok(expected) = written.parse::<api::ids::Digest>() else { return Ok(None) };
+        let _access = vault::admit_root(&self.dir).await?;
+        let folder = Folder::at(&vault::resolve_path(&self.dir)?);
+        let Some(path) = director_loop::watched_frame(&folder, home, &folder.lock()?, written) else { return Ok(None) };
+        match api::digests::of(memo, &path)? {
+            digest if digest == expected => Ok(Some((path, digest))),
+            _ => Err(check_files::damaged(field, &path, &expected)),
+        }
+    }
+
     /// `cozy run`'s written fields bound as Render binds a box's: mentions read this project's boxes, then the run's own references
     /// (`inline`, each with its file here), ranges are cut here, and `pickup.` terms are the gesture. Answers the call, the files it
     /// names, each where the call reads it (a box's `video.file`, cl-1183): the run's own (`given`, as attached), the project's (fetched
     /// here if a machine keeps them); what was said, and what it left out.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn bound(&self, target: &str, package: &str, title: &str, callable: &api::interface::Callable, written: Map<String, Value>, clips: &crate::runs::clip::Clips, inline: &[(binder::Inline, PathBuf)], given: &[crate::runs::bind::InputFile]) -> Result<(Map<String, Value>, Vec<crate::runs::bind::InputFile>, Vec<String>, Vec<Unused>), Error> {
+    pub(crate) async fn bound(&self, target: &str, package: &str, title: &str, callable: &api::interface::Callable, written: Map<String, Value>, clips: &crate::runs::clip::Clips, inline: &[(binder::Inline, PathBuf)], given: &[crate::runs::bind::InputFile]) -> Result<(Map<String, Value>, Vec<crate::runs::bind::InputFile>, Vec<String>, Vec<Unused>, Option<String>), Error> {
         let _access = vault::admit_root(&self.dir).await?;
         let physical = vault::resolve_path(&self.dir)?;
         let folder = Folder::at(&physical);
@@ -1254,7 +1282,7 @@ impl Holding {
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
         let mut gone = BTreeSet::new();
-        let mut bound = loop {
+        let (mut bound, semantic_prompt) = loop {
             let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &gone, pickup: None, inline: &own, enhanced: None };
             let mut bound = binder::bind(&call)?;
             // What a machine kept of a take, and can't hand over any more: the run does without it, as Render does.
@@ -1270,7 +1298,8 @@ impl Holding {
                 bound.warnings.extend(gone.iter().filter_map(|sha256| lock.files.get(sha256)).map(|file: &folder::File| {
                     format!("{target}: {} no longer has what this take left there, so it works from the video.", file.machine)
                 }));
-                break bound;
+                let semantic_prompt = binder::semantic_human_prompt(&call);
+                break (bound, semantic_prompt);
             }
             gone.extend(left.into_iter().map(|(sha256, _)| sha256));
         };
@@ -1328,7 +1357,7 @@ impl Holding {
             }
         }
         files.sort_by(|a, b| a.field.cmp(&b.field));
-        Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused))
+        Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused, semantic_prompt))
     }
 }
 
@@ -1933,6 +1962,7 @@ impl Project {
         for cancel in active {
             let _ = cancel.send(true);
         }
+        // A director loop isn't told: as stopped by its person it would cancel the shot that's being made, which goes on once Cozy is back.
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.stopped = true;
         std::mem::take(&mut tasks.going).iter().for_each(tokio::task::AbortHandle::abort);
@@ -2243,10 +2273,7 @@ impl HeldBack {
     /// What a terminal can do about it.
     fn ways(&self) -> String {
         match &self.asks {
-            Some(asks) => match &asks.budget {
-                Some(budget) => format!(" To agree: `{}`.", ::api::room::sets(budget)),
-                None => " Agree to it on its box.".into(),
-            },
+            Some(asks) => format!(" {}", ::api::room::ways(asks)),
             None if self.offer.short_bytes > 0 => placement::ways_out(&self.offer, now_ms()),
             None => String::new(),
         }
@@ -2937,7 +2964,7 @@ fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     let Some((heard, callable)) = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none()).and_then(|heard| Some((heard, heard.callable.as_ref()?))) else {
         return vec![];
     };
-    let fields = doc.inputs_of(i);
+    let fields = doc.inputs_for(i, callable);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     binder::unused(&call)
@@ -2957,7 +2984,7 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     if !slots.iter().any(ruled) {
         return Some(vec![]);
     }
-    let fields = doc.inputs_of(i);
+    let fields = doc.inputs_for(i, callable);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     let answers = heard.package.admitted().answers(&callable.name, &Value::Object(binder::foreseen(&call)));
@@ -4492,7 +4519,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
-    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes: takes.into(), order: None, downloads: asked.downloads, agreed: BTreeMap::new() };
+    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes: takes.into(), order: None, downloads: asked.downloads, unattended: asked.unattended, agreed: BTreeMap::new() };
     actions::answers(&mut ask, &doc, &lock, vec![]);
     Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join && asked.target_video_shot().is_none(), lines: lines.into_inner() })
 }
@@ -4702,7 +4729,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false };
+        let asked = Runs { character_look, video_shot: None, video_span: None, video_makes: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, downloads: false, unattended: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -4805,6 +4832,17 @@ async fn as_written(State(api): State<Arc<Api>>, Path((id, name)): Path<(String,
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What a person is asked before `bytes` of `models` come to this computer, by its disk as it last said.
+fn asks_here(api: &Api, bytes: u64, models: &[String]) -> Asks {
+    let disk = api.machines.frame("local").and_then(|frame| frame.disk).unwrap_or_default();
+    ::api::room::asks(bytes, models, disk.models_bytes, disk.free_bytes, disk.reclaimable_bytes, api.machines.models_budget())
+}
+
+/// Whether `said`, a person's yes to what they were shown, answers `asks`: it asks for no more, and for nothing else.
+fn answers(said: &Downloads, asks: &Asks) -> bool {
+    asks.short_bytes == 0 && asks.bytes <= said.bytes.saturating_add(said.bytes / 100) && asks.models.iter().all(|model| said.models.contains(model))
+}
+
 /// What job `key` waits for its person's word on: this computer's machine said how much, or the plan foresaw it. The larger, so that one word
 /// is enough.
 fn asks_of<'a>(walker: &'a Walker, key: &str) -> Option<&'a Asks> {
@@ -4813,20 +4851,36 @@ fn asks_of<'a>(walker: &'a Walker, key: &str) -> Option<&'a Asks> {
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/downloads`: a person lets its waiting renders download what they need, and with `budget_bytes`
-/// says how much Cozy's models may take of this computer from now on (cl-1762).
+/// says how much Cozy's models may take of this computer from now on (cl-1762). A yes is one to what they were shown: if more or something
+/// else is asked for by now, nothing is agreed to or set, and its box asks anew.
 async fn downloads(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, body: Result<Bytes, BytesRejection>) -> Result<StatusCode, Refusal> {
     let asked: Downloads = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
-    // Each question by whose it is: a job's own, or one of what it asks for on its way.
-    let waiting: Vec<(String, String, u64)> = {
+    // Each question by whose it is: a job's own, or one of what it asks for on its way; and what isn't answered by what they were shown.
+    let (mut waiting, mut other): (Vec<(String, String, u64)>, Option<Asks>) = (vec![], None);
+    // With nothing shown they only allow Cozy's models more: that's an answer to no question, and none stands in its way.
+    let shown = asked.bytes > 0;
+    if shown {
         let walker = project.walker.lock().expect("walker lock");
         let own = walker.graph.jobs.iter().filter(|job| name_key(&job.asset) == name_key(&name));
-        own.filter_map(|job| {
-            let asks = asks_of(&walker, &job.key)?;
+        for job in own {
+            let Some(asks) = asks_of(&walker, &job.key) else { continue };
+            if !answers(&asked, asks) {
+                other = Some(asks.clone());
+                continue;
+            }
             let on_its_way = walker.asked.get(&job.key).is_some_and(|asked| asked.beside && std::ptr::eq(&asked.asks, asks));
-            Some((job.ask.clone(), if on_its_way { beside(&job.key) } else { job.key.clone() }, asks.bytes))
-        }).collect()
-    };
+            waiting.push((job.ask.clone(), if on_its_way { beside(&job.key) } else { job.key.clone() }, asks.bytes));
+        }
+    }
+    // The chat of a video's box asks there too.
+    let director = shown && director_chat::agrees(&project, &name, &asked).unwrap_or_else(|asks| { other = Some(asks); false });
+    if let Some(asks) = other.filter(|_| waiting.is_empty() && !director) {
+        crate::events::project_settled(&project.folder.dir);
+        // Short, its figure first, as the page cuts it off: the box says the rest.
+        let said = format!("It downloads {} now, not what you agreed to.", asks.size);
+        return Err(Refusal(Error::new(Kind::Conflict, "downloads_changed", said)));
+    }
     let agree = |walk: &mut folder::Owed| {
         for ask in &mut walk.asks {
             for (_, key, bytes) in waiting.iter().filter(|(of, ..)| *of == ask.id) {
@@ -5676,6 +5730,19 @@ impl Asking {
         Some(Self { doc, lock, stand })
     }
 
+    /// `folder` as it stands, but for box `name`, which is its timeline's `shot` alone as H3 gets it, without its references. None: there's none such.
+    fn of_shot(folder: &Folder, name: &str, shot: &str) -> Option<Self> {
+        let lock = folder.lock().ok()?;
+        let mut written = folder.written().ok()?;
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let alone = video_timeline::alone(&doc, doc.find(name)?, shot)?;
+        let at = written.find(name)?;
+        alone.into_iter().for_each(|(field, value)| written.boxes[at].set(&field, value));
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let stand = doc.stand(&lock);
+        Some(Self { doc, lock, stand })
+    }
+
     /// `folder` as render `ask` was asked with it. None: it can't be read, or has ended.
     fn asked(folder: &Folder, ask: &str) -> Option<Self> {
         let lock = folder.lock().ok()?;
@@ -5695,7 +5762,7 @@ impl Asking {
     fn with_call<T>(&self, name: &str, package: &Package, function: &str, inspect: impl FnOnce(binder::Call<'_>) -> T) -> Option<T> {
         let i = find(&self.doc, name).ok()?;
         let callable = package.callable(function)?;
-        let (fields, reserved, title, tool) = (self.doc.inputs_of(i), package.reserved(), package.title(), self.doc.target(i));
+        let (fields, reserved, title, tool) = (self.doc.inputs_for(i, &callable), package.reserved(), package.title(), self.doc.target(i));
         let gone = BTreeSet::new();
         let call = binder::Call {
             name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc: &self.doc,
@@ -5854,10 +5921,14 @@ const QUOTE_ATTEMPTS: u32 = 5;
 /// A quote going longer than this says so, and what it's waiting on, in the project's walk log.
 const LONG_QUOTE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The code of a job that no machine gave a quote.
+const UNQUOTED: &str = "quote_unavailable";
+
 /// Why a job has no quote; `gave_up`: its reads didn't answer after every attempt, so the job fails at its turn, never waits on.
 /// `silent`: the machines of its that didn't answer, which its failure names.
 #[derive(Clone)]
 struct Unquoted {
+    code: &'static str,
     why: String,
     gave_up: bool,
     silent: Vec<String>,
@@ -5923,7 +5994,7 @@ enum Act {
     /// Its quote is being read: it has its turn once that is in (`Done::Quoted`).
     Quoting { id: usize },
     /// Its quote's reads didn't answer after every attempt: it fails, in one line, and never waits on them (xs-199).
-    Unquoted { id: usize, ask: Arc<Ask>, key: String, asset: String, kind: String, inputs: Option<String>, message: String, silent: Vec<String> },
+    Unquoted { id: usize, ask: Arc<Ask>, key: String, asset: String, kind: String, inputs: Option<String>, code: &'static str, message: String, silent: Vec<String> },
     Tool { id: usize, ask: Arc<Ask>, doc: Arc<Doc>, stand: Arc<Vec<Standing>>, lock: Arc<Lock>, i: usize },
 }
 
@@ -6158,11 +6229,8 @@ impl Walk {
                 ask.agreed.retain(|of, _| of != key && (!on_its_way || *of != beside(key)));
             }
         })?;
-        let api = self.host.api();
-        let disk = api.machines.frame("local").and_then(|frame| frame.disk).unwrap_or_default();
-        let asks = ::api::room::asks(bytes, models, disk.models_bytes, disk.free_bytes, api.machines.models_budget());
-        let said = asks.budget.as_ref().map_or_else(|| " Agree to it on its box.".to_owned(), |budget| format!(" To agree: `{}`.", ::api::room::sets(budget)));
-        self.say(Told::Warning { message: format!("{name}: {} {}{said}", asks.line, asks.detail), name: Some(name.to_owned()) });
+        let asks = asks_here(&self.host.api(), bytes, models);
+        self.say(Told::Warning { message: format!("{name}: {} {} {}", asks.line, asks.detail, ::api::room::ways(&asks)), name: Some(name.to_owned()) });
         self.project.walker.lock().expect("walker lock").asked.insert(key.to_owned(), Unagreed { asks, beside: on_its_way });
         crate::events::project_settled(&self.folder().dir);
         Ok(())
@@ -6174,18 +6242,22 @@ impl Walk {
         if self.project.walker.lock().expect("walker lock").asked.is_empty() {
             return Ok(());
         }
-        let within = self.host.api().machines.models_budget();
+        let api = self.host.api();
+        let within = api.machines.models_budget();
+        let room = api.machines.frame("local").and_then(|frame| frame.disk).map_or(0, |disk| (disk.free_bytes + disk.reclaimable_bytes).saturating_sub(::api::room::KEPT_FREE));
         let walk = self.folder().walk_now()?;
-        let held: Vec<(String, u64, bool, Option<String>)> = {
+        // One that the disk had no room for has its turn again once there is some.
+        let held: Vec<(String, u64, bool, bool, Option<String>)> = {
             let walker = self.project.walker.lock().expect("walker lock");
-            walker.asked.iter().map(|(key, asked)| (key.clone(), asked.asks.bytes, asked.beside, walker.graph.id_ask(key))).collect()
+            let has_room = |asks: &Asks| asks.short_bytes > 0 && room >= asks.bytes;
+            walker.asked.iter().map(|(key, asked)| (key.clone(), asked.asks.bytes, asked.beside, has_room(&asked.asks), walker.graph.id_ask(key))).collect()
         };
-        let waits = |(key, bytes, on_its_way, ask): &(String, u64, bool, Option<String>)| {
+        let waits = |(key, bytes, on_its_way, has_room, ask): &(String, u64, bool, bool, Option<String>)| {
             let Some(ask) = walk.walk.asks.iter().find(|mine| Some(&mine.id) == ask.as_ref()) else { return false };
             let here = self.may_go(&ask.id, ask.goes(key)).map_or(true, |on| on.iter().any(On::is_local));
             let agreed = on_its_way.then(|| ask.agreed.get(&beside(key))).flatten().or_else(|| ask.agreed.get(key));
             let agreed = within.is_some() && covers(agreed, *bytes);
-            here && !agreed && within.is_none_or(|within| within < ::api::room::ENOUGH)
+            here && !agreed && !has_room && within.is_none_or(|within| within < ::api::room::ENOUGH)
         };
         for (key, ..) in held.iter().filter(|held| !waits(held)) {
             self.project.walker.lock().expect("walker lock").asked.remove(key);
@@ -6737,8 +6809,8 @@ impl Walk {
                         attempt += 1;
                         tokio::time::sleep(wait).await;
                     }
-                    Err(Unquotable::Again(why)) => break Err(Unquoted { why: format!("Cozy couldn't get an estimate from its machines after {QUOTE_ATTEMPTS} tries: {}", inner(&why)), gave_up: true, silent: vec![] }),
-                    Err(Unquotable::Not(why)) => break Err(Unquoted { why, gave_up: false, silent: vec![] }),
+                    Err(Unquotable::Again(why)) => break Err(Unquoted { code: UNQUOTED, why: format!("Cozy couldn't get an estimate from its machines after {QUOTE_ATTEMPTS} tries: {}", inner(&why)), gave_up: true, silent: vec![] }),
+                    Err(Unquotable::Not(why)) => break Err(Unquoted { code: UNQUOTED, why, gave_up: false, silent: vec![] }),
                     Ok((mut job, package)) => {
                         // Asked of a person only where it goes to their own computer, and its models have less than Cozy needs.
                         let asks = self.host.api().machines.models_budget().is_none_or(|within| within < ::api::room::ENOUGH);
@@ -7032,11 +7104,11 @@ impl Walk {
             // One held for its rewriter has no place in the plan, or what it won't download yet would be missing for the others.
             let (rewrite, on) = match job.divider.as_deref().filter(|_| unsent.rewriter != EnhancerMode::Off) {
                 // Its package won't make it, whatever its words are: it goes on to end with that (`refused_as_bound`).
-                _ if job.refused.is_some() => (None, job.on.clone()),
+                _ if job.refused.is_some() => (vec![], job.on.clone()),
                 Some(divider) => placement::divided_on(job, divider, &pictures, now),
                 None => (placement::rewrite_without_room(job, &pictures, now), job.on.clone()),
             };
-            let machines: Vec<usize> = on.iter().filter(|_| rewrite.is_none()).filter_map(|on| plan::index(&pictures, on)).collect();
+            let machines: Vec<usize> = on.iter().filter(|_| rewrite.is_empty()).filter_map(|on| plan::index(&pictures, on)).collect();
             rewrites.push(rewrite);
             let mut priors = vec![];
             for &m in &machines {
@@ -7070,6 +7142,8 @@ impl Walk {
         let said = |offers: &[Offer]| offers.iter().map(|offer| placement::said(offer, now)).collect::<Vec<_>>().join("; ");
         // What a job none of whose machines can run it says, once each time it changes (cl-1175, cl-1279).
         let (mut roomless, mut rooms) = (vec![], false);
+        // Those that nobody is there for, their machines and what each offered.
+        let mut alone: Vec<(&Unsent, &Vec<On>, Vec<Offer>)> = vec![];
         let mut walker = self.project.walker.lock().expect("walker lock");
         for (_, unsent) in unsent.iter().enumerate().filter(|(at, _)| !jobs.iter().any(|(planned, _)| planned == at)) {
             walker.waiting.remove(&unsent.key);
@@ -7110,9 +7184,10 @@ impl Walk {
                 // None of its machines can run it: no room for its weights (cl-1175, Paul 11-17: "stop them from trying to download
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
-                let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on)))
-                    .map(|offer| placement::keeping(offer, if job.goes > 1 { &[] } else { &rewriters }));
-                if let Some(offer) = rewrite.as_ref().or(unable.as_ref()) {
+                let keeping = |offer: &Offer| placement::keeping(offer, if job.goes > 1 { &[] } else { &rewriters });
+                let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on))).map(keeping);
+                let short = placement::roomless(&rewrite);
+                if let Some(offer) = short.or(unable.as_ref()) {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
                     let held = HeldBack { offer: offer.clone(), asks: None, on: job.on.clone(), said: unsent.ready || said_already };
@@ -7121,10 +7196,17 @@ impl Walk {
                         walker.waiting.remove(&unsent.key);
                         if !said_already {
                             if named {
-                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(rewrite.as_ref().map_or(&placement.offers[..], std::slice::from_ref)));
+                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(short.map_or(&placement.offers[..], std::slice::from_ref)));
                             }
-                            roomless.push(Told::Warning { message: format!("{}: {}{}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
+                            let room = held.offer.roomless.as_ref().is_some_and(|disk| !disk.waits && !disk.never()).then(|| "there's room".to_owned());
+                            let silent = job.on.iter().filter_map(|on| matches!(on, On::Machine(name) if api.machines.no_answer(name)).then(|| format!("{on} answers")));
+                            let until: Vec<String> = room.into_iter().chain(silent).collect();
+                            let waits = if until.is_empty() { String::new() } else { format!(" It waits, and goes on by itself once {}.", until.join(" or ")) };
+                            roomless.push(Told::Warning { message: format!("{}: {}{}{waits}", unsent.asset, held.line(), held.ways()), name: Some(unsent.asset.clone()) });
                         }
+                    }
+                    if unsent.ready && walk.walk.asks.iter().any(|ask| ask.id == unsent.ask && ask.unattended) {
+                        alone.push((unsent, &job.on, if short.is_some() { rewrite } else { placement.offers.iter().map(keeping).collect() }));
                     }
                     walker.unable.insert(unsent.key.clone(), held);
                     continue;
@@ -7144,7 +7226,7 @@ impl Walk {
                             true => {
                                 walker.waiting.remove(&unsent.key);
                                 let silent = silent.into_iter().map(|(name, ..)| name).collect();
-                                walker.unquoted.insert(unsent.key.clone(), Unquoted { why: format!("none of the machines it can use is answering ({said})"), gave_up: true, silent });
+                                walker.unquoted.insert(unsent.key.clone(), Unquoted { code: UNQUOTED, why: format!("none of the machines it can use is answering ({said})"), gave_up: true, silent });
                             }
                             false => drop(walker.waiting.insert(unsent.key.clone())),
                         }
@@ -7180,9 +7262,10 @@ impl Walk {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
                     if asks_nobody {
-                        let why = format!("{} {} To agree: `{}`, and render it again", asks.line, asks.detail, asks.budget.as_ref().map(::api::room::sets).unwrap_or_default());
+                        let again = if asks.budget.is_some() { " Then render it again" } else { "" };
+                        let why = format!("{} {} {}{again}", asks.line, asks.detail, ::api::room::ways(&asks)).trim_end_matches('.').to_owned();
                         walker.placed.remove(&unsent.key);
-                        walker.unquoted.insert(unsent.key.clone(), Unquoted { why, gave_up: true, silent: vec![] });
+                        walker.unquoted.insert(unsent.key.clone(), Unquoted { code: UNQUOTED, why, gave_up: true, silent: vec![] });
                         continue;
                     }
                     let held = HeldBack { offer: chosen, asks: Some(asks), on: job.on.clone(), said: unsent.ready || said_already };
@@ -7224,6 +7307,41 @@ impl Walk {
             walker.unplanned.remove(&unsent.key);
             walker.missed.remove(&unsent.key);
             walker.placed.insert(unsent.key.clone(), Placed { offers: placement.offers, soonest: chosen });
+        }
+        // With nobody there who could change it, one ends with why if none of its machines can run it and none will by itself. A machine that
+        // isn't known now, or is on its way, may yet.
+        let never = |on: &On, offers: &[Offer], waited_for: &HashSet<&String>| match (pictures.iter().find(|picture| picture.on == *on), offers.iter().find(|offer| offer.machine == *on)) {
+            (Some(picture), Some(offer)) => {
+                let clears = !on.is_local() || api.machines.models_budget().is_some();
+                picture.ready_at_ms.is_none() && placement::stays_unable(offer, &picture.frame, clears, waited_for)
+            }
+            _ => matches!(on, On::Machine(name) if api.machines.not_answering(name).is_some_and(|(_, dropped)| dropped)),
+        };
+        let ends = |(_, on, offers): &(&Unsent, &Vec<On>, Vec<Offer>), waited_for: &HashSet<&String>| on.iter().all(|on| never(on, offers, waited_for));
+        // What one without room reads is no room for another, unless that one ends anyway, or goes on itself.
+        let (sure, mut rest): (Vec<_>, Vec<_>) = alone.into_iter().partition(|one| ends(one, &HashSet::new()));
+        let mut stuck: HashSet<&String> = walker.unable.keys().filter(|key| !sure.iter().any(|(unsent, ..)| unsent.key == **key)).collect();
+        loop {
+            let goes: Vec<&String> = (rest.iter().filter(|(unsent, ..)| stuck.contains(&unsent.key)))
+                .filter(|one| {
+                    let others = stuck.iter().filter(|key| ***key != one.0.key).filter_map(|key| walker.reads.get(*key)).flatten().collect();
+                    !ends(one, &others)
+                })
+                .map(|(unsent, ..)| &unsent.key)
+                .collect();
+            if goes.is_empty() {
+                break;
+            }
+            stuck.retain(|key| !goes.contains(key));
+        }
+        let stuck: HashSet<String> = stuck.into_iter().cloned().collect();
+        rest.retain(|(unsent, ..)| stuck.contains(&unsent.key));
+        for (unsent, ..) in sure.into_iter().chain(rest) {
+            let Some(held) = walker.unable.remove(&unsent.key) else { continue };
+            let why = format!("{}{}", held.line(), held.ways());
+            walker.unquoted.insert(unsent.key.clone(), Unquoted { code: held.offer.unable_code(), why, gave_up: true, silent: vec![] });
+            roomless.retain(|told| !matches!(told, Told::Warning { name: Some(name), .. } if *name == unsent.asset));
+            rooms = true;
         }
         for unsent in unsent.iter().filter(|unsent| unsent.ready) {
             if let Some(Unquoted { why, gave_up: false, .. }) = walker.unquoted.get(&unsent.key).cloned() {
@@ -7282,7 +7400,7 @@ impl Walk {
                         // What it needs is all there only once it's ready.
                         placement::Job { priority: unsent.priority, refused: job.refused.clone().filter(|_| unsent.ready), ..job }
                     }),
-                    Err(why) => Err(Unquoted { why: why.into_message(), gave_up: false, silent: vec![] }),
+                    Err(why) => Err(Unquoted { code: UNQUOTED, why: why.into_message(), gave_up: false, silent: vec![] }),
                 };
                 match unsent.ready {
                     true => Done::Quoted { key: unsent.key, quotable },
@@ -7369,7 +7487,7 @@ impl Walk {
         job.on.retain(|on| !matches!(on, On::Machine(name) if api.machines.ended_here(name)));
         let now = now_ms();
         let pictures: Vec<_> = placement::pictures(&api, &placement::machines_of(std::slice::from_ref(&job)), false, now).await.into_iter().flatten().collect();
-        if placement::rewrite_without_room(&job, &pictures, now).is_none() {
+        if placement::rewrite_without_room(&job, &pictures, now).is_empty() {
             return false;
         }
         let mut walker = self.project.walker.lock().expect("walker lock");
@@ -7673,7 +7791,7 @@ impl Walk {
                     let id = *id;
                     *act = Act::Held { id };
                 } else if let Act::Send { id, key, ask, doc, stand, next, .. } = act
-                    && let Some(Unquoted { why, gave_up: true, silent }) = walker.unquoted.get(key.as_str())
+                    && let Some(Unquoted { code, why, gave_up: true, silent }) = walker.unquoted.get(key.as_str())
                 {
                     let asset = doc.assets[next.i].name.clone();
                     let message = format!("{asset}: {}.", inner(why));
@@ -7684,6 +7802,7 @@ impl Walk {
                         kind: doc.assets[next.i].kind.clone(),
                         inputs: stand[next.i].inputs.clone(),
                         asset,
+                        code,
                         message,
                         silent: silent.clone(),
                     };
@@ -7741,8 +7860,8 @@ impl Walk {
                 }
                 end(id, End::Failed);
             }
-            Act::Unquoted { id, ask, key, asset, kind, inputs, message, silent } => {
-                let mut error = Error::new(Kind::Unavailable, "quote_unavailable", message);
+            Act::Unquoted { id, ask, key, asset, kind, inputs, code, message, silent } => {
+                let mut error = Error::new(Kind::Unavailable, code, message);
                 if let Some(first) = silent.first() {
                     error = error.remedy(format!("Check what {first} is doing, end it and rent another machine, or render on other machines.")).next(format!("cozy machine show {first}"));
                 }
@@ -8422,7 +8541,7 @@ impl Walk {
                     plan,
                     &auto_original_prompt,
                 ),
-                None => base_fields,
+                None => doc.inputs_for(i, &callable),
             };
             let (reserved, title) = (package.reserved(), package.title());
             // What its package won't make ends here, before its prompt is rewritten, a machine chosen or anything downloaded (cr-760).
@@ -8532,7 +8651,14 @@ impl Walk {
                             inline: &[],
                             enhanced: None,
                         };
-                        if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
+                        let existing_pinned: Vec<String> = asset
+                            .enhanced
+                            .get(&model_key)
+                            .map(|ep| ep.pinned_references.clone())
+                            .unwrap_or_default();
+                        if let Ok(Some((bundle, canonical))) =
+                            crate::enhance::compile_project_bundle(&raw_call, &existing_pinned)
+                        {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
                             let prompt_inputs =
                                 crate::enhance::prompt_inputs_with_pickup(&fields, pickup.is_some());
@@ -8544,6 +8670,8 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
+                                bundle: Some(&bundle),
+                                pinned_references: &existing_pinned,
                                 explicit_inputs: prompt_inputs.as_ref(),
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode.clone(),
@@ -8647,6 +8775,8 @@ impl Walk {
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
             let inferred_params = std::mem::take(&mut bound.inferred_params);
+            let selected_references = std::mem::take(&mut bound.selected_references);
+            let omitted_references = std::mem::take(&mut bound.omitted_references);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
@@ -8654,6 +8784,8 @@ impl Walk {
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
                 inferred_params: inferred_params.clone(),
+                selected_references: selected_references.clone(),
+                omitted_references: omitted_references.clone(),
                 shot: None,
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
@@ -8815,7 +8947,7 @@ impl Walk {
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
             let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
-            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -9420,10 +9552,9 @@ impl Walk {
                         )
                         .await?;
                     submit.prompt = AskedPrompt {
-                        typed: Default::default(),
                         rewriter: Some("off".into()),
-                        inferred_params: Default::default(),
                         shot: Some(shot.id.clone()),
+                        ..Default::default()
                     };
 
                     // Keep `_on_the_way` held on `shot_key` (distinct from `key`) so `Walk::run`
@@ -9726,6 +9857,11 @@ impl Walk {
             message: format!("{name}: {replaced}"),
         }));
         let models = choices::wire(&choices.into_choices()).map_err(named)?;
+        if let Some(callable) = package.callable(&renderer.function) {
+            let chosen = choices::only_for(&callable, format::slots_chosen(made, &callable));
+            let unused = chosen.iter().filter_map(|choice| choice.unused(&payload));
+            warnings.extend(unused.map(|unused| Warning { code: "model_choice_unused".into(), message: format!("{name}: {unused}") }));
+        }
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);
@@ -11248,7 +11384,7 @@ pub(crate) async fn downloads_here(api: &Arc<Api>, hub: &str, dir: &FsPath, read
         match placement::pictures(api, std::slice::from_ref(&here), false, now_ms()).await.remove(0) {
             Ok(picture) => break picture,
             // It says so once it serves.
-            Err(_) if api.machines.frame("local").is_some_and(|frame| frame.booting.is_some()) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Err(_) if api.machines.local_runs() && api.machines.frame("local").is_some_and(|frame| frame.booting.is_some()) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
             Err(_) => return Ok(None),
         }
     };
@@ -11260,6 +11396,7 @@ pub(crate) async fn downloads_here(api: &Arc<Api>, hub: &str, dir: &FsPath, read
     let Some(asks) = placement::asks(&job, &picture, within, &HashSet::new()) else { return Ok(None) };
     let said = format!("{} {}", asks.line, asks.detail);
     match &asks.budget {
+        _ if asks.short_bytes > 0 => Err(Error::new(Kind::Capacity, "machine_disk_full", said).remedy(format!("Free {} more, or run it on a rental.", ::api::room::bytes(asks.short_bytes))).next("cozy machine rent")),
         Some(budget) => Err(Error::new(Kind::Conflict, NO_BUDGET, said).remedy("Agree to that, or to another figure, and run it again.").next(::api::room::sets(budget))),
         None => Ok(Some(said)),
     }

@@ -418,7 +418,7 @@ impl Waiting {
             objects.iter().filter(|object| !held.landed.contains(&object.sha256) && !held.coming.contains_key(&object.sha256)).collect()
         };
         let store = machine.store();
-        let here: BTreeSet<&str> = unknown.into_iter().filter(|object| store.holds(object)).map(|object| object.sha256.as_str()).collect();
+        let here: BTreeSet<&str> = unknown.into_iter().filter(|object| store.placed(object)).map(|object| object.sha256.as_str()).collect();
         let mut listed = operations();
         let Some(operation) = listed.get_mut(&self.id) else { return };
         let held = &mut operation.objects;
@@ -479,7 +479,7 @@ impl Waiting {
             for (object, state) in objects.iter().zip(machine.fetching(&remote, &objects)) {
                 let observed = match state {
                     Some(state) => Seen::Fetching(state.reached.min(object.length)),
-                    None if machine.store().holds(object) => Seen::Landed,
+                    None if machine.store().placed(object) => Seen::Landed,
                     None => Seen::Absent,
                 };
                 seen.push((object.sha256.clone(), observed));

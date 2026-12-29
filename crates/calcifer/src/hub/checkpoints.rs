@@ -142,6 +142,7 @@ const OURS: &[(&str, Option<&str>, ModelKind)] = &[
     ("kopper/relayvsr@0.2.1", Some("relayvsr"), ModelKind::Base),
     ("lbh-123-ai/h3-latent-upscaler@0.1.2", Some("h3-latent-upscaler"), ModelKind::Base),
     ("lightricks/ltx-2.5@0.2.0", Some("ltx-2-5"), ModelKind::Base),
+    ("lightricks/union-control@0.1.0", Some("ltx-2-5"), ModelKind::Lora),
     ("llmfan46/qwen3-vl-32b-instruct-ultra-uncensored-heretic@0.1.1", Some("minimax-h3"), ModelKind::Base),
     ("llmfan46/qwen3.8-27b-uncensored-heretic-native-mtp-preserved@0.1.0", Some("qwen3"), ModelKind::Base),
     ("madebyollin/texture-fix-vae@0.3.0", Some("qwen-image-2"), ModelKind::Base),

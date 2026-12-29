@@ -80,7 +80,7 @@ const {
   lengthNotChosen,
   madeAsWritten,
 } = await import("../src/canvas/inferredParams.ts")
-const { selectActiveEnhancedEntry } = await import("../src/canvas/enhancedEntry.ts")
+const { selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
 const { goingOn } = await import("../src/canvas/toolchange.ts")
 
 const H3_GENERATE = {

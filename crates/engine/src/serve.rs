@@ -207,7 +207,6 @@ fn run_machine(
         gpu_memory_limit,
         models_budget,
         mode,
-        display_pace,
         endpoint,
         logs,
         gpu_samples,
@@ -291,7 +290,7 @@ fn run_machine(
     // The machine's one downloader, held for its life: it reads the datacenter volume before the
     // Hub and fills it. A variable naming no mount point (the volume was not delivered) is none.
     boot.at("cache");
-    let machine = Machine::with(store.clone(), layout.cache.as_deref(), lifecycle.is_local())?;
+    let machine = Machine::of_layout(store.clone(), &layout, lifecycle.is_local())?;
     boot.at("journal");
     // Before the sweep: earlier executor scopes are found where this machine's go.
     if mode == api::config::MachineMode::Shared {
@@ -451,7 +450,6 @@ fn run_machine(
             "problems": gpu_problems,
             "authorized_device_limit_bytes": null,
             "gpu_memory_limit": gpu_memory_limit,
-            "display_pace": display_pace,
             "environment": executor_env,
             "sidecar_dir": sidecar_env.as_ref().map(|p| p.lib_dir.clone()),
             // `machine.mode`, else a rented pod is the machine's alone and anywhere else it is a guest.
