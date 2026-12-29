@@ -1943,6 +1943,7 @@ impl<'a> Binder<'a> {
             };
             bundle.lock_required_single_reference();
             let plan = InvocationPlan {
+                workflow: None,
                 references: plan_refs,
                 params: BTreeMap::new(),
                 prompt: PromptBody::from_wire_str(&cleaned_text, form),

@@ -1169,6 +1169,7 @@ impl Unwritten {
                 },
             };
             let plan = ::api::invocation_plan::InvocationPlan {
+                workflow: None,
                 references: plan_refs,
                 params: made.params.clone(),
                 prompt: ::api::invocation_plan::PromptBody::from_wire_str(&made.prompt, form),
@@ -5750,6 +5751,7 @@ pub(crate) mod tests {
         assert_eq!(klein_bundle.available_assets.len(), 1);
         assert_eq!(klein_bundle.available_assets[0].id, "ref_1");
         let klein_plan = ::api::invocation_plan::InvocationPlan {
+            workflow: None,
             references: Some(vec![::api::invocation_plan::SelectedRef::new("ref_1")]),
             params: BTreeMap::new(),
             prompt: ::api::invocation_plan::PromptBody::Text("Warm 35mm portrait of <ref_1>.".into()),

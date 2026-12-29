@@ -76,6 +76,8 @@ pub(crate) struct EnhancedPrompt {
     pub timing_ms: Option<u64>,
     /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
+    /// The workflow the enhancer chose for words that name none (`cl-1912`).
+    pub workflow: Option<::api::workflow::WorkflowChoice>,
     /// Semantic reference IDs chosen by the enhancer (`cl-1851`).
     pub selected_references: Vec<String>,
     /// Semantic reference IDs omitted by the enhancer (`cl-1851`).
@@ -128,6 +130,9 @@ impl EnhancedPrompt {
         }
         if !self.inferred_params.is_empty() {
             map.insert("inferred_params".to_owned(), json!(self.inferred_params));
+        }
+        if let Some(workflow) = &self.workflow {
+            map.insert("workflow".to_owned(), json!(workflow));
         }
         if !self.selected_references.is_empty() {
             map.insert("selected_references".to_owned(), json!(self.selected_references));
@@ -303,6 +308,14 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
                     }
                 }
                 _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
+            },
+            "workflow" => match v {
+                Value::Null => {}
+                chosen => {
+                    ep.workflow = Some(serde_json::from_value(chosen.clone()).map_err(|_| {
+                        invalid(ENHANCED, format!("enhanced.{model_key}.workflow must be an object with a keyword, or null."))
+                    })?);
+                }
             },
             "selected_references" | "omitted_references" | "pinned_references" => match v {
                 Value::Null => {}

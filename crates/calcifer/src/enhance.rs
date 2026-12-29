@@ -94,6 +94,7 @@ impl EnhancedResult {
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
             inferred_params: self.params.clone(),
+            workflow: None,
             selected_references: self.selected_references.clone(),
             omitted_references: self.omitted_references.clone(),
             pinned_references: self.pinned_references.clone(),

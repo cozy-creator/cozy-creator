@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{
     AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec,
     QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole,
-    entrypoint_spec,
+    WorkflowSpec, entrypoint_spec,
 };
 
 use crate::shared::{FP8_INT8_WEIGHTS_OUTPUTS, quantize_entrypoint};
@@ -91,6 +91,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("seedvr2")
         .with_memoize(true, &[])
         .with_tool("Upscale", "video")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "video", &["video"], "Makes this clip larger and sharper") }])
         .with_role(ToolRole::Upscale)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":34359738368,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"},\"wire\":\"optional\"}]}"),
     entrypoint_spec::<UpscaleImageInput>(OutputKind::Image)
@@ -98,6 +99,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("seedvr2")
         .with_memoize(true, &[])
         .with_tool("Upscale", "image")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "image", &["image"], "Makes this picture larger and sharper") }])
         .with_role(ToolRole::Upscale)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"}]}"),
     quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
