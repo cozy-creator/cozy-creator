@@ -130,6 +130,9 @@ pub(crate) struct Calcifer {
     /// While a test holds it, what was canceled has ended in its walk, and the walk that's saved doesn't say so yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) unsaved: Unnoted,
+    /// While a test holds it, a lock has canceled its project's runs, and nothing else of what goes on there.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) unstopped: Unnoted,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -736,6 +739,7 @@ impl Calcifer {
             taken: Mutex::default(),
             unnoted: Default::default(),
             unsaved: Default::default(),
+            unstopped: Default::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),

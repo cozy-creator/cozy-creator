@@ -4354,6 +4354,8 @@ fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
     }
     // First, so each says that it was the lock.
     let mut ended = BTreeSet::from_iter(runs()?);
+    #[cfg(test)]
+    while api.calcifer.unstopped.try_lock().is_err() { std::thread::sleep(Duration::from_millis(5)); }
     let all = [super::format::ALL.to_owned()];
     let why = if locks { super::BY_LOCK } else { "the project was moved to the trash" };
     for project in open() {
