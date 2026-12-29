@@ -48,7 +48,6 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { activeEnhancedModelKey, isAutoTool, lookupTool, type PinSetupPatch, readEnhancedMap, resolveEnhancerMode, selectActiveEnhancedEntry } from "./autoRoute"
-import { modelLabel } from "./palette"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -67,10 +66,9 @@ import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls
 import {
   angleOf,
   baseOf,
-  FPS,
+  framePointOf,
   isEditMention,
   mentionRoleOf,
-  rangeOf,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
@@ -142,9 +140,6 @@ import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
-  type Clips,
-  clipEditor,
-  clipsIn,
   comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
@@ -155,7 +150,6 @@ import {
   startsFrom,
   type ToolStep,
   wontGoOn,
-  wordsMoved,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
@@ -4354,10 +4348,8 @@ export class CanvasStore {
     if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
     void this.save(key)
-    const clips = this.clipsFor(rec, tool)
-    const editor = !rec.asset.tool && rec.asset.kind === "video" && holdsPictures(rec.asset) ? clips.editor : undefined
-    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed, clips)
-    const note = this.retool(
+    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
+    this.retool(
       rec.id,
       key,
       step,
@@ -4365,50 +4357,66 @@ export class CanvasStore {
     )
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
-    if (editor) this.changesClip(rec.id, editor, note)
   }
 
-  private clipsFor(rec: NodeRecord, tool: Tool | undefined): Clips {
-    return {
-      isVideo: (mention) => this.kindOf(mention, rec.localName) === "video",
-      // One with shots of its own makes those.
-      editor: rec.asset?.timeline || valuesOf(rec).video_timeline != null ? undefined : clipEditor(this.tools.get().values(), tool),
-    }
+  /** The words before a mention that box `name` can say: its model's, and what works on something finished, of any package, each once. */
+  keywordsOf(name: string): NonNullable<Tool["workflows"]> {
+    const asset = this.get(name)?.asset
+    const own = asset?.tool ? lookupTool(this.tools.get(), asset.tool, asset.kind) : undefined
+    if (!asset || !own || own.function || isAutoTool(own.id) || valuesOf(this.get(name)!).video_timeline != null) return []
+    const finishing = [...this.tools.get().values()].flatMap((tool) => {
+      // One that asks for more than the file is a button's: Retake needs its seconds.
+      const asksMore = (flow: { field: string }) => tool.fields.some((field) => field.required && field.field !== flow.field)
+      return tool.function ? (tool.workflows ?? []).filter((flow) => flow.on_take && !asksMore(flow)) : []
+    })
+    const all = [...(own.workflows ?? []), ...finishing].filter((flow) => flow.makes === asset.kind)
+    return all.filter((flow, i) => all.findIndex((other) => other.keyword === flow.keyword && other.kinds.join() === flow.kinds.join()) === i)
   }
 
-  /** `editor` goes on clip `id` right after the tool that was picked, which only makes new videos: a step of its own, so Undo gives back the one picked.
-   *  Not where the words mention another clip too: that one may be what's meant, or a reference for something new. `picked`: the first step's note. */
-  private changesClip(id: NodeId, editor: Tool, picked: number) {
-    const name = this.nameOfId(id)
-    const own = name && this.clipEditorOf(name)
-    if (!own) return
-    let note = 0
-    const edit = this.setTool(name, editor.id, () => removePast(note))
-    if (!edit) return
-    dismiss(picked)
-    const [label, first] = [modelLabel(editor), own.first]
-    note = this.offer(edit, first ? `${label} changes your clip's first ${first} s` : `This changes your clip, so it's ${label}`)
+  /** What a box's mention is to a keyword (`Workflow.kinds`). */
+  private wordKindOf(mention: string, name: string): string | undefined {
+    const said = this.mentionOf(mention, name)
+    return said && characterOf(this.valueOf(said.name, "character")) ? "character" : this.kindOf(mention, name)
   }
 
-  /** What changes the one clip that `name` mentions, where its own tool only makes a new video from it, and how much of the clip that takes if not all of
-   *  it. Null: it mentions none, or several. */
-  clipEditorOf(name: string): { tool: Tool; first?: number } | null {
+  /** What the words of box `name` are taken for, where they don't say it: the clips they only mention, which a new video is made with, and whether one of
+   *  them could be changed itself; or the package that a keyword runs with, where it isn't the box's own. */
+  wordsTakenFor(name: string): { clips: string[]; change?: string; keyword?: string; by?: string } | null {
     const rec = this.get(name)
-    if (!rec?.asset?.tool) return null
-    const { isVideo, editor: tool } = this.clipsFor(rec, lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind))
-    if (!tool) return null
-    const words = valuesOf(rec)[this.promptOf(rec.asset.tool, rec.asset.kind)]
-    const clips = (["edit", "reference"] as const).flatMap((role) => clipsIn(words, role, isVideo))
-    return new Set(clips.map(baseOf)).size === 1 ? { tool, first: this.firstOf(tool, clips[0], name) } : null
+    const flows = this.keywordsOf(name)
+    if (!rec?.asset?.tool || !flows.length) return null
+    const said = mentionsIn(String(textsIn(valuesOf(rec)[this.promptOf(rec.asset.tool, rec.asset.kind)]).join(" ")))
+    const keyword = (mention: string) => flows.find((flow) => {
+      const role = mentionRoleOf(mention)
+      const word = role.kind === "edit" ? "edit" : role.kind === "slot" ? role.raw.toLowerCase() : null
+      return flow.keyword.toLowerCase() === word && flow.kinds.includes(this.wordKindOf(mention, name) ?? "")
+    })
+    const asked = said.map(keyword).find(Boolean)
+    if (asked) {
+      const other = asked.function.includes("/") ? undefined : [...this.tools.get().values()].find((tool) => tool.function && tool.workflows?.includes(asked))
+      return other && other.package !== lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)?.package ? { clips: [], keyword: asked.keyword, by: other.package_title || other.package } : null
+    }
+    const reads = mainText(this.toolFieldsOf(name))
+    if (rec.asset.kind !== "video" || (reads?.takes && !reads.takes.includes("video"))) return null
+    const clips = said.filter((mention) => mentionRoleOf(mention).kind === "reference" && this.wordKindOf(mention, name) === "video")
+    const names = new Set(clips.map(baseOf))
+    const change = names.size === 1 ? flows.find((flow) => flow.bare && flow.kinds.includes("video"))?.keyword : undefined
+    return clips.length ? { clips: [...names], change } : null
   }
 
-  /** How many seconds `editor` takes of `clip`, mentioned in box `name`, where that's not all of it. */
-  private firstOf(editor: Tool, clip: string, name: string): number | undefined {
-    const most = editor.fields.find((field) => field.field === "duration_s")?.max
-    const range = rangeOf(clip)
-    const whole = this.fileOf(clip, name)?.duration_ms
-    const to = range?.to !== undefined ? range.to / FPS : whole && whole / 1000
-    return most && to && to - (range?.from ?? 0) / FPS > most + 0.5 ? most : undefined
+  /** The one clip that box `name` mentions is what it changes from now on, trim and all: `<Edit:Clip>`. */
+  changeClip(name: string) {
+    const taken = this.wordsTakenFor(name)
+    const rec = this.get(name)
+    if (!taken?.change || !rec?.asset?.tool) return
+    const field = this.promptOf(rec.asset.tool, rec.asset.kind)
+    let first: string | undefined
+    const words = mentionsSaid(valuesOf(rec)[field], (mention) => {
+      const its = mentionRoleOf(mention).kind === "reference" && baseOf(mention) === taken.clips[0] && !framePointOf(mention)
+      return its && (first ??= mention) === mention ? `${taken.change}:${mention}` : mention
+    })
+    void this.save(rec.localName)
+    this.setFields(rec.localName, { [field]: words })
   }
 
   private madeFrom(from: string, asset: Asset, tool: Tool) {
@@ -5701,8 +5709,8 @@ export class CanvasStore {
     return pruneTyped
   }
 
-  /** Puts `tool` on box `name`: the step it is, none if it has it already. `refused` runs if Calcifer doesn't take it. */
-  setTool(name: string, tool: string, refused?: () => void): string | undefined {
+  /** Puts `tool` on box `name`: the step it is, none if it has it already. */
+  setTool(name: string, tool: string): string | undefined {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
@@ -5720,7 +5728,7 @@ export class CanvasStore {
       for (const [field, value] of Object.entries(startingFields(toTool))) {
         if (currentFields[field] == null) sendFields[field] = value as JsonValue
       }
-      const moved = isAutoTool(tool) ? migratePromptField(currentFields, fromTool, toTool) : wordsMoved(currentFields, fromTool, toTool, this.clipsFor(rec, toTool))
+      const moved = migratePromptField(currentFields, fromTool, toTool)
       for (const [field, value] of Object.entries(moved)) {
         sendFields[field] = value as JsonValue
       }
@@ -5751,7 +5759,6 @@ export class CanvasStore {
           pruneTyped()
           answer.warnings?.forEach((line) => this.note(line))
         },
-        refused,
       },
     )
     this.syncActiveDraftFromLive(rec.id)
@@ -5826,6 +5833,16 @@ export class CanvasStore {
         const file = this.fileOf(role.raw, besides)
         return Boolean(file?.field === "video" && orbitOf(file))
       })()
+    const keywords = this.keywordsOf(besides)
+    const asked = role.kind === "reference" || slotMode ? [] : keywords.filter((flow) => flow.keyword.toLowerCase() === (role.kind === "edit" ? "edit" : role.raw.toLowerCase()))
+    const takes = (flow: (typeof keywords)[number], name: string) => flow.kinds.includes(this.wordKindOf(name, besides) ?? "")
+    if (asked.length && !rest.includes(".") && !rest.includes(":")) {
+      const boxes = this.boxesLike(nameKey(rest), besides)
+      const own = !rest || SELF.startsWith(nameKey(rest)) ? numbersOf(this.get(besides)?.asset).slice(-1).map((number) => `${SELF}.${number}`) : []
+      const fit = asked.flatMap((flow) => [...boxes, ...own].filter((name) => takes(flow, name)).map((name) => `${flow.keyword}:${name}`))
+      // A picture marked to edit is no keyword, but any model reads it.
+      if (role.kind !== "edit" || fit.length) return fit
+    }
     if (role.kind === "slot" && !slotMode && !faceMode && !plainOrbit) return []
     const query = role.kind === "reference" || plainOrbit ? typed : rest
     const prefix = slotMode ? `${slotMentionPrefix(slotMode)}:` : editMode ? "Edit:" : ""
@@ -5943,7 +5960,13 @@ export class CanvasStore {
       if (slotPrefixMatch) prefixMatched.push(...matched, ...ownMatched)
       else secondary.push(...matched, ...ownMatched)
     }
-    return [...plain, ...prefixMatched, ...secondary]
+    for (const flow of keywords) {
+      const typed = Boolean(lowered && `${flow.keyword.toLowerCase()}:`.startsWith(lowered))
+      const fit = (typed ? allBoxes : boxes).filter((name) => takes(flow, name)).map((name) => `${flow.keyword}:${name}`)
+      if (typed) prefixMatched.unshift(...fit)
+      else secondary.unshift(...fit)
+    }
+    return [...new Set([...plain, ...prefixMatched, ...secondary])]
   }
 
   private boxesLike(key: string, besides: string): string[] {

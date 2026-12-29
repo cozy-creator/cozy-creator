@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{
     EntrypointSpec, ImageFormat, ModelChoice, ModelInputs, ModelSpec, OutputKind, PromptingSpec,
-    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WorkflowSpec, entrypoint_spec,
 };
 
 /// Output rendering mode for `_/birefnet/remove_background`.
@@ -74,6 +74,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("birefnet")
         .with_memoize(true, &[])
         .with_tool("Remove background", "image")
+        .with_workflows(&[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Cutout", "image", &["image"], "Takes the background away") }])
         .with_role(ToolRole::RemoveBackground)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}}]}"),
 ];

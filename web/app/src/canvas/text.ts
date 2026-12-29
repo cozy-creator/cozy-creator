@@ -137,6 +137,9 @@ export function mentionsSaid(value: unknown, to: (mention: string) => string | n
 /** Every text under `value`, where Calcifer finds mentions. */
 export const textsIn = (value: unknown): string[] => (typeof value === "string" ? [value] : typeof value === "object" && value !== null ? Object.values(value).flatMap(textsIn) : [])
 
+/** `a`, `a and b`, `a, b and c`. */
+export const listed = (all: string[]): string => (all.length > 1 ? `${all.slice(0, -1).join(", ")} and ${all.at(-1)}` : (all[0] ?? ""))
+
 /** `a` or `an` before a word or label (handles vowel-initial words and acronyms like `LLM`). */
 export function indefiniteArticle(label: string): "a" | "an" {
   const word = label.trim()

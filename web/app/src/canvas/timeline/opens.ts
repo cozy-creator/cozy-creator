@@ -7,7 +7,7 @@ import type { NodeRecord } from "../state"
 import { addShotAndClip, initialPlanV2, MAX_SHOT_FRAMES, maxKeyframeSeconds, rateOf, type ShotKeyframe, type VideoPlanV2 } from "./videoPlan"
 
 export const FIELD = "video_timeline"
-const TOOL = "minimax-h3/generate"
+const TOOL = "minimax-h3"
 
 /** Whether `tool` makes shots of a timeline out of words. */
 export const timelineTool = (tool: string | null | undefined): boolean => typeof tool === "string" && canonicalToolId(tool) === TOOL

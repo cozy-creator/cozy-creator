@@ -257,6 +257,10 @@ noun: string,
  */
 tool?: string | null,
 /**
+ * Which function of it a render runs, as its words are now.
+ */
+runs?: BoxRuns | null,
+/**
  * How many it has.
  */
 versions: number,
@@ -569,6 +573,27 @@ run_ms: number | null, basis: Basis,
  * here on a CPU.
  */
 faster?: Faster | null, };
+
+/**
+ * Which function a box's words ask its model for (`workflow::Runs`).
+ */
+export type BoxRuns = {
+/**
+ * `minimax-h3/edit`. Empty where its words can't be made.
+ */
+tool?: string,
+/**
+ * What decided.
+ */
+by?: DecidedBy | null, keyword?: string | null,
+/**
+ * The mention the keyword is for.
+ */
+on?: string | null,
+/**
+ * Why its words can't be made, and what to do.
+ */
+refused?: string | null, };
 
 /**
  * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
@@ -931,6 +956,11 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
+ * What decided.
+ */
+export type DecidedBy = "named" | "keyword" | "chosen" | "ordinary";
+
+/**
  * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
  */
 export type Deleted = { items: Array<DeletedItem>,
@@ -1205,6 +1235,47 @@ export type Fit = { tools: Array<ToolFit>,
 estimates?: Array<BoxEstimate>, };
 
 /**
+ * A workflow with the function that declares it.
+ */
+export type Flow = {
+/**
+ * Its own package's, or another's as `package/function`.
+ */
+function: string, makes: string, gets: Gets, keyword: string, does: string,
+/**
+ * The field that the mentioned file goes into.
+ */
+field: string,
+/**
+ * What may be mentioned with it: `video`, `image`, `character`.
+ */
+kinds: Array<string>,
+/**
+ * The words have to mention one of these beside it.
+ */
+beside?: Array<string>,
+/**
+ * The settings that come with it.
+ */
+sets?: Record<string, JsonValue>,
+/**
+ * What the function is told where no language model writes it (`WorkflowSpec::text`). Empty: the person's words as they are.
+ */
+text?: string,
+/**
+ * The mentioned file in the words, where the function has it in a field and not by name: `the guide video`.
+ */
+called?: string,
+/**
+ * The words of a file of `kinds` begin with it as this model is put on it.
+ */
+bare?: boolean,
+/**
+ * Works on something finished: a button there too, and a keyword in any model's box.
+ */
+on_take?: boolean, };
+
+/**
  * One model a search found, with its newest release, lanes, author and kind.
  */
 export type FoundModel = { model: string, role?: string | null,
@@ -1276,6 +1347,11 @@ asks: boolean, };
  * A GEMM kernel; one that served below its lane says what it served, what it wanted and why.
  */
 export type Gemm = { kernel: string, format: string, fallback?: Fallback | null, };
+
+/**
+ * How a function gets the file its keyword stands before.
+ */
+export type Gets = "marked" | "mentioned" | "field";
 
 /**
  * One of a machine's GPUs: its name, memory, driver and family.
@@ -4387,9 +4463,13 @@ refused?: string | null, };
  */
 export type Tool = {
 /**
- * What a box names as its `tool`: `qwen-image-2/image`, `acme/sketchlab/draw`.
+ * What a box names as its `tool`: a model, `minimax-h3`, or one function of it, `minimax-h3/edit`.
  */
-id: string, package: string, function: string,
+id: string, package: string,
+/**
+ * Empty: a model. Its boxes' words say which of its functions runs (`workflows`), and `fields` are what any of those takes.
+ */
+function: string,
 /**
  * The release this box was read from: the one its machine holds, else the Hub's newest.
  */
@@ -4482,7 +4562,11 @@ router_priority?: number,
  * Optional per-media-kind field lists for multi-kind tools (`cozy/auto`: `"image"`, `"video"`, `"audio"`),
  * allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
  */
-kind_fields?: { [key in string]: Array<ToolField> }, };
+kind_fields?: { [key in string]: Array<ToolField> },
+/**
+ * The words before a mention that ask for a function: a model's own, or this function's.
+ */
+workflows?: Array<Flow>, };
 
 /**
  * One thing a box asks for: a field of its tool's struct.

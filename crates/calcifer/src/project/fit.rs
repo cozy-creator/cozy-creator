@@ -799,22 +799,22 @@ async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String,
             slot.or_else(lora).map(|(lane, written, picked)| (lane, written, components, picked))
         })
         .collect();
-    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components, _)| async move {
-        match &lane.header {
-            Some(header) => crate::hub::headers::wanted(api, hub, header, components).await,
-            None => None,
-        }
+    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components, picked)| async move {
+        let Some(header) = &lane.header else { return (None, vec![]) };
+        let chunks = crate::hub::headers::wanted(api, hub, header, components).await;
+        let lacks = if chunks.is_none() && *picked { crate::hub::headers::lacks(api, hub, header, components).await } else { vec![] };
+        (chunks, lacks)
     })))
     .await;
     let mut counted: HashSet<String> = HashSet::new();
     let mut models = vec![];
-    for ((lane, written, components, picked), chunks) in lanes.into_iter().zip(headers) {
+    for ((lane, written, components, picked), (chunks, lacks)) in lanes.into_iter().zip(headers) {
         let checkpoint = lane.checkpoint.clone();
         let bytes = match chunks {
             Some(chunks) => chunks.iter().filter(|chunk| counted.insert(chunk.sha256.clone())).map(|chunk| chunk.length).sum(),
             None => lane.bytes,
         };
-        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked });
+        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked, lacks });
     }
     models
 }

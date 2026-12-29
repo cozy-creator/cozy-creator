@@ -6,7 +6,7 @@ use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, GoesOnSpec, InputFieldSchema, MediaKind, ModelChoice,
     ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
     RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec,
-    StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
+    StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, WorkflowSpec, entrypoint_spec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1019,6 +1019,40 @@ const H3_VIDEO_RESULT_JSON: &str = "{\"fields\":[{\"asset_bound\":{\"max_bytes\"
 
 const H3_SEGMENT_RESULT_JSON: &str = "{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":33554432,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"provenance\",\"type\":{\"fields\":[{\"name\":\"model_manifest\",\"type\":\"str\"},{\"name\":\"turbo_lora_manifest\",\"type\":\"str\",\"wire\":\"optional\"}]}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"context\",\"type\":{\"asset\":\"file\"}},{\"name\":\"last_frame\",\"type\":{\"asset\":\"image\"}},{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"application/octet-stream\"]},\"name\":\"latents\",\"type\":{\"asset\":\"file\"}}]}";
 
+/// The words before a clip that ask for an edit of it.
+const EDIT_WORKFLOWS: &[WorkflowSpec] = &[
+    WorkflowSpec {
+        bare: true,
+        ..WorkflowSpec::new("Edit", "plate", &["video"], "Changes this clip itself: its place, light, weather, things or people. What isn't named stays")
+    },
+    WorkflowSpec {
+        beside: &["image", "character"],
+        sets: &[("edit", "\"motion_transfer\"")],
+        called: "the guide video",
+        text: "{beside} makes the movements of the person in {on}.\n{words}",
+        ..WorkflowSpec::new("Motion", "plate", &["video"], "Somebody else, from a picture or a character, makes this clip's movements")
+    },
+    WorkflowSpec {
+        sets: &[("edit", "\"style_transfer\"")],
+        called: "the guide video",
+        text: "The whole of {on} in another style.\nThe style is that of {beside}.\n{words}",
+        ..WorkflowSpec::new("Style", "plate", &["video"], "The whole clip in another look, told in words or shown by a picture")
+    },
+    WorkflowSpec {
+        beside: &["image", "character"],
+        sets: &[("edit", "\"character_swap\"")],
+        called: "the guide video",
+        text: "{beside} replaces the person in {on} and does what that person does. Everything else stays.\n{words}",
+        ..WorkflowSpec::new("Swap", "plate", &["video"], "Puts another person, from a picture or a character, in the place of the one in this clip")
+    },
+];
+
+const RETAKE_WORKFLOWS: &[WorkflowSpec] =
+    &[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Retake", "video", &["video"], "Makes some seconds of this clip anew") }];
+
+const UPSCALE_WORKFLOWS: &[WorkflowSpec] =
+    &[WorkflowSpec { on_take: true, ..WorkflowSpec::new("Upscale", "video", &["video"], "Makes this clip larger and sharper") }];
+
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<EditInput>(OutputKind::Video)
         .with_slots(EDIT_SLOTS)
@@ -1029,6 +1063,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_tool_reserved("MiniMax H3 Edit", "edit", H3_RESERVED_TAGS)
         .with_role(ToolRole::Edit)
         .with_supports_edit(true)
+        .with_workflows(EDIT_WORKFLOWS)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(EDIT_CALLS),
     entrypoint_spec::<Fl2vaSegmentInput>(OutputKind::Video)
@@ -1045,6 +1080,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_accelerator(false)
         .with_step_yieldable(true)
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
+        .with_ordinary()
         .with_goes_on(GoesOnSpec {
             length: "duration_s", pickup: "pickup", alone: &["keyframes"], fps: 24, every: 17, offset: 5, least: 124, most: 362, carries: 22,
             words: "integrated_multimodal_description: [Shot 1] {on}{look}{camera}{people}{light}{place}{happens}{ends}\n\
@@ -1077,6 +1113,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_accelerator(false)
         .with_step_yieldable(true)
         .with_tool_reserved("Retake", "retake", H3_RESERVED_TAGS)
+        .with_workflows(RETAKE_WORKFLOWS)
         .with_role(ToolRole::PostProcess)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(RETAKE_CALLS),
@@ -1086,6 +1123,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(false, &[])
         .with_accelerator(false)
         .with_tool_reserved("Upscale", "upscale", H3_RESERVED_TAGS)
+        .with_workflows(UPSCALE_WORKFLOWS)
         .with_role(ToolRole::Upscale)
         .with_result_json(VIDEO_WARNINGS_OPT_RESULT_JSON)
         .with_calls(UPSCALE_CALLS),

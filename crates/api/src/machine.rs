@@ -1632,6 +1632,9 @@ pub struct ModelRef {
     /// It was chosen over its slot's default (a box's model, `--model`): rows naming no model, the default's, don't time it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub picked: bool,
+    /// Those of `components` that it doesn't have, as its header says: what's asked of it can't be made with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lacks: Vec<String>,
 }
 
 /// What a job makes, by the variables a function's time scales with: its function's own (`estimate.size`, cl-1286: `needs::Cost`),

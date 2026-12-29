@@ -122,8 +122,8 @@ pub(crate) struct Calcifer {
     /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
-    /// The searches whose pictures a plan's shot is about to take over (`Taking`).
-    taken: Mutex<HashSet<RunId>>,
+    /// Whose pictures a plan's shot is about to take over (`Taking`).
+    taken: Mutex<Taken>,
     /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) unnoted: Unnoted,
@@ -724,27 +724,44 @@ macro_rules! cancel_unanswered {
     }};
 }
 
-/// Pictures a plan's shot has looked for: they stay until it has them, and go then, whatever became of the search.
-pub(crate) struct Taking(Arc<Calcifer>, std::sync::OnceLock<RunId>);
+/// The searches under way for a plan's shot, and the films of those whose run it doesn't know yet: one may have found somebody by then.
+#[derive(Default)]
+struct Taken {
+    searches: HashSet<RunId>,
+    films: Vec<String>,
+}
+
+impl Taken {
+    fn known(&mut self, film: &str) {
+        if let Some(at) = self.films.iter().position(|one| one == film) { self.films.swap_remove(at); }
+    }
+}
+
+/// Pictures a plan's shot has looked for in `film`: they stay until it has them, and go then, whatever became of the search.
+pub(crate) struct Taking { calcifer: Arc<Calcifer>, film: String, search: std::sync::OnceLock<RunId> }
 
 impl Taking {
-    pub(crate) fn new(calcifer: &Arc<Calcifer>) -> Arc<Self> {
-        Arc::new(Self(calcifer.clone(), Default::default()))
+    /// Before the search is asked for.
+    pub(crate) fn new(calcifer: &Arc<Calcifer>, film: &str) -> Arc<Self> {
+        lock(&calcifer.taken).films.push(film.to_owned());
+        Arc::new(Self { calcifer: calcifer.clone(), film: film.to_owned(), search: Default::default() })
     }
 
     pub(crate) fn began(&self, search: &RunId) {
-        lock(&self.0.taken).insert(search.clone());
-        let _ = self.1.set(search.clone());
+        if self.search.set(search.clone()).is_err() { return }
+        let mut taken = lock(&self.calcifer.taken);
+        taken.searches.insert(search.clone());
+        taken.known(&self.film);
     }
 }
 
 impl Drop for Taking {
     fn drop(&mut self) {
-        let Some(search) = self.1.get() else { return };
-        lock(&self.0.taken).remove(search);
+        let Some(search) = self.search.get() else { return lock(&self.calcifer.taken).known(&self.film) };
+        lock(&self.calcifer.taken).searches.remove(search);
         // What lands later goes as it lands (`found_late`).
-        let found = self.0.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
-        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.0.forget_pictures(run));
+        let found = self.calcifer.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
+        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.calcifer.forget_pictures(run));
     }
 }
 
@@ -5378,7 +5395,10 @@ impl Calcifer {
 
     /// Something of `run` has landed. A picture that was found for a shot goes at once if the shot has ended meanwhile: nobody else lets it go.
     pub(crate) fn found_late(&self, run: &RunRow) {
-        let Some(film) = self.searched_film(run).filter(|_| !lock(&self.taken).contains(&run.id)) else { return };
+        let Some(film) = self.searched_film(run) else { return };
+        let taken = lock(&self.taken);
+        if taken.searches.contains(&run.id) || taken.films.contains(&film) { return }
+        drop(taken);
         let Ok(unsettled) = self.with_run_store(run.id.as_str(), |store| store.unsettled()) else { return };
         let its = |id: &RunId| {
             let shot = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok().flatten();

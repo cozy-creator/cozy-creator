@@ -112,8 +112,18 @@ fn sentence(refused: &str) -> &str {
     refused.trim_start_matches("media config error: ")
 }
 
-/// Everything a machine is asked when the box of `case` is rendered with `ask`: whole requests, Qwen4's first. `back`: its timeline is saved back first.
-async fn sent(case: String, mut ask: Value, back: bool) -> Value {
+/// What's done with a box before it's rendered.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    AsItWas,
+    /// Its timeline is read and saved back.
+    SavedBack,
+    /// It holds the model instead of one of its functions (cl-1912).
+    Model,
+}
+
+/// Everything a machine is asked when the box of `case` is rendered with `ask`: whole requests, Qwen4's first.
+async fn sent(case: String, mut ask: Value, how: How) -> Value {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("project");
     zip::ZipArchive::new(std::io::Cursor::new(SAVED)).unwrap().extract(&dir).unwrap();
@@ -129,7 +139,22 @@ async fn sent(case: String, mut ask: Value, back: bool) -> Value {
     let name = asked.remove("box").and_then(|name| name.as_str().map(str::to_owned)).unwrap_or(case);
     let read = nodes::read(State(api.clone()), Path(project.id.clone()), Query(serde_json::from_value(json!({"names": name})).unwrap())).await.unwrap().0;
     let node = serde_json::to_value(read).unwrap()["nodes"][&name].clone();
-    if back {
+    if how == How::Model
+        && let Some(tool) = node.as_object().into_iter().flat_map(Map::keys).find(|key| key.starts_with("minimax-h3/"))
+    {
+        let mut fields = node[tool].clone();
+        // A clip in its field is marked in the words instead, but for a timeline's box, whose shots have words of their own.
+        if node["video_timeline"].is_null()
+            && let Some(plate) = fields.as_object_mut().unwrap().remove("plate").and_then(|plate| plate.as_str().map(str::to_owned)) {
+            fields["prompt"] = json!(format!("{} {}", plate.replacen('<', "<Edit:", 1), fields["prompt"].as_str().unwrap_or_default()));
+        }
+        let body = Bytes::from(json!({"tool": "minimax-h3", "fields": fields}).to_string());
+        if let Err(refused) = assets::patch(State(api.clone()), Path((project.id.clone(), name.clone())), Ok(body)).await {
+            api.down().await.unwrap();
+            return json!([{"it isn't one of the model": sentence(&refused.0.message)}]);
+        }
+    }
+    if how == How::SavedBack {
         let body = Bytes::from(json!({"fields": {"video_timeline": node["video_timeline"]}}).to_string());
         if let Err(refused) = assets::patch(State(api.clone()), Path((project.id.clone(), name.clone())), Ok(body)).await {
             api.down().await.unwrap();
@@ -235,16 +260,17 @@ fn old_boxes_go_as_they_did() {
         let mut renders = vec![];
         for (case, ask) in boxes["asked"].as_object().unwrap() {
             let has_timeline = !boxes["nodes"][ask["box"].as_str().unwrap_or(case)]["video_timeline"].is_null();
-            renders.extend([false, true].into_iter().filter(|back| !back || has_timeline).map(|back| (case.clone(), ask.clone(), back)));
+            let hows = [How::AsItWas, How::SavedBack, How::Model].into_iter().filter(|how| *how != How::SavedBack || has_timeline);
+            renders.extend(hows.map(|how| (case.clone(), ask.clone(), how)));
         }
         for some in renders.chunks(AT_ONCE) {
-            let going: Vec<_> = some.iter().cloned().map(|(case, ask, back)| tokio::spawn(sent(case, ask, back))).collect();
-            for ((case, ask, back), going) in some.iter().zip(going) {
-                let (render, now) = (format!("{case}{}", if *back { ", saved back" } else { "" }), going.await.unwrap());
+            let going: Vec<_> = some.iter().cloned().map(|(case, ask, how)| tokio::spawn(sent(case, ask, how))).collect();
+            for ((case, ask, how), going) in some.iter().zip(going) {
+                let (render, now) = (format!("{case}{}", match how { How::AsItWas => "", How::SavedBack => ", saved back", How::Model => ", of the model" }), going.await.unwrap());
                 let mut fields = BTreeMap::new();
                 differs("", &by_function(&before[ask["as"].as_str().unwrap_or(case)]), &by_function(&now), &mut fields);
                 all.insert(render.clone(), now);
-                let meant = if *back { &on_purpose[&render]["fields"] } else { &Value::Null };
+                let meant = if *how == How::AsItWas { &Value::Null } else { &on_purpose[&render]["fields"] };
                 for at in meant.as_object().into_iter().flat_map(Map::keys).filter(|at| !fields.contains_key(*at)) {
                     said.push(format!("{render}{at}\n    goes as it did, though it's written down as another on purpose"));
                 }

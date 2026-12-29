@@ -888,6 +888,7 @@ fn read_qwen4_plan(
 
     Ok((
         InvocationPlan {
+            workflow: None,
             references: Some(final_refs.clone()),
             params,
             prompt: validated_body,

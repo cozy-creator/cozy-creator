@@ -198,6 +198,26 @@ pub enum Retried {
     Run(Box<crate::calcifer::Submitted>),
 }
 
+/// Which function a box's words ask its model for (`workflow::Runs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BoxRuns {
+    /// `minimax-h3/edit`. Empty where its words can't be made.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// What decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<crate::workflow::By>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<String>,
+    /// The mention the keyword is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Why its words can't be made, and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// One thing an ask queued, and the names ahead of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1278,6 +1298,9 @@ pub struct Asset {
     /// The tool that makes it. None for a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// Which function of it a render runs, as its words are now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<BoxRuns>,
     /// How many it has.
     pub versions: u32,
     /// The highest number a take of it was given, landed or not: the next one's is past it.
