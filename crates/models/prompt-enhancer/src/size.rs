@@ -89,14 +89,41 @@ fn shape_said(size: &Read) -> Option<Value> {
     Some(json!(format!("{width}:{height}")))
 }
 
-/// Whether `said` stands in `written`, whatever its case and spacing: whole words, where words have spaces.
+/// `text` in one case and spacing, with a mark in place of each name of a picture or a person, as in `<edit:Wide shot>`: that asks for nothing.
+fn unnamed(text: &str) -> String {
+    let mut parts = text.split('<');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        match part.split_once('>') {
+            Some((_, rest)) => out.extend(["\0", rest]),
+            None => out.extend(["<", part]),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether `said` stands in `written`: whole words, where words have spaces.
 fn stands_in(said: &str, written: &str) -> bool {
-    let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let (said, written) = (plain(said), plain(written));
+    let (said, written) = (unnamed(said), unnamed(written));
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
     let whole = |at: usize| {
         let (before, after) = (written[..at].chars().next_back(), written[at + said.len()..].chars().next());
         !(word(before) && word(said.chars().next())) && !(word(after) && word(said.chars().next_back()))
     };
-    !said.is_empty() && written.match_indices(&said).any(|(at, _)| whole(at))
+    said.contains(char::is_alphanumeric) && written.match_indices(&said).any(|(at, _)| whole(at))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stands_in;
+
+    #[test]
+    fn only_a_persons_own_words_ask_for_something() {
+        for (said, written) in [("in 4K", "Turn the lantern on in <edit:Pier>, In  4k."), ("same size as <edit:Pier>", "Fog, same size as <edit:Pier>"), ("4K分辨率", "海港的清晨，4K分辨率"), ("in 4K", "a gap < 3 mm, in 4K")] {
+            assert!(stands_in(said, written), "{said:?} in {written:?}");
+        }
+        for (said, written) in [("Wide shot", "Make it rain in <edit:Wide shot>"), ("square", "<Square> walks her dog"), ("<edit:Wide shot>", "Make it rain in <edit:Wide shot>"), ("rain in 4K", "rain <x> in 4K"), ("2 m", "12 megapixels"), ("", "anything")] {
+            assert!(!stands_in(said, written), "{said:?} in {written:?}");
+        }
+    }
 }
