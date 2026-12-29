@@ -78,11 +78,14 @@ const {
   removeEditSource,
   removeKeyframe,
   removeShot,
+  replaceShotRefWithPicture,
   shotDisplayLabel,
+  shotRefPictureVersion,
   shotsNeedingRender,
   sourceFrames,
   timelineExtentFrames,
   trimClip,
+  updateShotRefSelector,
   validPlanV2,
 } = await import("../src/canvas/timeline/videoPlan.ts")
 const {
@@ -1259,5 +1262,160 @@ describe("cl-1847: Razor linked slices, Make independent shot, cr-757 keyframes,
     assert.equal(reContinued.enabled, true)
     assert.equal(reContinued.droppedStartKeyframe, undefined)
     assert.equal(reContinued.message, undefined)
+  })
+})
+
+describe("cl-1848: Shot reference cutout thumbnail URL, timestamp swap & custom picture swap", () => {
+  it("updates a shot-frame reference selector (First / Middle / Last / clamped seconds) while preserving subject/label/place", () => {
+    const plan = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      shots: [
+        { id: "s1", frames: 120, prompt: "Mara on the quay." },
+        {
+          id: "s2",
+          frames: 120,
+          prompt: "<Mara> looks out over the harbor.",
+          refs: [
+            {
+              kind: "shot_frame",
+              shot_id: "s1",
+              selector: { by: "seconds", at_s: 1.0 },
+              label: "Mara",
+              subject: "woman in red wool coat",
+              place: false,
+            },
+            { kind: "mention", mention: "<s1:last>" },
+          ],
+        },
+      ],
+      clips: [
+        { id: "c1", shot_id: "s1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "s2", track: "V1", at: 120, in: 0, out: 120 },
+      ],
+    }
+
+    // Pick another second (2.5s) on the continuity cutout ref
+    const at25 = updateShotRefSelector(plan, "s2", 0, { by: "seconds", at_s: 2.5 })
+    assert.deepEqual(at25.shots[1].refs[0], {
+      kind: "shot_frame",
+      shot_id: "s1",
+      selector: { by: "seconds", at_s: 2.5 },
+      label: "Mara",
+      subject: "woman in red wool coat",
+      place: false,
+    })
+    assert.equal(at25.shots[1].prompt, "<Mara> looks out over the harbor.")
+    assert.equal(validPlanV2(at25), true)
+
+    // Pick First (0s) and Last, and verify out-of-range seconds clamp strictly below shot.frames / fps
+    const atFirst = updateShotRefSelector(at25, "s2", 0, { by: "seconds", at_s: -2 })
+    assert.deepEqual(atFirst.shots[1].refs[0].selector, { by: "seconds", at_s: 0 })
+
+    const atOverflow = updateShotRefSelector(at25, "s2", 0, { by: "seconds", at_s: 99 })
+    assert.equal(atOverflow.shots[1].refs[0].selector.by, "seconds")
+    assert.ok(Math.round(atOverflow.shots[1].refs[0].selector.at_s * 24) < 120)
+
+    const atLast = updateShotRefSelector(at25, "s2", 0, { by: "last" })
+    assert.deepEqual(atLast.shots[1].refs[0].selector, { by: "last" })
+
+    // Inline `<s1:last>` mention ref updates cleanly too
+    const inlineUpdated = updateShotRefSelector(plan, "s2", 1, { by: "seconds", at_s: 3.2 })
+    assert.deepEqual(inlineUpdated.shots[1].refs[1], { kind: "mention", mention: "<s1:3.2s>" })
+  })
+
+  it("replaces a continuity cutout or plain frame ref with a picture of the user's own in one undoable edit without leaving dangling mentions", () => {
+    const plan = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 240,
+      shots: [
+        { id: "s1", frames: 120, prompt: "Mara on the quay." },
+        {
+          id: "s2",
+          frames: 120,
+          prompt: "<Mara> walks past the lantern while <Mara> adjusts her collar.",
+          refs: [
+            {
+              kind: "shot_frame",
+              shot_id: "s1",
+              selector: { by: "seconds", at_s: 1.0 },
+              label: "Mara",
+              subject: "woman in red wool coat",
+            },
+            { kind: "shot_frame", shot_id: "s1", selector: { by: "last" } },
+          ],
+        },
+      ],
+      clips: [
+        { id: "c1", shot_id: "s1", track: "V1", at: 0, in: 0, out: 120 },
+        { id: "c2", shot_id: "s2", track: "V1", at: 120, in: 0, out: 120 },
+      ],
+    }
+
+    // Swapping the continuity cutout with user's own picture box rewrites `<Mara>` -> `<MaraPortrait>` and replaces refs[0]
+    const swappedCutout = replaceShotRefWithPicture(plan, "s2", 0, "MaraPortrait")
+    assert.deepEqual(swappedCutout.shots[1].refs[0], { kind: "mention", mention: "<MaraPortrait>" })
+    assert.deepEqual(swappedCutout.shots[1].refs[1], { kind: "shot_frame", shot_id: "s1", selector: { by: "last" } })
+    assert.equal(
+      swappedCutout.shots[1].prompt,
+      "<MaraPortrait> walks past the lantern while <MaraPortrait> adjusts her collar.",
+    )
+    assert.equal(validPlanV2(swappedCutout), true)
+
+    // Swapping a plain frame ref replaces only that ref without altering unrelated script text
+    const swappedPlain = replaceShotRefWithPicture(swappedCutout, "s2", 1, "<OwnFrame>")
+    assert.deepEqual(swappedPlain.shots[1].refs, [
+      { kind: "mention", mention: "<MaraPortrait>" },
+      { kind: "mention", mention: "<OwnFrame>" },
+    ])
+    assert.equal(swappedPlain.shots[1].prompt, swappedCutout.shots[1].prompt)
+
+    // Picking a picture already present in refs deduplicates cleanly
+    const deduped = replaceShotRefWithPicture(swappedPlain, "s2", 1, "<MaraPortrait>")
+    assert.deepEqual(deduped.shots[1].refs, [{ kind: "mention", mention: "<MaraPortrait>" }])
+  })
+
+  it("builds opaque versioned shotRefPicture URLs that bust cache on film/selector/cutout changes without leaking private text", () => {
+    const refA = {
+      kind: "shot_frame",
+      shot_id: "s1",
+      selector: { by: "seconds", at_s: 1.0 },
+      label: "Mara",
+      subject: "secret private red wool coat description",
+    }
+    const refB = { ...refA, selector: { by: "seconds", at_s: 3.0 } }
+    const film1 = {
+      id: "film-1",
+      shot: "s1",
+      number: 1,
+      plays: true,
+      suits: true,
+      offset: 0,
+      holds: 120,
+      frames: 120,
+      main: { output: "video", path: "/v1/files/f1.mp4", sha256: "1".repeat(64), field: "video", frames: 120, fps: 24 },
+    }
+    const film2 = { ...film1, id: "film-2", main: { ...film1.main, sha256: "2".repeat(64) } }
+    const s2Film = { ...film1, id: "film-s2", shot: "s2" }
+
+    // Unrendered source shot -> null (no HTTP request issued)
+    assert.equal(shotRefPictureVersion(refA, undefined, []), null)
+
+    const v1 = shotRefPictureVersion(refA, film1, [], "draft")
+    const v2 = shotRefPictureVersion(refB, film1, [], "draft")
+    const vFilm = shotRefPictureVersion(refA, film2, [], "draft")
+    const vCutoutLanded = shotRefPictureVersion(refA, film1, [s2Film], "ready")
+
+    assert.ok(v1 && /^[0-9a-f]{8}$/.test(v1))
+    assert.notEqual(v1, v2, "timestamp change must bust version key")
+    assert.notEqual(v1, vFilm, "source film change must bust version key")
+    assert.notEqual(v1, vCutoutLanded, "rendering the shot (landing cutout) must bust version key")
+
+    const client = new Client({}, { signedOut() {}, attempt() {} })
+    const url = client.shotRefPicture("proj-1", "Scene 1", "s2", 0, v1)
+    assert.equal(url, `/v1/projects/proj-1/assets/Scene%201/shots/s2/refs/0/picture?v=${v1}`)
+    assert.equal(url.includes("secret"), false, "private subject text must never leak into URL")
   })
 })
