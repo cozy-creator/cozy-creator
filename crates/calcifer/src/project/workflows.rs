@@ -123,6 +123,9 @@ impl Doc {
             told: None,
             runs,
         };
+        if let Some(models) = called.made.get_mut("models").and_then(Value::as_object_mut) {
+            models.retain(|slot, _| !flows.waits(&called.runs.function, slot));
+        }
         if let Some((flow, on)) = called.runs.flow.clone() {
             if let Some(text) = called.inputs.get(PROMPT).and_then(Value::as_str) {
                 let named: Vec<String> = graph::mentions(text).into_iter().map(str::to_owned).collect();

@@ -11,6 +11,7 @@ use crate::{
     calcifer::{goes::filled_lines, tool::makes},
     error::{Error, Kind},
     interface::{Callable, Interface, ToolRole, Type, Workflow},
+    model_ref::slot_leaf,
     target::display_package,
 };
 
@@ -92,6 +93,9 @@ pub struct Workflows {
     pub ordinary: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flows: Vec<Flow>,
+    /// The model slots of each function that a box's words can lead to.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<String, Vec<String>>,
 }
 
 /// The one prefix that every model reads (`<edit:…>`): where no workflow takes what it stands before, it's the model's own matter.
@@ -187,7 +191,19 @@ impl Workflows {
                 ordinary.entry(kind.to_owned()).or_insert_with(|| callable.name.clone());
             }
         }
-        Self { ordinary, flows: interface.callables.iter().flat_map(|callable| flows(callable, &callable.name)).collect() }
+        let flows = interface.callables.iter().flat_map(|callable| flows(callable, &callable.name)).collect();
+        let mut its = Self { ordinary, flows, slots: BTreeMap::new() };
+        for callable in interface.callables.iter().filter(|callable| its.leads(&callable.name)).collect::<Vec<_>>() {
+            let slots = callable.models.iter().map(|slot| slot.param.clone()).chain(interface.call_slots(callable).into_iter().map(|slot| slot.path.clone()));
+            its.slots.insert(callable.name.clone(), slots.collect());
+        }
+        its
+    }
+
+    /// Whether a model chosen for `slot` waits for another function of the model than `function`: a box keeps it, and this one isn't sent it.
+    pub fn waits(&self, function: &str, slot: &str) -> bool {
+        let has = |slots: &Vec<String>| slots.iter().any(|own| own == slot || slot_leaf(own) == slot_leaf(slot));
+        self.slots.get(function).is_some_and(|own| !has(own)) && self.slots.values().any(has)
     }
 
     /// The function that makes a box of `kind` whose words mention `words`: `named` by its caller, else a keyword's, else the one `chosen`
@@ -236,6 +252,11 @@ impl Workflows {
             Some(Runs { function: flow.function.clone(), by: By::Chosen, flow: Some((flow.clone(), on.to_owned())) })
         });
         Ok(kept.or_else(|| Some(Runs { function: self.ordinary.get(kind)?.clone(), by: By::Ordinary, flow: None })))
+    }
+
+    /// The function that a model is first of all: what its boxes run where nothing says more.
+    pub fn main(&self) -> Option<&str> {
+        self.ordinary.values().map(String::as_str).find(|function| self.leads(function))
     }
 
     /// Whether the words of a box of the model can lead to `function`: they ask for it, or for nothing else.
@@ -391,6 +412,14 @@ mod tests {
         assert!(say(&ltx, None, &[word("Upscale:Video1", "video")], None).ends_with("/upscale Keyword Video1 Field {}"));
         // Another model's own keyword is none of its.
         assert_eq!(say(&ltx, None, &[word("Motion:Video1", "video")], None), "generate Ordinary");
+    }
+
+    #[test]
+    fn a_model_chosen_for_an_edit_waits_for_one() {
+        let h3 = of("minimax-h3");
+        assert!(h3.waits("generate", "motion_transfer") && !h3.waits("edit", "motion_transfer"));
+        assert!(!h3.waits("generate", "base_model") && !h3.waits("edit", "base_model"));
+        assert!(!h3.waits("generate", "no_such_slot"), "it's refused, not kept back");
     }
 
     #[test]

@@ -30,15 +30,15 @@ A box is a name and its fields, as `POST /v1/projects/{id}/assets` writes them a
 |---|---|
 | `style`, a text asset: its words go wherever it's mentioned | `{"text": "High-quality Unreal Engine graphics, realistic and detailed."}` |
 | `kyogre_art`, a dropped file: a hidden hash, and words for what mentions it | `{"approved": "65b436d4f9a3", "description": "The original art of Kyogre."}` |
-| `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2/image", "prompt": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
-| `clash`, a shot | `{"tool": "minimax-h3/generate", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "prompt": "<style>\n[summary]\n<kyogre> and <groudon> fight on <coast>.\n\n[detailed_description]\n<groudon> slams the ground as in <stomp:48-120>.", "duration_s": 14, "first_frame": "<coast.2>"}` |
+| `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2", "prompt": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
+| `clash`, a shot | `{"tool": "minimax-h3", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "prompt": "<style>\n[summary]\n<kyogre> and <groudon> fight on <coast>.\n\n[detailed_description]\n<groudon> slams the ground as in <stomp:48-120>.", "duration_s": 14, "first_frame": "<coast.2>"}` |
 | `edit`, free, with no machine | `{"tool": "cozy/edit", "fps": 24, "timeline": {"tracks": [{"clips": [{"clip": "<awaken>"}, {"clip": "<erupt>", "in": 12, "out": 132}, {"clip": "<title_card>", "frames": 48}]}]}}` |
 
 ## What the platform reads
 
 | Key | Is |
 |---|---|
-| `tool` | A function, in full, in `cozy run`'s grammar: `org/package/function[@release]`, `package/function`, or local code by its path, `./dir/function`, keyed by its directory's name, so moving to the published package re-renders nothing. No `@release` uses what its machine has installed. With none, it's a dropped file, and what it is comes from the file |
+| `tool` | A model, `minimax-h3`, whose words say which function runs (see Keywords), or one function, in full, in `cozy run`'s grammar: `org/package/function[@release]`, `package/function`, or local code by its path, `./dir/function`, keyed by its directory's name, so moving to the published package re-renders nothing. No `@release` uses what its machine has installed. With none, it's a dropped file, and what it is comes from the file |
 | `approved` | The file it holds, by a prefix of its hash. A choice: an upstream change never edits the box. A number-shaped hash is its text |
 | `description` | What it is. It reaches whatever mentions it, and never its own tool. A `<name>` in it stays text, with a warning |
 | `starred` | `true`: a person starred it, and the page's Files lists it first. No input, and no approval |
@@ -65,6 +65,19 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 | An edit or a frame, `cozy/edit`, `cozy/frame` | See below |
 
 **A shot's `prompt`** accepts plain prose or MiniMax H3's official template sections (`[summary]`, `[detailed_description]`, `[overall_soundscape]`, `[non_diegetic_music]`). When `[non_diegetic_music]` is omitted, H3 emits `non_diegetic_music: N/A` so it never hallucinates unwanted music. A single shot is at most 15 s (`duration_s`). A package chooses its own internals, such as how many context frames H3 keeps.
+
+## Keywords
+
+A word before a mention asks a model for more than a new picture or video. A package declares its own; `GET /v1/tools` lists them (`workflows`), and the page offers them while `<` is typed.
+
+| In a box of `minimax-h3` | Is |
+|---|---|
+| `<Edit:Clip>` | The clip itself, changed as the words say |
+| `<Motion:Clip> <Mia>` | Mia makes the clip's movements |
+| `<Style:Clip>` | The whole clip in another look, told in words or shown by a picture |
+| `<Swap:Clip> <Mia>` | Mia in the place of the person in the clip |
+
+In any model's box: `<Upscale:Clip>`, `<Cutout:Photo>` (no background), `<Orbit:Mia>` (once round), `<Caption:Photo>`. The model's own function does it, else the first package that can. `<Clip>` alone is a reference for something new. The range and the version stay: `<Edit:Clip.3:0-240>`. Two different keywords in one prompt are refused, and so is one without what it needs beside it. A project's state says what each box runs (`runs`).
 
 ## Mentions
 
