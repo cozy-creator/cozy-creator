@@ -1915,6 +1915,8 @@ impl PluginHost {
             strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
             Arc::new(bind.invoke_unbound.clone()),
         );
+        load_weights.insert_resource(strassen_model::INVOKE_STRENGTHS_RESOURCE_KEY, Arc::new(bind.invoke_strengths.clone()));
+        let lora_activations = crate::lora_slots::at_strengths_asked(&call.hints.lora_activations, bind.invoke_strengths);
         if let Some(cap) = load_ctx.vram_cap_bytes {
             load_weights.insert_resource(
                 strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
@@ -1967,7 +1969,7 @@ impl PluginHost {
                 let primary_sha = spec_key
                     .primary_sha
                     .as_deref()
-                    .unwrap_or(&active_dit.id().sha256);
+                    .unwrap_or(active_dit.base_sha256());
                 let vae_tag = spec_key.vae_tag.as_deref().unwrap_or("");
                 let mut key = WarmRunnerKey::new(
                     bind.family,
@@ -1989,13 +1991,13 @@ impl PluginHost {
                         SharedComponentKey::from_checkpoint_component(load_ctx.device, src, "vae")
                             .warm_key_tag()
                     }
-                    Some(src) => src.id().sha256.clone(),
+                    Some(src) => src.base_sha256().to_owned(),
                     None => String::new(),
                 };
                 let mut key = WarmRunnerKey::new(
                     bind.family,
                     load_ctx.device,
-                    &active_dit.id().sha256,
+                    active_dit.base_sha256(),
                     &vae_warm_tag,
                     load_ctx.quant_policy.clone(),
                 )
@@ -2009,11 +2011,11 @@ impl PluginHost {
                     ) || ck.header().component("text_encoder").is_some()
                         || ck.header().component("text_encoder_2").is_some();
                     if Arc::ptr_eq(ck, &active_dit)
-                        || ck.id().sha256 == active_dit.id().sha256
+                        || ck.base_sha256() == active_dit.base_sha256()
                         || vae_source
                             .as_ref()
-                            .is_some_and(|v| ck.id().sha256 == v.id().sha256)
-                        || plugin_companions.iter().any(|(_, _, companion)| ck.id().sha256 == companion.id().sha256)
+                            .is_some_and(|v| ck.base_sha256() == v.base_sha256())
+                        || plugin_companions.iter().any(|(_, _, companion)| ck.base_sha256() == companion.base_sha256())
                         || matches!(leaf, "full" | "model")
                         || (!force_base_companion
                             && crate::server::is_optional_companion_slot(slot_name))
@@ -2021,7 +2023,7 @@ impl PluginHost {
                     {
                         continue;
                     }
-                    companion_keys.push((slot_name.to_owned(), ck.id().sha256.clone()));
+                    companion_keys.push((slot_name.to_owned(), ck.base_sha256().to_owned()));
                 }
                 companion_keys.sort();
                 companion_keys.dedup();
@@ -2036,7 +2038,7 @@ impl PluginHost {
             // One with a slot of its own is mounted onto the loaded model when a request brings it. Another needs a model of its own.
             for (slot_name, _, ck) in &plugin_companions {
                 if !mount_plan.slots.iter().any(|slot| slot.slot_name == *slot_name) {
-                    warm_key = warm_key.with_companion(*slot_name, &ck.id().sha256);
+                    warm_key = warm_key.with_companion(*slot_name, ck.base_sha256());
                 }
             }
 
@@ -2074,7 +2076,7 @@ impl PluginHost {
                     bind.active_slots()
                         .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                         .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                    &call.hints.lora_activations,
+                    &lora_activations,
                 );
                 let active_loras = if lora_slots.is_empty() {
                     LoraSet::empty_arc()
@@ -2261,7 +2263,7 @@ impl PluginHost {
                 bind.active_slots()
                     .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                     .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                &call.hints.lora_activations,
+                &lora_activations,
             );
             let active_lora_slot_names: Vec<String> =
                 lora_slots.iter().map(|(name, _, _)| name.clone()).collect();
@@ -3988,6 +3990,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };
@@ -4139,6 +4142,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };

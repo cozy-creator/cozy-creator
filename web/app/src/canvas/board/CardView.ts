@@ -362,7 +362,7 @@ export class CardView {
     const timeWidth = time ? width(time, SMALL) : 0
     label("machine", ellipsis(progress.machine, w - timeWidth - 8, SMALL), 0, y, w - timeWidth - 8, { size: SMALL, color: colors.mute })
     if (time) label("time", time, w - timeWidth, y, timeWidth, { size: SMALL, color: colors.mute })
-    y += UNDER.machine
+    if (progress.machine || time) y += UNDER.machine
     const count = progress.count && !above ? width(progress.count, BODY, false, true) : 0
     const words = ellipsis(above ? progress.state.replace(/,$/, "") : progress.state, Math.max(0, w - cancel - count - (count ? 6 : 0) - 8), BODY, false, true, true)
     // Waiting on a download or an install, its words lead to it on its machine (cl-1205, cl-1218).

@@ -1,9 +1,9 @@
 import { expect, test } from "@playwright/test"
 import { createScratchProject, filed, PageHealthGuard, runCozy, StepScreenshots } from "./harness"
 
-/** What Calcifer would list is played here, as a leftover needs a render: the project's own files stand in for it. Its list and what a
- *  deletion takes are Calcifer's own test, `leftover_files_are_named_and_go_when_asked`. */
-test("leftover files are looked at, all of them, and go only on a yes", async ({ page }, info) => {
+/** What Calcifer would list is played here, as a leftover needs a render: the project's own files stand in for it. Its list, and that it
+ *  deletes none, are Calcifer's own test, `leftover_files_are_named_and_none_goes`. */
+test("leftover files are looked at, all of them, and none can be deleted", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("leftovers", info)
   const scratch = createScratchProject("leftovers")
@@ -16,25 +16,17 @@ test("leftover files are looked at, all of them, and go only on a yes", async ({
     await page.goto(scratch.url)
     const read = await page.evaluate(async (code) => (await fetch(`/v1/projects/${code}`)).json(), scratch.code)
     type Asset = { name: string; path: string; sha256: string }
-    let files = ((read.project ?? read).assets as Asset[]).map((asset, n) => ({
+    const files = ((read.project ?? read).assets as Asset[]).map((asset, n) => ({
       path: asset.path, sha256: asset.sha256, media_type: asset.name === "clip" ? "video/mp4" : "image/png",
       bytes: 1_000_000, made_at_ms: Date.UTC(2026, 11, 25, 12, n), run: `X-${n}`,
     })).reverse()
     expect(files).toHaveLength(8)
-    let asked: string[] = []
-    const answer = (of: typeof files) => ({ files: of, bytes: of.length * 1_000_000 })
-    await page.route(/\/v1\/projects\/[^/]+\/leftovers$/, (route) => route.fulfill({ json: answer(files) }))
-    await page.route(/\/v1\/projects\/[^/]+\/leftovers\/delete$/, async (route) => {
-      asked = route.request().postDataJSON().files
-      const gone = files
-      files = []
-      await route.fulfill({ json: answer(gone) })
-    })
+    await page.route(/\/v1\/projects\/[^/]+\/leftovers$/, (route) => route.fulfill({ json: { files, bytes: files.length * 1_000_000 } }))
 
     await page.getByRole("button", { name: "Menu", exact: true }).click()
     await page.getByRole("menuitem", { name: "Project settings" }).click()
     const section = page.locator("section.sect").filter({ has: page.getByRole("heading", { name: "Leftover files" }) })
-    await expect(section).toContainText("8 files take up 8 MB. Cozy made them, and no box uses them any more.")
+    await expect(section).toContainText("8 files take up 8 MB. Cozy made them, and no box uses them any more. One may be a take that its box lost, so Cozy doesn’t delete them.")
     await shots.snap(page, "listed")
 
     await section.getByRole("button", { name: "Show files" }).click()
@@ -56,19 +48,7 @@ test("leftover files are looked at, all of them, and go only on a yes", async ({
     expect(video!.x + video!.width).toBeLessThanOrEqual(panel!.x + panel!.width + 1)
     await shots.snap(page, "large")
 
-    await section.getByRole("button", { name: "Delete files" }).click()
-    await expect(section).toContainText("Delete these 8 files (8 MB)? You can’t undo this.")
-    await shots.snap(page, "asked")
-    await section.getByRole("button", { name: "Not now" }).click()
-    await expect(section.locator(".confirm")).toHaveCount(0)
-    expect(asked).toEqual([])
-    await section.getByRole("button", { name: "Delete files" }).click()
-    await section.locator(".confirm").getByRole("button", { name: "Delete files" }).click()
-    await expect(page.getByText("Deleted 8 files (8 MB).")).toBeVisible()
-    expect(asked).toHaveLength(8)
-    // Nothing left over, nothing said of it.
-    await expect(section).toHaveCount(0)
-    await shots.snap(page, "gone")
+    await expect(section.getByRole("button", { name: /delete/i })).toHaveCount(0)
     health.assertClean("at the end")
   } finally {
     scratch.cleanup()

@@ -34,10 +34,23 @@ pub(crate) const WAL: &str = "project.db-wal";
 /// This schema's `user_version`. A database at any other version or missing required v1 tables
 /// is refused before any writable pragma.
 pub(super) const VERSION: i64 = 1;
+/// The highest number a Cozy before v0.1.0 gave its schema, before they began again at 1: the next one is 8.
+const OLD: i64 = 7;
 /// What the keys a project held wait for, once (cl-1075): the next open names it by a key no other folder's name proposes.
 pub(super) const KEY_REVIEW: &str = "key_review";
 /// The keys its runs were named by, `KEY-N` (cl-987), in the order it took them: the last is its key now. It travels with the folder.
 const KEYS: &str = "CREATE TABLE IF NOT EXISTS project_keys (key TEXT PRIMARY KEY, ord INTEGER NOT NULL) STRICT;";
+/// Node-scoped MiniMax-H3 Director Chat turns keyed by immutable `Boxed.id` (`cl-1846`).
+pub(super) const DIRECTOR_TURNS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS director_turns (
+        box_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        ord INTEGER NOT NULL,
+        after_id TEXT,
+        record TEXT NOT NULL,
+        PRIMARY KEY (box_id, turn_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS director_turns_box_ord ON director_turns(box_id, ord);";
 const SCHEMA: &str = "
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
     CREATE TABLE head (key TEXT PRIMARY KEY, ord INTEGER NOT NULL, value TEXT NOT NULL) STRICT;
@@ -117,6 +130,8 @@ pub(crate) struct Stored {
     /// Whether project.db's rows are what this holds, their digest checked as they were read or kept as they were written: a write then
     /// writes only what it changed of them.
     pub(super) rows_held: bool,
+    /// The ids of the rows that were told apart as they were read (`crdt::second_rows`): the document has them otherwise, until the next write.
+    pub(super) mended: Vec<String>,
     pub seq: u64,
     pub written: Arc<Written>,
     /// By name key.
@@ -145,6 +160,17 @@ pub(crate) struct OpRow {
     pub scope: String,
 }
 
+/// One node-scoped Director Chat turn stored in `director_turns` and mirrored in `ROOT["director_chat"]` (`cl-1846`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DirectorTurnRow {
+    pub box_id: String,
+    pub turn_id: String,
+    pub ord: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<String>,
+    pub record: String,
+}
+
 /// What a transaction writes beside the rows it changed.
 #[derive(Default)]
 pub(crate) struct Extra {
@@ -154,6 +180,10 @@ pub(crate) struct Extra {
     /// History rows written whole, or by id gone.
     pub ops: Vec<OpRow>,
     pub ops_gone: Vec<(String, u64)>,
+    /// Node-scoped director chat turn rows upserted, cleared per `box_id`, or deleted by `(box_id, turn_id)`.
+    pub director_turns: Vec<DirectorTurnRow>,
+    pub director_turns_gone: Vec<String>,
+    pub director_turn_ids_gone: Vec<(String, String)>,
     /// A request's key, with the digest of its ask: done, its answer kept after.
     pub key: Option<(String, String)>,
     /// A request's answer, said in its act, under its key (cl-885).
@@ -360,7 +390,11 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
             held.unread.push(Unread::of(id_of(&record), number, discarded, record));
             continue;
         };
-        if discarded { held.discarded.push(version) } else { held.versions.push(version) }
+        match discarded {
+            true => held.discarded.push(version),
+            false if version.of_shot.is_some() => held.films.push(version),
+            false => held.versions.push(version),
+        }
     }
     let mut rows = conn.prepare("SELECT sha256, record FROM lock_files").map_err(e)?;
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(e)? {
@@ -395,11 +429,29 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     Ok(lock)
 }
 
+/// A project that a newer Cozy wrote in a way this one can't read: it's left as it is, never opened in an older state.
+fn newer(path: &Path) -> Error {
+    Error::new(Kind::Validation, "project_db_version", format!("{} was last changed by a newer Cozy, which keeps projects in a way this one can't read. Nothing in it is changed.", path.display()))
+        .remedy("Update Cozy, then open the project again.")
+        .next("cozy update")
+}
+
 fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|error| sql(path, error))?;
+    if version > OLD {
+        return Err(newer(path));
+    }
     if version != VERSION {
         return Err(Error::new(Kind::Validation, "project_db_version", format!("{} uses schema {version}, and Cozy only opens schema {VERSION}.", path.display()))
             .remedy("Keep this database safe, and make a new project in a separate empty folder."));
+    }
+    // Its format first: a newer Cozy may have other tables.
+    let format: Option<i64> = match has_table(conn, "crdt_document").and_then(|has| Ok(has && has_column(conn, "crdt_document", "format")?)).map_err(|error| sql(path, error))? {
+        true => conn.query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0)).optional().map_err(|error| sql(path, error))?,
+        false => None,
+    };
+    if format.is_some_and(|format| format > crdt::FORMAT) {
+        return Err(newer(path));
     }
     let required_tables = ["meta", "boxes", "fields", "canvas", "lock_runs", "runs", "project_keys", "crdt_document", "crdt_changes"];
     let mut valid_schema = true;
@@ -419,10 +471,6 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
         return Err(Error::new(Kind::Validation, "project_db_version", format!("{} is missing required schema {VERSION} tables or columns.", path.display()))
             .remedy("Keep this database safe, and make a new project in a separate empty folder."));
     }
-    let format: Option<i64> = conn
-        .query_row("SELECT format FROM crdt_document WHERE id = 1", [], |row| row.get(0))
-        .optional()
-        .map_err(|error| sql(path, error))?;
     match format {
         Some(format) if format == crdt::FORMAT => Ok(()),
         Some(format) => Err(Error::new(
@@ -459,6 +507,7 @@ fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<()
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS ops_scope_id ON ops(scope, id);").map_err(e)?;
     }
+    conn.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(e)?;
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(e)?;
     crate::store::register_owner(conn, path.parent().map(Path::to_owned)).map_err(e)?;
@@ -573,6 +622,18 @@ pub(crate) fn data_version(conn: &Connection) -> i64 {
     conn.pragma_query_value(None, "data_version", |r| r.get(0)).unwrap_or(0)
 }
 
+/// `rows` of the project at `at`, each take with a time: a rendered one gets it as the document first has it, which these missed. Their files say when.
+fn made_at(at: &Path, mut rows: BTreeMap<String, Asset>) -> BTreeMap<String, Asset> {
+    let files: Vec<_> = at.with_file_name(super::folder::FILES).read_dir().into_iter().flatten().flatten().collect();
+    for take in rows.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films)).filter(|take| take.created_at_ms.is_none()) {
+        let Some(hex) = take.main().map(|sha256| super::folder::hex_of(sha256).to_owned()) else { continue };
+        let file = files.iter().find(|file| file.file_name().to_string_lossy().starts_with(&hex));
+        let landed = file.and_then(|file| file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+        take.created_at_ms = landed.map(|landed| landed.as_millis() as i64);
+    }
+    rows
+}
+
 /// `load` in one read transaction, and the `data_version` it's of.
 pub(crate) fn read(conn: &Connection, at: &Path) -> Result<(i64, Stored), Error> {
     let tx = conn.unchecked_transaction().map_err(|e| sql(at, e))?;
@@ -599,7 +660,20 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
         None => (from_document(read_document(conn, at)?)?, true),
     };
     let mut lock = read_lock(conn, at)?;
-    if from_doc
+    let others = crdt::second_rows(&lock.assets, &stored.written);
+    if !others.is_empty() {
+        // Rows of a Cozy before cl-1873: what the box made since it came back is in them, and not in the document.
+        let rows = made_at(at, crdt::part_rows(&mut lock.assets, others));
+        let mut doc = match &stored.crdt {
+            Some(doc) => (**doc).clone(),
+            None => read_document(conn, at)?,
+        };
+        if doc.has_assets_namespace() {
+            doc.mend_rows(&rows, &lock.files)?;
+            lock.assets = doc.project_assets(&lock.assets)?;
+        }
+        (stored.mended, stored.rows_held) = (rows.into_values().map(|held| held.id).collect(), false);
+    } else if from_doc
         && let Some(doc) = stored.crdt.as_deref()
         && doc.has_assets_namespace()
     {
@@ -1045,6 +1119,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
     tx.execute_batch(CRDT_SCHEMA).map_err(|error| sql(at, error))?;
     tx.execute_batch(super::journal::SCHEMA).map_err(|error| sql(at, error))?;
     tx.execute_batch(KEYS).map_err(|error| sql(at, error))?;
+    tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(|error| sql(at, error))?;
     if let Some((key,digest))=key { tx.execute("INSERT INTO request_keys(key,digest,at_ms) VALUES(?1,?2,?3)",params![key,digest,super::now_ms()]).map_err(|error|sql(at,error))?; }
     tx.execute("INSERT INTO meta VALUES ('seq', '0')", []).map_err(|error| sql(at, error))?;
     let mut doc = crdt::Document::new(at);
@@ -1060,7 +1135,7 @@ fn initialize_current(conn: &mut Connection, at: &Path, key:Option<&(String,Stri
 
 /// The asset row of the lock, without its versions, which have rows of their own.
 fn bare(held: &Asset) -> Asset {
-    Asset { versions: vec![], discarded: vec![], ..held.clone() }
+    Asset { versions: vec![], discarded: vec![], films: vec![], ..held.clone() }
 }
 
 fn asset_record(held: &Asset) -> String {
@@ -1090,10 +1165,14 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     let was = tx.total_changes();
     // Host-local state (files, runs, walk, measured, tried, failed, local Version.run) stays outside
     // Automerge: mutations to those alone leave the document untouched and undecoded.
-    let documented = !Arc::ptr_eq(&before.written, &after.written)
+    let documented = !before.mended.is_empty()
+        || !Arc::ptr_eq(&before.written, &after.written)
         || !Arc::ptr_eq(&before.canvas, &after.canvas)
         || !extra.ops.is_empty()
         || !extra.ops_gone.is_empty()
+        || !extra.director_turns.is_empty()
+        || !extra.director_turns_gone.is_empty()
+        || !extra.director_turn_ids_gone.is_empty()
         || (!Arc::ptr_eq(&before.lock, &after.lock) && crdt::canonical_assets_changed(&before.lock, &after.lock));
     // What the rows a read takes moved by.
     let mut moved = Digest::default();
@@ -1132,6 +1211,10 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         }
     };
     let old_heads = doc.doc.get_heads();
+    if !before.mended.is_empty() {
+        let rows = before.lock.assets.iter().filter(|(_, held)| before.mended.contains(&held.id)).map(|(key, held)| (key.clone(), held.clone())).collect();
+        doc.mend_rows(&rows, &before.lock.files)?;
+    }
     // Rows that weren't what `before` holds (its read decoded the document) are written whole with it, not by what changed.
     let kept = rows_kept(&tx, at)?.filter(|_| before.rows_held);
     let mut ops = doc.ops()?;
@@ -1140,6 +1223,16 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     ops.extend(written);
     doc.packages = extra.packages.clone();
     doc.update_stored(before, after, &ops)?;
+    if !extra.director_turns.is_empty()
+        || !extra.director_turns_gone.is_empty()
+        || !extra.director_turn_ids_gone.is_empty()
+    {
+        doc.update_director_turns(
+            &extra.director_turns,
+            &extra.director_turns_gone,
+            &extra.director_turn_ids_gone,
+        )?;
+    }
     if !extra.beside.is_empty() {
         doc.keep_beside(&extra.beside)?;
     }
@@ -1165,6 +1258,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     };
     after.rows_held = rows_written(&tx, at, &after.written, digest)?;
     after.crdt = Some(Arc::new(doc));
+    after.mended.clear();
     tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?1)", [seq.to_string()]).map_err(e)?;
     before_commit();
     tx.commit().map_err(e)?;
@@ -1218,6 +1312,18 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
         tx.execute(
             "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![op.id as i64, seq as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
+        )?;
+    }
+    for box_id in &extra.director_turns_gone {
+        tx.execute("DELETE FROM director_turns WHERE box_id = ?1", [box_id])?;
+    }
+    for (box_id, turn_id) in &extra.director_turn_ids_gone {
+        tx.execute("DELETE FROM director_turns WHERE box_id = ?1 AND turn_id = ?2", params![box_id, turn_id])?;
+    }
+    for turn in &extra.director_turns {
+        tx.execute(
+            "INSERT OR REPLACE INTO director_turns (box_id, turn_id, ord, after_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![turn.box_id, turn.turn_id, turn.ord, turn.after_id, turn.record],
         )?;
     }
     for (key, value) in &extra.meta {
@@ -1370,7 +1476,7 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         fn numbered(held: Option<&Asset>) -> BTreeMap<u32, (bool, Row<'_>)> {
             let mut rows = BTreeMap::new();
             let Some(held) = held else { return rows };
-            rows.extend(held.versions.iter().map(|v| (v.number, (false, Row::Read(v)))));
+            rows.extend(held.versions.iter().chain(&held.films).map(|v| (v.number, (false, Row::Read(v)))));
             rows.extend(held.discarded.iter().map(|v| (v.number, (true, Row::Read(v)))));
             // One without a row counts as gone, so no other ever takes its place.
             for v in &held.unread {
@@ -1434,6 +1540,28 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         }
     }
     Ok(())
+}
+
+/// Read all persisted Director Chat turns for `box_id`, ordered oldest-first by `ord`.
+pub(super) fn read_director_turns(conn: &Connection, at: &Path, box_id: &str) -> Result<Vec<DirectorTurnRow>, Error> {
+    if !has_table(conn, "director_turns").map_err(|e| sql(at, e))? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT box_id, turn_id, ord, after_id, record FROM director_turns WHERE box_id = ?1 ORDER BY ord ASC, turn_id ASC")
+        .map_err(|e| sql(at, e))?;
+    let rows = stmt
+        .query_map([box_id], |row| {
+            Ok(DirectorTurnRow {
+                box_id: row.get(0)?,
+                turn_id: row.get(1)?,
+                ord: row.get(2)?,
+                after_id: row.get(3)?,
+                record: row.get(4)?,
+            })
+        })
+        .map_err(|e| sql(at, e))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| sql(at, e))
 }
 
 /// The text a render was asked with, by its digest.
@@ -1697,7 +1825,7 @@ fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTree
     let asks = lock.walk.asks.clone();
     (walk.pending, walk.walk) = (lock.pending, lock.walk);
     save_walk(tx, &walk)?;
-    Ok(Some(Moved { names, asks, read }))
+    Ok(Some(Moved { names, asks: asks.into_iter().collect(), read }))
 }
 
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,
@@ -1723,10 +1851,17 @@ pub(super) fn apply_synced_merge(
     if !doc.has(began) {
         return Err(Error::conflict("vault_project_replaced", "An earlier version of this project was put back while it was being synced. Nothing was merged into it.").remedy("Sync again."));
     }
-    let before_lock = read_lock(&tx, path)?;
+    let kept_lock = read_lock(&tx, path)?;
     let seq = meta(&tx, "seq")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
+    let mut before_lock = kept_lock.clone();
+    let others = crdt::second_rows(&before_lock.assets, &doc.written());
+    let mended = !others.is_empty();
+    if mended {
+        let rows = made_at(path, crdt::part_rows(&mut before_lock.assets, others));
+        doc.mend_rows(&rows, &before_lock.files)?;
+    }
 
     // Read these under the same write lock as the merge. Any edit committed while
     // the peer log or media was in flight must still be sent, even on a pull-only sync.
@@ -1753,7 +1888,7 @@ pub(super) fn apply_synced_merge(
     // import local + v1 envelope `lock_assets` into Automerge once. If the CRDT already
     // gained `ROOT["assets"]` from the remote while this local DB was pre-migration, fold
     // any un-migrated local takes without overwriting CRDT state.
-    let mut assets_migrated = false;
+    let mut assets_migrated = mended;
     if !doc.has_assets_namespace() {
         let mut sources: Vec<&BTreeMap<String, Asset>> = Vec::new();
         if before_lock.assets.values().any(crdt::has_canonical_content) {
@@ -1792,7 +1927,7 @@ pub(super) fn apply_synced_merge(
         after_lock.assets = doc.project_assets(&before_lock.assets)?;
     }
     let moved_pin = doc.reconcile_take_pins(&mut after_lock)?;
-    lock_changed |= before_lock.assets != after_lock.assets;
+    lock_changed |= kept_lock.assets != after_lock.assets;
 
     if crdt_changed || settled || assets_migrated || coalesced || moved_pin {
         let next_seq = seq + 1;
@@ -1811,6 +1946,14 @@ pub(super) fn apply_synced_merge(
             )
             .map_err(e)?;
         }
+        tx.execute("DELETE FROM director_turns", []).map_err(e)?;
+        for turn in doc.director_turns()? {
+            tx.execute(
+                "INSERT OR REPLACE INTO director_turns (box_id, turn_id, ord, after_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![turn.box_id, turn.turn_id, turn.ord, turn.after_id, turn.record],
+            )
+            .map_err(e)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('seq', ?1)",
             [next_seq.to_string()],
@@ -1818,7 +1961,7 @@ pub(super) fn apply_synced_merge(
         .map_err(e)?;
     }
     if lock_changed {
-        lock_written(&tx, &before_lock, &after_lock).map_err(e)?;
+        lock_written(&tx, &kept_lock, &after_lock).map_err(e)?;
     }
     if let Some(code) = project_code
         && !code.is_empty()
@@ -1946,6 +2089,7 @@ pub(super) fn create_from_synced(
     tx.execute_batch(CRDT_SCHEMA).map_err(e)?;
     tx.execute_batch(super::journal::SCHEMA).map_err(e)?;
     tx.execute_batch(KEYS).map_err(e)?;
+    tx.execute_batch(DIRECTOR_TURNS_SCHEMA).map_err(e)?;
     tx.execute("INSERT INTO meta VALUES ('seq', '1')", [])
         .map_err(e)?;
     save_document(&tx, path, &mut doc, 1, None)?;
@@ -1963,6 +2107,13 @@ pub(super) fn create_from_synced(
         tx.execute(
             "INSERT OR REPLACE INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![op.id as i64, op.at_ms, op.by, op.words, op.edits, op.changes, op.undone, op.scope],
+        )
+        .map_err(e)?;
+    }
+    for turn in doc.director_turns()? {
+        tx.execute(
+            "INSERT OR REPLACE INTO director_turns (box_id, turn_id, ord, after_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![turn.box_id, turn.turn_id, turn.ord, turn.after_id, turn.record],
         )
         .map_err(e)?;
     }

@@ -72,6 +72,7 @@ pub struct Client {
     /// Signed seconds to add to local Unix time when signing `Credential::Worker` requests
     /// (`worker.clock_skew` resync, th-439). Shared across clones and clients for the same Hub.
     worker_clock_offset_s: Arc<AtomicI64>,
+    at_once: bool,
 }
 
 /// Explicit model/checkpoint JSON representation; legacy Hubs may ignore this on reads.
@@ -101,7 +102,15 @@ impl Client {
             bulk_http: None,
             credential,
             worker_clock_offset_s: Arc::new(AtomicI64::new(0)),
+            at_once: false,
         }
+    }
+
+    /// Whether a person waits for its calls, at a computer that may have no network: while no connection came about a moment ago, none
+    /// is tried then.
+    pub fn at_once(mut self, at_once: bool) -> Self {
+        self.at_once = at_once;
+        self
     }
 
     /// Shares a worker clock offset (signed seconds added to local Unix time when signing
@@ -152,6 +161,7 @@ impl Client {
             bulk_http: self.bulk_http.clone(),
             credential,
             worker_clock_offset_s: self.worker_clock_offset_s.clone(),
+            at_once: self.at_once,
         }
     }
 
@@ -935,11 +945,6 @@ impl Client {
             .await
     }
 
-    /// Reports runs to the Hub anonymously (cl-1006); answers how many it kept.
-    pub async fn report_runs(&self, reports: &RunReports) -> Result<RunReportsKept, Error> {
-        self.json(self.at(Method::POST, "/v1/run-reports", &[]).json(reports)).await
-    }
-
     /// Tells the rental's Hub that this client's runs are live on its machine, on `boot_id`, now: a sign of the machine's life when
     /// the Hub neither hears it check in nor reaches it (cl-977).
     pub async fn vouch_rental(&self, id: &str, boot_id: &str) -> Result<(), Error> {
@@ -1057,6 +1062,12 @@ impl Client {
     }
 
     async fn send_built(&self, request: Request) -> Result<Response, Error> {
+        if !names_the_hubs(request.url().path()) {
+            return Err(Error::Hub {
+                status: 404, code: "not_found".into(), message: "The Hub has nothing by that name.".into(), remedy: String::new(),
+                retry_after_s: None, metadata: None,
+            });
+        }
         let again = matches!(self.credential, Credential::User(_))
             .then(|| request.try_clone())
             .flatten();
@@ -1136,11 +1147,22 @@ impl Client {
 
     async fn execute(&self, request: Request) -> Result<Response, Error> {
         let (method, path) = (request.method().clone(), request.url().path().to_owned());
-        let response = self.http.execute(request).await.map_err(|e| {
-            let error = Error::unanswered(&e);
-            tracing::warn!(%method, path = asks(&path), "the Hub did not answer: {error}");
-            error
-        })?;
+        if self.at_once && tensorfs::fetch::just_unreached(&self.origin) {
+            return Err(Error::Unreached(format!("Couldn't reach {} a moment ago", self.origin)));
+        }
+        let again = (method == Method::GET).then(|| request.try_clone()).flatten();
+        let mut answered = self.http.execute(request).await;
+        let hung_up = answered.as_ref().is_err_and(hung_up);
+        if let (true, Some(again)) = (hung_up, again) {
+            answered = self.http.execute(again).await;
+        }
+        let answered = answered.map_err(|e| Error::unanswered(&e));
+        match answered {
+            Err(Error::Unreached(_)) if self.at_once => tensorfs::fetch::unreached(&self.origin, true),
+            Err(Error::Unreached(_)) => {}
+            _ => tensorfs::fetch::unreached(&self.origin, false),
+        }
+        let response = answered.inspect_err(|error| tracing::warn!(%method, path = asks(&path), "the Hub did not answer: {error}"))?;
         crate::hub::workload::observe(response.url(), response.headers());
         Ok(response)
     }
@@ -1188,6 +1210,15 @@ impl Client {
     }
 }
 
+/// Whether each model, package or dataset that `path` names can be the Hub's (`model_ref::hubs`). One that can't isn't asked for.
+fn names_the_hubs(path: &str) -> bool {
+    let mut parts = path.trim_start_matches('/').split('/').skip(1);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("models" | "packages" | "datasets"), Some(org), Some(name)) => crate::model_ref::hubs(org, name),
+        _ => true,
+    }
+}
+
 /// What a log line says of a call to `path`: `/v1/packages`, without the package.
 fn asks(path: &str) -> &str {
     path.match_indices('/').nth(2).map_or(path, |(at, _)| &path[..at])
@@ -1229,6 +1260,17 @@ async fn read<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
         .map_err(Error::Answer)
 }
 
+/// Whether the Hub closed the connection before it said anything, as it does to one that was kept open too long: a question that changes nothing
+/// can be asked once more. One that couldn't be opened, or on which the Hub is silent, isn't that.
+fn hung_up(why: &reqwest::Error) -> bool {
+    let mut causes = std::iter::successors(Some(why as &(dyn std::error::Error + 'static)), |cause| cause.source());
+    why.is_request() && !why.is_connect() && !why.is_timeout()
+        && causes.any(|cause| {
+            let closed = |io: &std::io::Error| matches!(io.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe);
+            cause.downcast_ref::<std::io::Error>().is_some_and(closed) || cause.to_string().contains("connection closed before message completed")
+        })
+}
+
 #[cfg(test)]
 mod catalog_tests {
     #[tokio::test]
@@ -1264,6 +1306,34 @@ mod catalog_tests {
 
     use super::*;
     use std::io::{BufRead as _, Write as _};
+
+    /// A Hub that closes a connection as it's asked on it is asked once more, if that changes nothing.
+    #[tokio::test]
+    async fn a_question_the_hub_hung_up_on_is_asked_once_more() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // It hangs up on the first of two GETs, on the POST, and on both tries of the last GET.
+        let asked = std::thread::spawn(move || {
+            let mut asked = vec![];
+            for answers in [false, true, false, false, false] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = std::io::BufReader::new(socket.try_clone().unwrap()).lines().map(Result::unwrap);
+                asked.push(lines.next().unwrap());
+                lines.find(String::is_empty);
+                if answers {
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                }
+            }
+            asked
+        });
+        let client = Client::connect(&format!("http://{address}"), reqwest::Client::new(), Credential::Anonymous);
+        let ask = |method: Method| client.execute(reqwest::Client::new().request(method, format!("http://{address}/v1/software")).build().unwrap());
+        assert_eq!(ask(Method::GET).await.unwrap().status(), StatusCode::OK);
+        assert!(ask(Method::POST).await.is_err());
+        assert!(ask(Method::GET).await.is_err());
+        let asked = asked.join().unwrap();
+        assert_eq!(asked.iter().map(|line| line.split(' ').next().unwrap()).collect::<Vec<_>>(), ["GET", "GET", "POST", "GET", "GET"]);
+    }
 
     #[tokio::test]
     async fn package_catalog_preserves_offset_and_authoritative_updated_at() {
@@ -1439,5 +1509,28 @@ mod catalog_tests {
         assert!(!from_hub, "404 must degrade to offline embedded registry");
         assert_eq!(fallback.guides.len(), 1);
         assert_eq!(fallback.guides[0].lineage, "qwen-image-2");
+    }
+
+    /// Without a network a person waits for one connection, not for one at every question, and is asked for again soon after.
+    #[tokio::test]
+    async fn a_connection_that_did_not_come_about_is_known_for_as_long_as_one_is_given() {
+        use std::io::{Read as _, Write as _};
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let client = Client::connect(&format!("http://{address}"), reqwest::Client::new(), Credential::Anonymous);
+        let waited_for = client.clone().at_once(true);
+        assert!(matches!(waited_for.get_software().await, Err(Error::Unreached(_))));
+
+        let listen = std::net::TcpListener::bind(address).unwrap();
+        std::thread::spawn(move || for socket in listen.incoming() {
+            let mut socket = socket.unwrap();
+            let _ = socket.read(&mut [0; 4096]);
+            let _ = write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy");
+        });
+        assert!(matches!(waited_for.get_software().await, Err(Error::Unreached(why)) if why.contains("a moment ago")));
+        assert!(matches!(client.get_software().await, Err(Error::Hub { status: 503, .. })), "others try each time");
+        tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+        for _ in 0..2 {
+            assert!(matches!(waited_for.get_software().await, Err(Error::Hub { status: 503, .. })), "a busy Hub is reached");
+        }
     }
 }

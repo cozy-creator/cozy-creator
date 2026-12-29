@@ -115,7 +115,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return { etag: etags.get(name) ?? "none", was, fields: said, heads: [`h${made}`] }
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
-      render: async (_, names, __, ___, { question, pickup }) => (gone(), sent.push(`render ${names}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
+      render: async (_, names, __, ___, { question, pickup, video_makes }) => (gone(), sent.push(`render ${names}${video_makes ? ` making ${video_makes.join()}` : ""}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
       chatWork: async (_, name, { say, answer }) => (gone(), await worked?.promise, sent.push(`${name}: ${say} ${answer}`), asked),
       refuseWork: async (_, name, { answer }) => (sent.push(`${name}: refuse ${answer}`), []),
       cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
@@ -321,6 +321,25 @@ describe("While a dropped file is on its way to Calcifer", () => {
     store.remove(["shot"])
     await landed()
     assert.deepEqual(sent, ["import ref", "import ref_2"], "nor one whose card is gone")
+  })
+
+  it("Retry on a timeline makes the shots its button names, and nothing on its own", async () => {
+    const opened = []
+    open({ ...card("film", "a mill"), kind: "video", will_make: { video: { shots: ["s1", "s2"] }, shots: {} } }, card("shot", "a cat"))
+    store.ports.openHere = (name) => opened.push(name)
+    store.retry("film")
+    await settled()
+    assert.deepEqual([sent, opened], [[], ["film"]], "nothing says what failed: the timeline, a shot or the box's own render")
+    machines = []
+    store.retry("film", { videoMakes: ["s1", "s2"] })
+    await settled()
+    assert.deepEqual(sent, [])
+    machines = ["m"]
+    store.machineUp()
+    await settled()
+    store.retry("shot")
+    await settled()
+    assert.deepEqual(sent, ["render film making s1,s2", "render shot"])
   })
 
   describe("whatever is pressed to start a run", () => {

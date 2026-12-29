@@ -5,6 +5,7 @@ import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
 import type { Box } from "./graph"
 import {
   draftsOf,
+  isRenderAsked,
   optimisticTakesOf,
   sentFieldsOf,
   suppressedTakesOf,
@@ -61,6 +62,12 @@ export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failur
   if (node.ui.viewed === undefined) return null
   const found = takeScope(node).versions.find((held) => held.number === node.ui.viewed)
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
+}
+
+/** Why `node`'s last render failed, as long as that's so: not once it's asked again, whoever asked. Other words alone change nothing about it. */
+export function whyFailed(node: NodeRecord): ErrorBody | null {
+  const { asset } = node
+  return !asset?.failure || asset.standing === "making" || node.ui.queued || isRenderAsked(node) ? null : asset.failure
 }
 
 /** What a Character's view opens on: the failure somebody chose, or with no sheets to show the last one, which says why there are none. */

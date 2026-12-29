@@ -793,15 +793,15 @@ fn h3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
         ) {
             Ok(ResolvedH3ImageVae { encoder, decoder_checkpoint, decoder_component }) => {
                 WarmSessionKeySpec::new()
-                    .with_primary_sha(primary_ck.id().sha256.clone())
-                    .with_vae_tag(decoder_checkpoint.id().sha256.clone())
-                    .with_flag("vae_encoder", encoder.as_ref().map_or("none", |(ck, _)| ck.id().sha256.as_str()))
+                    .with_primary_sha(primary_ck.base_sha256())
+                    .with_vae_tag(decoder_checkpoint.base_sha256())
+                    .with_flag("vae_encoder", encoder.as_ref().map_or("none", |(ck, _)| ck.base_sha256()))
                     .with_flag("vae_encoder_comp", encoder.as_ref().map_or("none", |(_, n)| n.as_str()))
                     .with_flag("vae_decoder_comp", decoder_component)
             }
             Err(_) => WarmSessionKeySpec::new()
-                .with_primary_sha(primary_ck.id().sha256.clone())
-                .with_vae_tag(primary_ck.id().sha256.clone())
+                .with_primary_sha(primary_ck.base_sha256())
+                .with_vae_tag(primary_ck.base_sha256())
                 .with_flag("vae_decoder_comp", "missing"),
         }
     })

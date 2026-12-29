@@ -161,7 +161,7 @@ pub enum MemoryPhase {
 /// Host memory snapshot returned by [`Request::memory_phase`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemorySnapshot {
-    /// Configured effective VRAM budget in bytes (`0` when unbounded/CPU).
+    /// What Cozy may have of the card just now: its budget, or less while other programs hold more than that leaves (`0` when unbounded/CPU).
     pub vram_budget_bytes: u64,
     /// Live free GPU VRAM bytes bounded by active cap after applying the requested phase (`0` on CPU).
     pub free_vram_bytes: u64,

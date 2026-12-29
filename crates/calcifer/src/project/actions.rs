@@ -111,7 +111,7 @@ pub(super) fn bind(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &
         .next("cozy run ls"));
     };
     lines.extend(group.iter().map(|take| joined(take)));
-    ask.takes.clear();
+    ask.planned_without(|_| true);
     Ok(group.iter().map(|take| take.key.clone()).collect())
 }
 
@@ -150,7 +150,7 @@ fn same(a: &Take, b: &Take, own: Option<u64>) -> bool {
         && (a.seed == b.seed || b.seed.is_none() && a.seed == own)
         && rewriter(a) == rewriter(b)
         && a.no_enhance == b.no_enhance
-        && a.video_span == b.video_span
+        && a.target_video_shot() == b.target_video_shot()
         && a.character_look == b.character_look
 }
 
@@ -192,11 +192,11 @@ pub(super) fn join(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &
     let free = |held: &Take, job| goes(job, &held.target, &ask.target) || takes_over(held, &ask.target, stuck);
     let going: Vec<&Take> = going(board, walk).filter(|(held, job)| free(held, *job)).map(|(held, _)| held).collect();
     let (found, mut ids) = (answers(ask, doc, lock, going), vec![]);
-    ask.takes.retain(|take| {
-        let Some(held) = found.get(&take.key) else { return true };
+    ask.planned_without(|take| {
+        let Some(held) = found.get(&take.key) else { return false };
         lines.push(joined(held));
         ids.push(held.key.clone());
-        false
+        true
     });
     ids
 }

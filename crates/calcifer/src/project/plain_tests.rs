@@ -334,3 +334,27 @@ fn no_client_can_send_what_calcifer_says_of_a_run() {
     let said = RunRequest { plain: true, ahead: true, priority: Priority::Interactive, ..asked };
     assert_eq!(serde_json::to_value(said).unwrap(), json!({"target": "qwen4/ask"}));
 }
+
+/// Cozy stops while a step of one project hangs: the others still have time to close, their databases written whole.
+#[test]
+fn a_step_that_hangs_leaves_the_other_projects_time_to_close() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let opened = ["hangs", "other"].map(|name| {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            made_new(&api, &dir, name, false).unwrap();
+            api.projects.open(&api, &dir).unwrap()
+        });
+        let _hangs = opened[0].step().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        tokio::task::block_in_place(|| api.projects.close_all_open(until));
+        assert!(std::time::Instant::now() + std::time::Duration::from_secs(1) < until, "the hanging step took it all");
+        for project in &opened {
+            let log = project.folder.dir.join(format!("{}-wal", super::db::DB));
+            assert_eq!(std::fs::metadata(&log).map_or(0, |log| log.len()), 0, "{}", log.display());
+        }
+        api.down().await.unwrap();
+    });
+}

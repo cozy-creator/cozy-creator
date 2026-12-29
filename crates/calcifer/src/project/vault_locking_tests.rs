@@ -405,6 +405,51 @@ async fn unlock_preempts_lock_lapsed_without_waiting_for_lock_force() {
     assert!(!LOCK_NEXT.lock().unwrap().contains_key(&vault.root));
 }
 
+/// What Cozy itself has open for a moment as the view is to be unmounted, its database read by a page, say, is never taken for another program's:
+/// neither while it's open nor as it closes. The lock goes on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_goes_on_past_what_cozy_reads_for_a_moment() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    for n in 0..10u64 {
+        let vault = open_test_vault(&api, temp.path(), &format!("read-{n}"), "secret-passphrase-read");
+        let (database, busy) = (vault.mount.view.join(db::DB), vault.mount.busy_unmount.clone());
+        busy.store(true, Ordering::Release);
+        let reads = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(1_200);
+            while Instant::now() < until {
+                let open = fs::File::open(&database).unwrap();
+                std::thread::sleep(Duration::from_millis(7 + 3 * n));
+                drop(open);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            busy.store(false, Ordering::Release);
+        });
+        let changed = operated(&api, &vault, "lock", None).and_then(|changed| tokio::task::block_in_place(|| once_locked(&vault.root, changed)));
+        reads.join().unwrap();
+        assert_eq!(changed.unwrap_or_else(|refused| panic!("try {n}: {}", refused.message)).vault.state, "locked");
+    }
+}
+
+/// Whatever had the view in use as it was to be unmounted has let go by the time Cozy looks who it is. The lock goes on.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_goes_on_once_nobody_has_a_file_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "let-go", "secret-passphrase-let-go");
+    clocks_off(&vault.root);
+    vault.mount.busy_unmount.store(true, Ordering::Release);
+    let busy = vault.mount.busy_unmount.clone();
+    let letting_go = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); busy.store(false, Ordering::Release); });
+    let locked = operated(&api, &vault, "lock", None);
+    letting_go.join().unwrap();
+    assert_eq!(locked.unwrap().vault.state, "locked");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     let _serial = VAULT_TEST_SERIAL.lock().await;
@@ -457,7 +502,7 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
 /// A machine called `name`, which takes a run and says nothing more of it; and what it's told.
 pub(in crate::project) async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
     use api::calcifer::{MachineKind, MachineState};
-    if name == "local" { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
+    if name == "local" && !api.machines.local_runs() { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
     let address = format!("in-process://{name}");
     let machine = crate::compute_machine::tests::FakeMachine::serving(&address);
     let told = machine.told.clone();
@@ -533,7 +578,7 @@ async fn a_lock_forgets_how_the_projects_prompts_were_rewritten() {
     let vault = open_test_vault(&api, temp.path(), "film", "one");
     let reused = async |project: &str| {
         let rewrites = || async { Ok(EnhancerPackageReply { prompt: "a boat at sea".into(), ..Default::default() }) };
-        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_| rewrites()).await.unwrap() {
+        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_, _| rewrites()).await.unwrap() {
             EnhanceOutcome::Enhanced(done) => done.reused,
             _ => panic!("not rewritten"),
         }
@@ -582,7 +627,7 @@ async fn a_render_being_sent_as_its_project_locks_says_so() {
     super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
     mark_closing(&mut entered(&held(&vault.root).unwrap()));
     let mut first = None;
-    super::super::Walk::new(&api, &project).failed_of("shot", "image", None, None, locked(&vault.root), &mut first);
+    super::super::Walk::new(&api, &project).failed_of(None, "shot", "image", None, None, locked(&vault.root), &mut first);
     let ended: Vec<_> = project.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state, job.why)).collect();
     assert_eq!(ended, [("shot".into(), ::api::calcifer::project::JobState::Canceled, Some("shot: the project was locked".into()))]);
     assert!(first.is_none() && project.folder.lock().unwrap().asset("shot").is_none_or(|held| held.failed.is_none()));
@@ -668,7 +713,7 @@ async fn a_lock_waits_for_no_disk() {
         let state_db = |sql: &str| rusqlite::Connection::open(temp.path().join("cozy-home/.cozy/calcifer/state.db")).unwrap().execute_batch(sql).unwrap();
         rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute("INSERT INTO asked (digest, text) VALUES (?1, ?2)", (&digest, asked)).unwrap();
         let take = super::super::folder::Take { key: "waits".into(), asset: "Shot".into(), number: 1, ..Default::default() };
-        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take], ..Default::default() };
+        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take].into(), ..Default::default() };
         project.folder.act(|| project.folder.update_walk(|walk| walk.walk.asks.push(waits))).unwrap();
         let rents = super::super::copied_tests::asked_of(&api, &vault.root, None);
         project_db(&format!("UPDATE runs SET wants = 'new:rtx-5090' WHERE id = '{rents}'"));
@@ -2482,6 +2527,29 @@ impl Desk {
     }
 }
 
+/// Before an ordinary project is deleted, its settings can name the joined computers that have runs of it, left ones too: those stay there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_names_the_joined_computers_with_its_runs() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let named = async || {
+        let answer = super::read(axum::extract::State(api.clone()), axum::extract::Path(project.id.clone())).await.unwrap();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<VaultStatus>(&body).unwrap().joined
+    };
+    let (desk, other) = (Desk::start("desk").await, Desk::start("other").await);
+    for one in [&desk, &other] { one.join(&api, one.server.address(), temp.path()).await; }
+    assert_eq!(named().await, Vec::<String>::new());
+    desk.made(&api, &project.root, None, "");
+    assert_eq!(named().await, ["desk"]);
+    let ended = crate::store::MachineRow { state: api::calcifer::MachineState::Ended, ..api.calcifer.store().machine("desk").unwrap().unwrap() };
+    api.calcifer.store().put_machine(&ended).unwrap();
+    assert_eq!(named().await, ["desk"], "left since");
+    api.machines.close();
+}
+
 /// The way to `machine`, silent for good once `most` bytes came from there: every connection stays open.
 async fn silent_after(machine: &str, most: i64) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2864,7 +2932,7 @@ async fn the_first_warm_run_adds_to_the_machines_warm_set() {
     // One this computer sent before, and the first since Calcifer's start.
     let (_, run) = (warm(1, "draw"), warm(2, "paint"));
     api.calcifer.known_warm(&run, "rental-warm", &link).await.unwrap();
-    let sent = api.calcifer.sent_spec(&run, "rental-warm").await.unwrap();
+    let sent = api.calcifer.sent_spec(&run, "rental-warm", None).await.unwrap();
     assert_eq!(sent.set.unwrap().items, [item("draw"), item("paint")]);
     api.machines.close();
 }

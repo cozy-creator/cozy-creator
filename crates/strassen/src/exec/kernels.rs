@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
     Accumulation, DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
-    PrecisionEffects, PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    PrecisionEffects, PrecisionMismatch, PrecisionReq, QUANT_PART_ALIGN, Sparsity, TensorDesc, WeightEncoding,
     WeightFidelity,
 };
 use crate::kernels::SmArch;
@@ -525,6 +525,7 @@ const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
 const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
 const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
 const W_INT8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Int8);
+const W_W4A8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::W4a8);
 const NO_W: EncodingMatch = EncodingMatch::None;
 const ZERO: WorkspaceRule = WorkspaceRule::Zero;
 const INT8_MOD_LINEAR_EFFECTS: PrecisionEffects = PrecisionEffects {
@@ -593,6 +594,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),
     // Quantized lanes, W8A8 and W4A4.
     quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::Int8, quant_linear(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
+    // Unpacked first, then the same product.
+    quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::W4a8, quant_linear(OperandQuant::Int8, WeightFidelity::W4a8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
     quant_gemm("gemm_fp8_tma", SmMask::FP8_TMA, WeightEncoding::Fp8, quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_fp8_rowwise" }),
     KernelRow { kernel_id: "cublaslt_matmul_fp8", source: KernelSource::CublasLt, op_tag: OpTag::Linear, sm_mask: SmMask::SM89, activation: BF16, encoding: EncodingMatch::Exact(WeightEncoding::Fp8), effects: quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), workspace: CUBLASLT_WORKSPACE, priority: 20, ..BASE },
     KernelRow { source: KernelSource::CublasLt, ..quant_gemm("cublaslt_matmul_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_nvfp4" }) },
@@ -669,6 +672,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_slice", OpTag::Slice, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_slice_at", OpTag::SliceAt, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_write_slice", OpTag::WriteSlice, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_to_ram", OpTag::ToRam, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_from_ram", OpTag::FromRam, EXACT) },
     cpu("cpu_ref_concat", OpTag::Concat, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_pad", OpTag::Pad, EXACT) },
     KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..cpu("cpu_ref_upsample_nearest_2x", OpTag::UpsampleNearest2x, EXACT) },
@@ -697,10 +702,13 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { workspace: WorkspaceRule::Prepared { query: "modulate_workspace_bytes" }, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
     KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
     KernelRow { sm_mask: SmMask::INT8_MMA, activation: BF16, effects: INT8_MOD_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "modulate_linear_int8_workspace_bytes" }, ..backend("cuda_backend::modulate_linear_int8", OpTag::ModulateLinear, W_INT8) },
+    KernelRow { sm_mask: SmMask::INT8_MMA, activation: BF16, effects: PrecisionEffects { weight_fidelity: WeightFidelity::W4a8, ..INT8_MOD_LINEAR_EFFECTS }, workspace: WorkspaceRule::Prepared { query: "modulate_linear_int8_workspace_bytes" }, ..backend("cuda_backend::modulate_linear_int8", OpTag::ModulateLinear, W_W4A8) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "gate_residual_workspace_bytes" }, ..backend("cuda_backend::gate_residual", OpTag::GateResidual, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::concat", OpTag::Concat, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::slice_at", OpTag::SliceAt, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::write_slice", OpTag::WriteSlice, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::to_ram", OpTag::ToRam, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::from_ram", OpTag::FromRam, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::pad", OpTag::Pad, NO_W) },
     KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..backend("cuda_backend::upsample_nearest_2x", OpTag::UpsampleNearest2x, NO_W) },
     backend("cuda_backend::silu_mul", OpTag::SiluMul, NO_W),
@@ -1083,7 +1091,11 @@ pub fn resolve_workspaces(
         let node = graph.node(choice.node_id).ok_or_else(|| {
             PlanError::InvalidGraph(format!("kernel choice for unknown node {}", choice.node_id))
         })?;
-        choice.workspace_bytes = Some(query(node, choice)?);
+        let own = query(node, choice)?;
+        choice.workspace_bytes = Some(match node.op.unpacks() {
+            Some((_, _, unpacked)) => own.next_multiple_of(QUANT_PART_ALIGN) + unpacked,
+            None => own,
+        });
     }
     Ok(())
 }
@@ -1302,7 +1314,7 @@ mod tests {
         let mut seen = BTreeSet::new();
         for row in KERNEL_TABLE {
             let id = row.kernel_id;
-            assert!(seen.insert((id, row.op_tag)), "duplicate row {id}");
+            assert!(seen.insert((id, row.op_tag, format!("{:?}", row.encoding))), "duplicate row {id}");
             match row.source {
                 KernelSource::Sidecar => {
                     let e = reg
@@ -1427,7 +1439,7 @@ mod tests {
                         id.starts_with("cuda_backend::"),
                         "'{id}' must not look like a kernel"
                     );
-                    let expected_sm = if row.encoding == W_INT8 {
+                    let expected_sm = if matches!(row.encoding, W_INT8 | W_W4A8) {
                         SmMask::INT8_MMA
                     } else {
                         SmMask::ALL_CUDA

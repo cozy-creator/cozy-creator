@@ -577,7 +577,7 @@ mod tests {
     };
 
     #[test]
-    fn flux3_klein_forward_binds_cleanly_on_sm120_bf16_and_int8() {
+    fn flux3_klein_forward_binds_cleanly_on_sm120_bf16_int8_and_w4a8() {
         let cfg = Flux3KleinConfig {
             dim: 256, num_heads: 2, head_dim: 128, mlp_ratio: 1.0,
             in_channels: 128, cond_in_channels: 128, out_channels: 128,
@@ -590,11 +590,11 @@ mod tests {
             usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
             pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
         };
-        for use_int8 in [false, true] {
+        for encoding in [WeightEncoding::Bf16, WeightEncoding::Int8, WeightEncoding::W4a8] {
             let mut r = MemoryWeightResolver::new();
             for t in &manifest.weights {
                 let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
-                let enc = if use_int8 && t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+                let enc = if t.quantizable { encoding } else { WeightEncoding::Bf16 };
                 r.insert_shaped("model", &t.key, shape, enc).unwrap();
             }
             let g = record_manifest_graph(&cfg, &r).unwrap();

@@ -2364,6 +2364,27 @@ unsafe impl Send for PinnedHostBuf {}
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
+    /// Copies `len` bytes at `from` on the card to `at` in here, on `stream`, which isn't waited for. Until it's done with them the
+    /// buffer has to stay, and nobody else may touch these bytes: a step's plan proves the order of all copies on its stream
+    /// (`exec::check`), and whoever drops the buffer waits for the stream first.
+    pub(crate) fn copy_from_device(&self, at: usize, from: CuDevicePtr, len: usize, stream: StreamHandle) -> Result<()> {
+        self.holds(at, len, from, stream)?;
+        // SAFETY: the bytes lie in this buffer, by the check above, and stay there as said above.
+        unsafe { self.driver.memcpy_dtoh_async(self.ptr.add(at).cast(), from, len, stream.raw()) }
+    }
+
+    /// Copies `len` bytes at `at` in here to `to` on the card, as [`Self::copy_from_device`] does the other way.
+    pub(crate) fn copy_to_device(&self, at: usize, to: CuDevicePtr, len: usize, stream: StreamHandle) -> Result<()> {
+        self.holds(at, len, to, stream)?;
+        // SAFETY: as above.
+        unsafe { self.driver.memcpy_htod_async(to, self.ptr.add(at).cast(), len, stream.raw()) }
+    }
+
+    fn holds(&self, at: usize, len: usize, on_card: CuDevicePtr, stream: StreamHandle) -> Result<()> {
+        let fits = at.checked_add(len).is_some_and(|end| end <= self.bytes) && on_card != 0 && !stream.raw().is_null();
+        if fits { Ok(()) } else { Err(Error::Kernel(format!("a page-locked buffer of {} bytes has no {len} at {at}, or there's no stream", self.bytes))) }
+    }
+
     /// Copies into rows of `pitch` bytes from the card: row `i` begins with row `i` of each of `parts`, an address and a
     /// row's bytes, side by side; what follows stays. Returns when the copies are done.
     pub(crate) fn copy_rows_from_device(
@@ -5919,6 +5940,32 @@ impl StrassenKernelOps {
         self.sidecar.has_svdq()
     }
 
+    /// Whether the loaded sidecar unpacks W4A8 weights for INT8's product.
+    #[inline]
+    pub fn has_w4a8_unpack(&self) -> bool {
+        self.sidecar.has_w4a8_unpack() && self.has_int8_convrot()
+    }
+
+    /// Unpacks the 4-bit codes of a `w4a8.convrot` weight `[n, k]` into the INT8 values its product reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a8_unpack(
+        &self,
+        codes: CuDevicePtr,
+        group_scales: CuDevicePtr,
+        codebook: CuDevicePtr,
+        out: CuDevicePtr,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().w4a8_unpack.ok_or_else(|| Error::Kernel("loaded sidecar does not export w4a8_unpack".into()))?;
+        // SAFETY: Caller supplies device pointers matching `(n, k)` on `stream`.
+        check_cu("w4a8_unpack", unsafe {
+            func(codes as *const u8, group_scales as *const u8, codebook as *const f32, out as *mut i8, n, k, sms, stream.raw())
+        })
+    }
+
     /// Whether the kernel library has what an NVFP4 linear needs besides cuBLASLt.
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
@@ -7959,6 +8006,39 @@ impl StrassenKernelOps {
                 src_scale as *const f32,
                 dst_weight as *mut i8,
                 dst_scale as *mut f32,
+                rows,
+                cols,
+                &c_delta,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Bake a change into some rows of a `w4a8.convrot` weight, in place (`cols % 256 == 0`). `codebook` stays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_bake_w4a8(
+        &self,
+        weight: CuDevicePtr,
+        group_scale: CuDevicePtr,
+        scale: CuDevicePtr,
+        codebook: CuDevicePtr,
+        rows: i32,
+        cols: i32,
+        delta: &LoraBakeDeltaArgs,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().lora_bake_w4a8.ok_or_else(|| Error::Unsupported("loaded sidecar does not export lora_bake_w4a8".into()))?;
+        let c_delta = delta.to_abi();
+        // SAFETY: Caller supplies the parts of `WeightEncoding::W4a8`'s layout from one row on, `rows` of them.
+        check_cu("lora_bake_w4a8", unsafe {
+            func(
+                weight as *const u8,
+                group_scale as *const u8,
+                scale as *const f32,
+                codebook as *const f32,
+                weight as *mut u8,
+                group_scale as *mut u8,
+                scale as *mut f32,
                 rows,
                 cols,
                 &c_delta,

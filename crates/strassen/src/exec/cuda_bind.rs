@@ -100,6 +100,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
         "cuda_backend::slice_at" => (OpTag::SliceAt, ANY),
         "cuda_backend::write_slice" => (OpTag::WriteSlice, ANY),
+        "cuda_backend::to_ram" => (OpTag::ToRam, ANY),
+        "cuda_backend::from_ram" => (OpTag::FromRam, ANY),
         "cuda_backend::concat" => (OpTag::Concat, ANY),
         "cuda_backend::pad" => (OpTag::Pad, ANY),
         "cuda_backend::upsample_nearest_2x" => (OpTag::UpsampleNearest2x, ANY),
@@ -445,7 +447,7 @@ fn check_quant_weight(
     k: usize,
     has_workspace: bool,
 ) -> Result<(), String> {
-    ensure(w.encoding == enc, || {
+    ensure(w.encoding.computed() == enc, || {
         format!(
             "weight '{}' is {}; {kernel_id} reads {enc}",
             w.key, w.encoding
@@ -458,11 +460,11 @@ fn check_quant_weight(
         format!("{kernel_id} requires n a multiple of 8, got {n}")
     })?;
     let in_all = w.rows_in_all(n);
-    let expected = enc.device_bytes(&[in_all, k]);
+    let expected = w.encoding.device_bytes(&[in_all, k]);
     ensure(expected == Some(w.bytes), || {
         format!(
-            "weight '{}' declares {} B; {enc} [{in_all}, {k}] with its scales needs {expected:?} B",
-            w.key, w.bytes
+            "weight '{}' declares {} B; {} [{in_all}, {k}] with its scales needs {expected:?} B",
+            w.key, w.bytes, w.encoding
         )
     })?;
     // int8 rotates the activation in 256-wide Hadamard blocks, fp8 reads 16-wide ones, and cuBLASLt takes NVFP4 by 16 bytes.
@@ -2154,6 +2156,8 @@ fn check_operands(
                 || format!("kaiser_sinc_resample1d filter must be F32, got {} ({} B)", filter.encoding, filter.bytes),
             )
         }
+        // `verify_schedule` has compared the shapes.
+        OpKind::ToRam | OpKind::FromRam { .. } => arity(ins, outs, 1, 1),
         OpKind::SliceAt { axis, len } => {
             arity(ins, outs, 2, 1)?;
             ensure(
@@ -3310,6 +3314,7 @@ mod tests {
         let (n, k) = (64, 256);
         for (enc, kernel) in [
             (WeightEncoding::Int8, "gemm_int8_mma"),
+            (WeightEncoding::W4a8, "gemm_int8_mma"),
             (WeightEncoding::Fp8, "gemm_fp8_tma"),
             (WeightEncoding::NvFp4, "cublaslt_matmul_nvfp4"),
         ] {

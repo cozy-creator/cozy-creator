@@ -188,3 +188,31 @@ describe("PageHistory scoped undo/redo (cl-1842)", () => {
     assert.deepEqual(history.entries.get(), [])
   })
 })
+
+describe("What was deleted for good (cl-1860)", () => {
+  const added = entry("e2", "Added lamp", SCOPE_CANVAS, { edits: ["back"], undone: { at_ms: 3000, by: { via: "page" } }, at_ms: 2000 })
+  const removed = entry("e1", "Deleted lamp", SCOPE_CANVAS, { edits: ["gone"], at_ms: 1500 })
+  /** A page that deleted the lamp, brought it back and undid that, and reads `now` after. */
+  const after = async (now) => {
+    const served = [{ entries: [added, removed], undo: "e1", redo: "e2" }, { entries: now }]
+    const history = new PageHistory({ history: async () => served.shift() }, () => "proj-1", () => new Set())
+    history.did({ edit: "gone", scope: SCOPE_CANVAS, words: "Deleted lamp", before: [] })
+    history.did({ edit: "back", scope: SCOPE_CANVAS, words: "Added lamp", before: [] })
+    history.mark({ edit: "back", scope: SCOPE_CANVAS }, true)
+    history.read()
+    await settle()
+    assert.deepEqual([history.nextUndo()?.words, history.nextRedo()?.words], ["Deleted lamp", "Added lamp"])
+    history.read()
+    await settle()
+    return [history.nextUndo()?.words, history.nextRedo()?.words]
+  }
+
+  it("is offered by neither Undo nor Redo, though this page did it", async () => {
+    assert.deepEqual(await after([]), [undefined, undefined])
+  })
+
+  it("isn't taken for gone where the list only ends before it", async () => {
+    const newer = Array.from({ length: 50 }, (_, i) => entry(`n${i}`, "Moved note", SCOPE_CANVAS, { at_ms: 9000 - i }))
+    assert.deepEqual((await after(newer))[1], "Added lamp")
+  })
+})

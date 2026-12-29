@@ -620,15 +620,16 @@ pub enum VideoCompositeMode {
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    #[cozy(choice, default, extra_json = "{\"label\":\"Edit\"}")]
+    #[cozy(choice, default, hidden, inferable, extra_json = "{\"label\":\"Edit\"}")]
     pub edit: H3EditMode,
-    #[cozy(default = true, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
+    #[cozy(default = true, hidden, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,
-    #[cozy(default = false, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize new synchronized audio through MiniMax-H3 instead of keeping the original track or rendering silent\"}")]
+    #[cozy(default = false, hidden, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize new synchronized audio through MiniMax-H3 instead of keeping the original track or rendering silent\"}")]
     pub generate_audio: bool,
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(range(5.0..=15.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
+    // Unset, it's as long as its clip. Not `inferable`: nobody tells the rewriter how long that is, and a shorter guess loses the rest (cl-1844).
+    #[cozy(range(5.0..=15.0), alias = "duration", hidden, extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub duration_s: Option<f64>,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -685,30 +686,31 @@ pub struct Fl2vaSegmentInput {
 pub struct GenerateInput {
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(default = 5.0, range(5.0..=15.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}")]
+    #[cozy(default = 5.0, range(5.0..=15.0), alias = "duration", hidden, inferable, extra_json = "{\"step\":1,\"unit\":\"s\"}")]
     pub duration_s: f64,
     #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), hidden)]
     pub first_frame: Option<StagedMedia>,
-    #[cozy(staged_media(image))]
+    #[cozy(staged_media(image), hidden)]
     pub last_frame: Option<StagedMedia>,
     #[cozy(default, hidden, max_length = 16, type_json = "{\"list\":{\"fields\":[{\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"constraints\":{\"ge\":0},\"name\":\"at_s\",\"type\":\"float\"}]}}", extra_json = "{\"label\":\"Keyframes\",\"description\":\"Pictures the video shows at moments of their own, each with its seconds from the start, in a pickup from the start of the new part: it moves towards each one and on from it. The first and last frame are such pictures too, with a field each. For one shot of up to 15 seconds.\"}")]
     pub keyframes: Vec<H3KeyframeInput>,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(default = false, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
+    #[cozy(default = false, hidden, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,
-    #[cozy(default = true, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
+    #[cozy(default = true, hidden, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
     pub generate_audio: bool,
     #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,
-    #[cozy(range(1..=100), advanced, extra_json = "{\"visible_when\":\"!turbo\"}", type_json = OPT_INT_TYPE_JSON)]
+    #[cozy(range(1..=100), hidden, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(choices(22, 39, 56), default = 22)]
+    // Without a pickup too it says how many frames its latents keep for what goes on from it (`successor_carry_frames`).
+    #[cozy(choices(22, 39, 56), default = 22, hidden, inferable, extra_json = "{\"when\":{\"field\":\"pickup\",\"for_rewriter\":true}}")]
     pub carried_frames: i64,
     pub seed: Option<u64>,
-    #[cozy(type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":1,\"first\":22,\"offset\":0}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
+    #[cozy(hidden, type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":1,\"first\":22,\"offset\":0}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
     pub pickup: Option<H3PickupInput>,
 }
 
@@ -814,7 +816,7 @@ pub struct UpscaleInput {
     pub prompt: PromptInput,
     #[cozy(choices("1080p", "1440p", "2160p"), default = "1440p")]
     pub to: String,
-    #[cozy(default = 0.7, range(0.7..=0.909), advanced)]
+    #[cozy(default = 0.7, range(0.7..=0.909), hidden)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }
@@ -1159,6 +1161,10 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
         reason: "The `music` field is retired; describe music in `prompt` instead.",
     },
 ];
+
+/// Canonical Qwen-4 MiniMax-H3 Director & Timeline Guide (`cl-1846`), embedded once here and
+/// re-exported to Calcifer and prompt-enhancer consumers.
+pub const DIRECTOR_GUIDE: &str = include_str!("../../../models/minimax-h3/DIRECTOR_GUIDE.md");
 
 /// Canonical specification for `_/minimax-h3`.
 pub const SPEC: ModelSpec = ModelSpec {

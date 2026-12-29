@@ -436,7 +436,7 @@ fn experts_that_ram_has_no_room_for_are_not_taken_off_the_card() {
 fn a_refusal_names_what_had_no_room() {
     let budget = varena::PinnedHostBudget::with_limit(40);
     let _held = budget.try_reserve(4).unwrap();
-    let said = |bytes, left| refused_by(bytes, left, &budget);
+    let said = |bytes, left| refused_by(ShortAt::Experts, bytes, left, &budget);
     let of = |asked, free, limit| Shortage { asked: Some(asked), free: Some(free), reserved: Some(4), limit, ..Shortage::of(Memory::Ram, ShortAt::Experts) };
     assert_eq!(said(20, 18), of(20, 18, None), "other programs hold the machine's RAM");
     assert_eq!(said(20, -3), of(20, 0, None));

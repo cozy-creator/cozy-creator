@@ -27,6 +27,10 @@ pub const VARIANT_NAME_RESOURCE_KEY: &str = "variant_name";
 /// (`BTreeMap<String, (String, String)>`: `slot_name -> (code, reason)`).
 pub const INVOKE_UNBOUND_RESOURCE_KEY: &str = "invoke_unbound";
 
+/// Host-attached resource key storing how strongly the request wants the LoRAs in its raw checkpoint slots
+/// (`BTreeMap<String, f64>`: `slot_name -> strength`). One it says nothing of isn't there.
+pub const INVOKE_STRENGTHS_RESOURCE_KEY: &str = "invoke_strengths";
+
 /// Host-attached resource key storing the active quantization policy (`strassen::adapter::QuantPolicy`).
 pub const QUANT_POLICY_RESOURCE_KEY: &str = "quant_policy";
 

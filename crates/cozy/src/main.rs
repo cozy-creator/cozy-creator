@@ -41,7 +41,7 @@ fn main() -> std::process::ExitCode {
     // A request that its package refuses ends before anything is downloaded for it (cr-760).
     api::builtins::asked_through(cozy_runtime::refuses);
     let args: Vec<std::ffi::OsString> = peek_args.collect();
-    let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json").collect();
+    let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json" && !api::env::is_cleaned_mark(arg)).collect();
     match words.as_slice() {
         [role] if *role == "calcifer" => calcifer::serve::main(),
         [role, flag, dir] if *role == "calcifer" && *flag == "--home" => {

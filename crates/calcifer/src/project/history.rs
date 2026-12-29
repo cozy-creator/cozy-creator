@@ -153,34 +153,31 @@ fn normalize_scopes(entries: &mut [Entry], written: Option<&Written>) {
     }
 }
 
+/// All but the last `KEPT_PER_SCOPE` of each scope and `KEPT_TOTAL` in all, off `entries`. An older one that deleted a box stays while the box can still
+/// come back: only it has the box's words and place.
 fn trim_kept(entries: &mut Vec<Entry>) -> Vec<(String, u64)> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for entry in entries.iter() {
-        *counts.entry(entry.scope.clone()).or_default() += 1;
-    }
-    let mut excess: BTreeMap<String, usize> = counts
-        .into_iter()
-        .filter_map(|(scope, count)| count.checked_sub(KEPT_PER_SCOPE).filter(|&over| over > 0).map(|over| (scope, over)))
-        .collect();
-    let mut gone = Vec::new();
-    if !excess.is_empty() {
-        let mut kept = Vec::with_capacity(entries.len());
-        for entry in std::mem::take(entries) {
-            if let Some(drop_n) = excess.get_mut(&entry.scope)
-                && *drop_n > 0
-            {
-                *drop_n -= 1;
-                gone.push((entry.uid, entry.number));
-                continue;
-            }
-            kept.push(entry);
+    let since = now_ms() - super::purge::window_ms();
+    let deleted = |entry: &Entry| entry.at_ms > since && entry.undone.is_none() && entry.changes.iter().any(|change| matches!(change, Change::Asset { before: Some(_), after: None, .. }));
+    // The newest first, taken off the end as the oldest is looked at.
+    let mut stays = Vec::with_capacity(entries.len());
+    {
+        let (mut counts, mut all) = (BTreeMap::<&str, usize>::new(), 0);
+        for entry in entries.iter().rev() {
+            let of_scope = counts.entry(entry.scope.as_str()).or_default();
+            *of_scope += 1;
+            let kept = (*of_scope <= KEPT_PER_SCOPE && all < KEPT_TOTAL) || deleted(entry);
+            all += usize::from(kept);
+            stays.push(kept);
         }
-        *entries = kept;
     }
-    let over = entries.len().saturating_sub(KEPT_TOTAL);
-    if over > 0 {
-        gone.extend(entries.drain(..over).map(|entry| (entry.uid, entry.number)));
-    }
+    let mut gone = vec![];
+    entries.retain(|entry| {
+        let stays = stays.pop().unwrap_or(true);
+        if !stays {
+            gone.push((entry.uid.clone(), entry.number));
+        }
+        stays
+    });
     gone
 }
 
@@ -318,6 +315,13 @@ impl Entry {
         self.by.via == CHAT
     }
 
+    /// Whether take `version` was there as this entry made its box or brought it back: a dropped file's is named here, and a copy's or a
+    /// brought back box's are older. One of an unknown time wasn't.
+    fn came_with(&self, version: &super::folder::Version) -> bool {
+        let named = |change: &Change| matches!(change, Change::Take { id, before: Took::Absent, .. } if !id.is_empty() && *id == version.id);
+        version.created_at_ms.is_some_and(|at| at <= self.at_ms) || self.changes.iter().any(named)
+    }
+
     fn listed(&self) -> HistoryEntry {
         let mut names: Vec<String> = vec![];
         for change in &self.changes {
@@ -420,6 +424,9 @@ pub(super) fn renamed_in(rows: Vec<db::OpRow>, mut called: BTreeMap<String, Stri
 pub(super) struct Book {
     entries: Mutex<Arc<Vec<Entry>>>,
     stepping: tokio::sync::Mutex<()>,
+    /// The entries a step back on the canvas was refused for (`Now::creation_protected`): the next one passes them by,
+    /// until something new is done there.
+    refused: Mutex<BTreeSet<String>>,
 }
 
 impl Book {
@@ -445,7 +452,7 @@ fn book(folder: &Folder) -> Arc<Book> {
             let written = folder.written().ok();
             normalize_scopes(&mut entries, written.as_ref());
         }
-        Book { entries: Mutex::new(Arc::new(entries)), stepping: tokio::sync::Mutex::default() }
+        Book { entries: Mutex::new(Arc::new(entries)), stepping: tokio::sync::Mutex::default(), refused: Mutex::default() }
     })
 }
 
@@ -499,6 +506,96 @@ pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
     named
 }
 
+/// Snapshot of one history entry scoped to a specific video node (used by `director_sync` for
+/// `cl-1842` user-edit & undo awareness without leaking `"canvas"` or other nodes' edits).
+#[derive(Clone, Debug)]
+pub(super) struct NodeHistoryEntry {
+    pub uid: String,
+    pub number: u64,
+    pub at_ms: i64,
+    pub is_chat: bool,
+    pub by: By,
+    pub words: String,
+    pub edits: Vec<String>,
+    pub undone: Option<Undone>,
+    pub touched_fields: Vec<String>,
+    /// Previous `video_timeline` JSON value before this entry (when `Change::Fields` touched it).
+    pub video_timeline_before: Option<Value>,
+}
+
+/// Returns all history entries affecting the content of node `(box_id, current_name)` oldest-first,
+/// tracing backwards through renames while excluding canvas card moves and edits to other nodes.
+pub(super) fn node_entries(folder: &Folder, box_id: &str, current_name: &str) -> Vec<NodeHistoryEntry> {
+    let entries = book(folder).entries();
+    let mut tracked_name = current_name.to_owned();
+    let mut matched = Vec::new();
+    for entry in entries.iter().rev() {
+        if entry.undone.is_none()
+            && let Some(Change::Renamed { from, .. }) = entry
+                .changes
+                .iter()
+                .find(|c| matches!(c, Change::Renamed { to, .. } if name_key(to) == name_key(&tracked_name)))
+        {
+            tracked_name = from.clone();
+            continue;
+        }
+        let mut touched_fields = Vec::new();
+        let mut video_timeline_before = None;
+        let mut hits_node = false;
+        for change in &entry.changes {
+            match change {
+                Change::Card { .. } | Change::Renamed { .. } => {}
+                Change::Fields { name, fields } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    if let Some((before, _)) = fields.get(super::format::VIDEO_TIMELINE) {
+                        video_timeline_before = Some(before.clone());
+                    }
+                    for key in fields.keys() {
+                        if !touched_fields.contains(key) {
+                            touched_fields.push(key.clone());
+                        }
+                    }
+                }
+                Change::Asset { name, before, after } => {
+                    let id_matches = !box_id.is_empty()
+                        && (before.as_ref().is_some_and(|b| b.id == box_id)
+                            || after.as_ref().is_some_and(|a| a.id == box_id));
+                    let name_matches = name_key(name) == name_key(&tracked_name);
+                    if id_matches || name_matches {
+                        hits_node = true;
+                        touched_fields.push("asset".to_owned());
+                    }
+                }
+                Change::Take { name, .. } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    touched_fields.push("take".to_owned());
+                }
+                Change::Metadata { name, output, .. } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    touched_fields.push(format!("metadata:{output}"));
+                }
+                _ => {}
+            }
+        }
+        if hits_node {
+            matched.push(NodeHistoryEntry {
+                uid: entry.uid.clone(),
+                number: entry.number,
+                at_ms: entry.at_ms,
+                is_chat: entry.is_chats(),
+                by: entry.by.clone(),
+                words: entry.words.clone(),
+                edits: entry.edits.clone(),
+                undone: entry.undone.clone(),
+                touched_fields,
+                video_timeline_before,
+            });
+        }
+    }
+    matched.reverse();
+    matched
+}
+
 /// When the oldest edit the history keeps was made: no Undo reaches past it.
 pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
     book(folder).entries().iter().map(|entry| entry.at_ms).min()
@@ -533,14 +630,15 @@ impl Named {
 
 /// None: an edit on record is one that only a newer Cozy can read, so what it names can't be told.
 pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
-    if folder.ops_unread()? {
-        return Ok(None);
-    }
+    if folder.ops_unread()? { Ok(None) } else { Ok(named_by(folder.ops()?)) }
+}
+
+fn named_by(rows: impl IntoIterator<Item = db::OpRow>) -> Option<Named> {
     let mut named = Named::default();
-    for row in folder.ops()? {
+    for row in rows {
         // As it's stored: a field that a newer Cozy added to a change it knows may name a file too.
         named.add("", &Value::String(row.changes.clone()));
-        let Some(entry) = Entry::of(row) else { return Ok(None) };
+        let entry = Entry::of(row)?;
         for change in &entry.changes {
             match change {
                 Change::Asset { before, after, .. } => [before, after].into_iter().flatten().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value)),
@@ -549,11 +647,44 @@ pub(super) fn named(folder: &Folder) -> Result<Option<Named>, Error> {
             }
         }
     }
+    Some(named)
+}
+
+/// The files that box `name` named itself at any time the history knows of (`media_refs`).
+pub(super) fn past_files(folder: &Folder, id: &str, name: &str) -> BTreeSet<String> {
+    let its = &Its::of_box(id, name);
+    let entries = book(folder).entries();
+    entries.iter().flat_map(|entry| entry.changes.iter().filter(move |change| its.whole(entry) || its.has(change))).flat_map(super::media_refs::of_change).collect()
+}
+
+/// What's named by an edit, a box, a draft or one of `takes`, as it was made with it, but for all that is of the deleted boxes `gone`, each by its id and
+/// name. None, as [`named`].
+pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes: impl Iterator<Item = &'a super::folder::Version>) -> Result<Option<Named>, Error> {
+    if folder.ops_unread()? {
+        return Ok(None);
+    }
+    let written = folder.written()?;
+    let Some(mut named) = named_in(folder.ops()?, &written, gone) else { return Ok(None) };
+    written.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
+    super::draft_takes::stored(folder, gone)?.into_iter().for_each(|draft| named.add("", &draft.into()));
+    takes.for_each(|take| named.add("", &serde_json::to_string(take).unwrap_or_default().into()));
     Ok(Some(named))
 }
 
+/// What the edits `rows` of a project with the boxes `written` name, but for those of the deleted boxes `gone`. None: one can't be read.
+pub(super) fn named_in(rows: Vec<db::OpRow>, written: &Written, gone: &[(String, String)]) -> Option<Named> {
+    let its: Vec<Its> = gone.iter().map(|(id, name)| Its::of_box(id, name)).collect();
+    let mut entries: Vec<Entry> = rows.iter().cloned().map(Entry::of).collect::<Option<_>>()?;
+    normalize_scopes(&mut entries, Some(written));
+    named_by(rows.into_iter().zip(entries).filter(|(_, entry)| !its.iter().any(|its| its.whole(entry))).map(|(row, mut entry)| {
+        let was = entry.changes.len();
+        entry.changes.retain(|change| !its.iter().any(|its| its.has(change)));
+        if entry.changes.len() == was { row } else { entry.row() }
+    }))
+}
+
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
-fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
+fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, override_words: Option<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
     let joins = entries.iter_mut().rev().find(|entry| entry.undone.is_none() && entry.edits.iter().any(|edit| edits.contains(edit)));
     if let Some(entry) = joins {
         for change in changes {
@@ -565,7 +696,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
                 entry.edits.push(edit);
             }
         }
-        entry.words = said_of(&entry.by, &entry.changes, lock);
+        entry.words = override_words.unwrap_or_else(|| said_of(&entry.by, &entry.changes, lock));
         entry.scope = scope_of(&entry.changes, written);
         let (number, uid, empty) = (entry.number, entry.uid.clone(), entry.changes.is_empty());
         if empty {
@@ -581,13 +712,137 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
         return (vec![], vec![]);
     }
     let number = entries.last().map_or(0, |entry| entry.number) + 1;
-    let words = said_of(&by, &composed, lock);
+    let words = override_words.unwrap_or_else(|| said_of(&by, &composed, lock));
     let scope = scope_of(&composed, written);
     let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None, scope };
     let row = entry.row();
     entries.push(entry);
     let gone = trim_kept(entries);
     (vec![row], gone)
+}
+
+/// What an entry that stands deleted.
+pub(super) struct Deletion {
+    /// Names it for good: its entry, and the box or take by its own id.
+    pub id: String,
+    pub at_ms: i64,
+    pub gone: Gone,
+}
+
+pub(super) enum Gone {
+    /// A box, as it was, and where it sat.
+    Box { back: Boxed, card: Option<Card> },
+    Take { name: String, id: String, number: u32, noun: String },
+}
+
+/// A box by its id, or by its name where it has none.
+fn box_key(name: &str, id: &str) -> String {
+    if id.is_empty() { name_key(name) } else { id.to_owned() }
+}
+
+/// A take by its id, or by its box and number where it has none.
+fn take_key(name: &str, id: &str, number: u32) -> String {
+    if id.is_empty() { format!("{}~{number}", name_key(name)) } else { id.to_owned() }
+}
+
+/// The deletion that `change` of `entry` is, if it is one.
+fn deletion(entry: &Entry, change: &Change) -> Option<Deletion> {
+    let (key, gone) = match change {
+        Change::Asset { name, before: Some(back), after: None } => {
+            let card = entry.changes.iter().find_map(|change| match change {
+                Change::Card { name: of, before: Some(card), after: None } if name_key(of) == name_key(name) => Some(card.clone()),
+                _ => None,
+            });
+            (box_key(&back.name, &back.id), Gone::Box { back: back.clone(), card })
+        }
+        Change::Take { name, id, number, noun, before: Took::Listed, after: Took::Discarded } => {
+            (take_key(name, id, *number), Gone::Take { name: name.clone(), id: id.clone(), number: *number, noun: noun.clone() })
+        }
+        _ => return None,
+    };
+    Some(Deletion { id: format!("{}.{key}", entry.uid), at_ms: entry.at_ms, gone })
+}
+
+/// What the edits that stand deleted, newest first.
+pub(super) fn deletions(folder: &Folder) -> Vec<Deletion> {
+    let entries = book(folder).entries();
+    entries.iter().rev().filter(|entry| entry.undone.is_none()).flat_map(|entry| entry.changes.iter().filter_map(|change| deletion(entry, change))).collect()
+}
+
+/// Box `back` as the document has it, as a step back brings it: with what another computer wrote in it before it knew that it was deleted.
+pub(super) fn documented(folder: &Folder, back: Boxed) -> Result<Boxed, Error> {
+    let now = Now::of(folder, book(folder).entries())?;
+    let by = By { via: String::new(), client: None };
+    let change = Change::Asset { name: back.name.clone(), before: Some(back.clone()), after: None };
+    let mut entry = Entry { uid: String::new(), number: 0, at_ms: 0, by, words: String::new(), edits: vec![], changes: vec![change], undone: None, scope: SCOPE_CANVAS.to_owned() };
+    now.as_documented(&mut entry, Way::Back)?;
+    Ok(match entry.changes.pop() {
+        Some(Change::Asset { before: Some(back), .. }) => back,
+        _ => back,
+    })
+}
+
+/// What in the history is of one box or one take.
+struct Its {
+    of_box: Option<String>,
+    of_take: Option<String>,
+    /// The scope of what was done in the box.
+    inside: Option<String>,
+}
+
+impl Its {
+    fn of_box(id: &str, name: &str) -> Self {
+        Self { of_box: Some(box_key(name, id)), of_take: None, inside: Some(node_scope(id, name)) }
+    }
+
+    fn whole(&self, entry: &Entry) -> bool {
+        self.inside.as_ref() == Some(&entry.scope)
+    }
+
+    fn has(&self, change: &Change) -> bool {
+        match change {
+            Change::Asset { before, after, .. } => before.iter().chain(after).any(|held| self.of_box.as_ref() == Some(&box_key(&held.name, &held.id))),
+            Change::Take { name, id, number, .. } => self.of_take.as_ref() == Some(&take_key(name, id, *number)),
+            _ => false,
+        }
+    }
+}
+
+/// The history without `ended`, so that neither Undo nor Redo nor the list brings it back: a box with each time it was made, deleted or brought back and
+/// all that was done in it, a take with each time it came and went. An entry of nothing else goes. In the act that ends it; `committed` once that has.
+pub(super) fn without(folder: &Folder, ended: &Gone) -> Result<Vec<Entry>, Error> {
+    let its = match ended {
+        Gone::Box { back, .. } => Its::of_box(&back.id, &back.name),
+        Gone::Take { name, id, number, .. } => Its { of_box: None, of_take: Some(take_key(name, id, *number)), inside: None },
+    };
+    let mut entries = Vec::clone(&book(folder).entries());
+    let (mut rows, mut gone) = (vec![], vec![]);
+    entries.retain_mut(|entry| {
+        if its.whole(entry) {
+            gone.push((entry.uid.clone(), entry.number));
+            return false;
+        }
+        // Its place goes with it, unless another box of its name is in the same entry.
+        let names = |going: bool| -> Vec<String> { entry.changes.iter().filter(|change| matches!(change, Change::Asset { .. }) && its.has(change) == going).map(|change| name_key(change.name())).collect() };
+        let (going, staying) = (names(true), names(false));
+        let was = entry.changes.len();
+        entry.changes.retain(|change| match change {
+            Change::Card { name, .. } => !going.contains(&name_key(name)) || staying.contains(&name_key(name)),
+            change => !its.has(change),
+        });
+        if entry.changes.len() == was {
+            return true;
+        }
+        if entry.changes.is_empty() {
+            gone.push((entry.uid.clone(), entry.number));
+            return false;
+        }
+        entry.words = said_of(&entry.by, &entry.changes, None);
+        rows.push(entry.row());
+        true
+    });
+    folder.write_ops(rows, gone)?;
+    Ok(entries)
 }
 
 /// The entries after the one `uid` names.
@@ -648,6 +903,8 @@ struct Now<'a> {
     folder: &'a Folder,
     written: Written,
     entries: Arc<Vec<Entry>>,
+    /// `Book::refused`.
+    refused: BTreeSet<String>,
     /// The texts of other computers that one in the project stood against. Each is told of, so with nothing told there are none.
     lost: Vec<super::crdt::Lost>,
 }
@@ -655,7 +912,8 @@ struct Now<'a> {
 impl<'a> Now<'a> {
     fn of(folder: &'a Folder, entries: Arc<Vec<Entry>>) -> Result<Self, Error> {
         let lost = if folder.crdt_conflicts()?.is_empty() { vec![] } else { folder.document()?.map(|document| document.lost()).unwrap_or_default() };
-        Ok(Self { folder, written: folder.written()?, entries, lost })
+        let refused = book(folder).refused.lock().expect("refused lock").clone();
+        Ok(Self { folder, written: folder.written()?, entries, refused, lost })
     }
 
     /// `entry` with what a step `way` can take of it now, each change as the step finds it and as it leaves it, and why the rest stays.
@@ -881,6 +1139,7 @@ impl<'a> Now<'a> {
                 }
                 Change::Take { id, number, noun, before, after, .. } => {
                     let (now, number) = self.folder.reading_lock(|lock| took(lock, &name, id, *number)).unwrap_or((Took::Absent, *number));
+                    let number = super::folder::shown(number);
                     now.is(*way.ends(before, after).0) || stays(match now {
                         Took::Absent => format!("{name}'s {noun} {number} is gone. Clearing out unused files removed it, so it can't come back"),
                         Took::Listed => format!("{name}'s {noun} {number} is back already"),
@@ -943,14 +1202,14 @@ impl<'a> Now<'a> {
         (left, rest, why)
     }
 
-    /// Whether `now` currently holds any takes on record (`versions`, `discarded`, `unread`) or
-    /// in flight (`pending` / queued `asks`).
-    fn box_has_takes(&self, now: &Boxed) -> bool {
+    /// Whether `now`, a box `entry` made or brought back, has takes that came after that (`Entry::came_with`), or some on their way.
+    fn has_takes_since(&self, entry: &Entry, now: &Boxed) -> bool {
         let has_lock_takes = self
             .folder
             .reading_lock(|lock| {
                 lock.asset(&now.name).is_some_and(|held| {
-                    (held.id.is_empty() || now.id.is_empty() || held.id == now.id) && held.has_versions()
+                    (held.id.is_empty() || now.id.is_empty() || held.id == now.id)
+                        && (held.on_record().any(|version| !entry.came_with(version)) || !held.unread.is_empty())
                 })
             })
             .unwrap_or(false);
@@ -977,13 +1236,11 @@ impl<'a> Now<'a> {
             .unwrap_or(false)
     }
 
-    /// Whether undoing `entry` on canvas would delete a newly created box that has since received
-    /// work (standing entries in its own node scope, takes on record or in flight, or modified
-    /// fields). Returns `"<Name> has changed since. Delete it instead."` when protected.
+    /// Whether undoing `entry` on canvas would delete a box it made or brought back that has since received
+    /// work (standing entries in its own node scope, takes that came since, or modified fields).
+    /// Returns `"<Name> has changed since. Delete it instead."` when protected. A box a chat made
+    /// stays by itself where its words changed (`parted`), so only its takes count here.
     fn creation_protected(&self, entry: &Entry) -> Option<String> {
-        if entry.is_chats() {
-            return None;
-        }
         for change in &entry.changes {
             let Change::Asset { name, before: None, after: Some(was) } = change else { continue };
             let Some(now) = self.written.get(name).filter(|now| was.id.is_empty() || was.id == now.id) else {
@@ -991,12 +1248,11 @@ impl<'a> Now<'a> {
             };
             let scope = node_scope(&now.id, &now.name);
             let legacy_scope = (!now.id.is_empty()).then(|| format!("node_name:{}", name_key(&now.name)));
-            let has_node_edits = self.entries.iter().any(|other| {
-                other.uid != entry.uid
-                    && other.undone.is_none()
+            let has_node_edits = after(&self.entries, &entry.uid).iter().any(|other| {
+                other.undone.is_none()
                     && (other.scope == scope || legacy_scope.as_deref() == Some(other.scope.as_str()))
             });
-            if has_node_edits || self.box_has_takes(now) || !same_fields(was, now) {
+            if (!entry.is_chats() && (has_node_edits || !same_fields(was, now))) || self.has_takes_since(entry, now) {
                 return Some(format!("{} has changed since. Delete it instead.", now.name));
             }
         }
@@ -1039,13 +1295,16 @@ impl<'a> Now<'a> {
     }
 
     /// What a step back takes with nothing named: the newest that stands (in `scope`, if given) and has something left to take back.
-    /// In `"canvas"` scope, a protected box creation stops the walk instead of being silently skipped.
+    /// In `"canvas"` scope, a protected box creation stops the walk instead of being silently skipped, until a step was refused for it: then
+    /// it's told, and what's older has its turn.
     fn undo_head(&self, scope: Option<&str>) -> Option<&Entry> {
         self.entries.iter().rev().find(|entry| {
             scope.is_none_or(|s| entry.scope == s)
                 && entry.undone.is_none()
-                && (self.takes(entry, Way::Back)
-                    || (scope == Some(SCOPE_CANVAS) && self.creation_protected(entry).is_some()))
+                && match scope == Some(SCOPE_CANVAS) && self.creation_protected(entry).is_some() {
+                    true => !self.refused.contains(&entry.uid),
+                    false => self.takes(entry, Way::Back),
+                }
         })
     }
 
@@ -1258,6 +1517,7 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         };
     }
     if let Some(Change::Take { name, number, noun, before, after, .. }) = changes.iter().find(|change| matches!(change, Change::Take { .. })) {
+        let number = super::folder::shown(*number);
         return match (before, after) {
             (_, Took::Discarded) | (_, Took::Absent) => format!("Discarded {noun} {number} of {name}"),
             (Took::Absent, _) => format!("Added {noun} {number} to {name}"),
@@ -1280,10 +1540,17 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
             None => format!("Approved {name}"),
         };
     }
+    if let [(name, only)] = fields.as_slice() && only.keys().all(|key| key == super::format::VIDEO_TIMELINE) {
+        return format!("Changed the timeline of {name}");
+    }
     if let Some((_, first)) = fields.first() {
         let said: Vec<&str> = first
             .keys()
-            .map(|k| if k.as_str() == "rewriter" { "prompt enhancer" } else { k.as_str() })
+            .map(|k| match k.as_str() {
+                "rewriter" => "prompt enhancer",
+                super::format::VIDEO_TIMELINE => "timeline",
+                other => other,
+            })
             .collect();
         let on: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
         return format!("Set {} on {}", listing(&said), listing(&on));
@@ -1327,6 +1594,8 @@ tokio::task_local! {
 struct Editing {
     by: By,
     edits: Vec<String>,
+    /// Optional explicit human-readable Undo label (used by `edit_video_timeline`'s `summary`).
+    words: Option<String>,
     /// The page arranging its own boxes: nothing to undo.
     quiet: bool,
 }
@@ -1334,7 +1603,38 @@ struct Editing {
 /// `edit` done as chat `name`'s, not a request's: its entry says so, and `tag` names it.
 pub(super) async fn as_chat<R>(name: &str, tag: String, edit: impl Future<Output = R>) -> R {
     let by = By { via: CHAT.to_owned(), client: Some(name.to_owned()) };
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], quiet: false }), edit).await
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], words: None, quiet: false }), edit).await
+}
+
+/// Test helper wrapping manual UI/page edits in `EDITING` so history entries are recorded.
+#[cfg(test)]
+pub(super) async fn as_page<R>(edit: impl Future<Output = R>) -> R {
+    let by = By { via: "page".to_owned(), client: Some("test-tab".to_owned()) };
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![], words: None, quiet: false }), edit).await
+}
+
+/// `edit` done by node-scoped Director Chat for `box_name`, using `summary` as its Undo label (`cl-1846`).
+pub(super) async fn as_director<R>(
+    box_name: &str,
+    tags: Vec<String>,
+    summary: Option<String>,
+    edit: impl Future<Output = R>,
+) -> R {
+    let by = By { via: CHAT.to_owned(), client: Some(box_name.to_owned()) };
+    let words = summary.and_then(|s| normalize_director_words(&s));
+    EDITING.scope(RefCell::new(Editing { by, edits: tags, words, quiet: false }), edit).await
+}
+
+/// Update the active `as_director` scope's Undo label after computing an edit inside `folder.edit`.
+pub(super) fn set_director_words(summary: &str) {
+    let words = normalize_director_words(summary);
+    let _ = EDITING.try_with(|editing| editing.borrow_mut().words = words);
+}
+
+fn normalize_director_words(summary: &str) -> Option<String> {
+    let joined = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = joined.chars().take(120).collect();
+    (!clipped.is_empty()).then_some(clipped)
 }
 
 /// Rows this request's write set: each as it was and is now.
@@ -1394,7 +1694,9 @@ fn kept(method: &Method, path: &str) -> bool {
         ("POST", ["functions", _]) => true,
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
+        ("DELETE", ["assets", _, "films", _]) => true,
         ("PATCH", ["canvas"]) => true,
+        ("POST", ["deleted", _]) => true,
         _ => false,
     }
 }
@@ -1405,7 +1707,7 @@ pub(super) async fn record(request: Request, next: Next) -> Response {
     let said = |said: &str| said.split(',').map(|edit| edit.trim().chars().take(64).collect::<String>()).filter(|edit| !edit.is_empty()).collect::<Vec<_>>();
     let edits = kept(request.method(), request.uri().path()).then(|| headers.get("cozy-edit").and_then(|value| value.to_str().ok()).map(said).unwrap_or_default());
     let quiet = edits.is_none();
-    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), quiet };
+    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), words: None, quiet };
     EDITING.scope(RefCell::new(editing), next.run(request)).await
 }
 
@@ -1434,7 +1736,7 @@ pub(super) fn composed(folder: &Folder, made: Vec<Made>, written: &Written, extr
     let lock = approves.then(|| folder.lock().ok()).flatten();
     let book = book(folder);
     let mut entries = Vec::clone(&book.entries());
-    let (rows, gone) = add(&mut entries, editing.by, editing.edits, changes, written, lock.as_ref());
+    let (rows, gone) = add(&mut entries, editing.by, editing.edits, editing.words, changes, written, lock.as_ref());
     extra.ops.extend(rows);
     extra.ops_gone.extend(gone);
     Some(entries)
@@ -1444,6 +1746,9 @@ pub(super) fn composed(folder: &Folder, made: Vec<Made>, written: &Written, extr
 pub(super) fn committed(folder: &Folder, entries: Option<Vec<Entry>>) {
     let Some(entries) = entries else { return };
     let book = book(folder);
+    if entries.last().is_some_and(|entry| entry.scope == SCOPE_CANVAS) {
+        book.refused.lock().expect("refused lock").clear();
+    }
     book.change(|held| *held = entries);
     tell(folder);
 }
@@ -1570,18 +1875,27 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     let body = body?;
     let asked: HistoryStep = if body.iter().all(u8::is_ascii_whitespace) { HistoryStep::default() } else { parse(&body)? };
     let project = api.projects.get(&api, &id)?;
-    let id = project.id.clone();
     let book = book(&project.folder);
     let _one = book.stepping.lock().await;
+    let (answer, films) = stepped(&api, &project, &book, &asked, &headers, way).await?;
+    if !films.is_empty() {
+        super::settle(&api, &project, &films.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    }
+    Ok(Json(answer))
+}
+
+/// The step itself, and the boxes whose approval or takes it changed: which film of an Edit stands depends on nothing else.
+async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &HistoryStep, headers: &HeaderMap, way: Way) -> Result<(HistoryStepped, Vec<String>), Refusal> {
+    let id = project.id.clone();
     let scope = asked.scope.as_deref().filter(|s| !s.is_empty());
     let already = |now: &Now| {
         let History { undo, redo, .. } = now.told(scope);
         HistoryStepped { entries: vec![], already: true, lost: vec![], undo, redo }
     };
     let now = Now::of(&project.folder, book.entries()).map_err(Refusal)?;
-    let Some(chosen) = chosen(&now, &asked, way).map_err(Refusal)? else { return Ok(Json(already(&now))) };
+    let Some(chosen) = chosen(&now, asked, way).map_err(Refusal)? else { return Ok((already(&now), vec![])) };
     let named = asked.entry.is_some() || asked.edit.is_some();
-    let by = by_of(&headers);
+    let by = by_of(headers);
     // `walking` before any transaction, as every writer takes them: a rename put back follows a walk going. The gate, then `walking`,
     // then the writer: its read first, so its writes are granted beside it and never queue holding `walking`.
     let _read = super::vault::read_gate(&project.root).await.map_err(Refusal)?;
@@ -1599,6 +1913,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             && scope == Some(SCOPE_CANVAS)
             && let Some(reason) = now.creation_protected(entry)
         {
+            book.refused.lock().expect("refused lock").insert(entry.uid.clone());
             return Err(Error::new(Kind::Conflict, "history_conflict", reason).next("cozy open"));
         }
         let projected = now.resolved_for_node_scope(entry);
@@ -1611,7 +1926,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
         if left.changes.is_empty() {
-            return Ok((None, vec![], HistoryStepped { lost: passed, ..already(&now) }));
+            return Ok((None, vec![], vec![], HistoryStepped { lost: passed, ..already(&now) }));
         }
         // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
@@ -1626,8 +1941,13 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
                 }
             }
         }
-        let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
+        let places = project.folder.canvas()?;
+        let bare = taken(api, project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
         let moved_names = left.listed().names;
+        let films: Vec<String> = left.changes.iter().filter(|change| match change {
+            Change::Fields { fields, .. } => fields.contains_key("approved"),
+            other => matches!(other, Change::Take { .. }),
+        }).map(|change| change.name().to_owned()).collect();
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
         // of its own: it can go back once what came after it did. When the whole projected entry applied cleanly, keep the original
         // un-projected `entry` so cross-box mentions aren't permanently rewritten if a later rename is undone.
@@ -1644,8 +1964,17 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             let rest_scope = scope_of(&rest, &written);
             stands = Some(Entry { uid: super::new_key(), words: said_of(&entry.by, &rest, None), edits: vec![], changes: rest, undone: entry.undone.clone(), scope: rest_scope, ..entry.clone() });
         }
-        if entry.is_chats() && way == Way::Forth {
+        let is_director = marked.edits.iter().any(|tag| tag.starts_with("director_chat:"));
+        if entry.is_chats() && way == Way::Forth && (!is_director || stands.is_some()) {
             marked.words = said_of(&marked.by, &marked.changes, None);
+        }
+        // Where a box stood is where the step the other way puts it back: an edit passed over (`Book::refused`) can have moved it since.
+        for change in &mut marked.changes {
+            if let Change::Card { name, before, after } = change
+                && let (Some(found), Some(row)) = (way.ends(before, after).0, places.get(&name_key(name)))
+            {
+                *found = row.card.clone();
+            }
         }
         // A box back without its files is what the entry holds from now: a step the other way finds it as it is.
         for held in &bare {
@@ -1660,9 +1989,9 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         let answer = HistoryStepped { entries: vec![marked.listed()], already: false, lost, undo, redo };
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
-        Ok((Some((stands, marked)), moved_names, answer))
+        Ok((Some((stands, marked)), moved_names, films, answer))
     });
-    let (marked, moved_names, answer) = stepped.map_err(Refusal)?;
+    let (marked, moved_names, films, answer) = stepped.map_err(Refusal)?;
     if let Some((stands, marked)) = marked {
         book.change(|entries| put_in(entries, stands.as_ref(), &marked));
         tell(&project.folder);
@@ -1671,9 +2000,29 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     for name in &moved_names {
         project.walker.lock().expect("walker lock").moved(name);
     }
-    super::draft_takes::boxes_moved(&project);
+    super::draft_takes::boxes_moved(project);
     project.asked.notify_one();
-    Ok(Json(answer))
+    Ok((answer, films))
+}
+
+/// The take that `deletion` names back on its box, with what else went as it was discarded (its approval, its place in a character's look) and is
+/// still as that left it. An edit of its own: the entry that discarded it stands.
+pub(super) fn bring_take_back(api: &Arc<Api>, project: &Arc<Project>, deletion: &str) -> Result<(), Error> {
+    let gone = || Error::new(Kind::Conflict, "deleted_changed", "That take can't come back: its box changed since.");
+    let now = Now::of(&project.folder, book(&project.folder).entries())?;
+    let named = now.entries.iter().find_map(|entry| Some((entry, entry.changes.iter().find(|change| self::deletion(entry, change).is_some_and(|held| held.id == deletion))?)));
+    let Some((entry, change @ Change::Take { name, noun, .. })) = named else { return Err(gone()) };
+    // Of several discarded at once nothing says which field went with which.
+    let alone = entry.changes.iter().filter(|change| matches!(change, Change::Take { .. })).count() == 1;
+    let with = entry.changes.iter().filter(|other| alone && matches!(other, Change::Fields { name: of, .. } if name_key(of) == name_key(name)));
+    let (left, ..) = now.parted(&Entry { changes: with.chain([change]).cloned().collect(), ..entry.clone() }, Way::Back);
+    let Some((number, name)) = left.changes.iter().find_map(|change| match change {
+        Change::Take { name, id, number, .. } => project.folder.reading_lock(|lock| took(lock, name, id, *number).1).ok().map(|number| (number, name.clone())),
+        _ => None,
+    }) else { return Err(gone()) };
+    taken(api, project, &project.id, &left, Way::Back, false).map_err(|Refusal(why)| why)?;
+    take(&project.folder, &name, number, noun, Took::Discarded, Took::Listed);
+    Ok(())
 }
 
 /// `marked` in place of the entry it was, and what `stands` of that before it.
@@ -1777,11 +2126,11 @@ fn wanted<T>(way: Way, before: T, after: T) -> T {
     if way == Way::Back { before } else { after }
 }
 
-/// Whether box `back`, deleted, lost its files: what it held was set aside longer ago than the undo window, or is gone, or its own file
-/// has left the project.
+/// Whether box `back`, deleted, lost its files: what it held was set aside longer ago than the undo window, or its own file has left the project.
 fn lapsed(folder: &Folder, lock: &Lock, back: &Boxed) -> bool {
     let now = now_ms();
-    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now) || !held.holds()) {
+    // Not by what its row holds: one that never got a file only knows the numbers it gave.
+    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now)) {
         return true;
     }
     if super::media_refs::of_box(back).iter().any(|digest| lock.files.get(digest).is_none_or(|file| folder.missing(file))) {
@@ -1799,7 +2148,7 @@ fn same_fields(a: &Boxed, b: &Boxed) -> bool {
 fn took(lock: &Lock, name: &str, id: &str, number: u32) -> (Took, u32) {
     let at = |versions: &[super::folder::Version]| versions.iter().find(|version| if id.is_empty() { version.number == number } else { version.id == id }).map(|version| version.number);
     let Some(held) = lock.asset(name) else { return (Took::Absent, number) };
-    match (at(&held.versions), at(&held.discarded)) {
+    match (at(&held.versions).or_else(|| at(&held.films)), at(&held.discarded)) {
         (Some(now), _) => (Took::Listed, now),
         (_, Some(now)) => (Took::Discarded, now),
         _ => (Took::Absent, number),
