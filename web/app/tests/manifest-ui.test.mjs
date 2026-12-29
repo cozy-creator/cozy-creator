@@ -84,6 +84,21 @@ function sampleTool(overrides = {}) {
   }
 }
 
+const { shownOf, selectedOf } = await import("../src/canvas/shown.ts")
+
+describe("a take's upscales", () => {
+  const file = (sha256, more) => ({ output: "image", field: "image", path: sha256, sha256, ...more })
+  const box = (...upscales) => ({ ui: {}, render: { optimisticTakes: [], suppressedTakes: new Set() }, asset: { kind: "image", version: 2, prefixes: [{ number: 1, id: "a", main: file("one") }, { number: 2, id: "b", main: file("two"), upscales }] } })
+  const upscale = (id, more) => ({ id, size: "2K", nth: 1, main: file(id), ...more })
+
+  it("are what the take shows once one is picked, and never what another box reads", () => {
+    assert.equal(shownOf(box(upscale("large"))).sha256, "two")
+    const picked = box(upscale("large"), upscale("larger", { picked: true, nth: 2 }))
+    assert.deepEqual([shownOf(picked).sha256, shownOf(picked).number, selectedOf(picked).sha256], ["larger", 2, "two"])
+    assert.equal(shownOf(box(upscale("large", { picked: true, main: file("large", { absent: true }) }))).sha256, "two", "its file isn't here yet")
+  })
+})
+
 describe("manifest-driven palette, auto lookup, visibility predicates, and display_label", () => {
   const model = (id, makes, more) => sampleTool({ id, package: id, function: "", label: "Image", package_title: id, makes, ...more })
   const flow = (keyword, field, kinds, more) => ({ function: "f", makes: "image", gets: "field", keyword, does: `${keyword} it`, field, kinds, on_take: true, ...more })
@@ -124,7 +139,7 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
   it("offers on something finished what works on it, another maker's too, and what makes another take first", () => {
     const tools = [orbit, theirs, retake, cutout, upscale, model("qwen-image-2", "image")]
     const said = (kind) => takeActions(kind, tools).map(({ label, same }) => [label, same])
-    assert.deepEqual(said("image"), [["Acme Ink · Trace", true], ["Remove background", true], ["Orbit", false]])
+    assert.deepEqual(said("image"), [["Acme Ink · Trace", true], ["Remove background", true], ["Upscale", true], ["Orbit", false]])
     assert.deepEqual(said("video"), [["Retake", true]])
     assert.deepEqual(said("character"), [["Orbit", false]])
     assert.deepEqual(takeActions("image", [cutout])[0].sets, { output_mode: "rgba" }, "what its package gives it")

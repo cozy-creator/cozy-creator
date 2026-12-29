@@ -506,6 +506,8 @@ export class CanvasStore {
   readonly acting = signal<Acting | null>(null)
   /** What makes each take that was asked for here with another tool than its box's, by its id: asked again if its cancel is undone. */
   private withs = new Map<string, With>()
+  /** Upscales seen on their way: no box says why one failed, only its job. */
+  private upscaling = new Set<string>()
   readonly focusedName = signal<string | null>(null)
   readonly snapPreview = signal<{ note: string; host: string; slot: Box } | null>(null)
   readonly servedRevision = signal(0)
@@ -974,6 +976,7 @@ export class CanvasStore {
     this.unsettled.clear()
     this.notifiedFailedTakes.clear()
     this.withs.clear()
+    this.upscaling.clear()
     this.acting.set(null)
     this.estimating.clear()
     this.estimates.set(new Map())
@@ -2482,6 +2485,10 @@ export class CanvasStore {
       this.stoodSaid.add(job.id)
       if (this.seen) this.note(said)
     }
+    for (const job of state.board?.jobs ?? []) {
+      if (job.state === "failed" && job.error && this.upscaling.delete(job.id)) this.note(`Couldn't upscale ${job.asset}`, new ApiError(0, job.error))
+    }
+    for (const take of (state.assets ?? []).flatMap((asset) => asset.prefixes ?? []).flatMap((take) => take.upscaling ?? [])) this.upscaling.add(take.id)
   }
 
   private applyReconciledAsset(
@@ -3871,6 +3878,50 @@ export class CanvasStore {
       return
     }
     this.run(rec.localName, also)
+  }
+
+  /** An upscale of the take `made.of`, a new run each time: beside that take, and no take of its own. */
+  upscale(name: string, made: With) {
+    const rec = this.get(name)
+    if (!rec) return
+    if (!this.ports.machines().length) return this.ports.askMachine()
+    const [key, take] = [`take-${crypto.randomUUID()}`, newTakeId()]
+    this.start(rec.id, [rec.id], {
+      send: (served, write) => this.client.render(this.projectId!, [served], [], key, { takes: [take], with: made }, write),
+      done: () => this.readAfter([rec.id]),
+      refused: (error) => this.note(`Couldn't upscale ${name}`, error),
+    })
+  }
+
+  /** Shows take `number` as `upscale` has it, which stands for it from now on; null: as it was made. */
+  pickUpscale(name: string, number: number, upscale: string | null) {
+    this.pickTake(name, number)
+    this.onUpscale(name, "Couldn't choose that size", (served) => this.client.pickUpscale(this.projectId!, served, number, upscale))
+  }
+
+  dropUpscale(name: string, upscale: string, called: string) {
+    const back = () => this.onUpscale(name, `Couldn't bring back ${called}`, (served) => this.client.moveUpscale(this.projectId!, served, upscale, true))
+    this.onUpscale(name, `Couldn't delete ${called}`, (served) => this.client.moveUpscale(this.projectId!, served, upscale), () =>
+      this.note(`Deleted ${called} of ${name}`, undefined, { action: { label: "Undo", run: back } }))
+  }
+
+  cancelUpscale(name: string, take: string) {
+    this.onUpscale(name, "Couldn't cancel the upscale", () => this.client.cancelTakes(this.projectId!, [take]))
+  }
+
+  private onUpscale(name: string, failed: string, send: (served: string) => Promise<unknown>, then?: () => void) {
+    const rec = this.get(name)
+    if (!rec) return
+    this.act(rec.id, {
+      changes: [],
+      atOnce: true,
+      send,
+      done: () => {
+        this.readAfter([rec.id])
+        then?.()
+      },
+      refused: (error) => this.note(failed, error),
+    })
   }
 
   private retryRun(id: NodeId, name: string, run: number) {

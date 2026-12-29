@@ -4,18 +4,19 @@ import { useConnection } from "../app/Connection"
 import { Menu } from "../ui/Menu"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
-import { actionsOn } from "./finished"
+import { actionsOn, upscales } from "./finished"
 import { downloadable } from "./Media"
 import { shownOf } from "./shown"
-import { versionIn } from "./versions"
+import { playsOf, versionIn } from "./versions"
 
 /** What can be done with a finished take, at the top of its menu: what changes it asks for the rest first, what makes something else is a box beside it. */
 function TakeActions({ name, number, x, y, close }: { name: string; number?: number; x: number; y: number; close(): void }) {
   const store = useCanvasStore()
   const view = useElement(name)
   const tools = useSignal(store.tools)
-  const actions = view ? actionsOn(view, tools, number) : []
   const take = number ?? (view && shownOf(view)?.number)
+  const id = take === undefined ? undefined : versionIn(view?.asset, take)?.id
+  const actions = view ? actionsOn(view, tools, number).filter((action) => id || !upscales(action.tool)) : []
   if (!actions.length) return null
   return (
     <>
@@ -55,7 +56,7 @@ function BoxMenu({ name, x, y, number }: { name: string; x: number; y: number; n
   const close = useCallback(() => store.menu.set(null), [store])
   const asset = view?.asset
   // The box saves as its name, `hei.png`; a take as its version's, `hei.2.png`.
-  const file: MainFile | null | undefined = number === undefined ? view && shownOf(view) : versionIn(asset, number)?.main
+  const file: MainFile | null | undefined = number === undefined ? view && shownOf(view) : playsOf(versionIn(asset, number))
   const download = file && downloadable(file) && store.projectId && (
     <button
       type="button"

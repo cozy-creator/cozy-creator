@@ -29,6 +29,9 @@ const MEDIA = ["image", "video", "audio"]
 /** A tool that can't begin without a file: it works on something finished. */
 const needsFile = (fields: ToolField[]): ToolField | undefined => fields.find((field) => field.type === "slot" && field.required && MEDIA.includes(field.accept ?? ""))
 
+/** An upscale stands beside its take, as another run of it: no take of its own. */
+export const upscales = (tool: Tool): boolean => tool.role === "upscale"
+
 /** Whether `tool` only works on something finished: it's a button there, no model of a box. */
 export const finishes = (tool: Tool): boolean =>
   Boolean(tool.function) && (tool.workflows?.length ? tool.workflows.some((flow) => flow.on_take) : Boolean(needsFile(tool.fields)))
@@ -37,11 +40,11 @@ export const finishes = (tool: Tool): boolean =>
 const better = (own: string | undefined) => (a: Tool, b: Tool) =>
   Number(b.package === own) - Number(a.package === own) || (b.router_priority ?? 0) - (a.router_priority ?? 0)
 
-/** The buttons on something finished of `kind` (`character` too), in a box whose model is `own`'s. Upscales come with the list that holds them (cl-1912). */
+/** The buttons on something finished of `kind` (`character` too), in a box whose model is `own`'s. */
 export function takeActions(kind: string, tools: Iterable<Tool>, own?: string): TakeAction[] {
   const found = new Map<string, TakeAction[]>()
   for (const tool of tools) {
-    if (!finishes(tool) || tool.role === "upscale") continue
+    if (!finishes(tool)) continue
     const flow = tool.workflows?.find((held) => held.on_take)
     const field = flow ? (flow.kinds.includes(kind) ? flow.field : undefined) : tool.fields.find((held) => held.type === "slot" && held.required && held.accept === kind)?.field
     if (!field || (!flow && tool.hidden_in_palette)) continue
@@ -63,7 +66,7 @@ export function actionsOn(view: NodeRecord, tools: ReadonlyMap<string, Tool>, nu
   const shown = number === undefined ? shownOf(view, Boolean(asset.fields?.character)) : asset.prefixes?.find((take) => take.number === number && !take.failure)?.main
   if (!shown) return []
   const kind = asset.fields?.character ? "character" : asset.kind
-  const own = asset.tool?.split("/").slice(0, -1).join("/") || asset.tool || undefined
+  const own = asset.tool ? (tools.get(asset.tool)?.package ?? asset.tool) : undefined
   const kept = known.get(tools) ?? new Map<string, TakeAction[]>()
   known.set(tools, kept)
   const key = `${kind} ${own ?? ""}`

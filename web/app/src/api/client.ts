@@ -728,6 +728,16 @@ export class Client {
     return this.write("POST", `${project(id)}/runs/${run}/retry`, {}, key)
   }
 
+  /** Which of take `number`'s upscales stands for it; null: its own file. */
+  pickUpscale(id: string, name: string, number: number, upscale: string | null): Promise<unknown> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/versions/${number}/upscale`, { id: upscale })
+  }
+
+  /** An upscale discarded, or with `back` beside its take again. */
+  moveUpscale(id: string, name: string, upscale: string, back = false): Promise<unknown> {
+    return this.write(back ? "POST" : "DELETE", `${project(id)}/assets/${encodeURIComponent(name)}/upscales/${encodeURIComponent(upscale)}`, back ? {} : undefined)
+  }
+
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
   renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_shot" | "video_span" | "video_makes" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
