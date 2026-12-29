@@ -922,7 +922,7 @@ function TimelineWorkspace({
     if (parsed.invalid) return
     const live = parsed.plan
     const at = shotRefIndex(live, shotId, ref)
-    if (at < 0) return void say("That reference was changed or taken out meanwhile, so nothing was put in its place.")
+    if (at < 0) return void say("Not replaced: that reference was changed meanwhile.")
     const next = change(live, at)
     if (canonicalPlanJson(next) === canonicalPlanJson(live)) return
     setRefSaveCount((n) => n + 1)
