@@ -7239,8 +7239,7 @@ impl Walk {
                 let waited_for = walker.unable.keys().filter(|key| **key != unsent.key).filter_map(|key| walker.reads.get(key)).flatten().collect();
                 let here = held.offer.machine.is_local();
                 let comes = held.offer.roomless.as_ref().is_some_and(|disk| disk.comes(here, !here || api.machines.models_budget().is_some(), &waited_for));
-                let code = if held.offer.short_bytes > 0 { "machine_disk_full" } else { "machine_unable" };
-                (!comes).then(|| (unsent.key.clone(), unsent.asset.clone(), code, format!("{}{}", held.line(), held.ways())))
+                (!comes).then(|| (unsent.key.clone(), unsent.asset.clone(), held.offer.unable_code(), format!("{}{}", held.line(), held.ways())))
             })
             .collect();
         for (key, asset, code, why) in ended {

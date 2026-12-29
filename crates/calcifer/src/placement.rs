@@ -536,6 +536,17 @@ impl Offer {
         self.short_bytes > 0 || self.no_gpu() || self.insufficient_gpus() || self.memory_small()
     }
 
+    /// The code of a refusal that says `unable_line`.
+    pub(crate) fn unable_code(&self) -> &'static str {
+        match () {
+            _ if self.gpu_unusable() => "machine_gpu_unusable",
+            _ if self.no_gpu() => "machine_no_gpu",
+            _ if self.insufficient_gpus() => api::estimate::INSUFFICIENT_GPUS,
+            _ if self.memory_small() => api::estimate::MEMORY_SMALL,
+            _ => "machine_disk_full",
+        }
+    }
+
     /// What it needs that its machine hasn't, on its box: `Needs <this>`.
     pub(crate) fn needs(&self) -> &'static str {
         match () {
