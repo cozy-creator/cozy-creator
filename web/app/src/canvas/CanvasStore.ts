@@ -3826,10 +3826,17 @@ export class CanvasStore {
     }, saved)
   }
 
+  /** What of `name` Calcifer holds till a machine can run it: another tool's take or an upscale is made with its own, not the box's. */
+  held(name: string): Also {
+    const { takes, prefixes } = this.get(name)?.asset ?? {}
+    const going = [...(takes ?? []), ...(prefixes ?? []).flatMap((take) => take.upscaling ?? [])].filter((take) => !take.run)
+    return { with: (going.find((take) => take.why) ?? going[0])?.with ?? undefined }
+  }
+
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.ready(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, with: also.with, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
@@ -3927,7 +3934,7 @@ export class CanvasStore {
 
   /** An upscale of the take `made.of`, a new run each time: beside that take, and no take of its own. */
   private upscale(rec: NodeRecord, also: Also & { with: With }) {
-    const waits = !this.ports.machines().length
+    const waits = !also.on && !this.ports.machines().length
     this.patchUiById(rec.id, { waiting: waits ? also : undefined })
     if (waits) return this.ports.askMachine()
     const [key, take] = [`take-${crypto.randomUUID()}`, newTakeId()]
@@ -3935,7 +3942,7 @@ export class CanvasStore {
     const saying = this.saying(rec.id, { with: also.with })
     let made: With | undefined
     this.start(rec.id, [rec.id], {
-      send: (served, write) => this.client.render(this.projectId!, [served], [], key, { takes: [take], with: (made ??= this.goingOut(saying).with as With) }, write),
+      send: (served, write) => this.client.render(this.projectId!, [served], also.on ? [also.on] : [], key, { takes: [take], with: (made ??= this.goingOut(saying).with as With), gpus: also.gpus, ...(also.agreed && { agreed: also.agreed }) }, write),
       done: () => {
         this.readAfter([rec.id])
         if (typed && this.asking.get().get(also.asking!) === typed) this.setAsking(also.asking!, this.getById(rec.id)?.localName ?? rec.localName)

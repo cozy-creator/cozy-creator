@@ -1868,7 +1868,8 @@ video.preview.on {
 .status.new-notice {
   border-color: var(--line2);
 }
-.status.slow-notice p {
+.status.slow-notice p,
+.status.new-notice p {
   margin: 0;
 }
 /* What a box's words are taken for: quiet, on one line where there's room. */

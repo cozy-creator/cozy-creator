@@ -143,6 +143,66 @@ test("UI-9: an upscale asks for its size alone and stands beside its take, not a
   }
 })
 
+test("UI-9: with no machine, an upscale and a removed background each go to a new rental at its price an hour", async ({ page }, info) => {
+  const shots = new StepScreenshots("ui-9-new-rental", info)
+  const scratch = createScratchProject("ui9_new_rental")
+  try {
+    // Signed in, no machine and one card for rent are the browser's alone: nothing asked here reaches Calcifer, so nothing is rented.
+    const width = { accelerator_count: 1, price_usd_micros_per_hour: 790_000, container_disk_gb: 100, expected_price: { hours: 1, download_gb: 0, gpu_usd_micros: 790_000, disk_usd_micros: 0, download_usd_micros: 0, total_usd_micros: 790_000 } }
+    const card = { name: "rtx-5090", accelerator_model: "RTX 5090", base_worker_profile: "cuda", compute_capability: "12.0", vram_gb: 32, widths: [width] }
+    const line = "This computer has no GPU. On a rented RTX 5090 at $0.79/h, about 40 s a render."
+    const asked: { route: string; body: Record<string, unknown> }[] = []
+    await page.route("**/v1/status", async (route) => {
+      const answer = await route.fetch()
+      return route.fulfill({ response: answer, json: { ...(await answer.json()), signed_in: true, local_usable: false } })
+    })
+    await page.route("**/v1/machines", (route) => (route.request().method() === "GET" ? route.fulfill({ json: { machines: [], hubs: [], unanswered: [], signed_out: [], rentals: { count: 0, usd_micros_per_hour: 0 } } }) : route.abort()))
+    await page.route("**/v1/rental-skus*", (route) => route.fulfill({ json: { rental_skus: [card] } }))
+    const caught = (name: string, answer: unknown) =>
+      page.route(`**/v1/projects/*/${name}`, (route) => {
+        if (route.request().method() !== "POST") return route.fallback()
+        asked.push({ route: name, body: route.request().postDataJSON() })
+        return route.fulfill({ json: answer })
+      })
+    await caught("render-quotes", { sku: "rtx-5090", quote: { usd_micros_per_hour: 790_000, disk_gb: 100, expected_hours: 1, expected_download_gb: 0, expected_total_usd_micros: 790_000, agreed: { usd_micros_per_hour: 790_000 } } })
+    await caught("fit", { tools: [], estimates: [{ name: "lamp", machine: "local", card: "", run_ms: null, basis: "none", faster: { run_ms: 40_000, line } }] })
+    await caught("runs", { id: "ask", path: "", added: 1, queued: [] })
+    await opens(page, scratch)
+    const before = said(scratch, "lamp")
+    await page.goto(`${scratch.url}/nodes/lamp`)
+    const focus = page.locator('section.focus-viewport[data-focused-asset="lamp"]')
+    await expect(focus).toBeVisible()
+    for (const action of ["Upscale", "Remove background"]) {
+      await focus.getByRole("button", { name: "What can be done with this take" }).click()
+      await page.getByRole("menuitem", { name: action }).click()
+      await page.getByRole("dialog", { name: `${action}: lamp v1` }).getByRole("button", { name: "Render" }).click()
+      const rental = page.getByRole("button", { name: "Render on a new rental" })
+      await expect(page).toHaveURL(/\/machines$/)
+      await page.goBack()
+      await rental.click()
+      const notice = page.getByRole("group", { name: "Render on a new rental" })
+      await expect(notice).toContainText(line)
+      asked.length = 0
+      await notice.getByRole("combobox", { name: "New rental" }).selectOption("new:rtx-5090")
+      const agree = notice.getByRole("button", { name: /^Render on a new .*5090 at \$0\.79\/h$/ })
+      await expect(agree).toBeEnabled()
+      await shots.snap(page, action === "Upscale" ? "upscale" : "remove_background")
+      await agree.click()
+      await expect.poll(() => asked.map(({ route }) => route).filter((route) => route !== "fit")).toEqual(["render-quotes", "runs"])
+      const [quote, run] = asked.filter(({ route }) => route !== "fit").map(({ body }) => body)
+      expect(quote).toMatchObject({ names: ["lamp"], on: ["new:rtx-5090"], with: run.with })
+      expect(run).toMatchObject({ names: ["lamp"], on: ["new:rtx-5090"], agreed: { usd_micros_per_hour: 790_000 } })
+      expect(Boolean((run.with as { of?: string }).of), "an upscale names its take").toBe(action === "Upscale")
+      await expect(notice).toBeHidden()
+    }
+    expect(said(scratch, "lamp"), "the box stays as it is").toBe(before)
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" })
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("UI-9: a take says why its upscale failed, in its list of sizes", async ({ page }, info) => {
   const shots = new StepScreenshots("ui-9-upscale-failed", info)
   const scratch = createScratchProject("ui9_upscale_failed")

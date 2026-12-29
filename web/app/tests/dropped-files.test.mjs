@@ -370,6 +370,33 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual([sent, store.get("shot").ui.waiting], [["render shot with seedvr2/upscale <self.1>"], undefined])
   })
 
+  it("sends what waits, and just that, to a new rental at its agreed price, which is asked for it", async () => {
+    const calls = []
+    client.renderQuote = async (_, names, on, { with: made }) => (calls.push(["quote", names, on, made]), null)
+    client.render = async (_, names, on, __, { with: made, gpus, agreed }) => (calls.push(["render", names, on, made, gpus, agreed]), {})
+    const agreed = { usd_micros_per_hour: 790_000 }
+    for (const made of [
+      { tool: "seedvr2/upscale", fields: { video: "<self.1>" }, of: "t1" },
+      { tool: "minimax-h3/retake", fields: { video: "<self.1>" } },
+    ]) {
+      machines = []
+      store.run("shot", { with: made })
+      await settled()
+      const { waiting } = store.get("shot").ui
+      await store.renderQuote("shot", { on: "new:rtx-5090", gpus: 2 }, waiting)
+      store.run("shot", { ...waiting, on: "new:rtx-5090", gpus: 2, agreed })
+      machines = ["pod"]
+      store.machineUp()
+      await settled()
+      assert.deepEqual(calls.splice(0), [["quote", ["shot"], "new:rtx-5090", made], ["render", ["shot"], ["new:rtx-5090"], made, 2, agreed]])
+      assert.equal(store.get("shot").ui.waiting, undefined)
+    }
+    // One Calcifer holds: its own, not the box's.
+    const up = { tool: "seedvr2/upscale", fields: {}, of: "a" }
+    open({ ...card("shot", "a cat"), takes: [{ id: "b", run: 3 }], prefixes: [{ number: 1, id: "a", prefix: "aa", upscaling: [{ id: "up", queued: true, why: "No GPU", with: up }] }] })
+    assert.deepEqual(store.held("shot"), { with: up })
+  })
+
   it("opens a failed take's words again, but never over newer ones", async () => {
     const take = (number, more) => ({ number, id: `t${number}`, prefix: "aa", main: { ...hero, field: "image", output: "image", path: "x" }, ...more })
     open({ ...card("shot", "a cat"), prefixes: [take(1), { number: 2, id: "t2", prefix: "", with: "acme/trace", failure: { kind: "internal", code: "x", message: "No" } }], versions: 2 })
