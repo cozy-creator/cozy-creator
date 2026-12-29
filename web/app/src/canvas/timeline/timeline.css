@@ -497,6 +497,18 @@
 .tl-clip.offline.on::after {
   box-shadow: 0 0 0 3px var(--select);
 }
+/* Not made yet: a place as long as its box asks for, with nothing in it. */
+.tl-clip.planned {
+  height: 66px;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  color: var(--mute);
+}
+.tl-clip.planned::after {
+  box-shadow: none;
+  border: 2px dashed var(--line2);
+}
 /* An end you pull: a 28px target around a thin grip once it's wanted. */
 .tl-handle {
   position: absolute;

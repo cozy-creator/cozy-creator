@@ -3,7 +3,7 @@ import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { Thumb } from "../Media"
 import { onlyHere } from "../pageFiles"
-import { isStill, type Layout, named, type Placed } from "./model"
+import { isStill, type Layout, named, plannedOf, type Placed } from "./model"
 import type { Preview } from "./Preview"
 
 const PICTURE_HEIGHT = 66
@@ -57,7 +57,8 @@ export function Monitor({ preview, layout, empty }: { preview: Preview; layout: 
   const place = layout.placed[showing ?? -1]
   const clip = place?.clip
   const moving = clip && !isStill(clip) && clip.path
-  const drawn = Boolean(kept && (!live || !ready))
+  const unmade = Boolean(clip && plannedOf(clip))
+  const drawn = Boolean(kept && (!live || !ready)) && !unmade
   const videoReady = moving && live && ready
   const pictureReady = () => {
     const image = holder.current?.parentElement?.querySelector("img")
@@ -72,6 +73,7 @@ export function Monitor({ preview, layout, empty }: { preview: Preview; layout: 
       {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
       <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
       {empty && <p className="tl-empty">Drop videos and images on the timeline</p>}
+      {unmade && clip && <p className="tl-empty">{clip.name ?? named(clip)} isn't made yet</p>}
       {failed && <p className="tl-empty">{failed}</p>}
     </div>
   )

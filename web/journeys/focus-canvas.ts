@@ -1,5 +1,5 @@
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, waitForCanvasReady } from "./harness"
+import { createScratchProject, filed, IMAGE_MODEL, PageHealthGuard, readInspection, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_TOOL, waitForCanvasReady } from "./harness"
 import { AS_WRITTEN } from "./video-verify"
 
 const OTHER_IMAGE_MODEL = "qwen-image-2"
@@ -308,6 +308,51 @@ test("a pasted copy of a box with takes goes with Ctrl+Z, and what was done befo
     await waitForCanvasReady(page)
     await shots.snap(page, "pasted")
     await goesAndComesBack(page, shots, scratch, move, (await names(page)).find((name) => name !== "shore")!)
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a Timeline opens its shots' boxes and leads back, and a shot that isn't made yet has its length", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("timeline-shots", info)
+  const scratch = createScratchProject("timeline_shots")
+  try {
+    const clip = filed(scratch, "Harbor", "video", "testsrc2=size=832x480:rate=24")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}Pier:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "A pier in the fog."\n    duration_s: 8\nfilm:\n  kind: edit\n  cozy/edit:\n    fps: 24\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<Harbor>"\n            - clip: "<Pier>"\n`)
+    const focus = (name: string) => page.locator(`section.focus-viewport[data-focused-asset="${name}"]`)
+    const film = focus("film")
+    const placed = (name: string) => film.locator(`.tl-clip[data-name="${name}"]`)
+    const clips = () => film.locator(".tl-clip").evaluateAll((all) => all.map((one) => (one as HTMLElement).dataset.name))
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(placed("Pier")).toHaveAttribute("data-frames", "192")
+    await placed("Pier").click()
+    await expect(film.getByText("Pier isn't made yet")).toBeVisible()
+    await shots.snap(page, "planned")
+
+    // To the shot's box, and back to where the timeline was.
+    await placed("Pier").dblclick()
+    await expect(focus("Pier").locator('[contenteditable][data-field="prompt"]')).toHaveText("A pier in the fog.")
+    await shots.snap(page, "shot")
+    await focus("Pier").getByRole("button", { name: "film", exact: true }).click()
+    await expect(placed("Pier")).toHaveClass(/\bon\b/)
+
+    // A new shot goes behind the selected one, and Enter opens it on its words.
+    await placed("Harbor").click()
+    await film.getByRole("button", { name: "Add a shot" }).click()
+    await expect.poll(clips).toEqual(["Harbor", "Shot", "Pier"])
+    await shots.snap(page, "added")
+    await film.locator(".tl").press("Enter")
+    await expect(focus("Shot").locator('[contenteditable][data-field="prompt"]')).toBeFocused()
+    await expect(focus("Shot").getByRole("button", { name: "film", exact: true })).toBeVisible()
+    await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toMatch(/<Harbor>[^]*<Shot>[^]*<Pier>/)
+
+    // Opened from the canvas, a box leads to no timeline.
+    await page.goto(`${scratch.url}/nodes/Pier`)
+    await expect(focus("Pier").getByRole("button", { name: "Back to canvas" })).toBeVisible()
+    await expect(focus("Pier").getByRole("button", { name: "film", exact: true })).toHaveCount(0)
     health.assertClean("at the end")
   } finally {
     await page.close()

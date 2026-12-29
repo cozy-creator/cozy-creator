@@ -4589,14 +4589,35 @@ export class CanvasStore {
   /** A box of `action`'s tool beside `name`, on its take `number` alone: filled in, nothing rendered, one step to undo. It opens, as it's what comes next. */
   makeFromTake(name: string, number: number | undefined, action: TakeAction) {
     const rec = this.get(name)
-    const from = rec?.localName ?? name
-    const pose = this.poseOf(from)
-    const project = this.projectId
-    if (!rec?.asset || !pose || !project) return
-    const { tool } = action
+    if (!rec?.asset) return
+    const from = rec.localName
     // A Character is meant by its name, whichever of its sheets is shown.
     const take = number === undefined || rec.asset.fields?.character ? `<${from}>` : `<${from}.${number}>`
-    const called = asName(`${from} ${action.label.toLowerCase()}`)
+    const made = this.placeBeside(from, action.tool, asName(`${from} ${action.label.toLowerCase()}`), takeIn(action.tool, action.field, take, action.sets))
+    if (made) this.ports.openHere(made)
+  }
+
+  /** A new video beside the Timeline `name`, with the model the newest video has. Its name. */
+  addShot(name: string): string | undefined {
+    const tool = this.modelOf("video")
+    if (!tool) return void this.note("No model for videos is installed")
+    return this.placeBeside(name, asKind(tool, "video"), "Shot")
+  }
+
+  /** Focus goes from the Timeline `name` to `shot`'s box, which leads back to where it was. */
+  openShot(name: string, shot: string, leftAt: { clip: number; frame: number }) {
+    const [from, to] = [this.get(name), this.get(shot)]
+    if (!from || !to) return
+    this.patchUiById(from.id, { leftAt })
+    this.patchUiById(to.id, { backTo: from.id })
+    this.ports.openHere(to.localName)
+  }
+
+  /** A box of `tool` beside box `from`, called `called` or near it: its name. */
+  private placeBeside(from: string, tool: Tool, called: string, fields: Record<string, unknown> = {}): string | undefined {
+    const pose = this.poseOf(from)
+    const project = this.projectId
+    if (!pose || !project) return
     const row: Asset = {
       name: "",
       standing: "missing",
@@ -4606,12 +4627,12 @@ export class CanvasStore {
       versions: 0,
       last_number: 0,
       status: "",
-      fields: { ...startingFields(tool), ...takeIn(tool, action.field, take, action.sets), node_kind: tool.makes },
+      fields: { ...startingFields(tool), ...fields, node_kind: tool.makes },
       chosen: [],
     }
     const bounded = clampCardBox({ x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y), w: widthFor({ asset: row } as NodeRecord) })
     const once = `asset-${crypto.randomUUID()}`
-    const made = this.place(
+    return this.place(
       called,
       { asset: row },
       { x: bounded.x, y: bounded.y },
@@ -4619,7 +4640,6 @@ export class CanvasStore {
         this.client.newAsset(project, once, { tool: tool.id, name: called, fields, kind: tool.makes, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
       (error) => this.note(`Couldn't make a box from ${from}`, error),
     )
-    this.ports.openHere(made)
   }
 
   takeToolOff(name: string) {
