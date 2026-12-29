@@ -5,8 +5,11 @@ T = Path(os.environ["PROBE_DIR"]); T0 = time.time(); RC_RUN = os.environ.get("RC
 def say(*a): print(f"{time.time() - T0:7.1f}", *a, flush=True)
 def sh(line, **k): return subprocess.run(line, shell=True, text=True, capture_output=True, executable="/bin/bash", **k)
 say(sh("sudo apt-get install -y -qq strace > /dev/null 2>&1; strace -V | head -1; nproc; df -h / | tail -1").stdout)
-say(sh(f"gh run download {RC_RUN} -R cozy-creator/cozy-creator -D {T}/rcbin && find {T}/rcbin -type f | head").stdout)
-found = sorted((T / "rcbin").rglob("cozy")); rc = found[0]; rc.chmod(0o755); bins = {"rc": str(rc), "mine": os.environ["COZY_MINE"]}
+def program(run, name):
+    """The program in a build's artifact, whatever it's packed in."""
+    at = T / f"bin-{name}"; o = sh(f"gh run download {run} -R cozy-creator/cozy-creator -D {at} && cd {at} && for a in $(find . -name '*.tar.gz' -o -name '*.tgz'); do tar xzf $a; done; find {at} -type f -size +20M"); say(o.stdout.strip(), o.stderr[-300:])
+    f = Path(o.stdout.split()[0]); f.chmod(0o755); return str(f)
+bins = {"rc": program(RC_RUN, "rc"), "mine": program(os.environ.get("MINE_RUN", "52433169209"), "mine")}
 for w, b in bins.items(): say(w, sh(f"{b} --version").stdout.strip())
 store = T / "store"; n = 0
 def start(which, traced=False, wait=900):
