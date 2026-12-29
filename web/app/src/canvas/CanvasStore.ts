@@ -3873,10 +3873,11 @@ export class CanvasStore {
   }
 
   private retryRun(id: NodeId, name: string, run: number) {
+    const key = `retry-${crypto.randomUUID()}`
     this.act(id, {
       changes: [],
       atOnce: true,
-      send: (_, write) => this.client.retryRun(this.projectId!, run, write.once ?? `retry-${crypto.randomUUID()}`),
+      send: () => this.client.retryRun(this.projectId!, run, key),
       done: () => this.readAfter([id]),
       refused: (error) => this.note(`Couldn't render ${name}`, error),
     })
