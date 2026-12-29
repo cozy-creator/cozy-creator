@@ -34,6 +34,7 @@ import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
 import { canHaveTakeDetails } from "./takeDetailsData"
 import { VideoDirectorChat } from "./timeline/VideoDirectorChat"
+import { onTimeline } from "./timeline/opens"
 import { VideoEditor } from "./timeline/VideoEditor"
 import { videoView, VideoTimeline } from "./timeline/VideoTimeline"
 
@@ -136,6 +137,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
         asset={mode.asset}
         version={mode.version}
         onEditDraft={mode.canEditDraft ? ctx.openDraft : undefined}
+        editLabel={onTimeline(ctx.view) ? "Timeline" : undefined}
       />
     </FocusFrame>
   ),
@@ -382,7 +384,7 @@ const CardBody = memo(function CardBody({
       ) : vm.inFrameMode === "in_frame" ? (
         <InFrame key={cardDrafts.find((draft) => draft.id === activeDraftId)?.createdAt ?? "live"} name={name} view={view} />
       ) : null,
-    openDraft: () => store.openDraft(name),
+    openDraft: () => (onTimeline(view) ? store.patchUi(name, { viewed: undefined, focusTab: "video" }) : store.openDraft(name)),
     toggleCrop,
     closeCrop: () => setCropping(false),
     applyEditFrame,
