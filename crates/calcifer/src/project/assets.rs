@@ -906,7 +906,7 @@ pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, name)): Path<(
 pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &str) -> Result<AssetDeleted, Refusal> {
     let folder = &project.folder;
     let unknown = || Error::new(Kind::NotFound, "asset_unknown", format!("There's no box called {name} in this project.")).next("cozy status");
-    let _stopping = folder.lock().ok().map(|lock| Stopping::new(api, project, &lock, &|asset, _| name_key(asset) == name_key(name)));
+    let stopping = folder.lock().ok().map(|lock| Stopping::new(api, project, &lock, &|asset, _| name_key(asset) == name_key(name)));
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
         let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;
@@ -919,6 +919,8 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
         folder.edit(|written| written.removed(&name).map(drop))?;
         // Gone from the project, it's made no further. What it has made by then is the deleted box's (`list_deleted`).
         cancelled(api, project, std::slice::from_ref(&name), &[], &deleted_why).map_err(|Refusal(why)| why)?;
+        // Until that's saved, or isn't: with the edit that deletes it, a chat's or an undo's, if it's part of one.
+        folder.then(move |_| drop(stopping));
         // What it holds, set aside for Undo: a box that never made anything holds nothing.
         if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some() || lock.deleted_box(&name, &box_id).is_some())? {
             folder.update_lock(|lock| lock.set_aside(&name, &box_id, pin, media))?;

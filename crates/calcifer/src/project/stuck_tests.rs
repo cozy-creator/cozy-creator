@@ -2,7 +2,7 @@
 //! machine that keeps the disk busy (cl-1906).
 use std::{sync::Arc, time::Duration};
 
-use api::{calcifer::Status, machine as v1};
+use api::{calcifer::Status, error::{Error, Kind}, machine as v1};
 use reqwest::{Client, RequestBuilder};
 use serde_json::json;
 
@@ -130,6 +130,9 @@ const ASKS: [(&str, &str, &str); 2] = [
     ("Long", "/divide", r#"{"name": "Long", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A boat leaves for half a minute.", "duration_s": 30}}"#),
 ];
 
+/// And one whose prompt is rewritten.
+const FILM: (&str, &str, &str) = ("Film", "prompt-enhancer/", r#"{"name": "Film", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}}"#);
+
 /// `name`, made of `makes`, is rendered, and waits for what it asks first: that run.
 async fn waits_for(two: &Two, (name, asks, makes): (&str, &str, &str)) -> RunRow {
     let (project, at, _) = &two.of[0];
@@ -170,11 +173,39 @@ fn what_a_box_asks_first_ends_while_a_save_waits_for_the_disk() {
     });
 }
 
+/// A box deleted within another edit, as a chat or an undo does it, stays stopped until that edit is over, and is made no further. If the edit fails,
+/// the box is still there and asks again.
+#[test]
+fn a_box_deleted_within_an_edit_is_stopped_until_that_ends() {
+    deep(async {
+        for saved in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let two = Two::going(root.path()).await;
+            let project = &two.of[0].0;
+            let question = waits_for(&two, FILM).await;
+            let key = project.folder.walk_now().unwrap().walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.asset == "Film").unwrap().key.clone();
+            let edit = || project.folder.act(|| {
+                super::assets::deleted(&two.api, project, &project.id, "Film").map_err(|refused| refused.0)?;
+                let stops = project.walker.lock().unwrap().graph.job(&key).map(|job| (job.stopping, job.canceled));
+                assert_eq!(stops, Some((true, true)));
+                if saved { Ok(()) } else { Err(Error::new(Kind::Conflict, "test", "The edit fails.")) }
+            });
+            assert_eq!(tokio::task::block_in_place(edit).is_ok(), saved);
+            two.hears("Film", &question).await;
+            match saved {
+                true => owes_nothing(&two.api, project, "minimax-h3").await,
+                false => drop(run_that("the next question", &two.api, project, |run| run.state == State::Accepted && run.id != question.id && run.target.contains(FILM.1)).await),
+            }
+            two.api.down().await.unwrap();
+        }
+    });
+}
+
 /// A stop that couldn't be saved is none: what the box asked had ended by then, so it's asked once more.
 #[test]
 fn a_box_whose_stop_isnt_saved_asks_again() {
     deep(async {
-        for asks in [("Film", "prompt-enhancer/", r#"{"name": "Film", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}}"#), ASKS[1]] {
+        for asks in [FILM, ASKS[1]] {
             let root = tempfile::tempdir().unwrap();
             let two = Two::going(root.path()).await;
             let project = &two.of[0].0;
