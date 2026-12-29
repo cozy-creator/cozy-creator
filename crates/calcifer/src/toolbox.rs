@@ -326,7 +326,11 @@ pub(crate) fn build_tool_catalog(
             let fields: Vec<CatalogToolField> = tool
                 .fields
                 .iter()
-                .filter(|f| !f.hidden)
+                .filter(|f| {
+                    !f.hidden
+                        || (f.inferable && f.when.is_none())
+                        || matches!(f.field.as_str(), "first_frame" | "last_frame")
+                })
                 .map(|f| CatalogToolField {
                     field: f.field.clone(),
                     ty: f.ty,
@@ -1550,6 +1554,10 @@ pub(crate) mod tests {
         // Filtering by `kind = Some("video")` keeps video tools and video checkpoints.
         let videos = build_tool_catalog(&tools, &entries, Some("video"));
         assert!(videos.tools.iter().all(|t| t.makes == "video"));
+        let ltx = videos.tools.iter().find(|t| t.id == "ltx-2.5/generate").expect("ltx-2.5/generate");
+        assert!(ltx.fields.iter().any(|f| f.field == "duration_s"), "hidden inferable duration_s stays routable for cozy/auto");
+        let seedvr2 = videos.tools.iter().find(|t| t.id == "seedvr2/upscale").expect("seedvr2/upscale");
+        assert!(!seedvr2.fields.iter().any(|f| matches!(f.field.as_str(), "batch_size" | "temporal_overlap" | "aspect_ratio")));
         assert!(
             videos
                 .checkpoints

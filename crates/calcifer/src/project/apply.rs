@@ -2380,6 +2380,19 @@ mod tests {
         assert!(told.warnings.iter().any(|w| w.message.contains("did you mean <first-frame:studio>?")));
     }
 
+    /// A value in a file counts though it's the tool's own, where the prompt's rewriter would choose another; one nobody wrote stays unset, and
+    /// a node that's read and applied again sets nothing (cl-1844).
+    #[test]
+    fn a_files_value_counts_where_the_rewriter_would_choose() {
+        let tool = api::builtins::tool_of("minimax-h3/generate").unwrap();
+        let empty = nodes::block(&Map::new(), Some(&tool));
+        assert_eq!((&empty["duration_s"], &empty["generate_audio"], &empty["quality"]), (&Value::Null, &Value::Null, &json!("standard")));
+        assert!(writes(&Map::new(), &empty, &empty, &tool).is_empty());
+        let mut asked = empty.clone();
+        asked.extend([("duration_s".to_owned(), json!(5.0)), ("generate_audio".to_owned(), json!(true)), ("quality".to_owned(), json!("standard"))]);
+        assert_eq!(Value::Object(writes(&Map::new(), &empty, &asked, &tool)), json!({"duration_s": 5.0, "generate_audio": true}));
+    }
+
     #[test]
     fn checked_block_rejects_retired_option_even_when_declared_in_tool_fields() {
         let dir = tempfile::tempdir().unwrap();

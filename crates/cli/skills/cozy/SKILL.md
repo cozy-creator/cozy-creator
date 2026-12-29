@@ -27,7 +27,6 @@ leap:
     plate: "<blocking.1>"
     edit: motion_transfer
     prompt: "The courier from <courier.3> follows the guide across a shallow sea, tracking right as the courier leaps over the waves."
-    duration_s: 5
 YAML
 cozy diff -f shot.yaml
 ```
