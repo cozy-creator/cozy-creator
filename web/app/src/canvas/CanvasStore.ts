@@ -3724,7 +3724,7 @@ export class CanvasStore {
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.ready(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_shot: also.videoShot, video_span: also.videoSpan, video_makes: also.videoMakes, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
