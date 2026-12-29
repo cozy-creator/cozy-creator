@@ -258,6 +258,9 @@ impl Workflows {
                 }
                 let own = if own.is_empty() { FINISHING.iter().chain(installed).filter(|flow| flow.is(prefix) && flow.makes == kind).collect() } else { own };
                 if own.is_empty() {
+                    if let Some(other) = self.flows.iter().chain(FINISHING.iter()).chain(installed).find(|flow| flow.is(prefix)) {
+                        return Err(refused(format!("{} makes {}, so it needs a box of its own.", other.workflow.keyword, article(&other.makes))));
+                    }
                     return Err(refused(format!("Nothing here knows {prefix}.")).remedy(format!("Write <{}> to mention it.", word.name)));
                 }
                 let kinds: Vec<&str> = own.iter().flat_map(|flow| flow.workflow.kinds.iter().map(|kind| article(kind))).collect();
@@ -273,6 +276,11 @@ impl Workflows {
             // A function that's named runs, whatever the words say: an upscale asked for on a take stays one.
             if let Some(named) = named.filter(|named| *named != flow.function) {
                 return Ok(Some(Runs { function: named.to_owned(), by: By::Named, flow: None }));
+            }
+            // Edits of several are told apart as they're bound, where two spellings of one clip count once.
+            let several = |other: &&Mentioned| other.prefix.is_some_and(|prefix| flow.is(prefix)) && !other.name.eq_ignore_ascii_case(word.name);
+            if !flow.is(EDIT) && words.iter().any(|other| several(&other)) {
+                return Err(refused(format!("{keyword} takes one {}.", article(word.kind).trim_start_matches("a "))).remedy("Give each a box of its own."));
             }
             if !flow.has_beside(words, word.name) {
                 let needs: Vec<&str> = flow.workflow.beside.iter().map(|kind| article(kind)).collect();
@@ -446,6 +454,9 @@ mod tests {
             (None, vec![word("Motion:Mia", "character")], None, "Motion takes a video, and Mia is a character."),
             (None, vec![word("Enhance:Photo", "image")], None, "Nothing here knows Enhance."),
             (None, vec![word("FirstFrame:Photo", "image"), word("Face:Mia", "character")], None, "generate Ordinary"),
+            (None, vec![word("Caption:Photo", "image")], None, "Caption makes a text, so it needs a box of its own."),
+            (None, vec![word("Motion:Video1", "video"), word("Motion:Video2", "video"), mia], None, "Motion takes one video."),
+            (None, vec![word("Upscale:Video1", "video"), word("Upscale:Video2", "video")], None, "Upscale takes one video."),
             // Whoever names a function is told by it.
             (Some("generate"), vec![word("Enhance:Photo", "image")], None, "generate Named"),
             (None, vec![word("Motion:Video1", "video"), word("Style:Video1", "video"), mia], None, "Motion and Style can't go together in one prompt."),
@@ -472,7 +483,10 @@ mod tests {
         let ltx = of("ltx-2.5");
         assert!(say(&ltx, None, &[word("Upscale:Video1", "video")], None).ends_with("/upscale Keyword Video1 Field {}"));
         // Another model's own keyword is none of its.
-        assert_eq!(say(&ltx, None, &[word("Motion:Video1", "video")], None), "generate Ordinary");
+        assert_eq!(say(&ltx, None, &[word("Motion:Video1", "video")], None), "Nothing here knows Motion.");
+        // One clip named twice is one clip.
+        let twice = [word("Upscale:Video1", "video"), word("Upscale:video1", "video")];
+        assert!(say(&ltx, None, &twice, None).ends_with("/upscale Keyword Video1 Field {}"));
     }
 
     #[test]

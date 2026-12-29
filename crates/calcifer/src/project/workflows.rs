@@ -233,7 +233,7 @@ pub(crate) fn takes(inputs: &mut Map<String, Value>, flow: &Flow, on: &str, chos
     let mut put = |raw: &str| {
         let (role, name) = graph::strip_role(raw);
         let prefix = &raw[..raw.len() - name.len()];
-        let its = name == on && (prefix.trim_end_matches(':').eq_ignore_ascii_case(keyword) || chosen && role.is_reference());
+        let its = name.eq_ignore_ascii_case(on) && (prefix.trim_end_matches(':').eq_ignore_ascii_case(keyword) || chosen && role.is_reference());
         // `<edit:…>` stays as it's written: every model reads it so.
         (its && !(role.is_edit() && flow.gets == Gets::Marked)).then(|| match flow.gets {
             Gets::Marked => format!("<edit:{on}>"),
