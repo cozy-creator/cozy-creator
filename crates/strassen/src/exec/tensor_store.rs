@@ -1471,12 +1471,13 @@ impl DeviceTensorStore {
     }
 
     /// Planner-owned eviction from CUDA VRAM into the `PinnedHostBudget`-charged host-RAM tier
-    /// (`Q1 Option-B`, crate-private, zero disk I/O).
+    /// (`Q1 Option-B`, crate-private, zero disk I/O). With `lock` into page-locked RAM, if there is any.
     #[cfg(feature = "cuda")]
     pub(crate) fn evict_to_host_ram_cuda(
         &mut self,
         cuda: &CudaEngineInner,
         handle: &DeviceTensorId,
+        lock: bool,
     ) -> Result<u64, ExecError> {
         self.validate_handle(handle, None, None, "evict_to_host_ram_cuda")?;
         let byte_len = self.entries[&handle.id].byte_len;
@@ -1491,7 +1492,7 @@ impl DeviceTensorStore {
             detail: "tensor length exceeds usize".to_owned(),
         })?;
         let res = self.ram_to_leave_for(handle, len, "evict_to_host_ram_cuda")?;
-        self.move_to_ram_cuda(cuda, handle, res)
+        self.move_to_ram_cuda(cuda, handle, lock, res)
     }
 
     /// Moves it into RAM that is `reserved` for it. It isn't there yet.
@@ -1500,6 +1501,7 @@ impl DeviceTensorStore {
         &mut self,
         cuda: &CudaEngineInner,
         handle: &DeviceTensorId,
+        lock: bool,
         (reserved, copy): RamToLeaveFor,
     ) -> Result<u64, ExecError> {
         self.validate_handle(handle, None, None, "move_to_ram_cuda")?;
@@ -1508,7 +1510,7 @@ impl DeviceTensorStore {
         let read = || -> Result<_, ExecError> {
             let len = reserved.bytes();
             // So a saved chat can go on lying there once its model leaves.
-            let locked = entry.is_idle().then(|| HostBytes::lock_filled(&cuda.driver_arc(), cuda.context_handle(), len, zero_by_threads)).flatten();
+            let locked = (lock || entry.is_idle()).then(|| HostBytes::lock_filled(&cuda.driver_arc(), cuda.context_handle(), len, zero_by_threads)).flatten();
             let mut bytes = locked.unwrap_or_else(|| vec![0; len].into());
             match &entry.backing {
                 TensorBacking::CudaDevice(buf) => {
