@@ -2176,6 +2176,8 @@ async fn an_upscale_goes_with_the_take_that_another_computer_deleted_for_good() 
     let sha256 = format!("sha256:{}", write_media(&f.b, "png", b"an upscale of it"));
     let (made, file, of) = (id.clone(), sha256.clone(), take.clone());
     edit(&f.b, move |lock, _| {
+        let path = format!("files/{}.png", folder::hex_of(&file));
+        lock.files.insert(file.clone(), folder::File { path, ext: ".png".into(), row: true, ..Default::default() });
         let of = folder::UpscaleOf { take: of, size: "2K".into(), nth: 1 };
         let mut version = folder::Version { id: made, files: BTreeMap::from([("image".to_owned(), file)]), upscale_of: Some(of), ..Default::default() };
         version.number = lock.number_for("one", "image", &version);
@@ -2184,20 +2186,22 @@ async fn an_upscale_goes_with_the_take_that_another_computer_deleted_for_good() 
     for dir in [&f.a, &f.b, &f.a] { f.sync(dir).await; }
     let load = |dir: &FsPath| { let at = dir.join(db::DB); db::load(&db::open(&at).unwrap(), &at).unwrap() };
     let films = |dir: &FsPath| load(dir).lock.asset("one").unwrap().films.iter().map(|film| film.id.clone()).collect::<Vec<_>>();
+    let file = |dir: &FsPath| dir.join(folder::FILES).join(format!("{}.png", folder::hex_of(&sha256)));
     for dir in [&f.a, &f.b] {
-        assert!(load(dir).lock.has_left_alone(), "it's there without its take in {}", dir.display());
-        // As the next change does it, or `upscales::follow` right after the sync.
-        edit(dir, |lock, _| lock.settle_upscales());
+        assert!(file(dir).exists() && load(dir).lock.has_left_alone(), "it's there without its take in {}", dir.display());
+        // As it is right after the sync where the project is open, else as it opens.
+        let folder = folder::Folder::at(dir);
+        crate::project::upscales::follow("synced", &folder).unwrap();
         assert_eq!(films(dir), Vec::<String>::new(), "{}", dir.display());
-        assert!(load(dir).lock.assets.values().any(|held| held.deleted_ms.is_some() && held.files().any(|file| *file == sha256)), "the purge has its file to take");
+        crate::project::purge::purge(&folder, crate::project::now_ms()).unwrap();
+        assert!(!file(dir).exists(), "the purge took its file in {}", dir.display());
     }
     names::settled(&f, &[&f.a, &f.b]).await;
     let c = f.home.path().join("C");
     f.clone_to(&c).await;
     for dir in [&f.a, &f.b, &c] {
-        assert_eq!((films(dir), load(dir).lock.asset("one").unwrap().versions.len()), (vec![], 1), "{}", dir.display());
+        assert_eq!((films(dir), load(dir).lock.asset("one").unwrap().versions.len(), file(dir).exists()), (vec![], 1, false), "{}", dir.display());
     }
-    assert!(!c.join(folder::FILES).join(format!("{}.png", folder::hex_of(&sha256))).exists(), "a clone doesn't have its file");
 }
 
 /// Two computers each have a film made of a shot, and each chooses another of an older one (cl-1845). Both films and both choices are on both computers, a

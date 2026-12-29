@@ -79,11 +79,12 @@ pub(super) async fn bring_back(State(api): State<Arc<Api>>, Path((id, name, upsc
     moved(&api, &id, &name, &upscale, Took::Discarded, Took::Listed)
 }
 
-/// After a sync: a take that another computer has deleted for good takes the upscales with it that were made of it here since.
-pub(super) fn follow(project: &super::Project) -> Result<(), Error> {
-    if project.folder.reading_lock(Lock::has_left_alone)? {
-        project.folder.update_lock(|_| {})?;
-        super::purge::due(&project.id, super::now_ms());
+/// After a sync, or as a project that was closed then opens: a take that another computer has deleted for good takes the upscales with it that
+/// were made of it here since.
+pub(super) fn follow(id: &str, folder: &Folder) -> Result<(), Error> {
+    if folder.reading_lock(Lock::has_left_alone)? {
+        folder.update_lock(|_| {})?;
+        super::purge::due(id, super::now_ms());
     }
     Ok(())
 }

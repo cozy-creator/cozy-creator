@@ -1085,7 +1085,7 @@ async fn sync_project_dir_with_gate(
                     None => merge(&mut |_, commit| commit()),
                 };
                 if let (Ok(_), Some(project)) = (&merged, &open) {
-                    super::upscales::follow(project)?;
+                    super::upscales::follow(&project.id, &project.folder)?;
                 }
                 merged
             })
