@@ -2745,10 +2745,7 @@ pub(super) async fn prepare_resume(
         state.hub = req.hub;
     }
     state.status = DirectorLoopStatus::Running;
-    state.status_message = format!(
-        "Resumed director loop ({}/{} renders used).",
-        state.renders_used, state.max_renders
-    );
+    state.status_message = "Running director loop.".to_owned();
     save_state(project, &state)?;
     let view = state.to_view();
     keyed::answering(axum::http::StatusCode::OK, &view);
@@ -3464,14 +3461,23 @@ async fn run_approved_loop(
             .filter(|s| !state.accepted_shots.contains(&name_key(s)))
             .cloned()
             .collect();
+        let unwatched: Vec<&str> = remaining
+            .iter()
+            .filter(|shot| state.latest_film_by_shot.get(&name_key(shot)).is_some_and(|film| !state.watched_films.contains(&(name_key(shot), film.clone()))))
+            .map(String::as_str)
+            .collect();
         let prompt = format!(
-            "{}\n\n[Approved Director Loop]\nApproved shots: {}\nRemaining unaccepted shots: {}\nRenders used: {}/{}\nMax retries per shot: {}\nBegin executing the approved loop in topological order.",
+            "{}\n\n[Approved Director Loop]\nApproved shots: {}\nRemaining unaccepted shots: {}\nRenders used: {}/{}\nMax retries per shot: {}\nRendered, and to be watched first: {}\nBegin executing the approved loop in topological order.",
             sync.told,
             state.allowed_shots.join(", "),
             remaining.join(", "),
             state.renders_used,
             state.max_renders,
             state.max_retries_per_shot,
+            match unwatched.is_empty() {
+                true => "none".to_owned(),
+                false => unwatched.join(", "),
+            },
         );
         msgs.push(json!({ "role": "user", "text": prompt }));
         (msgs, ord, after)
