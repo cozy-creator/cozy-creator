@@ -128,6 +128,10 @@
   padding: 8px 14px;
   font-size: 19px;
 }
+.focus-heading > .focus-more .icon {
+  width: 20px;
+  height: 20px;
+}
 .focus-heading-actions {
   flex: none;
   display: inline-flex;
