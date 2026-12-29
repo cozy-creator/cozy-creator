@@ -401,6 +401,52 @@ fn a_project_of_v0_1_0_stays_as_it_is_until_its_first_edit() {
 }
 
 #[test]
+fn an_older_projects_history_and_director_chat_stay_as_its_tables_go() {
+    let op = |id: u64, scope: &str| OpRow {
+        uid: format!("op-{id}"),
+        id,
+        at_ms: id as i64,
+        by: r#"{"via":"page"}"#.into(),
+        words: format!("change {id}"),
+        edits: "[]".into(),
+        changes: "[]".into(),
+        undone: None,
+        scope: scope.into(),
+    };
+    let turn = |id: &str, ord: i64| DirectorTurnRow { box_id: "box-1".into(), turn_id: id.into(), ord, after_id: None, record: format!(r#"{{"question":"{id}"}}"#) };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(DB);
+    let mut conn = current(&path);
+    let before = load(&conn, &path).unwrap();
+    let mut after = changed(&before, "with a chat");
+    let extra = Extra { ops: vec![op(1, "canvas"), op(2, "node:box-1")], director_turns: vec![turn("first", 1), turn("second", 2)], ..Default::default() };
+    commit(&mut conn, &path, &before, &mut after, &extra, vec![], || (), || ()).unwrap();
+    as_v0_1_0(&conn, &path);
+    for row in read_document(&conn, &path).unwrap().ops().unwrap() {
+        conn.execute("INSERT INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![row.id as i64, row.at_ms, row.by, row.words, row.edits, row.changes, row.undone, row.scope]).unwrap();
+    }
+    drop(conn);
+
+    let mut conn = open(&path).unwrap();
+    let before = load(&conn, &path).unwrap();
+    let mut after = before.clone();
+    let extra = Extra { ops: vec![op(3, "node:box-1")], director_turns: vec![turn("third", 3)], director_turn_ids_gone: vec![("box-1".into(), "first".into())], ..Default::default() };
+    commit(&mut conn, &path, &before, &mut after, &extra, vec![], || (), || ()).unwrap();
+    assert_eq!((stored_as(&conn).unwrap(), has_table(&conn, "ops").unwrap()), (TAILED, false));
+    drop(conn);
+
+    let conn = open(&path).unwrap();
+    let doc = read_document(&conn, &path).unwrap();
+    let mut ops = doc.ops().unwrap();
+    ops.sort_by_key(|row| row.id);
+    assert_eq!(ops.iter().map(|row| (row.id, row.words.as_str(), row.scope.as_str())).collect::<Vec<_>>(), [(1, "change 1", "canvas"), (2, "change 2", "node:box-1"), (3, "change 3", "node:box-1")]);
+    let turns = vec![turn("second", 2), turn("third", 3)];
+    assert_eq!(doc.director_turns().unwrap(), turns);
+    assert_eq!(read_director_turns(&conn, &path, "box-1").unwrap(), turns);
+    assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
+}
+
+#[test]
 fn a_long_tail_is_written_whole_at_the_first_edit_after_it_was_read() {
     for old in [false, true] {
         let temp = tempfile::tempdir().unwrap();
