@@ -1331,6 +1331,13 @@ fn clip_matches_spec(old: &Clip, spec: &ClipSpec, shot_frames: Option<u32>, fps:
     }
 }
 
+/// Whether `new` in the place of `old` shows another shot, or not all that `old` showed of it. Moving it, or showing more, takes nothing away.
+pub(super) fn shows_less(old: &Clip, new: &ClipSpec, fps: Rate) -> bool {
+    name_key(&old.shot_id) != name_key(&new.shot_id)
+        || sec_to_frames(new.in_s.unwrap_or(0.0), fps) > old.start
+        || new.out_s.is_some_and(|out_s| sec_to_frames(out_s, fps) < old.end)
+}
+
 pub(super) fn removed_or_replaced_clips(
     prior_clips: &[Clip],
     new_specs: &[ClipSpec],
@@ -2687,6 +2694,9 @@ pub(super) fn apply_and_validate(
                     &mut errors,
                 ) {
                     if let Some(existing) = edit_sources.iter_mut().find(|e| e.id == built.id) {
+                        if existing.sha256 != built.sha256 {
+                            warnings.push(format!("Replaced {} by another {}. Tell the user (Undo brings it back).", edit_source_display(existing), "source video"));
+                        }
                         *existing = built;
                     } else {
                         edit_sources.push(built);
@@ -2714,6 +2724,9 @@ pub(super) fn apply_and_validate(
                     &mut errors,
                 ) {
                     if let Some(existing) = audio_tracks.iter_mut().find(|a| a.id == built.id) {
+                        if existing.sha256 != built.sha256 {
+                            warnings.push(format!("Replaced {} by another {}. Tell the user (Undo brings it back).", audio_track_display(existing), "sound"));
+                        }
                         *existing = built;
                     } else {
                         audio_tracks.push(built);

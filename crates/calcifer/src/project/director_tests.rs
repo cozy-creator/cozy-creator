@@ -3089,6 +3089,34 @@ impl DirectorModel for Silent {
     }
 }
 
+/// A song, a source video or a clip that takes the place of a person's under its id is a thing taken away, and asked about. The same one set anew,
+/// moved or shown longer isn't.
+#[test]
+fn what_takes_the_place_of_a_persons_is_asked_about() {
+    let hash = |digit: &str| format!("sha256:{}", digit.repeat(64));
+    let plan: Timeline = serde_json::from_value(json!({
+        "version": 2, "fps": { "num": 24, "den": 1 }, "frames": 288,
+        "shots": [{ "id": "a", "frames": 144, "prompt": "A quay." }, { "id": "b", "frames": 144, "prompt": "Gulls." }],
+        "clips": [{ "id": "one", "shot_id": "a", "track": "V1", "at": 0, "in": 24, "out": 120 }, { "id": "two", "shot_id": "b", "track": "V1", "at": 96, "in": 0, "out": 144 }],
+        "edit_sources": [{ "id": "film", "at": 0, "in": 0, "out": 240, "sha256": hash("a"), "source_mention": "<Holiday>" }],
+        "audio_tracks": [{ "id": "song", "at": 0, "in_s": 0.0, "out_s": 8.0, "sha256": hash("b"), "source_mention": "<Waltz>" }]
+    })).unwrap();
+    let takes = |op: Value| {
+        let call = timeline_edit::parse_args(&json!({ "summary": "Set", "ops": [op] }).to_string()).unwrap_or_else(|errors| panic!("{errors:?}"));
+        functions::timeline_takes("Film", Some(&plan), &call.ops, &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new()).map(|takes| takes.does)
+    };
+    let song = |source: &str, at: f64| json!({ "op": "upsert_audio_track", "audio_track": { "id": "song", "source": source, "at_s": at, "in_s": 0.0, "out_s": 8.0 } });
+    let film = |source: &str| json!({ "op": "upsert_edit_source", "edit_source": { "id": "film", "source": source, "at_s": 0.0, "in_s": 0.0, "out_s": 5.0 } });
+    let clip = |shot: &str, at: f64, from: f64, to: f64| json!({ "op": "upsert_clip", "clip": { "id": "one", "shot_id": shot, "track": "V1", "at_s": at, "in_s": from, "out_s": to } });
+    for (op, what) in [(song("<March>", 0.0), "song"), (film("<Wedding>"), "film"), (clip("b", 0.0, 1.0, 5.0), "one"), (clip("a", 0.0, 2.0, 5.0), "one"), (clip("a", 0.0, 1.0, 3.0), "one")] {
+        let does = takes(op.clone()).unwrap_or_else(|| panic!("nobody is asked about {op}"));
+        assert!(does.contains(what), "{does}");
+    }
+    for op in [song("<Waltz>", 2.0), film("<Holiday>"), clip("a", 3.0, 1.0, 5.0), clip("a", 0.0, 0.0, 6.0)] {
+        assert_eq!(takes(op.clone()), None, "{op}");
+    }
+}
+
 /// Where nobody has cut anything, a new plan is laid as it's written: a longer shot is seen whole, what comes behind it moves along, a new one stands
 /// where it's named, and one that's left out leaves no hole.
 #[test]
