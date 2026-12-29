@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use api::{calcifer::goes::{FINDER, FOUND, Still}, error::Error, machine::Priority};
+use api::{calcifer::{Run, goes::{FINDER, FOUND, Still}}, error::Error, machine::Priority};
 use axum::{
     extract::{Path as RoutePath, State},
     http::{HeaderMap, HeaderValue, header},
@@ -260,12 +260,8 @@ impl Walk {
             tokio::task::block_in_place(|| {
                 let _read = access.here();
                 let dir = kept_in()?;
-                for (n, still) in Still::of(&run) {
-                    let Some(one) = whom.get(n) else { continue };
-                    let lost = |why: String| cannot(name, format!("the picture of {} that was found can't be kept: {why}", one.name));
-                    let file = run.output.iter().find(|output| output.name == FOUND && output.index == still.index).and_then(|output| output.path.as_deref());
-                    let file = vault::resolve_path(file.ok_or_else(|| lost("it didn't arrive here".into()))?)?;
-                    keep_cutout(&dir, &one.kept_as(), &file).map_err(|why| lost(why.to_string()))?;
+                keep_found(name, &run, &dir, |n| whom.get(n).map(|one| (one.kept_as(), one.name.as_str())))?;
+                for one in &whom {
                     cut.extend(one.kept(&dir)?.map(|kept| (one.at, kept)));
                 }
                 for one in whom.iter().filter(|one| !cut.contains_key(&one.at)) {
@@ -281,6 +277,19 @@ impl Walk {
         }
         Ok((cut, warnings))
     }
+}
+
+/// Keeps in `dir` what search `run` found, once it's all here (`Host::wait`): `whom` says of the n-th it was asked for what their picture is kept as, and
+/// their name. An error if one that was found can't be kept: that isn't nobody found.
+pub(super) fn keep_found<'a>(name: &str, run: &Run, dir: &Path, whom: impl Fn(usize) -> Option<(String, &'a str)>) -> Result<(), Error> {
+    for (n, still) in Still::of(run) {
+        let Some((key, who)) = whom(n) else { continue };
+        let lost = |why: String| cannot(name, format!("the picture of {who} that was found can't be kept: {why}"));
+        let file = run.output.iter().find(|output| output.name == FOUND && output.index == still.index).and_then(|output| output.path.as_deref());
+        let file = vault::resolve_path(file.ok_or_else(|| lost("it didn't arrive here".into()))?)?;
+        keep_cutout(dir, &key, &file).map_err(|why| lost(why.to_string()))?;
+    }
+    Ok(())
 }
 
 /// `file` as `dir/<name>`, with its own ending, whole or not at all.

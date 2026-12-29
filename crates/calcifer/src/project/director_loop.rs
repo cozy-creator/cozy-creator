@@ -35,7 +35,7 @@ use std::{
 use api::{
     calcifer::{
         MachineKind, MachineState, On, Status as RunStatus,
-        goes::{FINDER, FOUND, Still},
+        goes::FINDER,
         project::{
             Called, DirectorLoopCandidateFilm, DirectorLoopResume, DirectorLoopShot,
             DirectorLoopStart, DirectorLoopStatus, DirectorLoopToggled, DirectorLoopView, Runs,
@@ -67,7 +67,7 @@ use super::{
     director_sync,
     fit, folder::{Folder, Lock, MadeFor, Version},
     format::VIDEO_TIMELINE,
-    functions,
+    functions, host::Host,
     history, keyed, new_key, now_ms, timeline_edit, vault, video_timeline,
 };
 use crate::{
@@ -2257,7 +2257,7 @@ impl LoopExecutor for CalciferLoopExecutor {
         &'a self,
         api: &'a Arc<Api>,
         project: &'a Arc<Project>,
-        _box_name: &'a str,
+        box_name: &'a str,
         _shot_id: &'a str,
         film_sha256: &'a str,
         label: &'a str,
@@ -2308,6 +2308,9 @@ impl LoopExecutor for CalciferLoopExecutor {
             let captured_for_cb = captured_id.clone();
             let active_for_cb = active_run.clone();
             let began_cb = on_run_began.clone();
+            // What it finds stays until it's kept here.
+            let taking = crate::Taking::new(&api.calcifer);
+            let taken = taking.clone();
             let place = Place {
                 project: Some(project.id.clone()),
                 on: quote.target_on.clone(),
@@ -2321,6 +2324,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                     *active_for_cb
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rid.clone());
+                    taken.began(rid);
                     began_cb(rid.as_str());
                 })),
                 ..Default::default()
@@ -2329,7 +2333,10 @@ impl LoopExecutor for CalciferLoopExecutor {
                 ("video".to_owned(), json!(film_sha256)),
                 ("look_for".to_owned(), json!([look])),
             ]);
-            let run_res = vlm::run_call_with_rent(api, place, FINDER, asks, None, false).await;
+            let run_res = match vlm::run_call_with_rent(api, place, FINDER, asks, None, false).await {
+                Ok(run) => Host::new(api).wait(&run.id).await,
+                Err(err) => Err(err),
+            };
             *active_run
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -2350,24 +2357,9 @@ impl LoopExecutor for CalciferLoopExecutor {
                     let _access = vault::admit_root(&project.root).await?;
                     project.require_view()?;
                     let dir = cutouts::cutout_cache_dir(&project.folder, home)?;
-                    let mut kept_sha = None;
-                    for (_n, still) in Still::of(&run) {
-                        if let Some(file) = run
-                            .output
-                            .iter()
-                            .find(|o| o.name == FOUND && o.index == still.index)
-                            .and_then(|o| o.path.as_deref())
-                        {
-                            let file = vault::resolve_path(file)?;
-                            cutouts::keep_cutout(&dir, &key, &file).map_err(|e| {
-                                Error::new(Kind::Internal, "cutout_keep", e.to_string())
-                            })?;
-                            if let Some((sha, _)) = cutouts::find_cached_cutout(&dir, &key)? {
-                                kept_sha = Some(sha);
-                                break;
-                            }
-                        }
-                    }
+                    cutouts::keep_found(box_name, &run, &dir, |_| Some((key.clone(), label)))?;
+                    drop(taking);
+                    let kept_sha = cutouts::find_cached_cutout(&dir, &key)?.map(|(sha, _)| sha);
                     Ok(CutoutOutcome {
                         run_id: Some(rid_str),
                         sha256: kept_sha.clone(),
