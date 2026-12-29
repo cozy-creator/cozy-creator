@@ -3053,6 +3053,12 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
     entry.package.clone()
 }
 
+/// The open projects are read again, as a package came: a word that nothing knew may be its.
+pub(crate) fn package_came(api: &Api) {
+    api.projects.heard_changes.fetch_add(1, Ordering::Relaxed);
+    api.projects.now_open().iter().for_each(|project| crate::events::project_settled(&project.folder.dir));
+}
+
 /// Keeps `package`'s tags, and what its function outputs, in the lock for what reads the project. Whether that says what asset `i` is for the first time.
 fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Package) -> bool {
     let (key, tags, makes) = (doc.assets[i].tool.clone().unwrap_or_default(), package.reserved(), package.named_kind());
@@ -4399,7 +4405,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             (digest, snapshot, None)
         }
     };
-    let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
+    let doc = workflows::asked(&api, &project.folder, &written).map_err(Refusal)?;
     let target = Target { on, hub, any };
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);

@@ -173,6 +173,9 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let box_ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect();
     let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
     let doc = Doc::of(folder, &written, &lock)?;
+    if super::workflows::learns(api, folder, &doc) {
+        return read_model(api, project, rev, heard, prev);
+    }
     let heads = (*heads).clone();
     let stand = doc.stand(&lock);
     let mut warnings = Vec::from_iter(folder.unread_said(&lock)?);

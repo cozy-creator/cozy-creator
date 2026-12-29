@@ -102,7 +102,7 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
         super::take_with::put(api, &project.folder, &asked.names, with, &mut written).await.map_err(Refusal)?;
     }
     let (targets, boxes, dir) = {
-        let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
+        let doc = super::workflows::asked(api, &project.folder, &written).map_err(Refusal)?;
         let mut targets: BTreeMap<String, Vec<(String, String, Map<String, Value>)>> = BTreeMap::new();
         let mut boxes = vec![];
         for i in rendered(&doc, asked) {

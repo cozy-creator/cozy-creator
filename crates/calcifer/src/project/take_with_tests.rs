@@ -61,6 +61,42 @@ async fn retried(film: &Film, run: &RunRow) {
     assert!(said.status().is_success(), "{}", said.text().await.unwrap());
 }
 
+/// A word that nothing knows is refused, not rendered as a plain mention. The installed package that declares it makes it known, in a box of any model:
+/// the best ranked of two, and for good, also where the package isn't.
+#[test]
+fn an_installed_packages_word_runs_it_in_any_models_box() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        has_a_clip(&film);
+        film.asks(Method::POST, "assets", json!({"name": "clean", "exact": true, "tool": "minimax-h3", "fields": {"prompt": "<Enhance:Movie>"}})).await;
+        let runs = async || film.asks(Method::GET, "assets/clean", json!({})).await["asset"]["runs"].clone();
+        let model = async || { super::model::of(&film.api, &film.project).await.unwrap(); };
+        model().await;
+        assert_eq!(runs().await["refused"], "Nothing here knows Enhance. Write <Movie> to mention it.");
+        let said = reqwest::Client::new().post(format!("{}/runs", film.at)).json(&json!({"names": ["clean"], "on": ["rental"]})).send().await.unwrap().text().await.unwrap();
+        film.is_over().await;
+        assert!(film.project.jobs.board().jobs.iter().all(|job| job.run.is_none()), "{said}");
+
+        for (package, rank) in [("acme/a-plain", 1), ("acme/clean", 9)] {
+            let function = json!({"name": "sharpen", "module": "clean", "export": "sharpen", "tool": {"label": "Enhance", "router_priority": rank},
+                "workflows": [{"keyword": "Enhance", "does": "sharper", "field": "video", "kinds": ["video"], "on_take": true}],
+                "request": {"fields": [{"name": "video", "type": {"asset": "video"}, "required": true}]}, "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]}});
+            film.api.packages.install(crate::packages_store::InstallInput { package: package.into(), version: "1.0.0".into(), summary: "Clean".into(), wasm_bytes: b"\0asm\x01\0\0\0".to_vec(),
+                expected_sha256: None, interface_doc: json!({"format": "cozy.package/1", "package": package, "release": "1.0.0", "functions": [function]}), wit_version: None, signature: None, origin: None }).unwrap();
+        }
+        super::package_came(&film.api);
+        model().await;
+        let known = runs().await;
+        assert_eq!((&known["tool"], &known["by"], &known["keyword"], &known["on"]), (&json!("acme/clean/sharpen"), &json!("keyword"), &json!("Enhance"), &json!("Movie")), "{known}");
+        let doc = super::Doc::load(&film.project.folder).unwrap();
+        let clean = &doc.assets[doc.find("clean").unwrap()];
+        assert_eq!((clean.named(), &clean.inputs["video"], clean.inputs.get("prompt")), ("minimax-h3", &json!("<Movie>"), None));
+        assert_eq!(doc.workflows.keys().collect::<Vec<_>>(), ["acme/clean"]);
+    });
+}
+
 /// A part of a finished clip is made anew in its own box: failed, canceled and asked again it's the same action each time, and nothing of it
 /// is in the box, whose pick stays.
 #[test]
