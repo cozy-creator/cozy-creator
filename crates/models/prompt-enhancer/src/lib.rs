@@ -664,7 +664,10 @@ fn without_slips(text: &str, bundle: &PromptBundle) -> String {
     let mut text = text.to_owned();
     for asset in bundle.available_assets.iter().filter(|asset| !asset.is_selectable_reference() && bundle.find_asset(&asset.id).is_none()) {
         let name = match asset.role {
-            AssetRole::Edit => "the guide plate".to_owned(),
+            AssetRole::Edit if asset.kind.eq_ignore_ascii_case("video") => "the guide plate".to_owned(),
+            AssetRole::Edit => "the source image".to_owned(),
+            AssetRole::FirstFrame => "the first frame".to_owned(),
+            AssetRole::LastFrame => "the last frame".to_owned(),
             _ => format!("the {}", asset.id.replace('_', " ")),
         };
         text = text.replace(&format!("<{}>", asset.id), &name);
@@ -3019,15 +3022,15 @@ N/A";
         assert!(told("<Subject 1>: her face.\n<Subject 2>: his face.") && !told("<Subject 1> and <Subject 2>: both faces."));
     }
 
-    /// What a first frame or a speaker's mark in the wrong place is worth: no second answer.
+    /// A first frame or a speaker's mark in the wrong place needs no second answer, whatever name the frame's slot has.
     #[test]
     fn a_frame_cited_like_a_picture_and_a_mark_within_a_line_are_put_right() {
         let dir = tempfile::tempdir().expect("tempdir");
         let request = json!({
             "prompt": "She says: \"Hello.\"", "target_model": "minimax-h3/generate", "prompt_form": "h3_sections",
-            "available_assets": [{"id": "first_frame", "kind": "image", "role": "first_frame", "asset": "sha256:1111", "locked_include": true, "slot_only": true}],
+            "available_assets": [{"id": "slot.first_frame", "kind": "image", "role": "first_frame", "asset": "sha256:1111", "locked_include": true, "slot_only": true}],
         });
-        let prompt = json!({"integrated_multimodal_description": "[Shot 1] The woman in <first_frame> (S1) says: <d>[English] (S1) Hello.</d>", "overall_soundscape": "Wind.", "non_diegetic_music": "N/A"});
+        let prompt = json!({"integrated_multimodal_description": "[Shot 1] The woman in <slot.first_frame> (S1) says: <d>[English] (S1) Hello.</d>", "overall_soundscape": "Wind.", "non_diegetic_music": "N/A"});
         let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [planned(&[], prompt)], "finish_reason": "stop"}));
         assert_eq!(made.unwrap()["prompt"], "integrated_multimodal_description: [Shot 1] The woman in the first frame (S1) says: <d>[English] Hello.</d>\n\noverall_soundscape: Wind.\n\nnon_diegetic_music: N/A");
         assert_eq!(calls.len(), 1);
