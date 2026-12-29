@@ -88,8 +88,8 @@ const CRDT_SCHEMA: &str = "
 /// What each edit added to the document since it was last written whole (cl-1600): its stream is the snapshot and then these, in order.
 /// `heads` is where the document stands after the row, `length` how much all rows up to it hold.
 const TAIL: &str = "CREATE TABLE crdt_tail (n INTEGER PRIMARY KEY, bytes BLOB NOT NULL, heads TEXT NOT NULL, length INTEGER NOT NULL) STRICT;";
-/// How the document is stored (`crdt_document.format`): all in its snapshot, as v0.1.0 has it, or with `crdt_tail`. The first edit takes a
-/// project from the one to the other, and v0.1.0 then says that it needs an update.
+/// How the document is stored (`crdt_document.format`): all in its snapshot, as Cozy did it before cl-1600, or with `crdt_tail`. The first
+/// edit takes a project from the one to the other, and a Cozy from before then says that it needs an update.
 const WHOLE: i64 = 1;
 pub(super) const TAILED: i64 = 2;
 /// A stream this much longer than its snapshot is written whole at the first edit after it was read: 1 MB. (A test's debug build takes minutes to write that.)
@@ -1092,7 +1092,7 @@ fn rows_differ(rows: &Stored, document: &Stored) -> Vec<String> {
     found
 }
 
-/// The document's whole stream, and how much of it was added since it was last written whole: all of it, as far as v0.1.0's tells.
+/// The document's whole stream, and how much of it was added since it was last written whole: all of it, as far as one all in its snapshot tells.
 struct Stream {
     format: i64,
     bytes: Vec<u8>,
@@ -1127,7 +1127,7 @@ fn read_document(conn: &Connection, at: &Path) -> Result<crdt::Document, Error> 
     Ok(doc)
 }
 
-/// From now on each edit is a row. What nothing reads goes with it: the changes beside the document, unless one isn't in it, and v0.1.0's other tables.
+/// From now on each edit is a row. What nothing reads goes with it: the changes beside the document, unless one isn't in it, and the older form's other tables.
 fn tailed(tx: &Transaction<'_>, at: &Path, doc: &mut crdt::Document) -> Result<(), Error> {
     let e = |error| sql(at, error);
     if stored_as(tx).map_err(e)? == TAILED {
@@ -1144,7 +1144,7 @@ fn tailed(tx: &Transaction<'_>, at: &Path, doc: &mut crdt::Document) -> Result<(
         0 => tx.execute_batch("DROP TABLE IF EXISTS crdt_changes;").map_err(e)?,
         missing => {
             tracing::warn!("a project: {missing} of the changes kept beside its document aren't in it; they stay in crdt_changes_apart");
-            // Not under its name: a v0.1.0 that has the project open writes there first, and so writes nothing.
+            // Not under its name: a Cozy from before that has the project open writes there first, and so writes nothing.
             tx.execute_batch("ALTER TABLE crdt_changes RENAME TO crdt_changes_apart;").map_err(e)?;
         }
     }
@@ -1214,9 +1214,9 @@ pub(super) fn set_document(conn: &Connection, doc: &mut automerge::AutoCommit) {
     conn.execute("DELETE FROM crdt_tail", []).unwrap();
 }
 
-/// The project as v0.1.0 stores it, with its tables.
+/// The project as it's stored all in its snapshot (`WHOLE`), with that form's tables.
 #[cfg(test)]
-pub(super) fn as_v0_1_0(conn: &Connection, at: &Path) {
+pub(super) fn as_whole(conn: &Connection, at: &Path) {
     let Stream { bytes, heads, .. } = stream(conn, at).unwrap();
     let mut doc = read_document(conn, at).unwrap();
     conn.execute_batch("DROP TABLE crdt_tail;

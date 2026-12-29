@@ -24,7 +24,7 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 
 ## Schema
 
-The schema's number (`user_version`) is 1. Cozys up to v0.29.0 went up to 7 before it began again, so the next change of it is number 8; the document's `format` is 1 in a project of v0.1.0 and 2 from its first edit since (below), and its next is 3. A project with a higher number than those is refused as one that a newer Cozy has changed, and nothing in it is touched.
+The schema's number (`user_version`) is 1. Cozys up to v0.29.0 went up to 7 before it began again, so the next change of it is number 8; the document's `format` is 2, or 1 in a project that no Cozy with `crdt_tail` has edited yet (below), and its next is 3. A project with a higher number than those is refused as one that a newer Cozy has changed, and nothing in it is touched.
 
 | Table | Row |
 |---|---|
@@ -56,7 +56,7 @@ its retained versions keep original text, input digest, files, seed, tool, picku
 
 **An edit is a row (cl-1600).** The document's stream is `crdt_document.snapshot` and then the rows of `crdt_tail` in their order, read in one transaction. An edit adds one row in its own transaction and leaves the snapshot alone, so what it writes doesn't grow with the project. A stream more than 1 MB longer than its snapshot is written whole again at the first edit after it was read from the file, in a transaction before that edit's and only once it was read back and says the same; if that fails or another program is writing, everything stays as it was and the edit goes on. A sync that brings changes writes it whole, too.
 
-A project of v0.1.0 (`format` 1) has all of its stream in the snapshot. It's read as it is, and looking at it changes nothing; its first edit or sync adds `crdt_tail`, sets `format` to 2 and drops the tables nothing reads (`crdt_changes`, `ops`, `run_files`, `project_diagnostics`, `project_headers`, `journal_migrations`), in the same transaction. From then on v0.1.0 says that a newer Cozy changed it, and doesn't open it. What's deleted from the file is overwritten there (`secure_delete`); the document itself keeps its history, with the words of deleted boxes, for undo and for syncing.
+A project with `format` 1 is from a Cozy before `crdt_tail` and has all of its stream in the snapshot. It's read as it is, and looking at it changes nothing; its first edit or sync adds `crdt_tail`, sets `format` to 2 and drops the tables nothing reads (`crdt_changes`, `ops`, `run_files`, `project_diagnostics`, `project_headers`, `journal_migrations`), in the same transaction. From then on a Cozy from before says that a newer one changed it, and doesn't open it. What's deleted from the file is overwritten there (`secure_delete`); the document itself keeps its history, with the words of deleted boxes, for undo and for syncing.
 
 `project/crdt.rs` maps boxes, assets, versions, canvas and history by permanent IDs rather than names or local display numbers.
 Explicit presence tombstones retain concurrently written children. The document uses native maps/lists/scalars, not one opaque JSON

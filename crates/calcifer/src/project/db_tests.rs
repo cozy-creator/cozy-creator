@@ -359,13 +359,13 @@ fn an_edit_writes_a_row_and_leaves_the_snapshot() {
 }
 
 #[test]
-fn a_project_of_v0_1_0_stays_as_it_is_until_its_first_edit() {
+fn an_older_project_stays_as_it_is_until_its_first_edit() {
     for missing in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(DB);
         let mut conn = current(&path);
-        edited(&mut conn, &path, "written in v0.1.0");
-        as_v0_1_0(&conn, &path);
+        edited(&mut conn, &path, "written before");
+        as_whole(&conn, &path);
         conn.execute("INSERT INTO ops (id, seq, at_ms, by, words, edits, changes) VALUES (1, 1, 1, 'page', ?1, '[]', '[]')", [format!("juniper lantern {}", noise(0, 20_000))]).unwrap();
         if missing {
             conn.execute("INSERT INTO crdt_changes (hash, seq, actor, bytes) VALUES (?1, 1, 'x', X'00')", ["ab".repeat(32)]).unwrap();
@@ -375,7 +375,7 @@ fn a_project_of_v0_1_0_stays_as_it_is_until_its_first_edit() {
         drop(conn);
 
         let mut conn = open(&path).unwrap();
-        assert_eq!(load(&conn, &path).unwrap().written.boxes[0].fields[0].1, serde_json::json!("written in v0.1.0"));
+        assert_eq!(load(&conn, &path).unwrap().written.boxes[0].fields[0].1, serde_json::json!("written before"));
         assert_eq!(identity(&conn), Some(("project-current".into(), "Current".into())));
         assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
         assert_eq!((stored_as(&conn).unwrap(), has_table(&conn, "crdt_changes").unwrap(), has_table(&conn, "crdt_tail").unwrap()), (WHOLE, true, false), "read, and nothing else");
@@ -421,7 +421,7 @@ fn an_older_projects_history_and_director_chat_stay_as_its_tables_go() {
     let mut after = changed(&before, "with a chat");
     let extra = Extra { ops: vec![op(1, "canvas"), op(2, "node:box-1")], director_turns: vec![turn("first", 1), turn("second", 2)], ..Default::default() };
     commit(&mut conn, &path, &before, &mut after, &extra, vec![], || (), || ()).unwrap();
-    as_v0_1_0(&conn, &path);
+    as_whole(&conn, &path);
     for row in read_document(&conn, &path).unwrap().ops().unwrap() {
         conn.execute("INSERT INTO ops (id, seq, at_ms, by, words, edits, changes, undone, scope) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![row.id as i64, row.at_ms, row.by, row.words, row.edits, row.changes, row.undone, row.scope]).unwrap();
     }
@@ -460,7 +460,7 @@ fn a_long_tail_is_written_whole_at_the_first_edit_after_it_was_read() {
         }
         assert!(count(&conn, "crdt_tail") >= 5, "none in the middle of the work");
         if old {
-            as_v0_1_0(&conn, &path);
+            as_whole(&conn, &path);
         }
         let long = stream(&conn, &path).unwrap();
         assert!(long.added > FOLD, "{}", long.added);
@@ -476,7 +476,7 @@ fn a_long_tail_is_written_whole_at_the_first_edit_after_it_was_read() {
         assert!(fold(&conn, &path, before.crdt.as_deref().unwrap()).is_err());
         other.execute_batch("ROLLBACK").unwrap();
         assert!(stream(&conn, &path).unwrap().bytes == long.bytes);
-        // Nor is it written whole where there's only room for the edit, which goes on. (What a project of v0.1.0 drops makes room.)
+        // Nor is it written whole where there's only room for the edit, which goes on. (What an older project drops makes room.)
         if !old {
             let full = temp.path().join("full.db");
             conn.execute("VACUUM INTO ?1", [full.to_str().unwrap()]).unwrap();
