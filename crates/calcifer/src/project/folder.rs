@@ -2717,6 +2717,12 @@ impl Folder {
         self.reading_db(|conn| db::read_director_turns(conn, &db_path, box_id))?
     }
 
+    /// The boxes with a Director Chat.
+    pub(super) fn director_boxes(&self) -> Result<BTreeSet<String>, Error> {
+        let db_path = self.db();
+        self.reading_db(|conn| db::director_boxes(conn, &db_path))?
+    }
+
     /// Read persisted Autonomous Director Loop state JSON for `box_id` (`cl-1848`).
     pub(super) fn director_loop(&self, box_id: &str) -> Result<Option<String>, Error> {
         let db_path = self.db();

@@ -3554,6 +3554,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         unseen: vec![],
         drafts: None,
         enhancing: None,
+        director: None,
     }
 }
 

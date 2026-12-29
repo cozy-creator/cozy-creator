@@ -59,7 +59,7 @@ pub(super) fn asked(api: &Arc<Api>, folder: &Folder, written: &Written) -> Resul
 }
 
 /// Keeps in the project the installed packages that do what its boxes ask for and nothing it knows does, `<Enhance:Photo>`: the best ranked for each
-/// word. Every computer that has the project then reads the words alike. Whether there was one.
+/// word. It's kept on this computer, like all that a project has read of a package. Whether there was one.
 pub(super) fn learns(api: &Arc<Api>, folder: &Folder, doc: &Doc) -> bool {
     let mut found = std::collections::BTreeMap::new();
     for (i, asset) in doc.assets.iter().enumerate().filter(|(_, asset)| asset.refused.is_some()) {

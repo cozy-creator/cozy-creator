@@ -131,15 +131,12 @@ pub const MENTION_UNUSED: &str = "mention_unused";
 /// retry` and the page's Retry ask it again where it finishes soonest now.
 pub const MACHINE_LOST: &str = "machine_lost";
 
-/// A run that has not moved: since when, on which machine, and what that machine costs an hour
-/// (none: not a rental, or its Hub has not said).
+/// A run that has not moved: since when, and on which machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Stalled {
     pub since_ms: i64,
     pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd_micros_per_hour: Option<i64>,
 }
 
 /// A local file a run reads.
