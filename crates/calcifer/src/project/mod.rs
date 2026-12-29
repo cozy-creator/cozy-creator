@@ -8587,8 +8587,11 @@ impl Walk {
             () = self.canceled(&key) => return Ok(()),
         };
         match &sent {
-            // The summary it waited for saw the stop first.
-            Err(error) if error.code == chat_fit::STOPPED => return Ok(()),
+            // The summary it waited for saw the stop first. A lock ends the runs before it cancels what else goes on: caught by that, the question
+            // ends as anything does that's just being sent (`failed_of`), whatever hides the project by now.
+            Err(error) if error.code == chat_fit::STOPPED => {
+                return if vault::hidden(&self.project.root) { Err(Error::new(Kind::Conflict, "project_locked", BY_LOCK)) } else { Ok(()) };
+            }
             // What it asked on its way, its prompt's rewrite or Auto's choice, came back from a machine that ended (cl-1799): it's still owed,
             // has its turn again, and the next plan says what it waits for. As often as a new rental never comes, else a few times.
             Err(error) if error.code == UNSENT && (error.metadata.is_some() || self.place_again(&key)) => {
