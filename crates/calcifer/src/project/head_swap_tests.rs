@@ -114,10 +114,7 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
             let says = told.contains(&format!("{name}'s Edit was Head swap, which MiniMax H3 no longer has. The prompt rewriter chose Character swap."));
             assert_eq!(says, name == "Rewritten", "{name}: {told}");
         }
-        // Taking over an old take's settings saves the kind that's gone with its words; another word there is a mistake.
         patched(&api, &project, "Rewritten", json!({"edit": "head_swap", "prompt": "<Performer>'s face is his."})).await;
-        let typo = axum::body::Bytes::from(json!({"fields": {"edit": "head_swop"}}).to_string());
-        assert!(super::assets::patch(State(api.clone()), Path((project.id.clone(), "Rewritten".to_owned())), Ok(typo)).await.is_err());
         // Qwen4 leaves out what isn't called for: that's no choice, and it isn't made as the default.
         let ask = json!({"names": ["Rewritten"], "on": ["rental"]});
         let before: BTreeSet<u64> = runs(&api, &project).await.iter().map(|run| run.number).collect();
@@ -143,8 +140,16 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
         let mut file = read["nodes"].clone();
         for node in file.as_object_mut().unwrap().values_mut() { node.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "approved" | "takes")) }
         file["Plain"]["minimax-h3/edit"]["prompt"] = json!("As a woodcut.");
-        let applied = super::apply::apply(State(api.clone()), Path(project.id.clone()), Ok(axum::body::Bytes::from(json!({"nodes": file}).to_string()))).await.map_err(|refused| refused.0).unwrap().0;
+        let applies = async |nodes: Value| {
+            let body = axum::body::Bytes::from(json!({"nodes": nodes}).to_string());
+            super::apply::apply(State(api.clone()), Path(project.id.clone()), Ok(body)).await.map_err(|refused| refused.0).unwrap().0
+        };
+        let applied = applies(file).await;
         assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        assert!(serde_json::to_string(&applied).unwrap().contains("head_swap is no longer available"), "{applied:?}");
+        // Another word is a mistake, and refused.
+        let typo = applies(json!({"Plain": {"kind": "video", "minimax-h3/edit": {"edit": "head_swop"}}})).await;
+        assert!(typo.errors.iter().any(|error| error.message.contains("character_swap")), "{typo:?}");
         let now = |node: Value| (node["minimax-h3/edit"]["edit"].clone(), node["minimax-h3/edit"]["prompt"].clone());
         assert_eq!(now(node(&api, &project, "Rewritten").await), (json!("head_swap"), json!("<Performer>'s face is his.")));
         assert_eq!(now(node(&api, &project, "Plain").await), (json!("style_transfer"), json!("As a woodcut.")));

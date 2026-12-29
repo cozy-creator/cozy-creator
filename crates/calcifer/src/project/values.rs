@@ -78,8 +78,8 @@ fn number(field: &ToolField, value: &Value) -> Option<(Value, Vec<String>)> {
 
 /// One of its options: the option itself. Presets also take a number within a thousandth of one as that one (29.97 is NTSC's
 /// 30000/1001), and keep what their tool can use, said; anything else is refused.
-/// Choices that a tool had once, by field. One is saved as it is, in a file that somebody applies again or with the settings of an old take, and its
-/// render asks for another; another word is a mistake.
+/// Choices that a tool had once, by field. One in a file that's applied stays as it is, so that it holds up nothing else in the file, and its box's
+/// render asks for another. Any other word is a mistake.
 const GONE: &[(&str, &str)] = &[("edit", "head_swap")];
 
 fn choice(field: &ToolField, value: &Value, reads: Reads) -> Result<(Value, Vec<String>), String> {
