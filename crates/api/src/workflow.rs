@@ -531,8 +531,8 @@ mod tests {
         };
         let installed = [named("acme/clean", "Enhance"), named("acme/large", "Upscale"), named("acme/large", "Motion"), named("acme/large", "Edit"), named("acme/large", "First-Frame")];
         let refused = |keyword: &str| of("ltx-2.5").runs_among(&installed, "video", None, &[Mentioned { prefix: Some(keyword), name: "Video1", kind: "video" }], None).map(|runs| runs.unwrap().function).map_err(|why| why.message.clone());
-        // A word that's in use already is no other maker's.
-        assert_eq!((refused("Motion"), refused("Edit"), refused("First-Frame")), (Err("Nothing here knows Motion.".into()), Ok("generate".into()), Ok("generate".into())));
+        // A word that's in use already is no other maker's, also where this model has no such field.
+        assert_eq!((refused("Motion"), refused("Edit"), refused("First-Frame")), (Err("Nothing here knows Motion.".into()), Ok("generate".into()), Err("Nothing here knows First-Frame.".into())));
         let says = |keyword: &str| of("ltx-2.5").runs_among(&installed, "video", None, &[Mentioned { prefix: Some(keyword), name: "Video1", kind: "video" }], None).unwrap().unwrap().function;
         assert_eq!(says("Enhance"), "acme/clean/sharpen");
         assert_eq!(says("Upscale"), of("ltx-2.5").runs("video", None, &[word("Upscale:Video1", "video")], None).unwrap().unwrap().function);
