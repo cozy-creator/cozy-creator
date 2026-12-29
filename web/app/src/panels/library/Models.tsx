@@ -21,13 +21,16 @@ function useFollowRun() {
   return ({ run }: Submitted) => navigate(to(run.project_id ? `runs/${run.number}` : `machines/${run.machine ?? "local"}`))
 }
 
+/** Said over a list of models that this computer keeps the cards of. */
+export const SEEN_HERE = "The Hub isn't answering. These are the models this computer has seen. There may be newer versions, and others."
+
 export function Models() {
   const { client } = useConnection()
   const to = useTo()
   const [typed, setTyped] = useState("")
   const q = useDeferredValue(typed.trim())
   const [showNsfw] = useShowNsfw()
-  const { items: models, loaded, updating, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
+  const { items: models, pages, loaded, updating, error, remaining, hasMore, loadingMore, loadMore } = useOffsetList({
     queryKey: ["models", q, showNsfw],
     pageSize: MODELS_PAGE,
     fetchPage: (offset, signal) => client.models(q, MODELS_PAGE, signal, { noTag: showNsfw ? undefined : NSFW, offset }),
@@ -41,6 +44,7 @@ export function Models() {
         <input className="field wide" aria-label="Search models" placeholder="Search models, tags, or org/name" spellCheck={false} value={typed} onChange={(event) => setTyped(event.target.value)} />
       </div>
       <Failure error={error} lead="Couldn't search models" />
+      {pages?.some((page) => page.kept) && <p className="muted">{SEEN_HERE}</p>}
       <ul className={updating ? "list is-updating" : "list"}>
         {models
           .filter((found) => showNsfw || !isNsfw(found.tags))
@@ -294,6 +298,7 @@ export function ModelDrawer() {
   return (
     <LibraryFrame on="models" title={shown(name)} back={to("models")}>
       <Failure error={error} lead={`Couldn't load ${shown(name)}`} />
+      {data?.kept && <p className="muted">The Hub isn&apos;t answering. This is what this computer has seen of it. There may be newer versions.</p>}
       {data && (
         <p className="muted">
           {[familyLine(data), data.author && `by ${data.author.name}${data.author.parked ? " (not claimed)" : ""}`, data.triggers?.length && `${data.triggers.length > 1 ? "triggers" : "trigger"}: ${data.triggers.map((trigger) => `“${trigger}”`).join(", ")}`, data.strength !== undefined && data.strength !== null && `strength ${data.strength}`, data.source && `from ${data.source}`]
@@ -334,7 +339,7 @@ export function ModelDrawer() {
           onDone={follow}
         />
       </Section>
-      <Section title="Releases">{data && <Releases detail={data} signedIn={signedIn} onDone={again} />}</Section>
+      {!data?.kept && <Section title="Releases">{data && <Releases detail={data} signedIn={signedIn} onDone={again} />}</Section>}
       {signedIn && (
         <>
           {dev && (

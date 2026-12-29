@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -73,14 +73,48 @@ const READ_AT_MOST: u32 = 1000;
 /// How many cards a search reads at once.
 const CARDS: usize = 16;
 
-/// `GET /v1/models`: one row per model, its card read for its newest release and lanes, all at once.
+/// `GET /v1/models`: one row per model, its card read for its newest release and lanes, all at once. Where the Hub can't be reached, the models
+/// that this computer keeps the cards of.
 pub(super) async fn search(
     State(api): State<Arc<Api>>,
     query: Result<Query<Search>, QueryRejection>,
 ) -> Result<Json<ModelSearch>, Refusal> {
     let Query(ask) = query?;
     let hub = origin(&api, ask.hub.as_deref())?;
-    let client = reader(&api, &hub)?;
+    match search_there(&api, &hub, &ask).await {
+        Err(Refusal(why)) if why.kind == Kind::Unavailable => search_kept(&api, &hub, &ask).map(Json).ok_or(Refusal(why)),
+        answered => answered,
+    }
+}
+
+/// `search` among what this computer keeps. None: it keeps nothing.
+fn search_kept(api: &Api, hub: &Origin, ask: &Search) -> Option<ModelSearch> {
+    let entries = api.machines.hubs.model_tags.entries_for_hub(hub.as_str());
+    if entries.is_empty() {
+        return None;
+    }
+    let words = ask.q.as_deref().unwrap_or_default().to_lowercase();
+    let is = |wanted: &Option<String>, held: &Option<String>| {
+        let wanted = wanted.as_deref().map(str::trim).filter(|wanted| !wanted.is_empty());
+        wanted.is_none_or(|wanted| held.as_deref().is_some_and(|held| held.eq_ignore_ascii_case(wanted)))
+    };
+    let (tags, no_tags) = (listed(ask.tag.as_deref()), listed(ask.no_tag.as_deref()));
+    let expert = wants_expert(ask.include_expert, ask.include.as_deref());
+    let models: Vec<FoundModel> = entries.into_iter()
+        .filter(|held| words.split_whitespace().all(|word| std::iter::once(&held.model).chain(&held.tags).any(|said| said.to_lowercase().contains(word))))
+        .filter(|held| tags.iter().all(|tag| held.tags.contains(tag)) && !no_tags.iter().any(|tag| held.tags.contains(tag)))
+        .filter(|held| is(&ask.family, &held.family) && is(&ask.role, &held.role))
+        .map(|held| FoundModel {
+            model_kind: held.kind(), content_kind: held.content_kind(), model: held.model, role: held.role, family: held.family, tags: held.tags, triggers: held.triggers, strength: held.strength,
+            expert: held.expert.filter(|_| expert), ..Default::default()
+        })
+        .collect();
+    let total = models.len() as i64;
+    Some(ModelSearch { kept: true, ..page(models, total, ask.offset, ask.limit.unwrap_or(20).clamp(1, 100), false) })
+}
+
+async fn search_there(api: &Arc<Api>, hub: &Origin, ask: &Search) -> Result<Json<ModelSearch>, Refusal> {
+    let client = reader(api, hub)?;
     let limit = ask.limit.unwrap_or(20).clamp(1, 100);
     let wanted = ask.offset.saturating_add(limit);
     let role = ask.role.as_deref().map(str::trim).filter(|role| !role.is_empty());
@@ -113,7 +147,7 @@ pub(super) async fn search(
             names.len() - before
         };
         loop {
-            let answer = (client.search_models_with_expert(q, family, &tags, &no_tags, limit, if family.is_none() || upstream_paged { ask.offset } else { names.len() as u32 }, role, include_expert).await).map_err(|e| refusal(&hub, e))?;
+            let answer = (client.search_models_with_expert(q, family, &tags, &no_tags, limit, if family.is_none() || upstream_paged { ask.offset } else { names.len() as u32 }, role, include_expert).await).map_err(|e| refusal(hub, e))?;
             api.machines.hubs.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
             total = answer.search.total;
             let read = take(&mut names, answer.models);
@@ -126,7 +160,7 @@ pub(super) async fn search(
             newest = Some(names.len());
             let (mut seen, mut offset) = (BTreeSet::new(), 0);
             while offset < READ_AT_MOST {
-                let answer = (client.search_models_with_expert(q, None, &tags, &no_tags, PAGE, offset, role, include_expert).await).map_err(|e| refusal(&hub, e))?;
+                let answer = (client.search_models_with_expert(q, None, &tags, &no_tags, PAGE, offset, role, include_expert).await).map_err(|e| refusal(hub, e))?;
                 api.machines.hubs.model_tags.record_summaries(hub.as_str(), &answer.models, include_expert);
                 let fresh = answer.models.iter().filter(|m| seen.insert((m.org.clone(), m.name.clone()))).count();
                 offset += answer.models.len() as u32;
@@ -138,14 +172,14 @@ pub(super) async fn search(
         }
     }
     let cards = match &exact {
-        Some(model_id) => vec![client.get_model(&model_id.org, &model_id.name).await.map_err(|e| refusal(&hub, e))?],
+        Some(model_id) => vec![client.get_model(&model_id.org, &model_id.name).await.map_err(|e| refusal(hub, e))?],
         None => {
             let reads = names.into_iter().map(|model| {
                 let client = client.clone();
                 async move { client.get_model(&model.org, &model.name).await }
             });
             let cards: Vec<Result<types::ModelCard, _>> = stream::iter(reads).buffered(CARDS).collect().await;
-            cards.into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| refusal(&hub, e))?
+            cards.into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| refusal(hub, e))?
         }
     };
     api.machines.hubs.model_tags.record_cards(hub.as_str(), &cards);
@@ -161,7 +195,7 @@ pub(super) async fn search(
     // An exact model name is shown whatever its role, including a LoRA under `model ls`.
     let role = role.filter(|_| exact.is_none());
     if role.is_none() {
-        checkpoints::said(&api, &hub, &cards, &mut models).await;
+        checkpoints::said(api, hub, &cards, &mut models).await;
     }
     if let Some(family) = family.filter(|_| !upstream_paged) {
         let is = |row: &FoundModel| row.family.as_deref().is_some_and(|its| its.eq_ignore_ascii_case(family));
@@ -186,7 +220,7 @@ fn retain_role(models: &mut Vec<FoundModel>, role: Option<&str>) {
 fn page(models: Vec<FoundModel>, total: i64, offset: u32, limit: u32, already_paged: bool) -> ModelSearch {
     let models = if already_paged { models } else { models.into_iter().skip(offset as usize).take(limit as usize).collect() };
     let older = (total - offset as i64 - models.len() as i64).max(0);
-    ModelSearch { models, total, older }
+    ModelSearch { models, total, older, kept: false }
 }
 
 #[cfg(test)]
@@ -298,6 +332,10 @@ pub(super) struct Info {
     hub: Option<String>,
     /// One release, by version.
     release: Option<String>,
+    /// What this computer keeps of its card will do: its family, tags, triggers and strength, without its releases. The Hub is asked only where
+    /// nothing is kept.
+    #[serde(default)]
+    kept: bool,
 }
 
 /// `GET /v1/models/{org}/{name}`.
@@ -309,7 +347,21 @@ pub(super) async fn info(
     let Query(ask) = query?;
     let hub = origin(&api, ask.hub.as_deref())?;
     let model_id = ModelId::parse(&format!("{org}/{name}")).map_err(Refusal)?;
-    Ok(Json(detail(&api, &hub, &model_id, ask.release).await?))
+    // Of a person's own there's no card anywhere.
+    if ask.kept && !::api::model_ref::hubs(&model_id.org, &model_id.name) {
+        return Ok(Json(ModelDetail { model: model_id.to_string(), ..Default::default() }));
+    }
+    let held = || api.machines.hubs.model_tags.entry(hub.as_str(), &model_id);
+    if ask.kept && let Some(held) = held().filter(|held| held.whole) {
+        return Ok(Json(held.into()));
+    }
+    let named = ask.release.is_some();
+    match detail(&api, &hub, &model_id, ask.release).await {
+        Err(Refusal(why)) if why.kind == Kind::Unavailable && !named => {
+            held().map(|held| Json(ModelDetail { kept: true, ..held.into() })).ok_or(Refusal(why))
+        }
+        answered => answered.map(Json),
+    }
 }
 
 /// A model as its card and its header say: its releases (one, when named) and, to its members, its checkpoints.
@@ -364,6 +416,7 @@ async fn detail(api: &Api, hub: &Origin, model_id: &ModelId, release: Option<Str
         expert: card.model.expert,
         releases,
         checkpoints,
+        kept: false,
     })
 }
 
@@ -630,9 +683,30 @@ pub(crate) struct CatalogModelEntry {
     pub(crate) strength: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) expert: Option<api::calcifer::hub::ModelExpert>,
+    /// Its triggers and strength were read too, whether it has any or not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) whole: bool,
+}
+
+impl From<CatalogModelEntry> for ModelDetail {
+    fn from(held: CatalogModelEntry) -> Self {
+        Self {
+            model_kind: held.kind(), content_kind: held.content_kind(), model: held.model, role: held.role, family: held.family, tags: held.tags, triggers: held.triggers, strength: held.strength, expert: held.expert,
+            ..Default::default()
+        }
+    }
 }
 
 impl CatalogModelEntry {
+    fn kind(&self) -> Option<api::model_ref::ModelKind> {
+        self.role.as_deref().and_then(api::model_ref::ModelKind::from_role)
+    }
+
+    /// A LoRA is one by its card alone. Whether any other is a whole model or a part of one only its header says, which isn't kept here.
+    fn content_kind(&self) -> Option<api::calcifer::hub::ModelContentKind> {
+        (self.kind() == Some(api::model_ref::ModelKind::Lora)).then_some(api::calcifer::hub::ModelContentKind::Lora)
+    }
+
     fn is_empty_metadata(&self) -> bool {
         self.role.is_none()
             && self.family.is_none()
@@ -654,6 +728,10 @@ pub(crate) struct ModelTags {
     kept: Mutex<HashMap<String, CatalogModelEntry>>,
     last_sync: Mutex<HashMap<String, Instant>>,
     persist: Mutex<()>,
+    /// Somebody waited for the catalog as nothing was kept.
+    waited: AtomicBool,
+    /// The catalog is being read beside what goes on (`catch_up`).
+    reading: AtomicBool,
 }
 
 impl ModelTags {
@@ -672,6 +750,8 @@ impl ModelTags {
             kept: Mutex::new(kept),
             last_sync: Mutex::new(HashMap::new()),
             persist: Mutex::new(()),
+            waited: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
         }
     }
 
@@ -755,6 +835,12 @@ impl ModelTags {
         }
     }
 
+    /// What's kept of `model`'s card.
+    fn entry(&self, hub: &str, model: &ModelId) -> Option<CatalogModelEntry> {
+        let key = model_tags_key(hub, &model.org, &model.name)?;
+        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned()
+    }
+
     /// Returns cached tags for `reference` (accepting `org/name`, `org/name@release`,
     /// `org/name@sha256:...`, or `:component` suffixes) without any network I/O.
     pub(crate) fn tags_for(&self, hub: &str, reference: &str) -> Vec<String> {
@@ -818,8 +904,17 @@ impl ModelTags {
             .is_some_and(|at| at.elapsed() < ttl)
     }
 
-    fn mark_synced(&self, hub: &str) {
+    /// Whether `hub`'s catalog was ever read as a whole here, and not only a card now and then.
+    fn read_whole(&self, hub: &str) -> bool {
+        Origin::parse(hub).is_ok_and(|origin| std::fs::read_to_string(self.path.with_extension("whole")).is_ok_and(|read| read == origin.as_str()))
+    }
+
+    /// `whole`: to its last page.
+    fn mark_synced(&self, hub: &str, whole: bool) {
         if let Ok(origin) = Origin::parse(hub) {
+            if whole {
+                let _ = platform::durable::swap(&self.path.with_extension("whole"), origin.as_str().as_bytes(), 0o600);
+            }
             self.last_sync
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -862,7 +957,7 @@ pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: 
     };
     const MAX_EXPERT_PAGES: u32 = 50;
     let mut all_models: Vec<types::ModelSummary> = Vec::new();
-    let mut offset: u32 = 0;
+    let (mut offset, mut whole) = (0u32, true);
     for _ in 0..MAX_EXPERT_PAGES {
         let fetch = client.search_models_with_expert(None, None, &[], &[], PAGE, offset, None, true);
         match tokio::time::timeout(crate::toolbox::HUB_LATE, fetch).await {
@@ -880,6 +975,7 @@ pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: 
                 if all_models.is_empty() {
                     return false;
                 }
+                whole = false;
                 break;
             }
             Err(_) => {
@@ -887,14 +983,36 @@ pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: 
                 if all_models.is_empty() {
                     return false;
                 }
+                whole = false;
                 break;
             }
         }
     }
     api.machines.hubs.model_tags
         .record_summaries(hub.as_str(), &all_models, true);
-    api.machines.hubs.model_tags.mark_synced(hub.as_str());
+    api.machines.hubs.model_tags.mark_synced(hub.as_str(), whole);
     true
+}
+
+/// What's kept of `hub`'s models for a choice to be made now. It's taken as it is, from whichever version it was kept by. If the catalog was
+/// never read as a whole here, that goes on beside it, one read at a time, for the next choice. Only where nothing at all is kept is the Hub
+/// waited for, once: a second choice goes by what's installed.
+pub(crate) async fn catch_up(api: &Arc<Api>, hub: &Origin) {
+    let tags = &api.machines.hubs.model_tags;
+    let nothing = tags.entries_for_hub(hub.as_str()).is_empty();
+    if !nothing && tags.read_whole(hub.as_str()) || tags.reading.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (done, read) = tokio::sync::oneshot::channel::<()>();
+    let (reads, of) = (api.clone(), hub.clone());
+    api.machines.spawn(async move {
+        sync_expert_catalog(&reads, &of, false).await;
+        reads.machines.hubs.model_tags.reading.store(false, Ordering::Release);
+        drop(done);
+    });
+    if nothing && !tags.waited.swap(true, Ordering::AcqRel) {
+        let _ = read.await;
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1298,6 +1416,7 @@ fn entry_from_summary(
         triggers,
         strength,
         expert,
+        whole: include_expert || existing.is_some_and(|e| e.whole),
     };
     (!entry.is_empty_metadata()).then_some(entry)
 }
@@ -1493,9 +1612,14 @@ mod model_tags_tests {
         .unwrap();
         store.record_summaries(hub, &[expert_summary, lora_summary], true);
         assert!(dir.path().join("kept-model-catalog.json").is_file());
+        // What was read of it is no whole catalog until its last page came, and is one after a restart.
+        store.mark_synced(hub, false);
+        assert!(!store.read_whole(hub));
+        store.mark_synced(hub, true);
 
         // 3. Reload from disk and verify normalized lookup + entries_for_hub.
         let reloaded = ModelTags::load(dir.path());
+        assert!(reloaded.read_whole(hub) && !reloaded.read_whole("https://hub.example"));
         let exp = reloaded
             .expert_for("https://tensorhub.com/", "Crody/Nova-Anime-XL@0.2.0:unet")
             .expect("expert reloaded");
