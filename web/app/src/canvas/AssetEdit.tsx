@@ -949,11 +949,11 @@ export function AssetEdit({ name, view, editing, asked, children }: { name: stri
   const cell = (field: ToolField) => <ControlRow key={field.field} name={name} field={field} view={view} focus={false} named />
   return (
     <div className="edit-face focused">
-      {editing && shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}
-      {parameters.length > 0 && <div className="edit-parameters">{parameters.map(cell)}</div>}
       {gone.map((field) => (
         <GoneChoice key={field.field} field={field} was={values[field.field]} onChoose={(option) => void store.setFields(name, { [field.field]: option })} />
       ))}
+      {editing && shown.length > 0 && <div className="edit-shown">{shown.map(row)}</div>}
+      {parameters.length > 0 && <div className="edit-parameters">{parameters.map(cell)}</div>}
       {hiddenOverrides.length > 0 && (
         <div className="manual-overrides-pill canvas-control" role="status" data-manual-overrides="true">
           <span className="manual-overrides-label">

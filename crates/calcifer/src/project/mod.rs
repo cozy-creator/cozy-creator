@@ -4349,6 +4349,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             return Err(Refusal(Error::new(Kind::Conflict, "video_makes_more", said).remedy("Render again if that's right.")));
         }
     }
+    // Before a machine is waited for or rented: what nobody is there to choose.
+    for name in &asked.names {
+        if let Some(why) = doc.find(name).and_then(|i| unchosen(&api, &doc, &lock, &stand, i, &asked)) { return Err(Refusal(why)) }
+    }
     // What the ask finds is its answer's: the walk it joins or begins says only what it does.
     let lines = std::cell::RefCell::new(Vec::<Said>::new());
     let say = |message: String| lines.borrow_mut().push(Said { level: NoteLevel::Warning, message, names: vec![] });
@@ -5638,6 +5642,21 @@ async fn reads_here(host: &Host, dir: &FsPath, hub: &str, asking: &Asking, name:
         reads.extend(rewriter_models(host, hub, dir, &rewriting, Some(&here)).await.map(|(_, models)| models).unwrap_or_default());
     }
     reads
+}
+
+/// Why asset `i` isn't rendered as it's `asked`: a choice that was saved is gone, and no rewriter will make another (`binder::unchosen`).
+fn unchosen(api: &Api, doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize, asked: &Runs) -> Option<Error> {
+    let asset = &doc.assets[i];
+    if asked.pickup.is_none() && video_timeline::uses_timeline_executor(asset.video_timeline.as_ref(), asked.target_video_shot()) {
+        return video_timeline::unchosen_now(doc, lock, stand, i, asked.target_video_shot());
+    }
+    let rewriter = asked.rewriter.as_deref().and_then(EnhancerMode::parse_lenient).unwrap_or_else(|| rewriter_of(None, asset, &api.machines.prompt_enhancer()));
+    if !asked.no_enhance && rewriter != EnhancerMode::Off { return None }
+    let (_, title, function, interface) = vlm_routes::resolve_tool_interface(api, asset.tool.as_deref()?)?;
+    let callable = interface.callables.iter().find(|callable| callable.name == function)?;
+    let saved = doc.inputs_of(i);
+    let field = callable.request.fields.iter().find(|field| saved.get(&field.name).is_some_and(|was| ::api::param_inference::gone_choice(field, was)))?;
+    Some(binder::unchosen(&asset.name, &title, field, &saved[&field.name]))
 }
 
 /// What rewrites the prompt of `asset`'s render `take`: its own, its box's, else what Settings say.

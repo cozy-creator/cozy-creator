@@ -45,17 +45,13 @@ async fn edits(api: &Arc<Api>, project: &Project, name: &str) -> (RunRow, Option
     (run, asked)
 }
 
-/// Why `name`, asked to render, isn't made.
+/// Why `name` isn't rendered, said as it's asked for: before a machine is waited for or rented.
 async fn refused(api: &Arc<Api>, project: &Project, name: &str) -> String {
-    let ask = json!({"names": [name], "on": ["rental"]});
-    if let Err(refused) = super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await { return refused.0.message.clone() }
-    let failed = async {
-        loop {
-            if let Some(failed) = project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone()) { return failed.error.message.clone() }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), failed).await.unwrap_or_else(|_| panic!("{name} isn't refused: {:?}", project.jobs.board().ended))
+    let owed = || project.folder.walk_now().unwrap().walk.asks.len();
+    let (before, ask) = (owed(), json!({"names": [name], "on": ["rental"]}));
+    let Err(refused) = super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await else { panic!("{name} is asked for") };
+    assert_eq!(owed(), before, "{name} waits");
+    refused.0.message.clone()
 }
 
 async fn patched(api: &Arc<Api>, project: &Project, name: &str, fields: Value) {

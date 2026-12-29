@@ -684,6 +684,19 @@ pub(super) fn unchosen<'a>(timeline: &Timeline, node_fields: &Map<String, Value>
     })
 }
 
+/// As `unchosen`, of what a render of asset `i`'s timeline makes as it stands, or of its `shot` alone.
+pub(super) fn unchosen_now(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize, shot: Option<&str>) -> Option<Error> {
+    let plan = Timeline::from_value(doc.assets[i].video_timeline.as_ref()?).ok()?;
+    let one = shot.and_then(|shot| resolve_target_shot(&plan, shot)).map(|shot| shot.id.clone());
+    let order = plan.schedule().ok()?.order;
+    let now = shots_now(&plan, &order, doc, lock, stand, i, &BTreeSet::new(), None);
+    let makes: Vec<String> = match one {
+        Some(shot) => now.to_make_one(&plan, &shot).into_iter().collect(),
+        None => plan.compile_assembly(&h3_goes()).ok()?.required_shots.iter().filter(|shot| !now.plays.contains_key(*shot)).cloned().collect(),
+    };
+    unchosen(&plan, &doc.inputs_of(i), &makes)
+}
+
 /// What a render of asset `i`'s timeline makes as it stands, and of each of its shots alone. None: it isn't made shot by shot.
 pub(super) fn will_make(doc: &Doc, lock: &Lock, stand: &[format::Standing], i: usize) -> Option<api::calcifer::project::WillMake> {
     use api::calcifer::project::{ToMake, WillMake};
