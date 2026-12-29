@@ -31,9 +31,9 @@ def old_yes(name, button):
     check(f"{name}: nothing is set or fetched, and it still asks", budget() == had and gone() < was + 0.3 and note().count() == 1, (budget(), gone()))
 # The chat of a video, with no Qwen4 here and no budget.
 p.goto(f"{s.base}/nodes/film", timeout=120000); p.get_by_role("button", name="Timeline", exact=True).first.click(timeout=60000); p.locator("#tab-chat").click(timeout=60000); type_in = p.locator(".director-composer [contenteditable]").first; type_in.click(); type_in.type("Make it rain in the second half."); s.shot("chat-0-typed")
-p.locator(".director-send").first.click(); words = asks("chat-1-asks")
-check("the chat asks with its figure", "Qwen4" in words and "always stays free" in words and "OK, go on" in words, words); p.locator("#tab-video").click(); p.wait_for_timeout(500); check("the Video tab says that a question waits", p.locator("#tab-chat .tab-badge-asks").count() == 1, p.locator("#tab-chat").inner_text()); s.shot("chat-1-badge"); p.locator("#tab-chat").click(); asks("chat-1-asks-again", 20)
-check("no rental is offered for a message", "rental" not in words, words); check("nothing came before the word", gone() < 0.3, f"{gone():.2f} GB")
+p.locator(".director-send").first.click(); p.locator("#tab-video").click()
+until("the Video tab says that a question waits", lambda: p.locator("#tab-chat .tab-badge-asks").count() == 1, 120); s.shot("chat-1-badge"); p.locator("#tab-chat").click(); words = asks("chat-1-asks"); check("the message stands there once", p.get_by_text("Make it rain in the second half.").count() == 1, p.inner_text(".director-log")[:400])
+check("the chat asks with its figure", "Qwen4" in words and "always stays free" in words and "OK, go on" in words, words); check("no rental is offered for a message", "rental" not in words, words); check("nothing came before the word", gone() < 0.3, f"{gone():.2f} GB")
 p.get_by_label("GB for Cozy's models").first.fill("60"); old_yes("chat-2", p.get_by_role("button", name="OK, go on"))
 p.get_by_label("GB for Cozy's models").first.fill("60"); p.get_by_role("button", name="OK, go on").click()
 if until("it goes on by itself after the yes", lambda: gone() > 0.8): check("Qwen4 comes, with nothing typed again", any("wen" in str(c[0]) for c in s.coming()), s.coming())
