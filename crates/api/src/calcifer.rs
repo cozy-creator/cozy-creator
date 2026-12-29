@@ -737,6 +737,9 @@ pub struct AskedPrompt {
     /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_references: Vec<String>,
+    /// The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<String>,
 }
 
 impl AskedPrompt {
@@ -746,6 +749,7 @@ impl AskedPrompt {
             && self.inferred_params.is_empty()
             && self.selected_references.is_empty()
             && self.omitted_references.is_empty()
+            && self.shot.is_none()
     }
 }
 

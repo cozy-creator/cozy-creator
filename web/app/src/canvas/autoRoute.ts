@@ -57,7 +57,7 @@ export function stripRelease(raw: string): string {
   return (at >= 0 ? trimmed.slice(0, at) : trimmed).trim()
 }
 
-function canonicalToolId(raw: string): string {
+export function canonicalToolId(raw: string): string {
   let plain = stripRelease(raw)
   if (plain.startsWith("_/")) plain = plain.slice(2)
   else if (plain.startsWith("local/")) plain = plain.slice(6)

@@ -1143,6 +1143,59 @@ pub enum Standing {
     Missing,
 }
 
+/// What a render of a video's timeline makes, and pays for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct WillMake {
+    /// Of the whole video.
+    pub video: ToMake,
+    /// Of one shot alone, by its id.
+    pub shots: BTreeMap<String, ToMake>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ToMake {
+    /// The shots it makes, by id, in the order they're made. None: the films are there.
+    pub shots: Vec<String>,
+    /// Why it can't be asked now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ShotFilm {
+    pub id: String,
+    /// The shot's id in the plan.
+    pub shot: String,
+    /// 1, 2, 3 of its box's films.
+    pub number: u32,
+    /// Its shot plays it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plays: bool,
+    /// It was made for what its shot says now. The shot is made again by a render if the film it plays wasn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suits: bool,
+    /// Where in the file its shot begins, and how many of its frames are the shot's.
+    #[serde(default)]
+    pub offset: u32,
+    pub holds: u32,
+    /// The length its shot had as it was made: a longer one needs another film.
+    pub frames: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<MainFile>,
+}
+
 /// An asset: a stable name holding a set of files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1174,6 +1227,12 @@ pub struct Asset {
     /// Each one's hash prefix, what a box's `approved` names it by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixes: Vec<VersionPrefix>,
+    /// The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub films: Vec<ShotFilm>,
+    /// What a render of it makes. Only of a video whose timeline is made shot by shot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub will_make: Option<WillMake>,
     /// The version that is its state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
@@ -1659,7 +1718,14 @@ pub struct Runs {
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    /// One shot of the box's timeline alone, and before it only those whose picture it needs and that have no film. The video is put together again
+    /// if nothing of it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_shot: Option<String>,
+    /// The shots its asker was told it makes (`WillMake`). If it would make another one, it's refused and nothing is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_makes: Option<Vec<String>>,
+    /// Legacy v1 alias for `video_shot`: render one saved span by stable ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,
     /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
@@ -1684,6 +1750,13 @@ pub struct Runs {
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+}
+
+impl Runs {
+    /// Target shot ID for single-shot timeline regeneration (`video_shot`, falling back to legacy `video_span`).
+    pub fn target_video_shot(&self) -> Option<&str> {
+        self.video_shot.as_deref().or(self.video_span.as_deref())
+    }
 }
 
 fn one() -> u32 {
@@ -2566,4 +2639,107 @@ pub struct VaultCloneResult {
     pub deltas_applied: u64,
     pub blobs_downloaded: u64,
     pub bytes_downloaded: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct TimelineSyncCursor {
+    #[serde(default)]
+    pub last_seen_op_id: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_seen_undone_uids: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_timeline: Option<Value>,
+    #[serde(default)]
+    pub last_seen_etag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorTurnView {
+    pub turn_id: String,
+    pub ord: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<String>,
+    pub at_ms: i64,
+    #[serde(default)]
+    pub user_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
+    #[serde(default)]
+    pub answer_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Called>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended: String,
+    #[serde(default)]
+    pub timeline_committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_tag: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorThread {
+    pub box_id: String,
+    pub box_name: String,
+    #[serde(default)]
+    pub turns: Vec<DirectorTurnView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_cursor: Option<TimelineSyncCursor>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    #[serde(default)]
+    pub timeline_etag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorSend {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed: Option<crate::calcifer::Agreed>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorSendReply {
+    pub box_id: String,
+    pub box_name: String,
+    pub turn: DirectorTurnView,
+    #[serde(default)]
+    pub turns_added: Vec<DirectorTurnView>,
+    #[serde(default)]
+    pub timeline_committed: bool,
+    #[serde(default)]
+    pub retry_exhausted: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub timeline_etag: String,
+    pub sync_cursor: TimelineSyncCursor,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorCleared {
+    pub box_id: String,
+    pub cleared: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DirectorStopped {
+    pub box_id: String,
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }

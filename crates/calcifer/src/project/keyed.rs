@@ -62,6 +62,33 @@ pub(super) fn committed(seq: u64) {
     let _ = CLAIM.try_with(|claim| claim.borrow_mut().seq = Some(seq));
 }
 
+/// The `(key, digest)` of the active keyed write, without consuming it (so detached work can refresh
+/// its kept answer once it finishes).
+pub(super) fn current_key() -> Option<(String, String)> {
+    CLAIM
+        .try_with(|claim| claim.borrow().key.clone())
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+pub(super) fn digest_for_test(method: &Method, path_and_query: &str, bytes: &[u8]) -> String {
+    request_digest(method, path_and_query, bytes, false)
+}
+
+#[cfg(test)]
+pub(super) async fn scoped_for_test<F: std::future::Future>(
+    key: String,
+    digest: String,
+    fut: F,
+) -> F::Output {
+    let claim = Claim {
+        key: Some((key, digest)),
+        ..Claim::default()
+    };
+    CLAIM.scope(RefCell::new(claim), fut).await
+}
+
 /// The key of the write this act is of, once: it commits with the act's effect.
 pub(super) fn claimed() -> Option<(String, String)> {
     CLAIM.try_with(|claim| {
@@ -123,7 +150,9 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
             let store=match api.projects.store(&api,&project.id).await {Ok(store)=>store,Err(error)=>return Refusal(error).into_response()};
             let root=store.execution_scope().1;
             let path = parts.uri.path();
-            let async_wait = path.ends_with("/runs/submit") || path.ends_with("/caption");
+            let async_wait = path.ends_with("/runs/submit")
+                || path.ends_with("/caption")
+                || (parts.method == Method::POST && path.ends_with("/director"));
             activity = Some(if async_wait { api.projects.track_submit(&api, root) } else { api.projects.track_request(&api, root) });
         }
         request=Request::from_parts(parts,body);
@@ -165,7 +194,15 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
                 Err(error) => return Refusal(error).into_response(),
                 Ok(Some(kept)) if kept.digest != digest => conflict(&key),
                 Ok(Some(kept)) => match folder.settled() {
-                    Ok(()) => replay(kept.answer),
+                    Ok(()) => {
+                        let answer = if parts.method == Method::POST && is_director_send_path(parts.uri.path()) {
+                            super::director_chat::refresh_keyed_replay(project, kept.answer.as_ref())
+                                .or(kept.answer)
+                        } else {
+                            kept.answer
+                        };
+                        replay(answer)
+                    }
                     Err(error) => Refusal(error).into_response(),
                 },
                 Ok(None) => {
@@ -307,6 +344,11 @@ async fn keep_created(api: &Arc<Api>, key: &str, digest: String, response: Respo
 
 fn is_render_actions_path(path: &str) -> bool {
     is_project_part(path, "render-actions")
+}
+
+fn is_director_send_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    matches!(parts.as_slice(), ["v1", "projects", id, "assets", name, "director"] if !id.is_empty() && !name.is_empty())
 }
 
 /// Whether `path` is `part` of a project itself, not of a box or a take of it, which can have any name.

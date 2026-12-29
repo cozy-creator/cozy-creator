@@ -1,5 +1,5 @@
-//! Local batched Qwen4 editorial shot planning onto Cozy's common `video_timeline` v1 schema
-//! with deterministic canonical MiniMax-H3 6-section prompt assembly (`cl-1610`).
+//! Local batched Qwen4 editorial shot planning onto Cozy's canonical `video_timeline` v2 schema
+//! with deterministic canonical MiniMax-H3 6-section prompt assembly (`cl-1610`, `cl-1845`).
 //! Only sampled frames and source cues go to the named Qwen4 worker. Character bindings,
 //! timeline editing, and the decision to render always stay with the editor.
 #![forbid(unsafe_code)]
@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use serde_json::{Value, json};
-use strassen_media::timeline::{Source, Timeline};
+use strassen_media::timeline::{EditSourceClip, MAX_SHOT_FRAMES_H3, TIMELINE_V2, Timeline};
 
 use brief::{Scope, SourceRef, name_key, parse_brief, parse_explicit_roles, parse_video_node_arg};
 use h3_prompt::{AudioPlanMode, H3PromptOptions, PromptFormat, RefLayout, VideoMode};
@@ -38,7 +38,7 @@ const BATCHED_SYSTEM_PROMPT: &str = include_str!("batched_plan.txt");
 #[derive(Parser)]
 #[command(
     name = "shot-planner",
-    about = "Plan per-shot Character edits in batched Qwen4 calls and emit editable Cozy video_timeline v1 drafts + canonical MiniMax-H3 6-section prompts (never auto-renders)"
+    about = "Plan per-shot Character edits in batched Qwen4 calls and emit editable Cozy video_timeline v2 drafts + canonical MiniMax-H3 6-section prompts (never auto-renders)"
 )]
 struct Args {
     /// Optional local video file. Omit when referencing a project node via `<Edit:VideoNode>` or `--video-node`.
@@ -69,7 +69,7 @@ struct Args {
     /// `mute` = hear_source_audio=false, generate_audio=false).
     #[arg(long, value_enum, default_value_t = AudioPlanMode::Original)]
     audio: AudioPlanMode,
-    /// Prompt format written into `video_timeline.generate[].prompt` (`h3-six-section` or `concise`).
+    /// Prompt format written into `video_timeline.shots[].prompt` (`h3-six-section` or `concise`).
     /// Both `edit_instruction` and canonical `h3_prompt` are always emitted on edited shots.
     #[arg(long, value_enum, default_value_t = PromptFormat::H3SixSection)]
     prompt_format: PromptFormat,
@@ -85,7 +85,7 @@ struct Args {
     /// Locate cuts and print source metadata without submitting any model calls.
     #[arg(long)]
     cuts_only: bool,
-    /// Opt-in: write the validated `video_timeline` v1 draft onto this project video node via `cozy apply` (never renders).
+    /// Opt-in: write the validated `video_timeline` v2 draft onto this project video node via `cozy apply` (never renders).
     #[arg(long, value_name = "VIDEO_NODE", conflicts_with = "cuts_only")]
     apply: Option<String>,
 }
@@ -341,17 +341,23 @@ fn build_applied_next_commands(canonical_target: &str, planned: &plan::TimelineP
     let mut cmds = vec![format!("cozy get {canonical_target}")];
     let is_24fps = u64::from(planned.video_timeline.fps.num)
         == u64::from(planned.video_timeline.fps.den) * 24;
+    let shots = &planned.video_timeline.shots;
     if !planned.has_unresolved_review_shots
-        && let [span] = planned.video_timeline.generate.as_slice()
-        && !span.prompt.trim().is_empty()
+        && !shots.is_empty()
         && is_24fps
-        && (120..=360).contains(&(span.end.saturating_sub(span.start)))
+        && shots
+            .iter()
+            .all(|s| !s.prompt.trim().is_empty() && (1..=MAX_SHOT_FRAMES_H3).contains(&s.frames))
     {
         cmds.push(format!("cozy plan {canonical_target}"));
-        cmds.push(format!(
-            "cozy render {canonical_target} --video-span {} --on <machine>",
-            span.id
-        ));
+        if let [shot] = shots.as_slice() {
+            cmds.push(format!(
+                "cozy render {canonical_target} --video-shot {} --on <machine>",
+                shot.id
+            ));
+        } else {
+            cmds.push(format!("cozy render {canonical_target} --on <machine>"));
+        }
     }
     cmds
 }
@@ -437,17 +443,23 @@ fn run(args: Args) -> Result<Value, String> {
 
     if args.cuts_only {
         let timeline = Timeline {
-            version: 1,
+            version: TIMELINE_V2,
             fps: media.fps,
             frames: media.total_frames,
-            source: Some(Source {
+            shots: Vec::new(),
+            clips: Vec::new(),
+            edit_sources: vec![EditSourceClip {
+                id: "source-0".to_owned(),
                 at: 0,
                 start: 0,
                 end: media.total_frames,
                 take_id: source.take_id.clone(),
                 sha256: source.sha256.clone(),
-            }),
-            generate: Vec::new(),
+                source_mention: source.node.as_ref().map(|n| format!("<{n}>")),
+                retain_audio: true,
+            }],
+            audio_tracks: Vec::new(),
+            continuity: None,
         };
         timeline
             .validate()
@@ -729,11 +741,10 @@ fn main() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const H3: strassen_media::timeline::Goes =
-        strassen_media::timeline::Goes { fps: 24, grid: strassen_media::FrameGrid::new(17, 5, 124, 362), carries: 22 };
+    const H3: strassen_media::timeline::Goes = strassen_media::timeline::H3_DEFAULT_GOES;
 
     use plan::{Proposal, validate_brief_extraction};
-    use strassen_media::timeline::{Kind, Rate};
+    use strassen_media::timeline::{Rate, VideoPieceSource};
 
     const SAMPLE_SHA: &str =
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1060,15 +1071,17 @@ mod tests {
 
         assert!(!planned.has_unresolved_review_shots);
         planned.video_timeline.validate().unwrap();
-        let exec_plan = planned.video_timeline.plan(&H3).unwrap();
-        assert_eq!(exec_plan.windows.len(), 3);
-        assert_eq!(exec_plan.windows[0].kind, Kind::Edit);
-        assert_eq!(exec_plan.windows[1].kind, Kind::Keep);
-        assert_eq!(exec_plan.windows[2].kind, Kind::Edit);
+        let exec_plan = planned.video_timeline.compile_assembly(&H3).unwrap();
+        assert_eq!(exec_plan.video_pieces.len(), 3);
+        assert!(matches!(exec_plan.video_pieces[0].source, VideoPieceSource::Shot { ref shot_id } if shot_id == "shot-1"));
+        assert!(matches!(exec_plan.video_pieces[1].source, VideoPieceSource::EditSource { .. }));
+        assert!(matches!(exec_plan.video_pieces[2].source, VideoPieceSource::Shot { ref shot_id } if shot_id == "shot-3"));
 
-        assert_eq!(planned.video_timeline.generate.len(), 2);
-        let s1 = &planned.video_timeline.generate[0];
-        assert_eq!((s1.id.as_str(), s1.start, s1.end, s1.cut), ("shot-1", 0, 144, true));
+        assert_eq!(planned.video_timeline.shots.len(), 2);
+        assert_eq!(planned.video_timeline.clips.len(), 2);
+        let s1 = &planned.video_timeline.shots[0];
+        let c1 = &planned.video_timeline.clips[0];
+        assert_eq!((s1.id.as_str(), c1.at, c1.end_at()), ("shot-1", 0, 144));
         assert!(s1.prompt.starts_with("subject_definitions:"));
         assert!(s1.prompt.contains("<Character1>"));
         assert!(!s1.prompt.contains("<Face:Character2>"));
@@ -1084,8 +1097,9 @@ mod tests {
         assert!(planned.shots[1].h3_prompt.is_none());
         assert!(planned.review_notes.iter().any(|n| n.contains("provisional")));
 
-        let s3 = &planned.video_timeline.generate[1];
-        assert_eq!((s3.id.as_str(), s3.start, s3.end, s3.cut), ("shot-3", 288, 432, true));
+        let s3 = &planned.video_timeline.shots[1];
+        let c3 = &planned.video_timeline.clips[1];
+        assert_eq!((s3.id.as_str(), c3.at, c3.end_at()), ("shot-3", 288, 432));
         assert!(s3.prompt.contains("<Face:Character2>"));
         assert!(!s3.prompt.contains("<Character1>"));
         assert!(!s3.prompt.contains("<Edit:"));
@@ -1095,7 +1109,7 @@ mod tests {
         assert!(s3.prompt.contains("At 00:00.583,"));
         assert!(s3.prompt.contains("At 00:05.375,"));
 
-        // `--prompt-format concise` puts concise `edit_instruction` in `video_timeline.generate`
+        // `--prompt-format concise` puts concise `edit_instruction` in `video_timeline.shots`
         // while still emitting full canonical `h3_prompt` on every edited shot.
         let concise = build_timeline_plan(
             Rate { num: 24, den: 1 },
@@ -1111,7 +1125,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!concise.video_timeline.generate[0].prompt.starts_with("subject_definitions:"));
+        assert!(!concise.video_timeline.shots[0].prompt.starts_with("subject_definitions:"));
         assert!(concise.shots[0].h3_prompt.as_deref().unwrap().starts_with("subject_definitions:"));
     }
 
@@ -1238,7 +1252,7 @@ mod tests {
         assert!(!ref_h3.contains("<Edit:Video>"));
         assert!(ref_h3.contains("<Picture 1>") && ref_h3.contains("<Picture 2>"));
 
-        let ref_span = &ref_plan.video_timeline.generate[0].prompt;
+        let ref_span = &ref_plan.video_timeline.shots[0].prompt;
         assert!(!ref_span.contains("<Video 1>"));
         assert!(!ref_span.contains("<Audio 1>"));
         assert!(!ref_span.contains("<Edit:"));
@@ -1320,7 +1334,7 @@ mod tests {
         assert!(!gen_audio_h3.contains("audio reuse"));
         assert!(edit_h3.contains("<Picture 1>"));
         assert!(!edit_h3.contains("<Picture 2>"));
-        let edit_span = &edit_plan.video_timeline.generate[0].prompt;
+        let edit_span = &edit_plan.video_timeline.shots[0].prompt;
         assert!(!edit_span.contains("<Edit:"));
         assert!(!edit_span.contains("<Video 1>"));
         assert!(!edit_span.contains("<Audio 1>"));
@@ -1495,20 +1509,25 @@ mod tests {
         .unwrap();
 
         planned.video_timeline.validate().unwrap();
-        assert_eq!(planned.video_timeline.generate.len(), 3);
+        assert_eq!(planned.video_timeline.shots.len(), 3);
         assert_eq!(planned.shots[1].proposal, Proposal::Replace);
         assert!(
-            planned.video_timeline.generate[1]
+            planned.video_timeline.shots[1]
                 .prompt
                 .contains("moody noir black and white")
         );
         assert!(
-            !planned.video_timeline.generate[1]
+            !planned.video_timeline.shots[1]
                 .prompt
                 .contains("<Character1>")
         );
-        let exec_plan = planned.video_timeline.plan(&H3).unwrap();
-        assert!(exec_plan.windows.iter().all(|w| w.kind == Kind::Edit));
+        let exec_plan = planned.video_timeline.compile_assembly(&H3).unwrap();
+        assert!(
+            exec_plan
+                .video_pieces
+                .iter()
+                .all(|p| matches!(p.source, VideoPieceSource::Shot { .. }))
+        );
     }
 
     #[test]
@@ -1620,15 +1639,15 @@ mod tests {
 
         assert!(planned.has_unresolved_review_shots);
         planned.video_timeline.validate().unwrap();
-        assert!(planned.video_timeline.plan(&H3).is_err());
+        assert!(planned.video_timeline.compile_assembly(&H3).is_err());
 
         assert_eq!(planned.shots[0].proposal, Proposal::Review);
         assert!(planned.shots[0].h3_prompt.is_none());
-        assert_eq!(planned.video_timeline.generate[0].id, "shot-1-review");
-        assert!(planned.video_timeline.generate[0].prompt.is_empty());
+        assert_eq!(planned.video_timeline.shots[0].id, "shot-1-review");
+        assert!(planned.video_timeline.shots[0].prompt.is_empty());
 
         assert_eq!(planned.shots[1].proposal, Proposal::Review);
-        assert_eq!(planned.video_timeline.generate[1].id, "shot-2-review");
+        assert_eq!(planned.video_timeline.shots[1].id, "shot-2-review");
 
         assert_eq!(planned.shots[2].proposal, Proposal::Replace);
         assert!(
@@ -1637,8 +1656,8 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("mixes full replacement"))
         );
-        assert!(planned.video_timeline.generate[2].prompt.contains("<Character1>"));
-        assert!(planned.video_timeline.generate[2].prompt.contains("<Face:Character2>"));
+        assert!(planned.video_timeline.shots[2].prompt.contains("<Character1>"));
+        assert!(planned.video_timeline.shots[2].prompt.contains("<Face:Character2>"));
 
         // Angle-bracket injection inside a beat forces Review instead of leaking raw tags.
         let injected = build_timeline_plan(
@@ -1937,22 +1956,28 @@ mod tests {
         );
 
         let tl = Timeline {
-            version: 1,
+            version: TIMELINE_V2,
             fps: Rate { num: 24, den: 1 },
             frames: 432,
-            source: Some(Source {
+            shots: vec![],
+            clips: vec![],
+            edit_sources: vec![EditSourceClip {
+                id: "source-0".to_owned(),
                 at: 0,
                 start: 0,
                 end: 432,
                 take_id: resolved.take_id.clone(),
                 sha256: resolved.sha256.clone(),
-            }),
-            generate: vec![],
+                source_mention: None,
+                retain_audio: true,
+            }],
+            audio_tracks: vec![],
+            continuity: None,
         };
         let payload =
             project::build_apply_payload(&resolved.canonical_name, &resolved.rev, &tl).unwrap();
         assert_eq!(payload["Video_1"]["rev"], "a1b2c3d4");
-        assert_eq!(payload["Video_1"]["video_timeline"]["version"], 1);
+        assert_eq!(payload["Video_1"]["video_timeline"]["version"], 2);
     }
 
     #[test]
@@ -2102,7 +2127,7 @@ mod tests {
             vec![
                 "cozy get Video1",
                 "cozy plan Video1",
-                "cozy render Video1 --video-span shot-1 --on <machine>",
+                "cozy render Video1 --video-shot shot-1 --on <machine>",
             ]
         );
     }

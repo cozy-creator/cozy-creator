@@ -31,7 +31,10 @@ export interface GlimpseFrame {
 /** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
   readonly characterLook?: string
+  readonly videoShot?: string
   readonly videoSpan?: string
+  /** The shots the person was told it makes. */
+  readonly videoMakes?: string[]
   readonly pickup?: Pickup
   readonly take?: string
   readonly on?: string
@@ -202,8 +205,21 @@ export interface NodeUiState {
   readonly characterPreview?: string
   readonly characterSheet?: "body" | "face"
   readonly seek?: { readonly at: number; readonly ask: number }
-  /** The expanded timeline is a local view of this node, never an authored edit. */
-  readonly timelineOpen?: boolean
+  /** Active Focus tab for generative video nodes (`cl-1847`: defaults to `"video"`). */
+  readonly focusTab?: "video" | "chat"
+  /** It was a new, empty H3 box as Focus opened it: its timeline shows, empty. */
+  readonly newTimeline?: boolean
+  /** Subtle live status pills rendered on the inactive Video/Chat Focus tab. */
+  readonly tabBadge?: {
+    readonly video?: "working" | "updated"
+    readonly chat?: "working" | "updated" | "asks"
+  }
+  /** Preserved composer handoff between the empty-timeline quick-prompt bar and the `Chat` tab. */
+  readonly directorDraft?: string
+  /** Tracked pasted ranges for `directorDraft`. */
+  readonly directorDraftPasted?: Pasted
+  /** Target shot ID requested when jumping from a `Chat` diff chip back to the `Video` tab. */
+  readonly focusedShotId?: string
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number

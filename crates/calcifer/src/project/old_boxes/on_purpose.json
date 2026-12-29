@@ -1,0 +1,200 @@
+{
+ "one_shot, saved back": {
+  "why": "Once its timeline was changed, a shot's words go to H3 exactly as they stand (Paul, cl-1843, point 3), so Qwen4 isn't asked to rewrite them. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/enhance": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/prompt/text": "<Performer> walks along the harbour wall."
+  }
+ },
+ "one_shot, the timeline's button, saved back": {
+  "why": "Once its timeline was changed, a shot's words go to H3 exactly as they stand (Paul, cl-1843, point 3), so Qwen4 isn't asked to rewrite them. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/enhance": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/prompt/text": "<Performer> walks along the harbour wall."
+  }
+ },
+ "one_shot, its shot, saved back": {
+  "why": "Once its timeline was changed, a shot's words go to H3 exactly as they stand (Paul, cl-1843, point 3), so Qwen4 isn't asked to rewrite them. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/enhance": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/prompt/text": "<Performer> walks along the harbour wall."
+  }
+ },
+ "as_written, saved back": {
+  "why": "The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/duration_s": 5.166666666666667
+  }
+ },
+ "as_written, as written, saved back": {
+  "why": "The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/generate/0/spec/payload/carried_frames": 22
+  }
+ },
+ "two seeds, saved back": {
+  "why": "A video with a timeline is rendered once at a time in v0.1.0.",
+  "fields": {
+   "/generate": null,
+   "/none": [
+    {
+     "refused": "A video with a timeline is rendered once at a time. Render one of its shots again for another film of it."
+    }
+   ]
+  }
+ },
+ "three takes, saved back": {
+  "why": "A video with a timeline is rendered once at a time in v0.1.0.",
+  "fields": {
+   "/generate": null,
+   "/none": [
+    {
+     "refused": "A video with a timeline is rendered once at a time. Render one of its shots again for another film of it."
+    }
+   ]
+  }
+ },
+ "rewritten, saved back": {
+  "why": "Once its timeline was changed, a shot's words go to H3 exactly as they stand (Paul, cl-1843, point 3), so Qwen4 isn't asked to rewrite them. The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/enhance": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/duration_s": 5.166666666666667,
+   "/generate/0/spec/payload/prompt/text": "<Performer> ties up a boat."
+  }
+ },
+ "seeded, saved back": {
+  "why": "Once its timeline was changed, a shot's words go to H3 exactly as they stand (Paul, cl-1843, point 3), so Qwen4 isn't asked to rewrite them. The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/enhance": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/duration_s": 10.125,
+   "/generate/0/spec/payload/prompt/text": "Fog rolls over the quay."
+  }
+ },
+ "first_frame, saved back": {
+  "why": "The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/duration_s": 5.166666666666667
+  }
+ },
+ "two_frames, saved back": {
+  "why": "Once its timeline was changed, a shot's words go to H3 exactly as they stand (Paul, cl-1843, point 3), so Qwen4 isn't asked to rewrite them. The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot. The frames a next shot would go on from are always said; 22 is H3's own. The last picture is pinned to the last frame that's shown: as `last_frame` it would come after the cut.",
+  "fields": {
+   "/enhance": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/spec/inputs/0/field": "keyframes.0.image",
+   "/generate/0/spec/inputs/1/field": "keyframes.1.image",
+   "/generate/0/spec/inputs/1/order": 1,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/duration_s": 5.166666666666667,
+   "/generate/0/spec/payload/first_frame": null,
+   "/generate/0/spec/payload/keyframes": [
+    {
+     "image": "sha256:34894786081565417467a1398bfef045f9671528d21acbc3393f16295e0694e3",
+     "at_s": 0.0
+    },
+    {
+     "image": "sha256:03b80e1a173fa43fa7a8061088f74be3cb4fc47060238bcb4593ca8f29cb828a",
+     "at_s": 4.958333333333333
+    }
+   ],
+   "/generate/0/spec/payload/last_frame": null,
+   "/generate/0/spec/payload/prompt/text": "Somebody comes to stand on the empty quay."
+  }
+ },
+ "steps, saved back": {
+  "why": "Once its timeline was changed, a shot's words go to H3 exactly as they stand (Paul, cl-1843, point 3), so Qwen4 isn't asked to rewrite them. The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/enhance": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/duration_s": 5.166666666666667,
+   "/generate/0/spec/payload/prompt/text": "Gulls circle a trawler."
+  }
+ },
+ "every_setting, saved back": {
+  "why": "The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot.",
+  "fields": {
+   "/generate/0/spec/payload/duration_s": 5.166666666666667
+  }
+ },
+ "with_a_lora, saved back": {
+  "why": "The length is said on H3's grid: it makes the same frames of both, and the film is cut to its shot. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/duration_s": 15.0
+  }
+ },
+ "long_divided, saved back": {
+  "why": "Each part is a shot of its own from then on, with the words and ends it has. H3 puts the labels that are missing before and after them itself. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/later parts": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/prompt/text": "Photorealistic film. Handheld. <Performer>. Low sun. A stone quay. <Performer> mends a net. The net is whole.\noverall_soundscape: Gulls."
+  }
+ },
+ "divided_elsewhere, saved back": {
+  "why": "Each part is a shot of its own from then on, with the words and ends it has. The frames a next shot would go on from are always said; 22 is H3's own.",
+  "fields": {
+   "/divide": null,
+   "/generate/0/asked/rewriter": "off",
+   "/generate/0/asked/typed": null,
+   "/generate/0/later parts": null,
+   "/generate/0/spec/payload/carried_frames": 22,
+   "/generate/0/spec/payload/prompt/text": "It nears"
+  }
+ },
+ "swap_whole, saved back": {
+  "why": "Render makes what the timeline shows, its drafted span, and no more the whole clip in the box's own words.",
+  "fields": {
+   "/edit/0/asked/rewriter": "off",
+   "/edit/0/asked/typed": null,
+   "/edit/0/spec/inputs/0/digest": "frames 48 to 239 of the film, video|256|144|24/1 and audio|0/0",
+   "/edit/0/spec/inputs/0/length": "its own",
+   "/edit/0/spec/inputs/1": null,
+   "/edit/0/spec/payload/plate": "frames 48 to 239 of the film, video|256|144|24/1 and audio|0/0",
+   "/edit/0/spec/payload/prompt/references/0": null,
+   "/edit/0/spec/payload/prompt/text": "A span nobody asked for",
+   "/edit/0/staged/0": "frames 48 to 239 of the film, video|256|144|24/1 and audio|0/0",
+   "/edit/0/staged/1": null,
+   "/enhance": null
+  }
+ },
+ "over_the_edge, saved back": {
+  "why": "Render makes what the timeline shows, and it's empty after the shot.",
+  "fields": {
+   "/generate": null,
+   "/none": [
+    {
+     "refused": "There's nothing on the timeline from 20.8 s to 25 s. Add a shot there, or close the gap."
+    }
+   ]
+  }
+ },
+ "over_the_edge, its shot, saved back": {
+  "why": "The timeline cuts such a shot at its source's edge, in pieces of other names.",
+  "fields": {
+   "/none/0/refused": "Timeline has no shot `on`."
+  }
+ }
+}

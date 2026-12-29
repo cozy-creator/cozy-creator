@@ -188,7 +188,11 @@ selected_references?: Array<string>,
 /**
  * Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
  */
-omitted_references?: Array<string>, };
+omitted_references?: Array<string>,
+/**
+ * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+ */
+shot?: string | null, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -230,6 +234,14 @@ last_number: number,
  * Each one's hash prefix, what a box's `approved` names it by.
  */
 prefixes?: Array<VersionPrefix>,
+/**
+ * The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
+ */
+films?: Array<ShotFilm>,
+/**
+ * What a render of it makes. Only of a video whose timeline is made shot by shot.
+ */
+will_make?: WillMake | null,
 /**
  * The version that is its state.
  */
@@ -907,6 +919,18 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
  * Content's name on the wire: `sha256:` and 64 lowercase hex characters.
  */
 export type Digest = string;
+
+export type DirectorCleared = { box_id: string, cleared: number, };
+
+export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
+
+export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
+
+export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
+
+export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null, timeline_etag: string, };
+
+export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, pasted?: Array<[number, number]>, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, undo_tag?: string | null, };
 
 /**
  * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
@@ -3825,7 +3849,16 @@ pasted?: Array<[number, number]>,
  */
 character_look?: string | null,
 /**
- * Render the selected edit by stable span ID, keeping the source outside the interval.
+ * One shot of the box's timeline alone, and before it only those whose picture it needs and that have no film. The video is put together again
+ * if nothing of it is missing.
+ */
+video_shot?: string | null,
+/**
+ * The shots its asker was told it makes (`WillMake`). If it would make another one, it's refused and nothing is sent.
+ */
+video_makes?: Array<string> | null,
+/**
+ * Legacy v1 alias for `video_shot`: render one saved span by stable ID.
  */
 video_span?: string | null,
 /**
@@ -3895,6 +3928,35 @@ entries?: Array<ConfigEntry>, };
  * `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
  */
 export type ShareMachine = { tier?: PeerTier | null, ttl_secs?: number | null, };
+
+/**
+ * The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
+ */
+export type ShotFilm = { id: string,
+/**
+ * The shot's id in the plan.
+ */
+shot: string,
+/**
+ * 1, 2, 3 of its box's films.
+ */
+number: number,
+/**
+ * Its shot plays it.
+ */
+plays?: boolean,
+/**
+ * It was made for what its shot says now. The shot is made again by a render if the film it plays wasn't.
+ */
+suits?: boolean,
+/**
+ * Where in the file its shot begins, and how many of its frames are the shot's.
+ */
+offset: number, holds: number,
+/**
+ * The length its shot had as it was made: a longer one needs another film.
+ */
+frames: number, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
 
 /**
  * `DELETE /v1/account`, or a finished `SignOutEverywhere`: this computer's key is erased,
@@ -4158,6 +4220,18 @@ export type TargetFunction = { function: string, description?: string, };
  * An Edit's clips as they read now, or as they read when a version of it was rendered.
  */
 export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
+
+export type TimelineSyncCursor = { last_seen_op_id: number, last_seen_undone_uids?: { [key in string]: number }, last_seen_timeline?: JsonValue | null, last_seen_etag: string, };
+
+export type ToMake = {
+/**
+ * The shots it makes, by id, in the order they're made. None: the films are there.
+ */
+shots: Array<string>,
+/**
+ * Why it can't be asked now.
+ */
+refused?: string | null, };
 
 /**
  * One tool, as `GET /v1/tools` lists it: what it makes and what its box asks for.
@@ -4878,7 +4952,24 @@ export type Warning = { code: string, message: string, };
 /**
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
-export type When = { field: string, values?: Array<JsonValue>, };
+export type When = { field: string, values?: Array<JsonValue>,
+/**
+ * Only the prompt's rewriter goes by it: a value that somebody set counts all the same.
+ */
+for_rewriter?: boolean, };
+
+/**
+ * What a render of a video's timeline makes, and pays for.
+ */
+export type WillMake = {
+/**
+ * Of the whole video.
+ */
+video: ToMake,
+/**
+ * Of one shot alone, by its id.
+ */
+shots: { [key in string]: ToMake }, };
 
 /**
  * What a call of a chat's would do once its person agrees (`Function::asks`).

@@ -122,6 +122,8 @@ pub(crate) struct Calcifer {
     /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
+    /// The searches whose pictures a plan's shot is about to take over (`Taking`).
+    taken: Mutex<HashSet<RunId>>,
     /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) unnoted: Unnoted,
@@ -688,6 +690,30 @@ macro_rules! cancel_unanswered {
     }};
 }
 
+/// Pictures a plan's shot has looked for: they stay until it has them, and go then, whatever became of the search.
+pub(crate) struct Taking(Arc<Calcifer>, std::sync::OnceLock<RunId>);
+
+impl Taking {
+    pub(crate) fn new(calcifer: &Arc<Calcifer>) -> Arc<Self> {
+        Arc::new(Self(calcifer.clone(), Default::default()))
+    }
+
+    pub(crate) fn began(&self, search: &RunId) {
+        lock(&self.0.taken).insert(search.clone());
+        let _ = self.1.set(search.clone());
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        let Some(search) = self.1.get() else { return };
+        lock(&self.0.taken).remove(search);
+        // What lands later goes as it lands (`found_late`).
+        let found = self.0.with_run_store(search.as_str(), |store| store.run(search.as_str())).ok().flatten();
+        found.filter(|run| run.state == State::Settled).iter().for_each(|run| self.0.forget_pictures(run));
+    }
+}
+
 impl Calcifer {
     /// Opens Calcifer's home (`~/.cozy/calcifer`) and resumes every run it owes.
     pub(crate) fn open(home: &Path) -> Result<Arc<Self>, Error> {
@@ -707,6 +733,7 @@ impl Calcifer {
             project_owners: Mutex::default(),
             ended_by_lock: Mutex::default(),
             awaited: Mutex::default(),
+            taken: Mutex::default(),
             unnoted: Default::default(),
             unsaved: Default::default(),
             inputs,
@@ -4981,7 +5008,7 @@ impl Calcifer {
     /// `machine`'s carrier: what its guesses read (`carry_ahead`), landed there behind every run's carry, again as that changes, until
     /// nothing is.
     async fn carry_ahead_to(self: Arc<Self>, machine: String, mut wanted: watch::Receiver<Vec<AheadFile>>) {
-        let mut said: Option<String> = None;
+        let mut said = false;
         loop {
             let files = wanted.borrow_and_update().clone();
             if files.is_empty() {
@@ -4995,16 +5022,11 @@ impl Calcifer {
             let carried = self.behind_runs(&machine, || self.carried_ahead(&machine, &files));
             tokio::select! {
                 carried = carried => {
-                    match carried {
-                        Ok(()) => said = None,
-                        Err(why) => {
-                            lock(&self.ahead.failed).insert(machine.clone());
-                            if said.as_ref() != Some(&why) {
-                                tracing::info!(target: prefetch::TARGET, "nothing more goes ahead to {machine} for now: {why}");
-                                said = Some(why);
-                            }
-                        }
+                    if !carried {
+                        lock(&self.ahead.failed).insert(machine.clone());
+                        if !said { tracing::info!(target: prefetch::TARGET, "nothing more goes ahead to {machine} for now: a project's files didn't go"); }
                     }
+                    said = !carried;
                     if wanted.changed().await.is_err() {
                         return;
                     }
@@ -5019,29 +5041,29 @@ impl Calcifer {
 
     /// `files` landed on `machine`, each what it lacks of them, each project's through its own check (`ahead_to`), so its render
     /// finds them held and sends nothing more. Said once for each box whose files landed, with what a carry cut earlier had landed
-    /// of them; an encrypted project's said so. Err: the first project's that didn't go, after every other's went.
-    async fn carried_ahead(&self, machine: &str, files: &[AheadFile]) -> Result<(), String> {
+    /// of them; an encrypted project's said so. Whether every project's went.
+    async fn carried_ahead(&self, machine: &str, files: &[AheadFile]) -> bool {
         let mut projects: Vec<&project::Located> = vec![];
         for file in files {
             if !projects.contains(&&file.project) {
                 projects.push(&file.project);
             }
         }
-        let mut failed = None;
+        let mut all = true;
         for project in projects {
             let of: Vec<&AheadFile> = files.iter().filter(|file| file.project == *project).collect();
             let inputs: Vec<&StagedInput> = of.iter().copied().map(|file| &file.input).collect();
             let began = Instant::now();
-            // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. What failed
-            // is said in Calcifer's log, which names nothing of an encrypted project (`prefetch::say`).
-            let encrypted = of.iter().any(|file| file.encrypted);
+            // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. Why is
+            // said in its own log: it can name a file of it (`prefetch::say`).
             let mut names: Vec<&str> = of.iter().flat_map(|file| file.boxes.iter().map(String::as_str)).collect();
             names.sort_unstable();
             names.dedup();
             let sent = match self.ahead_to(machine, Some(project), &format!("Files for {}", names.join(", ")), &inputs).await {
                 Ok(sent) => sent,
                 Err(why) => {
-                    failed.get_or_insert(if encrypted { "an encrypted project's files didn't go".to_owned() } else { why });
+                    all = false;
+                    prefetch::say(&of[0].folder, || format!("{}'s files didn't go ahead to {machine}: {why}", names.join(", ")));
                     continue;
                 }
             };
@@ -5063,7 +5085,7 @@ impl Calcifer {
                 prefetch::say(folder, || format!("{folder}: {name}'s guess carried {} files ({size}) ahead to {machine} in {} ms{on}{whose}", theirs.len(), began.elapsed().as_millis()));
             }
         }
-        failed.map_or(Ok(()), Err)
+        all
     }
 
     /// What `machine` lacks of the objects a run reads or a guess carries, landed there: the one way objects go to a machine (cl-1123).
@@ -5245,7 +5267,7 @@ impl Calcifer {
 
     /// Something of `run` has landed. A picture that was found for a shot goes at once if the shot has ended meanwhile: nobody else lets it go.
     pub(crate) fn found_late(&self, run: &RunRow) {
-        let Some(film) = self.searched_film(run) else { return };
+        let Some(film) = self.searched_film(run).filter(|_| !lock(&self.taken).contains(&run.id)) else { return };
         let Ok(unsettled) = self.with_run_store(run.id.as_str(), |store| store.unsettled()) else { return };
         let its = |id: &RunId| {
             let shot = self.with_run_store(id.as_str(), |store| store.run(id.as_str())).ok().flatten();

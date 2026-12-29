@@ -189,6 +189,75 @@ fn passes(error: &Error) -> bool {
     error.code == STOPPED || GONE.contains(&error.code.as_str())
 }
 
+/// Project context scale and token usage for a conversation whose prior `view` ended with `last_room`
+/// (or a model refusal `refused`), matching `Walk::fitted`. Returns `None` when the conversation still
+/// fits within `room.target` for an answer of up to `most` tokens.
+pub(super) fn fit_budget(
+    base_input: &Map<String, Value>,
+    view: &View,
+    pending: &[Value],
+    last_room: Option<Room>,
+    refused: Option<Room>,
+    most: Option<u64>,
+) -> Option<(Scale, Room)> {
+    let (said, returned) = view.messages.split_at(view.answered());
+    let (scale, room) = match (refused, last_room) {
+        (Some(room), _) => (
+            Scale::new(base_input, view.messages.iter().chain(pending.iter()), room.tokens),
+            room,
+        ),
+        (None, Some(room)) => {
+            let scale = Scale::new(base_input, said, room.tokens);
+            (
+                scale,
+                Room {
+                    tokens: room.tokens + scale.part(returned) + scale.part(pending),
+                    ..room
+                },
+            )
+        }
+        (None, None) => return None,
+    };
+    if refused.is_none() && room.answers(most) {
+        return None;
+    }
+    Some((scale, room))
+}
+
+/// Compact a conversation's `view` using `compaction::compact`, returning `(Compacted, chat::Summed)`
+/// so callers (canvas chats and node-scoped Director Chat) share the exact same summarization path.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compact_view<'a>(
+    base_input: &'a Map<String, Value>,
+    prompt: Option<&'a str>,
+    view: &View,
+    earlier: Option<compaction::Summary>,
+    asked: Option<Value>,
+    scale: Scale,
+    next: u64,
+    (limit, reads): (u64, u64),
+    run: &'a (dyn Fn(Map<String, Value>) -> futures_util::future::BoxFuture<'a, Result<Value, Error>> + Send + Sync),
+) -> Result<Option<(compaction::Compacted, chat::Summed)>, Error> {
+    let talk = Talk {
+        input: base_input,
+        prompt,
+        max_tokens: true,
+        messages: view.messages.clone(),
+        earlier,
+        asked,
+        scale,
+        next,
+        limit,
+        reads,
+    };
+    Ok(compaction::compact(talk, run)
+        .await?
+        .map(|compacted| {
+            let summed = view.summed(compacted.clone());
+            (compacted, summed)
+        }))
+}
+
 impl Walk {
     /// What the model of `asking`'s question, `turn`, is sent before it: `view`, or its latest turns and a summary of the others, which
     /// `turn` then keeps, when all of it doesn't fit. `input` is its call of `package`'s function, whose question is its field `prompt`.
@@ -388,7 +457,7 @@ impl Walk {
                         How::Question { member, .. } => Some(member),
                         _ => None,
                     };
-                    let ready = self.ready(&under, job, input.clone(), &model.package, name, &model.made, target, priority, None, member).await?;
+                    let ready = self.ready(&under, job, input.clone(), &model.package, name, &model.made, target, priority, &[], member).await?;
                     let submit = self.of_project(ready.submit);
                     let on_the_way = OnTheWay::new(&self.on_the_way, key);
                     (self.again(|| self.host.submit_same(&under, submit.clone())).await?, Some(on_the_way))
