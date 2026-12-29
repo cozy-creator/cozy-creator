@@ -17,7 +17,7 @@ use platform::{durable, paths::Home};
 use api::{
     calcifer::On,
     error::{Error, Kind},
-    calcifer::project::Unheld,
+    calcifer::project::{Unheld, UpscaleFailed},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -632,6 +632,9 @@ pub(crate) struct Asset {
     pub tried: Option<Tried>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Failed>,
+    /// The upscale of a take, by the take's id, whose last try failed: kept until that take is upscaled again, as nothing of the box failed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upscales_failed: BTreeMap<String, UpscaleFailed>,
     /// When a delete set it aside: Undo brings it back until the window ends, then its files leave the project (cl-919, `purge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_ms: Option<i64>,
@@ -1698,6 +1701,10 @@ impl Lock {
         if !alone.is_empty() {
             let row = self.free_row("");
             self.assets.insert(row, Asset { deleted_ms: Some(super::now_ms() - super::purge::window_ms() - 1), films: alone, ..Asset::default() });
+        }
+        for held in self.assets.values_mut().filter(|held| !held.upscales_failed.is_empty()) {
+            let takes: BTreeSet<String> = held.takes().into_iter().map(str::to_owned).collect();
+            held.upscales_failed.retain(|take, _| takes.contains(take));
         }
         let files = &self.files;
         self.assets.values_mut().filter(|held| held.films.iter().any(|film| film.upscale_of.is_some())).for_each(|held| held.name_upscales(files));

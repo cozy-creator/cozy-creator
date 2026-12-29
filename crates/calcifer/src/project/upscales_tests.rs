@@ -127,7 +127,9 @@ fn a_takes_upscales_are_beside_it_and_no_takes() {
         film.is_over().await;
         let row = film.asks(Method::GET, "assets/Movie", json!({})).await;
         assert_eq!((film.versions(), &row["asset"]["failure"], listed(&film).await.len()), (vec![(1, false)], &Value::Null, 4), "{row}");
-        assert!(film.project.jobs.board().ended.iter().any(|job| job.error.is_some()), "its job says it: {:?}", film.project.jobs.board().ended);
+        let failed = async || film.asks(Method::GET, "assets/Movie", json!({})).await["asset"]["prefixes"][0]["upscale_failed"].clone();
+        let why = failed().await;
+        assert!(why["id"].as_str().is_some_and(|id| !id.is_empty()) && why["error"]["message"].as_str().is_some_and(|said| !said.is_empty()) && why["run"].is_u64(), "its take says why: {why}");
 
         for (of, code) in [(picked.as_str(), "upscale_of_upscale"), ("take-9", "take_unknown")] {
             let mut asked = upscale();
@@ -135,6 +137,12 @@ fn a_takes_upscales_are_beside_it_and_no_takes() {
             let refused = super::render(&film.api, &film.project.id, serde_json::from_value(asked).unwrap()).await.map_err(|refused| refused.0).unwrap_err();
             assert_eq!(refused.code, code, "{refused:?}");
         }
+        assert_eq!(failed().await, why, "a refused ask changes nothing");
+        film.asks(Method::POST, "runs", upscale()).await;
+        assert_eq!(failed().await, Value::Null, "asked again");
+        film.loses(next(&film, "seedvr2/upscale", lost.number).await.number).await;
+        film.is_over().await;
+        assert_ne!(failed().await["id"], why["id"]);
         film.api.down().await.unwrap();
     });
 }

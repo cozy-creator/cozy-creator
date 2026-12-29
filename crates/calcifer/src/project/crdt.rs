@@ -3182,6 +3182,7 @@ fn project_assets_from_doc(
             films,
             tried: local.and_then(|l| l.tried.clone()),
             failed: local.and_then(|l| l.failed.clone()),
+            upscales_failed: local.map(|l| l.upscales_failed.clone()).unwrap_or_default(),
             deleted_ms: raw.deleted_ms,
             held: raw.held,
             held_media: raw.held_media,

@@ -299,7 +299,7 @@ pub(super) async fn copy(
                     }
                 }
                 take_ids.insert(key.clone(), ids);
-                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, ..held });
+                lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, films, discarded: vec![], unread: vec![], tried: None, failed: None, upscales_failed: Default::default(), ..held });
             }
         })?;
         // Remap timeline source pins to a copied source only when that old take ID maps uniquely in this batch.

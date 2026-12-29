@@ -1122,6 +1122,9 @@ pub struct VersionPrefix {
     /// Those on their way, which are among no box's `takes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upscaling: Vec<TakeNow>,
+    /// Why its last upscale failed, until it's upscaled again: nothing else of the take or its box did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_failed: Option<UpscaleFailed>,
     /// What its run said of it, a line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<String>,
@@ -1256,6 +1259,16 @@ pub struct ToMake {
     /// Why it can't be asked now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UpscaleFailed {
+    /// The upscale's, from the render that asked for it.
+    pub id: String,
+    pub error: Error,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
 }
 
 /// A take's picture or clip, larger (cl-1912): `2K`, the second of that size. No take, and it has no number among them.

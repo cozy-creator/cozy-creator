@@ -3484,6 +3484,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     with: version.with.clone(),
                     upscales: held.map(|held| upscales::listed(folder, lock, held, version)).unwrap_or_default(),
                     upscaling: vec![],
+                    upscale_failed: held.and_then(|held| held.upscales_failed.get(&version.id).cloned()),
                     face: character_face(folder, lock, asset, version),
                     said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
@@ -4673,8 +4674,11 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             lost.set(lock.tombstone(|key| doc.find(key).is_some()));
             let mut ask = ask.clone();
             for take in &mut ask.takes {
-                if let Some(held) = lock.assets.get_mut(&name_key(&take.asset)).filter(|_| take.upscales().is_none()) {
-                    held.failed = None;
+                if let Some(held) = lock.assets.get_mut(&name_key(&take.asset)) {
+                    match take.upscales() {
+                        Some(of) => drop(held.upscales_failed.remove(of)),
+                        None => held.failed = None,
+                    }
                 }
                 // In the order asked, whichever is sent or lands first: `--seed 101,102` makes 101 the first of the two (cl-1573).
                 if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none() && take.upscales().is_none()) {
@@ -8288,7 +8292,10 @@ impl Walk {
                     Some(key) if lock.fails(key, kind, failed.clone(), |_| !gone) => {}
                     _ if gone || error.code == CANCELED => {}
                     // It had left before: its version is listed, say.
-                    _ => lock.asset_mut(name, kind).failed = Some(failed),
+                    _ => {
+                        let upscale = key.and_then(|key| Some((lock.asset(name)?.upscale(key)?.upscale_of.as_ref()?.take.clone(), key)));
+                        lock.failed(name, kind, upscale, failed);
+                    }
                 }
             })
         });
