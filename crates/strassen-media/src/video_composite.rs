@@ -797,7 +797,7 @@ fn steady(goes: &mut [f32], alpha: &[u8], frame: &PerFrameRaw, before: &[f32], f
     const STAYS: f32 = 0.8;
     let hw = w * h;
     let Some(part) = Around::edit(alpha, w, h) else { return };
-    if frame.labs[1].len() != 3 * hw || frame_before.labs[1].len() != 3 * hw || before.len() != hw { return; }
+    if frame.labs[1].len() != 3 * hw || frame_before.labs[1].len() != 3 * hw || before.len() != hw || cut_between(frame_before, frame) { return; }
     let colour = |of: &PerFrameRaw, i: usize| [0, 1, 2].map(|c| of.labs[1][c * hw + i]);
     goes[part.y * w..(part.y + part.h) * w].par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
         let y = part.y + y;
@@ -813,6 +813,14 @@ fn steady(goes: &mut [f32], alpha: &[u8], frame: &PerFrameRaw, before: &[f32], f
             row[x] += (best.1 - row[x]) * STAYS * fades(best.0, SAME_DELTA_E, VIDEO_COMPOSITE_CHANGED_DELTA_E);
         }
     });
+}
+
+/// Whether another shot begins with `frame`: most of the source has another colour at once.
+fn cut_between(before: &PerFrameRaw, frame: &PerFrameRaw) -> bool {
+    let hw = frame.labs[0].len() / 3;
+    let colour = |of: &PerFrameRaw, i: usize| [0, 1, 2].map(|c| of.labs[0][c * hw + i]);
+    let other = (0..hw).step_by(7).filter(|&i| apart(colour(before, i), colour(frame, i)) > VIDEO_COMPOSITE_CHANGED_DELTA_E).count();
+    2 * other > hw.div_ceil(7)
 }
 
 fn drift_map(frame: &PerFrameRaw, alpha: &[u8], goes: &[f32], w: usize, h: usize) -> Result<DriftMap> {
@@ -4255,6 +4263,26 @@ mod tests {
         let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
         let brightness = |y: usize| i32::from(out[2][(y * w + 380) * 3 + 1]);
         assert!((70..390).all(|y| (brightness(y) - brightness(y + 1)).abs() <= 2), "a line across the dress");
+    }
+
+    /// In the first shot somebody new wears nearly the colour of the wall and gets the source's light with it, in the second the wall is blue. From the cut on
+    /// what they wear has the colour that was asked for.
+    #[test]
+    fn nothing_is_held_over_a_cut() {
+        let (w, h, cut) = (384usize, 224usize, 8usize);
+        let worn = |i: usize| (150..240).contains(&(i % w)) && (60..180).contains(&(i / w));
+        let asked = [150u8, 144, 130];
+        let wall = |t: usize, i: usize| if t < cut { [168 + (i % w / 48) as u8, 163, 152] } else { [60 + (i % w / 48) as u8, 90, 150] };
+        let picture = |of: &dyn Fn(usize) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(of).collect() };
+        let sources: Vec<Vec<u8>> = (0..16).map(|t| picture(&|i| if worn(i) { [30, 90, 40] } else { wall(t, i) })).collect();
+        let mades: Vec<Vec<u8>> = (0..16).map(|t| picture(&|i| if worn(i) { asked } else { wall(t, i).map(|v| v - 16) })).collect();
+        let (sources, mades): (Vec<&[u8]>, Vec<&[u8]>) = (sources.iter().map(Vec::as_slice).collect(), mades.iter().map(Vec::as_slice).collect());
+        let dims = (w as u32, h as u32);
+        let (out, report) = composite_video_rgb8_frames(&sources, dims, &mades, dims, &VideoCompositeConfig::forced()).unwrap();
+        let out = out.unwrap_or_else(|| panic!("{:?}", report.bypass_reason));
+        let off = |t: usize| { let at = (120 * w + 195) * 3; (0..3).map(|c| out[t][at + c].abs_diff(asked[c])).max().unwrap() };
+        assert!(off(cut - 1) > 5, "the first shot shows nothing here: {}", off(cut - 1));
+        assert!((cut..16).all(|t| off(t) <= 1), "after the cut it's off by {:?}", (cut..16).map(off).collect::<Vec<_>>());
     }
 
     #[test]
