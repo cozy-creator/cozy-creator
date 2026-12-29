@@ -347,6 +347,7 @@ test("a Timeline opens its shots' boxes and leads back, and a shot that isn't ma
     await film.locator(".tl").press("Enter")
     await expect(focus("Shot").locator('[contenteditable][data-field="prompt"]')).toBeFocused()
     await expect(focus("Shot").getByRole("button", { name: "film", exact: true })).toBeVisible()
+    await expect(focus("Shot").getByRole("button", { name: "Put on a timeline" })).toHaveCount(0)
     await shots.snap(page, "shot-of-film")
     await expect.poll(() => runCozy(["get", "film"], scratch.projectDir)).toMatch(/<Harbor>[^]*<Shot>[^]*<Pier>/)
 

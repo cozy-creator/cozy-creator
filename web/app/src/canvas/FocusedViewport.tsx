@@ -266,7 +266,7 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
             </span>
           )}
         </div>
-        {!timeline && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
+        {!timeline && !backTo && makesShots(view.asset) && !failedTake && !watched(view) && !onItsWay && (
           <OntoTimeline name={name} view={view} />
         )}
         {timeline && !planned && isNewVideo(view) && (
