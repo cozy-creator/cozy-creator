@@ -595,3 +595,48 @@ fn a_shot_taken_out_while_its_made_keeps_its_film() {
         film.api.down().await.unwrap();
     });
 }
+
+/// A video is deleted for good: of its shots' films, and of the frame that was cut from one for another, nothing is left anywhere.
+#[test]
+fn nothing_is_left_of_a_deleted_videos_films() {
+    if without_ffmpeg() { return }
+    fn all(dir: &std::path::Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => all(&entry.path(), found),
+                Ok(kind) if kind.is_file() => found.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| plan["shots"][1]["prompt"] = json!("Gulls in the light of <s1:last>.")).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        film.is_over().await;
+        let holds = |bytes: &[u8]| {
+            let (mut files, part) = (vec![], bytes[bytes.len() / 2..].iter().take(64).copied().collect::<Vec<u8>>());
+            all(root.path(), &mut files);
+            files.retain(|file| *file != film.clip && std::fs::read(file).unwrap_or_default().windows(part.len()).any(|here| here == part));
+            files
+        };
+        let made = std::fs::read(&film.clip).unwrap();
+        let of = super::folder::hash(&film.clip).unwrap();
+        let mut files = vec![];
+        all(root.path(), &mut files);
+        let frame = files.iter().find(|file| file.extension().is_some_and(|end| end == "png") && file.file_name().unwrap().to_string_lossy().starts_with(super::folder::hex_of(&of))).expect("the frame cut for the second shot");
+        let frame = std::fs::read(frame).unwrap();
+        assert!(!holds(&made).is_empty() && !holds(&frame).is_empty());
+
+        let folder = &film.project.folder;
+        film.asks(Method::DELETE, "assets/Movie", json!({})).await;
+        super::purge::purge(folder, super::now_ms() + super::purge::window_ms() + 1).unwrap();
+        super::copies::clear(&film.api, folder).unwrap();
+        assert_eq!((holds(&made), holds(&frame)), (vec![], vec![]));
+        film.api.down().await.unwrap();
+    });
+}
