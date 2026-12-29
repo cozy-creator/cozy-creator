@@ -863,6 +863,8 @@ pub(super) async fn requote(api: &Arc<Api>, project: &Project, name: &str) -> Re
         let renders = state.max_renders;
         if quote.target_machine.is_some() {
             state.status_message.clear();
+        } else if !state.status_message.is_empty() && api.machines.local_runs() {
+            state.status_message = format!("{NO_READY_MACHINE_MSG} Start it once one is.");
         }
         state.quoted(quote, renders);
         if state != asked {
