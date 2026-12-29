@@ -2119,3 +2119,56 @@ async fn takes_this_cozy_cant_read_come_with_a_sync_and_stay() {
         assert_eq!((take["purged"].clone(), take["files"][0]["in"].clone()), (serde_json::json!(false), serde_json::json!("another shape")), "{}", dir.display());
     }
 }
+
+/// Two computers each have a film made of a shot, and each chooses another of an older one (cl-1845). Both films and both choices are on both computers, a
+/// shot plays the same film there, and the box's own takes keep their numbers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn films_of_shots_and_what_two_computers_chose_come_together() {
+    let says = |inputs: &str| folder::MadeFor { inputs: inputs.into(), along: vec![folder::Along { frame: 12, inputs: "a pin".into(), until: None }] };
+    let film = |dir: &FsPath, media: &'static [u8], seq: u32| {
+        let id = crate::project::new_key();
+        let (made, sha256) = (id.clone(), format!("sha256:{}", write_media(dir, "mp4", media)));
+        edit(dir, move |lock, _| {
+            let of = folder::OfShot { shot: "s1".into(), made_for: BTreeMap::from([(says("first").key(), says("first"))]), seq, frames: 120, holds: 124, ..Default::default() };
+            let mut version = folder::Version { id: made, files: BTreeMap::from([("video".to_owned(), sha256)]), of_shot: Some(of), ..Default::default() };
+            version.number = lock.number_for("one", "image", &version);
+            lock.asset_mut("one", "image").list(version);
+        });
+        id
+    };
+    let chooses = |dir: &FsPath, id: &str, words: &'static str| {
+        let id = id.to_owned();
+        edit(dir, move |lock, _| {
+            let of = lock.asset_mut("one", "image").films.iter_mut().find(|film| film.id == id).unwrap().of_shot.as_mut().unwrap();
+            of.seq = 9;
+            of.made_for.insert(says(words).key(), says(words));
+        });
+    };
+    let f = Fixture::new().await;
+    import(&f.a, MEDIA);
+    let (old, older) = (film(&f.a, b"film 1", 1), film(&f.a, b"film 2", 2));
+    f.replicas().await;
+    let (left, right) = (film(&f.a, b"film A", 3), film(&f.b, b"film B", 3));
+    // The same film for other words on each, and then another film on each at the same time.
+    chooses(&f.a, &old, "said on A");
+    chooses(&f.b, &old, "said on B");
+    chooses(&f.b, &older, "said on B");
+    import(&f.b, b"take of B");
+    for dir in [&f.a, &f.b, &f.a, &f.b] { f.sync(dir).await; }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    for dir in [&f.a, &f.b, &c] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let asset = stored.lock.asset("one").unwrap();
+        let films: BTreeSet<&str> = asset.films.iter().map(|film| film.id.as_str()).collect();
+        assert_eq!(films, BTreeSet::from([&old, &older, &left, &right].map(String::as_str)), "films in {}", dir.display());
+        assert_eq!(asset.films.iter().map(|film| film.number).collect::<BTreeSet<_>>().len(), 4, "each has its number");
+        assert_eq!(asset.versions.iter().map(|take| take.number).collect::<Vec<_>>(), [1, 2], "the box's own takes");
+        let chosen = asset.films.iter().find(|film| film.id == old).unwrap().of_shot.as_ref().unwrap();
+        for words in ["first", "said on A", "said on B"] { assert!(chosen.suits(&says(words), 100), "{words} in {}", dir.display()); }
+        assert_eq!(asset.films_of("s1")[0].id, old.clone().max(older.clone()), "what plays in {}", dir.display());
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+}

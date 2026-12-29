@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use cozy_plugin_spec::h3_sections::{REF2VA_SECTIONS, parse_section_line};
+
 use crate::ref2va::{
     H3_MAX_AUDIO_REFERENCES, H3_MAX_IMAGE_REFERENCES, H3_MAX_REFERENCES, H3_MAX_VIDEO_REFERENCES,
     RefKind,
@@ -29,15 +31,6 @@ const RETURNS_SOMEBODY: (&str, &str) = (
     "fully_preserved - the person's identity, face, hair and clothing are retained, with the pose and actions newly set by [Shot 1].",
 );
 const RETURNS_PLACE: (&str, &str) = ("the place in {slot}", "fully_preserved - the place's walls, furniture and larger things are retained.");
-
-const REF2VA_SECTIONS: [&str; 6] = [
-    "subject_definitions",
-    "summary",
-    "retention_analysis",
-    "detailed_description",
-    "overall_soundscape",
-    "non_diegetic_music",
-];
 
 const REF2VA_TASKS: [&str; 6] = [
     "video editing",
@@ -691,7 +684,8 @@ pub fn segment_call(
         }
     }
 
-    let back: Vec<String> = used.iter().filter(|r| r.returns && r.kind != K::Background).map(|r| format!("<{}>", r.name)).collect();
+    // In a take of its own nobody comes back: there they only look as they did.
+    let back: Vec<String> = used.iter().filter(|r| options.continues && r.returns && r.kind != K::Background).map(|r| format!("<{}>", r.name)).collect();
     let goes_on = match back.split_last() {
         None => String::new(),
         Some((one, [])) => format!(" The take goes on, and {one} comes back into the picture."),
@@ -1005,14 +999,6 @@ fn apply_author_subject_def_edits(
     own.into_keys().collect()
 }
 
-#[derive(Clone, Copy)]
-struct ParsedSectionLine {
-    canonical: &'static str,
-    body_start: usize,
-    is_bracket: bool,
-    is_imd: bool,
-}
-
 fn format_media_tag(slot_kind: &str, num: usize) -> String {
     let cap = match slot_kind { "picture" => "Picture", "audio" => "Audio", "video" => "Video", k => k };
     format!("<{cap} {num}>")
@@ -1085,50 +1071,6 @@ fn within_limits(used: &[PromptReference]) -> (Vec<PromptReference>, Vec<PromptR
         }
     }
     (used.iter().enumerate().filter(|&(i, _)| keep[i]).map(|(_, r)| r.clone()).collect(), left)
-}
-
-fn canonicalize_header_token(raw: &str) -> Option<(&'static str, bool)> {
-    let trimmed = raw.trim_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.starts_with(['_', '-']) || trimmed.ends_with(['_', '-']) {
-        return None;
-    }
-    let (mut norm, mut prev_sep) = (String::with_capacity(trimmed.len()), false);
-    for ch in trimmed.chars() {
-        if matches!(ch, ' ' | '_' | '-') {
-            if !prev_sep {
-                norm.push('_');
-                prev_sep = true;
-            }
-        } else {
-            norm.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        }
-    }
-    if norm == "integrated_multimodal_description" {
-        return Some(("detailed_description", true));
-    }
-    REF2VA_SECTIONS.iter().copied().find(|&s| s == norm).map(|s| (s, false))
-}
-
-fn parse_section_line(line: &str) -> Option<ParsedSectionLine> {
-    let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-    let rest = &line[indent..];
-    if let Some(after_open) = rest.strip_prefix('[')
-        && let Some(close) = after_open.find(']')
-        && let Some((canonical, is_imd)) = canonicalize_header_token(&after_open[..close])
-    {
-        let after = &after_open[close + 1..];
-        let extra = if after.starts_with(':') { 2 } else if after.is_empty() || after.starts_with([' ', '\t']) { 1 } else { 0 };
-        if extra > 0 {
-            return Some(ParsedSectionLine { canonical, body_start: indent + 1 + close + extra, is_bracket: true, is_imd });
-        }
-    }
-    if let Some(colon) = rest.find(':')
-        && let Some((canonical, is_imd)) = canonicalize_header_token(&rest[..colon])
-    {
-        return Some(ParsedSectionLine { canonical, body_start: indent + colon + 1, is_bracket: false, is_imd });
-    }
-    None
 }
 
 fn has_summary_tasks(trimmed: &str) -> bool {

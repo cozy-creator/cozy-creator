@@ -15,9 +15,9 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use super::{
-    Doc, cut_name, draft_takes,
+    Doc, copies::{self, Left}, cut_name, draft_takes,
     folder::{Folder, Lock, RunFile, TOMBSTONE},
-    history, now_ms, vault,
+    graph, history, media_refs, now_ms, vault,
 };
 use crate::api::Api;
 
@@ -33,7 +33,7 @@ static WAKE: Notify = Notify::const_new();
 /// and loaded its document, 5 s on Paul's laptop, each request for a project waiting on its load). An encrypted project's is held only
 /// while it's unlocked: of a locked one Calcifer keeps only its folder (Paul's no-traces rule), a start finds every one locked, and
 /// its unlock's open reads it again from its own project.db. An open looks again, in memory only.
-static DUE: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+pub(super) static DUE: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
 /// Calcifer, whose store keeps the due times.
 static KEPT: OnceLock<std::sync::Weak<crate::Calcifer>> = OnceLock::new();
 /// What state.db holds of them: a keep of what's there already writes nothing (a purge of a project with nothing deleted keeps none).
@@ -90,7 +90,7 @@ pub(crate) fn forget(store: &crate::store::Store, id: &str) {
 /// loaded it again for a purge).
 pub(crate) fn opened(id: &str, folder: &Folder) {
     let set_aside = folder.reading_lock(|lock| lock.assets.keys().any(|key| key.contains(TOMBSTONE)));
-    if !matches!(set_aside, Ok(false)) {
+    if !matches!(set_aside, Ok(false)) || !matches!(folder.copies(), Ok(copies::Copies::Gone)) {
         due(id, now_ms());
     }
     if let Ok(Some(at)) = draft_takes::settle(folder, now_ms()) {
@@ -133,24 +133,23 @@ pub(crate) fn due(id: &str, at_ms: i64) {
     WAKE.notify_one();
 }
 
-/// `id` purged as it was due at `was_ms`, next due at `next` if any: a delete since, due sooner, stands.
-fn settled(id: &str, was_ms: i64, next: Option<i64>) {
-    let mut due = DUE.lock().expect("purge due lock");
-    let kept = match due.get(id).copied() {
-        Some(at) if at != was_ms => Some(next.map_or(at, |next| at.min(next))),
-        _ => next,
-    };
-    match kept {
-        Some(at) => due.insert(id.to_owned(), at),
-        None => due.remove(id),
-    };
-    drop(due);
+/// `id` is looked at now. What's deleted in it from here on is due anew.
+pub(super) fn begun(id: &str) { DUE.lock().expect("purge due lock").remove(id); }
+
+/// `id` was looked at, next due at `next` if any: a delete meanwhile, due sooner, stands.
+pub(super) fn settled(id: &str, next: Option<i64>) {
+    if let Some(next) = next {
+        let mut due = DUE.lock().expect("purge due lock");
+        let at = due.entry(id.to_owned()).or_insert(next);
+        *at = (*at).min(next);
+    }
     keep(id);
 }
 
 /// Calcifer's purger: each project whose deleted boxes' windows have ended, purged, in the background, then asleep until the next is due.
 /// A Calcifer that was stopped catches up as it starts.
 pub(crate) fn start(api: Arc<Api>) {
+    started_ms();
     let _ = KEPT.set(Arc::downgrade(&api.calcifer));
     match api.calcifer.store().purge_due() {
         Ok(kept) => {
@@ -162,17 +161,15 @@ pub(crate) fn start(api: Arc<Api>) {
     tokio::spawn(async move {
         loop {
             let now = now_ms();
-            let ready: Vec<(String, i64)> = DUE.lock().expect("purge due lock").iter().filter(|(_, at)| **at <= now).map(|(id, at)| (id.clone(), *at)).collect();
+            let ready: Vec<String> = DUE.lock().expect("purge due lock").iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
             let took = crate::took::Took::new("purge");
-            for (id, was) in ready {
+            for id in ready {
+                begun(&id);
                 let again = Some(now + AGAIN.as_millis() as i64);
                 let next = match api.calcifer.store().known_project(&id) {
                     // Its folder away (moved, its drive unmounted): not looked at again here until it opens, and its kept due time
                     // stays for the next start, so what it deleted is purged once it's back, opened or not.
-                    Ok(Some(project)) if !vault::logical(&project.path).exists() => {
-                        DUE.lock().expect("purge due lock").remove(&id);
-                        continue;
-                    }
+                    Ok(Some(project)) if !vault::logical(&project.path).exists() => continue,
                     // Locked: nothing can read it, and nothing of it is held until its unlock's open looks again.
                     Ok(Some(project)) if vault::locked_now(&project.path) => None,
                     // Held as any reader's: a lock or a move of the project waits for it. Now or not at all: the one purge pass goes on
@@ -180,7 +177,18 @@ pub(crate) fn start(api: Arc<Api>) {
                     Ok(Some(project)) => match vault::try_admit_root(&project.path) {
                         Ok(Some(access)) => {
                             let (held, id, path) = (api.clone(), id.clone(), project.path);
-                            tokio::task::spawn_blocking(move || purged(&held, &id, &path, access.here())).await.unwrap_or(again)
+                            let (its, at) = (id.clone(), path.clone());
+                            let (next, left) = tokio::task::spawn_blocking(move || purged(&held, &its, &at, access.here())).await.unwrap_or((again, Left::Nothing));
+                            match left {
+                                Left::Nothing => next,
+                                Left::Machine { gone, waits } => match copies::clear_machine(&api, &id, &path, gone, waits).await {
+                                    Ok(true) => next,
+                                    owed => {
+                                        if let Err(error) = owed { warn!(code = %error.code, "what the machine has of a project's deleted files stays for now"); }
+                                        next.into_iter().chain(again).min()
+                                    }
+                                },
+                            }
                         }
                         // Its storage changing now (an unlock's own open asks for this purge, cl-1010): looked at again once it's done.
                         Ok(None) => {
@@ -197,7 +205,7 @@ pub(crate) fn start(api: Arc<Api>) {
                     Ok(None) => None,
                     Err(_) => again,
                 };
-                settled(&id, was, next);
+                settled(&id, next);
             }
             drop(took);
             let next = DUE.lock().expect("purge due lock").values().min().copied();
@@ -207,39 +215,59 @@ pub(crate) fn start(api: Arc<Api>) {
     });
 }
 
-/// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later.
-fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64> {
-    let again = || Some(now_ms() + AGAIN.as_millis() as i64);
-    let Ok(dir) = vault::resolve_path(path) else { return again() };
+/// When this Calcifer started.
+pub(super) fn started_ms() -> i64 {
+    static STARTED: std::sync::LazyLock<i64> = std::sync::LazyLock::new(now_ms);
+    *STARTED
+}
+
+/// Where Calcifer's clips are that are in no project.
+pub(super) fn caches(api: &Api) -> [PathBuf; 2] {
     let home = api.machines.hubs.home();
-    let caches = [home.cache_dir().join("clips"), home.root().join("cache").join("clips")];
+    [home.cache_dir().join("clips"), home.root().join("cache").join("clips")]
+}
+
+/// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later. And what's left of the
+/// copies.
+fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> (Option<i64>, Left) {
+    let again = || Some(now_ms() + AGAIN.as_millis() as i64);
+    let Ok(dir) = vault::resolve_path(path) else { return (again(), Left::Nothing) };
     let folder = Folder::at(&dir);
-    let next = purge(&folder, now_ms(), &caches);
+    let next = purge(&folder, now_ms());
     // After it: its writer makes the table of a project no earlier one opened.
     let drafts = draft_takes::settle(&folder, now_ms());
     if let Some(project) = api.projects.open_now(id) {
         draft_takes::forget(&project);
     }
-    match next.and_then(|next| Ok(next.into_iter().chain(drafts?).min())) {
-        Ok(next) => next,
+    match next.and_then(|next| Ok((next.into_iter().chain(drafts?).min(), copies::clear(api, &folder)?))) {
+        Ok(done) => done,
         Err(error) => {
             warn!(code = %error.code, "a project's deleted boxes' files stay for now");
-            again()
+            (again(), Left::Nothing)
         }
     }
 }
 
-/// Every box deleted in the project at `dir` is gone for good, as if its window had ended.
+/// Whether something in the project at `dir` is still being made.
 #[cfg(test)]
-pub(crate) fn past_undo(dir: &Path) {
-    purge(&Folder::at(dir), now_ms() + window_ms() + 1, &[]).unwrap();
+pub(crate) fn renders(dir: &Path) -> bool {
+    !Folder::at(dir).walk_now().unwrap().is_empty()
+}
+
+/// Every box deleted in the project at `dir` is gone for good, as if its window had ended. Its renders have to be over: while one goes, a purge
+/// puts itself off.
+#[cfg(test)]
+pub(crate) async fn past_undo(dir: &Path) {
+    let over = async { while renders(dir) { tokio::time::sleep(Duration::from_millis(20)).await } };
+    assert!(tokio::time::timeout(Duration::from_secs(60), over).await.is_ok(), "its renders aren't over");
+    purge(&Folder::at(dir), now_ms() + window_ms() + 1).unwrap();
 }
 
 /// `folder`'s deleted boxes whose undo window ended by `now`, gone for good: each file of theirs that no box still there, nothing on its
-/// way, no run's output and no box Undo can still bring back holds, from `files/`, its record and the `caches` named by its hash, and a
-/// cut's film at the root. A box keeps its name, its id and when, so an Undo of it says its files were removed, until the history no
+/// way, no run's output and no box Undo can still bring back holds, from `files/`, its record and the thumbnails named by its hash, and a
+/// cut's film at the root. Its copies follow (`copies`). A box keeps its name, its id and when, so an Undo of it says its files were removed, until the history no
 /// longer reaches it. When the next is due, if any is.
-pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Option<i64>, Error> {
+pub(super) fn purge(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
     let window = window_ms();
     // Held throughout: a file kept meanwhile isn't deleted.
     let _collecting = folder.collecting();
@@ -252,17 +280,13 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
     let (next, freed, paths, films) = folder.act(|| {
         let lock = folder.lock()?;
         // A render asked for may still read what's set aside, as it was asked (a pickup from a take deleted since, a mention of a box deleted
-        // since): while renders wait or go, nothing set aside goes, and the walk's end looks again (`opened`), so no purge fails a render.
-        let rendering = !lock.walk.asks.is_empty() || !lock.pending.is_empty();
-        let gone: Vec<String> = match rendering {
-            true => vec![],
-            false => lock.assets.iter().filter(|(key, held)| set_aside(key) && ended(held)).map(|(key, _)| key.clone()).collect(),
-        };
-        // What's due while renders go waits for their end, a try later at the latest: never due now, which would look again at once.
-        let after_renders = |next: Option<i64>| match rendering {
-            true => next.map(|at| at.max(now + AGAIN.as_millis() as i64)),
-            false => next,
-        };
+        // since): that waits for the render, and the walk's end looks again (`opened`), so no purge fails a render.
+        // So does one whose take's file is on its way: come after its take was gone, it would be named by nothing, and stay.
+        let due: Vec<(&String, &super::folder::Asset)> = lock.assets.iter().filter(|(key, held)| set_aside(key) && ended(held)).collect();
+        let used = if due.is_empty() { Used::default() } else { Used::of(folder, &lock) };
+        let gone: Vec<String> = due.into_iter().filter(|(_, held)| !used.uses(held)).map(|(key, _)| key.clone()).collect();
+        // What's due and waits for a render is looked at a try later at the latest: never due now, which would look again at once.
+        let next_due = |lock: &Lock, window: i64| next_due(lock, window, now);
         // Its history read only for a box emptied, already or now: a start looks at every project. One emptied now is forgotten only once the
         // history no longer reaches it, so its Undo still says it can't come back.
         let oldest = match !gone.is_empty() || lock.assets.iter().any(|(key, held)| set_aside(key) && emptied(held)) {
@@ -278,12 +302,23 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         let on_its_way = |row: &RunFile| lock.walk.runs.contains_key(&row.run) || lock.pending.values().any(|pending| pending.run == row.run);
         let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && late(row)).map(row_key).collect();
         if gone.is_empty() && !stubs && stray.is_empty() {
-            return Ok((after_renders(next_due(&lock, window)), BTreeSet::new(), vec![], vec![]));
+            return Ok((next_due(&lock, window), BTreeSet::new(), vec![], vec![]));
         }
         let doc = Doc::load(folder)?;
-        let kept = kept(&doc, &lock, &gone, &stray, now);
+        let kept = kept(&doc, &lock, &gone, &stray);
         let strays = lock.runs.iter().filter(|row| stray.contains(&row_key(row))).map(|row| row.sha256.clone());
-        let freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        let mut freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        // What a box had only named itself, now or earlier, another's edit or draft can name too: its Undo puts it back.
+        let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::kept).collect();
+        if gone.iter().any(|key| !lock.assets[key].held_media.is_empty()) {
+            let (over, stay): (Vec<_>, Vec<_>) = lock.assets.iter().partition(|(key, held)| set_aside(key) && held.lapsed(now));
+            // Undo can have brought one back since, without its files and beside this row: what it names counts again.
+            let back = |held: &super::folder::Asset| if held.id.is_empty() { doc.find(&held.name).is_some() } else { doc.assets.iter().any(|asset| asset.id == held.id) };
+            let boxes: Vec<(String, String)> = over.into_iter().filter(|(_, held)| !back(held)).map(|(_, held)| (held.id.clone(), held.name.clone())).collect();
+            let takes = stay.into_iter().flat_map(|(_, held)| held.on_record()).chain(lock.pending.values().map(|pending| &pending.version));
+            let named = history::named_beside(folder, &boxes, takes)?;
+            freed.retain(|sha256| made.contains(sha256) || !gone.iter().any(|key| lock.assets[key].held_media.contains(sha256)) || named.as_ref().is_some_and(|named| !named.has(sha256)));
+        }
         let paths: Vec<PathBuf> = freed
             .iter()
             .filter_map(|sha256| lock.files.get(sha256))
@@ -296,11 +331,13 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
             .map(|held| cut_name(&held.name))
             .collect();
         let next = std::cell::Cell::new(None);
+        if !gone.is_empty() || !stray.is_empty() { folder.owe_copies()?; }
         folder.update_lock(|lock| {
             for (key, held) in lock.assets.iter_mut().filter(|(key, _)| set_aside(key)) {
                 if gone.contains(key) {
                     held.versions.clear();
                     held.discarded.clear();
+                    held.films.clear();
                     held.unread.clear();
                     held.held = None;
                     held.held_media.clear();
@@ -310,7 +347,7 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
             lock.assets.retain(|key, held| !(set_aside(key) && forgotten(held)));
             lock.runs.retain(|row| !stray.contains(&row_key(row)));
             lock.files.retain(|sha256, _| !freed.contains(sha256));
-            next.set(after_renders(next_due(lock, window)));
+            next.set(next_due(lock, window));
         })?;
         Ok((next.get(), freed, paths, films))
     })?;
@@ -318,14 +355,9 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         return Ok(next);
     }
     // What's made of them first, so once a file is gone, all of it is.
-    forget_derived(&folder.dir, &freed, caches);
+    forget_derived(&folder.dir, &freed);
     for path in &paths {
-        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
-            && let Err(error) = std::fs::remove_file(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(kind = %error.kind(), "a deleted box's file stays");
-        }
+        remove(path);
     }
     for name in &films {
         let mut comps = Path::new(name).components();
@@ -341,23 +373,34 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
     Ok(next)
 }
 
+/// The file at `path` goes; one that can't is said.
+pub(super) fn remove(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+        && let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(kind = %error.kind(), "a file that was deleted for good stays");
+    }
+}
+
 /// Every file something still in the project holds: its boxes' versions, discarded too, their pins and a cut's clips, what's on its way,
 /// a run's outputs, and what a box Undo can still bring back holds.
 /// A run row, by its run (id and number) and its file.
-type RowKey = (Option<String>, u64, String);
+pub(super) type RowKey = (Option<String>, u64, String);
 
 fn row_key(row: &RunFile) -> RowKey {
     (row.run_id.as_ref().map(|id| id.as_str().to_owned()), row.run, row.sha256.clone())
 }
 
-fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>, now: i64) -> BTreeSet<String> {
+pub(super) fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>) -> BTreeSet<String> {
     let live = |key: &str| doc.find(key).is_some();
     let mut kept: BTreeSet<String> = lock.named(live).into_iter().map(str::to_owned).collect();
     kept.extend(doc.assets.iter().filter_map(|asset| asset.pin.clone()));
-    super::media_refs::retain(doc, lock, &mut kept);
+    media_refs::retain(doc, lock, &mut kept);
     for (key, held) in &lock.assets {
-        let undoable = key.contains(TOMBSTONE) && !gone.contains(key) && !held.lapsed(now);
-        if live(key) || undoable {
+        // One that Undo can bring back, or that a render still uses.
+        let stays = key.contains(TOMBSTONE) && !gone.contains(key);
+        if live(key) || stays {
             kept.extend(held.files().chain(held.unread.iter().flat_map(|unread| &unread.hashes)).cloned());
             kept.extend(held.on_record().flat_map(|version| &version.clips).filter_map(|clip| clip.sha256.clone()));
         }
@@ -368,27 +411,82 @@ fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>, now: 
     kept
 }
 
-/// When the next box set aside in `lock` is due to go.
-fn next_due(lock: &Lock, window: i64) -> Option<i64> {
-    (lock.assets.iter()).filter(|(key, held)| key.contains(TOMBSTONE) && held.holds()).filter_map(|(_, held)| held.deleted_ms).map(|at| at + window).min()
+/// When the next box set aside in `lock` is due to go. One that's due by `now` and still there waits for a render.
+fn next_due(lock: &Lock, window: i64, now: i64) -> Option<i64> {
+    let due = (lock.assets.iter()).filter(|(key, held)| key.contains(TOMBSTONE) && held.holds()).filter_map(|(_, held)| held.deleted_ms).map(|at| at + window);
+    due.map(|at| if at <= now { now + AGAIN.as_millis() as i64 } else { at }).min()
 }
 
-/// What Calcifer made of each of `freed` and keeps by its hash, gone: thumbnails, posters and previews (`<hex>-…`) in the project's own
-/// store, and clips (`<hex>.…`) in Calcifer's caches and a private project's.
-pub(super) fn forget_derived(dir: &Path, freed: &BTreeSet<String>, caches: &[PathBuf]) {
-    if freed.is_empty() {
-        return;
-    }
-    let scope = crate::private_io::of_path(dir).ok().flatten();
-    let private = scope.iter().flat_map(|scope| caches.iter().filter_map(move |cache| crate::private_io::cache(Some(scope), cache.clone(), "clips").ok()));
-    let dirs: Vec<PathBuf> = caches.iter().cloned().chain(private).chain([dir.join(super::thumbs::STORE)]).collect();
-    let hexes: Vec<&str> = freed.iter().map(|sha256| sha256.trim_start_matches("sha256:")).collect();
-    for cache in dirs {
-        for entry in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if hexes.iter().any(|hex| name.strip_prefix(hex).is_some_and(|rest| rest.starts_with(['-', '.']))) {
-                let _ = std::fs::remove_file(entry.path());
+/// What the renders on record of a project still use: each reads the project as it was asked.
+#[derive(Default)]
+pub(super) struct Used {
+    /// Something of them can't be told, so it may be any box.
+    pub any: bool,
+    /// The boxes they read, by id and by name key: a row whose box came back without it isn't that box's any more (`crdt::part_rows`).
+    boxes: BTreeSet<String>,
+    /// The runs whose files are on their way: a box that has the take of one waits for them.
+    pub runs: BTreeSet<u64>,
+    /// The files that what they read names itself: a box that has one waits, or nothing would take that file later.
+    pub files: BTreeSet<String>,
+}
+
+impl Used {
+    pub(super) fn of(folder: &Folder, lock: &Lock) -> Self {
+        let mut used = Self { runs: lock.walk.runs.keys().copied().collect(), ..Self::default() };
+        // What a run on its way makes is its box's, and what it reads is its render's.
+        used.boxes.extend(lock.pending.values().flat_map(|pending| [pending.box_id.clone(), graph::name_key(&pending.asset)]).filter(|key| !key.is_empty()));
+        used.any = lock.pending.values().any(|pending| pending.box_id.is_empty() || !lock.walk.asks.iter().any(|ask| ask.id == pending.ask));
+        // Asks of the same words share them: a project may have thousands of boxes.
+        let mut docs: BTreeMap<&str, Doc> = BTreeMap::new();
+        for ask in &lock.walk.asks {
+            if used.any {
+                break;
             }
+            if !docs.contains_key(ask.digest.as_str()) && let Ok(doc) = folder.asked(ask).and_then(|written| Doc::of(folder, &written, lock)) {
+                docs.insert(&ask.digest, doc);
+            }
+            used.any = !docs.get(ask.digest.as_str()).is_some_and(|doc| used.reads(ask, doc, lock));
         }
+        used
+    }
+
+    /// What `ask` reads, by `doc`, the project as it was asked. False: it can't be told.
+    fn reads(&mut self, ask: &super::folder::Ask, doc: &Doc, lock: &Lock) -> bool {
+        let mut names: Vec<&str> = ask.takes.iter().map(|take| take.asset.as_str()).collect();
+        names.extend(lock.pending.values().filter(|pending| pending.ask == ask.id).map(|pending| pending.asset.as_str()));
+        if names.is_empty() {
+            return false;
+        }
+        for pickup in ask.takes.iter().filter_map(|take| take.pickup.as_ref()) {
+            let Some(from) = graph::mentions(&pickup.take).first().and_then(|said| graph::mention(said)) else { return false };
+            names.push(from.name);
+        }
+        let Some(mut next) = names.into_iter().map(|name| doc.find(name)).collect::<Option<Vec<usize>>>() else { return false };
+        let mut seen = BTreeSet::new();
+        while let Some(i) = next.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let asset = &doc.assets[i];
+            // A mention of one certain take is only in `reads`, a text box's only in `inlined`.
+            next.extend(doc.upstream[i].iter().chain(&asset.inlined).copied().chain(asset.reads.iter().map(|read| read.asset)));
+            self.boxes.extend([asset.id.clone(), graph::name_key(&asset.name)].into_iter().filter(|key| !key.is_empty()));
+            self.files.extend(asset.pin.iter().cloned().chain(media_refs::of_asset(asset).map(str::to_owned)));
+        }
+        true
+    }
+
+    pub(super) fn uses(&self, held: &super::folder::Asset) -> bool {
+        self.any || self.boxes.contains(&held.id) || self.boxes.contains(&graph::name_key(&held.name)) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
+    }
+}
+
+/// What Calcifer made of each of `freed` and keeps by its hash in the project's own store, gone: thumbnails, posters and previews (`<hex>-…`).
+pub(super) fn forget_derived(dir: &Path, freed: &BTreeSet<String>) {
+    if freed.is_empty() { return; }
+    let hexes: Vec<&str> = freed.iter().map(|sha256| sha256.trim_start_matches("sha256:")).collect();
+    for entry in std::fs::read_dir(dir.join(super::thumbs::STORE)).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if hexes.iter().any(|hex| name.strip_prefix(hex).is_some_and(|rest| rest.starts_with(['-', '.']))) { remove(&entry.path()); }
     }
 }

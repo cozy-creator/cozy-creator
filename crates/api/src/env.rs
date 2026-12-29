@@ -116,6 +116,9 @@ const UNIX_DAEMON_ALLOWLIST: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "RUST_LOG",
+    // macOS's CoreFoundation sets it in every process that loads it, so also after `sanitize_daemon_process` cleared it: off this list,
+    // a daemon re-executed itself there without end and never started (cl-1849).
+    "__CF_USER_TEXT_ENCODING",
 ];
 
 /// OS-standard environment variables allowed inside Windows daemons (matched case-insensitively).
@@ -155,12 +158,13 @@ const WINDOWS_DAEMON_ALLOWLIST: &[&str] = &[
     "RUST_LOG",
 ];
 
+static ENVIRONMENT: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+
 /// This process's environment, captured once on first access.
 ///
 /// Daemons call [`sanitize_daemon_process`] before this snapshot is initialized so the snapshot
 /// reflects the sanitized login/allowlist environment.
 pub fn environment() -> &'static BTreeMap<String, String> {
-    static ENVIRONMENT: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| std::env::vars().collect())
 }
 
@@ -273,6 +277,20 @@ pub fn ignored_env_warnings(
         .collect()
 }
 
+/// The argument a daemon gives itself as it starts anew with a cleaned environment, so that it never does so twice (cl-1849): with its
+/// process id, which that start keeps, and which nobody who starts a daemon can know before.
+const CLEANED: &str = "--environment-cleaned=";
+
+/// Whether `arg` is such a mark, this process's or not.
+pub fn is_cleaned_mark(arg: &std::ffi::OsStr) -> bool {
+    arg.to_str().is_some_and(|arg| arg.starts_with(CLEANED))
+}
+
+/// This process's arguments after its name, less that mark: what a process it starts gets, which may be another version.
+pub fn own_arguments() -> impl Iterator<Item = std::ffi::OsString> {
+    std::env::args_os().skip(1).filter(|arg| !is_cleaned_mark(arg))
+}
+
 /// Sanitizes a daemon's process environment at startup, BEFORE any threads are spawned and BEFORE
 /// [`environment()`] is initialized:
 /// 1. Refuses any retired security environment variable loudly (`config_retired`).
@@ -280,19 +298,28 @@ pub fn ignored_env_warnings(
 /// 3. On Unix, if any environment variable is outside the daemon allowlist, logs the ignored
 ///    warnings to stderr and re-executes the current binary once with `env_clear()` + only the
 ///    daemon allowlist, so third-party libraries (TLS roots, proxy discovery, dynamic loader) also
-///    see only the allowlist.
+///    see only the allowlist. What is there after that, the system put there itself (macOS does), and never the shell that started it:
+///    it's named in a warning, left out of [`environment`], and the daemon goes on.
 pub fn sanitize_daemon_process(role: &str, rental: bool) -> Result<Vec<String>, Error> {
     let raw: BTreeMap<String, String> = std::env::vars().collect();
     check_retired_security_env_in(&raw)?;
-    let warnings = ignored_env_warnings(&raw, role, |name| {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut warnings = ignored_env_warnings(&raw, role, |name| {
         rental && RENTAL_ENV.iter().any(|(var, _)| *var == name)
     });
     #[cfg(unix)]
     {
-        let has_disallowed = raw
-            .keys()
-            .any(|name| !is_daemon_allowed_var(name, false, rental));
-        if has_disallowed {
+        let disallowed: Vec<&str> = (raw.keys())
+            .filter(|name| !is_daemon_allowed_var(name, false, rental))
+            .map(String::as_str)
+            .collect();
+        let mark = format!("{CLEANED}{}", std::process::id());
+        if !disallowed.is_empty() && std::env::args_os().any(|arg| arg == mark.as_str()) {
+            let _ = ENVIRONMENT.set(daemon_environment(&raw, false, rental));
+            let warning = format!("the system itself sets {} for this {role}", disallowed.join(", "));
+            eprintln!("{warning}");
+            warnings.push(warning);
+        } else if !disallowed.is_empty() {
             for warning in &warnings {
                 eprintln!("{warning}");
             }
@@ -300,7 +327,7 @@ pub fn sanitize_daemon_process(role: &str, rental: bool) -> Result<Vec<String>, 
                 use std::os::unix::process::CommandExt as _;
                 let clean = daemon_environment(&raw, false, rental);
                 let mut cmd = std::process::Command::new(exe);
-                cmd.args(std::env::args_os().skip(1));
+                cmd.args(own_arguments()).arg(mark);
                 cmd.env_clear();
                 cmd.envs(&clean);
                 let err = cmd.exec();

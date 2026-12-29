@@ -496,6 +496,7 @@ impl PackagesStore {
         let version = normalize_version(&input.version)?;
         let sha256 = validate_wasm_bytes(&input.wasm_bytes, input.expected_sha256.as_deref())?;
         let interface = validate_interface(&input.interface_doc)?;
+        fits_this_cozy(&package, &version, &input.interface_doc)?;
         let tools: Vec<String> = tool::tools_of(&package, &version, &interface, &input.summary)
             .into_iter()
             .map(|t| t.id)
@@ -799,6 +800,13 @@ impl PackagesStore {
         let canonical = validate_package_name(package).ok()?;
         let manifests = self.installed_manifests();
         manifests.get(&canonical).map(|(title, _)| title.clone())
+    }
+
+    /// The version of `package` installed here from a person's own file. None: it isn't, or it came from a Hub.
+    pub(crate) fn own_version(&self, package: &str) -> Option<String> {
+        let index = self.named().ok()?;
+        let record = index.packages.get(&validate_package_name(package).ok()?)?;
+        matches!(record.origin.as_deref(), Some("local" | "inline")).then(|| record.version.clone())
     }
 
     /// Resolve a locally installed `.wasm` package (`~/.cozy/packages/<sha256>/`) with its verified
@@ -1118,6 +1126,7 @@ impl InstalledRecord {
             installed_at_ms: Some(self.installed_at_ms),
             tools: self.tools.clone(),
             removable: true,
+            note: None,
         }
     }
 }
@@ -1137,6 +1146,7 @@ fn builtin_to_installed(builtin: &builtins::BuiltinPackage) -> InstalledPackage 
         installed_at_ms: None,
         tools: builtin.tools().into_iter().map(|t| t.id).collect(),
         removable: false,
+        note: None,
     }
 }
 
@@ -1267,6 +1277,15 @@ pub(crate) fn validate_wasm_bytes(
         }
     }
     Ok(actual)
+}
+
+/// Whether this cozy is one that `package`'s `release` says it needs. An install of another isn't done; what's installed already runs, whatever it
+/// says (Paul: "It should be a standing rule that we allow version skew").
+pub(crate) fn fits_this_cozy(package: &str, release: &str, interface: &Value) -> Result<(), Error> {
+    let Some(cozy) = api::interface::lacked_cozy(interface) else { return Ok(()) };
+    let error = Error::conflict(crate::cozy::LACKING, format!("{}.", api::interface::uninstallable(package, release, &cozy)));
+    let error = error.with_metadata(Some(serde_json::json!({ "cozy": api::interface::cozy_req(interface) })));
+    Err(error.remedy("Update Cozy, then install it again.").next("cozy update"))
 }
 
 fn validate_interface(doc: &Value) -> Result<Interface, Error> {
@@ -1428,6 +1447,38 @@ mod tests {
                 }
             }]
         })
+    }
+
+    /// One that says it needs a newer cozy isn't installed. One that's here already stays, and its tool says so.
+    #[test]
+    fn a_package_for_a_newer_cozy_isnt_installed_and_an_installed_one_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PackagesStore::new(dir.path().join("packages"));
+        let needs = |cozy: &str| {
+            let mut interface = sample_interface();
+            interface["cozy"] = json!(cozy);
+            InstallInput {
+                package: "acme/lantern".into(), version: "1.0.0".into(), summary: "Lantern".into(), wasm_bytes: sample_wasm(), expected_sha256: None,
+                interface_doc: interface, wit_version: None, signature: None, origin: Some("local".into()),
+            }
+        };
+        let refused = store.install(needs(">=99.0.0")).unwrap_err();
+        assert_eq!(refused.code, "cozy_version_incompatible");
+        assert!(refused.message.starts_with("acme/lantern 1.0.0 needs Cozy 99.0.0 or newer, and this is Cozy ") && refused.next.contains(&"cozy update".to_owned()), "{refused:?}");
+        assert!(store.tools().is_empty());
+
+        store.install(needs(">=0.1.0")).unwrap();
+        assert_eq!(store.tools()[0].lacks_cozy, None);
+        // As after going back to an older cozy than the one it was installed with.
+        let interface = walkdir(store.root()).into_iter().find(|path| path.ends_with(INTERFACE_FILE)).unwrap();
+        fs::write(&interface, fs::read_to_string(&interface).unwrap().replace(">=0.1.0", ">=99.0.0")).unwrap();
+        let store = PackagesStore::new(dir.path().join("packages"));
+        assert_eq!(store.tools()[0].lacks_cozy.as_deref(), Some("Cozy 99.0.0 or newer"));
+        assert!(store.resolve_installed("acme/lantern").is_some());
+    }
+
+    fn walkdir(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root).into_iter().flatten().flatten().flat_map(|entry| if entry.path().is_dir() { walkdir(&entry.path()) } else { vec![entry.path()] }).collect()
     }
 
     #[test]

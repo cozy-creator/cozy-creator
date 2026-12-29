@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_line, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
-    folder::{Lock, Version}, functions, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
+    folder::{Lock, Version, WalkFile}, functions, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
 };
 use super::vault::locking_tests::{VAULT_TEST_SERIAL, lapsed_and_opened, open_test_vault};
 use crate::{api::{Api, follow_tests}, rentals::RenderOrder, store::{RunJournal as _, State as Sent}, vlm::{ChatRequest, VlmBackend, complete_chat}};
@@ -158,16 +158,22 @@ impl Chat {
         turn.calls.iter().map(|call| turn.did[&call.id].clone()).collect()
     }
 
-    async fn till(&self, come: impl Fn(&Self) -> bool) {
-        let waits = async {
-            while !come(self) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
-            let did: Vec<_> = (1..=self.n).map(|n| self.turn(&id_of(n))).map(|turn| (turn.did, turn.ended)).collect();
-            panic!("{:?}\n{did:#?}", self.project.folder.walk_now().unwrap().walk.works)
-        });
+    /// Waits until `come`. Else it says which wait of the test that was, and what the project was doing.
+    #[track_caller]
+    fn till(&self, come: impl Fn(&Self) -> bool) -> impl Future<Output = ()> {
+        let at = std::panic::Location::caller();
+        async move {
+            let waits = async {
+                while !come(self) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
+                let did: Vec<_> = (1..=self.n).map(|n| self.turn(&id_of(n))).map(|turn| (turn.did, turn.ended)).collect();
+                let WalkFile { walk, pending, .. } = self.project.folder.walk_now().unwrap();
+                panic!("{at}: {:?}\n{did:#?}\nqueued: {:?}\non their way: {pending:?}\nthe walk: {}", walk.works, walk.asks, json!(self.project.jobs.board()));
+            });
+        }
     }
 
     /// Run `number` is canceled.
@@ -1828,9 +1834,7 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             let made = format!("the picture {broken}");
             assert_eq!(chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await.0, 409, "{broken}");
             let ran = settles(&store, run, &made);
-            let (status, refused) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
             let label = api::calcifer::project::run_label(&chat.project.key(), run);
-            assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
             let (status, refused) = chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await;
             assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
             // Where the whole walk could be read, nothing keeps a file that no take of it is of.
@@ -1855,11 +1859,12 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             assert_eq!(chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await.0, 200, "{broken}");
             assert_eq!((kept(&dir), told(&chat.at).await, picture.exists(), asked_on(&dir).len()), (None, 0, true, 0), "{broken}");
 
-            // Freeing up space is the person's to ask for: it counts the picture, then deletes it.
+            // What no box has can be counted, and none of it is deleted: the picture may be all that's left of a take (cl-1873).
             let (_, would) = chat.asks(reqwest::Method::POST, "reclaim", json!({})).await;
             assert!(would["files"] == 1 && picture.exists(), "{broken}: {would}");
-            let (status, freed) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
-            assert!(status == 200 && freed["files"] == 1 && !picture.exists(), "{broken}: {status} {freed}");
+            let (status, refused) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
+            assert!(status == 409 && refused["error"]["code"] == "leftovers_kept", "{broken}: {status} {refused}");
+            assert_eq!(std::fs::read_to_string(&picture).unwrap(), made, "{broken}");
             chat.api.down().await.unwrap();
         }
     });
@@ -2069,7 +2074,7 @@ fn a_run_no_one_waits_for_is_canceled_as_it_is_recorded() {
         let vlm = VlmBackend::resolve_with(&chat.api, Some(&chat.project.id), vec![On::Machine("rental".into())], String::new(), None).unwrap();
         let ask = ChatRequest {
             system: String::new(), user: "A fox".into(), plain: true, images: vec![], max_edge: None, max_tokens: 16, temperature: 0.0, top_p: None, top_k: None,
-            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, cancel: None,
+            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, downloads: Default::default(), cancel: None,
         };
         let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
         let recorded = async { while store.run_by_number(1).unwrap().is_none() { tokio::task::yield_now().await } };
@@ -2132,11 +2137,14 @@ fn what_can_be_read_of_a_saved_walk_goes_on() {
             let (ran, picture, unlisted) = delivers(&chat, run, &made).await;
             let boxed = |chat: &Chat| chat.project.folder.lock().unwrap().asset("shot_1").map_or(0, |held| held.versions.iter().filter(|version| version.files.values().any(|file| *file == ran.1)).count());
             let sent = |chat: &Chat, name: &str| chat.project.folder.walk_now().unwrap().pending.values().find(|pending| pending.asset == name).map(|pending| pending.run);
-            chat.till(|chat| boxed(chat) == 1 && sent(chat, "shot_3") == queued.then_some(run + 2)).await;
-            assert!(picture.exists() && unlisted.is_none() && sent(&chat, "shot_1").is_none() && store.run_by_number(run + 2 + u64::from(queued)).unwrap().is_none(), "{broken}: {unlisted:?}");
-            if broken == "the render of the take on its way" {
-                chat.till(|chat| chat.went_on(&id_of(1))).await;
-            }
+            // The chat that waited for it asks on, too. Which of the two is sent first is open, and each is sent once.
+            let next: BTreeSet<&str> = [("shot_3", queued), ("chat", broken == "the render of the take on its way")].into_iter().filter_map(|(name, goes)| goes.then_some(name)).collect();
+            let goes = |chat: &Chat| chat.project.folder.walk_now().unwrap().pending.into_iter().map(|(_, pending)| pending).filter(|pending| pending.run > run + 1).map(|pending| pending.asset).collect::<Vec<_>>();
+            chat.till(|chat| boxed(chat) == 1 && sent(chat, "shot_1").is_none() && goes(chat).len() >= next.len()).await;
+            let went = goes(&chat);
+            assert!(went.len() == next.len() && went.iter().all(|name| next.contains(&**name)), "{broken}: {went:?}");
+            assert!(picture.exists() && unlisted.is_none() && store.run_by_number(run + 2 + next.len() as u64).unwrap().is_none(), "{broken}: {unlisted:?}");
+            assert_eq!(chat.went_on(&id_of(1)), next.contains("chat"), "{broken}");
 
             // Its person has seen the warning: that ends, and the rest still goes on.
             assert_eq!(chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await.0, 200, "{broken}");

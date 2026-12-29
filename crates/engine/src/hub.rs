@@ -314,8 +314,8 @@ impl Capability {
             })
         }).clone();
         let mut held = capability.held.lock().unwrap();
-        // Its computer signs one at each send, one send at a time: of two signed in one second, the later
-        // to arrive is the newer.
+        // Its computer sends one at a time, each signed for what all its unsettled runs here need then: whichever of two stands, it has both
+        // runs' reads. Of two signed in one second, the later to arrive is the newer.
         if offered.issued >= held.issued && hub.capability != held.signed {
             // One that grants otherwise, or follows a refused one, is redeemed before anything reads
             // again: the token held is for the old grant, and reads wait for the new one once `serves`
@@ -487,7 +487,13 @@ impl Capability {
                 }
                 Err(error) => {
                     let why = format!("{} didn't redeem the run's capability: {error}", self.origin);
-                    match backoff.again(&why, false, error.stated_wait()) {
+                    // A person's own computer may have no network: its reads don't wait for one.
+                    let own = engine.upgrade().is_some_and(|engine| !engine.is_zero_trace());
+                    let again = match error {
+                        ::api::hub::Error::Unreached(_) if own => None,
+                        _ => backoff.again(&why, false, error.stated_wait()),
+                    };
+                    match again {
                         Some((pause, said)) => {
                             (failing, retry_at) = (pause, now_ms() + pause.as_millis() as i64);
                             tracing::warn!(origin = %self.origin, "{said}");
@@ -650,6 +656,21 @@ pub(crate) struct Source {
     pub origin: String,
     pub ca_der: Option<Vec<u8>>,
     pub capability: Option<Arc<Capability>>,
+    pub local: Local,
+    /// What its models' names are kept under, where that isn't its origin (`Source::names`).
+    pub known_as: String,
+}
+
+/// Whether what a person's own computer holds of the Hub's models serves a run without asking the Hub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Local {
+    /// The Hub says who may read it: another's run.
+    #[default]
+    Asked,
+    /// The run is its computer's owner's: private or public counts only for a download.
+    Serves,
+    /// As `Serves`, and for what isn't here the run waits for its sender's sign-in ([`crate::published::NEEDS_SIGN_IN`]).
+    Signs,
 }
 
 impl Source {
@@ -657,7 +678,20 @@ impl Source {
         if !valid_origin(origin) {
             return Err(Refusal(format!("{origin} is not an HTTPS origin")));
         }
-        Ok(Self { origin: origin.trim_end_matches('/').to_string(), ca_der, capability })
+        Ok(Self { origin: origin.trim_end_matches('/').to_string(), ca_der, capability, local: Local::default(), known_as: String::new() })
+    }
+
+    /// What its models' names are kept under (`held_models::names`).
+    pub(crate) fn names(&self) -> &str {
+        if self.known_as.is_empty() { &self.origin } else { &self.known_as }
+    }
+
+    /// As a call of its run reads it: nobody sends that again with a sign-in.
+    pub(crate) fn for_calls(mut self) -> Self {
+        if self.local == Local::Signs {
+            self.local = Local::Serves;
+        }
+        self
     }
 
     /// Its capability, for `endpoint` only when that is this Hub.
@@ -696,6 +730,12 @@ impl Catalog {
 
     pub(crate) fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Its reads aren't waited for where a connection didn't come about, if `own`: a person's own computer, which may have no network.
+    pub(crate) fn at_once(mut self, own: bool) -> Self {
+        self.hub = self.hub.at_once(own);
+        self
     }
 
     /// The software machines run, PyTorch among it.

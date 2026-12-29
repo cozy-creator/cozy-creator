@@ -70,6 +70,22 @@ impl HostTensor {
         Self::from_raw(desc, bytes)
     }
 
+    pub fn from_i32(vals: &[i32], shape: impl Into<Vec<usize>>) -> AuthorResult<Self> {
+        let desc = TensorDesc::contiguous(shape, DType::I32);
+        let expected = desc.numel()?;
+        if vals.len() != expected {
+            return Err(bad_shape(
+                "HostTensor::from_i32",
+                format!("len {} != {:?} ({expected})", vals.len(), desc.shape),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(vals.len().saturating_mul(4));
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Self::from_raw(desc, bytes)
+    }
+
     pub fn from_raw(desc: TensorDesc, bytes: Vec<u8>) -> AuthorResult<Self> {
         let expected = desc.byte_len()?;
         if bytes.len() as u64 != expected {
@@ -452,5 +468,21 @@ mod tests {
             HostTensor::from_raw(TensorDesc::contiguous([2], DType::Fp8E4m3), vec![0x00, 0xff])
                 .unwrap();
         assert!(!fp8_neg_nan.is_finite());
+    }
+
+    #[test]
+    fn from_i32_packs_little_endian_and_validates_shape() {
+        let vals = [-7i32, 0, 42, i32::MAX, i32::MIN, 13];
+        let ht = HostTensor::from_i32(&vals, [2, 3]).unwrap();
+        assert_eq!(ht.shape(), &[2, 3]);
+        assert_eq!(ht.dtype(), DType::I32);
+        assert_eq!(ht.layout(), Layout::Contiguous);
+        let unpacked: Vec<i32> = ht
+            .bytes()
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(unpacked, vals);
+        assert!(HostTensor::from_i32(&vals, [2, 2]).is_err());
     }
 }

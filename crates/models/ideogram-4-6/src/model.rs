@@ -10,16 +10,21 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 use strassen::author::{ProbeWeightResolver, WeightResolver, derive_manifest_from_graph};
 use strassen::diffusion::quantize_bf16;
+#[cfg(test)]
 use strassen::exec::OpGraph;
+#[cfg(test)]
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
 
+#[cfg(test)]
+use crate::config::is_quantizable_block_linear;
 use crate::config::{
     IDEOGRAM46_IMAGE_POSITION_OFFSET, IDEOGRAM46_LATENT_SCALE, IDEOGRAM46_LATENT_SHIFT,
     IDEOGRAM46_PATCH_SIZE, IDEOGRAM46_REF_IN_CHANNELS, IDEOGRAM46_REF_PATCH_SIZE,
-    IDEOGRAM46_VAE_CHANNELS, Ideogram46Config, is_quantizable_block_linear,
+    IDEOGRAM46_VAE_CHANNELS, Ideogram46Config,
 };
 
 // ============================================================================
@@ -667,6 +672,7 @@ pub fn ideogram46_full_forward<'g>(
 // ============================================================================
 
 /// Record [`ideogram46_step_forward`] into an immutable [`OpGraph`].
+#[cfg(test)]
 pub fn record_ideogram46_step_graph(
     cfg: &Ideogram46Config,
     batch: usize,
@@ -691,6 +697,7 @@ pub fn record_ideogram46_step_graph(
 }
 
 /// Record [`ideogram46_full_forward`] into an immutable [`OpGraph`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn record_ideogram46_full_graph(
     cfg: &Ideogram46Config,
@@ -736,6 +743,7 @@ pub fn record_ideogram46_full_graph(
 
 /// Derive Ideogram 4.6's canonical [`WeightManifest`] (`529` split or `461` fused tensors +
 /// `1 + 34` block groups) directly from ONE recording of [`ideogram46_full_forward`].
+#[cfg(test)]
 pub fn derive_manifest_from_author_forward(
     cfg: &Ideogram46Config,
 ) -> strassen::Result<WeightManifest> {
@@ -876,6 +884,20 @@ mod tests {
         let out_id = graph.outputs[0];
         let desc = graph.value_desc(out_id).unwrap();
         decode_f32_slice(&out.outputs[&out_id], desc.dtype).unwrap()
+    }
+
+    /// On a card that has 160 MiB less than a 6 GB card says it has (cr-741): 4 MP from four references.
+    #[test]
+    fn a_step_gets_through_on_a_card_with_less_than_it_says() {
+        let cfg = Ideogram46Config::dev();
+        let mut r = MemoryWeightResolver::new();
+        for t in derive_manifest_from_author_forward(&cfg).unwrap().weights {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let enc = if t.quantizable { strassen::exec::WeightEncoding::Int8 } else { strassen::exec::WeightEncoding::Bf16 };
+            r.insert_shaped("model", &t.key, shape, enc).unwrap();
+        }
+        let step = record_ideogram46_step_graph(&cfg, 1, 512 + 4 * 4_096, 16_384, DType::Bf16, &r).unwrap();
+        assert!(strassen::exec::finer::gets_through(&step, 5_003 << 20, (5_003 - 160) << 20, false, |_, _| 1 << 20).is_some());
     }
 
     #[test]

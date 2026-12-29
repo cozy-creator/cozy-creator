@@ -48,7 +48,7 @@ use strassen::engine::EngineConfig;
 use strassen::engine::ProcessGroup;
 use strassen::exec::graph::{
     AccumulationMask, CanonicalF32, GateMode, GraphBuilder, NormKind, OpKind, PrecisionReq,
-    WeightEncoding, WeightRef,
+    WeightEncoding, WeightRef, nvfp4_scales_in_order,
 };
 use strassen::exec::cuda_backend::WeightSpan;
 use strassen::exec::{
@@ -848,7 +848,7 @@ fn conv2d_f64_ref(
 }
 
 // ============================================================================
-// Case 1: `lanes` (FIRST! Live SM detection + bf16/int8/fp8/nvfp4/w4a8/svdq)
+// Case 1: `lanes` (FIRST! Live SM detection + bf16/int8/w4a8/fp8/nvfp4/svdq)
 // ============================================================================
 
 #[derive(Debug, Serialize)]
@@ -883,40 +883,6 @@ fn verify_unsupported_encoded_checkpoint_refused(
         .map_err(|e| format!("put chunk ({scheme}): {e}"))?;
 
     let tensor = match scheme {
-        "w4a8.convrot" => CozyTensor {
-            key: "blocks.0.ff.gate.weight".into(),
-            dtype: CozyDtype::BF16,
-            shape: vec![64, 256],
-            body: Body::Encoded {
-                encoding: Encoding::w4a8_convrot(256),
-                parts: vec![
-                    Part {
-                        role: "weight".into(),
-                        dtype: CozyDtype::I8,
-                        shape: vec![64, 128],
-                        chunk: 0,
-                        offset: 0,
-                        length: 8192,
-                    },
-                    Part {
-                        role: "group_scale".into(),
-                        dtype: CozyDtype::F8_E4M3,
-                        shape: vec![64, 16],
-                        chunk: 0,
-                        offset: 8192,
-                        length: 1024,
-                    },
-                    Part {
-                        role: "scale".into(),
-                        dtype: CozyDtype::F32,
-                        shape: vec![64],
-                        chunk: 0,
-                        offset: 12288,
-                        length: 256,
-                    },
-                ],
-            },
-        },
         "svdq.nvfp4" => {
             let mut enc = Encoding::nvfp4(
                 GlobalScale::Multiply,
@@ -1038,6 +1004,36 @@ fn verify_unsupported_encoded_checkpoint_refused(
             Ok((true, msg))
         }
     }
+}
+
+/// A `w4a8.convrot` weight `[n, k]` of arbitrary codes, and the `int8.convrot` one with the same values, both packed.
+fn w4a8_and_int8(n: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let layouts = [WeightEncoding::W4a8, WeightEncoding::Int8].map(|e| e.quant_layout(&[n, k]));
+    let [Some(four), Some(eight)] = layouts else { return Err("no layout".to_owned()) };
+    let at = |layout: &strassen::exec::graph::QuantLayout, role| layout.offset(role).map(|at| at as usize).ok_or("no such part");
+    let (mut stored, mut plain) = (vec![0u8; four.bytes as usize], vec![0u8; eight.bytes as usize]);
+    // Neither symmetric nor even: a code taken for another one shows.
+    let levels: [f32; 16] = std::array::from_fn(|q| -0.97 + 0.12 * q as f32 + 0.0009 * (q * q) as f32);
+    for (q, level) in levels.iter().enumerate() {
+        stored[at(&four, "codebook")? + q * 4..][..4].copy_from_slice(&level.to_le_bytes());
+    }
+    for row in 0..n {
+        let scale = (0.001 + row as f32 * 1e-5).to_le_bytes();
+        stored[at(&four, "scale")? + row * 4..][..4].copy_from_slice(&scale);
+        plain[at(&eight, "scale")? + row * 4..][..4].copy_from_slice(&scale);
+        for group in 0..k / 16 {
+            // E4M3 from 8 to 128: exponent bits 0x50 to 0x78.
+            let code = 0x50 + ((row * 7 + group * 3) % 0x21) as u8;
+            stored[at(&four, "group_scale")? + row * (k / 16) + group] = code;
+            let group_scale = (1.0 + f32::from(code & 7) / 8.0) * 2f32.powi(i32::from(code >> 3) - 7);
+            for i in 0..16 {
+                let (q, place) = ((row * 5 + group * 11 + i * 9) % 16, row * k + group * 16 + i);
+                stored[at(&four, "weight")? + place / 2] |= (q as u8) << (4 * (place % 2));
+                plain[at(&eight, "weight")? + place] = (levels[q] * group_scale).round_ties_even().clamp(-127.0, 127.0) as i8 as u8;
+            }
+        }
+    }
+    Ok((stored, plain))
 }
 
 fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
@@ -1451,6 +1447,66 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
     }
 
     // ------------------------------------------------------------------------
+    // 1b'. `w4a8.convrot`: the same bits as INT8 with the values its codes stand for, also where two weights in a row read one input
+    // ------------------------------------------------------------------------
+    if is_cuda && SmMask::INT8_MMA.contains(actual_target) {
+        let (stored, plain) = w4a8_and_int8(n, k)?;
+        let run = |encoding: WeightEncoding, weights: &[u8]| -> Result<(Vec<Vec<u8>>, u64), String> {
+            let store = Arc::new(CheckpointWeightStore::new());
+            for name in ["a.weight", "b.weight"] {
+                store.insert_bytes("model", name, [n, k], encoding, weights.to_vec()).map_err(|e| e.to_string())?;
+            }
+            // Both read `x`, so its quantized form is kept from the first to the second, over the unpacking between them.
+            let graph = Ops::record(&[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))], store.as_ref(), |ops, xs| {
+                let (a, b) = (ops.linear("a", xs[0], n)?, ops.linear("b", xs[0], n)?);
+                ops.add(a, b)
+            })
+            .map_err(|e| e.to_string())?;
+            let config = LiveBackendConfig { enable_cuda_graphs: true, ..Default::default() };
+            let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(engine), config).map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20)).map_err(|e| format!("{encoding} plan: {e}"))?;
+            let plan = plan.primary().map_err(|e| e.to_string())?.clone();
+            bind_cuda_plan(&graph, &plan).map_err(|e| format!("{encoding} bind: {e}"))?;
+            let mut outs = Vec::new();
+            for x in [&x_cap_bytes, &x_rep_bytes] {
+                let out = backend
+                    .execute_plan_with_graph_capture(&graph, &plan, &BTreeMap::from([(graph.inputs[0], x.clone())]))
+                    .map_err(|e| format!("{encoding}: {e}"))?;
+                outs.push(out.outputs[&graph.outputs[0]].to_vec());
+            }
+            Ok((outs, backend.resident_pinned_bytes()))
+        };
+        let (got, resident) = run(WeightEncoding::W4a8, &stored)?;
+        let (want, _) = run(WeightEncoding::Int8, &plain)?;
+        if got != want || got[0].iter().all(|&b| b == 0) {
+            return Err("w4a8.convrot differs from INT8 over the same values".to_owned());
+        }
+        if resident != 2 * stored.len() as u64 {
+            return Err(format!("w4a8.convrot: {resident} B on the card for 2 x {} B stored", stored.len()));
+        }
+        lane_rows.push(LaneEntry {
+            lane: "w4a8.convrot",
+            target: actual_target.as_str().to_owned(),
+            kernel_id: Some("gemm_int8_mma".to_owned()),
+            state: "replayed",
+            bound: true,
+            executed: true,
+            replayed: true,
+            refused: false,
+            skipped: false,
+            captures: 0,
+            replays: 0,
+            allocations_since_ready: 0,
+            resident_bytes: Some(resident),
+            expected_packed_bytes: Some(2 * stored.len() as u64),
+            max_abs_diff: Some(0.0),
+            rel_l2_error: None,
+            detail: "the bytes of INT8 over the same values".to_owned(),
+        });
+    }
+
+    // ------------------------------------------------------------------------
     // 1c. `fp8` (`gemm_fp8_tma` on sm_90/sm_100/sm_103/sm_120/sm_121; explicit refusal on sm_89!)
     // ------------------------------------------------------------------------
     {
@@ -1716,7 +1772,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
     }
 
     // ------------------------------------------------------------------------
-    // 1d. `nvfp4` (`gemm_nvfp4` on sm_100/sm_103/sm_120/sm_121; explicit refusal on sm_89/sm_86!)
+    // 1d. `nvfp4` (`cublaslt_matmul_nvfp4` on sm_100/sm_103/sm_120/sm_121; explicit refusal on sm_89/sm_86!)
     // ------------------------------------------------------------------------
     {
         const E2M1_LUT: [f32; 16] = [
@@ -1745,7 +1801,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                     let hi_idx = ((next_u() >> 56) as usize) & 0x0F;
                     let col0 = blk * 16 + pair * 2;
                     let col1 = col0 + 1;
-                    // LowFirst nibble order matching `gemm_nvfp4.cu` & `cozytensors`:
+                    // The low nibble first, as in `cozytensors`:
                     w_nibbles[row * (k / 2) + col0 / 2] = (lo_idx as u8) | ((hi_idx as u8) << 4);
                     w_deq[row * k + col0] = (f64::from(E2M1_LUT[lo_idx]) * sc) as f32;
                     w_deq[row * k + col1] = (f64::from(E2M1_LUT[hi_idx]) * sc) as f32;
@@ -1789,7 +1845,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
         let s2_off = layout.offset("scale_2").ok_or("missing nvfp4 scale_2")? as usize;
         let mut packed = vec![0u8; layout.bytes as usize];
         packed[w_off..w_off + w_nibbles.len()].copy_from_slice(&w_nibbles);
-        packed[s_off..s_off + w_block_scales.len()].copy_from_slice(&w_block_scales);
+        nvfp4_scales_in_order(&w_block_scales, n, k, &mut packed[s_off..s2_off])?;
         packed[s2_off..s2_off + 4].copy_from_slice(&scale_2.to_le_bytes());
 
         let store = Arc::new(CheckpointWeightStore::new());
@@ -1824,6 +1880,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
         }
 
         if is_cuda && SmMask::NVFP4.contains(actual_target) {
+            nvfp4_for_any_rows(engine)?;
             let mut backend = LiveExecBackend::with_config_cuda(
                 Arc::clone(engine),
                 LiveBackendConfig {
@@ -1846,8 +1903,8 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                     _ => None,
                 })
                 .ok_or("nvfp4 missing compute node")?;
-            if chosen != "gemm_nvfp4" {
-                return Err(format!("nvfp4 expected gemm_nvfp4, got {chosen}"));
+            if chosen != "cublaslt_matmul_nvfp4" {
+                return Err(format!("nvfp4 expected cublaslt_matmul_nvfp4, got {chosen}"));
             }
             bind_cuda_plan(&graph, &plan).map_err(|e| format!("nvfp4 bind: {e}"))?;
             kernels_used.insert(chosen.clone());
@@ -1954,7 +2011,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                         max_abs_diff: None,
                         rel_l2_error: None,
                         detail: format!(
-                            "explicit pre-Ready refusal on live {actual_target} (gemm_nvfp4 requires Blackwell sm100+)"
+                            "explicit pre-Ready refusal on live {actual_target} (cublaslt_matmul_nvfp4 requires Blackwell sm100+)"
                         ),
                     });
                 }
@@ -1983,16 +2040,17 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                 max_abs_diff: None,
                 rel_l2_error: None,
                 detail:
-                    "sm86/sm89_pre_ready_refusal=verified; live gemm_nvfp4 requires CUDA Blackwell"
+                    "sm86/sm89_pre_ready_refusal=verified; live cublaslt_matmul_nvfp4 requires CUDA Blackwell"
                         .to_owned(),
             });
         }
     }
 
     // ------------------------------------------------------------------------
-    // 1e. `w4a8` and `svdq`: explicit pre-Ready refusal everywhere!
+    // 1e. `svdq`: explicit pre-Ready refusal everywhere!
     // ------------------------------------------------------------------------
-    for (lane_name, scheme) in [("w4a8", "w4a8.convrot"), ("svdq", "svdq.nvfp4")] {
+    {
+        let (lane_name, scheme) = ("svdq", "svdq.nvfp4");
         let (_, msg) = verify_unsupported_encoded_checkpoint_refused(scheme)?;
         lane_rows.push(LaneEntry {
             lane: lane_name,
@@ -8255,12 +8313,86 @@ fn merged_alike(
 ) -> Result<(), String> {
     let weight = WeightRef::new("model", "proj.weight", base.len() as u64, spec.encoding);
     let here = bake_weight_bytes(set, "proj", base, spec).map_err(|e| e.to_string())?;
-    let codes = spec.out_features * spec.in_features / if spec.encoding == WeightEncoding::NvFp4 { 2 } else { 1 };
+    let codes = spec.out_features * spec.in_features / if matches!(spec.encoding, WeightEncoding::NvFp4 | WeightEncoding::W4a8) { 2 } else { 1 };
     for room in [true, false] {
         let card = merged_on_gpu_with(engine, store, &weight, room)?;
-        let other = card[..codes].iter().zip(&here[..codes]).filter(|(a, b)| a != b).count();
+        // NVFP4's scales are codes too, and so are W4A8's for its groups. Scales of rows are FP32, which the order of the sums moves in its last bit.
+        let compared = match spec.encoding {
+            WeightEncoding::NvFp4 => here.len(),
+            WeightEncoding::W4a8 => codes + codes / 8,
+            _ => codes,
+        };
+        let other = card.iter().zip(&here[..compared]).filter(|(a, b)| a != b).count();
         if card.len() != here.len() || other > 2 + codes / 10_000 {
             return Err(format!("{}, room {room}: {other} of {codes} bytes differ between the card's merge and the processor's", spec.encoding));
+        }
+    }
+    Ok(())
+}
+
+/// NVFP4 for any number of rows, two weights on one input that is quantized once, one of them with a bias: captured, then replayed with other
+/// values. All values lie on NVFP4's steps, so only cuBLASLt's sums and the BF16 result round.
+fn nvfp4_for_any_rows(engine: &Arc<Engine>) -> Result<(), String> {
+    const STEPS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    // Neither whole tiles of 128 rows nor of 4 blocks.
+    let (n, k) = (200usize, 1056usize);
+    let on_steps = |len: usize, seed: usize| -> Vec<f32> {
+        let value = |i: usize| {
+            let at = (i * 7919 + seed) % 8191;
+            let size = if i / 16 % 2 == 0 { 0.25 } else { 0.5 };
+            // The largest step in every block, so its scale is `size`.
+            let step = if i % 16 == 0 { 6.0 } else { STEPS[at % 8] };
+            if at / 8 % 2 == 0 { step * size } else { -step * size }
+        };
+        (0..len).map(value).collect()
+    };
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut weights = Vec::new();
+    for (name, seed) in [("a", 11), ("b", 12)] {
+        let packed = encode_nvfp4_packed(&on_steps(n * k, seed), n, k).map_err(|e| e.to_string())?;
+        weights.push(decode_nvfp4_packed(&packed, n, k).map_err(|e| e.to_string())?);
+        store
+            .insert_bytes("model", &format!("{name}.weight"), [n, k], WeightEncoding::NvFp4, packed)
+            .map_err(|e| e.to_string())?;
+    }
+    let bias: Vec<f32> = (0..n).map(|i| i as f32 - 100.0).collect();
+    store
+        .insert_bytes("model", "b.bias", [n], WeightEncoding::Bf16, encode_f32_slice(&bias, DType::Bf16).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    for m in [1usize, 8, 9, 77, 128, 300] {
+        let graph = Ops::record(&[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))], store.as_ref(), |ops, xs| {
+            let (a, b) = (ops.linear("a", xs[0], n)?, ops.linear_bias("b", xs[0], n)?);
+            ops.concat(&[a, b], 1)
+        })
+        .map_err(|e| e.to_string())?;
+        let config = LiveBackendConfig { enable_cuda_graphs: true, ..Default::default() };
+        let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(engine), config).map_err(|e| e.to_string())?;
+        backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20)).map_err(|e| format!("{m} rows: {e}"))?;
+        let plan = plan.primary().map_err(|e| e.to_string())?.clone();
+        bind_cuda_plan(&graph, &plan).map_err(|e| format!("{m} rows: {e}"))?;
+        for seed in [21, 22] {
+            let x = on_steps(m * k, seed);
+            let bytes = encode_f32_slice(&x, DType::Bf16).map_err(|e| e.to_string())?;
+            let out = backend
+                .execute_plan_with_graph_capture(&graph, &plan, &BTreeMap::from([(graph.inputs[0], bytes)]))
+                .map_err(|e| format!("{m} rows: {e}"))?;
+            let got = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::Bf16).map_err(|e| e.to_string())?;
+            let (a, b) = (linear_f64_ref(&x, &weights[0], m, n, k), linear_f64_ref(&x, &weights[1], m, n, k));
+            let want: Vec<f32> = (0..m)
+                .flat_map(|row| {
+                    let of = row * n..(row + 1) * n;
+                    a[of.clone()].iter().copied().chain(b[of].iter().zip(&bias).map(|(v, b)| v + b)).collect::<Vec<_>>()
+                })
+                .collect();
+            let diff = checked_diff_f32(&got, &want)?;
+            if diff.rel_l2_error > 0.005 {
+                return Err(format!("NVFP4 with {m} rows is off: {diff:?}"));
+            }
+        }
+        let stats = backend.stats();
+        if stats.cuda_graph_captures == 0 || stats.cuda_graph_replays == 0 {
+            return Err(format!("NVFP4 with {m} rows wasn't captured and replayed"));
         }
     }
     Ok(())
@@ -8274,7 +8406,7 @@ fn large_weights_merged_alike(engine: &Arc<Engine>) -> Result<(), String> {
     // A change of about a hundredth of a step.
     let layer = LoraLayerDelta::new("proj", k, n, rank, rank as f32, wave(rank * k, 31, 0.02), wave(n * rank, 17, 0.02), None, LoraFormat::StandardLora)
         .map_err(|e| e.to_string())?;
-    let set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("weak", LoraFormat::StandardLora, 1.0, vec![layer])));
+    let set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("weak", LoraFormat::StandardLora, 1.0, vec![layer.clone()])));
     for (encoding, base) in [
         (WeightEncoding::Int8, encode_int8_convrot_packed(&plain, n, k)),
         (WeightEncoding::Fp8, encode_fp8_rowwise_packed(&plain, n, k)),
@@ -8285,6 +8417,15 @@ fn large_weights_merged_alike(engine: &Arc<Engine>) -> Result<(), String> {
         store.insert_bytes("model", "proj.weight", [n, k], encoding, base.clone()).map_err(|e| e.to_string())?;
         store.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&set))).map_err(|e| e.to_string())?;
         merged_alike(engine, &store, &set, &base, DenseWeightSpec::new(encoding, n, k))?;
+    }
+    // W4A8 as weak, and so strong that groups and then whole rows outgrow their scales.
+    let (base, _) = w4a8_and_int8(n, k)?;
+    for strength in [1.0f32, 30.0, 300.0] {
+        let set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("w4a8", LoraFormat::StandardLora, strength, vec![layer.clone()])));
+        let store = Arc::new(CheckpointWeightStore::new());
+        store.insert_bytes("model", "proj.weight", [n, k], WeightEncoding::W4a8, base.clone()).map_err(|e| e.to_string())?;
+        store.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&set))).map_err(|e| e.to_string())?;
+        merged_alike(engine, &store, &set, &base, DenseWeightSpec::new(WeightEncoding::W4a8, n, k)).map_err(|e| format!("strength {strength}: {e}"))?;
     }
     Ok(())
 }
@@ -8738,7 +8879,7 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
 //     `nvfp4` (`lora_bake_nvfp4`) via `CheckpointWeightStore::set_adapters` +
 //     `BakedWeightCache` (`gpu_bakes > 0`, `cpu_bakes == 0`, `alpha != rank`).
 //   - Live FP8 GEMM (`cublaslt_matmul_fp8` on `sm_89`, `gemm_fp8_tma` on `sm_90+`)
-//     and NVFP4 GEMM (`gemm_nvfp4` on Blackwell `sm_100+`; on-device GPU bake +
+//     and NVFP4 GEMM (`cublaslt_matmul_nvfp4` on Blackwell `sm_100+`; on-device GPU bake +
 //     explicit pre-Ready GEMM refusal verified on `sm_89`).
 //   - Independent F64 oracle parity + negative control vs unadapted base +
 //     pre-Ready GPU DoRA refusal on both `fp8` and `nvfp4`.
@@ -9014,8 +9155,8 @@ fn case_16_fp8_nvfp4_lora(
         })
     };
 
-    // 16b. NVFP4 native GPU LoRA bake (`lora_bake_nvfp4`) + live `gemm_nvfp4` on Blackwell (`sm_100+`)
-    //      or explicit pre-Ready `gemm_nvfp4` refusal on `sm_89` (while still verifying GPU bake!).
+    // 16b. NVFP4 native GPU LoRA bake (`lora_bake_nvfp4`) + live `cublaslt_matmul_nvfp4` on Blackwell (`sm_100+`)
+    //      or explicit pre-Ready `cublaslt_matmul_nvfp4` refusal on `sm_89` (while still verifying GPU bake!).
     let nvfp4_cache = Arc::new(BakedWeightCache::new(64 << 20));
     let nvfp4_store = Arc::new(CheckpointWeightStore::new());
     nvfp4_store.attach_baked_cache(Arc::clone(&nvfp4_cache));
@@ -9099,9 +9240,9 @@ fn case_16_fp8_nvfp4_lora(
             .plan_cache_misses()
             .saturating_sub(misses_at_ready);
         let st = host.session().stats().clone();
-        if !host.executed_kernels().iter().any(|kid| kid == "gemm_nvfp4") {
+        if !host.executed_kernels().iter().any(|kid| kid == "cublaslt_matmul_nvfp4") {
             return Err(format!(
-                "nvfp4 LoRA on {actual_target} expected gemm_nvfp4, got {:?}",
+                "nvfp4 LoRA on {actual_target} expected cublaslt_matmul_nvfp4, got {:?}",
                 host.executed_kernels()
             ));
         }
@@ -9136,7 +9277,7 @@ fn case_16_fp8_nvfp4_lora(
             ));
         }
         serde_json::json!({
-            "kernel": "gemm_nvfp4",
+            "kernel": "cublaslt_matmul_nvfp4",
             "gpu_bakes": nvfp4_stats.gpu_bakes,
             "cpu_bakes": nvfp4_stats.cpu_bakes,
             "weight_diff": diff_json(nvfp4_weight_diff),
@@ -9147,7 +9288,7 @@ fn case_16_fp8_nvfp4_lora(
             "dora_refused": true,
         })
     } else {
-        // Pre-Blackwell GPU: verify `gemm_nvfp4` refuses honestly pre-Ready while `lora_bake_nvfp4` ran on GPU!
+        // Pre-Blackwell GPU: verify `cublaslt_matmul_nvfp4` refuses honestly pre-Ready while `lora_bake_nvfp4` ran on GPU!
         let nvfp4_graph = Ops::record(
             &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
             nvfp4_store.as_ref(),
@@ -9165,7 +9306,7 @@ fn case_16_fp8_nvfp4_lora(
             ));
         }
         open_refusals.push(format!(
-            "gemm_nvfp4 explicitly refused pre-Ready on {actual_target} (requires Blackwell sm_100+); lora_bake_nvfp4 GPU bake verified"
+            "cublaslt_matmul_nvfp4 explicitly refused pre-Ready on {actual_target} (requires Blackwell sm_100+); lora_bake_nvfp4 GPU bake verified"
         ));
         serde_json::json!({
             "kernel": "refused_pre_ready",

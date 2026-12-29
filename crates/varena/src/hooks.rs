@@ -42,9 +42,21 @@ pub trait ReclaimHook: Send + Sync + 'static {
         None
     }
 
+    /// The owner whose runs use it too, for [`GpuMemoryManager::run_begins`](crate::GpuMemoryManager::run_begins): a text encoder has no
+    /// owner, so that it leaves for its own model's steps, but it's no other run's.
+    fn runs_with(&self) -> Option<u64> {
+        self.owner_id()
+    }
+
     /// Advisory estimate of currently reclaimable VRAM bytes (`0` if unknown or busy).
     fn reclaimable_bytes(&self) -> usize {
         0
+    }
+
+    /// Lets go of what it keeps in RAM if it's idle, and says whether that was any: all that is page-locked, and of the rest as much as
+    /// the computer is `short` of now. What it reserves meanwhile may only be [spare](crate::PinnedHostReservation::set_spare).
+    fn reclaim_ram(&self, _short: &dyn Fn() -> u64) -> bool {
+        false
     }
 
     /// Reclaim up to `target_bytes` (or all idle bytes when `target_bytes == usize::MAX`).
@@ -54,6 +66,8 @@ pub trait ReclaimHook: Send + Sync + 'static {
     fn reclaim(&self, target_bytes: usize) -> usize;
 }
 
+type GivesRam = Box<dyn Fn(&dyn Fn() -> u64) -> bool + Send + Sync>;
+
 /// Closure-backed convenience [`ReclaimHook`].
 pub struct FnReclaimHook<F>
 where
@@ -62,7 +76,9 @@ where
     name: String,
     priority: HookPriority,
     owner_id: Option<u64>,
+    runs_with: Option<u64>,
     reclaimable_fn: Option<Box<dyn Fn() -> usize + Send + Sync>>,
+    ram_fn: Option<GivesRam>,
     reclaim_fn: F,
 }
 
@@ -76,7 +92,9 @@ where
             name: name.into(),
             priority,
             owner_id: None,
+            runs_with: None,
             reclaimable_fn: None,
+            ram_fn: None,
             reclaim_fn,
         }
     }
@@ -84,6 +102,18 @@ where
     /// Says how much the hook could give back now, 0 while it is busy.
     pub fn with_reclaimable(mut self, reclaimable: impl Fn() -> usize + Send + Sync + 'static) -> Self {
         self.reclaimable_fn = Some(Box::new(reclaimable));
+        self
+    }
+
+    /// See [`ReclaimHook::runs_with`].
+    pub fn that_runs_with(mut self, owner_id: Option<u64>) -> Self {
+        self.runs_with = owner_id;
+        self
+    }
+
+    /// How it [lets go of its RAM](ReclaimHook::reclaim_ram).
+    pub fn with_ram(mut self, lets_go: impl Fn(&dyn Fn() -> u64) -> bool + Send + Sync + 'static) -> Self {
+        self.ram_fn = Some(Box::new(lets_go));
         self
     }
 
@@ -114,6 +144,14 @@ where
         self.reclaimable_fn.as_ref().map_or(0, |bytes| bytes())
     }
 
+    fn runs_with(&self) -> Option<u64> {
+        self.runs_with.or(self.owner_id)
+    }
+
+    fn reclaim_ram(&self, short: &dyn Fn() -> u64) -> bool {
+        self.ram_fn.as_ref().is_some_and(|lets_go| lets_go(short))
+    }
+
     fn reclaim(&self, target_bytes: usize) -> usize {
         (self.reclaim_fn)(target_bytes)
     }
@@ -135,6 +173,8 @@ impl HookRef {
 
 struct RegisteredHook {
     id: u64,
+    /// When a [run](HookRegistry::run_begins) last used its model, as `next_id` counts; at first when it was registered.
+    used: u64,
     priority: HookPriority,
     hook: HookRef,
 }
@@ -143,6 +183,8 @@ struct RegisteredHook {
 #[derive(Default)]
 pub(crate) struct HookRegistry {
     next_id: AtomicU64,
+    /// When the last [run began](Self::run_begins).
+    began: AtomicU64,
     entries: Mutex<Vec<RegisteredHook>>,
 }
 
@@ -173,6 +215,7 @@ impl HookRegistry {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(RegisteredHook {
             id,
+            used: id,
             priority,
             hook: HookRef::Strong(hook),
         });
@@ -193,6 +236,7 @@ impl HookRegistry {
         guard.retain(|entry| entry.hook.upgrade().is_some());
         guard.push(RegisteredHook {
             id,
+            used: id,
             priority,
             hook: HookRef::Weak(hook),
         });
@@ -205,8 +249,21 @@ impl HookRegistry {
         guard.retain(|entry| entry.id != id);
     }
 
-    /// Snapshot live hooks at `priority` (pruning expired weak hooks) so callers invoke them
-    /// strictly **outside** every `varena` Mutex.
+    /// A run begins with the models of `owners`, so the hooks of all others are asked before theirs.
+    pub(crate) fn run_begins(&self, owners: &[u64]) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.began.store(now, Ordering::Release);
+        for entry in entries.iter_mut() {
+            if entry.hook.upgrade().and_then(|hook| hook.runs_with()).is_some_and(|owner| owners.contains(&owner)) {
+                entry.used = now;
+            }
+        }
+        entries.sort_by_key(|entry| entry.used);
+    }
+
+    /// Snapshot live hooks at `priority` (pruning expired weak hooks), the one used longest ago first, so callers invoke
+    /// them strictly **outside** every `varena` Mutex.
     pub(crate) fn snapshot(&self, priority: HookPriority) -> Vec<Arc<dyn ReclaimHook>> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
@@ -224,22 +281,30 @@ impl HookRegistry {
 
     /// Advisory sum of reclaimable bytes across all live hooks but those of `owner_id`.
     pub(crate) fn reclaimable_bytes_beside(&self, owner_id: Option<u64>) -> usize {
+        self.reclaimable_bytes_of(|_, hook| owner_id.is_none() || hook.owner_id() != owner_id)
+    }
+
+    /// The same of the models that the last [run](Self::run_begins) has no part in.
+    pub(crate) fn reclaimable_bytes_beside_run(&self) -> usize {
+        let began = self.began.load(Ordering::Acquire);
+        self.reclaimable_bytes_of(|used, _| used < began)
+    }
+
+    fn reclaimable_bytes_of(&self, which: impl Fn(u64, &dyn ReclaimHook) -> bool) -> usize {
         let hooks: Vec<Arc<dyn ReclaimHook>> = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::with_capacity(guard.len());
             guard.retain(|entry| match entry.hook.upgrade() {
                 Some(arc) => {
-                    live.push(arc);
+                    if which(entry.used, &*arc) {
+                        live.push(arc);
+                    }
                     true
                 }
                 None => false,
             });
             live
         };
-        hooks
-            .iter()
-            .filter(|h| owner_id.is_none() || h.owner_id() != owner_id)
-            .map(|h| h.reclaimable_bytes())
-            .fold(0usize, usize::saturating_add)
+        hooks.iter().map(|hook| hook.reclaimable_bytes()).fold(0usize, usize::saturating_add)
     }
 }

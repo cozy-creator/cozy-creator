@@ -6,6 +6,7 @@ use crate::author::facade::{HandleRecord, RequestHost, Tensor};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::ops::{Ops, SegKind, SeqLayout};
 use crate::author::pipeline::decode_f32_slice;
+use crate::exec::expert_slots::Reads;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::exec::graph::OpGraph;
 use crate::exec::graph::{DType, TensorDesc};
@@ -51,8 +52,8 @@ pub(super) struct Step<'a, 'r> {
     pub(super) room: usize,
     /// How many tokens the next step reads, where that is known.
     pub(super) next: Option<usize>,
-    /// Whether it reads a prompt, so that nobody has seen a word of the answer yet.
-    pub(super) prompt: bool,
+    /// A prompt, so that nobody has seen a word of the answer yet, or the answer's words.
+    pub(super) reads: Reads,
     /// Whether that prompt ends with it or with the next step, which reads what the answer's steps do. Not after a new
     /// picture, as they don't read what encoded it.
     pub(super) ends_prompt: bool,
@@ -519,8 +520,8 @@ pub(super) fn fit_experts<'r>(
         let state = session.state.values().chain(session.copies.values());
         host.leave_last(&state.map(Tensor::handle_id).collect::<Vec<_>>());
     }
-    let counted = host.expert_fit(recorded.graph.fingerprint);
-    if more == 0 && counted.step && !(counted.due && !step.prompt) {
+    let counted = host.expert_fit(recorded.graph.fingerprint, step.reads);
+    if more == 0 && counted.step && !(counted.due && step.reads == Reads::Words) {
         return Ok(false);
     }
     let first_drafted = step.hidden && !counted.draft_head && model.draft.is_some();
@@ -984,7 +985,7 @@ pub(super) fn head_reads<'r>(
             cursor: step.cursor + skip,
             room: step.room,
             next: step.next,
-            prompt: step.prompt,
+            reads: step.reads,
             media: step.media,
             carry: Some(&carry),
             ..Step::default()

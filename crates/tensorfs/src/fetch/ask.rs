@@ -8,6 +8,8 @@
 //! person waits on ends within a minute whatever its attempts took.
 
 use std::hash::{BuildHasher as _, RandomState};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::net::{shown, site, Client, GetError, HeaderMap};
@@ -32,6 +34,24 @@ pub(crate) fn transient(refusal: &Refusal) -> bool {
 const CALL: Duration = Duration::from_secs(60);
 /// The longest wait an answer's Retry-After is given.
 const STATED: Duration = Duration::from_secs(60);
+
+/// Where no connection came about of late, by origin, for all that this process asks on a person's own computer.
+static UNREACHED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// A connection to `origin` came about, or `none` did.
+pub fn unreached(origin: &str, none: bool) {
+    let mut unreached = UNREACHED.lock().unwrap_or_else(PoisonError::into_inner);
+    match none {
+        true => drop(unreached.insert(origin.to_owned(), Instant::now())),
+        false => drop(unreached.remove(origin)),
+    }
+}
+
+/// Whether none did within the time that one is given ([`super::net::CONNECT`]): a computer without a network then waits for one
+/// connection, not for one at every question.
+pub fn just_unreached(origin: &str) -> bool {
+    UNREACHED.lock().unwrap_or_else(PoisonError::into_inner).get(origin).is_some_and(|at| at.elapsed() < super::net::CONNECT)
+}
 
 /// The pauses between one ask's attempts, the same rule wherever cozy asks again: a pause that doubles to a
 /// ceiling, lengthened by up to itself again at random but never past the ceiling, or the wait the answer states (at

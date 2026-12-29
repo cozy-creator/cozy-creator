@@ -138,6 +138,11 @@ impl Graph {
         self.by_key.get(key).copied()
     }
 
+    /// The render that job `key` is of.
+    pub(crate) fn id_ask(&self, key: &str) -> Option<String> {
+        self.id(key).map(|id| self.jobs[id].ask.clone())
+    }
+
     /// Whether render `ask` has anything left.
     pub(crate) fn owes(&self, ask: &str) -> bool {
         self.left.get(ask).is_some_and(|left| *left > 0)
@@ -177,12 +182,13 @@ impl Graph {
         names
     }
 
-    /// A job that was on its way before this graph: a run a walker before this one sent. It goes on as it was.
-    pub(crate) fn adopt(&mut self, ask: &str, key: &str, asset: &str, node: &Node, approve: bool) -> usize {
+    /// A job that was on its way before this graph: a run a walker before this one sent. It goes on as it was, and has its turn as any other if
+    /// it comes back (`put_back`). `at`: its place among its render's nodes; none if its text has no such box.
+    pub(crate) fn adopt(&mut self, ask: &str, key: &str, asset: &str, at: Option<usize>, node: &Node, approve: bool) -> usize {
         let id = self.make(Job {
             key: key.to_owned(),
             ask: ask.to_owned(),
-            node: usize::MAX,
+            node: at.unwrap_or(usize::MAX),
             asset: asset.to_owned(),
             spec: node.spec.clone(),
             kind: Kind::Take,
@@ -282,10 +288,10 @@ impl Graph {
         }
     }
 
-    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. False: canceled meanwhile, it's
-    /// over.
+    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. False: canceled meanwhile, or its
+    /// text has no box for it (`adopt`), it's over.
     pub(crate) fn put_back(&mut self, id: usize) -> bool {
-        if self.jobs[id].canceled || matches!(self.jobs[id].state, State::Ended(_)) {
+        if self.jobs[id].canceled || self.jobs[id].node == usize::MAX || matches!(self.jobs[id].state, State::Ended(_)) {
             self.end(id, End::Dropped);
             return false;
         }
@@ -356,9 +362,14 @@ impl Graph {
     pub(crate) fn cancel(&mut self, wanted: impl Fn(&str, &str) -> bool) -> (Vec<usize>, Vec<usize>) {
         let named: Vec<usize> = (0..self.jobs.len()).filter(|&id| !matches!(self.jobs[id].state, State::Ended(_)) && wanted(&self.jobs[id].asset, &self.jobs[id].key)).collect();
         let (going, dropped): (Vec<usize>, Vec<usize>) = named.into_iter().partition(|&id| self.jobs[id].state == State::Going);
+        dropped.iter().chain(&going).for_each(|&id| self.jobs[id].canceled = true);
         dropped.iter().for_each(|&id| self.end(id, End::Dropped));
-        going.iter().for_each(|&id| self.jobs[id].canceled = true);
         (dropped, going)
+    }
+
+    /// Whether take `key` was canceled, though the walk that's saved may not say so yet.
+    pub(crate) fn canceled(&self, key: &str) -> bool {
+        self.by_key.get(key).is_some_and(|&id| self.jobs[id].canceled)
     }
 
     /// The cancel of these jobs, by their keys, is saved. One whose walk ended meanwhile isn't here anymore.
@@ -426,7 +437,7 @@ impl Graph {
 }
 
 /// What a take's run key starts with: `project-` and 32 hex digits, whoever made it.
-const OWED: &str = "project-";
+pub(super) const OWED: &str = "project-";
 
 /// Whether a run's key is a walk's: the run of a take.
 pub(crate) fn is_owed_key(key: &str) -> bool {

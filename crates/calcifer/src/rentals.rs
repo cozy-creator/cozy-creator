@@ -20,7 +20,6 @@ use api::{
     config,
     error::{Error, Kind, STOPPING},
     ids::RunId,
-    machine as v1,
 };
 use api::machine::capability::MlDsa65Keypair;
 use ::api::hub::{Client, types};
@@ -46,6 +45,8 @@ pub(crate) struct Hubs {
     listing_now: std::sync::atomic::AtomicBool,
     /// This computer's account at each Hub and where machines read it, for runs' access.
     pub(crate) facts: Mutex<HashMap<config::Origin, crate::access::Facts>>,
+    /// What the Hubs last said of each model.
+    pub(crate) model_tags: crate::hub::ModelTags,
 }
 
 /// A boot its Hub keeps no history for: about this long from its attempt's start to serving (cl-915).
@@ -87,6 +88,7 @@ impl Hubs {
             listings: Mutex::default(),
             listing_now: std::sync::atomic::AtomicBool::new(false),
             facts: Mutex::default(),
+            model_tags: crate::hub::ModelTags::load(&home.cache_dir()),
         }
     }
 
@@ -155,12 +157,18 @@ impl Hubs {
     /// A client for what the Hub tells anyone: its catalog, its stock, its software target.
     pub(crate) fn anonymous(&self, origin: &str) -> Result<Client, Error> {
         config::Origin::parse(origin)?;
-        Ok(Client::connect(origin, self.http.clone(), ::api::hub::Credential::Anonymous))
+        Ok(Client::connect(origin, self.http.clone(), ::api::hub::Credential::Anonymous).at_once(true))
     }
 
     /// A client speaking as this computer's device key at the Hub.
     pub(crate) fn client(&self, origin: &str) -> Result<Client, Error> {
-        Client::signed_in(&config::Origin::parse(origin)?, &self.home, self.http.clone(), || login(origin))
+        Ok(Client::signed_in(&config::Origin::parse(origin)?, &self.home, self.http.clone(), || login(origin))?.at_once(true))
+    }
+
+    /// `client` for what ends a rental, which bills until its Hub hears of it: each call is tried, even if no connection came about a
+    /// moment ago.
+    pub(crate) fn insisting(&self, origin: &str) -> Result<Client, Error> {
+        Ok(self.client(origin)?.at_once(false))
     }
 
     /// Remembers what a Hub said of one rental.
@@ -473,6 +481,7 @@ impl Machines {
     /// What became of the rental that `run`, which nothing has begun, was placed on, if that ended before it ever came up and nobody ended it: said on its box (cl-1799).
     pub(crate) fn never_came(&self, run: &::api::calcifer::Run) -> Option<::api::calcifer::project::MissedRental> {
         let last = lock(&self.calcifer.awaited).get(&run.id).filter(|last| !last.is_empty()).cloned();
+        let last = last.or_else(|| self.calcifer.with_run_store(run.id.as_str(), |store| store.came_from(run.id.as_str())).ok().flatten());
         let machine = last.or_else(|| run.placed.as_ref().map(|placed| placed.machine.clone())).or_else(|| run.machine.clone()).filter(|_| run.started_at_ms.is_none())?;
         let row = self.calcifer.machine_now(&machine).ok().flatten().filter(|row| row.kind == MachineKind::Rental && row.state == MachineState::Ended && !row.served)?;
         let why = row.reason.as_deref().filter(|why| *why != "owner_stop")?;
@@ -913,7 +922,7 @@ impl Machines {
         let mut pause = Duration::ZERO;
         let mut ended_pod = false;
         loop {
-            let listed = match self.hubs.client(&ask.hub) {
+            let listed = match self.hubs.insisting(&ask.hub) {
                 Ok(client) => client.list_rentals("live").await.map_err(|e| hub_refusal(&ask.hub, e)),
                 Err(e) => Err(e),
             };
@@ -1813,7 +1822,7 @@ impl Machines {
         let (mut released, mut noted) = (None::<tokio::time::Instant>, false);
         loop {
             pause = (pause * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
-            let client = match self.hubs.client(&ask.hub) {
+            let client = match self.hubs.insisting(&ask.hub) {
                 Ok(client) => client,
                 Err(e) => return settle(Err(said(&e))),
             };
@@ -2178,8 +2187,8 @@ fn endpoint(rental: &types::Rental) -> Option<Endpoint> {
     })
 }
 
-/// A booting rental's phase, for people: a pending one's is why it is not bought yet (`waiting for
-/// capacity: …`), as its Hub says. Between attempts the Hub places the order again: the attempt it
+/// How far a booting rental is, for people (the Hub's own words are `Attempt::phase`): a pending one's is why it is not bought yet
+/// (`waiting for capacity: …`), as its Hub says. Between attempts the Hub places the order again: the attempt it
 /// replaced failed, not the order, so a phase never carries that failure's code (cl-714: a renter's
 /// retry loop read `provider.no_capacity` here as the order's end); `attempt.replaced` keeps it.
 fn boot_phase(rental: &types::Rental) -> Option<String> {
@@ -2200,27 +2209,25 @@ fn boot_phase(rental: &types::Rental) -> Option<String> {
             None => again,
         });
     }
-    let words: Vec<&str> = [
-        Some(pending.unwrap_or(match rental.state.as_str() {
-            "pending_acquisition" => "looking for a free one",
-            "acquiring" => "its provider is starting it",
-            state => state,
-        })),
-        boot.and_then(|b| b.phase.as_deref()),
-        boot.and_then(|b| b.activity.as_deref()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|w| !w.is_empty())
-    .collect();
+    // Its container runs from the phase `host` on: before that it's its provider's to start, image and all.
+    let ours = boot.is_some_and(|b| matches!(b.phase.as_deref(), Some("host" | "runtime")));
+    let (words, pull) = match (pending, rental.state.as_str()) {
+        (Some(why), _) => (why, None),
+        (None, "pending_acquisition") => ("looking for a free one", None),
+        (None, "acquiring" | "booting") if ours => ("Cozy is starting on it", None),
+        (None, "acquiring" | "booting") => match boot.and_then(|b| b.pull.as_ref()).and_then(pull_words) {
+            Some(pull) => ("its provider is loading Cozy:", Some(pull)),
+            None => ("its provider is starting it", None),
+        },
+        (None, state) => (state, None),
+    };
     // A boot that stands still is shown standing, by the Hub's clock: its renter decides.
     let still = boot
         .and_then(|b| Some(ms(&b.observed_at)? - ms(b.last_progress_at.as_deref()?)?))
         .map(|ms| ms / 60_000)
         .filter(|minutes| *minutes > 0)
         .map(|minutes| format!(" (no progress for {minutes}m)"));
-    let pull = boot.and_then(|b| b.pull.as_ref()).and_then(pull_words);
-    (!words.is_empty()).then(|| words.join(": ") + &pull.unwrap_or_default() + &still.unwrap_or_default())
+    (!words.is_empty()).then(|| words.to_owned() + &pull.unwrap_or_default() + &still.unwrap_or_default())
 }
 
 /// The image pull as its Hub measured it, where its provider's log lets it: the bytes of the layers
@@ -2250,6 +2257,7 @@ fn attempt(rental: &types::Rental) -> Option<Attempt> {
     Some(Attempt {
         number: boot.attempt,
         state: boot.state.clone(),
+        phase: Some([boot.phase.as_deref(), boot.activity.as_deref()].into_iter().flatten().filter(|word| !word.is_empty()).collect::<Vec<_>>().join(": ")).filter(|phase| !phase.is_empty()),
         started_at_ms: boot.started_at.as_deref().and_then(ms),
         last_progress_at_ms: boot.last_progress_at.as_deref().and_then(ms),
         observed_at_ms: ms(&boot.observed_at)?,
@@ -2517,7 +2525,23 @@ fn prune_orphan_rental_files(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use ::api::machine as v1;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The Hub's phases of a boot in plain words, and its own words beside them for whoever looks closer (cl-1799).
+    #[test]
+    fn how_far_a_rental_is_is_said_in_words() {
+        let said = |state: &str, phase: &str, activity: Option<&str>, pull: bool| {
+            let pull = pull.then(|| types::RentalPull { observable: true, download_bytes: 1_000_000_000, download_total_bytes: 3_000_000_000, layers_complete: 2, layers_observed: 9, ..Default::default() });
+            let boot = types::RentalBoot { attempt: 1, state: "booting".into(), phase: Some(phase.into()), activity: activity.map(Into::into), observed_at: "2026-12-28T01:13:00Z".into(), pull, ..Default::default() };
+            let rental = types::Rental { state: state.into(), boot: Some(boot), ..Default::default() };
+            (boot_phase(&rental).unwrap(), attempt(&rental).unwrap().phase.unwrap())
+        };
+        assert_eq!(said("booting", "container", None, false), ("its provider is starting it".into(), "container".into()));
+        assert_eq!(said("booting", "container", None, true).0, "its provider is loading Cozy: 1GB of 3GB, 2 of 9 layers");
+        assert_eq!(said("booting", "host", None, true), ("Cozy is starting on it".into(), "host".into()));
+        assert_eq!(said("booting", "runtime", Some("machine: rc-autoupdate"), false), ("Cozy is starting on it".into(), "runtime: machine: rc-autoupdate".into()));
+    }
 
     /// th-482: the Hub replaces a machine that can't open its GPUs, and the person reads one sentence for it.
     #[test]

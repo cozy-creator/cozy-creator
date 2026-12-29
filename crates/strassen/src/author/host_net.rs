@@ -117,7 +117,7 @@ impl HostNet {
 }
 
 fn budget_for(engine: &Engine, vram_cap_bytes: Option<u64>) -> HardwareBudget {
-    let usable_vram_bytes = match engine.mem_info() {
+    let usable_vram_bytes = match engine.mem_info_for_run() {
         Some((used, total)) if total > used => total - used,
         Some((_, total)) if total > 0 => total,
         _ => FALLBACK_USABLE_BYTES,

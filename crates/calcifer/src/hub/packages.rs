@@ -79,6 +79,10 @@ pub(super) async fn info(
     let Query(ask) = query?;
     let hub = origin(&api, ask.hub.as_deref())?;
     let package = format!("{org}/{name}");
+    // One of the person's own is known here alone.
+    if let Some(release) = api.packages.own_version(&package) {
+        return Ok(Json(PackageDetail { package, latest_release: Some(release.clone()), releases: vec![PackageRelease { release, yanked: false, published: None }] }));
+    }
     let card = (reader(&api, &hub)?.get_package(&org, &name).await)
         .map_err(|e| missing(refusal(&hub, e).0, &package, &name, &hub))?;
     let releases: Vec<PackageRelease> = (card.releases.into_iter())
@@ -203,11 +207,14 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
         return Err(Refusal(Error::new(Kind::Usage, "package_ref_invalid", format!("{package:?} isn't a package name. Write it as org/name."))));
     }
     crate::packages_store::refuse_taken(&package).map_err(Refusal)?;
-    // As a run's release: the one asked, else the newest its machine runs, its Runtime moved first (cl-952) or cozy updated first (cl-978).
-    let (chosen, moved, cozy) = crate::runs::target::installed_release(api, hub.as_str(), &package, ask.release.as_deref(), &on).await.map_err(Refusal)?;
-    if let Some(wanted) = cozy {
-        return Ok(Planned::Cozy(Box::new(wanted)));
-    }
+    // As a run's release: the one asked, else the newest its machine runs, its Runtime moved first (cl-952). On this computer cozy is
+    // updated first for one that needs it (cl-978); a rental's follows this one's.
+    let (chosen, moved) = match crate::runs::target::installed_release(api, hub.as_str(), &package, ask.release.as_deref(), &on).await {
+        Err(e) if e.code == crate::cozy::LACKING && matches!(&on, On::Machine(name) if name.eq_ignore_ascii_case("local")) => {
+            return Ok(Planned::Cozy { package: package.trim_start_matches("_/").to_owned(), lacking: e });
+        }
+        found => found.map_err(Refusal)?,
+    };
     let notes: Vec<String> = moved.into_iter().map(|note| note.message).collect();
     let held = if ::api::builtins::is_builtin(&package) {
         None
@@ -251,6 +258,7 @@ fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Opti
         spec: v1::RunSpec {
             kind: v1::RunKind::Warm,
             source: Some(Source::Release(release)),
+            downloads: v1::Allowed::any(),
             ..Default::default()
         },
         inputs,

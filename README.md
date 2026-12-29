@@ -1,180 +1,184 @@
 # Cozy Creator
 
-Cozy Creator is a single native Rust binary (`cozy`) for running generative-media models, multi-step
-workflows, and visual studio projects across your own Linux NVIDIA GPUs and on-demand rented GPUs —
-with **zero Python, zero PyTorch, and zero host CUDA Toolkit install required**.
+Cozy Creator makes pictures and videos with open models, on your own NVIDIA card or on a GPU you rent. It's one program, `cozy`, written in Rust: no Python, no PyTorch and no CUDA Toolkit to install.
 
-One `cozy` binary carries:
+- **A canvas in your browser:** boxes for prompts, pictures, shots and edits, and every take you've made of them.
+- **A command line** for the same projects, for scripts and for agents.
+- **Projects are encrypted** unless you choose otherwise.
+- **Large models on small cards:** what doesn't fit into the card's memory is loaded piece by piece.
 
-- **CLI (`cozy`)** — scriptable runs, model/LoRA discovery, GPU rentals, and agent-friendly YAML project authoring.
-- **Calcifer** — local loopback controller (`127.0.0.1:8818`), encrypted SQLite + CRDT project store, embedded **React + PixiJS Canvas Web UI**, and a project-scoped **OpenAI Responses API**.
-- **Engine** — deterministic multi-GPU scheduler (`batch`, `normal` and `interactive` runs, gang resizing, step-boundary checkpoints), peer machine pairing, and on-demand GPU rentals.
-- **Strassen & `varena`** — native Rust inference engine (`strassen::author` + `strassen::exec`), per-GPU VMM VRAM manager targeting a 6 GiB floor, precompiled per-SM CUDA sidecars, and sandboxed `.wasm` workflow packages.
-- **TensorFS & `cozytensors/2`** — pure-Rust content-addressed weight store with single-writer leases and execution-ready quantized checkpoints.
-
-For the full `v0.30` architecture and current performance measurements, see [docs/DESIGN.md](docs/DESIGN.md)
-(the earlier `v0.29` baseline comparison against ComfyUI is preserved in [BENCHMARKS.md](BENCHMARKS.md)).
+How it works inside is in [docs/DESIGN.md](docs/DESIGN.md). [BENCHMARKS.md](BENCHMARKS.md) compares an earlier build with ComfyUI.
 
 ---
 
 ## Install
 
-Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon `aarch64`; Intel Macs aren't supported):
+Linux and macOS:
 
 ```sh
 curl -LsSf https://tensorhub.com/install.sh | sh
 ```
 
-Windows (PowerShell, `x86_64` and `aarch64`):
+Windows (PowerShell):
 
 ```powershell
 irm https://tensorhub.com/install.ps1 | iex
 ```
 
-The installer places `cozy` in `~/.local/bin` (state in `~/.cozy`, caches in `~/.cache/cozy` on Linux,
-`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows) and runs `cozy doctor --fix` to set
-up encrypted-project support (FUSE on Linux, WinFsp on Windows; macOS uses native encrypted APFS
-sparsebundles), `git`, and `ffmpeg`.
+Then open a new terminal, so that it finds `cozy`.
 
-| Platform | CLI, Calcifer, Canvas Web UI & Encrypted Projects | Local GPU Inference | Rented (`--on new:<card>`) & Paired Linux GPUs |
+| Your computer | The canvas and the command line | Models on this computer | Models on a rented GPU or a Linux computer you've added |
 |---|---|---|---|
-| **Linux (NVIDIA CUDA `sm_80`–`sm_121`)** | Supported | Supported (driver only — prebuilt per-SM sidecars + bundled CUDA runtime/cuDNN) | Supported |
-| **macOS (Apple Silicon)** | Supported | Not enabled yet (`local_unavailable`) | Supported |
-| **Windows (`x86_64` / `aarch64`)** | Supported | Not enabled yet (`local_unavailable`) | Supported |
+| **Linux (x86_64)** | Yes | Yes, with an NVIDIA card (RTX 30, 40 or 50, or a data-center card from the A100 on) and its driver, 580.65.06 or newer | Yes |
+| **Windows (x86_64)** | Yes | Not yet | Yes |
+| **macOS (Apple Silicon)** | Yes | Not yet | Yes |
 
-`cozy update` updates to the newest release (`cozy update 0.30.0` for a specific version, `cozy update --sidecars`
-to refresh kernel sidecars): it verifies the release's Sigstore attestation, restarts Calcifer, and updates
-the local machine once idle. Homebrew installs update with `brew upgrade cozy`.
+Intel Macs aren't supported.
+
+The installer puts `cozy` into `~/.local/bin` and runs `cozy doctor --fix`, which installs what's missing: `git`, `ffmpeg`, and what encrypted projects need (FUSE on Linux, WinFsp on Windows, nothing on macOS). On a Mac without `git` it only names Apple's command for it, `xcode-select --install`. On Linux it asks before it uses `sudo`; where it can't ask, it names the command for you to run. Cozy keeps its state in `~/.cozy` and its caches in `~/.cache/cozy` (`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows).
+
+`cozy update` installs the newest release, `cozy update 0.1.0` a certain one. It checks the release's signature first. With Homebrew it's `brew upgrade cozy`.
 
 ---
 
 ## Quick Start
 
+This makes a project and opens it in your browser:
+
 ```sh
-cozy login you@example.com
 cozy new garden
-cd garden
-cozy open                      # open the Canvas Web UI at http://127.0.0.1:8818
 ```
 
-New projects are **encrypted by default** (enter a passphrase locally and keep the recovery secret in a
-password manager or on paper). Pass `--unencrypted` to opt out (`cozy new --unencrypted garden`), or use
-`--passphrase-file FILE|-` and `--recovery-out NEWFILE` for non-interactive creation. See
-[PROJECT-ENCRYPTION.md](crates/calcifer/docs/PROJECT-ENCRYPTION.md).
+Later, `cd garden` and `cozy open` open it again.
 
-### Run Models from the CLI
+A new project is **encrypted**: you choose a passphrase, and Cozy gives you a recovery secret. Keep that outside this computer, in a password manager or on paper. `cozy new --unencrypted garden` makes one without encryption. More in [PROJECT-ENCRYPTION.md](crates/calcifer/docs/PROJECT-ENCRYPTION.md).
 
-First-party native packages omit the `_/` namespace prefix on the CLI (`cozy run <package>/<function>`):
+### Rent a GPU
+
+On Linux with a card that fits, you need neither an account nor a rental. Everywhere else, models run on a rented GPU or on a Linux computer you've added. To rent, you need a TensorHub account with credit.
+
+| Command | What it does |
+|---|---|
+| `cozy login you@example.com` | Signs you in |
+| `cozy machine rent` | Shows the cards and their prices; rents nothing |
+| `cozy machine rent rtx-4090` | Shows the price and asks before it rents |
+| `cozy machine ls` | Your machines, and what they cost |
+| `cozy machine end NAME` | Ends a rental |
+
+A rental with nothing to do ends by itself after 15 minutes.
+
+### Run a model from the command line
+
+Runs belong to a project, so call these inside its folder. The first run of a model downloads it: about 46 GB for the first picture below, 54 GB for the video. On your own computer Cozy always leaves 50 GB of the disk free, so have about 100 GB free to begin with. `cozy model uninstall` makes room.
+
+Pictures, the second one with its inputs from a file:
 
 ```sh
-# Image generation & multi-reference editing
 cozy run flux.3-klein/image prompt='a lighthouse on a basalt cliff at dusk, oil painting' aspect_ratio=16:9 seed=7
 cozy run qwen-image-2/image --input request.yaml seed=8
-cozy run flux.3-klein/image --describe                    # inspect all fields & model slots
+```
 
-# Video generation (joint audio-video)
+A video with sound:
+
+```sh
 cozy run minimax-h3/generate prompt='ocean waves breaking against coastal basalt cliffs, slow tracking shot' duration_s=5
+```
 
-# Native LLM / VLM (streams tokens as generated)
+Words:
+
+```sh
 cozy run qwen3.5/ask prompt='Why is the sky blue?'
+```
 
-# Background removal (RGBA alpha) & upscaling to 4K
-cozy run birefnet/remove_background --file image=./character.png
+Cut out the background, or enlarge to 4K:
+
+```sh
+cozy run birefnet/remove_background output_mode=rgba --file image=./character.png
 cozy run seedvr2/upscale_image --file image=./photo.png
 ```
 
-Useful flags:
+- `cozy run flux.3-klein/image --describe` shows every input and model it takes, and runs nothing.
+- `--input request.yaml` reads the inputs from a file. Inputs on the command line go before it.
+- `--file image=./photo.png` gives it a file of yours.
+- `--model SLOT=REF` takes another model, `--lora REF` adds a LoRA.
+- `--on local`, `--on <machine>` or `--on new:<card>` says where it runs. `new:` rents a GPU, at a price you agree to first. Without `--on`, Cozy takes the project's machines (`cozy machine use`), or else any it has.
+- `-o <dir>` also saves the results there. `--json` prints JSON for scripts.
+- Ctrl-C only stops watching. `cozy run watch <N>` goes on watching, `cozy run cancel <N>` ends the run.
 
-- `--input request.yaml` with inline `key=value` overrides.
-- `--model SLOT=REF` (repeatable) and `--lora ...` to override model/adapter slots.
-- `--file key=./path` to pass local media by content (Calcifer never reads arbitrary directories on remote machines).
-- `--on <machine>`, or `--on new:<card>` to rent a Linux GPU at a price you agree to first (`cozy machine rent` lists the cards and prices); omit `--on` to let Cozy route to the fastest available machine.
-- `-o <dir>` downloads outputs; `--json` emits machine-readable JSON/NDJSON; Ctrl-C stops following without canceling the run (`cozy run watch <N>` reattaches).
-- Local `.wasm` / `cozy.package/1` packages run as `./dir/function`.
+### Models, LoRAs and your computer
 
-### Machines, Models & LoRAs
-
-```sh
-cozy machine ls                # local, paired, and active rented GPUs
-cozy machine rent              # list available GPU SKUs, then: cozy machine rent <sku>
-cozy machine end <name>        # terminate a rental
-cozy model ls                  # list & search Hub and local models
-cozy lora ls                   # list & search LoRA adapters
-cozy top                       # live interactive TUI for running jobs & GPU utilization
-cozy doctor                    # check Calcifer, machine daemon, GPUs, and tools (`--fix` repairs)
-```
+| Command | What it does |
+|---|---|
+| `cozy package ls` | Lists what's built in, and packages on the Hub |
+| `cozy model ls` | Searches the models on the Hub, and those you have |
+| `cozy lora ls` | The same for LoRAs |
+| `cozy top` | Shows what's running, live |
+| `cozy doctor` | Checks this computer; `--fix` repairs |
 
 ---
 
-## Built-In Native Models (`v0.30`)
+## Built-In Models
 
-All active built-in packages run natively in Rust on Strassen (no Python workers):
+`cozy package ls` lists them too, and `cozy run <package>/<function> --describe` says what one takes.
 
-| Package (`_/` optional on CLI) | Public Entrypoints | Capabilities |
+| Package | Functions | What it does |
 |---|---|---|
-| `flux.3-klein` | `image`, `generate`, `generate_turbo`, `upscale` | FLUX.3 Klein T2I, multi-reference editing, dynamic 3-ch / 4-ch AlphaVAE RGBA pipeline |
-| `qwen-image-2` | `image`, `generate`, `generate_turbo`, `upscale` | Qwen-Image 2.1 4 MP generation, multi-reference editing & restoration |
-| `minimax-h3` | `generate`, `edit`, `retake`, `upscale` | MiniMax H3 joint audio-video (5–15 s) with multi-GPU Ulysses sequence parallelism |
-| `orbit` | `orbit` | 360° camera orbit synthesis (MiniMax H3 + ORB360) |
-| `minimax-h3-image` | `generate` | MiniMax-H3-Image 6-step 4–20 MP T2I & up to 16-reference editing |
-| `p-h3-image` | `generate`, `upscale` | P-H3-Image 8-step 4–8 MP T2I & up to 8-reference editing |
-| `birefnet` | `remove_background` | Foreground matting (transparent RGBA PNG/WebP, white backdrop, or alpha mask) |
-| `seedvr2` | `upscale_image`, `upscale` | SeedVR2 7B one-step restoration & upscaling of pictures (keeps transparency) and videos to 1080p–2160p |
-| `qwen3` / `qwen3.5` / `qwen4` | `ask`, `caption`, `write` | Native Rust Qwen3, Qwen3-VL, Qwen3.5 & Qwen4-35B-A3B MoE/GDN LLMs & VLMs (JSON schema constraints, reasoning budgets, MTP drafting) |
+| `flux.3-klein` | `image`, `generate`, `generate_turbo`, `upscale` | FLUX.3 Klein: pictures of up to 4 MP, and edits with up to 10 pictures as references |
+| `qwen-image-2` | `image`, `generate`, `generate_turbo`, `upscale` | Qwen-Image 2.1: pictures at 4 MP, up to 16 MP, and edits with up to 10 references |
+| `ideogram-4.6` | `image`, `generate` | Ideogram 4.6: pictures with writing in them, posters and logos, and edits |
+| `minimax-h3-image` | `generate` | MiniMax-H3-Image: pictures of 4 to 20 MP in 6 steps, and edits with up to 16 references |
+| `p-h3-image` | `generate`, `upscale` | P-H3-Image: pictures of 1 to 16 MP in 8 steps, and edits with up to 8 references |
+| `minimax-h3` | `generate`, `edit`, `retake`, `upscale` | MiniMax H3: videos with sound, 5 to 15 s in one go and longer in several; edits of a video, and new takes of a part of one |
+| `ltx-2.5` | `generate` | LTX 2.5: a video with sound from words alone, 1 to 20 s, at 1080p up to 12 s. New, and tried on few scenes so far |
+| `orbit` | `orbit` | A camera's way once around the subject of a picture (MiniMax H3 with ORB360) |
+| `birefnet` | `remove_background` | Cuts out the subject of a picture: transparent, on white, or as a mask |
+| `seedvr2` | `upscale_image`, `upscale` | SeedVR2: restores and enlarges pictures and videos to 1080p, 1440p or 2160p |
+| `relayvsr` | `upscale` | RelayVSR: enlarges videos to 1080p, 1440p or 2160p |
+| `qwen3`, `qwen3.5`, `qwen4` | `ask`, `caption`, `write` | Qwen's language models: answer, describe pictures and videos, write |
 
-Zero-GPU project tools built into Calcifer: `cozy/edit` (timeline video cutting & `.otio` export) and `cozy/frame` (frame extraction).
-
----
-
-## Projects, Canvas, Peer Sync & OpenAI Responses API
-
-A project lives in a directory (`project.db` + `files/`) that humans edit in the browser Canvas (`cozy open`)
-and agents edit as declarative YAML nodes over the exact same CRDT-backed store:
-
-```sh
-cozy get                                   # list nodes in the project
-cozy get shot_2 > shot_2.yaml              # export node YAML with rev
-cozy diff -f shot_2.yaml                   # preview merge without writing
-cozy apply -f shot_2.yaml                  # merge edits back (conflicts detected, browser Undo works)
-cozy render shot_2 film --on local         # render a node (joins an in-flight run so you never pay twice)
-cozy explain --guide                       # inspect schema & authoring rules (`--schema`, `--catalog`)
-```
-
-- **Zero-knowledge peer sync:** Pair machines for encrypted project sync (`cozy machine share --tier vault`,
-  `cozy machine join`, `cozy vault sync`, `cozy vault clone`) — peers replicate only ciphertext CRDT deltas
-  and encrypted media blobs without exposing plaintext keys.
-- **OpenAI Responses API:** Every open project exposes `POST /v1/projects/{id}/openai/responses` and
-  `GET /v1/projects/{id}/openai/models` on Calcifer's loopback address (`http://127.0.0.1:8818/v1/projects/<id>/openai`)
-  under OS-user socket auth, letting OpenAI-compatible SDKs and apps run plain-text conversations against
-  local or rented Qwen models scoped to the project (chaining turns via `previous_response_id` or caller
-  message history).
-
-Detailed references:
-[PROJECT.md](crates/calcifer/docs/PROJECT.md) ·
-[PROJECT-ENCRYPTION.md](crates/calcifer/docs/PROJECT-ENCRYPTION.md) ·
-[CALCIFER-API.md](crates/calcifer/docs/CALCIFER-API.md) ·
-[cozytensors spec](crates/tensorfs/spec/cozytensors.md).
+`cozy/edit` cuts videos and pictures into one film (`.mp4` and `.otio`). It runs on your computer, on every system, and needs no GPU.
 
 ---
 
-## Sandboxed `.wasm` Packages & Workflow SDKs
+## Projects
 
-Custom multi-step workflows run inside Cozy's `#![forbid(unsafe_code)]` Wasmtime Component Model sandbox
-(`crates/cozy-wasm-host`, WIT worlds `cozy:package@0.3.0`, `cozy:media@0.2.0`) with
-no ambient filesystem, network, or process access:
+A project is a folder with a database, `project.db`, and its files. You work on it in the browser, agents and scripts work on it as YAML, and both see each other's changes:
 
-- **Rust SDK (`crates/cozy-sdk`):** Dual-target native HTTP/2 and `wasm32-wasip2` — see [examples/hero-shot-workflow](examples/hero-shot-workflow).
-- **TypeScript SDK (`sdk/ts`):** `@cozy-creator/sdk` zero-dependency HTTP/SSE workflow client.
-- **Python SDK (`sdk/python`):** `cozy-sdk` zero-dependency pure-Python HTTP/SSE workflow client.
+| Command | What it does |
+|---|---|
+| `cozy get` | Lists the project's boxes, one a line |
+| `cozy get shot_2 -o shot_2.yaml` | Writes one box with all its fields into a file |
+| `cozy diff -f shot_2.yaml` | Shows what your changes would do; writes nothing |
+| `cozy apply -f shot_2.yaml` | Merges them in; Undo in the browser takes them back |
+| `cozy render shot_2` | Renders it |
+| `cozy explain` | Says what such a file can hold |
+| `cozy explain --guide` | Says how to write prompts for each model |
+
+**On several computers:** `cozy machine share --tier vault` on one and `cozy machine join` on the other pair them. `cozy vault sync` and `cozy vault clone` then copy an encrypted project between them, encrypted all the way.
+
+**For programs that speak OpenAI's API:** every open project answers `POST /v1/projects/<id>/openai/responses` and `GET /v1/projects/<id>/openai/models` at `http://127.0.0.1:8818`, for programs on this computer, with no key. The answers come from the Qwen models on your machines.
+
+More: [PROJECT.md](crates/calcifer/docs/PROJECT.md) · [PROJECT-ENCRYPTION.md](crates/calcifer/docs/PROJECT-ENCRYPTION.md) · [CALCIFER-API.md](crates/calcifer/docs/CALCIFER-API.md) · [the cozytensors format](crates/tensorfs/spec/cozytensors.md)
+
+---
+
+## Your Own Workflows
+
+A package of your own is a `.wasm` module that calls models and tools. It runs in a sandbox, with no access to files, the network or other programs but through Cozy. `cozy run ./dir/function` runs one from a folder.
+
+- **Rust:** `crates/cozy-sdk`, for `wasm32-wasip2` and for programs of your own. Example: [examples/hero-shot-workflow](examples/hero-shot-workflow).
+- **TypeScript:** [sdk/ts](sdk/ts), and **Python:** [sdk/python](sdk/python), for programs that call Cozy. Neither needs other packages.
+
+The SDKs aren't on crates.io, npm or PyPI yet: use them from this repository.
 
 ---
 
 ## Build & Local Development
 
-Requires the pinned Rust toolchain in `rust-toolchain.toml` (`1.99.1`, edition 2024) and `pnpm` (`11.x`) for `web/app`:
+Needs the Rust toolchain that `rust-toolchain.toml` names, and Node with `pnpm` 11 for the page in `web/app`. The first line builds that page, which `cozy` carries inside:
 
 ```sh
-# Local unpinned release build (official release builds supply Sigstore-attested COZY_KERNEL_PINS_FILE)
+web/build.sh
 cargo build --release -p cozy --features dev-unpinned-kernels
 ```
 
@@ -185,8 +189,8 @@ cargo build --release -p cozy --features dev-unpinned-kernels
 - **Storage:** `crates/cozytensors`, `crates/tensorfs`, `crates/tensorfs-tools` (`tfs` CLI & offline converters)
 - **Native Inference (Strassen):** `crates/varena`, `crates/strassen-kernels` (+ `codegen/`), `crates/strassen`, `crates/strassen-components`, `crates/strassen-media`, `crates/strassen-model`, `crates/cozy-runtime`
 - **Schemas, Plugins & SDKs:** `crates/cozy-plugin-spec`, `crates/cozy-inputs-derive`, `crates/cozy-model-catalog`, `crates/cozy-codegen`, `crates/cozy-package`, `crates/cozy-wasm-host`, `crates/cozy-sdk`
-- **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,minimax-h3,qwen-image-2,qwen-lm,relayvsr,seedvr2}`
-- **Web, SDKs & Verification:** `web/app` (React 19 + PixiJS 8 Canvas UI), `web/journeys` (Playwright UI tests), `web/player` (WebRTC player), `sdk/{ts,python}`, `crates/cozy-eval`, `crates/cozy-journeys`, `examples/hero-shot-workflow`
+- **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,gemma-lm,ideogram-4-6,ltx-2.5,minimax-h3,prompt-enhancer,qwen-image-2,qwen-lm,relayvsr,seedvr2}`
+- **Web, SDKs & Verification:** `web/app` (React 19 + PixiJS 8 Canvas UI), `web/journeys` (Playwright UI tests), `web/player` (WebRTC player), `sdk/{ts,python}`, `crates/cozy-eval`, `crates/cozy-journeys`, `examples/{hero-shot-workflow,shot-planner}`, `crates/workflows`
 
 ### Local & Remote Dev Loops
 
@@ -221,7 +225,7 @@ macOS:
 launchctl bootout gui/$(id -u)/com.cozy-creator.calcifer
 pkill -f 'cozy (calcifer|machine|__cozy_vault)'
 find ~/.cozy "$(getconf DARWIN_USER_CACHE_DIR)cozy" -xdev -type d -perm 0 -exec chmod 700 {} \; 2>/dev/null
-rm -rfx ~/.local/bin/cozy ~/.cozy ~/Library/Caches/cozy "$(getconf DARWIN_USER_CACHE_DIR)cozy" ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist
+rm -rfx ~/.local/bin/cozy ~/.cozy ~/Library/Caches/cozy "$(getconf DARWIN_USER_CACHE_DIR)cozy" ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.calcifer.plist
 ```
 
 Windows (PowerShell):
@@ -229,7 +233,9 @@ Windows (PowerShell):
 ```powershell
 Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run cozy-calcifer -ErrorAction SilentlyContinue
 Get-Process cozy -ErrorAction SilentlyContinue | Stop-Process
-Remove-Item -Recurse -Force ~\.local\bin\cozy.exe, ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue
+Start-Sleep 3  # Windows frees cozy.exe a moment after Cozy ends
+Remove-Item -Recurse -Force ~\.cozy, $env:LOCALAPPDATA\cozy -ErrorAction SilentlyContinue
+Remove-Item -Force ~\.local\bin\cozy.exe
 $path = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -ne "$HOME\.local\bin" -ne "$HOME\.cozy\bin"
 [Environment]::SetEnvironmentVariable('Path', $path -join ';', 'User')
 ```

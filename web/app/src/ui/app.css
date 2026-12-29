@@ -1288,73 +1288,6 @@ video.preview.on {
   /* In line with the words of what it was asked, in their bordered field above. */
   padding: 4px 31px 12px;
 }
-/* A draft that goes on from a take says so across the top of its frame (cl-951): the kept part's last frame, what's kept and redone, and Cancel. */
-.lead-in {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 56px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--card);
-}
-/* Its words start under it; the pictures behind them still fill the frame. */
-.media:has(.lead-in) .in-frame {
-  padding-top: 56px;
-}
-.lead-in-frame {
-  position: relative;
-  flex: none;
-  height: 44px;
-  overflow: hidden;
-  border-radius: 4px;
-  background: var(--well);
-}
-.lead-in-frame img.strip {
-  position: absolute;
-  top: 0;
-  left: 0;
-  height: 100%;
-}
-.lead-in-words {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.lead-in-words b {
-  overflow: hidden;
-  font-size: var(--body);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.lead-in-line {
-  display: flex;
-  gap: 2px;
-  height: 6px;
-}
-.lead-in-line .kept {
-  flex: var(--kept) 0 0;
-  border-radius: 3px;
-  background: var(--mute);
-}
-.lead-in-line .new {
-  flex: var(--new) 0 0;
-  border-radius: 3px;
-  background: var(--ember);
-}
-.lead-in-gone {
-  flex: none;
-  color: var(--warn, var(--ember));
-  font-size: var(--body);
-}
 /* A take that went on from another box's, on its tile: as its tool's name is. */
 .in-frame .mention-text {
   flex: 1;
@@ -1967,6 +1900,16 @@ video.preview.on {
 }
 .status.no-room p.muted {
   font-size: var(--small);
+}
+input.budget {
+  width: auto;
+  padding: 2px 6px;
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  text-align: right;
 }
 .status.no-room .ways {
   display: flex;
@@ -2858,6 +2801,37 @@ button:disabled {
 .heldrow small.warn {
   flex-basis: 100%;
   color: var(--ood);
+}
+/* A tool to install: what it is, a line each, beside its button. */
+.toolrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px;
+}
+.toolrow > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.toolrow small {
+  color: var(--faint);
+  font-size: var(--small);
+}
+.toolrow small:not(.nm + small) {
+  display: block;
+}
+.toolrow .state {
+  color: var(--ink);
+}
+.toolrow > .confirm-wrap {
+  flex: 0 0 100%;
+}
+.toolrow > button,
+.toolrow > .pill {
+  flex: none;
+  width: auto;
 }
 .runrow.trying {
   display: flex;

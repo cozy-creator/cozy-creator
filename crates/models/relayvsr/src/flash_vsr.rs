@@ -95,22 +95,9 @@ pub fn build_flash_rope(
     width: usize,
     frames: &[isize],
 ) -> AuthorResult<NdRopeTables> {
-    let axes = [
-        RopeAxisSpec::new(rope_spans[0], theta),
-        RopeAxisSpec::new(rope_spans[1], theta),
-        RopeAxisSpec::new(rope_spans[2], theta),
-    ];
-    let mut coords = Vec::with_capacity(frames.len() * height * width);
-    for &t in frames {
-        let tf = t as f32;
-        for y in 0..height {
-            let yf = y as f32;
-            for x in 0..width {
-                coords.push([tf, yf, x as f32]);
-            }
-        }
-    }
-    NdRope::tables(&axes, &coords, RopeLayout::Interleaved)
+    let axes = rope_spans.map(|dim| RopeAxisSpec::new(dim, theta));
+    let frame_coords: Vec<f32> = frames.iter().map(|&t| t as f32).collect();
+    NdRope::tables_3d_frames(&frame_coords, height, width, axes, RopeLayout::Interleaved)
 }
 
 /// Half-open truncated 2D GQA local attention (dispatches native dense `Ops::attention` when

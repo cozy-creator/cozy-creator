@@ -64,6 +64,11 @@ impl Calcifer {
         Some(one.operation.stops)
     }
 
+    /// Whether Calcifer does anything but updating cozy.
+    pub(crate) fn does_more_than_update(&self) -> bool {
+        lock(&self.doings.going).values().any(|one| one.operation.kind != OperationKind::Update)
+    }
+
     /// What Calcifer does with `machine` now, as a view of `projects` reads it. Another project's, or a locked one's, is its kind alone.
     pub(crate) fn operations_with(&self, machine: &str, projects: &[String]) -> Vec<Operation> {
         let mut all: Vec<(Operation, Option<(String, PathBuf)>)> = lock(&self.doings.going)

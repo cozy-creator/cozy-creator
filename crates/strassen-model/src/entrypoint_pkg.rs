@@ -88,15 +88,15 @@ impl WarmSessionKeySpec {
                     .then_some(primary)
             })
             .or_else(|| weights.checkpoint("vae"));
-        let mut spec = Self::new().with_primary_sha(primary.id().sha256.clone());
+        let mut spec = Self::new().with_primary_sha(primary.base_sha256());
         if let Some(v) = vae {
-            spec = spec.with_vae_tag(v.id().sha256.clone());
+            spec = spec.with_vae_tag(v.base_sha256());
         }
         if let Some(te) = weights
             .checkpoint("text_encoder")
             .or_else(|| weights.checkpoint_by_leaf("text_encoder"))
         {
-            spec = spec.with_flag("text_encoder", te.id().sha256.clone());
+            spec = spec.with_flag("text_encoder", te.base_sha256());
         }
         Some(spec)
     }
@@ -110,7 +110,6 @@ pub struct CompanionSlotSpec {
     pub component_name: &'static str,
     pub fallback_slots: &'static [&'static str],
     pub unbound_leaves: &'static [&'static str],
-    pub include_in_warm_key: bool,
 }
 
 /// Host-side custom slot mount closure executed once per warm [`crate::HostAuthorSession`].
@@ -156,7 +155,7 @@ where
 
 /// Resolve `(checkpoint, component_name)` for a VAE slot (`vae_slot`, `"transformer"`, `dit_slot`,
 /// trying exact then leaf match in order) and enforce `cozytensors/2`.
-pub fn resolve_vae_checkpoint_component<'a>(
+pub(crate) fn resolve_vae_checkpoint_component<'a>(
     weights: &'a WeightSlots, vae_slot: &'a str, dit_slot: &str,
 ) -> Result<(&'a Arc<tensorfs::store::Checkpoint>, &'a str)> {
     let ckpt = [vae_slot, "transformer", dit_slot]
@@ -229,7 +228,8 @@ pub enum SlotMountKind {
     /// Model-specific declarative mount executed once when opening a warm session.
     /// Mounts checkpoint weights into the single unified [`CheckpointWeightStore`], records
     /// immutable slot configs for `req.config(slot)`, and optionally populates typed host
-    /// resources accessible via `req.host_resource::<T>(key)`.
+    /// resources accessible via `req.host_resource::<T>(key)`. It's done again only when the slot's own checkpoint changes, so
+    /// whatever else it reads belongs into the plan's `warm_key`.
     Custom { mount: CustomSlotMountFn },
     /// Mount a full generative native LLM / VLM checkpoint (resolved through
     /// [`crate::LlmArchRegistry`]) with LM head, vision tower, tokenizer, optional checkpoint
@@ -252,6 +252,96 @@ pub struct EntrypointSlotMount {
     /// Whether missing this slot is fatal (`true`) or cleanly skipped (`false`).
     pub required: bool,
     pub kind: SlotMountKind,
+}
+
+impl EntrypointSlotMount {
+    /// Declarative builder for a required `cozytensors/2` [`SlotMountKind::CheckpointComponent`]
+    /// slot matching `expected_arch` (defaults `weight_slot = slot_name`,
+    /// `preferred_components = [slot_name]`, `allow_fallback_component = false`).
+    pub fn checkpoint_component(slot: impl Into<String>, expected_arch: &'static str) -> Self {
+        let slot = slot.into();
+        Self {
+            slot_name: slot.clone(),
+            weight_slot: slot.clone(),
+            fallback_weight_slots: Vec::new(),
+            required: true,
+            kind: SlotMountKind::CheckpointComponent {
+                preferred_components: vec![slot],
+                expected_arch: Some(expected_arch),
+                allow_fallback_component: false,
+                align_dense_float_to: None,
+                key_filter: None,
+                validate_config_json: None,
+                extract_slot_config: None,
+            },
+        }
+    }
+
+    pub fn with_weight_slot(mut self, weight_slot: impl Into<String>) -> Self {
+        self.weight_slot = weight_slot.into();
+        self
+    }
+
+    pub fn with_fallbacks(mut self, fallbacks: &[&str]) -> Self {
+        self.fallback_weight_slots = fallbacks.iter().map(|&s| s.to_owned()).collect();
+        self
+    }
+
+    pub fn with_align_dense_float(mut self, rule: fn(&str) -> strassen::prelude::DType) -> Self {
+        if let SlotMountKind::CheckpointComponent {
+            align_dense_float_to,
+            ..
+        } = &mut self.kind
+        {
+            *align_dense_float_to = Some(rule);
+        }
+        self
+    }
+
+    pub fn with_key_filter(mut self, filter: fn(&str) -> bool) -> Self {
+        if let SlotMountKind::CheckpointComponent { key_filter, .. } = &mut self.kind {
+            *key_filter = Some(filter);
+        }
+        self
+    }
+
+    pub fn with_config_extractor<C, E>(
+        mut self,
+        extract: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
+    ) -> Self
+    where
+        C: serde::Serialize + 'static,
+        E: std::fmt::Display + 'static,
+    {
+        if let SlotMountKind::CheckpointComponent {
+            extract_slot_config,
+            ..
+        } = &mut self.kind
+        {
+            *extract_slot_config = Some(slot_config_extractor(extract));
+        }
+        self
+    }
+
+    /// The checkpoint bound to its weight slot, or to the first fallback that has one.
+    pub(crate) fn bound_checkpoint<'a>(&self, weights: &'a WeightSlots) -> Option<&'a Arc<tensorfs::store::Checkpoint>> {
+        std::iter::once(&self.weight_slot)
+            .chain(&self.fallback_weight_slots)
+            .find_map(|s| weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s)))
+    }
+
+    /// What it's mounted from with these `weights`, `None` if they have nothing for it.
+    pub(crate) fn source(&self, weights: &WeightSlots) -> Result<Option<String>> {
+        Ok(match &self.kind {
+            SlotMountKind::CheckpointComponent { .. } => resolve_checkpoint_component_slot(weights, self)?
+                .map(|(ck, component)| format!("{}:{component}", ck.base_sha256())),
+            SlotMountKind::NativeTextEncoder { .. } => self
+                .bound_checkpoint(weights)
+                .or_else(|| weights.checkpoints().map(|(_, ck)| ck).find(|ck| ck.header().component("text_encoder").is_some()))
+                .map(|ck| ck.base_sha256().to_owned()),
+            SlotMountKind::Custom { .. } | SlotMountKind::NativeLlm => self.bound_checkpoint(weights).map(|ck| ck.base_sha256().to_owned()),
+        })
+    }
 }
 
 /// Declarative mount plan executed once per warm [`crate::HostAuthorSession`] by the host.
@@ -363,7 +453,7 @@ impl EntrypointMountPlan {
         let mut first_sha: Option<String> = None;
         for slot in &self.slots {
             if let Ok(Some((ck, comp_name))) = resolve_checkpoint_component_slot(weights, slot) {
-                let sha = ck.id().sha256.clone();
+                let sha = ck.base_sha256().to_owned();
                 if first_sha.is_none() {
                     first_sha = Some(sha.clone());
                 }

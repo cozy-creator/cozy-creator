@@ -51,12 +51,12 @@ use crate::plugin_image_shared::{
     H3ImageSampleOutcome, H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
     apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_prepare_hints,
     decode_and_finish_h3_image, encode_qwen3_vl_prompt, finish_h3_image_paused,
-    h3_image_package_with_vae_slots, invalid_op, log_white_margin_prune, mount_h3_image_dit_trunk,
+    h3_image_package_with_vae_slots, invalid_op, log_cut_white_margins, mount_h3_image_dit_trunk,
     open_staged_references, push_text_tag_segments, resolve_adaln_source,
     resolve_image_attn_and_seed, sample_h3_image_dit, unpack_h3_image_resume_checkpoint,
     unpatchify_h3_target_rows, validate_even_latent_grid,
 };
-use crate::ref2va::DeterministicNormalRng;
+use crate::ref2va::{DeterministicNormalRng, cuts_white_margins};
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
 use crate::video_vae::encoder::H3VaeEncoderConfig;
@@ -380,7 +380,7 @@ async fn run_ph3_entrypoint<'r>(
         !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
-    let white_margin_cfg = WhiteMarginPruneConfig::for_profile(profile);
+    let cut_margins = cuts_white_margins(profile);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-4B text encoding, TextConnector, token_refiner,
     // and H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
@@ -544,7 +544,7 @@ async fn run_ph3_entrypoint<'r>(
             None => None,
         };
         let target_init = upscale_init.as_deref().unwrap_or(&draws.target_noise);
-        let need_rgb_guides = prune_cfg.is_some() || white_margin_cfg.is_some();
+        let need_rgb_guides = prune_cfg.is_some() || cut_margins;
         let ref_rgb_guides = build_rgb8_spatial_guides(
             need_rgb_guides, &ref_vae_resized, &ref_grids, 2, None, "p_h3_image::rgb_guide",
         )?;
@@ -556,12 +556,12 @@ async fn run_ph3_entrypoint<'r>(
             target_lat_w,
             PH3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
-            white_margin_cfg.as_ref(),
+            cut_margins,
             need_rgb_guides.then_some(ref_rgb_guides.as_slice()),
             norm.has_edit_target || norm.edit_frame.is_some() || norm.upscale || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_pruning", e))?;
-        log_white_margin_prune(&packed_latents.white_margin_pruned);
+        packed_latents.margins_cut.iter().for_each(|(ref_idx, kept)| log_cut_white_margins(*ref_idx, kept));
         log_spatial_prune_stats(
             "p-h3-image", prune_cfg.is_some(), &packed_latents.spatial_stats, !ref_rgb_guides.is_empty(),
         );
@@ -855,13 +855,13 @@ fn ph3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
     weights.checkpoint("transformer").map(|primary_ck| {
         match resolve_p_h3_image_components_from_weights(weights) {
             Ok((conn_ck, conn_name, vae_ck, vae_comp_name)) => WarmSessionKeySpec::new()
-                .with_primary_sha(primary_ck.id().sha256.clone())
-                .with_vae_tag(vae_ck.id().sha256.clone())
+                .with_primary_sha(primary_ck.base_sha256())
+                .with_vae_tag(vae_ck.base_sha256())
                 .with_flag("vae_comp", vae_comp_name)
-                .with_flag("text_connector", conn_ck.id().sha256.clone())
+                .with_flag("text_connector", conn_ck.base_sha256())
                 .with_flag("text_connector_comp", conn_name),
             Err(_) => WarmSessionKeySpec::new()
-                .with_primary_sha(primary_ck.id().sha256.clone())
+                .with_primary_sha(primary_ck.base_sha256())
                 .with_flag("vae_comp", "missing"),
         }
     })

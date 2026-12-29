@@ -252,8 +252,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 229);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 229);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 225);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 225);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -1157,23 +1157,13 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
-    pub fn has_w4a8(&self) -> bool {
-        self.quant.int8_rotate_quantize.is_some() && self.quant.w4a8_gemm.is_some()
-    }
-
-    #[inline]
     pub fn has_w4a8_unpack(&self) -> bool {
         self.quant.w4a8_unpack.is_some()
     }
 
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
-        self.quant.nvfp4_gemm.is_some()
-    }
-
-    #[inline]
-    pub fn has_nvfp4_sm100(&self) -> bool {
-        self.quant.nvfp4_sm100_workspace_bytes.is_some() && self.quant.nvfp4_sm100_gemm.is_some()
+        self.quant.nvfp4_gemv.is_some() && self.quant.nvfp4_quantize.is_some()
     }
 
     #[inline]
@@ -1632,7 +1622,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 229);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 225);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()
@@ -1652,7 +1642,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             assert_eq!(size_of::<StrassenKernelManifestEntry>(), 56);
             assert_eq!(size_of::<StrassenKernelManifest>(), 40);
             assert_eq!(size_of::<CozyInt8Prologue>(), 56);
-            assert_eq!(size_of::<StrassenLoraBakeDelta>(), 112);
+            assert_eq!(size_of::<StrassenLoraBakeDelta>(), 40);
             assert_eq!(size_of::<StrassenAttnDesc>(), 136);
             assert_eq!(size_of::<StrassenCudnnSdpaDesc>(), 120);
             assert_eq!(size_of::<StrassenQsaSparseAttnDesc>(), 112);
@@ -1751,26 +1741,19 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(!missing_sm103.contains(&"ck_block_sparse_attention_int8_mma"));
         assert!(!missing_sm103.contains(&"ck_block_sparse_attention_workspace_bytes"));
         assert!(!missing_sm103.contains(&"attention_int8_mma"));
-        assert!(missing_sm103.contains(&"gemm_nvfp4"));
-        assert!(missing_sm103.contains(&"gemm_nvfp4_tcgen05"));
+        assert!(missing_sm103.contains(&"quantize_nvfp4"));
 
         let missing_sm89 = empty
             .validate_required_slots(Some(crate::SmArch::Sm89), false)
             .unwrap_err();
-        assert!(!missing_sm89.contains(&"gemm_nvfp4"));
-        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05"));
-        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_available"));
-        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_swizzle_scales"));
-        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_swizzled_scale_bytes"));
-        assert!(!missing_sm89.contains(&"gemm_nvfp4_tcgen05_workspace_bytes"));
+        assert!(!missing_sm89.contains(&"gemv_nvfp4"));
+        assert!(!missing_sm89.contains(&"quantize_nvfp4"));
 
         let missing_sm100 = empty
             .validate_required_slots(Some(crate::SmArch::Sm100), false)
             .unwrap_err();
-        assert!(missing_sm100.contains(&"gemm_nvfp4"));
-        assert!(missing_sm100.contains(&"gemm_nvfp4_tcgen05"));
-        assert!(!missing_slots.contains(&"gemm_nvfp4_tcgen05"));
-        assert!(missing_slots.contains(&"gemm_nvfp4"));
+        assert!(missing_sm100.contains(&"quantize_nvfp4"));
+        assert!(missing_slots.contains(&"quantize_nvfp4"));
 
         assert_eq!(
             expected_arch_from_sidecar_filename(Path::new("/opt/libstrassen_kernels_sm89.so")),
@@ -1904,14 +1887,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(discovered.is_kernel_active("rms_norm_bf16"));
         assert!(discovered.is_kernel_active("attention_forward"));
         assert!(!discovered.is_kernel_active("gemm_int8_tma"));
-        for nvfp4_sym in [
-            "gemm_nvfp4",
-            "gemm_nvfp4_tcgen05",
-            "gemm_nvfp4_tcgen05_available",
-            "gemm_nvfp4_tcgen05_swizzle_scales",
-            "gemm_nvfp4_tcgen05_swizzled_scale_bytes",
-            "gemm_nvfp4_tcgen05_workspace_bytes",
-        ] {
+        for nvfp4_sym in ["gemv_nvfp4", "quantize_nvfp4"] {
             let cap = discovered
                 .kernel(nvfp4_sym)
                 .unwrap_or_else(|| panic!("{nvfp4_sym} must appear in manifest"));
@@ -2168,13 +2144,13 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             "expected InvalidManifest mentioning gemm_int8_tma, got: {err:?}"
         );
 
-        // 9. sm89 sidecar marking sm100+ NVFP4 kernel (`gemm_nvfp4`) as active MUST be rejected
+        // 9. sm89 sidecar marking sm100+ NVFP4 kernel (`gemv_nvfp4`) as active MUST be rejected
         //    even if its RawKernelTable slot is also non-null.
         let mut nvfp4_bad_entries = entries.clone();
         let nvfp4_idx = KERNEL_TABLE_SPECS
             .iter()
-            .position(|s| s.name == "gemm_nvfp4")
-            .expect("gemm_nvfp4 slot index");
+            .position(|s| s.name == "gemv_nvfp4")
+            .expect("gemv_nvfp4 slot index");
         nvfp4_bad_entries[nvfp4_idx].flags |= STRASSEN_MANIFEST_FLAG_ACTIVE;
         let nvfp4_bad_manifest = StrassenKernelManifest {
             active_kernel_count: active_count + 1,
@@ -2183,8 +2159,8 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         };
         let mut nvfp4_bad_table = valid_table;
         nvfp4_bad_table.manifest = &nvfp4_bad_manifest;
-        let nvfp4_offset = std::mem::offset_of!(RawKernelTable, gemm_nvfp4);
-        // SAFETY: Writing a sentinel function pointer into `RawKernelTable::gemm_nvfp4`
+        let nvfp4_offset = std::mem::offset_of!(RawKernelTable, gemv_nvfp4);
+        // SAFETY: Writing a sentinel function pointer into `RawKernelTable::gemv_nvfp4`
         // strictly to test sm89/NVFP4 active rejection (never invoked).
         unsafe {
             std::ptr::addr_of_mut!(nvfp4_bad_table)
@@ -2203,10 +2179,10 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             )
         }
         .err()
-        .expect("sm89 manifest reporting sm100+ gemm_nvfp4 active must be rejected");
+        .expect("sm89 manifest reporting sm100+ gemv_nvfp4 active must be rejected");
         assert!(
-            matches!(err, SidecarError::InvalidManifest { ref detail, .. } if detail.contains("gemm_nvfp4") && detail.contains("sm89")),
-            "expected InvalidManifest rejecting active gemm_nvfp4 on sm89, got: {err:?}"
+            matches!(err, SidecarError::InvalidManifest { ref detail, .. } if detail.contains("gemv_nvfp4") && detail.contains("sm89")),
+            "expected InvalidManifest rejecting active gemv_nvfp4 on sm89, got: {err:?}"
         );
     }
 
@@ -2261,14 +2237,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(probed.manifest.active_kernel_count < EXPECTED_MANIFEST_KERNEL_COUNT);
         assert!(probed.manifest.is_kernel_active("rms_norm_bf16"));
         assert!(probed.manifest.is_kernel_active("attention_forward"));
-        for nvfp4_sym in [
-            "gemm_nvfp4",
-            "gemm_nvfp4_tcgen05",
-            "gemm_nvfp4_tcgen05_available",
-            "gemm_nvfp4_tcgen05_swizzle_scales",
-            "gemm_nvfp4_tcgen05_swizzled_scale_bytes",
-            "gemm_nvfp4_tcgen05_workspace_bytes",
-        ] {
+        for nvfp4_sym in ["gemv_nvfp4", "quantize_nvfp4"] {
             assert!(
                 !probed.manifest.is_kernel_active(nvfp4_sym),
                 "sm89 dlopen manifest must report {nvfp4_sym} inactive"
@@ -2279,7 +2248,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             .expect("KernelSidecarBundle::load_for_arch must succeed");
         assert_eq!(bundle.manifest(), &probed.manifest);
         assert!(bundle.manifest_has_active_kernel("rms_norm_bf16"));
-        assert!(!bundle.manifest_has_active_kernel("gemm_nvfp4"));
+        assert!(!bundle.manifest_has_active_kernel("gemv_nvfp4"));
         assert_eq!(
             bundle
                 .manifest()
@@ -2862,13 +2831,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "custom/gemm_fp8_gated_residual_tma.cu",
             "adapted/gemm_fp8_tma.cu",
             "adapted/gemm_fp8_tma_windows.cu",
-            "custom/gemm_nvfp4_tcgen05.cu",
         ];
         let forbidden = [
             "param_ring",
             "g_evt_sm120_param_ring",
             "g_win_fp8_param_ring",
-            "g_nvfp4_sm100_param_ring",
             "cudaDeviceSynchronize",
             "cudaStreamSynchronize",
             "cudaGetSymbolAddress",

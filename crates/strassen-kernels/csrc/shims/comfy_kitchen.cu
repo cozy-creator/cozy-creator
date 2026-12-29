@@ -292,6 +292,22 @@ extern "C" void launch_adaln_kernel(
     cudaStream_t stream);
 #endif
 
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_NVFP4
+extern "C" void launch_quantize_nvfp4_kernel(
+    const void* input,
+    const void* global_scale,
+    void* output,
+    void* scales,
+    int64_t rows,
+    int64_t columns,
+    int64_t original_rows,
+    int64_t original_columns,
+    float epsilon,
+    int dtype,
+    bool hi_first,
+    cudaStream_t stream);
+#endif
+
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
 extern "C" void launch_group_norm_stats3d(
     const void* x,
@@ -1009,6 +1025,34 @@ STRASSEN_EXPORT int ck_adaln_rms_norm_bf16(
 }
 
 #endif  // STRASSEN_HAVE_COMFY_KITCHEN_ADALN
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_NVFP4
+
+// BF16 `x[m, k]` in NVFP4 (`ops/quantize_nvfp4.cu`): low-first E2M1 nibbles for `m` rounded up to 16 rows, and an E4M3 scale per 16 values
+// in cuBLASLt's order, whose tiles take `m` rounded up to 128 rows. `one` is an FP32 1.0 on the card.
+STRASSEN_EXPORT int quantize_nvfp4(
+    const void* x,
+    const float* one,
+    void* q,
+    uint8_t* scales,
+    int m,
+    int k,
+    cudaStream_t stream) {
+    if (x == nullptr || one == nullptr || q == nullptr || scales == nullptr || m < 0 || k < 0 || (k % 16) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    try {
+        const int64_t rows = (static_cast<int64_t>(m) + 15) / 16 * 16;
+        launch_quantize_nvfp4_kernel(
+            x, one, q, scales, rows, k, m, k, /*epsilon=*/0.0f, /*dtype=BF16*/ 2, /*hi_first=*/false, stream);
+        return static_cast<int>(cudaGetLastError());
+    } catch (...) {
+        const cudaError_t err = cudaGetLastError();
+        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
+    }
+}
+
+#endif  // STRASSEN_HAVE_COMFY_KITCHEN_NVFP4
 
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
 

@@ -298,7 +298,7 @@ async fn finished(api: &Api, hub: &Origin, purpose: Purpose, key: DeviceKey, bea
             key: String::from_utf8(key.document()).expect("a key is JSON"),
         }),
         Purpose::SignOutEverywhere => {
-            let proven = api.machines.hubs.anonymous(hub).map_err(Refusal)?.with(Credential::Bearer(bearer.token));
+            let proven = api.machines.hubs.anonymous(hub).map_err(Refusal)?.with(Credential::Bearer(bearer.token)).at_once(false);
             proven.revoke_other_device_keys().await.map_err(|e| refusal(hub, e))?;
             Proven::SignOutEverywhere(erase(api, hub, true).await?)
         }
@@ -383,7 +383,8 @@ async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, R
         return Ok(out);
     }
     let user = match signed_in(api, hub) {
-        Ok(user) => Some(user),
+        // Asked once, as its key goes here either way: tried even if no connection came about a moment ago.
+        Ok(user) => Some(user.at_once(false)),
         // Retired legacy Ed25519 or corrupted local key: erase local files cleanly without failing.
         Err(e) if e.0.kind == Kind::Credential => None,
         Err(e) => return Err(e),

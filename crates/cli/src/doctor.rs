@@ -218,6 +218,7 @@ async fn calcifer(ctx: &Context) -> Vec<Check> {
                 (true, format!("it ran cozy {old}, not the installed cozy"))
             } else {
                 checks.push(Check::ok("calcifer", running(&holder)));
+                checks.extend(memory(platform::contain::may_swap(holder.pid)));
                 return checks;
             }
         }
@@ -410,6 +411,16 @@ fn end(pid: u32) -> Result<(), String> {
         }
         None => Ok(()),
     }
+}
+
+/// What the system does for cozy's memory. Nothing here is to be repaired.
+fn memory(may_swap: Option<bool>) -> Option<Check> {
+    let alone = "where RAM and swap are used up, only the run that needs them ends";
+    cfg!(target_os = "linux").then(|| Check::ok("memory", match may_swap {
+        Some(false) => format!("{alone}; cozy's processes stay out of swap"),
+        Some(true) => format!("{alone}; while an encrypted project is open, cozy's processes stay out of swap"),
+        None => "cozy can't keep its processes out of swap on this system".into(),
+    }))
 }
 
 fn running(h: &Holder) -> String {

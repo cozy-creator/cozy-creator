@@ -12,7 +12,7 @@ use api::{
     calcifer::{
         hub::{ModelDetail, ModelExpert},
         node::{self, Applied, Apply as ApplyAsk, Nodes},
-        project::{Asset, AssetDeleted, State},
+        project::{Asset, AssetDeleted, Deleted, DeletedItem, Restored, State},
         tool::{
             self, CatalogTool, CatalogToolField, CatalogToolSlot, Tool, ToolCatalog, Tools,
         },
@@ -35,7 +35,7 @@ const GET: &str = "Examples
   cozy get shot_1 --takes      every take, not only the approved, the newest and what's going
   cozy get shot_1.12           take 12 of it
   cozy get shot_1.12 --full --json   include its saved fields and output digests
-  cozy get --all > film.yaml   every node";
+  cozy get --all -o film.yaml  every node, into a file";
 
 const EXPLAIN: &str = "Examples
   cozy explain --guide                  list all official model lineage prompt guides (offline)
@@ -64,6 +64,9 @@ pub(crate) struct Get {
     /// Every take of each node.
     #[arg(long)]
     takes: bool,
+    /// Write the nodes into FILE, as UTF-8 on every system, whole or not at all. Of an encrypted project it's a readable copy that a lock doesn't take away.
+    #[arg(short = 'o', long = "output", value_name = "FILE", value_hint = clap::ValueHint::FilePath, conflicts_with = "prompt_context")]
+    output: Option<PathBuf>,
     /// Read one saved prompt's rewrite context without inference. --full or --json includes exact messages.
     #[arg(long, value_name = "FIELD", requires = "names", conflicts_with_all = ["takes", "all"])]
     prompt_context: Option<String>,
@@ -103,10 +106,10 @@ pub(crate) struct Explain {
 }
 
 const APPLY: &str = "Examples
-  cozy get shot_2 > shot_2.yaml       read it, edit it with any editor, then
+  cozy get shot_2 -o shot_2.yaml      read it, edit it with any editor, then
   cozy apply -f shot_2.yaml           merge it in; the file is rewritten as it stands, with new revs
   cozy apply -f film.yaml --force-conflicts
-  cozy get --all | cozy apply -f -    the merged nodes print on stdout
+  cozy get --all | cozy apply -f -    the merged nodes print on stdout; not in Windows PowerShell 5.1, whose pipe changes accents
 
 Each node merges against its rev: what the file changed is written, what the project changed since stands, and a value both
 changed is a conflict (words both edited merge unless the edits overlap). A new name makes a node; a take with only
@@ -138,10 +141,18 @@ pub(crate) struct Diff {
     file: PathBuf,
 }
 
-/// Remove nodes: one edit, which the page's Undo brings back.
+/// Remove nodes: one edit, which the page's Undo or `cozy restore` brings back.
 #[derive(clap::Args, Debug)]
 pub(crate) struct Delete {
     #[arg(value_name = "NAME", required = true)]
+    names: Vec<String>,
+}
+
+/// Bring deleted nodes back with their takes, or with no name list what still can come back.
+#[derive(clap::Args, Debug)]
+pub(crate) struct Restore {
+    /// A deleted node, or `name.N` for its take N.
+    #[arg(value_name = "NAME")]
     names: Vec<String>,
 }
 
@@ -257,6 +268,9 @@ pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
         if args.takes {
             return Err(Error::new(Kind::Usage, "takes_of_nothing", "--takes prints the takes of the nodes it names").next("cozy get NAME --takes"));
         }
+        if args.output.is_some() {
+            return Err(Error::new(Kind::Usage, "output_of_nothing", "-o writes the nodes it names").next("cozy get NAME -o FILE").next("cozy get --all -o FILE"));
+        }
         return list(ctx, &project).await;
     }
     let mut query = vec![];
@@ -270,12 +284,22 @@ pub(crate) async fn get(ctx: &Context, args: Get) -> Result<ExitCode, Error> {
         query.push(("full", "true".to_owned()));
     }
     let nodes: Nodes = project.calcifer.get_query(&project.at(&["nodes"]), &query).await?;
-    if ctx.json {
+    if ctx.json && args.output.is_none() {
         output::json(&nodes);
         return Ok(ExitCode::SUCCESS);
     }
     for warning in &nodes.warnings {
         output::warn(warning);
+    }
+    if let Some(file) = args.output.filter(|_| !nodes.nodes.is_empty()) {
+        let text = match ctx.json {
+            true => format!("{}\n", output::format_json(&nodes)),
+            false => yaml::file(&nodes.nodes, &nodes.older),
+        };
+        let file = std::path::absolute(&file).unwrap_or(file);
+        platform::durable::replace(&file, text.as_bytes(), 0o600).map_err(|why| Error::new(Kind::Unavailable, "file_unwritten", why.to_string()))?;
+        output::say(ctx, &format!("wrote {}", file.display()));
+        return Ok(ExitCode::SUCCESS);
     }
     if nodes.nodes.is_empty() {
         output::nothing(ctx, "0 nodes");
@@ -641,7 +665,11 @@ fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
             let fields = t
                 .fields
                 .iter()
-                .filter(|f| !f.hidden)
+                .filter(|f| {
+                    !f.hidden
+                        || (f.inferable && f.when.is_none())
+                        || matches!(f.field.as_str(), "first_frame" | "last_frame")
+                })
                 .map(|f| CatalogToolField {
                     field: f.field.clone(),
                     ty: f.ty,
@@ -1264,17 +1292,28 @@ fn preview_file(path: &Path) -> Result<(api::ids::Digest, &'static str), Error> 
     Ok((api::digests::of(None, path)?, kind))
 }
 
-/// A file of nodes as JSON. Only an apply stages file contents.
+/// A file of nodes as JSON. Only an apply stages file contents, and only it refuses one that Windows PowerShell wrote: a prompt in it may have
+/// other characters than the project's (`util::marked`).
 async fn read_file(ctx: &Context, project: &Project, file: &Path, dry_run: bool) -> Result<ApplyAsk, Error> {
     let stdin = file == Path::new("-");
-    let text = match stdin {
-        true => std::io::read_to_string(std::io::stdin()).map_err(|why| Error::new(Kind::Usage, "file_unreadable", format!("stdin: {why}")))?,
-        false => std::fs::read_to_string(file).map_err(|why| Error::new(Kind::NotFound, "file_unreadable", format!("{}: {why}", file.display())))?,
+    let shown = if stdin { "stdin".to_owned() } else { file.display().to_string() };
+    let mut piped = vec![];
+    let bytes = match stdin {
+        true => std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut piped).map(|_| piped),
+        false => std::fs::read(file),
     };
+    let unreadable = |why: std::io::Error| Error::new(if stdin { Kind::Usage } else { Kind::NotFound }, "file_unreadable", format!("{shown}: {why}"));
+    let bytes = bytes.map_err(unreadable)?;
+    if !dry_run && crate::util::marked(&bytes) {
+        let said = format!("{shown} looks written by Windows PowerShell, which may have changed its accents, dashes and emojis. Nothing was changed");
+        return Err(Error::new(Kind::Validation, "file_through_powershell", said)
+            .remedy("Write the file with `cozy get NAME -o FILE`. If you wrote it yourself, save it as UTF-8 without a byte order mark.")
+            .next("cozy get NAME -o FILE"));
+    }
+    let text = crate::util::read_text(&mut bytes.as_slice()).map_err(unreadable)?;
     if !stdin && !dry_run {
         Sender::for_project(ctx, &project.id).await?.independent(file, false).await?;
     }
-    let shown = if stdin { "stdin".to_owned() } else { file.display().to_string() };
     let nodes = match serde_json::from_str::<Value>(&text).or_else(|_| api::yaml::to_json(&text)) {
         Ok(Value::Object(nodes)) => nodes,
         Ok(Value::Null) => Map::new(),
@@ -1549,7 +1588,46 @@ pub(crate) async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Erro
         return Ok(ExitCode::SUCCESS);
     }
     anstream::println!("deleted: {}", gone.join(", "));
-    anstream::println!("the page's Undo brings {} back", if gone.len() == 1 { "it" } else { "them" });
+    anstream::println!("`cozy restore` brings {} back", if gone.len() == 1 { "it" } else { "them" });
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) async fn restore(ctx: &Context, args: Restore) -> Result<ExitCode, Error> {
+    let project = Project::current(ctx).await?;
+    let deleted: Deleted = project.calcifer.get(&project.at(&["deleted"])).await?;
+    let called = |item: &DeletedItem| item.take.map_or_else(|| item.name.clone(), |take| format!("{}.{take}", item.name));
+    if args.names.is_empty() {
+        if ctx.json {
+            output::json(&deleted);
+            return Ok(ExitCode::SUCCESS);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_millis() as i64);
+        for item in &deleted.items {
+            let left = item.gone_ms.map(|gone| format!(", gone for good in {}", output::span((gone - now) / 1000))).unwrap_or_default();
+            anstream::println!("{}  deleted {} ago{left}", called(item), output::span((now - item.at_ms) / 1000));
+        }
+        if deleted.items.is_empty() {
+            anstream::println!("nothing deleted that can still come back");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let key = |name: &str| name.replace(['_', '-'], " ").to_lowercase();
+    // All of them, or none: a name that isn't there is said before anything comes back.
+    let found = args.names.iter().map(|name| {
+        deleted.items.iter().find(|item| key(&called(item)) == key(name)).ok_or_else(|| Error::new(Kind::NotFound, "deleted_unknown", format!("{name} isn't among what can still come back: nothing restored")).next("cozy restore"))
+    });
+    let mut back: Vec<Restored> = vec![];
+    for item in found.collect::<Result<Vec<_>, _>>()? {
+        back.push(project.calcifer.post(&project.at(&["deleted", &item.id]), &json!({}), Some(&mint_key())).await?);
+    }
+    if ctx.json {
+        output::json(&json!({"restored": back}));
+        return Ok(ExitCode::SUCCESS);
+    }
+    for held in &back {
+        let name = held.take.map_or_else(|| held.name.clone(), |take| format!("{}.{take}", held.name));
+        anstream::println!("restored: {}", held.was.as_ref().map_or_else(|| name.clone(), |was| format!("{was}, as {name}: there's another {was} now")));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1573,6 +1651,25 @@ mod tests {
         };
         assert_eq!(read("plain").await.err().unwrap().code, "project_source_scope");
         assert_eq!(read("film").await.unwrap().nodes.len(), 1);
+    }
+
+    /// cl-1849: Windows PowerShell 5.1 changes accents on their way into a file, so an apply takes none that it wrote; a diff reads it.
+    #[tokio::test]
+    async fn an_apply_takes_no_file_that_windows_powershell_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(dir.join("film")).unwrap();
+        let (file, text) = (dir.join("film/nodes.yaml"), "hero:\n  prompt: a caf\u{e9}\n");
+        let (ctx, _) = crate::send::tests::two_encrypted_and_a_plain_project(&dir);
+        let project = Project { id: "film".into(), calcifer: ctx.calcifer().await.unwrap() };
+        let wide: Vec<u8> = [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        for marked in [wide, [&[0xef, 0xbb, 0xbf], text.as_bytes()].concat()] {
+            std::fs::write(&file, marked).unwrap();
+            assert_eq!(read_file(&ctx, &project, &file, false).await.err().unwrap().code, "file_through_powershell");
+            assert_eq!(read_file(&ctx, &project, &file, true).await.unwrap().nodes["hero"]["prompt"], "a caf\u{e9}");
+        }
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(read_file(&ctx, &project, &file, false).await.unwrap().nodes["hero"]["prompt"], "a caf\u{e9}");
     }
 
     #[test]

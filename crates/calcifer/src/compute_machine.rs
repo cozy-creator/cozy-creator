@@ -143,6 +143,12 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// The selected project's files that this computer's machine holds go, but for those a run may use since `since_ms`, as those `gone` (by hash) were
+    /// deleted for good; whether any of what's over was kept.
+    fn clear_private(&self, _since_ms: i64, _gone: Vec<String>) -> BoxFuture<'_, Result<bool, MachineError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Marks exported outputs as durably saved on the client (`POST /v1/outputs/saved`) so
     /// disk-pressure reclaim may evict saved outputs while never evicting unsaved ones.
     fn mark_outputs_saved<'a>(
@@ -669,6 +675,10 @@ impl ComputeMachine for InProcessMachine {
         Box::pin(async move { self.inner.close_private().await.map_err(map_in_process_error) })
     }
 
+    fn clear_private(&self, since_ms: i64, gone: Vec<String>) -> BoxFuture<'_, Result<bool, MachineError>> {
+        Box::pin(async move { self.inner.clear_private(since_ms, gone).await.map_err(map_in_process_error) })
+    }
+
     fn submit_batch<'a>(
         &'a self,
         _placed: &'a crate::placement::Placed,
@@ -921,6 +931,8 @@ pub(crate) mod tests {
         pub(crate) sent: std::sync::Mutex<Vec<String>>,
         pub(crate) canceled: std::sync::Mutex<Vec<String>>,
         pub(crate) away: tokio::sync::watch::Sender<bool>,
+        /// How often it was told that it isn't idle.
+        pub(crate) kept: std::sync::atomic::AtomicUsize,
         /// How each run ended there. None: they go on.
         pub(crate) ended: std::sync::Mutex<Option<v1::Outcome>>,
         /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
@@ -1094,6 +1106,7 @@ pub(crate) mod tests {
         }
 
         fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+            self.told.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.status()
         }
 

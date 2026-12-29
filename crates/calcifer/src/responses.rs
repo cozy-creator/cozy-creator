@@ -1538,8 +1538,7 @@ mod tests {
         let home = platform::paths::Home::under(dir);
         home.open().unwrap();
         let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
-        let mut config = ::api::config::Config::default();
-        config.calcifer.send_performance_data = Some(false);
+        let config = ::api::config::Config::default();
         let machines = crate::machines::Machines::start_with_resume(
             calcifer.clone(),
             home,

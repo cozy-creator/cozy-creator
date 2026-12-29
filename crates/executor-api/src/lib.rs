@@ -221,6 +221,9 @@ pub struct GpuResidency {
     /// Host RAM currently consumed by this worker against its scheduler-issued host credit.
     #[serde(skip_serializing_if = "is_zero")]
     pub host_ram_used_bytes: u64,
+    /// How much of its host RAM is saved chats of models that aren't on the GPU (cr-663): the first that [`Command::GiveBackRam`] takes.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub saved_chats_bytes: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resident_models: Vec<ResidentModel>,
     /// `true` when emitted from a quiescent (between-invoke) executor point (`Load`, `Map`,
@@ -259,12 +262,13 @@ pub enum Command {
     /// Constructions no call of its needs go (tfs-303); consumed out of band, without a reply. Sent
     /// only to an executor whose hello says `releases`.
     Release(Release),
-    /// Other programs need the computer's RAM: a running call gives some back before its next step and goes on slower;
-    /// consumed out of band, without a reply. What came back shows in what its process holds.
+    /// Other programs need the computer's RAM: saved chats go at once (`GpuResidency::saved_chats_bytes`), then a running call gives
+    /// some back before its next step and goes on slower; consumed out of band, without a reply. What came back shows in what its
+    /// process holds.
     GiveBackRam(GiveBackRam),
     /// Evict all in-memory transient caches (Tier-0 stage memo, pre-encode cache, queued
     /// project-scoped preparations) associated with an encrypted/private project when that
-    /// project locks or closes (`cl-1416` / RB-3).
+    /// project locks or closes (`cl-1416` / RB-3). They go at once, and what the call that runs still has goes after it, with the reply.
     ForgetProject(ForgetProject),
     /// Ask the gang's rank-0 worker to mint an NCCL unique ID (`ncclGetUniqueId`, Owner decision
     /// D2 2026-12-18). Keeps `Engine::NodeScheduler` 100% zero-CUDA / zero-libnccl.
@@ -625,6 +629,9 @@ pub struct Invoke {
     /// opens from the store itself.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, String>,
+    /// How strongly those of them that are LoRAs are applied, where the request says it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strengths: BTreeMap<String, f64>,
     /// Each on-demand model parameter that bound no checkpoint, and what reading it fails with:
     /// a code, and one line naming the slot, its model and why (xs-186).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -764,6 +771,13 @@ pub struct ResidentModel {
     /// into there, or its GPU has no memory of its own.
     #[serde(skip_serializing_if = "is_false")]
     pub holds_ram: bool,
+    /// What its weights hold of that GPU's memory now: less than when it ran, once it gave room to another (cr-745). None: it's running, or
+    /// nobody can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_bytes: Option<u64>,
+    /// The loaded session it runs in, alike for all that share one, such as a model with and without a LoRA: what it holds is there once.
+    /// It holds within one report. 0: not told.
+    pub session: u64,
 }
 
 /// Evict all in-memory transient caches associated with an encrypted/private project
@@ -783,6 +797,8 @@ pub struct View {
     pub header: String,
     /// The objects it cites that no store holds (its graph), base64.
     pub own: Vec<String>,
+    /// The checkpoint it was composed from (`sha256:<hex>`), as Engine knows it.
+    pub base: String,
 }
 
 /// One model's construction: where its weights are and how to fill them. A weightless binding
@@ -2359,6 +2375,7 @@ mod tests {
                     varena_pinned_bytes: 4 << 30,
                     nccl_comm_bytes: 55 << 20,
                     host_ram_used_bytes: 12 << 30,
+                    saved_chats_bytes: 3 << 30,
                     resident_models: vec![],
                     quiescent: true,
                     varena_poisoned: false,
@@ -2372,6 +2389,7 @@ mod tests {
                     varena_pinned_bytes: 0,
                     nccl_comm_bytes: 0,
                     host_ram_used_bytes: 0,
+                    saved_chats_bytes: 0,
                     resident_models: vec![],
                     quiescent: false,
                     varena_poisoned: true,

@@ -230,7 +230,8 @@ impl Chat {
         tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
             let heard: Vec<_> = self.model.heard().iter().map(|heard| (heard.summary, heard.refused, heard.messages().len())).collect();
             let walk = self.project.folder.walk_now().unwrap();
-            panic!("{what} didn't come\nasks: {:#?}\nin line: {:#?}\npending: {:?}\nended: {:?}\nheard: {heard:?}", walk.walk.asks, walk.walk.messages, walk.pending.keys(), self.project.jobs.board().ended)
+            let versions: Vec<_> = self.project.folder.lock().unwrap().asset("chat").into_iter().flat_map(|held| &held.versions).map(|version| (version.number, version.is_failed(), version.stopped(), version.failure.clone())).collect();
+            panic!("{what} didn't come\nversions: {versions:?}\nasks: {:#?}\nin line: {:#?}\npending: {:?}\nended: {:?}\nheard: {heard:?}", walk.walk.asks, walk.walk.messages, walk.pending.keys(), self.project.jobs.board().ended)
         });
     }
 
@@ -338,18 +339,19 @@ impl Chat {
     /// As its process ends, everything of it ends: else it would send and cancel runs beside the Calcifer that starts after it.
     pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
         self.answering.abort();
-        self.api.down().await.unwrap();
-        let going = self.project.stops();
-        while !going.iter().all(tokio::task::AbortHandle::is_finished) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        tokio::task::block_in_place(|| {
-            self.api.projects.close_all_open(std::time::Instant::now() + Duration::from_secs(10));
-            self.api.machines.close();
-            self.api.calcifer.close();
-        });
+        exits(&self.api).await;
         (self.root, self.model)
     }
+}
+
+/// Cozy stops, as `serve` has it.
+pub(super) async fn exits(api: &Arc<Api>) {
+    api.down().await.unwrap();
+    tokio::task::block_in_place(|| {
+        api.projects.close_all_open(std::time::Instant::now() + Duration::from_secs(15));
+        api.machines.close();
+        api.calcifer.close();
+    });
 }
 
 /// `said` and 580 words more.
@@ -1003,6 +1005,50 @@ fn a_summary_that_a_lock_ended_is_asked_for_again() {
             assert_eq!((answer.as_str(), summary.is_some(), failure), (FACTS, ahead, None));
             chat.down().await;
         }
+    });
+}
+
+/// A lock cancels a project's runs before anything else that goes on there. A question that waits for its summary's run ends right then. It's kept in
+/// line for its person, and not taken for one whose words were lost (cl-1894).
+#[test]
+fn a_question_whose_summary_a_lock_ended_first_is_kept() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = Arc::new(open_test_vault(&api, root.path(), "chats", "a passphrase"));
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let mut chat = Chat::with(root, api, project, SMALL, 8_192).await;
+        chat.talks(4).await;
+        chat.model.sums(Sums::Later);
+        let last = chat.newest("chat");
+        let question = format!("RECALL {}", "word ".repeat(2_900).trim_end());
+        chat.sends("chat", &question, Some(last), 1).await;
+        chat.till("its summary's run", |chat| chat.keyed_now("compact-") == 1).await;
+
+        let unstopped = chat.api.calcifer.unstopped.lock().await;
+        let (api, locked) = (chat.api.clone(), vault.clone());
+        let lock = tokio::task::spawn_blocking(move || super::vault::locking_tests::locks(&api, &locked));
+        let ends = async {
+            while !chat.project.walker.lock().unwrap().graph.open_jobs().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        tokio::time::timeout(Duration::from_secs(20), ends).await.expect("the question waits on");
+        drop(unstopped);
+        lock.await.unwrap();
+        super::vault::locking_tests::opened_again(&chat.api, &vault);
+        chat.answering.abort();
+        let id = chat.project.id.clone();
+        drop(chat.api.projects.store(&chat.api, &id).await.unwrap());
+        chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
+        chat.model.sums(Sums::Well);
+        chat.answering = answering(chat.api.clone(), id, chat.model.clone());
+        chat.till("rest", |chat| chat.idle()).await;
+        let kept: Vec<_> = chat.project.folder.walk_now().unwrap().walk.messages.into_iter().map(|message| (message.text, message.goes)).collect();
+        assert_eq!((chat.row("chat").await.failure, chat.newest("chat"), kept), (None, last, vec![(question, Goes::Held)]));
+        chat.down().await;
     });
 }
 

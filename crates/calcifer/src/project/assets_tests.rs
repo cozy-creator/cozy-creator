@@ -59,7 +59,7 @@ fn rename_updates_saved_and_pending_authoring_references() {
     lock.asset_mut("video", "video").discarded.push(folder::Version { number: 8, ..version.clone() });
     lock.pending.insert("pending".into(), folder::Pending {
         kind: "video".into(), job: "pending".into(), ask: "ask".into(), asset: "video".into(),
-        version, run: 0, take: None, words: None, target: folder::Target::default(), stopped: false,
+        version, run: 0, take: None, words: None, target: folder::Target::default(), stopped: false, box_id: String::new(),
     });
     super::super::renamed(&mut lock, "image", "renamed_image");
     let held = lock.asset("video").unwrap();
@@ -433,7 +433,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     let walk = super::super::Walk::new(&api, &series);
     walk.select_asked(&snapshot.id, &original.name, 2, &hash).unwrap();
     assert_eq!(frozen_version(), Some(1));
-    series.folder.update_walk(|walk| walk.walk.asks.retain(|ask| ask.id != snapshot.id)).unwrap();
+    series.folder.update_walk(|walk| { let left: Vec<_> = walk.walk.asks.iter().filter(|ask| ask.id != snapshot.id).cloned().collect(); walk.walk.asks = left.into(); }).unwrap();
 
     let empty = make(&api, &series.id, json!({"name":"unfinished","tool":"fixture/image","kind":"image","fields":{"prompt":"its first image"}})).await;
     let waiting = make(&api, &series.id, json!({"name":"waiting","tool":"fixture/video","kind":"video","fields":{"prompt":format!("<{}>", empty)}})).await;

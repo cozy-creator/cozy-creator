@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::{Calcifer, RunId, eta, lock, project::fit, store::{self, RunJournal}};
 
-pub(crate) const SLOW_RUN: &str = "slow_run";
+const SLOW_RUN: &str = "slow_run";
 const SLOWER: f64 = 1.4;
 const LONGER_MS: f64 = 20_000.0;
 /// A GPU busy this long in a call, held back for heat or at its host's power limit more than this share of it, was slowed
@@ -258,7 +258,7 @@ impl Calcifer {
         let took = counts(outcome).then(|| eta::Took::of(&machine, started, outcome, None)).flatten();
         let (staged, took_ms) = match (&took, bar.lead_ms) {
             (Some(took), Some(_)) if !took.stages.is_empty() => (true, took.total_ms() - took.lead_ms),
-            _ => (false, outcome.execution_ms as f64),
+            _ => (false, outcome.execution_ms.saturating_sub(outcome.waited_ms) as f64),
         };
         // Less what it spent downloading weights in that time: timed from its first stage, what came before is out already.
         let entered = lock(&self.live).get(id).map(|live| live.entered.clone()).unwrap_or_default();

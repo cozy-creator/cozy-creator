@@ -762,7 +762,7 @@ impl StrassenNativeTeService {
                     },
                 );
                 // Without an owner: it shares the engine of the model that it encodes for, and leaves for its steps.
-                mgr.register_hook(Arc::new(hook.with_reclaimable(move || {
+                mgr.register_hook(Arc::new(hook.that_runs_with(engine.varena_owner_id()).with_reclaimable(move || {
                     idle_sess.upgrade().map_or(0, |sess| sess.try_lock().map_or(0, |sess| held(&sess)))
                 })))
             })

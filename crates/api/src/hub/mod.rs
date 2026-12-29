@@ -66,6 +66,9 @@ pub enum Error {
     },
     #[error("Tensorhub: {0}")]
     Call(String),
+    /// No connection came about: this computer may have no network. The Hub heard nothing.
+    #[error("Tensorhub: {0}")]
+    Unreached(String),
     /// The call's credential could not be had (a login refused, a key missing or unusable);
     /// nothing was sent.
     #[error("{0}")]
@@ -73,6 +76,8 @@ pub enum Error {
     #[error("an unusable answer: {0}")]
     Answer(String),
 }
+
+const OFFLINE: &str = "Cozy couldn't reach the Hub. Check this computer's internet connection, or the Hub may be down; try again.";
 
 impl Error {
     /// Whether asking again may be answered: no answer (no connection, a name that doesn't resolve, 30 s of silence), a
@@ -82,7 +87,7 @@ impl Error {
     /// `POST /v1/rentals`, which goes under an idempotency key.
     pub fn retry(&self) -> bool {
         match self {
-            Self::Call(_) => true,
+            Self::Call(_) | Self::Unreached(_) => true,
             Self::Hub { status, .. } => Kind::of_http(*status) == Kind::Unavailable,
             _ => false,
         }
@@ -129,11 +134,12 @@ impl Error {
                     .with_status((status == 429).then_some(status)),
                 remedy,
             ),
+            Self::Unreached(message) => (Refusal::unavailable("hub_unreachable", message), OFFLINE.into()),
             Self::Call(message) => {
                 // A timeout is the Hub keeping quiet; only what never connected says anything of this computer.
                 let (code, remedy) = match message.contains("timed out") {
                     true => ("hub_slow", "The Hub took too long to answer. It may be busy or down; try again."),
-                    false => ("hub_unreachable", "Cozy couldn't reach the Hub. Check this computer's internet connection, or the Hub may be down; try again."),
+                    false => ("hub_unreachable", OFFLINE),
                 };
                 (Refusal::unavailable(code, message), remedy.into())
             }
@@ -170,13 +176,17 @@ impl Error {
             let origin = error.url().map_or_else(|| "the Hub".to_owned(), |url| url.origin().ascii_serialization());
             return Self::Answer(format!("Cozy doesn't trust {origin}'s certificate: {cause}"));
         }
-        Self::Call(match error.url() {
+        let why = match error.url() {
             Some(url) => format!(
                 "Couldn't reach {}: {cause}",
                 url.origin().ascii_serialization()
             ),
             None => format!("Couldn't reach the Hub: {cause}"),
-        })
+        };
+        match error.is_connect() {
+            true => Self::Unreached(why),
+            false => Self::Call(why),
+        }
     }
 
     /// An error answer: the Hub's envelope (`{"error": {code, message, remedy}}`) or OAuth's

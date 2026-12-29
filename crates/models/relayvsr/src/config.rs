@@ -3,15 +3,8 @@
 use serde::{Deserialize, Serialize};
 use strassen::prelude::DType;
 use strassen::{Error, Result};
-use tensorfs::format::{Component, V2_REQUIRED_ERROR};
-
-macro_rules! ensure_cfg {
-    ($cond:expr, $($arg:tt)+) => {
-        if !($cond) {
-            return Err(Error::Config(format!($($arg)+)));
-        }
-    };
-}
+use strassen_model::{ensure_cfg, parse_v2_component_config};
+use tensorfs::format::Component;
 
 /// Spatial 2D attention window `[rows, cols]`.
 pub type SpatialWindow = [usize; 2];
@@ -199,22 +192,7 @@ impl WanVsrConfig {
     /// Deserialize and validate [`WanVsrConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.relayvsr.wan/1`).
     pub fn from_config(component: &Component) -> Result<Self> {
-        ensure_cfg!(
-            !component.config.is_empty(),
-            "WanVSR component '{}' has empty config; {V2_REQUIRED_ERROR}",
-            component.name
-        );
-        let cfg: Self =
-            serde_json::from_value(serde_json::Value::Object(component.config.clone())).map_err(
-                |e| {
-                    Error::Config(format!(
-                        "parse WanVsrConfig from component '{}': {e}",
-                        component.name
-                    ))
-                },
-            )?;
-        cfg.validate()?;
-        Ok(cfg)
+        parse_v2_component_config(component, |cfg: &mut Self| cfg.validate())
     }
 }
 
@@ -392,25 +370,13 @@ impl FlashVsrConfig {
     /// Deserialize and validate [`FlashVsrConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.relayvsr.flash/1`).
     pub fn from_config(component: &Component) -> Result<Self> {
-        ensure_cfg!(
-            !component.config.is_empty(),
-            "FlashVSR component '{}' has empty config; {V2_REQUIRED_ERROR}",
-            component.name
-        );
-        let mut cfg: Self =
-            serde_json::from_value(serde_json::Value::Object(component.config.clone())).map_err(
-                |e| {
-                    Error::Config(format!(
-                        "parse FlashVsrConfig from component '{}': {e}",
-                        component.name
-                    ))
-                },
-            )?;
-        if cfg.variant.dimensions() != Some((cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads)) {
-            cfg.variant = FlashVariant::from_dimensions(cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads);
-        }
-        cfg.validate()?;
-        Ok(cfg)
+        parse_v2_component_config(component, |cfg: &mut Self| {
+            if cfg.variant.dimensions() != Some((cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads)) {
+                cfg.variant =
+                    FlashVariant::from_dimensions(cfg.depth, cfg.dim, cfg.heads, cfg.kv_heads);
+            }
+            cfg.validate()
+        })
     }
 }
 

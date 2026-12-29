@@ -36,7 +36,7 @@ use strassen_model::{
 };
 use tensorfs::format::{
     COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_IDEOGRAM_4_6_DIT,
-    COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
+    COZY_ARCH_LTX_2_5_DIT, COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
     COZY_ARCH_QWEN_IMAGE_2_DIT, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, Header,
     V2_REQUIRED_ERROR,
 };
@@ -131,6 +131,8 @@ impl PluginRegistry {
             .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
         reg.register_package(ideogram_4_6::package())
             .expect("built-in ideogram_4_6 EntrypointPackage registration must never collide");
+        reg.register_package(ltx_2_5::package())
+            .expect("built-in ltx_2_5 EntrypointPackage registration must never collide");
         reg.register_package(qwen_image_2::package())
             .expect("built-in qwen_image_2 EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::video_package())
@@ -568,6 +570,8 @@ fn expected_v2_dit_arch(spec: &ModelSpec) -> Option<&'static str> {
         Some(COZY_ARCH_FLUX3_KLEIN_DIT)
     } else if spec.id == models::ideogram_4_6::SPEC.id {
         Some(COZY_ARCH_IDEOGRAM_4_6_DIT)
+    } else if spec.id == models::ltx_2_5::SPEC.id {
+        Some(COZY_ARCH_LTX_2_5_DIT)
     } else if spec.id == models::qwen_image_2::SPEC.id {
         Some(COZY_ARCH_QWEN_IMAGE_2_DIT)
     } else if spec.id == models::minimax_h3::SPEC.id {
@@ -593,6 +597,11 @@ fn resolve_v2_component(header: &Header, comp: &Component) -> Result<Option<Reso
         COZY_ARCH_IDEOGRAM_4_6_DIT => {
             let cfg = ideogram_4_6::Ideogram46Config::from_config(comp)?;
             ResolvedCheckpoint::new("ideogram-4-6", cfg.variant_name(), comp.name.clone())
+        }
+        COZY_ARCH_LTX_2_5_DIT => {
+            let config = serde_json::Value::Object(comp.config.clone());
+            ltx_2_5::TransformerConfig::from_json(&config).map_err(Error::Config)?;
+            ResolvedCheckpoint::new("ltx-2.5", "ltx-2.5", comp.name.clone())
         }
         COZY_ARCH_QWEN_IMAGE_2_DIT => {
             let cfg = qwen_image_2::QwenImage2Config::from_config(comp)
@@ -1815,7 +1824,7 @@ impl PluginHost {
             .then(|| Arc::clone(&active_dit))
         });
 
-        let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> = pkg
+        let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>)> = pkg
             .companion_slots()
             .iter()
             .filter_map(|comp_spec| {
@@ -1851,7 +1860,6 @@ impl PluginHost {
                     comp_spec.slot_name,
                     comp_spec.component_name,
                     ck,
-                    comp_spec.include_in_warm_key,
                 ))
             })
             .collect();
@@ -1875,7 +1883,7 @@ impl PluginHost {
                 Some(vae_comp.to_owned()),
             );
         }
-        for (slot_name, comp_name, ck, _) in &plugin_companions {
+        for (slot_name, comp_name, ck) in &plugin_companions {
             load_weights.insert_checkpoint(
                 *slot_name,
                 Arc::clone(ck),
@@ -1907,6 +1915,8 @@ impl PluginHost {
             strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
             Arc::new(bind.invoke_unbound.clone()),
         );
+        load_weights.insert_resource(strassen_model::INVOKE_STRENGTHS_RESOURCE_KEY, Arc::new(bind.invoke_strengths.clone()));
+        let lora_activations = crate::lora_slots::at_strengths_asked(&call.hints.lora_activations, bind.invoke_strengths);
         if let Some(cap) = load_ctx.vram_cap_bytes {
             load_weights.insert_resource(
                 strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
@@ -1955,11 +1965,11 @@ impl PluginHost {
                     .map_err(model_error_to_strassen)?;
             }
 
-            let warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
+            let mut warm_key = if let Some(ref spec_key) = mount_plan.warm_key {
                 let primary_sha = spec_key
                     .primary_sha
                     .as_deref()
-                    .unwrap_or(&active_dit.id().sha256);
+                    .unwrap_or(active_dit.base_sha256());
                 let vae_tag = spec_key.vae_tag.as_deref().unwrap_or("");
                 let mut key = WarmRunnerKey::new(
                     bind.family,
@@ -1981,24 +1991,17 @@ impl PluginHost {
                         SharedComponentKey::from_checkpoint_component(load_ctx.device, src, "vae")
                             .warm_key_tag()
                     }
-                    Some(src) => src.id().sha256.clone(),
+                    Some(src) => src.base_sha256().to_owned(),
                     None => String::new(),
                 };
                 let mut key = WarmRunnerKey::new(
                     bind.family,
                     load_ctx.device,
-                    &active_dit.id().sha256,
+                    active_dit.base_sha256(),
                     &vae_warm_tag,
                     load_ctx.quant_policy.clone(),
                 )
                 .with_flag("variant", bind.variant_name);
-                let mut explicit_companion_shas: BTreeSet<String> = BTreeSet::new();
-                for (slot_name, _, ck, include_in_warm_key) in &plugin_companions {
-                    if *include_in_warm_key {
-                        key = key.with_companion(*slot_name, &ck.id().sha256);
-                        explicit_companion_shas.insert(ck.id().sha256.clone());
-                    }
-                }
                 let mut companion_keys: Vec<(String, String)> = Vec::new();
                 for (slot_name, ck) in bind.active_slots() {
                     let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
@@ -2008,11 +2011,11 @@ impl PluginHost {
                     ) || ck.header().component("text_encoder").is_some()
                         || ck.header().component("text_encoder_2").is_some();
                     if Arc::ptr_eq(ck, &active_dit)
-                        || ck.id().sha256 == active_dit.id().sha256
+                        || ck.base_sha256() == active_dit.base_sha256()
                         || vae_source
                             .as_ref()
-                            .is_some_and(|v| ck.id().sha256 == v.id().sha256)
-                        || explicit_companion_shas.contains(&ck.id().sha256)
+                            .is_some_and(|v| ck.base_sha256() == v.base_sha256())
+                        || plugin_companions.iter().any(|(_, _, companion)| ck.base_sha256() == companion.base_sha256())
                         || matches!(leaf, "full" | "model")
                         || (!force_base_companion
                             && crate::server::is_optional_companion_slot(slot_name))
@@ -2020,7 +2023,7 @@ impl PluginHost {
                     {
                         continue;
                     }
-                    companion_keys.push((slot_name.to_owned(), ck.id().sha256.clone()));
+                    companion_keys.push((slot_name.to_owned(), ck.base_sha256().to_owned()));
                 }
                 companion_keys.sort();
                 companion_keys.dedup();
@@ -2032,6 +2035,12 @@ impl PluginHost {
                 }
                 key
             };
+            // One with a slot of its own is mounted onto the loaded model when a request brings it. Another needs a model of its own.
+            for (slot_name, _, ck) in &plugin_companions {
+                if !mount_plan.slots.iter().any(|slot| slot.slot_name == *slot_name) {
+                    warm_key = warm_key.with_companion(*slot_name, ck.base_sha256());
+                }
+            }
 
             if mount_plan.concurrent_llm_worker {
                 static NEXT_LLM_WORKER_REQ_ID: std::sync::atomic::AtomicU64 =
@@ -2067,7 +2076,7 @@ impl PluginHost {
                     bind.active_slots()
                         .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                         .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                    &call.hints.lora_activations,
+                    &lora_activations,
                 );
                 let active_loras = if lora_slots.is_empty() {
                     LoraSet::empty_arc()
@@ -2224,14 +2233,15 @@ impl PluginHost {
                         load_ctx.vram_cap_bytes,
                     )?;
                     let store = Arc::new(CheckpointWeightStore::new());
-                    let mut host =
-                        HostAuthorSession::open_for_session(engine, &load_weights, store)
-                            .map_err(model_error_to_strassen)?;
-                    host.mount_plan(&load_weights, &mount_plan)
-                        .map_err(model_error_to_strassen)?;
-                    Ok(WarmEntrypointSession::new(host))
+                    HostAuthorSession::open_for_session(engine, &load_weights, store)
+                        .map(WarmEntrypointSession::new)
+                        .map_err(model_error_to_strassen)
                 },
             )?;
+            if let Err(err) = lease.host.mount_plan(&load_weights, &mount_plan) {
+                lease.discard();
+                return Err(model_error_to_strassen(err));
+            }
 
             // Populate per-invoke adapter metadata & hot-swap LoRAs/DoRAs on the warm session
             // without reloading base weights.
@@ -2253,7 +2263,7 @@ impl PluginHost {
                 bind.active_slots()
                     .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                     .filter(|(k, _)| !pkg.is_excluded_adapter_slot(k)),
-                &call.hints.lora_activations,
+                &lora_activations,
             );
             let active_lora_slot_names: Vec<String> =
                 lora_slots.iter().map(|(name, _, _)| name.clone()).collect();
@@ -3009,7 +3019,7 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec {
-            dialect: "plain",
+            form: Some(cozy_plugin_spec::PromptForm::Words),
             edit_first: false,
             ..PromptingSpec::NONE
         },
@@ -3237,6 +3247,7 @@ mod tests {
             ("_/p-h3-image", "upscale"),
             ("_/ideogram-4-6", "generate"),
             ("_/ideogram-4-6", "image"),
+            ("_/ltx-2.5", "generate"),
         ] {
             assert!(
                 host.registry().operations().get(pkg, op).is_some(),
@@ -3446,6 +3457,29 @@ mod tests {
         };
         // The first ten steps are dense, in `aggressive` only the first six.
         assert_eq!([has_sol(Value::Null), has_sol(json!("aggressive"))], [false, true]);
+    }
+
+    #[test]
+    fn a_part_that_only_some_requests_bring_has_a_slot_of_its_own() {
+        let host = PluginHost::default_builtin();
+        let mut parts = Vec::new();
+        for spec in host.registry().packages() {
+            let pkg = host.registry().resolve(spec.id).unwrap();
+            if pkg.companion_slots().is_empty() {
+                continue;
+            }
+            let meta = HostPrepareMeta { application: spec.id, variant_name: spec.id, block_count: 50, ..Default::default() };
+            // Orbit wants a picture to go around.
+            let prompt = json!({ "text": "<fox> on a stone", "references": [{ "key": "fox", "type": "image", "file": "fox" }] });
+            let payload = json!({ "prompt": if spec.id == "_/orbit" { prompt } else { json!("a red fox") } });
+            let call = host.prepare_request(spec.id, "generate", &payload, &meta).unwrap();
+            let plan = pkg.build_mount_plan(&strassen_model::WeightSlots::new(), &call.hints).unwrap().unwrap();
+            for part in pkg.companion_slots() {
+                assert!(plan.slots.iter().any(|slot| slot.slot_name == part.slot_name && !slot.required), "{}: {} would cost a second load", spec.id, part.slot_name);
+                parts.push(part.slot_name);
+            }
+        }
+        assert_eq!(parts, ["latent_upscaler"; 2], "H3's and Orbit's");
     }
 
     #[test]
@@ -3956,6 +3990,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };
@@ -4107,6 +4142,7 @@ mod tests {
             invoke_unbound: &empty_unbound,
             store_root: None,
             invoke_sources: &empty_sources,
+            invoke_strengths: &BTreeMap::new(),
             invoke_store: None,
             object_fetcher: None,
         };

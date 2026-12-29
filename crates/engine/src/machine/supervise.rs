@@ -83,7 +83,7 @@ pub(crate) fn supervise(
     }
     // The launch path, never `current_exe()`: the next service is the binary an update put there.
     let program = platform::exe::record(::api::VERSION)?.path.clone();
-    let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let arguments: Vec<std::ffi::OsString> = ::api::env::own_arguments().collect();
     let mut failures_before_ready = 0;
     loop {
         // A published binary activation needs nothing more here: the service starts from the

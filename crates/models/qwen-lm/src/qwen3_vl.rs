@@ -1196,36 +1196,9 @@ fn prepend_mask_for_missing_ids<'g>(
     Err(AuthorError::Unsupported {
         op: "qwen3_vl::prepend_mask_for_missing_ids".into(),
         detail: format!(
-            "missing_low_vocab_ids={missing_low_vocab_ids} requires a `-inf` fill/mask weight ('output.low_vocab_mask.weight') or host mask application via apply_missing_low_vocab_mask_f32"
+            "missing_low_vocab_ids={missing_low_vocab_ids} requires a `-inf` fill/mask weight ('output.low_vocab_mask.weight')"
         ),
     })
-}
-
-/// Host reference helper prepending `f32::NEG_INFINITY` for `0..missing_low_vocab_ids` per row
-/// (`llama.cpp` `src/models/qwen3vl.cpp:170-188`).
-pub fn apply_missing_low_vocab_mask_f32(
-    raw_logits: &[f32],
-    rows: usize,
-    eff_vocab: usize,
-    missing_low_vocab_ids: usize,
-) -> AuthorResult<Vec<f32>> {
-    if raw_logits.len() != rows * eff_vocab {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen3_vl::apply_missing_low_vocab_mask_f32".into(),
-            detail: format!(
-                "raw_logits len {} != rows({rows}) * eff_vocab({eff_vocab})",
-                raw_logits.len()
-            ),
-        });
-    }
-    let full_vocab = missing_low_vocab_ids + eff_vocab;
-    let mut out = vec![f32::NEG_INFINITY; rows * full_vocab];
-    for r in 0..rows {
-        let src = &raw_logits[r * eff_vocab..(r + 1) * eff_vocab];
-        let dst = &mut out[r * full_vocab + missing_low_vocab_ids..(r + 1) * full_vocab];
-        dst.copy_from_slice(src);
-    }
-    Ok(out)
 }
 
 /// Qwen3-VL text decoder forward (`ForwardFn`, exact port of `src/models/qwen3vl.cpp`).
@@ -1644,16 +1617,9 @@ mod tests {
     }
 
     #[test]
-    fn hf_hidden_state_tap_and_missing_low_vocab_mask_match_spec() {
+    fn hf_hidden_state_tap_matches_spec() {
         assert_eq!(hf_hidden_state_to_tap(0), Tap::Embedding);
         assert_eq!(hf_hidden_state_to_tap(4), Tap::BlockOut(3));
-
-        // Qwen3-VL missing low vocab IDs mask prepends `-inf` before valid logits.
-        let masked = apply_missing_low_vocab_mask_f32(&[1.5, -2.0, 0.25], 1, 3, 2).unwrap();
-        assert_eq!(masked.len(), 5);
-        assert!(masked[0].is_infinite() && masked[0].is_sign_negative());
-        assert!(masked[1].is_infinite() && masked[1].is_sign_negative());
-        assert_eq!(&masked[2..5], &[1.5, -2.0, 0.25]);
     }
 
     #[test]

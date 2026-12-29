@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::SchemaError;
 use crate::output::OutputKind;
+use crate::prompt_form::PromptForm;
 use crate::traits::ModelInputs;
 use crate::types::MediaKind;
 
@@ -150,6 +151,10 @@ pub struct EntrypointCapabilities {
     pub step_yieldable: bool,
     /// Native accelerator backends enabled for this model/entrypoint.
     pub backends: &'static [AcceleratorBackend],
+    /// Minimum activation + workspace VRAM overhead (MiB) above GPU-resident weights (`0`: use
+    /// Engine's default floor). Set by small-weight / high-resolution models whose activation
+    /// working set exceeds the generic 512 MiB floor (e.g. `_/birefnet` at `1024×1024`).
+    pub min_activation_vram_mib: u32,
 }
 
 impl Default for EntrypointCapabilities {
@@ -166,6 +171,7 @@ impl EntrypointCapabilities {
         supports_host_ram_demotion: true,
         step_yieldable: false,
         backends: BACKENDS_CUDA,
+        min_activation_vram_mib: 0,
     };
 
     /// Default capabilities for non-VMM utility/vision models (`birefnet`,
@@ -208,6 +214,11 @@ impl EntrypointCapabilities {
         self
     }
 
+    pub const fn with_min_activation_vram_mib(mut self, mib: u32) -> Self {
+        self.min_activation_vram_mib = mib;
+        self
+    }
+
     #[inline]
     pub const fn is_multiplexed(self) -> bool {
         matches!(self.concurrency, ConcurrencyMode::Multiplexed)
@@ -239,6 +250,12 @@ impl EntrypointCapabilities {
             .map(|b| Value::String(b.as_str().to_owned()))
             .collect();
         obj.insert("backends".into(), Value::Array(backends));
+        if self.min_activation_vram_mib > 0 {
+            obj.insert(
+                "min_activation_vram_mib".into(),
+                Value::from(self.min_activation_vram_mib),
+            );
+        }
         Value::Object(obj)
     }
 
@@ -275,6 +292,13 @@ impl EntrypointCapabilities {
             }
             base.backends = canonical_backends_slice(cuda, metal, cpu);
         }
+        if let Some(mib) = obj
+            .get("min_activation_vram_mib")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            base.min_activation_vram_mib = mib;
+        }
         Some(base)
     }
 }
@@ -287,6 +311,7 @@ pub struct EntrypointCapabilityOverrides {
     pub supports_host_ram_demotion: Option<bool>,
     pub step_yieldable: Option<bool>,
     pub backends: Option<&'static [AcceleratorBackend]>,
+    pub min_activation_vram_mib: Option<u32>,
 }
 
 impl EntrypointCapabilityOverrides {
@@ -296,6 +321,7 @@ impl EntrypointCapabilityOverrides {
         supports_host_ram_demotion: None,
         step_yieldable: None,
         backends: None,
+        min_activation_vram_mib: None,
     };
 
     pub const fn apply_to(self, mut base: EntrypointCapabilities) -> EntrypointCapabilities {
@@ -313,6 +339,9 @@ impl EntrypointCapabilityOverrides {
         }
         if let Some(v) = self.backends {
             base.backends = v;
+        }
+        if let Some(v) = self.min_activation_vram_mib {
+            base.min_activation_vram_mib = v;
         }
         base
     }
@@ -821,7 +850,8 @@ pub struct RecommendedDefaultsSpec {
 /// Prompting discovery metadata and optional native prompt enhancer declared by a model plugin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PromptingSpec {
-    pub dialect: &'static str,
+    /// The form it reads its prompt in. None: it reads no prompt a person writes.
+    pub form: Option<PromptForm>,
     pub edit_first: bool,
     pub capabilities: &'static [&'static str],
     pub styles: &'static [&'static str],
@@ -833,7 +863,7 @@ pub struct PromptingSpec {
 impl PromptingSpec {
     /// Empty prompting spec for non-prompted utility/vision/LLM packages.
     pub const NONE: Self = Self {
-        dialect: "",
+        form: None,
         edit_first: true,
         capabilities: &[],
         styles: &[],
@@ -1079,6 +1109,8 @@ pub struct GoesOnSpec {
     pub length: &'static str,
     /// The field that takes the take a go goes on from.
     pub pickup: &'static str,
+    /// Fields that mean one go's own time: a call with one of them filled in isn't made in several.
+    pub alone: &'static [&'static str],
     pub fps: u32,
     /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
     pub every: u32,
@@ -1328,6 +1360,12 @@ impl EntrypointSpec {
     /// Override native accelerator backends supported by this entrypoint.
     pub const fn with_backends(mut self, backends: &'static [AcceleratorBackend]) -> Self {
         self.capabilities.backends = Some(backends);
+        self
+    }
+
+    /// Override minimum activation + workspace VRAM overhead (MiB) above GPU weights.
+    pub const fn with_min_activation_vram_mib(mut self, mib: u32) -> Self {
+        self.capabilities.min_activation_vram_mib = Some(mib);
         self
     }
 }
@@ -1616,7 +1654,7 @@ impl ModelSpec {
 
         if let Some(goes) = ep.goes_on {
             func.insert("goes_on".into(), json!({
-                "length": goes.length, "pickup": goes.pickup, "fps": goes.fps, "every": goes.every,
+                "length": goes.length, "pickup": goes.pickup, "alone": goes.alone, "fps": goes.fps, "every": goes.every,
                 "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries, "words": goes.words,
             }));
         }
@@ -1634,7 +1672,7 @@ impl ModelSpec {
             .any(|f| matches!(f.ty, FieldType::Prompt { .. }) || f.name == "prompt");
         if !ep.internal
             && has_prompt_field
-            && (!self.prompting.dialect.is_empty()
+            && (self.prompting.form.is_some()
                 || self.prompting.native_rewriter.is_some()
                 || !self.prompting.capabilities.is_empty())
         {
@@ -1905,18 +1943,14 @@ impl ModelSpec {
     }
 
     fn emit_prompting_json(&self) -> Option<Value> {
-        if self.prompting.dialect.is_empty()
+        if self.prompting.form.is_none()
             && self.prompting.native_rewriter.is_none()
             && self.prompting.capabilities.is_empty()
         {
             return None;
         }
 
-        let dialect = if self.prompting.dialect.is_empty() {
-            "natural"
-        } else {
-            self.prompting.dialect
-        };
+        let dialect = self.prompting.form.unwrap_or(PromptForm::Words).dialect();
         // Keep `rules` as a concise single-line summary for catalog/discovery listings (`cozy explain
         // --catalog`); the full Markdown prompting guide lives solely in top-level `prompt_guide`
         // (`PROMPT_GUIDE.md`) without duplicating 4–5 KiB per package manifest.

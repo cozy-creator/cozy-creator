@@ -324,9 +324,9 @@ mod tests {
             // MoE routed experts + shared expert
             ("blk.0.ffn_gate_inp.weight", "model.language_model.layers.0.mlp.gate.weight"),
             ("blk.0.ffn_gate_up_exps.weight", "model.language_model.layers.0.mlp.experts.gate_up_proj"),
-            ("blk.0.ffn_down_exps.weight", "model.language_model.layers.0.mlp.experts.down_proj"),
-            ("blk.0.ffn_gate_exps.weight", "model.language_model.layers.0.mlp.experts.gate_proj"),
-            ("blk.0.ffn_up_exps.weight", "model.language_model.layers.0.mlp.experts.up_proj"),
+            ("blk.0.ffn_down_exps.weight", "model.language_model.layers.0.mlp.experts.down_proj.weight"),
+            ("blk.0.ffn_gate_exps.weight", "model.language_model.layers.0.mlp.experts.gate_proj.weight"),
+            ("blk.0.ffn_up_exps.weight", "model.language_model.layers.0.mlp.experts.up_proj.weight"),
             ("blk.0.ffn_gate_inp_shexp.weight", "model.language_model.layers.0.mlp.shared_expert_gate.weight"),
             ("blk.0.ffn_gate_shexp.weight", "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"),
             ("blk.0.ffn_up_shexp.weight", "model.language_model.layers.0.mlp.shared_expert.up_proj.weight"),

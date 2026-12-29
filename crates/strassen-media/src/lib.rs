@@ -93,13 +93,11 @@ pub use edit_frame::{
     resolve_effective_edit_frame, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 pub use edit_preserve::{
-    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_FEATHER_FRACTION,
-    KEEP_GLOBAL_FRACTION, KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_MOVE, KEEP_MAX_UPSCALE,
-    KEEP_MEASURE_SIDE, KEEP_MIN_STILL, KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E,
-    KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8,
-    is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
-    preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
-    snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_EVEN_DELTA_E, KEEP_FEATHER_FRACTION, KEEP_FITS_DELTA_E, KEEP_GLOBAL_FRACTION,
+    KEEP_GROW_FRACTION, KEEP_IN_PARTICULAR, KEEP_MAX_MOVE, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_RATIO_TOLERANCE,
+    KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8, is_transparent,
+    keep_unchanged, keep_unchanged_with_config, paste_original_rgba8, preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked,
+    preserve_unchanged_rgba8_masked, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,
@@ -154,15 +152,14 @@ pub use mux::{
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
     ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
-    transcode_mp4_video_copy_audio,
 };
 #[cfg(feature = "ffmpeg")]
 pub use splice::{SpliceAt, Spliced, splice_video};
 pub use rational::Rational;
 pub use resize::{
-    CropRegion, PadMode, PaddedReferenceRgba, RoundingMode, bilinear_interpolate_planes_f32,
-    center_crop_rgb_u8, center_crop_rgba_u8, cover_crop_region, crop_rgb_u8,
-    downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
+    CropRegion, Lanczos3Plan, PadMode, PaddedReferenceRgba, RoundingMode,
+    bilinear_interpolate_planes_f32, center_crop_rgb_u8, center_crop_rgba_u8, cover_crop_region,
+    crop_rgb_u8, downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
     fit_pad_rgba8_to_grid, fit_padded_grid_dims, fit_resize_rgba8_lanczos, letterbox_rgb8,
     pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
     resize_bicubic_interleaved_f32, resize_bicubic_rgb8, resize_bilinear_plane_u8,
@@ -197,17 +194,20 @@ pub use video::{
     decode_video_file_resampled_rgb8, decode_video_file_rgb8_with_audio,
 };
 pub use video_composite::{
-    VIDEO_COMPOSITE_BLUR_SIGMA, VIDEO_COMPOSITE_CHANGED_DELTA_E, VIDEO_COMPOSITE_COLOR_EMA_RADIUS,
-    VIDEO_COMPOSITE_GLOBAL_CHANGED_FRACTION, VIDEO_COMPOSITE_GLOBAL_RELIGHT_CHROMA,
-    VIDEO_COMPOSITE_GLOBAL_RELIGHT_DELTA_E, VIDEO_COMPOSITE_GROW_FRACTION,
-    VIDEO_COMPOSITE_MAX_CHUNK_BYTES, VIDEO_COMPOSITE_MAX_EDITED_MATTE_FRACTION,
-    VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE, VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN,
-    VIDEO_COMPOSITE_MEASURE_SIDE, VIDEO_COMPOSITE_MIN_EDGE_CORR,
-    VIDEO_COMPOSITE_MIN_STILL_FRACTION, VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE,
-    VIDEO_COMPOSITE_RATIO_TOLERANCE, VIDEO_COMPOSITE_STILL_DELTA_E,
-    VIDEO_COMPOSITE_TEMPORAL_MASK_RADIUS, VideoCompositeConfig, VideoCompositeReport,
-    VideoSourceAlignment, choose_composite_chunk_frames, composite_video_rgb8_frames,
+    DitActiveSpacetimeMask, VIDEO_COMPOSITE_BLUR_SIGMA, VIDEO_COMPOSITE_CHANGED_DELTA_E,
+    VIDEO_COMPOSITE_COLOR_EMA_RADIUS, VIDEO_COMPOSITE_GLOBAL_CHANGED_FRACTION,
+    VIDEO_COMPOSITE_GLOBAL_RELIGHT_CHROMA, VIDEO_COMPOSITE_GLOBAL_RELIGHT_DELTA_E,
+    VIDEO_COMPOSITE_GROW_FRACTION, VIDEO_COMPOSITE_MAX_CHUNK_BYTES,
+    VIDEO_COMPOSITE_MAX_EDITED_MATTE_FRACTION, VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE,
+    VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN, VIDEO_COMPOSITE_MEASURE_SIDE,
+    VIDEO_COMPOSITE_MIN_EDGE_CORR, VIDEO_COMPOSITE_MIN_STILL_FRACTION,
+    VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE, VIDEO_COMPOSITE_RATIO_TOLERANCE,
+    VIDEO_COMPOSITE_STILL_DELTA_E, VIDEO_COMPOSITE_TEMPORAL_MASK_RADIUS, VideoCompositeConfig,
+    VideoCompositeReport, VideoSourceAlignment, choose_composite_chunk_frames,
+    composite_video_rgb8_frames, composite_video_rgb8_frames_with_dit_mask,
     recommended_source_alignment,
 };
 #[cfg(feature = "ffmpeg")]
-pub use video_composite::composite_video_files;
+pub use video_composite::{
+    StreamingCompositeConfig, StreamingCompositeOutput, StreamingVideoCompositor,
+};

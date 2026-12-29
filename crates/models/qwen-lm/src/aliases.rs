@@ -75,6 +75,14 @@ pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
             "layers.0.mlp.gate_proj" => "mtp.ffn_gate",
             "layers.0.mlp.up_proj" => "mtp.ffn_up",
             "layers.0.mlp.down_proj" => "mtp.ffn_down",
+            "layers.0.mlp.gate" => "mtp.ffn_gate_inp",
+            "layers.0.mlp.experts.gate_proj" => "mtp.ffn_gate_exps",
+            "layers.0.mlp.experts.up_proj" => "mtp.ffn_up_exps",
+            "layers.0.mlp.experts.down_proj" => "mtp.ffn_down_exps",
+            "layers.0.mlp.shared_expert.gate_proj" => "mtp.ffn_gate_shexp",
+            "layers.0.mlp.shared_expert.up_proj" => "mtp.ffn_up_shexp",
+            "layers.0.mlp.shared_expert.down_proj" => "mtp.ffn_down_shexp",
+            "layers.0.mlp.shared_expert_gate" => "mtp.ffn_gate_inp_shexp",
             _ => return None,
         };
         let mapped = format!("{mapped_stem}{suffix}");

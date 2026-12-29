@@ -661,9 +661,12 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
     await expect(field).toContainText("a red fox", { timeout: 20_000 })
     await field.click()
 
-    await breakOff()
-    await expect(field).toBeHidden()
-    await page.keyboard.type(" unseen")
+    // As above, the page may just be telling the stream what it shows.
+    await health.expectHttpStatus(404, async () => {
+      await breakOff()
+      await expect(field).toBeHidden()
+      await page.keyboard.type(" unseen")
+    })
     await page.evaluate(() => {
       new MutationObserver(() => { if (document.querySelector(".focus-viewport")) document.documentElement.dataset.uncovered = "" }).observe(document.body, { subtree: true, childList: true })
     })

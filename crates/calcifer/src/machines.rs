@@ -67,7 +67,7 @@ pub(crate) struct Machines {
     /// This user's home: what `~` in a request's path means.
     pub(crate) user_home: PathBuf,
     pub(crate) hubs: Hubs,
-    /// Model-source tokens every run carries (`ProviderAccess`), from the config.
+    /// Model-source tokens, from the config: a run carries those of the sites it names a model at (`access`).
     pub(crate) providers: Option<v1::ProviderAccess>,
     pub(crate) seen: Mutex<HashMap<String, Seen>>,
     watching: Mutex<HashMap<String, (Endpoint, Option<u64>, AbortHandle)>>,
@@ -111,9 +111,11 @@ pub(crate) struct Machines {
     pub(crate) forgetting: Mutex<HashMap<String, bool>>,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
-    /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
-    pub(crate) reports: crate::reports::Reports,
-    /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PUT`/`PATCH /v1/settings` and read on every rental.
+    /// What rewrites prompts (`calcifer.prompt_enhancer`).
+    pub(crate) prompt_enhancer: Mutex<api::canonical_prompt::EnhancerMode>,
+    /// `machine.models_budget`.
+    pub(crate) models_budget: Mutex<Option<u64>>,
+    /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PATCH /v1/settings` and read on every rental.
     pub(crate) dev_ssh: Mutex<(bool, bool)>,
     /// Optional explicit `machine.securefs` executable override from `config.toml` (`cl-1379`).
     pub(crate) securefs: Option<PathBuf>,
@@ -227,13 +229,26 @@ impl Machines {
         user_home: &Path,
         config: &config::Config,
     ) -> Arc<Self> {
-        Self::start_inner(calcifer, home, user_home, config, false, true)
+        Self::start_inner(calcifer, home, user_home, config, false, true, true)
+    }
+
+    /// The machines as Calcifer's store has them, for a cozy that only shows that it comes up (`serve::once`): nothing goes on, no engine
+    /// starts, and nobody is asked anything, no Hub, no machine and no other computer.
+    pub(crate) fn start_still(calcifer: Arc<Calcifer>, home: Home, user_home: &Path, config: &config::Config) -> Arc<Self> {
+        Self::start_inner(calcifer, home, user_home, config, false, false, false)
+    }
+
+    /// Whether anybody, on this computer or another, has a run on the engine in this process that hasn't ended.
+    pub(crate) async fn engine_runs(&self) -> bool {
+        let Some((_, host)) = self.local.in_process() else { return false };
+        // One that doesn't say may have some.
+        host.machine().status().await.map_or(true, |status| status.queue.is_some_and(|queue| !queue.is_empty()))
     }
 
     /// Watches every machine Calcifer holds, follows booting rentals, asks again what it asked
     /// a Hub and was not answered, and places unplaced runs. The config names the Hub listed (a
     /// rental's own Hub is always read), this computer's machine root and the model-source
-    /// tokens runs carry. Does not publish into process-global `runs::files::store`;
+    /// tokens that runs with a model from there carry. Does not publish into process-global `runs::files::store`;
     /// use [`Self::start_serving`] for the primary Calcifer daemon.
     pub(crate) fn start(
         calcifer: Arc<Calcifer>,
@@ -241,7 +256,7 @@ impl Machines {
         user_home: &Path,
         config: &config::Config,
     ) -> Arc<Self> {
-        Self::start_inner(calcifer, home, user_home, config, true, false)
+        Self::start_inner(calcifer, home, user_home, config, true, false, true)
     }
 
     pub(crate) fn start_with_resume(
@@ -251,7 +266,7 @@ impl Machines {
         config: &config::Config,
         resume: bool,
     ) -> Arc<Self> {
-        Self::start_inner(calcifer, home, user_home, config, resume, false)
+        Self::start_inner(calcifer, home, user_home, config, resume, false, true)
     }
 
     fn start_inner(
@@ -261,6 +276,7 @@ impl Machines {
         config: &config::Config,
         resume: bool,
         attach_shared_writer: bool,
+        goes: bool,
     ) -> Arc<Self> {
         let token = |secret: &Option<config::Secret>| {
             secret
@@ -274,7 +290,8 @@ impl Machines {
         };
         let local = crate::local::Local::new(&home, user_home, config)
             .with_shared_writer(attach_shared_writer);
-        let reports = crate::reports::Reports::new(config, &home);
+        // Cozy sends no run reports: the number they went under goes.
+        let _ = std::fs::remove_file(home.calcifer().join("report-id"));
         let me = Arc::new(Self {
             hubs: Hubs::new(&home, config.hub_url.clone()),
             providers: (providers != v1::ProviderAccess::default()).then_some(providers),
@@ -302,7 +319,8 @@ impl Machines {
             maybe_owed: true.into(),
             forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
-            reports,
+            prompt_enhancer: Mutex::new(config.calcifer.prompt_enhancer.clone().unwrap_or_default()),
+            models_budget: Mutex::new(config.machine.models_budget),
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
@@ -313,6 +331,9 @@ impl Machines {
         match (me.store().hub_listings(), me.store().machines()) {
             (Ok(kept), Ok(rows)) => me.hubs.load_listings(kept, &rows),
             (Err(e), _) | (_, Err(e)) => warn!("reading the Hubs' last listing: {e}"),
+        }
+        if !goes {
+            return me;
         }
         match me.store().live_machines() {
             Ok(rows) => {
@@ -389,6 +410,22 @@ impl Machines {
             .and_then(|seen| seen.frame.clone())
     }
 
+    /// Whether this computer is the only machine there is.
+    pub(crate) fn only_here(&self) -> bool {
+        self.store().machines().is_ok_and(|rows| rows.iter().all(|row| row.name == "local" || row.state == MachineState::Ended))
+    }
+
+    /// The models on this computer, as its machine last said them, else as its store holds them.
+    pub(crate) async fn models_here(self: &Arc<Self>) -> Vec<v1::Model> {
+        match self.frame("local") {
+            Some(frame) => frame.models,
+            None => {
+                let machines = self.clone();
+                tokio::task::spawn_blocking(move || machines.local.models()).await.unwrap_or_default()
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn record_test_frame(&self, name: &str, frame: v1::StatusFrame) {
         let mut seen = lock(&self.seen);
@@ -397,11 +434,16 @@ impl Machines {
         entry.heard = Some(crate::store::now_ms());
     }
 
-    /// `record_test_frame` of a machine whose Status stream is open.
+    /// `record_test_frame` of a machine whose Status stream is open. What this computer says itself is no longer followed.
     #[cfg(test)]
     pub(crate) fn stream_test_frame(&self, name: &str, frame: v1::StatusFrame) {
+        if name == "local" && let Some((_, _, task)) = lock(&self.watching).remove(name) {
+            task.abort();
+        }
         self.record_test_frame(name, frame);
-        lock(&self.seen).get_mut(name).expect("just recorded").streaming = true;
+        let mut seen = lock(&self.seen);
+        let seen = seen.get_mut(name).expect("just recorded");
+        (seen.streaming, seen.stopped) = (true, false);
     }
 
     /// The time left of downloads `ids` on `machine`, the longest, as its Status says them (cl-1205): what a run waiting on them waits
@@ -1829,6 +1871,7 @@ impl Machines {
             machine.addresses = self.local.reach_addresses();
             machine.peers = self.local.admitted_peers();
             machine.pairing_open_until_ms = self.local.pairing_open_until_ms();
+            machine.disk_full = if self.local.running() { None } else { self.local.disk_full(false) };
         }
         if self.peer_needs_pairing(row) {
             machine.needs_pairing = true;
@@ -3184,7 +3227,15 @@ pub(crate) async fn remove_model(
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<wire::RemovedModel>, Refusal> {
     let asked: wire::RemoveModel = crate::api::parse(&body?)?;
-    let row = api.machines.named_now(&name).await.map_err(Refusal)?;
+    let row = match api.machines.named_now(&name).await {
+        // On a full disk it can't: a person makes room by removing one all the same (cl-1857).
+        Err(why) if why.code == crate::local::START_FAILED => {
+            let removed = api.machines.local.remove_unstarted(&asked.model).await.map_err(Refusal)?.ok_or(Refusal(why))?;
+            api.calcifer.machine_changed();
+            return Ok(Json(removed));
+        }
+        row => row.map_err(Refusal)?,
+    };
     let (row, link) = api.machines.linked(&row.name).map_err(Refusal)?;
     match link.remove_model(&asked).await {
         Ok(removed) => {
@@ -3746,7 +3797,8 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         disk_runtime_bytes: frame.disk.as_ref().map_or(0, |d| d.runtime_bytes),
         disk_runs_bytes: frame.disk.as_ref().map_or(0, |d| d.runs_bytes),
         disk_room_bytes: frame.disk.as_ref().map_or(0, v1::Disk::room),
-        disk_leaves_bytes: frame.disk.as_ref().map_or(0, |d| d.reserve_bytes),
+        disk_leaves_bytes: frame.disk.as_ref().map_or(0, v1::Disk::leaves),
+        disk_budget_bytes: frame.disk.as_ref().map_or(0, |d| d.budget_bytes),
         disk_needs_bytes: (frame.disk.as_ref())
             .and_then(|d| d.short_of(frame.models.iter().map(|model| model.total_bytes).max().unwrap_or(0)))
             .unwrap_or(0),

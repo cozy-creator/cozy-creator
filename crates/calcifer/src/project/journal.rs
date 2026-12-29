@@ -44,6 +44,8 @@ impl RunOwner {
     pub(crate) fn open(&self, attached: bool, known: bool) -> OpenProject { OpenProject { project: Arc::downgrade(&self.project), controller: self.controller.clone(), attached, known } }
     pub(crate) fn same_view(&self, other:&Self)->bool { Arc::ptr_eq(&self.project,&other.project) }
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
+    /// `Project::step`, refused once the project is stopped: what it owes is sent by whoever opens it next.
+    pub(crate) fn step(&self) -> store::Result<super::Unended> { self.project.step().ok_or_else(|| StoreError::Locked("project_not_open".into())) }
     pub(crate) fn key(&self) -> String { self.project.key() }
     pub(crate) fn root(&self) -> &std::path::Path { &self.project.root }
     /// The keys of the rentals its renders order.
@@ -405,7 +407,7 @@ impl ProjectStore {
     pub(crate) fn owner(&self) -> RunOwner { RunOwner { project: self.project.clone(), controller: self.controller.clone() } }
     pub(crate) fn input_root(&self) -> store::Result<PathBuf> {
         self.validate()?;
-        let path=self.project.folder.dir.join(".vault-inputs");
+        let path=self.project.folder.dir.join(crate::runs::files::STAGED);
         std::fs::create_dir_all(&path).map_err(|_| StoreError::Protected("project_input_storage".into()))?;
         platform::durable::set_mode(&path,0o700).map_err(|_| StoreError::Protected("project_input_storage".into()))?;
         Ok(path)
@@ -518,6 +520,8 @@ pub(crate) const PLACEMENTS: &str = "CREATE TABLE IF NOT EXISTS run_placements (
 /// Why a run's attempt before its current one stopped (cl-1173), its record's `retry`: kept beside `runs`, so a project.db or store an
 /// older Calcifer wrote opens as it was, and one never retried has no row.
 pub(crate) const RETRIES: &str = "CREATE TABLE IF NOT EXISTS run_retries (run TEXT PRIMARY KEY, why TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+/// The machine a run last came back from into the queue (cl-1799): beside `runs`, as `RETRIES`.
+pub(crate) const CAME_FROM: &str = "CREATE TABLE IF NOT EXISTS run_came_from (run TEXT PRIMARY KEY, machine TEXT NOT NULL) STRICT, WITHOUT ROWID;";
 /// What a run has said while it goes, thinking too, all but the last of it (`Live::unkept`), for the next Calcifer should this one die
 /// (cl-1500): gone once it ends.
 pub(crate) const WORDS: &str = "CREATE TABLE IF NOT EXISTS run_words (

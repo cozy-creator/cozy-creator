@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use strassen::adapter::{LoraSet, SafetensorsArchive};
+use strassen::diffusion::vae_bf16_fallback_slot;
+use strassen::exec::WeightEncoding;
 use strassen::manifest::{SideFileTable, TensorNeedSet};
 use strassen::{Error, Result};
 use strassen_model::{
@@ -449,7 +451,7 @@ pub fn load_upscale_2k_overlay_from_checkpoint(
 
 /// Stream-load an `orb360` LoRA TensorFS checkpoint (e.g. `matlowai/orb360@0.1.1`) directly
 /// without materializing an intermediate safetensors buffer.
-pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint) -> Result<H3LoadedAdapter> {
+pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint, strength: f32) -> Result<H3LoadedAdapter> {
     let comp_name = select_h3_adapter_component(checkpoint)
         .or_else(|| {
             checkpoint
@@ -466,7 +468,7 @@ pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint) -> Result<H3Loa
         H3AdapterKind::Orb360,
         checkpoint,
         comp_name,
-        1.0,
+        strength,
         None,
     )
     .map_err(|e| match e {
@@ -717,9 +719,12 @@ pub fn mount_h3_vae_on_store(
     })?;
     if is_decoder_slot && native == strassen::DType::Fp16 {
         let in_fp16 = |key: &str| key.starts_with("decoder.transformer_blocks.") && (video || !is_h3_vit_decoder_f32_tensor(key));
-        store
-            .convert_slot(slot, strassen::exec::WeightEncoding::F16, in_fp16)
-            .map_err(|e| Error::Weights(format!("H3 VAE {comp_name} in FP16: {e}")))?;
+        let failed = |e| Error::Weights(format!("H3 VAE {comp_name} in FP16: {e}"));
+        if !video {
+            // Read only for a picture whose values outgrow FP16.
+            store.mount_cast_slot(vae_bf16_fallback_slot(slot), slot, WeightEncoding::Bf16, in_fp16).map_err(failed)?;
+        }
+        store.convert_slot(slot, WeightEncoding::F16, in_fp16).map_err(failed)?;
     }
     Ok(native)
 }
@@ -729,7 +734,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use strassen::author::{CheckpointWeightStore, WeightResolver};
-    use strassen::exec::WeightEncoding;
     use tensorfs::format::{
         Body, COZY_ARCH_MINIMAX_H3_VIDEO_VAE, ClassRef, Component, ComponentV2, Config, Dtype,
         GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, SLAB_ALIGN,
@@ -833,6 +837,9 @@ mod tests {
             let (ws, slot) = (CheckpointWeightStore::new(), "vae_decoder");
             let ck = checkpoint_of(&tfs, specs);
             assert_eq!(mount_h3_vae_on_store(&ws, slot, Arc::clone(&ck), "vae", H3DecoderMode::Image2d).unwrap(), DType::Fp16);
+            for (name, encoding) in [("norm1.weight", WeightEncoding::F32), ("attn.to_q.weight", WeightEncoding::Bf16)] {
+                assert_eq!(ws.resolve(&vae_bf16_fallback_slot(slot), &format!("{block}.{name}")).unwrap().encoding, encoding, "{name}");
+            }
             // A video's and P-H3-Image's keep the type they're stored in, but for F32. A video's norms are in the blocks' type too.
             let (dtype, encoding) = if stored == Dtype::F32 { (DType::Fp16, WeightEncoding::F16) } else { (DType::Bf16, WeightEncoding::Bf16) };
             for (slot, mode, norms) in [("video_decoder", H3DecoderMode::Video3d, encoding), ("p_h3_decoder", H3DecoderMode::PH3Image3d, WeightEncoding::F32)] {

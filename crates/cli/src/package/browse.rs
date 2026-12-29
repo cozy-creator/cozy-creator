@@ -35,7 +35,7 @@ impl Catalog {
 
     pub(crate) fn title(&self) -> String {
         if self.page.packages.is_empty() {
-            "packages — no matches".into()
+            "packages on the Hub — no matches".into()
         } else {
             format!(
                 "packages {}–{} of {} · installed on local",

@@ -19,7 +19,7 @@ use axum::{
 };
 use rusqlite::{Connection, Transaction, params};
 
-use super::{Folder, Project, purge, unseen::id_of};
+use super::{Folder, Project, purge, unseen::{id_of, key_of}, written::Boxed};
 use crate::{
     api::{Api, Refusal, parse},
     store,
@@ -40,18 +40,19 @@ fn unavailable() -> Error {
 
 /// The drafts of box `held`, or of every box, newest first. One whose record can't be read is left out, and stays kept.
 fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String, Vec<Draft>>> {
-    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts WHERE ?1 IS NULL OR box = ?1 ORDER BY number DESC, at_ms DESC")?;
+    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts WHERE ?1 IS NULL OR box = ?1 ORDER BY at_ms DESC, number DESC")?;
     let mut found: BTreeMap<String, Vec<Draft>> = BTreeMap::new();
     let mut read = statement.query([held])?;
     while let Some(row) = read.next()? {
         let id: String = row.get(1)?;
-        let (tool, fields) = match serde_json::from_str(&row.get::<_, String>(5)?) {
+        let (tool, mut fields): (Option<String>, serde_json::Map<String, serde_json::Value>) = match serde_json::from_str(&row.get::<_, String>(5)?) {
             Ok(record) => record,
             Err(error) => {
                 tracing::warn!(draft = %id, "a box's draft can't be read, so it isn't shown: {}", super::unparsed(&error));
                 continue;
             }
         };
+        super::video_timeline::upgrade_fields_map(&mut fields);
         let draft = Draft { id, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, tool, fields };
         found.entry(row.get(0)?).or_default().push(draft);
     }
@@ -61,6 +62,15 @@ fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String,
 pub(super) fn read(folder: &Folder) -> Result<Kept, Error> {
     let found = folder.journal_read(|conn| rows(conn, None)).map_err(|_| unavailable())?;
     Ok(found.into_iter().map(|(held, takes)| (held, Drafts { rev: rev(), takes })).collect())
+}
+
+/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back; but for those of the boxes
+/// `gone`, each by its id and name.
+pub(super) fn stored(folder: &Folder, gone: &[(String, String)]) -> Result<Vec<String>, Error> {
+    let gone: Vec<String> = gone.iter().map(|(id, name)| key_of(id, name)).collect();
+    let records = |conn: &Connection| Ok(conn.prepare("SELECT box, record FROM project_drafts")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?);
+    let kept = folder.journal_read(records).map_err(|_| unavailable())?;
+    Ok(kept.into_iter().filter(|(held, _)| !gone.contains(held)).map(|(_, record)| record).collect())
 }
 
 fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<Drafts, Error> {
@@ -138,6 +148,15 @@ pub(super) fn settle(folder: &Folder, now: i64) -> Result<Option<i64>, Error> {
         }).map_err(|_| unavailable())?;
     }
     Ok(kept.iter().filter(|(held, _)| !there.contains(held)).map(|(_, gone)| due(gone.unwrap_or(now))).filter(|at| *at > now).min())
+}
+
+/// Box `ended` is gone for good, and its drafts with it.
+pub(super) fn end(project: &Project, ended: &Boxed) {
+    let held = id_of(ended);
+    match project.folder.journal_write(|tx| tx.execute("DELETE FROM project_drafts WHERE box = ?1", [&held]).map(drop).map_err(Into::into)) {
+        Ok(()) => drop(project.draft_takes.lock().expect("drafts lock").remove(&held)),
+        Err(_) => tracing::warn!("a deleted box's drafts stay until its time ends"),
+    }
 }
 
 /// A box of `project` was deleted, or put back.

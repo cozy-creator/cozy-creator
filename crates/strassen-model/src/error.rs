@@ -46,3 +46,25 @@ impl From<strassen::Error> for ModelError {
 
 /// Crate-wide result alias for `strassen-model`.
 pub type Result<T> = std::result::Result<T, ModelError>;
+
+/// Convert a `strassen-media` (or displayable media) error into an [`strassen::prelude::AuthorError`].
+#[inline]
+pub fn media_err(err: impl std::fmt::Display) -> strassen::prelude::AuthorError {
+    strassen::prelude::AuthorError::Strassen(strassen::Error::Media(err.to_string()))
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn __config_err(msg: String) -> strassen::Error {
+    strassen::Error::Config(msg)
+}
+
+/// Return `Err(strassen::Error::Config(...))` when `$cond` is false.
+#[macro_export]
+macro_rules! ensure_cfg {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err($crate::__config_err(format!($($arg)+)));
+        }
+    };
+}

@@ -9,6 +9,7 @@ use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::text::TokenKind;
 use crate::author::tool_calls::CallReader;
 use crate::exec::ExecError;
+use crate::exec::expert_slots::Reads;
 use crate::tokenizer::Tokenizer;
 
 use super::contract::pack_mrope_1d_slice;
@@ -621,6 +622,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     }
                     let new_picture = self.prompt.media_spans().iter().any(|span| span.start + span.len > cached_len);
                     let mut next_logits = None;
+                    let (longer, mut first) = (full_n - cached_len > self.session.piece, true);
                     let mut steps = steps.into_iter().peekable();
                     while let Some((end, room)) = steps.next() {
                         let next = steps.peek().map(|&(next, _)| next - end);
@@ -631,7 +633,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let want = Step {
                             room,
                             next,
-                            prompt: true,
+                            reads: if longer { Reads::Piece { first: std::mem::take(&mut first) } } else { Reads::Prompt },
                             ends_prompt: !new_picture && steps.len() < 2,
                             logits: drafting || end == full_n,
                             hidden: drafting,

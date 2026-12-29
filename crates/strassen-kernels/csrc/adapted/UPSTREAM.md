@@ -17,7 +17,7 @@
   - `gemm_fp8_tma.cu`: `f7817c9feb290ca604068ff44e7b32c6474163313bcd505c74904c79783aabf6`
   - `svdquant.cu`: `a422979553fd8fd9c9ff5d512a3360fabd0919e513f14a1b4e5c87302871250b`
   - `svdquant.h`: `3fd9a3b09672c2ecb11bf2c60755d53782aa287a52c0fcc437e453694956df73`
-  - `gemm_w4a8_mma.cu`: `df2cf9d4e233c5a044295be9b4a1f12bff026c6a61662aeac44be916377c0fc1`
+  - `gemm_w4a8_mma.cu` (its unpacking is `custom/w4a8_unpack.cu`): `df2cf9d4e233c5a044295be9b4a1f12bff026c6a61662aeac44be916377c0fc1`
   - `conv3d_int8_mma.cu`: `d0a9b587f09f7a56e62e6876e8bfc6fa6164f5f488d6378ee6334c258126416a`
   - `conv3d_int8_mma.cuh`: `6e82e98f66cb200ee57fb31e8791653cb8d53fc2350b04c538215b65481d69ce`
 - **Cozy deltas:**

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use cozy_plugin_spec::{
     AspectRatio, AssetEntry, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec,
     NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind,
-    PackageAssetBundle, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
+    PackageAssetBundle, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
     RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
 };
 use serde_json::Value;
@@ -71,9 +71,9 @@ pub struct ImageInput {
     #[cozy(choices(1, 2, 4), default = 4)]
     pub megapixels: i64,
     pub seed: Option<u64>,
-    #[cozy(default)]
+    #[cozy(default, hidden)]
     pub boxes: BTreeMap<String, Vec<f64>>,
-    #[cozy(type_json = KLEIN_REGIONS_TYPE_JSON)]
+    #[cozy(hidden, type_json = KLEIN_REGIONS_TYPE_JSON)]
     pub regions: Option<Vec<Value>>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
@@ -86,7 +86,7 @@ pub struct UpscaleInput {
     pub image: StagedMedia,
     #[cozy(choices(2, 4), default = 4)]
     pub megapixels: i64,
-    #[cozy(default = 0.35, gt = 0.0, le = 1.0, advanced)]
+    #[cozy(default = 0.35, gt = 0.0, le = 1.0, hidden)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }
@@ -224,7 +224,7 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 ];
 
 const PROMPTING: PromptingSpec = PromptingSpec {
-    dialect: "natural",
+    form: Some(PromptForm::Words),
     edit_first: true,
     capabilities: &["t2i", "edit", "ref", "typography"],
     styles: &["realistic", "cinematic", "illustration", "typography"],

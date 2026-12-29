@@ -1,6 +1,8 @@
 // Incremental DOM/a11y bridge (name overlays, screen-reader card list, live selection announcements,
 // hover tooltip text, world transform/fade sync, and `canvasAt` hit-test) extracted from Stage.tsx.
 import { isRenderAsked, type CanvasStore, type ElementNode, type NodeRecord } from "../CanvasStore"
+import { formatRenderFailure } from "../../ui/errorCopy"
+import { whyFailed } from "../shown"
 import { SAID, unseenSaid, viewState } from "../StateDot"
 import type { Board } from "./Board"
 import type { Hit } from "./CardView"
@@ -25,7 +27,8 @@ export interface NameOverlay {
 export const dotsSaid = (view: NodeRecord): string => {
   const state = viewState(view)
   const count = view.asset?.unseen?.length ?? 0
-  return [state && state !== "unseen" ? SAID[state] : "", count ? unseenSaid(count, view.asset?.noun ?? "version") : ""]
+  const why = state === "failed" ? whyFailed(view) : null
+  return [why ? formatRenderFailure(view.localName, why).headline.replace(/\.$/, "") : state && state !== "unseen" ? SAID[state] : "", count ? unseenSaid(count, view.asset?.noun ?? "version") : ""]
     .filter(Boolean)
     .join(". ")
 }

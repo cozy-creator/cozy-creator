@@ -101,10 +101,18 @@ impl ArenaSlice {
     /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `unwritten` values: past
     /// any arena, each with bytes of its own.
     const OUTSIDE: u64 = 1 << 60;
+    /// Where the places in page-locked RAM start, of what [`OpKind::ToRam`] leaves there: past all of the others.
+    const RAM: u64 = 1 << 61;
 
-    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody an `unwritten` value.
+    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, RAM what waits there, and nobody an
+    /// `unwritten` value.
     pub const fn is_outside(&self) -> bool {
         self.offset >= Self::OUTSIDE
+    }
+
+    /// Where this lies in the step's page-locked RAM, if it waits there.
+    pub const fn in_ram(&self) -> Option<u64> {
+        self.offset.checked_sub(Self::RAM)
     }
 
     /// Checked exclusive end offset (`offset + len`).
@@ -146,6 +154,10 @@ pub struct ArenaLayout {
     pub peak_workspace_bytes: u64,
     pub total_arena_bytes: u64,
     pub vmm_window_bytes: u64,
+    /// The page-locked RAM for what waits there ([`OpKind::ToRam`]). Values whose times don't meet share their bytes, as in
+    /// the arena.
+    #[serde(default)]
+    pub ram_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +172,20 @@ struct AllocItem {
     len: u64,
     first_def: usize,
     last_use: usize,
+}
+
+/// The most bytes of `items` that are held at once in a step of so many nodes: no packing takes less.
+fn most_held(items: &[AllocItem], nodes: usize) -> u64 {
+    let (mut begins, mut ends) = (vec![0; nodes + 2], vec![0; nodes + 2]);
+    for item in items {
+        begins[item.first_def.min(nodes + 1)] += item.len;
+        ends[(item.last_use + 1).min(nodes + 1)] += item.len;
+    }
+    let held = begins.iter().zip(&ends).scan(0_u64, |held, (begins, ends)| {
+        *held = (*held + begins).saturating_sub(*ends);
+        Some(*held)
+    });
+    held.max().unwrap_or(0)
 }
 
 /// A place for each of `items`, in their order: the smallest gap that is free as long as it lives, or the end.
@@ -287,6 +313,9 @@ fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
         .map(|val| Ok((val.id, val.desc.byte_len().map_err(|e| PlanError::InvalidGraph(e.to_string()))?)))
         .collect()
 }
+
+/// How often a tight step whose results may take their operands' places is packed, at 10 ms for a step of 3,000 values.
+const PACKED_AGAIN: usize = 5;
 
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
@@ -568,6 +597,7 @@ fn allocate_arena_from_byte_lens(
 
     // 3. Best-fit interval coloring in 1D checked byte space.
     let mut slices = place(&items, base_va, align_bytes)?;
+    let by_size = items.clone();
     if pack_again {
         // Among values of about the same size, those that live longest first: short ones between them leave holes.
         let mut others = items.clone();
@@ -575,6 +605,27 @@ fn allocate_arena_from_byte_lens(
         let packed = place(&others, base_va, align_bytes)?;
         if highest_end(&packed)? < highest_end(&slices)? {
             (items, slices) = (others, packed);
+        }
+    }
+    if over_operands {
+        // From the end of the step to its start: what is joined from large values finds its place first, and they lie around it. Or
+        // by size again. Then the largest of what found no room below the most that is held at once gets its place before all
+        // others, a few times. H3's 15 s by a clip of 15 s take 5.0 GiB that way instead of 5.9 (cr-732).
+        let held = most_held(&items, graph.nodes.len());
+        let mut from_the_end = items.clone();
+        from_the_end.sort_by_key(|item| std::cmp::Reverse((item.first_def, item.len)));
+        for mut order in [from_the_end, by_size] {
+            for _ in 0..PACKED_AGAIN {
+                let packed = place(&order, base_va, align_bytes)?;
+                let above = (0..order.len()).filter(|&at| packed[at].offset + packed[at].len > held);
+                let largest = above.max_by_key(|&at| (order[at].len, std::cmp::Reverse(at)));
+                if highest_end(&packed)? < highest_end(&slices)? {
+                    (items, slices) = (order.clone(), packed);
+                }
+                let Some(largest) = largest else { break };
+                let first = order.remove(largest);
+                order.insert(0, first);
+            }
         }
     }
     let mut value_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
@@ -627,8 +678,23 @@ fn allocate_arena_from_byte_lens(
         ws.len *= (best.0 / ws.len).min(rows.unwrap_or(1).max(1) as u64);
     }
 
+    let mut in_ram: Vec<AllocItem> = Vec::new();
+    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.in_ram(val)) {
+        let len = value_byte_lens.get(&val).copied().ok_or_else(|| PlanError::InvalidGraph(format!("missing byte length for value {val}")))?;
+        let (first_def, last_use) = intervals.get(&val).copied().unwrap_or((0, 0));
+        in_ram.push(AllocItem { kind: AllocItemKind::Value(val), len, first_def, last_use });
+    }
+    in_ram.sort_by_key(|item| (std::cmp::Reverse(item.len), item.first_def));
+    let places = place(&in_ram, 0, align_bytes)?;
+    let ram_bytes = highest_end(&places)?;
+    for (item, at) in in_ram.iter().zip(places) {
+        if let AllocItemKind::Value(val) = item.kind {
+            value_slices.insert(val, ArenaSlice { offset: ArenaSlice::RAM + at.offset, ..at });
+        }
+    }
+
     let mut outside = ArenaSlice::OUTSIDE;
-    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.has_no_room(val, target)) {
+    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.has_no_room(val, target) && !graph.in_ram(val)) {
         let len = value_byte_lens.get(&val).copied().ok_or_else(|| {
             PlanError::InvalidGraph(format!("missing byte length for value {val}"))
         })?;
@@ -670,6 +736,7 @@ fn allocate_arena_from_byte_lens(
         peak_workspace_bytes,
         total_arena_bytes,
         vmm_window_bytes,
+        ram_bytes,
     })
 }
 
@@ -1866,7 +1933,8 @@ pub fn plan_residency_ladder_with_policy(
     let mut try_push_tier = |mode: ResidencyMode,
                              resident: usize,
                              ring_slots: usize,
-                             striped: Option<usize>|
+                             striped: Option<usize>,
+                             keeps_scratch: bool|
      -> Result<bool, PlanError> {
         if super::cancel::requested() { return Err(PlanError::Cancelled); }
         if candidates_evaluated >= policy.max_candidates {
@@ -1906,6 +1974,10 @@ pub fn plan_residency_ladder_with_policy(
                 let strictly_smaller = tiers.last().is_none_or(|prev| with_scratch < prev.peak_total);
                 if with_scratch <= cap && strictly_smaller {
                     (raw_quant_scratch, quant_scratch_vmm, with_scratch)
+                } else if keeps_scratch && tiers.last().is_some_and(|prev| prev.quant_scratch_vmm > 0) {
+                    // Without it norms and gates round to BF16 before they go to 8 bits, and the same seed gives another
+                    // picture. Plans that stream more blocks come first, and what goes without it last (cr-780).
+                    return Ok(false);
                 } else {
                     (0, 0, base_peak)
                 }
@@ -2028,9 +2100,9 @@ pub fn plan_residency_ladder_with_policy(
         {
             false
         } else {
-            let kept = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?;
+            let kept = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None, true)?;
             if kept {
-                try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None)?;
+                try_push_tier(ResidencyMode::FullResident, num_blocks, 0, None, true)?;
             }
             kept
         }
@@ -2056,7 +2128,7 @@ pub fn plan_residency_ladder_with_policy(
             };
             for resident_blocks in (1..=max_k).rev() {
                 let mode = ResidencyMode::PartialResidentPin { resident_blocks, ring_slots: 2 };
-                try_push_tier(mode, resident_blocks, 2, None)?;
+                try_push_tier(mode, resident_blocks, 2, None, true)?;
             }
         }
     }
@@ -2069,12 +2141,24 @@ pub fn plan_residency_ladder_with_policy(
             0,
             2,
             None,
+            true,
         )?;
     }
 
     // Tier 4: SingleSlot (1 block resident at a time).
     if policy.allow_single_slot && num_blocks >= 1 {
-        try_push_tier(ResidencyMode::SingleSlot, 0, 1, None)?;
+        try_push_tier(ResidencyMode::SingleSlot, 0, 1, None, true)?;
+    }
+    // The smallest once more without the scratch, before the step would find no plan at all. A single block takes as much in a slot
+    // as if it stays, and would be copied for every step.
+    let smallest = [
+        (policy.allow_single_slot && num_blocks >= 2, ResidencyMode::SingleSlot, 0, 1),
+        (policy.allow_double_buffered && num_blocks >= 2, ResidencyMode::FullDoubleBuffered { ring_slots: 2 }, 0, 2),
+        (policy.allow_full_resident, ResidencyMode::FullResident, num_blocks, 0),
+        (policy.allow_single_slot && num_blocks >= 1, ResidencyMode::SingleSlot, 0, 1),
+    ];
+    if let Some((_, mode, resident, ring_slots)) = smallest.into_iter().find(|(allowed, ..)| *allowed) {
+        try_push_tier(mode, resident, ring_slots, None, false)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
@@ -2086,6 +2170,7 @@ pub fn plan_residency_ladder_with_policy(
                 0,
                 ring_for_striped,
                 Some(at),
+                false,
             )?;
         }
     }

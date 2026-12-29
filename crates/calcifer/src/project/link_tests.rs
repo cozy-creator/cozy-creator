@@ -1,8 +1,8 @@
 //! cl-1761: a file that comes from a link has its row in the queue, and can be stopped there.
 use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
-    net::TcpListener,
-    sync::mpsc,
+    net::{TcpListener, TcpStream},
+    sync::{LazyLock, Mutex, mpsc},
 };
 
 use api::calcifer::OperationKind;
@@ -11,18 +11,41 @@ use serde_json::json;
 
 use super::migrate_tests::build_test_api;
 
+type Asked = (String, TcpStream);
+
+/// The one local origin of these tests, as a process declares its local origins once. What's asked under `folder` comes to whoever has the
+/// receiver: its path, and where to answer it.
+pub(super) fn served(folder: &str) -> (String, mpsc::Receiver<Asked>) {
+    static FOLDERS: Mutex<Vec<(String, mpsc::Sender<Asked>)>> = Mutex::new(vec![]);
+    static ORIGIN: LazyLock<String> = LazyLock::new(|| {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        std::thread::spawn(move || {
+            for socket in server.incoming().flatten() {
+                let head: Vec<String> = BufReader::new(&socket).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+                let Some(path) = head.first().and_then(|line| line.split(' ').nth(1)) else { continue };
+                if let Some((_, taker)) = FOLDERS.lock().unwrap().iter().find(|(folder, _)| path.starts_with(folder.as_str())) {
+                    let _ = taker.send((path.to_owned(), socket));
+                }
+            }
+        });
+        origin
+    });
+    let (taker, asked) = mpsc::channel();
+    FOLDERS.lock().unwrap().push((folder.to_owned(), taker));
+    (format!("{}{folder}", *ORIGIN), asked)
+}
+
 /// Serves `file` at the link returned, once for each sender: half of it, and the rest when told to. After those it only says that it has
-/// 1 GB. One server for all, as a process declares its local origins once.
+/// 1 GB.
 fn half_a_file<const N: usize>(file: Vec<u8>) -> (String, [mpsc::Sender<()>; N]) {
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", server.local_addr().unwrap());
-    tensorfs::fetch::declare_local([&origin]).unwrap();
+    let (harbour, asked) = served("/harbour/");
     let mut tell = vec![];
     let told: Vec<_> = (0..N).map(|_| { let (rest, told) = mpsc::channel(); tell.push(rest); told }).collect();
     std::thread::spawn(move || {
         let answers = |length: usize| {
-            let (mut socket, _) = server.accept().unwrap();
-            let _asked: Vec<String> = BufReader::new(&socket).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            let (_, mut socket) = asked.recv().unwrap();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
             socket
         };
@@ -36,7 +59,7 @@ fn half_a_file<const N: usize>(file: Vec<u8>) -> (String, [mpsc::Sender<()>; N])
         }
         let _ = answers(1 << 30).read(&mut [0]);
     });
-    (format!("{origin}/harbour/lantern.png?key=secret"), tell.try_into().unwrap())
+    (format!("{harbour}lantern.png?key=secret"), tell.try_into().unwrap())
 }
 
 /// What a link's file is, is told by how it begins: a PNG's header, 96 by 64, and nothing to draw.

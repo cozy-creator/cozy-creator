@@ -395,21 +395,6 @@ impl<'r> Request<'r> {
             .map(|meta| meta.encoding)
     }
 
-    /// Query the total encoded device byte footprint of all weights mounted in `slot`
-    /// (deduplicating aliased logical keys that share the same physical tensor).
-    pub fn slot_weight_bytes(&self, slot: &str) -> AuthorResult<u64> {
-        self.check_cancelled()?;
-        let h = self.host.borrow();
-        h.weight_resolver()
-            .slot_weight_bytes(slot)
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::slot_weight_bytes".into(),
-                detail: format!(
-                    "weight slot '{slot}' is not mounted or does not report slot bytes"
-                ),
-            })
-    }
-
     /// Attach structured JSON output metadata to the active request receipt.
     pub fn set_output_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
@@ -789,11 +774,30 @@ impl<'r> Request<'r> {
         Pending::ready(res)
     }
 
-    /// Create a request-scoped 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral
-    /// `DiskTier`) backed by Strassen's `DeviceTensorStore` and `varena::PinnedHostBudget`
-    /// (`cr-577`).
+    /// What the card has beside the tensors there are and one run of `f` with its inputs, outputs and weights, if all else
+    /// leaves, in bytes. `f` returns all that the run will: an output keeps its place in the working memory to the end.
+    pub fn most_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], f: F) -> AuthorResult<u64>
+    where
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Vec<Value<'g>>>,
+    {
+        let host = self.host.borrow();
+        host.most_beside(&Ops::record_multi_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?)
+    }
+
+    /// Whether one run of `f` has room on the card beside the tensors there are, if need be with its weights coming block by block
+    /// and its attention in groups of heads. For a model that can compute the same in two ways, one of which needs less memory.
+    pub fn fits<F>(&mut self, inputs: &[(&str, TensorDesc)], f: F) -> AuthorResult<bool>
+    where
+        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Vec<Value<'g>>>,
+    {
+        let host = self.host.borrow();
+        host.fits(&Ops::record_multi_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?)
+    }
+
+    /// Create a request-scoped KV cache (on the card and in pinned host RAM) backed by Strassen's
+    /// `DeviceTensorStore` and `varena::PinnedHostBudget` (`cr-577`).
     ///
-    /// All VRAM, pinned host RAM, and ephemeral disk scratch files are reclaimed automatically
+    /// All VRAM and pinned host RAM are reclaimed automatically
     /// when the returned [`KvCache<'r>`] is dropped (including on error or panic unwind).
     pub fn create_kv_cache(&mut self, mut cfg: KvCacheConfig) -> AuthorResult<KvCache<'r>> {
         self.check_cancelled()?;
@@ -801,9 +805,6 @@ impl<'r> Request<'r> {
         let (cache_id, kv_drop_queue) = {
             let mut h = self.host.borrow_mut();
             h.reclaim_dropped_handles();
-            if cfg.disk_dir.is_none() {
-                cfg.disk_dir = h.work_dir();
-            }
             let cid = h.create_kv_cache(cfg.clone())?;
             (cid, h.kv_drop_queue())
         };

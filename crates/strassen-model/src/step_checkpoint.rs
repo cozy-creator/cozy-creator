@@ -118,7 +118,7 @@ pub fn checked_grid_area(h: u32, w: u32, op: &str) -> AuthorResult<usize> {
 
 /// Validate checkpoint reference grid count, per-grid divisibility by `cell_divisor`, positive
 /// token count divisible by `token_multiple`, and overflow-safe summed token count.
-pub fn validate_ref_grids_tokens(
+pub(crate) fn validate_ref_grids_tokens(
     ref_grids: &[(u32, u32)],
     expected_count: usize,
     max_count: usize,

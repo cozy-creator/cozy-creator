@@ -180,12 +180,46 @@ rewriter?: string | null,
 /**
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
-inferred_params?: { [key in string]: JsonValue }, };
+inferred_params?: { [key in string]: JsonValue },
+/**
+ * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+ */
+shot?: string | null, };
+
+/**
+ * A render waiting on a person's own computer for their word on what it downloads there first (cl-1762): once, on how much Cozy's models
+ * may take of it; after that only where they allowed less than Cozy needs to run well. A rental never waits for it.
+ */
+export type Asks = {
+/**
+ * `Cozy keeps its models on this computer, up to 100 GB.` Or `This downloads 19 GB first (FLUX.3 Klein).`
+ */
+line: string,
+/**
+ * What is free, what the models take, and what this render downloads.
+ */
+detail: string,
+/**
+ * What it downloads: `19 GB`.
+ */
+size: string,
+/**
+ * The budget to agree to, or to change. None: there's one.
+ */
+budget?: Budget | null,
+/**
+ * `NoRoom::missed`.
+ */
+missed?: MissedRental | null, };
 
 /**
  * An asset: a stable name holding a set of files.
  */
-export type Asset = { name: string, standing: Standing,
+export type Asset = { name: string,
+/**
+ * Stable immutable box identity from `project.db`, preserved across renames.
+ */
+id?: string, standing: Standing,
 /**
  * The runs making a version of it now (`GET /v1/runs/{id}` says how far).
  */
@@ -218,6 +252,14 @@ last_number: number,
  * Each one's hash prefix, what a box's `approved` names it by.
  */
 prefixes?: Array<VersionPrefix>,
+/**
+ * The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
+ */
+films?: Array<ShotFilm>,
+/**
+ * What a render of it makes. Only of a video whose timeline is made shot by shot.
+ */
+will_make?: WillMake | null,
 /**
  * The version that is its state.
  */
@@ -347,7 +389,11 @@ export type AssetDeleted = { name: string, at?: Card | null, };
 /**
  * What a write of an asset answers: its name, and its ETag from here on.
  */
-export type AssetMade = { name: string, etag: string,
+export type AssetMade = { name: string,
+/**
+ * Stable immutable box identity from `project.db`.
+ */
+id?: string, etag: string,
 /**
  * Each of its `moves` another wrote since, left as it is: its row now (null: none).
  */
@@ -421,7 +467,11 @@ covered?: ProjectEventCursor | null, };
  * ambiguous while its create is answered, booting, or replanning between attempts. Times are
  * the Hub's clock (unix ms).
  */
-export type Attempt = { number: number, state: string, started_at_ms?: number | null, last_progress_at_ms?: number | null, observed_at_ms: number,
+export type Attempt = { number: number, state: string,
+/**
+ * The phase of its boot and what it's at, in the Hub's words: `runtime: machine: rc-autoupdate`. `Machine::boot` says it for people.
+ */
+phase?: string | null, started_at_ms?: number | null, last_progress_at_ms?: number | null, observed_at_ms: number,
 /**
  * The attempt this one replaced: its number, why it failed, and when.
  */
@@ -543,7 +593,28 @@ builtin?: boolean,
 /**
  * Whether this Hub release carries a `.wasm` package artifact (false for legacy Python packages).
  */
-wasm?: boolean, };
+wasm?: boolean,
+/**
+ * The Cozy that every release of it needs, if this one isn't: `Cozy 0.31.0 or newer`.
+ */
+needs_cozy?: string,
+/**
+ * Whether installing it updates Cozy first.
+ */
+updates_cozy?: boolean, };
+
+/**
+ * What Cozy's models may take in all on a person's own computer (`machine.models_budget`), as it's offered to them.
+ */
+export type Budget = { offered_bytes: number,
+/**
+ * The disk allows no more.
+ */
+most_bytes: number,
+/**
+ * With less than this Cozy asks before each download.
+ */
+enough_bytes: number, };
 
 /**
  * Who made a change to a project: the page (`client` names its tab), the CLI, a chat box of the project (`client` is its name), or another client of the API.
@@ -823,6 +894,11 @@ moves?: { [key in string]: Card }, placed?: { [key in string]: number }, };
 export type CopyOf = { from: string, at?: Card | null, };
 
 /**
+ * `cozy/update`'s result.
+ */
+export type CozyUpdated = { from: string, to: string, installed?: InstalledPackage | null, };
+
+/**
  * A `cozy/cut` asset's film at the project's root (`GET /v1/projects/{id}/cuts/{cut}`; its timeline
  * beside it, `<name>.otio`): its file, when it was last cut and how many frames long at `fps`
  * (None: not yet), the takes it retimed to that rate (`<asset> (<fps> fps)`), and what it cuts that
@@ -835,6 +911,36 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
+ * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
+ */
+export type Deleted = { items: Array<DeletedItem>,
+/**
+ * Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+ */
+synced?: boolean, };
+
+/**
+ * A deleted box, or with `take` one take of a box that's there.
+ */
+export type DeletedItem = { id: string, name: string, take?: number | null, noun?: string | null, at_ms: number,
+/**
+ * When its files go for good; none for a take, which stays until the project's space is freed.
+ */
+gone_ms?: number | null,
+/**
+ * What it shows, by hash.
+ */
+file?: string | null,
+/**
+ * How many takes come back with it.
+ */
+takes: number,
+/**
+ * The start of a box's words.
+ */
+words?: string | null, };
+
+/**
  * A dev build by content: a wheel named `<distribution>-<version>-….whl`, or a `cozy` binary and
  * the release it says it is (`cozy --version`), when it says one.
  */
@@ -844,6 +950,24 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
  * Content's name on the wire: `sha256:` and 64 lowercase hex characters.
  */
 export type Digest = string;
+
+export type DirectorCleared = { box_id: string, cleared: number, };
+
+export type DirectorSend = { message: string, pasted?: Array<[number, number]>, on?: Array<On>, hub?: string, agreed?: Agreed | null, };
+
+export type DirectorSendReply = { box_id: string, box_name: string, turn: DirectorTurnView, turns_added: Array<DirectorTurnView>, timeline_committed: boolean, retry_exhausted: boolean, running: boolean, timeline_etag: string, sync_cursor: TimelineSyncCursor, };
+
+export type DirectorStopped = { box_id: string, stopped: boolean, turn_id?: string | null, };
+
+export type DirectorThread = { box_id: string, box_name: string, turns: Array<DirectorTurnView>, sync_cursor?: TimelineSyncCursor | null, running: boolean, active_turn_id?: string | null, timeline_etag: string, };
+
+export type DirectorTurnView = { turn_id: string, ord: number, after_id?: string | null, at_ms: number, user_text: string, pasted?: Array<[number, number]>, answer_text: string, calls?: Array<Called>, ended?: string, timeline_committed: boolean, undo_tag?: string | null, };
+
+/**
+ * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
+ * (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
+ */
+export type DiskFull = { line: string, models: Array<Removable>, };
 
 /**
  * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
@@ -1177,12 +1301,20 @@ names?: Array<string>,
 /**
  * The page's own ids for the edit (`Cozy-Edit`), which undo and redo take as well as `id`.
  */
-edits?: Array<string>, undone?: Undone | null, };
+edits?: Array<string>, undone?: Undone | null,
+/**
+ * History scope (`"canvas"` for canvas-level edits, `"node:<box_id>"` for single-node internal edits).
+ */
+scope?: string, };
 
 /**
- * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
+ * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next (optionally scoped).
  */
-export type HistoryStep = { entry?: string | null, edit?: string | null, };
+export type HistoryStep = { entry?: string | null, edit?: string | null,
+/**
+ * Optional history scope (`"canvas"` or `"node:<box_id>"`). When set without `entry`/`edit`, steps strictly within this scope.
+ */
+scope?: string | null, };
 
 /**
  * What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
@@ -1230,7 +1362,11 @@ moves?: { [key in string]: Card }, placed?: { [key in string]: number }, };
 /**
  * What an import made: the element's name, its file's hash, the field that names one of its type (`image`, `video`, `audio`), and its path in the project.
  */
-export type Imported = { name: string, sha256: string, field: string, path: string,
+export type Imported = { name: string,
+/**
+ * Stable immutable box identity from `project.db`.
+ */
+id?: string, sha256: string, field: string, path: string,
 /**
  * Its bytes were in `files/` already, so nothing was copied.
  */
@@ -1239,6 +1375,11 @@ already?: boolean,
  * Each of its `moves` another wrote since, left as it is: its row now (null: none).
  */
 kept?: { [key in string]: Card | null }, };
+
+/**
+ * `POST /v1/packages/install`'s answer.
+ */
+export type InstallAnswer = { cozy: string, run: Run, } | InstalledPackage;
 
 /**
  * `POST /v1/packages/install`: install a `.wasm` package from a local path, inline base64 module, or TensorHub release.
@@ -1344,7 +1485,11 @@ tools: Array<string>,
 /**
  * Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
  */
-removable: boolean, };
+removable: boolean,
+/**
+ * Why an install took this release and not the newest.
+ */
+note?: string | null, };
 
 /**
  * `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.
@@ -1480,6 +1625,16 @@ name: string, path: string, used_at_ms: number,
 busy?: boolean, };
 
 /**
+ * One of them: its path in the project, what it is, and the run that made it.
+ */
+export type Leftover = { path: string, sha256: string, media_type: string, bytes: number, made_at_ms: number, run: string, };
+
+/**
+ * `GET /v1/projects/{id}/leftovers`: files that the project's renders made and nothing in it uses any more, the newest first.
+ */
+export type Leftovers = { files: Array<Leftover>, bytes: number, };
+
+/**
  * One named leg of a stage, and its time.
  */
 export type Leg = { name: string, ms: number, };
@@ -1598,7 +1753,7 @@ status?: MachineStatus | null,
  */
 unreachable?: string | null, unreachable_since_ms?: number | null,
 /**
- * A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
+ * How far a booting rental is, for people; what `local` downloads for its graphics card, while it does.
  */
 boot?: string | null,
 /**
@@ -1667,6 +1822,10 @@ held?: string | null,
  * hold is what was asked, this what it runs (cl-1196).
  */
 unheld?: string | null,
+/**
+ * On `local`, while its machine doesn't run: its disk is full (cl-1857).
+ */
+disk_full?: DiskFull | null,
 /**
  * What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
  */
@@ -1738,6 +1897,10 @@ disk_room_bytes: number,
  * What a download leaves free there (`machine::Disk::reserve_bytes`): 50 GB on a person's own computer (cl-1762).
  */
 disk_leaves_bytes: number,
+/**
+ * The most that models may take there, as its person set it (`machine.models_budget`); 0: not set.
+ */
+disk_budget_bytes: number,
 /**
  * The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
  * has room.
@@ -2126,7 +2289,11 @@ releases: Array<ModelRelease>,
 /**
  * Newest first; empty to anyone but the model's members.
  */
-checkpoints: Array<ModelCheckpoint>, };
+checkpoints: Array<ModelCheckpoint>,
+/**
+ * The Hub isn't answering: this is what this computer keeps of its card, without its releases.
+ */
+kept?: boolean, };
 
 /**
  * `PATCH /v1/models/{org}/{name}`: the fields its owner sets, each absent one kept. An empty or `none` family
@@ -2216,7 +2383,11 @@ total: number,
 /**
  * How many matched beyond those shown.
  */
-older: number, };
+older: number,
+/**
+ * The Hub isn't answering: these are the models that this computer keeps the cards of. There may be newer versions, and others.
+ */
+kept?: boolean, };
 
 /**
  * A retained model release whose public availability was withdrawn.
@@ -2292,7 +2463,7 @@ export type NoMachine = {
  */
 needs: string,
 /**
- * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+ * Why, once: `This computer has no GPU, and this needs one: render it on a new rental.`
  */
 line: string, };
 
@@ -2337,6 +2508,10 @@ models?: Array<Removable>,
  * (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
  */
 rewriter?: string | null,
+/**
+ * It's what the models may take that has no room for it, not the disk: the budget that would.
+ */
+budget?: Budget | null,
 /**
  * The machine that was rented for it and never came up, until it's sent again.
  */
@@ -2543,6 +2718,11 @@ sha256?: Digest | null,
  */
 url?: string | null,
 /**
+ * The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+ * files are readable only while it's open.
+ */
+file?: string | null,
+/**
  * A picture's or video's size, measured as this revision landed.
  */
 width?: number | null, height?: number | null,
@@ -2744,7 +2924,12 @@ preview?: number | null,
  * The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
  * installs first: its box and row say it waits and link there, and show no bytes of their own.
  */
-waiting_on?: Array<string>, };
+waiting_on?: Array<string>,
+/**
+ * The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+ * terminal. The page's rows say each download's own.
+ */
+fetched?: number, to_fetch?: number, };
 
 /**
  * `GET /v1/projects/{id}/address`: project identity without evaluating its assets; accepts a containing directory.
@@ -2986,9 +3171,17 @@ no_room?: NoRoom | null,
  */
 no_machine?: NoMachine | null,
 /**
+ * It waits for a person's word before it downloads anything to their computer.
+ */
+asks?: Asks | null,
+/**
  * It waits for rewrites: its own prompt's, or those of others it goes with.
  */
-rewriting: boolean, };
+rewriting: boolean,
+/**
+ * What it downloads before it begins, and from where: `Source from desk`.
+ */
+fetching?: string | null, };
 
 /**
  * One thing an ask queued, and the names ahead of it.
@@ -3112,7 +3305,7 @@ detail?: string,
  */
 next?: Array<string>,
 /**
- * With `machine_disk_full`, of a run that began nothing: the bytes its models still take there (cl-1762).
+ * With `machine_disk_full`, of a run that began nothing, and with `download_unagreed`: the bytes its models still take there (cl-1762).
  */
 needs_bytes?: number, };
 
@@ -3346,6 +3539,11 @@ checkpoints: Array<string>, gpus: Array<number>,
  * `host` or `gpu`.
  */
 level: string, };
+
+/**
+ * `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+ */
+export type Restored = { name: string, was?: string | null, take?: number | null, };
 
 /**
  * A run sent again, its machine lost under it or its GPU failed (cl-1132, cl-935): "attempt 2 of 3: stand-r shut down".
@@ -3694,7 +3892,16 @@ pasted?: Array<[number, number]>,
  */
 character_look?: string | null,
 /**
- * Render the selected edit by stable span ID, keeping the source outside the interval.
+ * One shot of the box's timeline alone, and before it only those whose picture it needs and that have no film. The video is put together again
+ * if nothing of it is missing.
+ */
+video_shot?: string | null,
+/**
+ * The shots its asker was told it makes (`WillMake`). If it would make another one, it's refused and nothing is sent.
+ */
+video_makes?: Array<string> | null,
+/**
+ * Legacy v1 alias for `video_shot`: render one saved span by stable ID.
  */
 video_span?: string | null,
 /**
@@ -3723,6 +3930,10 @@ agreed?: Agreed | null,
  */
 rewriter?: string | null,
 /**
+ * Within a budget that's set it downloads to this computer without asking, however small that is: a terminal says so and goes on.
+ */
+downloads?: boolean,
+/**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean, };
@@ -3740,14 +3951,9 @@ export type Said = { level: NoteLevel, message: string, names?: Array<string>, }
 export type Sent = { "file": Digest } | { "tree": Digest };
 
 /**
- * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
+ * `GET /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
  */
 export type Settings = {
-/**
- * Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
- * outputs or names, and nothing that says who ran it (cl-1006).
- */
-send_performance_data: boolean,
 /**
  * Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
  */
@@ -3769,6 +3975,35 @@ entries?: Array<ConfigEntry>, };
  * `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
  */
 export type ShareMachine = { tier?: PeerTier | null, ttl_secs?: number | null, };
+
+/**
+ * The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
+ */
+export type ShotFilm = { id: string,
+/**
+ * The shot's id in the plan.
+ */
+shot: string,
+/**
+ * 1, 2, 3 of its box's films.
+ */
+number: number,
+/**
+ * Its shot plays it.
+ */
+plays?: boolean,
+/**
+ * It was made for what its shot says now. The shot is made again by a render if the film it plays wasn't.
+ */
+suits?: boolean,
+/**
+ * Where in the file its shot begins, and how many of its frames are the shot's.
+ */
+offset: number, holds: number,
+/**
+ * The length its shot had as it was made: a longer one needs another film.
+ */
+frames: number, seed?: number | null, created_at_ms?: number | null, execution_ms?: number | null, run?: number | null, main?: MainFile | null, };
 
 /**
  * `DELETE /v1/account`, or a finished `SignOutEverywhere`: this computer's key is erased,
@@ -3948,7 +4183,11 @@ export type TakeNow = { id: string,
 /**
  * The number it lands with. None: this computer makes it, and numbers it as it lands.
  */
-number?: number | null, queued?: boolean, run?: number | null,
+number?: number | null,
+/**
+ * When this take was asked, in epoch milliseconds.
+ */
+created_at_ms?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
@@ -4029,6 +4268,18 @@ export type TargetFunction = { function: string, description?: string, };
  */
 export type TimelineNow = { fps: number, tracks: Array<TrackNow>, };
 
+export type TimelineSyncCursor = { last_seen_op_id: number, last_seen_undone_uids?: { [key in string]: number }, last_seen_timeline?: JsonValue | null, last_seen_etag: string, };
+
+export type ToMake = {
+/**
+ * The shots it makes, by id, in the order they're made. None: the films are there.
+ */
+shots: Array<string>,
+/**
+ * Why it can't be asked now.
+ */
+refused?: string | null, };
+
 /**
  * One tool, as `GET /v1/tools` lists it: what it makes and what its box asks for.
  */
@@ -4069,6 +4320,10 @@ installs?: string | null,
  * From a dev home's packages checkout (xs-195): its branch and commit, `rc/0.26.0 @ 1a2b3c4d`.
  */
 source?: string | null,
+/**
+ * What its package says it needs of cozy that this one isn't: `Cozy 0.31.0 or newer`. It runs all the same.
+ */
+lacks_cozy?: string | null,
 /**
  * What its box asks for, in its struct's order.
  */
@@ -4155,6 +4410,10 @@ prose?: boolean,
  * `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
  */
 hidden?: boolean,
+/**
+ * Opts into LLM invocation-parameter inference when left unset (`#[cozy(inferable)]`).
+ */
+inferable?: boolean,
 /**
  * A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
  */
@@ -4502,12 +4761,20 @@ held_by?: string,
  * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
  * next unlock removes or takes in, or one Cozy moved out beside it or took into it, for the person to check and delete.
  */
-kept?: Array<string>, };
+kept?: Array<string>,
+/**
+ * The joined computers that have runs of it, if it isn't encrypted: deleting the project leaves those there.
+ */
+joined?: Array<string>, };
 
 /**
  * One version (a take, if it holds a video).
  */
 export type Version = { number: number,
+/**
+ * When this version was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null,
 /**
  * By output name.
  */
@@ -4585,7 +4852,11 @@ export type VersionPrefix = { number: number,
 /**
  * Its id: the take's that made it, from the render that asked for it on.
  */
-id?: string, prefix: string,
+id?: string,
+/**
+ * When this take was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null, prefix: string,
 /**
  * The take it picked up from.
  */
@@ -4720,7 +4991,24 @@ export type Warning = { code: string, message: string, };
 /**
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
-export type When = { field: string, values?: Array<JsonValue>, };
+export type When = { field: string, values?: Array<JsonValue>,
+/**
+ * Only the prompt's rewriter goes by it: a value that somebody set counts all the same.
+ */
+for_rewriter?: boolean, };
+
+/**
+ * What a render of a video's timeline makes, and pays for.
+ */
+export type WillMake = {
+/**
+ * Of the whole video.
+ */
+video: ToMake,
+/**
+ * Of one shot alone, by its id.
+ */
+shots: { [key in string]: ToMake }, };
 
 /**
  * What a call of a chat's would do once its person agrees (`Function::asks`).

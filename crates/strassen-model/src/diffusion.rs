@@ -18,20 +18,22 @@ use strassen::diffusion::{
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
-    crop_edit_frame_overlap_rgba8, outpaint_paste_allowed, overlap_patches, patch_places,
-    plan_unpadded_overlap_placement, prepare_unpadded_overlap_rgba8,
+    crop_edit_frame_overlap_rgba8, is_pure_outpaint, outpaint_paste_allowed, overlap_patches,
+    patch_places, plan_unpadded_overlap_placement, prepare_unpadded_overlap_rgba8,
 };
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 
 use crate::ctx::InvocationEnv;
 use crate::error::{ModelError, Result};
-use crate::geometry::{active_primary_edit_frame, prepare_conditioned_edit_frame_rgba_with_fill};
+use crate::geometry::{
+    InPlaceEditSnapback, active_primary_edit_frame, prepare_conditioned_edit_frame_rgba_with_fill,
+};
 use crate::prepare::{ImageDitResolvedLayout, ResolvedImageRef};
 
-pub const STAGE_LOADING_TEXT_ENCODER: &str = "loading text encoder";
-pub const STAGE_ENCODING_PROMPT: &str = "encoding prompt";
+pub(crate) const STAGE_LOADING_TEXT_ENCODER: &str = "loading text encoder";
+pub(crate) const STAGE_ENCODING_PROMPT: &str = "encoding prompt";
 pub const STAGE_DENOISING: &str = "denoising";
 pub const STAGE_DECODING: &str = "decoding";
 
@@ -124,6 +126,11 @@ impl SupportedPolicies {
             QuantLane::Fp8Rowwise => Self {
                 allowed_quant_preferences: &[QuantPreference::ForceFp8],
                 allowed_layer_override_lanes: &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
+                ..base
+            },
+            QuantLane::W4A8ConvRot => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceW4A8],
+                allowed_layer_override_lanes: &[QuantLane::W4A8ConvRot, QuantLane::Int8ConvRot, QuantLane::Bf16],
                 ..base
             },
             QuantLane::Nvfp4 => Self {
@@ -311,64 +318,22 @@ pub fn validate_dit_pin(
     Ok(())
 }
 
-/// Validate request-level policies and resolve `(use_int8_attn, exact_attn_layers)` for a DiT step.
-pub fn resolve_dit_attention_policy(
-    env: &InvocationEnv<'_>,
-    model_name: &str,
-    dominant_lane: QuantLane,
-    head_dim: usize,
-    target_len: usize,
-) -> Result<(bool, Vec<usize>)> {
-    let table = AttentionPolicy::from_table_for_lane(
-        ModelWorkload::ImageDit,
-        env.profile(),
-        env.engine().arch(),
-        dominant_lane,
-    );
-    let (allowed_prefs, allowed_lanes): (&'static [QuantPreference], &'static [QuantLane]) =
-        match dominant_lane {
-            QuantLane::Int8ConvRot => (&[QuantPreference::ForceInt8], &[QuantLane::Int8ConvRot]),
-            QuantLane::Fp8Rowwise => (&[QuantPreference::ForceFp8], &[QuantLane::Fp8Rowwise]),
-            QuantLane::Nvfp4 => (&[QuantPreference::ForceNvfp4], &[QuantLane::Nvfp4]),
-            QuantLane::Fp16 => (&[QuantPreference::ForceFp16], &[QuantLane::Fp16]),
-            _ => (&[QuantPreference::ForceBf16], &[QuantLane::Bf16]),
-        };
-    let int8_ok = matches!(head_dim, 64 | 128 | 256);
-    let supported = SupportedPolicies {
-        workload: ModelWorkload::ImageDit,
-        active_lane: dominant_lane,
-        allowed_attention_backends: if int8_ok {
-            &[AttentionBackend::FlashAttention, AttentionBackend::Int8Mma]
-        } else {
-            &[AttentionBackend::FlashAttention]
-        },
-        allows_lossy_profile_attention: int8_ok
-            && table.backend == AttentionBackend::Int8Mma
-            && table.dense_step_backend == AttentionBackend::Int8Mma,
-        strict_lossless_profiles_only: false,
-        allowed_quant_preferences: allowed_prefs,
-        allowed_layer_override_lanes: allowed_lanes,
-    };
-    env.validate_author_policy(model_name, &supported)?;
-    let use_int8 = match env.attention_backend() {
-        Some(AttentionBackend::Int8Mma) => int8_ok,
-        Some(AttentionBackend::FlashAttention) => false,
-        _ => {
-            int8_ok && table.backend == AttentionBackend::Int8Mma && target_len >= table.min_seq_len
-        }
-    };
-    let exact_layers = if matches!(env.attention_backend(), Some(AttentionBackend::Int8Mma)) {
-        Vec::new()
-    } else {
-        table.outlier_layers
-    };
-    Ok((use_int8, exact_layers))
+/// Resolve [`strassen::prelude::DenseAttention`] for the active request, applying any QK-norm
+/// outlier layers stored under [`crate::weights::OUTLIER_QK_LAYERS_RESOURCE_KEY`] during mount.
+pub fn resolve_dense_attention_with_outliers(
+    req: &strassen::prelude::Request<'_>,
+) -> strassen::prelude::DenseAttention {
+    let base = req.dense_attention();
+    match req.host_resource::<Vec<usize>>(crate::weights::OUTLIER_QK_LAYERS_RESOURCE_KEY) {
+        Some(layers) => base.with_outlier_layers(layers.iter().copied()),
+        None => base,
+    }
 }
 
 /// Derive a deterministic non-zero RNG stream ID (`| 1`) from ordered reference content digests
 /// so rectified-flow reference editing / multi-turn edits at the same `seed` never collide with
 /// T2I stream `0` (`self-resonance` fix from `#5418`). Returns `0` when `ref_digests` is empty.
-pub fn reference_conditioned_noise_stream(domain: &str, ref_digests: &[String]) -> u32 {
+pub(crate) fn reference_conditioned_noise_stream(domain: &str, ref_digests: &[String]) -> u32 {
     if ref_digests.is_empty() {
         return 0;
     }
@@ -560,7 +525,7 @@ pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
 }
 
 /// Convert planar `[channels, H, W]` (`channels` in `{3, 4}`) FP32 in `[-1, 1]` to RGBA8.
-pub fn planar_f32_neg1_pos1_to_rgba8(
+pub(crate) fn planar_f32_neg1_pos1_to_rgba8(
     planar: &[f32],
     channels: usize,
     width: u32,
@@ -666,33 +631,6 @@ pub fn bytes_to_vae_f16_nchw(
     )
 }
 
-/// Cover-crop resize RGB8 pixels to `(dst_w, dst_h)`, cloning unchanged if dimensions already match.
-pub fn resize_rgb8_to_canvas(
-    rgb: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-    rounding: RoundingMode,
-    op: &str,
-) -> strassen::prelude::Result<Vec<u8>> {
-    if src_w == dst_w && src_h == dst_h {
-        return Ok(rgb.to_vec());
-    }
-    resize_cover_crop_rgb8(
-        rgb,
-        src_w as usize,
-        src_h as usize,
-        dst_w as usize,
-        dst_h as usize,
-        rounding,
-    )
-    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
-        op: op.to_owned(),
-        detail: e.to_string(),
-    })
-}
-
 /// Cover-crop resize an RGBA8 reference into `(resized_rgba8, resized_white_composited_rgb8)`
 /// for dual VAE + VLM reference conditioning.
 pub fn resize_rgba8_and_white_rgb8(
@@ -737,7 +675,7 @@ pub fn resize_rgba8_and_white_rgb8(
 
 /// Emit `STAGE_ENCODING_PROMPT` when `te_slot` has a mounted native tokenizer, else
 /// `STAGE_LOADING_TEXT_ENCODER`, and return whether the native TE is active.
-pub fn enter_text_encode_stage(req: &mut strassen::prelude::Request<'_>, te_slot: &str) -> bool {
+pub(crate) fn enter_text_encode_stage(req: &mut strassen::prelude::Request<'_>, te_slot: &str) -> bool {
     let has_native_te = req.tokenizer(te_slot).is_ok();
     req.stage(if has_native_te {
         STAGE_ENCODING_PROMPT
@@ -937,6 +875,163 @@ pub fn decoded_host_tensor_to_rgba8(
     })
 }
 
+/// What becomes of the original in the finished picture of an extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginalInExtension {
+    /// Its pixels go back into their place, and the painted sides get its colour.
+    PastedBack,
+    /// It was enlarged too much to be pasted ([`outpaint_paste_allowed`]), and the picture only gets its colour. For a model that locks the latents.
+    ColourMatched,
+    LeftAsPainted,
+}
+
+impl OriginalInExtension {
+    fn put_back(self, picture: &mut [u8], canvas: &SourceImage, mask: &[u8], model: &str) -> strassen::prelude::Result<()> {
+        if self == Self::LeftAsPainted {
+            return Ok(());
+        }
+        paste_original_rgba8(picture, canvas, mask, self == Self::PastedBack).map_err(|e| {
+            strassen::prelude::AuthorError::InvalidOp { op: format!("{model}::paste_original"), detail: e.to_string() }
+        })
+    }
+}
+
+/// Post-decode outpaint paste / drift-less in-place edit snapback (`cr-667`) specification for
+/// [`finish_image_dit_edit_rgba8`] and [`finish_image_dit_edit_rgb8`].
+#[derive(Debug, Clone, Copy)]
+pub struct ImageDitEditFinish<'a> {
+    pub outpaint_mask: Option<&'a [u8]>,
+    pub edit_source: Option<&'a SourceImage>,
+    pub original: OriginalInExtension,
+    /// Optional post-decode crop box `(left, top, crop_w, crop_h)` applied after outpaint paste
+    /// and before in-place edit snapback.
+    pub crop_box: Option<(u32, u32, u32, u32)>,
+    pub snapback: InPlaceEditSnapback<'a>,
+}
+
+impl<'a> ImageDitEditFinish<'a> {
+    /// Build post-decode edit finish parameters from a standard [`ImageDitResolvedLayout`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_layout(
+        layout: &'a ImageDitResolvedLayout,
+        outpaint_mask: Option<&'a [u8]>,
+        edit_source: Option<&'a SourceImage>,
+        total_cond_refs: usize,
+        (out_w, out_h): (u32, u32),
+        blend: OutpaintBlendMode,
+        model_label: &'a str,
+    ) -> Self {
+        let interior_preserve = !layout.upscale
+            && !layout.references.is_empty()
+            && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
+        let (outpaint_mask, edit_source, original) = if let (
+            true,
+            Some(mask),
+            Some(canvas),
+            Some(frame),
+            Some(source),
+        ) = (
+            interior_preserve,
+            outpaint_mask,
+            edit_source,
+            layout.edit_frame.as_ref(),
+            layout.references.first(),
+        ) {
+            let paste = if source.src_width > 0 && source.src_height > 0 {
+                outpaint_paste_allowed(
+                    Some(mask),
+                    frame,
+                    source.src_width,
+                    source.src_height,
+                    out_w,
+                    out_h,
+                )
+            } else {
+                true
+            };
+            let original = match blend {
+                _ if paste => OriginalInExtension::PastedBack,
+                OutpaintBlendMode::LatentEarly => OriginalInExtension::ColourMatched,
+                _ => OriginalInExtension::LeftAsPainted,
+            };
+            (Some(mask), Some(canvas), original)
+        } else {
+            (None, None, OriginalInExtension::LeftAsPainted)
+        };
+        Self {
+            outpaint_mask,
+            edit_source,
+            original,
+            crop_box: layout.single_ref_crop_box,
+            snapback: InPlaceEditSnapback {
+                has_edit_target: layout.has_edit_target,
+                upscale: layout.upscale,
+                interior_preserve,
+                edit_frame: layout.edit_frame,
+                primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
+                model_label,
+            },
+        }
+    }
+}
+
+/// Apply post-decode Workflow (1) feathered outpaint paste OR `cr-667` drift-less localized
+/// in-place edit snapback (plus optional `single_ref_crop_box`) to decoded RGBA8 pixels.
+pub async fn finish_image_dit_edit_rgba8(
+    req: &mut strassen::prelude::Request<'_>,
+    mut rgba_full: Vec<u8>,
+    width: u32,
+    height: u32,
+    finish: ImageDitEditFinish<'_>,
+) -> strassen::prelude::Result<(Vec<u8>, u32, u32)> {
+    if let (Some(mask), Some(canvas)) = (finish.outpaint_mask, finish.edit_source) {
+        finish.original.put_back(&mut rgba_full, canvas, mask, finish.snapback.model_label)?;
+        Ok(crate::geometry::crop_rgba8_box(
+            rgba_full,
+            width,
+            height,
+            finish.crop_box,
+        ))
+    } else {
+        let (cropped, cw, ch) =
+            crate::geometry::crop_rgba8_box(rgba_full, width, height, finish.crop_box);
+        let snapped = crate::geometry::maybe_apply_in_place_edit_snapback_rgba8(
+            req,
+            cropped,
+            cw,
+            ch,
+            finish.snapback,
+        )
+        .await?;
+        Ok((snapped, cw, ch))
+    }
+}
+
+/// Apply post-decode Workflow (1) feathered outpaint paste OR `cr-667` drift-less localized
+/// in-place edit snapback to decoded RGB8 pixels (for RGB-native decoders such as MiniMax-H3).
+pub async fn finish_image_dit_edit_rgb8(
+    req: &mut strassen::prelude::Request<'_>,
+    rgb_full: Vec<u8>,
+    width: u32,
+    height: u32,
+    finish: ImageDitEditFinish<'_>,
+) -> strassen::prelude::Result<Vec<u8>> {
+    if let (Some(mask), Some(canvas)) = (finish.outpaint_mask, finish.edit_source) {
+        let mut rgba = strassen_media::image::rgb8_to_rgba8(&rgb_full);
+        finish.original.put_back(&mut rgba, canvas, mask, finish.snapback.model_label)?;
+        Ok(strassen_media::image::rgba8_to_rgb8(&rgba))
+    } else {
+        crate::geometry::maybe_apply_in_place_edit_snapback_rgb8(
+            req,
+            rgb_full,
+            width,
+            height,
+            finish.snapback,
+        )
+        .await
+    }
+}
+
 /// Optionally crop RGBA8 pixels to `(left, top, crop_w, crop_h)` and encode as RGBA WebP.
 pub async fn finish_rgba8_webp_output(
     req: &mut strassen::prelude::Request<'_>,
@@ -955,10 +1050,10 @@ pub async fn finish_rgba8_webp_output(
 
 /// Default fraction of denoising steps during which [`blend_flow_outpaint_velocity`] softly
 /// anchors the known original overlap region before handing final seam refinement to the DiT.
-pub const OUTPAINT_LATENT_CLAMP_FRACTION: f32 = 0.40;
+pub(crate) const OUTPAINT_LATENT_CLAMP_FRACTION: f32 = 0.40;
 
 /// Number of initial Euler steps (`1..=num_steps`) that receive latent outpaint clamping.
-pub fn outpaint_early_clamp_steps(num_steps: usize) -> usize {
+pub(crate) fn outpaint_early_clamp_steps(num_steps: usize) -> usize {
     if num_steps <= 1 {
         return 0;
     }
@@ -1008,7 +1103,7 @@ pub fn attach_flow_outpaint_tables(
 /// `(1 - w) * (x + dt * v) + w * (w_z0 * z0 + w_eps0 * eps0)` identically in both `sigma`-ward
 /// and `t`-ward conventions and commutes linearly with CFG.
 #[allow(clippy::too_many_arguments)]
-pub fn blend_flow_outpaint_velocity<'g>(
+pub(crate) fn blend_flow_outpaint_velocity<'g>(
     ops: &strassen::prelude::Ops<'g>,
     v: strassen::prelude::Value<'g>,
     x_f32: strassen::prelude::Value<'g>,
@@ -1225,18 +1320,13 @@ where
         let framed = prepare_conditioned_edit_frame_rgba_with_fill(
             rgba, src_dims, canvas_dims, cond_dims, &ef, policy.allow_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
         )?;
-        // A model that locks the latents takes the original's colour from it at any size (`paste_original_rgba8`).
-        let edit_source = framed.edit_source.filter(|_| {
-            policy.outpaint_blend == OutpaintBlendMode::LatentEarly
-                || outpaint_paste_allowed(framed.outpaint_mask.as_deref(), &ef, src_dims.0, src_dims.1, canvas_dims.0, canvas_dims.1)
-        });
         let overlap_tok_rect = (policy.outpaint_blend == OutpaintBlendMode::LatentEarly && framed.outpaint_mask.is_some())
             .then(|| overlap_patches(framed.overlap_rect, policy.patch_px))
             .flatten();
         return Ok(PreparedImageRefRgba {
             rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),
             width: cond_dims.0, height: cond_dims.1, outpaint_mask: framed.outpaint_mask,
-            overlap_tok_rect, primary_ref_rope_offset: None, edit_source,
+            overlap_tok_rect, primary_ref_rope_offset: None, edit_source: framed.edit_source,
         });
     }
     let (vae_rgba, vlm_rgb, width, height) = prep_standard(rgba, src_dims)?;
@@ -1400,6 +1490,37 @@ mod tests {
     use crate::LocalRunHarness;
     use strassen::diffusion::f32_to_bf16_bits;
     use strassen::{Engine, SmArch};
+
+    /// Above 1.25 an enlarged original isn't pasted back, but the check of the added sides still needs its canvas (cr-637).
+    #[test]
+    fn an_enlarged_original_keeps_its_canvas_and_only_gives_its_colour_where_latents_are_locked() {
+        use OriginalInExtension::{ColourMatched, LeftAsPainted, PastedBack};
+        let (width, height) = (128u32, 64u32);
+        let layout = |side: u32| ImageDitResolvedLayout {
+            effective_prompt: "Extend it.".into(), negative_prompt: String::new(), width, height, rows: 4, cols: 8, steps: 4, guidance_scale: 1.0,
+            seed: 1, turbo: true, upscale: false, denoise: 1.0, has_edit_target: true,
+            edit_frame: Some(EditFrame::rect(0.0, 0.0, 2.0, 1.0).with_preserve_interior(true)),
+            references: vec![crate::prepare::ResolvedImageRef { artifact_id: "a".into(), digest: String::new(), is_edit: true, src_width: side, src_height: side, prep_width: side, prep_height: side }],
+            init_artifact_id: None, init_digest: None, single_ref_crop_box: None, total_ref_tokens: 0,
+        };
+        let mask: Vec<u8> = (0..height * width).map(|i| if i % width < 64 { 0 } else { 255 }).collect();
+        let canvas = SourceImage::rgba8(128, 64, [200, 40, 40, 255].repeat(128 * 64)).unwrap();
+        for (side, blend, expected) in [
+            (64, OutpaintBlendMode::PixelPaste, PastedBack),
+            (64, OutpaintBlendMode::LatentEarly, PastedBack),
+            (40, OutpaintBlendMode::PixelPaste, LeftAsPainted),
+            (40, OutpaintBlendMode::LatentEarly, ColourMatched),
+        ] {
+            let layout = layout(side);
+            let finish = ImageDitEditFinish::for_layout(&layout, Some(&mask), Some(&canvas), 1, (width, height), blend, "m");
+            assert_eq!(finish.original, expected, "{side} {blend:?}");
+            assert!(finish.outpaint_mask.is_some() && finish.edit_source.is_some(), "{side} {blend:?}");
+            let painted = [180, 60, 50, 255].repeat(128 * 64);
+            let mut picture = painted.clone();
+            finish.original.put_back(&mut picture, &canvas, &mask, "m").unwrap();
+            assert_eq!(picture == painted, expected == LeftAsPainted, "{side} {blend:?}");
+        }
+    }
 
     #[test]
     fn author_request_policy_refuses_unsupported_attention_quant_and_lossy_profiles() {

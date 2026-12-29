@@ -323,16 +323,6 @@ impl NativeDiscovery {
         interface: &serde_json::Value,
         entrypoint: &str,
     ) -> Result<NativeExecutor, NativeRefusal> {
-        if let Some(req) = api::interface::cozy_req(interface) {
-            if let Err(detail) =
-                api::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION"))
-            {
-                return Err(NativeRefusal {
-                    code: "cozy_version_incompatible",
-                    detail,
-                });
-            }
-        }
         let family = classify_from_manifest(package, interface)?;
         let check_servable = entrypoint != api::interface::RECIPES;
         self.select_family_with_policy(package, family, check_servable)
@@ -775,8 +765,9 @@ mod tests {
             "package_not_runnable"
         );
         assert_eq!(
-            unified.select_for_manifest("_/flux.3-klein", &future_cozy).unwrap_err().code,
-            "cozy_version_incompatible"
+            unified.select_for_manifest("_/flux.3-klein", &future_cozy).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone()),
+            "one that's here runs, whatever cozy it says it needs"
         );
         assert_eq!(
             unified.select_runtime_for_wasm("acme/plugin").unwrap(),
@@ -1053,6 +1044,7 @@ mod tests {
             inputs: BTreeMap::new(),
             trees: BTreeMap::new(),
             sources: BTreeMap::new(),
+            strengths: BTreeMap::new(),
             unbound: BTreeMap::new(),
             weights: BTreeMap::new(),
             destination: String::new(),
@@ -1355,6 +1347,7 @@ mod tests {
                     inputs: BTreeMap::new(),
                     trees: BTreeMap::new(),
                     sources: BTreeMap::new(),
+                    strengths: BTreeMap::new(),
                     unbound: BTreeMap::new(),
                     weights: BTreeMap::new(),
                     destination: String::new(),

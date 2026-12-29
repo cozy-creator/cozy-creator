@@ -19,10 +19,11 @@ use strassen_media::edit_frame::{
     aspect_ratio_mismatches, crop_unpadded_overlap_rgb8, overlap_patches,
     plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
-use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::edit_preserve::SourceImage;
 use strassen_model::diffusion::{
-    FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    encode_image_dit_prompt, prepare_flow_outpaint_from_host,
+    FlowOutpaintDevice, ImageDitEditFinish, OriginalInExtension, apply_flow_outpaint_velocity,
+    attach_flow_outpaint_tables, encode_image_dit_prompt, finish_image_dit_edit_rgb8,
+    prepare_flow_outpaint_from_host,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -33,9 +34,8 @@ use strassen_model::{
     FlowOutpaintHost, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest,
     TypedPrepareCtx, WeightSlots, checked_grid_area, detect_component_quant_lane,
-    estimate_reference_tokens, expect_flow_outpaint_host,
-    maybe_apply_in_place_edit_snapback_rgb8, prefetch_checkpoint_needs, reference_conditioned_seed,
-    stage_image_references, validate_compressed_ref_grids_and_offset,
+    estimate_reference_tokens, expect_flow_outpaint_host, prefetch_checkpoint_needs,
+    reference_conditioned_seed, stage_image_references, validate_compressed_ref_grids_and_offset,
 };
 use tensorfs::store::Checkpoint;
 
@@ -43,7 +43,7 @@ use crate::checkpoints::{
     align_h3_dit_on_store, h3_trunk_need_set, load_base_adaln_tables_from_checkpoint,
     load_side_file_adaln_tables,
 };
-use crate::image_h3::{WhiteMarginRefPruneLog, unpatchify_h3_image_rows};
+use crate::image_h3::unpatchify_h3_image_rows;
 use crate::pdd::AdalnTableLayout;
 use crate::runner::{
     H3AdalnSource, H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec,
@@ -63,20 +63,9 @@ pub(crate) fn invalid_op(op: &str, detail: impl ToString) -> AuthorError {
     AuthorError::InvalidOp { op: op.into(), detail: detail.to_string() }
 }
 
-pub(crate) fn log_white_margin_prune(logs: &[WhiteMarginRefPruneLog]) {
-    for log in logs {
-        tracing::info!(
-            ref_idx = log.ref_idx,
-            kept = log.kept_tokens,
-            total = log.total_tokens,
-            dropped = log.dropped_tokens,
-            dropped_pct = format_args!("{:.1}", log.dropped_pct()),
-            "white-margin prune: ref #{} kept {}/{} tokens ({:.1}% dropped)",
-            log.ref_idx,
-            log.kept_tokens,
-            log.total_tokens,
-            log.dropped_pct()
-        );
+pub(crate) fn log_cut_white_margins(ref_idx: usize, kept: &KeptTokens) {
+    if !kept.is_all() {
+        tracing::info!(ref_idx, kept = kept.len(), of = kept.of(), "the white margins of a reference are left out");
     }
 }
 
@@ -1105,14 +1094,12 @@ pub(crate) async fn decode_and_finish_h3_image(
     spec: &H3ImageDecodeSpec<'_>,
 ) -> AuthorResult<Option<Image>> {
     req.stage("decoding");
-    let mut cur_free = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
+    let cur_free = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
     if spec.pre_relieve_if_tight && cur_free > 0 && cur_free < spec.relieve_bytes {
-        cur_free = req
-            .memory_phase(MemoryPhase::PreDecode {
-                min_free_bytes: spec.relieve_bytes,
-                aggressive: false,
-            })
-            .free_vram_bytes;
+        req.memory_phase(MemoryPhase::PreDecode {
+            min_free_bytes: spec.relieve_bytes,
+            aggressive: false,
+        });
     }
     let chunk = decode_h3_vit_image_rgb8(
         req,
@@ -1122,25 +1109,31 @@ pub(crate) async fn decode_and_finish_h3_image(
         spec.latent_shape,
         spec.vae_decoder_dtype,
         true,
-        cur_free,
         spec.relieve_bytes,
     )
     .await
     .map_err(|e| e.into_author_error(spec.decode_op_name))?;
 
     let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
-    let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {
-        let mut rgba = strassen_media::image::rgb8_to_rgba8(&chunk.data);
-        paste_original_rgba8(&mut rgba, src, mask, spec.outpaint_paste)
-            .map_err(|e| invalid_op("paste_original_rgba8", e))?;
-        let rgb = strassen_media::image::rgba8_to_rgb8(&rgba);
-        if !keep_extension(req, &rgb, src, mask, spec.last_try, spec.snapback.model_label)? {
-            return Ok(None);
-        }
-        rgb
-    } else {
-        maybe_apply_in_place_edit_snapback_rgb8(req, chunk.data, out_w, out_h, spec.snapback).await?
-    };
+    let rgb = finish_image_dit_edit_rgb8(
+        req,
+        chunk.data,
+        out_w,
+        out_h,
+        ImageDitEditFinish {
+            outpaint_mask,
+            edit_source: raw_edit_source,
+            original: if spec.outpaint_paste { OriginalInExtension::PastedBack } else { OriginalInExtension::ColourMatched },
+            crop_box: None,
+            snapback: spec.snapback,
+        },
+    )
+    .await?;
+    if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask)
+        && !keep_extension(req, &rgb, src, mask, spec.last_try, spec.snapback.model_label)?
+    {
+        return Ok(None);
+    }
     if req.tap_enabled() {
         let sample: Vec<f32> = rgb.iter().take(4096).map(|&b| f32::from(b) / 255.0).collect();
         req.tap_host_f32(spec.output_tap_name, None, vec![out_h as usize, out_w as usize, 3], &sample);
@@ -2128,10 +2121,8 @@ mod tests {
         assert_eq!(lone.cond_row_count, 144, "a lone reference stays whole");
         assert!(lone.ref_compressed_coords.is_none());
 
-        // 2a-ii. Targeted `WhiteMarginPruneConfig` (`cr-677`): active even in `Quality`
-        // (`prune_cfg = None`) and on a lone non-edit character sheet, preserves 100% of an edit
+        // 2a-ii. White margins (`cr-677`) go even in `Quality` (`prune_cfg = None`) and on a lone non-edit character sheet, preserves 100% of an edit
         // `<Picture 1>` base (`protect_first_ref = true`), and leaves a sage-green wall untouched!
-        let wm_cfg = WhiteMarginPruneConfig::default();
         let mut sage_rgb = vec![0u8; img_w * img_h * 3];
         for px in sage_rgb.chunks_exact_mut(3) {
             px.copy_from_slice(&[184, 200, 180]);
@@ -2148,17 +2139,15 @@ mod tests {
             4,
             H3_IMAGE_NOISE_AUG,
             None,
-            Some(&wm_cfg),
+            true,
             Some(std::slice::from_ref(&rgb_guide)),
             false,
         )
         .unwrap();
         // 4×4 foreground + 1-token halo = 6×6 = 36 kept / 144 total -> 108 dropped (75%)!
         assert_eq!(wm_single_sheet.cond_row_count, 36);
-        assert_eq!(wm_single_sheet.white_margin_pruned.len(), 1);
-        assert_eq!(wm_single_sheet.white_margin_pruned[0].ref_idx, 0);
-        assert_eq!(wm_single_sheet.white_margin_pruned[0].kept_tokens, 36);
-        assert_eq!(wm_single_sheet.white_margin_pruned[0].dropped_tokens, 108);
+        let [(0, kept)] = &wm_single_sheet.margins_cut[..] else { panic!("{:?}", wm_single_sheet.margins_cut) };
+        assert_eq!((kept.len(), kept.of()), (36, 144));
         let wm_layout = build_h3_image_packed_layout_with_compressed_refs(
             &text_tags,
             &[(rh, rw, None)],
@@ -2196,13 +2185,12 @@ mod tests {
             4,
             H3_IMAGE_NOISE_AUG,
             None,
-            Some(&wm_cfg),
+            true,
             Some(&[rgb_guide.clone(), rgb_guide.clone(), sage_guide]),
             true,
         )
         .unwrap();
         assert_eq!(wm_edit_plus_refs.cond_row_count, 144 + 36 + 144);
-        assert_eq!(wm_edit_plus_refs.white_margin_pruned.len(), 1);
-        assert_eq!(wm_edit_plus_refs.white_margin_pruned[0].ref_idx, 1);
+        assert_eq!(wm_edit_plus_refs.margins_cut.iter().map(|(ref_idx, _)| *ref_idx).collect::<Vec<_>>(), [1]);
     }
 }

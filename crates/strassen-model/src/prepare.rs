@@ -31,7 +31,7 @@ pub fn check_retired_fields(spec: &ModelSpec, entrypoint: &str, payload: &Value)
 
 /// Canonicalize reference maps before typed parsing erases the distinction
 /// between ordered lists and unordered maps. Array order is author-provided.
-pub fn normalize_reference_maps(payload: &mut Value) {
+pub(crate) fn normalize_reference_maps(payload: &mut Value) {
     if let Some(refs) = payload.get_mut("prompt").and_then(|p| p.get_mut("references"))
         && let Some(map) = refs.as_object_mut()
     {
@@ -44,7 +44,7 @@ pub fn normalize_reference_maps(payload: &mut Value) {
 
 /// Normalize a raw wire payload against `spec` for `entrypoint`: refuse retired fields, turn
 /// `null` into `{}`, and canonicalize reference maps deterministically.
-pub fn normalize_request_for_spec(
+pub(crate) fn normalize_request_for_spec(
     spec: &ModelSpec,
     entrypoint: &str,
     mut payload: Value,
@@ -437,7 +437,7 @@ pub fn resolve_prepared_or<T: Any + Send + Sync + 'static>(
 }
 
 /// Collect ordered reference content digests for reference-conditioned latent noise streams.
-pub fn resolved_ref_digests(
+pub(crate) fn resolved_ref_digests(
     refs: &[ResolvedImageRef],
     extra: Option<(&str, Option<&str>)>,
     fallback_to_artifact_id: bool,
