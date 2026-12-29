@@ -114,6 +114,32 @@ fn a_film_isnt_accepted_for_words_it_wasnt_made_for() {
     });
 }
 
+/// Qwen4 accepts a film and changes the shot in the same answer, as it did on a card: the change is made, and the loop isn't over before its film is.
+#[test]
+fn a_shot_changed_as_its_film_is_accepted_is_made_again() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        let accept = || calls("accept_shot", json!({"shot_id": S1, "reason": GOOD}));
+        let watch = || calls("watch_shot", json!({"shot_id": S1}));
+        let mut both = accept();
+        let night = json!({"summary": "At night.", "ops": [{"op": "upsert_shot", "id": S1, "prompt": "A ferry leaves the quay at night."}]});
+        both.1.calls.extend(calls("edit_video_timeline", night).1.calls);
+        let qwen4 = Qwen4::says(&film, [
+            calls("render_shot", json!({"shot_id": S1})), watch(), both,
+            calls("render_shot", json!({"shot_id": S1, "reason": "It has to be at night."})), watch(), accept(),
+        ]);
+        let end = starts(&film, qwen4.clone()).await;
+        film.makes(1).await;
+        film.makes(2).await;
+        let done = ends(&film, end).await;
+        assert!(qwen4.was_told("says something else now than its accepted film"), "{}", qwen4.told.lock().unwrap());
+        assert_eq!((done.status, film.runs().await, film.films(S1).len()), (DirectorLoopStatus::Completed, 2, 2), "{}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Qwen4's own requests this time, not a script of them: the frames it asked to watch are sent to it, though no file of the project holds them.
 #[test]
 fn what_is_watched_reaches_qwen4() {

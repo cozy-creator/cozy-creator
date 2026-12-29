@@ -217,7 +217,7 @@ Follow these strict rules:\n\
 2. Call `render_shot` to render one shot at a time. Never attempt to render shots outside the approved list.\n\
 3. After EVERY `render_shot`, immediately call `watch_shot` on that rendered film to inspect its actual keyframes and audio diagnostics before judging.\n\
 4. If the watched film has defects and retries remain, refine the shot prompt/refs via `edit_video_timeline` (never overwriting user-locked continuity fields or manual notes) and call `render_shot` again with a concrete plain-English `reason` diagnosing what was wrong in the watched film.\n\
-5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates.\n\
+5. Only call `accept_shot` after calling `watch_shot` on that exact film; include a plain-English summary and any pixel-observed continuity ledger updates. Accepting ends that shot: a film whose shot you still want to change isn't accepted, it's a try. Change the shot and render it again.\n\
 6. If you want to carry a character or background from an already-rendered shot into a downstream shot, use `extract_subject_anchor`.\n\
 7. If the loop pauses, reaches its retry/render/USD budget, or stops, halt immediately and present the rendered takes clearly so the user can decide.";
 
@@ -3751,7 +3751,8 @@ async fn run_approved_loop(
                         Did::failed(body.to_string(), "Invalid timeline edit arguments")
                     }
                     Ok(parsed_args) => {
-                        let res = apply_loop_timeline_edit(
+                        let fitted = accepted_that_fit(&project, &box_id, &box_name, state).await?;
+                        let mut res = apply_loop_timeline_edit(
                             &project,
                             &box_id,
                             &box_name,
@@ -3766,6 +3767,11 @@ async fn run_approved_loop(
                         .await?;
                         if !res.failed {
                             step_committed_timeline = true;
+                            let fit = accepted_that_fit(&project, &box_id, &box_name, state).await?;
+                            for shot in fitted.difference(&fit) {
+                                state.accepted_shots.remove(shot);
+                                res.output.push_str(&format!("\nShot `{shot}` says something else now than its accepted film was made for: render it again, watch it, and accept that film."));
+                            }
                         }
                         res
                     }
@@ -4336,12 +4342,6 @@ async fn run_approved_loop(
                                     state
                                         .diagnoses_by_film
                                         .insert(film_id.clone(), args.reason.trim().to_owned());
-                                    if state.all_shots_accepted() {
-                                        state.status = DirectorLoopStatus::Completed;
-                                        state.status_message =
-                                            "All approved shots rendered, inspected, and accepted."
-                                                .to_owned();
-                                    }
                                     save_state(&project, state)?;
                                 }
 
@@ -4367,7 +4367,7 @@ async fn run_approved_loop(
                                         "shot_id": args.shot_id,
                                         "film_id": film_id,
                                         "continuity_warning": continuity_warning,
-                                        "all_completed": state.status == DirectorLoopStatus::Completed,
+                                        "all_completed": state.all_shots_accepted(),
                                     })
                                     .to_string(),
                                     said: format!("Accepted shot `{}`", args.shot_id),
@@ -4693,20 +4693,17 @@ async fn run_approved_loop(
 
         // Transition terminal state BEFORE persisting the final turn so `turn.ended` and SQLite
         // `director_loop` are ALWAYS consistent (never leaving `Running` or blank `ended`).
-        if state.status == DirectorLoopStatus::Running && turn.calls.is_empty() {
-            if state.all_shots_accepted() {
-                state.status = DirectorLoopStatus::Completed;
+        if state.status == DirectorLoopStatus::Running && state.all_shots_accepted() {
+            state.status = DirectorLoopStatus::Completed;
+            state.status_message = "All approved shots rendered, inspected, and accepted.".to_owned();
+        } else if state.status == DirectorLoopStatus::Running && turn.calls.is_empty() {
+            state.status = DirectorLoopStatus::Paused;
+            if state.status_message.starts_with("Running")
+                || state.status_message.starts_with("Resumed")
+            {
                 state.status_message =
-                    "All approved shots rendered, inspected, and accepted.".to_owned();
-            } else {
-                state.status = DirectorLoopStatus::Paused;
-                if state.status_message.starts_with("Running")
-                    || state.status_message.starts_with("Resumed")
-                {
-                    state.status_message =
-                        "Director stopped calling tools before all shots were accepted. Click Go on to continue or Stop to end."
-                            .to_owned();
-                }
+                    "Director stopped calling tools before all shots were accepted. Click Go on to continue or Stop to end."
+                        .to_owned();
             }
         } else if state.status == DirectorLoopStatus::Running && !halt_loop && is_last_round {
             {
@@ -4843,6 +4840,21 @@ fn accept_film(project: &Project, name: &str, shot_id: &str, film_id: &str) -> R
         }
     })?;
     Ok(Ok(()))
+}
+
+/// The accepted shots that have a film of what they say now.
+async fn accepted_that_fit(project: &Project, box_id: &str, box_name: &str, state: &DirectorLoopState) -> Result<BTreeSet<String>, Error> {
+    let _access = vault::admit_root(&project.root).await?;
+    project.require_view()?;
+    let (name, _, _) = director_chat::current_box_by_id(project, box_id, box_name)?;
+    let mut fit = BTreeSet::new();
+    for shot_id in state.allowed_shots.iter().filter(|shot| state.accepted_shots.contains(&name_key(shot))) {
+        let Some((shot, says, films)) = shot_now(project, &name, shot_id)? else { continue };
+        if films.iter().filter_map(|film| film.of_shot.as_ref()).any(|of| of.frames >= shot.frames && of.suits(&says, shot.frames)) {
+            fit.insert(name_key(shot_id));
+        }
+    }
+    Ok(fit)
 }
 
 /// `timeline` with whom shot `from_shot_id` shows at `at_s` as a reference of each of `target_shot_ids`; an error if a shot would then wait for itself.
