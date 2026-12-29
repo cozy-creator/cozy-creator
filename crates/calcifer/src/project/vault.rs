@@ -2801,7 +2801,7 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
         // Every reader of Calcifer's has closed: one outside it holds the WAL, and can't be waited for.
         if busy != 0 {
             once(root, "checkpoint", "busy", || "a database reader outside Cozy keeps a project.db from being checkpointed".into());
-            return Err(Error::new(Kind::Conflict, "project_busy", "a database reader is preventing its verified storage snapshot"));
+            return Err(Error::new(Kind::Conflict, "project_busy", "a database reader is preventing its verified storage snapshot").cause(READ_ELSEWHERE));
         }
     }
     Ok(())
@@ -3048,6 +3048,26 @@ fn free_of_others(api: &Api, root: &FsPath, silent: bool) -> Result<(), Error> {
     Err(Error::new(Kind::Conflict, "project_busy", format!("{by} still has a file of the project open{silent}.")).remedy("Close it, then try again."))
 }
 
+/// Why a project's database couldn't be closed: something other than this Calcifer reads it.
+pub(super) const READ_ELSEWHERE: &str = "database_read_elsewhere";
+
+/// That lock's refusal, in place of `error`: it names the program, or says that Cozy can't see it, as over any other file. Only another `cozy` ends its
+/// read by itself.
+fn read_elsewhere(api: &Api, root: &FsPath, silent: bool, error: Error) -> Error {
+    let Some(view) = held(root).filter(|_| encrypted(root)).map(|session| entered(&session).mount.view().to_owned()) else { return error };
+    if let Err(named) = free_of_others(api, root, silent) { return named.cause(READ_ELSEWHERE); }
+    let database = view.join(super::db::DB).to_string_lossy().into_owned();
+    let open: Vec<InUse> = open_in(&view).into_iter()
+        .filter(|(pid, _, open)| *pid != std::process::id() && open.iter().any(|to| to.to_string_lossy().starts_with(&database))).collect();
+    if let Some(own) = own_work(&open, &view) {
+        holds_by(root, OWN, own.clone());
+        return Error::new(Kind::Conflict, "project_busy", format!("{own}.")).remedy("It ends that by itself. Try again in a moment.");
+    }
+    let by = held_by(&open, &view);
+    holds_by(root, FILES, by.clone());
+    Error::new(Kind::Conflict, "project_busy", format!("{by} still has a file of the project open")).cause(READ_ELSEWHERE).remedy("Close it, then try again.")
+}
+
 fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
     // A lock never waits on a machine that doesn't answer (cl-1064): the project's runs on local settle here as the lock ends them,
     // and what local ran in its view is owed a clean-up for when it answers.
@@ -3056,7 +3076,8 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     // It also locks while the disk refuses what it saved last: whoever opens it next takes from its log what is there.
     forget(api, root, transition).or_else(|error| match error.code == super::folder::DISK_FAILED || stays_shut(api, root, &error) {
         true => forget_with(api, root, transition, false),
-        // Another program that reads its database keeps that from being closed: it's named, as one with any other file open is.
+        false if error.cause.as_deref() == Some(READ_ELSEWHERE) => Err(read_elsewhere(api, root, unanswered, error)),
+        // Another program with a file open there is named at once, whatever of Cozy's own goes on as well.
         false if error.code == "project_busy" && holding_now(root).0 != RUNS => Err(free_of_others(api, root, unanswered).err().unwrap_or(error)),
         false => Err(error),
     })?;
@@ -3668,15 +3689,17 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         // Another program with a file open in its view says nothing as it lets go, so no stir can tell; its close is forced at the bound.
         // Cozy's own file there ends with its use, which stirs: tried again then.
         let view = held(root).map(|session| entered(&session).mount.view().to_owned());
-        let files = holding_now(root).0 == FILES && !view.is_some_and(|view| own_files(&view));
+        // One that reads its database is looked at again as well: its read ends without a sound.
+        let reads = failure.cause.as_deref() == Some(READ_ELSEWHERE) && Instant::now() < until;
+        let files = holding_now(root).0 == FILES && !reads && !view.is_some_and(|view| own_files(&view));
         // Another `cozy` ends its own without a stir.
         let own = holding_now(root).0 == OWN && Instant::now() < until;
-        if own || timed_out_slice && !files {
+        if own || reads || timed_out_slice && !files {
             // Discard stirs from inside the timed-out slice before dropping `operating(root)`, so we genuinely
             // yield for `pause` instead of waking immediately and stealing `operating(root)` back from a waiting unlock.
             stirs.borrow_and_update();
             drop(operation);
-            let pause = until.min(Instant::now() + Duration::from_millis(if own { 250 } else { 50 }));
+            let pause = until.min(Instant::now() + Duration::from_millis(if own || reads { 250 } else { 50 }));
             let _ = block_on(Some(pause), stirs.changed());
             if !still_needs() { return; }
             continue;
