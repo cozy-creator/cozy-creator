@@ -217,6 +217,11 @@ pub(crate) fn changed() {
     CHANGED.fetch_add(1, Ordering::AcqRel);
 }
 
+/// How often the models were others by now.
+pub(crate) fn changes() -> u64 {
+    CHANGED.load(Ordering::Acquire)
+}
+
 /// A pull or import refreshes the final inventory even when it failed or was canceled.
 pub(crate) struct ModelChange;
 
@@ -226,7 +231,7 @@ impl Drop for ModelChange {
 
 /// What moves once the models held under `root` are to be read again.
 pub(crate) fn news(root: &Path) -> (u64, u64) {
-    (CHANGED.load(Ordering::Acquire), moved(root))
+    (changes(), moved(root))
 }
 
 /// Where the disk under `root` stands, in hundredths of it free.

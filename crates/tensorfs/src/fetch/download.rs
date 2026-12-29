@@ -43,7 +43,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -907,6 +907,7 @@ pub(crate) struct Shared {
     write_backs: Semaphore,
     #[cfg(test)]
     write_back_gate: Mutex<Option<watch::Receiver<bool>>>,
+    pub late: Late,
     pub stats: Counters,
 }
 
@@ -1212,6 +1213,27 @@ impl Drop for Part<'_> {
 /// An object's download is one fetch's while it holds this.
 type Claim = Arc<dyn Send + Sync>;
 
+/// What is told of what a fetch left on the disk after its last waiter had gone (`Shared::late`).
+type Late = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
+/// A fetch's claim until its last write is over, a commit's too, which goes on for a fetch that's given up.
+struct Claimed {
+    claim: Option<Claim>,
+    task: Arc<Task>,
+    late: Late,
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        self.claim.take();
+        if self.task.waiters.load(Ordering::Acquire) == 0 {
+            if let Some(told) = self.late.get() {
+                told();
+            }
+        }
+    }
+}
+
 /// The partial a fetch writes, and its claim. Cut, both go to a thread that may block, as the partial's drop waits for the
 /// writes under way; the object's next fetch waits for the claim.
 struct Arriving(Option<(Partial, Claim)>);
@@ -1439,6 +1461,7 @@ impl Shared {
             write_backs: Semaphore::new(WRITE_BACKS),
             #[cfg(test)]
             write_back_gate: Mutex::new(None),
+            late: Late::default(),
             stats: Counters::default(),
         }
     }
@@ -2187,6 +2210,7 @@ impl Shared {
         let claim = tokio::task::spawn_blocking(move || Claim::from(store.claim_blocking(&object)))
             .await
             .map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })?;
+        let claim: Claim = Arc::new(Claimed { claim: Some(claim), task: Arc::clone(task), late: Arc::clone(&self.late) });
         // It may have landed while another held the claim.
         if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
@@ -2933,6 +2957,43 @@ mod tests {
                 Ok(out)
             })
         }
+    }
+
+    #[test]
+    fn what_lands_once_nobody_waits_for_it_is_told() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_w, store) = crate::store::test_store(tmp.path().join("store"));
+            let store = Arc::new(store);
+            let ((waited, at), (left, left_at)) = (write_fixture_blob(tmp.path(), "waited", b"waited for"), write_fixture_blob(tmp.path(), "left", b"given up"));
+            let ((entered, mut enters), (release, released)) = (watch::channel(false), watch::channel(false));
+            let origin: Arc<dyn Origin> = Arc::new(BarrierOrigin {
+                files: HashMap::from([(waited.sha256.clone(), at), (left.sha256.clone(), left_at)]),
+                gate_sha: left.sha256.clone(), entered, release: released, located: Arc::default(),
+            });
+            let fetcher = Arc::new(super::super::Fetcher::new(Arc::clone(&store), Client::new(super::super::SourcePolicy::default()), None, Default::default()));
+            let told = Arc::new(AtomicUsize::new(0));
+            let tells = Arc::clone(&told);
+            fetcher.on_late(move || { tells.fetch_add(1, Ordering::AcqRel); });
+            fetcher.objects(&origin, std::slice::from_ref(&waited), &Default::default()).await.unwrap();
+
+            let fetch = tokio::spawn({
+                let (fetcher, origin, left) = (Arc::clone(&fetcher), Arc::clone(&origin), left.clone());
+                async move { fetcher.objects(&origin, std::slice::from_ref(&left), &Default::default()).await.map(drop) }
+            });
+            enters.wait_for(|entered| *entered).await.unwrap();
+            // Its commit can't end while this is held.
+            let commit = store.active.lock().unwrap();
+            release.send(true).unwrap();
+            while !store.object_path(&left.sha256).exists() { tokio::time::sleep(Duration::from_millis(5)).await; }
+            fetch.abort();
+            while fetcher.fetching(std::slice::from_ref(&left))[0].is_some() { tokio::time::sleep(Duration::from_millis(5)).await; }
+            assert_eq!(told.load(Ordering::Acquire), 0, "one that's waited for isn't told, and the other isn't over");
+            drop(commit);
+            while told.load(Ordering::Acquire) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            assert!(store.holds(&left) && store.active.lock().unwrap().partials.is_empty());
+        });
     }
 
     fn write_fixture_blob(dir: &std::path::Path, name: &str, bytes: &[u8]) -> (ObjectRef, PathBuf) {
