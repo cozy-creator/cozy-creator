@@ -57,11 +57,13 @@ export function candidateFilmMedia(
 export function describeProgress(loop: DirectorLoopView): string {
   const renders = `${loop.renders_used}/${loop.max_renders} renders`
   if (loop.status !== "running" && loop.status !== "pausing" && loop.status !== "paused") return renders
-  return `${renders} · ${leftText(loop, loop.left_ms)}`
+  const left = leftText(loop, loop.left_ms)
+  return left ? `${renders} · ${left}` : renders
 }
 
+/** Null: each shot has a film, and how long they're looked at isn't known. */
 const leftText = (loop: DirectorLoopView, ms: number | null | undefined) =>
-  ms == null ? "time left not known yet" : ms === 0 ? "nothing left to render" : `${about(ms)} ${loop.answers_counted ? "left" : "of rendering left"}`
+  ms === 0 ? null : ms == null ? "time left not known yet" : `${about(ms)} ${loop.answers_counted ? "left" : "of rendering left"}`
 
 /** Group side-by-side candidate films by shot ID preserving attempt order. */
 export function groupCandidateFilmsByShot(
@@ -97,7 +99,7 @@ export function canStopLoop(loop: DirectorLoopView): boolean {
 }
 
 /** Where a paused loop could go on, its own machine being gone, and how long what's left takes there. */
-export function describeOtherMachine(loop: DirectorLoopView): { name: string; timeText: string } | null {
+export function describeOtherMachine(loop: DirectorLoopView): { name: string; timeText: string | null } | null {
   const other = loop.status === "paused" ? loop.other_machine : null
   return other ? { name: other.name, timeText: leftText(loop, other.left_ms) } : null
 }

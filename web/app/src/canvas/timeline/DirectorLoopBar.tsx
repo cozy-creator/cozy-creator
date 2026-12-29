@@ -249,7 +249,7 @@ export function DirectorLoopBar({
       {loop.status !== "proposed" && (
         <>
           {loop.status_message && <div className="dl-msg">{loop.status_message}</div>}
-          {other && (
+          {other?.timeText && (
             <div className="dl-row" data-testid="director-loop-other-machine">
               <span className="dl-label">{other.name}:</span>
               <span>{other.timeText}</span>

@@ -100,7 +100,7 @@ describe("directorLoop view-model helpers", () => {
   it("says while it goes on how long the renders take that are left", () => {
     assert.equal(describeProgress(baseLoop({ status: "running", renders_used: 1, left_ms: 120_000 })), "1/4 renders · about 2 min of rendering left")
     assert.equal(describeProgress(baseLoop({ status: "paused", left_ms: null })), "0/4 renders · time left not known yet")
-    assert.equal(describeProgress(baseLoop({ status: "running", renders_used: 2, left_ms: 0 })), "2/4 renders · nothing left to render")
+    assert.equal(describeProgress(baseLoop({ status: "running", renders_used: 2, left_ms: 0 })), "2/4 renders")
     assert.equal(describeProgress(baseLoop({ status: "completed", renders_used: 2, left_ms: 0 })), "2/4 renders")
   })
 
@@ -162,6 +162,7 @@ describe("directorLoop view-model helpers", () => {
     const loop = (more) => baseLoop({ status: "paused", other_machine: { name: "sting", left_ms: 120_000 }, ...more })
     assert.deepEqual(describeOtherMachine(loop()), { name: "sting", timeText: "about 2 min of rendering left" })
     assert.equal(describeOtherMachine(loop({ other_machine: { name: "sting" } })).timeText, "time left not known yet")
+    assert.equal(describeOtherMachine(loop({ other_machine: { name: "sting", left_ms: 0 } })).timeText, null)
     assert.equal(describeOtherMachine(loop({ status: "running" })), null)
     assert.equal(describeOtherMachine(loop({ other_machine: null })), null)
   })
