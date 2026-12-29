@@ -1131,7 +1131,7 @@
       "<Subject 1> is the man in <hero>.",
       "<hero_voice> is the voice of <Subject 1> (S1).",
       "<hero> is the subject shown in <Picture 1>.",
-      "<hero_voice> is heard in <Audio 1>.",
+      "<hero_voice> is heard in <Audio 1>, the voice-timbre reference for <hero>.",
       "",
       "summary:",
       "[reference generation] <Subject 1> (S1) sings.",
@@ -1176,6 +1176,46 @@
       "",
       "detailed_description:",
       "[Shot 1] He walks like <walk> in <Video 2>.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a voice of somebody's that the text defines without saying whose it is",
+    "request": {
+      "prompt": {
+        "text": "subject_definitions:\n<hero> is the man in the grey coat.\n<hero_voice> is a deep, hoarse voice.\n\nsummary:\n[reference generation] <hero> (S1) sings.\n\ndetailed_description:\n[Shot 1] <hero> (S1) sings.\n\nnon_diegetic_music:\nN/A",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img"
+          },
+          {
+            "key": "hero_voice",
+            "type": "audio",
+            "file": "voice_file",
+            "voice_owner": "hero"
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the man in the grey coat.",
+      "<hero_voice> is a deep, hoarse voice.",
+      "<hero> is the subject shown in <Picture 1>.",
+      "<hero_voice> is heard in <Audio 1>, the voice-timbre reference for <hero> (S1).",
+      "",
+      "summary:",
+      "[reference generation] <hero> (S1) sings.",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "[Shot 1] <hero> (S1) sings.",
       "",
       "non_diegetic_music:",
       "N/A"

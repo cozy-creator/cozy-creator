@@ -623,15 +623,19 @@ pub fn segment_call(
         }
         // The text says what it is. What H3 still has to be told is which one it is.
         let of_text = named_only.get(&r.name);
-        let mut def = if of_text.is_some() {
-            format!("<{}> is {} in {slot}.", r.name, if r.kind == K::Audio { "heard" } else { "shown" })
-        } else if let Some(ref owner) = r.voice_owner {
+        let voice_of = r.voice_owner.as_ref().map(|owner| {
             let spk = voiced.get(&r.name).map(String::as_str).unwrap_or("");
             let canonical_owner = index
                 .lookup(owner)
                 .map(|i| index.pool[i].name.as_str())
                 .unwrap_or(owner.as_str());
-            format!("{slot} is the voice-timbre reference for <{canonical_owner}>{spk}.")
+            format!("the voice-timbre reference for <{canonical_owner}>{spk}")
+        });
+        let mut def = if of_text.is_some() {
+            let whose = voice_of.map_or_else(String::new, |voice_of| format!(", {voice_of}"));
+            format!("<{}> is {} in {slot}{whose}.", r.name, if r.kind == K::Audio { "heard" } else { "shown" })
+        } else if let Some(voice_of) = voice_of {
+            format!("{slot} is {voice_of}.")
         } else {
             match r.kind {
                 K::Audio => format!("{slot} is the supplied audio reference for <{}>.", r.name),
