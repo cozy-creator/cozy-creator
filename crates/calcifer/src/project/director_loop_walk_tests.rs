@@ -407,7 +407,7 @@ fn each_who_is_taken_over_is_named_to_h3() {
         film.changes(|plan| plan["shots"][1]["prompt"] = json!("Mara Lind walks in as Mara waves.")).await;
         proposes(&film, &[S1, "s2"]).await;
         let takes = |name: &str| calls("extract_subject_anchor", json!({"shot_id": S1, "label": name, "subject": format!("{name}, a woman in a coat"), "target_shot_ids": ["s2"]}));
-        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(takes("Mara"), takes("Mara Lind")), render("s2"), watch("s2"), and(accept(S1), accept("s2"))]);
+        let qwen4 = Qwen4::says(&film, [render(S1), watch(S1), and(accept(S1), and(takes("Mara"), takes("Mara Lind"))), render("s2"), watch("s2"), accept("s2")]);
         let end = starts(&film, qwen4.clone()).await;
         film.makes(1).await;
         let still = still_at(root.path());
