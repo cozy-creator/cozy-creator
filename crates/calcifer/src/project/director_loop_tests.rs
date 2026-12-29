@@ -275,6 +275,7 @@ impl LoopExecutor for MockLoopExecutor {
                     on_run_began(&rid);
                     Ok(ShotRenderOutcome {
                         run_id: Some(rid),
+                        searched: false,
                         film_id: Some(film_id),
                         video_sha256: Some(sha),
                         failed_message: None,
@@ -303,6 +304,7 @@ impl LoopExecutor for MockLoopExecutor {
                             *active_run.lock().unwrap() = None;
                             return Ok(ShotRenderOutcome {
                                 run_id: Some(rid.as_str().to_owned()),
+                                searched: false,
                                 film_id: None,
                                 video_sha256: None,
                                 failed_message: Some("Canceled by user.".to_owned()),
@@ -328,6 +330,7 @@ impl LoopExecutor for MockLoopExecutor {
                     )?;
                     Ok(ShotRenderOutcome {
                         run_id: Some(rid.as_str().to_owned()),
+                        searched: false,
                         film_id: Some(film_id),
                         video_sha256: Some(sha),
                         failed_message: None,

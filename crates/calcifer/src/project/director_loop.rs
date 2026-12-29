@@ -71,7 +71,7 @@ use crate::{
     compute_machine::BoxFuture,
     enhance::Place,
     placement,
-    store::RunJournal as _,
+    store::{RunFilter, RunJournal as _},
     vlm,
 };
 
@@ -645,7 +645,7 @@ pub(super) async fn look_again(api: &Arc<Api>, project: &Project, name: &str) ->
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
     if let Some(mut state) = load_and_reconcile(api, project, &asked.box_id)?.filter(|state| *state == asked) {
-        if there.name.is_some() {
+        if there.name.is_some() && state.target_machine.is_none() {
             state.status_message.clear();
         } else if state.status_message.contains(IS_STARTING) && own_is_up(api) {
             state.status_message = format!("{NO_READY_MACHINE_MSG} Start it once one is.");
@@ -1522,6 +1522,8 @@ pub(super) fn execute_watch_shot(
 #[derive(Clone, Debug, Default)]
 pub(super) struct ShotRenderOutcome {
     pub run_id: Option<String>,
+    /// Somebody was looked for on a machine for it, whether or not the shot was sent then.
+    pub searched: bool,
     pub film_id: Option<String>,
     pub video_sha256: Option<String>,
     pub failed_message: Option<String>,
@@ -1747,19 +1749,21 @@ impl LoopExecutor for CalciferLoopExecutor {
                 // so neither the loop nor manual Render can pay for the same shot twice concurrently.
                 if is_rendering(project, box_id, &live_name)? {
                     return Ok(ShotRenderOutcome {
-                        run_id: None,
-                        film_id: None,
-                        video_sha256: None,
                         failed_message: Some(format!(
                             "A render for `{live_name}` is already in progress; wait for it to finish before rendering `{shot_id}`."
                         )),
-                        canceled: false,
+                        ..Default::default()
                     });
                 }
 
                 live_name
             };
 
+            let last_search = || {
+                let filter = RunFilter { target: Some(FINDER.to_owned()), limit: 1, ..Default::default() };
+                api.calcifer.project_store(&project.id).ok()?.runs(&filter).ok()?.0.first().map(|run| run.number)
+            };
+            let searches_before = last_search();
             let take_key = new_key();
             let shot = InFlightShot { shot_id: shot_id.to_owned(), take: take_key.clone() };
             persisted(project, box_id, |state| state.in_flight_shot = Some(shot));
@@ -1794,11 +1798,9 @@ impl LoopExecutor for CalciferLoopExecutor {
                 Ok(reply) => reply,
                 Err(refusal) => {
                     return Ok(ShotRenderOutcome {
-                        run_id: None,
-                        film_id: None,
-                        video_sha256: None,
                         failed_message: Some(refusal.0.message.clone()),
                         canceled: *cancel.borrow(),
+                        ..Default::default()
                     });
                 }
             };
@@ -1810,15 +1812,13 @@ impl LoopExecutor for CalciferLoopExecutor {
                     .collect::<Vec<_>>()
                     .join(" ");
                 return Ok(ShotRenderOutcome {
-                    run_id: None,
-                    film_id: None,
-                    video_sha256: None,
                     failed_message: Some(if msg.is_empty() {
                         format!("Shot `{shot_id}` was not queued for rendering.")
                     } else {
                         msg
                     }),
                     canceled: *cancel.borrow(),
+                    ..Default::default()
                 });
             }
 
@@ -1896,9 +1896,11 @@ impl LoopExecutor for CalciferLoopExecutor {
                 on_run_began(rid);
             }
 
+            let searched = last_search() != searches_before;
             if let Some(film) = landed {
                 Ok(ShotRenderOutcome {
                     run_id: shot_run_id,
+                    searched,
                     film_id: Some(film.id),
                     video_sha256: film.files.get("video").cloned(),
                     failed_message: None,
@@ -1932,6 +1934,7 @@ impl LoopExecutor for CalciferLoopExecutor {
                 let canceled = *cancel.borrow() || cancel_sent;
                 Ok(ShotRenderOutcome {
                     run_id: shot_run_id,
+                    searched,
                     film_id: None,
                     video_sha256: None,
                     failed_message: Some(reason.unwrap_or_else(|| {
@@ -2188,6 +2191,11 @@ pub(super) async fn prepare_start(
         Some((name, state)) => ready_machine_for(api, project, name, &state.allowed_shots, &req.on).await?,
         None => ready_machine(api, project, &req.on)?,
     };
+    // The machine that the person saw is gone: another that's ready is named, and takes a click of its own.
+    let other = match &asked {
+        Some((name, state)) if there.name.is_none() && !req.on.is_empty() => Some(ready_machine_for(api, project, name, &state.allowed_shots, &[]).await?),
+        _ => None,
+    };
 
     let _access = vault::admit_root(&project.root).await?;
     project.require_view()?;
@@ -2232,10 +2240,13 @@ pub(super) async fn prepare_start(
 
     if there.name.is_none() {
         let own = comes_up(api, project, &req.on);
-        state.status_message = match own {
-            true => format!("{IS_STARTING}. Start the loop once it's up."),
-            false => format!("{NO_READY_MACHINE_MSG} Start it once one is."),
+        let other = other.filter(|_| !own).unwrap_or_default();
+        state.status_message = match (own, &other.name, req.on.first()) {
+            (true, ..) => format!("{IS_STARTING}. Start the loop once it's up."),
+            (false, Some(name), Some(asked)) => format!("{asked} isn't ready any more, {name} is."),
+            _ => format!("{NO_READY_MACHINE_MSG} Start it once one is."),
         };
+        state.goes_to(other);
         let answer = waits(project, state);
         if own {
             starts_own(api, project, box_id);
@@ -3721,7 +3732,8 @@ async fn run_approved_loop(
                                             )
                                         }
                                         Ok(outcome) => {
-                                            let sent = outcome.run_id.is_some() || tracked_rid.is_some();
+                                            // A search is work too: only what sent nothing at all was no render and no try.
+                                            let sent = outcome.run_id.is_some() || outcome.searched || tracked_rid.is_some();
                                             state.nothing_in_flight();
 
                                             if let Some(ref fid) = outcome.film_id {
@@ -4127,6 +4139,7 @@ async fn run_approved_loop(
                                             match cut_res {
                                                 _ if closing(&api, &project) => return Err(closed()),
                                                 Err(err) if err.code == "director_loop_no_ready_machine" => {
+                                                    state.searches_used = state.searches_used.saturating_sub(1);
                                                     state.in_flight_run_id = None;
                                                     state.status = DirectorLoopStatus::Paused;
                                                     state.status_message = ITS_MACHINE_IS_GONE.to_owned();

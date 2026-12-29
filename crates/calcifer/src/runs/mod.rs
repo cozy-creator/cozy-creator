@@ -1809,7 +1809,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if let Some(goes) = &submit.goes {
         let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
         notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
-        // Its length, time and price are the whole shot's (`placement::Job::goes`).
+        // Its length and time are the whole shot's (`placement::Job::goes`).
         let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
         let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
         notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(&submit.on, ms)) }));

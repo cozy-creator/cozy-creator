@@ -703,6 +703,47 @@ fn an_older_loop_with_a_sum_opens_and_says_what_is_left() {
     });
 }
 
+/// The person approved it for a machine that's gone by their click: it doesn't begin on another, but names it, and begins there by a click of its own.
+#[test]
+fn start_never_goes_to_another_machine_than_the_one_that_was_named() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        proposes(&film, &[S1]).await;
+        assert_eq!(view(&film).await.target_machine.as_deref(), Some("rental"));
+        stands(&film.api, "rental", api::calcifer::MachineState::Ended);
+        second(&film, root.path()).await;
+        let on = |name: &str| DirectorLoopStart { on: vec![api::calcifer::On::Machine(name.into())], ..Default::default() };
+        let (named, began) = director_loop::prepare_start(&film.api, &film.project, "Movie", on("rental")).await.unwrap();
+        assert!(began.is_none(), "it began on another machine: {named:?}");
+        let shown = view(&film).await;
+        assert_eq!((shown.status, shown.target_machine.as_deref(), shown.status_message.as_str()), (DirectorLoopStatus::Proposed, Some("second"), "rental isn't ready any more, second is."));
+        let (goes, began) = director_loop::prepare_start(&film.api, &film.project, "Movie", on("second")).await.unwrap();
+        assert_eq!((began.is_some(), goes.status, goes.target_machine.as_deref()), (true, DirectorLoopStatus::Running, Some("second")));
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Whom a shot takes over is looked for before it's sent. That search fails: the machine has worked, so the render and the try count.
+#[test]
+fn a_render_whose_search_failed_counts() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.changes(|plan| {
+            plan["shots"][1]["prompt"] = json!("<Mara> walks back onto the quay.");
+            plan["shots"][1]["refs"] = json!([{"kind": "shot_frame", "shot_id": S1, "selector": {"by": "seconds", "at_s": 1.0}, "label": "Mara", "subject": "a woman in a red coat"}]);
+        }).await;
+        proposes(&film, &[S1, "s2"]).await;
+        let end = starts(&film, Qwen4::says(&film, [render(S1), watch(S1), accept(S1), render("s2")])).await;
+        film.makes(1).await;
+        film.searched(2, Err(())).await;
+        let done = ends(&film, end).await;
+        assert_eq!((film.runs().await, done.renders_used, done.attempts_by_shot.get("s2")), (2, 2, Some(&1)), "it can be tried again and again: {}", done.status_message);
+        film.api.down().await.unwrap();
+    });
+}
+
 /// Searches cost no render, so they have a bound of their own: two for each render that was approved.
 #[test]
 fn searches_have_a_bound_of_their_own() {

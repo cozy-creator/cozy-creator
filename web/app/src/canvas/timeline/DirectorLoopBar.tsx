@@ -117,6 +117,8 @@ export function DirectorLoopBar({
     try {
       const next = await client.startDirectorLoop(projectId, boxName, {
         proposal_id: loop.proposal_id,
+        // The machine that's shown, and no other.
+        ...(loop.target_machine && { on: [loop.target_machine] }),
       })
       onChange?.(next)
     } catch (err) {
