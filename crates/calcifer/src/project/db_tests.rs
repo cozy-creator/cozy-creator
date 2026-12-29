@@ -446,6 +446,91 @@ fn an_older_projects_history_and_director_chat_stay_as_its_tables_go() {
     assert_eq!(integrity(&conn, &path).unwrap(), Vec::<String>::new());
 }
 
+/// A save stops at every page of the log, in the middle of one, or with one of them never written, and the log's copy into the database stops
+/// anywhere: the project is as before the save or as after it, and goes on.
+#[test]
+fn a_save_that_stops_anywhere_is_there_whole_or_not_at_all() {
+    for step in ["the first edit of an older project", "an edit", "an edit that writes the document whole first"] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(DB);
+        let log = temp.path().join(WAL);
+        let mut conn = current(&path);
+        if step.ends_with("whole first") {
+            (0..4).for_each(|n| drop(edited(&mut conn, &path, &noise(n, 45_000))));
+        }
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        // The last thing that's sure stands in the log, too.
+        edited(&mut conn, &path, "sure");
+        if step.starts_with("the first") {
+            as_whole(&conn, &path);
+        }
+        let mut held = load(&conn, &path).unwrap();
+        held.crdt = Some(Arc::new(read_document(&conn, &path).unwrap()));
+        // Its pages' end: room is made for the log ahead of them.
+        let end = |log: &[u8]| {
+            let page = 24 + u32::from_be_bytes(log[8..12].try_into().unwrap()) as usize;
+            32 + log[32..].chunks_exact(page).take_while(|frame| frame[8..16] == log[16..24]).count() * page
+        };
+        let sure = end(&std::fs::read(&log).unwrap());
+        let mut after = changed(&held, "new");
+        commit(&mut conn, &path, &held, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+        let (base, mut whole) = (std::fs::read(&path).unwrap(), std::fs::read(&log).unwrap());
+        whole.truncate(end(&whole));
+        let page = u32::from_be_bytes(whole[8..12].try_into().unwrap()) as usize;
+        assert!(whole.len() > sure, "{step}");
+
+        let lost = tempfile::tempdir().unwrap();
+        let at = lost.path().join(DB);
+        let mut seen: Vec<(String, i64, String)> = vec![];
+        let mut found = |base: &[u8], log: &[u8]| {
+            let _ = std::fs::remove_file(lost.path().join("project.db-shm"));
+            std::fs::write(&at, base).unwrap();
+            std::fs::write(lost.path().join(WAL), log).unwrap();
+            let mut conn = open(&at).unwrap();
+            let words: String = conn.query_row("SELECT value FROM fields WHERE field = 'prompt'", [], |row| row.get(0)).unwrap();
+            let stands = stream(&conn, &at).unwrap();
+            let tables: String = conn.query_row("SELECT group_concat(name) FROM (SELECT name FROM sqlite_schema ORDER BY name)", [], |row| row.get(0)).unwrap();
+            let state = (words.clone(), stands.format, hex::encode(Sha256::digest([stands.bytes.as_slice(), tables.as_bytes()].concat())));
+            assert_eq!(conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)).unwrap(), "ok", "{step}");
+            if !seen.contains(&state) {
+                assert_eq!(load(&conn, &at).unwrap().written.boxes[0].fields[0].1.to_string(), words, "{step}");
+                assert_eq!(integrity(&conn, &at).unwrap(), Vec::<String>::new(), "{step}");
+                edited(&mut conn, &at, "goes on");
+                assert_eq!(load(&conn, &at).unwrap().written.boxes[0].fields[0].1, serde_json::json!("goes on"), "{step}");
+                assert_eq!(integrity(&conn, &at).unwrap(), Vec::<String>::new(), "{step}");
+                seen.push(state);
+            }
+            words
+        };
+        // The first page that ends the last save. It may stand there again, to fill a sector.
+        let ends = |at: usize| whole[at + 4..at + 8] != [0; 4];
+        let mut last = whole.len() - 24 - page;
+        while last > sure && ends(last - 24 - page) {
+            last -= 24 + page;
+        }
+        assert!(ends(last), "{step}");
+        for from in (sure..whole.len()).step_by(24 + page) {
+            let says = |there: bool| if there { "\"new\"" } else { "\"sure\"" };
+            for more in [0, 12, 24, 24 + page / 2] {
+                assert_eq!(found(&base, &whole[..from + more]), says(from > last), "{step}: {} of {}", from + more, whole.len());
+            }
+            let mut holed = whole.clone();
+            holed[from..from + 24 + page].fill(0);
+            assert_eq!(found(&base, &holed), says(from > last), "{step}: without the page at {from}");
+        }
+        assert_eq!(found(&base, &whole), "\"new\"", "{step}");
+        // The log's copy into the database.
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).unwrap();
+        let copied = std::fs::read(&path).unwrap();
+        for to in (0..=copied.len()).step_by(page) {
+            let half = [&copied[..to], base.get(to..).unwrap_or_default()].concat();
+            assert_eq!(found(&half, &whole), "\"new\"", "{step}: {to} of {} copied", copied.len());
+        }
+        // Before, after, and between them the document written whole.
+        assert_eq!(seen.len(), if step.ends_with("whole first") { 3 } else { 2 }, "{step}: {seen:?}");
+    }
+}
+
 #[test]
 fn a_long_tail_is_written_whole_at_the_first_edit_after_it_was_read() {
     for old in [false, true] {
