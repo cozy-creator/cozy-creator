@@ -270,11 +270,17 @@ pub fn is_param_locked(
 }
 
 /// Whether a rewrite that chose `names` may still be sent: each is a rewriter's to choose, and nobody has set it since. Else its words
-/// may fit settings that don't go out.
+/// may fit settings that don't go out. No words are written for a size, so one that's set by hand since changes nothing about them.
 pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a String>, explicit_fields: &BTreeSet<String>) -> bool {
     names.into_iter().all(|name| {
-        callable.field(name).is_some_and(Field::is_inferable) && !is_param_locked(callable, name, explicit_fields)
+        let told = !["megapixels", KEEP_SIZE].contains(&name.as_str());
+        callable.field(name).is_some_and(Field::is_inferable) && !(told && is_param_locked(callable, name, explicit_fields))
     })
+}
+
+/// Whether a person has set the shape, the size or the frame by hand, so that an edit doesn't keep its original's size though its words ask for it.
+pub fn sized_by_hand(callable: &Callable, explicit_fields: &BTreeSet<String>) -> bool {
+    ["aspect_ratio", "megapixels", "edit_frame", "first_frame"].iter().any(|name| is_param_locked(callable, name, explicit_fields))
 }
 
 fn peer_field_value<'a>(
@@ -318,7 +324,7 @@ pub fn collect_inferable_params(
     let has_first_frame = explicit_fields.contains("first_frame")
         || raw_inputs.get("first_frame").is_some_and(|v| !v.is_null());
     let framed = has_edit_frame || has_first_frame;
-    let sized = framed || ["aspect_ratio", "megapixels"].iter().any(|name| is_param_locked(callable, name, explicit_fields));
+    let sized = framed || sized_by_hand(callable, explicit_fields);
     let mut out = Vec::new();
     for field in &callable.request.fields {
         if !field.is_inferable()
@@ -904,6 +910,9 @@ mod tests {
         assert!(fits(&generate, &["duration_s"], json!({})) && fits(&generate, &[], json!({"duration_s": 5.0})));
         assert!(!fits(&generate, &["duration_s"], json!({"duration": 5.0})));
         assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
+        // No words are written for a size, so it may be set by hand afterwards. They are for a shape.
+        let image = marked("qwen-image-2", "image", &[]);
+        assert!(fits(&image, &["megapixels", "keep_size"], json!({"megapixels": 4})) && !fits(&image, &["aspect_ratio"], json!({"aspect_ratio": "1:1"})));
     }
 
     /// What the page shows is what's sent: it draws a visible unset field's default, and a shape's ratio beside "Auto" (xs-291).

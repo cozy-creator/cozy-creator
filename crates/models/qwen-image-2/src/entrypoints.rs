@@ -1345,7 +1345,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
         &decoded_nchw.to_f32()?, vae_cfg.out_channels, eff_h as usize, eff_w as usize,
     )
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::vae_postprocess".into(), detail: e.to_string() })?;
-    let (out_w, out_h) = (decoded.width, decoded.height);
+    let (mut out_w, mut out_h) = (decoded.width, decoded.height);
     let mut rgba = decoded.into_rgba8();
     if layout.upscale {
         // The model decodes transparency of its own; an upscale keeps its picture's outline.
@@ -1363,7 +1363,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
             QWEN2_OUTPAINT_BLEND,
             "qwen-image-2",
         );
-        (rgba, _, _) = finish_image_dit_edit_rgba8(req, rgba, out_w, out_h, finish).await?;
+        (rgba, out_w, out_h) = finish_image_dit_edit_rgba8(req, rgba, out_w, out_h, finish).await?;
         if let (Some(mask), Some(canvas)) = (finish.outpaint_mask, finish.edit_source)
             && !keep_extension(
                 req,

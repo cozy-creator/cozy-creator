@@ -596,6 +596,12 @@ impl<'a> Binder<'a> {
         {
             return None;
         }
+        // The shape, the megapixels or the frame that a person has set since win over the original's size (cl-1806).
+        if field.name == api::param_inference::KEEP_SIZE
+            && api::param_inference::sized_by_hand(self.call.callable, &api::param_inference::collect_explicit_fields(self.call.fields))
+        {
+            return None;
+        }
         // Respect declared `When` predicates (e.g. `carried_frames` only applies when `pickup` is set).
         if let Some(when) = field.when() {
             let peer_val = if when.field == "pickup" && self.call.pickup.is_some() {
@@ -6022,6 +6028,11 @@ mod tests {
         assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
         let kept = bound(image, json!({"prompt": "Make it snow in <edit:src>, same size as the original"}), json!({"megapixels": 1.98, "keep_size": true}));
         assert_eq!((&kept.payload["megapixels"], &kept.payload["keep_size"]), (&json!(1.98), &json!(true)));
+        for by_hand in [json!({"megapixels": 8}), json!({"aspect_ratio": "1:1"})] {
+            let mut fields = json!({"prompt": "Make it snow in <edit:src>, same size as the original"});
+            fields.as_object_mut().unwrap().extend(by_hand.as_object().unwrap().clone());
+            assert!(!bound(image, fields, json!({"megapixels": 1.98, "keep_size": true})).payload.contains_key("keep_size"), "{by_hand}");
+        }
         // What a person set stays, and so does the shape of an `edit_frame`.
         let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1"}), inferred.clone());
         assert_eq!(set.payload["aspect_ratio"], json!("1:1"));

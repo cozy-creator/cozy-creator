@@ -29,7 +29,7 @@ use ::api::{
     interface::{Callable, Field, Interface, Type},
     machine::Priority,
     param_inference::{
-        InferableParamSpec, collect_explicit_fields, collect_inferable_params,
+        InferableParamSpec, KEEP_SIZE, collect_explicit_fields, collect_inferable_params, sized_by_hand,
         is_param_locked, sanitize_param_value,
     },
 };
@@ -1197,7 +1197,8 @@ pub(crate) fn apply_inferred_params_to_payload(
             Some(c) => is_param_locked(c, key, explicit_fields),
             None => explicit_fields.contains(key),
         };
-        if locked || (key == "aspect_ratio" && (has_edit_frame || has_first_frame)) {
+        let sized = key == KEEP_SIZE && (has_edit_frame || has_first_frame || callable.is_some_and(|c| sized_by_hand(c, explicit_fields)));
+        if locked || sized || (key == "aspect_ratio" && (has_edit_frame || has_first_frame)) {
             continue;
         }
         let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
@@ -2122,6 +2123,13 @@ mod tests {
             inferred
         );
         assert_eq!(payload["aspect_ratio"], json!("16:9"));
+
+        // Megapixels set by hand win over the original's size, which was read before they were.
+        let kept = BTreeMap::from([("megapixels".into(), json!(1.98)), ("keep_size".into(), json!(true))]);
+        payload.clear();
+        assert_eq!(apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &kept, allowed, &BTreeSet::new()), kept);
+        payload = Map::from_iter([("megapixels".into(), json!(8))]);
+        assert!(apply_inferred_params_to_payload(Some(qwen2_call), &mut payload, &kept, allowed, &BTreeSet::from(["megapixels".to_owned()])).is_empty());
 
         // Alias lock (`duration=` blocks inferred `duration_s` on `minimax-h3/generate`).
         let h3_iface = ::api::builtins::find("minimax-h3").expect("minimax-h3").interface();
