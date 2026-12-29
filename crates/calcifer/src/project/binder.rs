@@ -6012,10 +6012,7 @@ mod tests {
             .unwrap()
         };
 
-        let mut qwen2 = api::builtins::find("qwen-image-2").unwrap().interface();
-        for field in qwen2.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
-            field.extra.insert("inferable".into(), json!(true));
-        }
+        let qwen2 = api::builtins::find("qwen-image-2").unwrap().interface();
         let image = qwen2.callables.iter().find(|c| c.name == "image").unwrap();
         let inferred = json!({"aspect_ratio": "16:9", "turbo": false});
         // A marked field is set while it's unset, and nothing else is.
@@ -6023,6 +6020,8 @@ mod tests {
         assert_eq!(unset.payload["aspect_ratio"], json!("16:9"));
         assert!(!unset.payload.contains_key("turbo"));
         assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+        let kept = bound(image, json!({"prompt": "Make it snow in <edit:src>, same size as the original"}), json!({"megapixels": 1.98, "keep_size": true}));
+        assert_eq!((&kept.payload["megapixels"], &kept.payload["keep_size"]), (&json!(1.98), &json!(true)));
         // What a person set stays, and so does the shape of an `edit_frame`.
         let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1"}), inferred.clone());
         assert_eq!(set.payload["aspect_ratio"], json!("1:1"));
@@ -6135,13 +6134,13 @@ mod tests {
         assert!(!h3_edit_locked.inferred_params.contains_key("edit"));
         assert!(!h3_edit_locked.payload.contains_key("duration_s"), "an interval of a video is sent with these fields too");
 
-        // Non-inferable models (e.g. `qwen-image-2/image`) apply nothing from inferred_params.
+        // A model applies nothing that isn't its own to choose.
         let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
         let qwen_model = api::builtins::find("qwen-image-2").unwrap().interface();
         let qwen_callable = qwen_model.callables.iter().find(|c| c.name == "image").unwrap();
         let qwen_sent = bound(qwen_callable, json!({"prompt": "wide sunset"}), every.clone());
-        assert!(qwen_sent.inferred_params.is_empty(), "{:?}", qwen_sent.inferred_params);
-        for name in ["duration_s", "hear_source_audio", "generate_audio", "edit", "aspect_ratio"] {
+        assert_eq!(qwen_sent.inferred_params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+        for name in ["duration_s", "hear_source_audio", "generate_audio", "edit"] {
             assert!(!qwen_sent.payload.contains_key(name), "qwen-image-2/image sends {name}, which isn't inferable");
         }
         // A saved box with an unticked "Lock interior" has no `preserve_interior`: it stays unlocked.

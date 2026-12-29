@@ -49,6 +49,7 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
+import { activeEnhancedModelKey, enhancerModeOf, readEnhancedMap, selectActiveEnhancedEntry } from "./enhancedEntry"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -1108,9 +1109,9 @@ export class CanvasStore {
   }
 
   private reauto(rec: NodeRecord): NodeRecord {
-    const { ratio: auto, from: autoFrom } = this.autoOf(rec)
-    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom) return rec
-    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom } }
+    const { ratio: auto, from: autoFrom, unread: autoUnread } = this.autoOf(rec)
+    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom && autoUnread === rec.ui.autoUnread) return rec
+    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom, autoUnread } }
     this.commitRecord(now)
     if (reshapes(now)) {
       this.notify(now.localName)
@@ -1119,7 +1120,29 @@ export class CanvasStore {
     return now
   }
 
-  private autoOf(rec: NodeRecord): { ratio?: number; from?: string } {
+  /** What rewrites a prompt whose box doesn't say, by Settings. */
+  private rewriter = "qwen4"
+
+  setRewriter(setting: string) {
+    if (setting === this.rewriter) return
+    this.rewriter = setting
+    this.followAll()
+  }
+
+  /** The shape a render makes while none is set: the one the words ask for, else its own. */
+  private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
+    const usual = this.usualShapeOf(rec)
+    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const mode = enhancerModeOf(String(valueIn(rec, "rewriter") ?? "").trim(), this.rewriter)
+    if (!usual.ratio || !control?.inferable || mode === "off") return usual
+    const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
+    const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
+    if (!rewrite) return { ...usual, unread: true }
+    const read = ratioOf(rewrite.inferred_params?.[control.field])
+    return read ? { ratio: heldTo(control, read), from: "your words" } : usual
+  }
+
+  private usualShapeOf(rec: NodeRecord): { ratio?: number; from?: string } {
     const asset = rec.asset
     const tools = this.tools.get()
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []

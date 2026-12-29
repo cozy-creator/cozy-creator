@@ -19,6 +19,7 @@
 pub mod divide;
 pub mod image_cap;
 pub mod official;
+mod size;
 pub mod validate;
 
 use std::collections::BTreeMap;
@@ -329,9 +330,6 @@ impl Unused {
     }
 }
 
-/// The words of one answer and the settings it infers, if a render can go by them.
-type Read = std::result::Result<(String, BTreeMap<String, Value>), Unused>;
-
 fn whole(answer: &ChildCallResponse) -> std::result::Result<&str, Unused> {
     if let Some(cut) = answer.finish_reason.as_deref().filter(|_| check_finish_reason(answer.finish_reason.as_deref()).is_err()) {
         return Err(match cut.eq_ignore_ascii_case("capacity") {
@@ -368,8 +366,9 @@ fn read_qwen4(canonical: &CanonicalPrompt, form: PromptForm, answer: &ChildCallR
     Ok(prompt)
 }
 
-/// The answer of a model's own rewriter, taken out of what its makers have it write. `asked`: as it was asked, with its pictures' places.
-fn read_official(canonical: &CanonicalPrompt, asked: &CanonicalPrompt, form: PromptForm, wrapped: NativeOutputUnwrapSpec, answer: &ChildCallResponse, specs: &[InferableParamSpec]) -> Read {
+/// The answer of a model's own rewriter, taken out of what its makers have it write. `asked`: as it was asked, with its pictures' places. The
+/// shape some of them add stays out: nobody's words asked for it (cl-1806).
+fn read_official(canonical: &CanonicalPrompt, asked: &CanonicalPrompt, form: PromptForm, wrapped: NativeOutputUnwrapSpec, answer: &ChildCallResponse) -> std::result::Result<String, Unused> {
     let raw = whole(answer)?;
     let written = match wrapped {
         NativeOutputUnwrapSpec::Ph3Upsampler => NativeUnwrapResult {
@@ -383,10 +382,7 @@ fn read_official(canonical: &CanonicalPrompt, asked: &CanonicalPrompt, form: Pro
     if wants_json && written.prompt.is_empty() && !api::think::strip_think_blocks(raw).trim().is_empty() {
         return Err("it isn't one valid JSON object".into());
     }
-    let prompt = read_rewrite(canonical, form, &written.prompt)?;
-    let ratio = written.aspect_ratio.zip(specs.iter().find(|spec| spec.name == "aspect_ratio"));
-    let ratio = ratio.and_then(|(ratio, spec)| sanitize_param_value(&Value::String(ratio), spec));
-    Ok((prompt, ratio.map(|ratio| ("aspect_ratio".to_owned(), ratio)).into_iter().collect()))
+    Ok(read_rewrite(canonical, form, &written.prompt)?)
 }
 
 /// What `op` answers. Until then the run is where its call is: its model loading, or answering.
@@ -490,6 +486,8 @@ pub mod ops {
         let host_staged = req.host_resource::<StagedInputs>(STAGED_INPUTS_RESOURCE_KEY);
         let has_spool = has_child_spool(req);
 
+        let edited = canonical.media.iter().find(|media| media.role.eq_ignore_ascii_case("edit")).map(|media| media.asset.clone());
+        let mut original = None;
         let mut capped_images: Vec<String> = Vec::with_capacity(raw_image_digests.len());
         let mut saved_files: Vec<SavedChildFile> = Vec::new();
         for digest in raw_image_digests {
@@ -499,6 +497,9 @@ pub mod ops {
             {
                 match cap_image_for_child(req, &path, &digest, ENHANCE_IMAGE_MAX_EDGE) {
                     Ok(capped) => {
+                        if edited.as_deref() == Some(digest.as_str()) {
+                            original = Some(capped.original_dims);
+                        }
                         capped_images.push(capped.digest);
                         if let Some(saved) = capped.saved {
                             saved_files.push(saved);
@@ -518,7 +519,7 @@ pub mod ops {
         }
 
         let has_images = !capped_images.is_empty();
-        let inferable_specs = parse_inferable_params(&input.inferable_params);
+        let (sizes, inferable_specs): (Vec<_>, Vec<_>) = parse_inferable_params(&input.inferable_params).into_iter().partition(size::reads);
 
         // When callers pass raw `images` without a `media` list, synthesize unlabeled image slots
         // for official inline `<Picture {n}>: <__media__>` formatting without imposing fake label
@@ -627,14 +628,14 @@ pub mod ops {
                 let env = ChildCallEnvelope::new(Value::Object(payload))
                     .with_models(build_child_model_override("model", &plan.checkpoint, &plan.loras))
                     .with_saved(saved_files.clone());
-                match read_official(&canonical, asked, form, plan.unwrap, &answer_of(req, op, env).await?, &inferable_specs) {
-                    Ok((prompt, params)) => {
+                match read_official(&canonical, asked, form, plan.unwrap, &answer_of(req, op, env).await?) {
+                    Ok(prompt) => {
                         return Ok(EnhanceOutput {
                             prompt,
                             rewriter: "official".to_owned(),
                             checkpoint: plan.checkpoint,
                             rewriter_label: Some(plan.label),
-                            params,
+                            params: BTreeMap::new(),
                         });
                     }
                     Err(why) => unused = why,
@@ -701,7 +702,20 @@ pub mod ops {
                     }
                 }
             }
-            let canonical = with_settings(canonical, &inferable_specs, &params);
+            // The size isn't told to the rewrite, as none is another for it. A shape is, as if it had been set by hand.
+            if !sizes.is_empty() {
+                let question = size::asked(&canonical.prompt, canonical.is_edit(), &sizes);
+                let read = match answer_of(req, QWEN4_ASK_OP, ask(&question).with_saved(Vec::new())).await {
+                    Ok(answer) => whole(&answer).ok().and_then(|raw| size::read(raw, &canonical.prompt, original, &sizes).ok()),
+                    Err(canceled @ (AuthorError::Cancelled | AuthorError::ChildCancelled { .. })) => return Err(canceled),
+                    Err(_) => None,
+                };
+                match read {
+                    Some(read) => params.extend(read),
+                    None => req.warn("megapixels", "Qwen4's answer about the size and shape couldn't be read, so the usual ones go."),
+                }
+            }
+            let canonical = with_settings(with_settings(canonical, &inferable_specs, &params), &sizes, &params);
             payload.insert("prompt".into(), Value::String(as_json(&canonical)));
 
             // A rewrite that can't be used is asked for once more, with the concise reason and a perturbed seed.
@@ -807,14 +821,16 @@ mod tests {
                 schema_hash,
                 payload: parsed,
             });
-            let again = self.captured.lock().unwrap().len() > 1;
+            // An answer held to a schema is the one about the size.
+            let (again, size) = { let calls = self.captured.lock().unwrap(); (calls.len() > 1, calls.last().unwrap().payload["payload"].get("schema").is_some()) };
             let response = self.response.lock().unwrap();
-            let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
+            let answer = if size { response.get("size") } else { Some(response.get("again").filter(|_| again).unwrap_or(&response)) };
+            let answer = answer.map(Value::to_string).ok_or_else(|| AuthorError::ChildDispatch { code: "no_memory".into(), detail: "no room for a chat".into() });
             let (call, completer) = PendingChild::channel(call_index, child_cancel, || {});
             for stage in CALLS_STAGES {
                 completer.push_event(ChildEvent::Progress { step: 0, total: 0, message: stage.into() });
             }
-            completer.complete(Ok(body));
+            completer.complete(answer);
             Ok(call)
         }
     }
@@ -1159,6 +1175,67 @@ mod tests {
         }
     }
 
+    /// A prompt that says nothing about size is rewritten by the very question it's always been. One that asks for a shape is rewritten for
+    /// that, as if it had been set by hand, and the size it asks for is told to nobody but the render (cl-1806).
+    #[test]
+    fn size_and_shape_are_read_in_a_question_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        let picture = strassen_media::encode_webp_rgba(&vec![90; 1200 * 675 * 4], 1200, 675).unwrap();
+        let path = dir.path().join("harbour.webp");
+        std::fs::write(&path, &picture).unwrap();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&picture)));
+        let mut staged = StagedInputs::new();
+        staged.insert(ResolvedStagedMedia::from_path(digest.clone(), MediaKind::Image, path));
+
+        let shape = json!({"name": "aspect_ratio", "type": "aspect_ratio", "min_ratio": 0.25, "max_ratio": 4.0});
+        let size = json!({"name": "megapixels", "type": "float", "min": 0.5, "max": 4.0, "default": 4});
+        let keep = |megapixels: f64| json!({"name": "keep_size", "type": "bool", "default": false, "keeps": {"megapixels": megapixels, "side": 4096}});
+        let sizes = json!([shape, size, keep(4.0)]);
+        let ask = |prompt: &str, unset: &Value, answer: Value| {
+            let request = json!({"prompt": prompt, "target_model": "qwen-image-2/image", "images": [digest], "inferable_params": unset,
+                "media": [{"slot": 1, "role": "edit", "kind": "image", "label": "<image1>", "asset": digest}]});
+            let mut response = json!({"texts": ["Snow lies on the harbour of <image1>."], "finish_reason": "stop"});
+            if answer != json!("fails") { response["size"] = json!({"texts": [answer.to_string()], "finish_reason": "stop"}); }
+            let (answer, calls) = run_enhance_with_mock(request, staged.clone(), spool.clone(), response);
+            (json!(serde_json::from_value::<EnhanceOutput>(answer.unwrap()).unwrap().params), calls.into_iter().map(|call| call.payload["payload"].clone()).collect::<Vec<_>>())
+        };
+
+        let snow = "Make it snow in <image1>, in the same colours";
+        let (params, plain) = ask(snow, &json!([]), Value::Null);
+        assert_eq!((params, plain.len()), (json!({}), 1));
+        let (params, calls) = ask(snow, &sizes, Value::Null);
+        assert_eq!((params, calls.len(), &calls[1]), (json!({}), 2, &plain[0]));
+        assert_eq!(calls[0]["prompt"], json!(json!({"prompt": snow, "edits": true}).to_string()));
+        assert_eq!(calls[0]["schema"]["anyOf"][1]["required"], json!(["aspect_ratio", "megapixels"]));
+        // A question that fails, an answer that can't be read and one whose words nobody wrote take no rewrite with them, and set nothing.
+        for answer in [json!("fails"), json!("fifteen"), json!({"aspect_ratio": {"said": "wide", "value": "16:9"}, "megapixels": null})] {
+            assert_eq!(ask(snow, &sizes, answer.clone()).0, json!({}), "{answer}");
+        }
+
+        // As large as the original, and the same question as without. Not one that's larger than the model makes.
+        let original = json!({"aspect_ratio": null, "megapixels": {"said": "same size as the original", "value": "original"}});
+        let kept = "Make it snow in <image1>, same size as the original";
+        let own = 1200.0 * 675.0 / 1048576.0;
+        let (params, calls) = ask(kept, &sizes, original.clone());
+        assert_eq!((params, &calls[1]), (json!({"megapixels": own, "keep_size": true}), &ask(kept, &json!([]), Value::Null).1[0]));
+        for sizes in [json!([shape, size, keep(0.5)]), json!([shape, size])] {
+            assert_eq!(ask(kept, &sizes, original.clone()).0, json!({"megapixels": own}));
+        }
+        // Another shape can't have it.
+        let both = json!({"aspect_ratio": {"said": "square", "value": "1:1"}, "megapixels": original["megapixels"]});
+        assert_eq!(ask("Make it snow in <image1>, square, same size as the original", &sizes, both).0, json!({"aspect_ratio": "1:1", "megapixels": own}));
+
+        let (params, calls) = ask("Make it snow in <image1>, square, 2 megapixels", &sizes, json!({"aspect_ratio": {"said": "square", "value": "1:1"}, "megapixels": {"said": "2 megapixels", "value": 2}}));
+        assert_eq!((params, calls.len()), (json!({"aspect_ratio": "1:1", "megapixels": 2.0}), 2));
+        assert_eq!(serde_json::from_str::<Value>(calls[1]["prompt"].as_str().unwrap()).unwrap()["aspect_ratio"], json!("1:1"));
+        // A width and a height that stand in the words are the shape too. "In 4K" is only a size, here the most the model makes.
+        for (words, value, read) in [("1920 x 1080", "1920x1080", json!({"aspect_ratio": "16:9", "megapixels": 1920.0 * 1080.0 / 1048576.0})), ("in 4K", "3840x2160", json!({"megapixels": 4.0}))] {
+            assert_eq!(ask(&format!("Make it snow in <image1>, {words}"), &sizes, json!({"aspect_ratio": null, "megapixels": {"said": words, "value": value}})).0, read, "{words}");
+        }
+    }
+
     /// H3 reads what it's sent as words, LTX any text: a prompt with the settings in it is asked for again, and then not sent (cl-1844).
     #[test]
     fn a_prompt_with_the_settings_in_it_is_refused() {
@@ -1319,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn enhance_official_minimax_h3_image_extracts_aspect_ratio_recovers_quotes_and_rejects_broken_json() {
+    fn enhance_official_minimax_h3_image_recovers_quotes_and_rejects_broken_json() {
         let dir = tempfile::tempdir().expect("tempdir");
         let req = json!({
             "prompt": "a storefront sign saying OPEN at dusk",
@@ -1333,7 +1410,7 @@ mod tests {
             }]
         });
 
-        // 1. Loose quote recovery + target_aspect_ratio extraction in Official mode.
+        // 1. Loose quote recovery in Official mode. The shape it adds by itself isn't sent.
         let (ok, _) = run_enhance_with_mock(
             req.clone(),
             StagedInputs::new(),
@@ -1346,7 +1423,7 @@ mod tests {
         let out: EnhanceOutput =
             serde_json::from_value(ok.expect("loose typography quotes recover cleanly")).unwrap();
         assert_eq!(out.prompt, r#"A glowing storefront sign reading "OPEN" at dusk."#);
-        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        assert!(out.params.is_empty());
 
         // 2. Irrecoverably broken JSON envelope is rejected as malformed JSON (never leaked raw).
         let (err, _) = run_enhance_with_mock(
@@ -1382,14 +1459,14 @@ mod tests {
     }
 
     #[test]
-    fn enhance_official_mode_extracts_wh_ratio_only_when_aspect_ratio_is_inferable() {
+    fn enhance_official_mode_leaves_out_the_shape_its_rewriter_adds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reply = json!({
             "texts": ["{\"rewritten_prompt\":\"A sweeping panoramic neon skyline.\",\"wh_ratio\":\"16:9\",\"ratio_follow\":\"1:1\"}"],
             "finish_reason": "stop"
         });
 
-        // 1. When `aspect_ratio` is in `inferable_params`, `wh_ratio` is returned in `params`.
+        // 1. Nobody has set `aspect_ratio`, and nobody's words asked for one.
         let req_infer = json!({
             "prompt": "a wide panoramic neon skyline",
             "mode": "official",
@@ -1410,7 +1487,7 @@ mod tests {
         let out_infer: EnhanceOutput =
             serde_json::from_value(ok_infer.expect("official infer succeeds")).unwrap();
         assert_eq!(out_infer.prompt, "A sweeping panoramic neon skyline.");
-        assert_eq!(out_infer.params.get("aspect_ratio"), Some(&json!("16:9")));
+        assert!(out_infer.params.is_empty());
 
         // 2. When `inferable_params` omits `aspect_ratio` (user-locked), `params` stays empty.
         let req_locked = json!({

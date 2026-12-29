@@ -60,7 +60,7 @@ registerHooks({
   },
 })
 
-const { activeEnhancedModelKey, selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
+const { activeEnhancedModelKey, selectActiveEnhancedEntry } = await import("../src/canvas/enhancedEntry.ts")
 
 describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-1740)", () => {
   it("matches Rust format::model_key across prefixes, releases, primary checkpoints, and auxiliary slots", () => {

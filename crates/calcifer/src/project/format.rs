@@ -132,10 +132,15 @@ const ACTIVE: &str = "active";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
 
+/// Ends the basis of a box whose megapixels are set by hand. Nobody read those from its words, so given back to Auto it needs another rewrite.
+/// One written before they were set stands: no words differ for them (cl-1806).
+const SIZED: &str = "+sized";
+
 /// Whether a rewrite written from `held` is one of what the box says `now`. One that was saved without a length and sound stands whatever they
 /// are: else finished takes of it would look outdated, and rendered again they'd be other videos (xs-291).
 pub(super) fn basis_holds(held: Option<&str>, now: Option<&str>) -> bool {
-    held == now || held.is_some() && held == now.and_then(|now| Some(now.split_once('+')?.0))
+    let without = |part: &str| now.and_then(|now| Some(now.split_once(part)?.0));
+    held == now || held.is_some() && (held == without("+") || held == without(SIZED))
 }
 
 /// The rewrites somebody sends. A field that this Cozy doesn't know is a slip there, and said.
@@ -1262,7 +1267,7 @@ impl Doc {
     /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
     /// A rename of a referenced box changes nothing; changing any prompt/setting/model/rewriter
     /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
-    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675).
+    /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675), and [`SIZED`].
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
         let asset = &self.assets[i];
         let written = asset.written.as_ref().unwrap_or(&asset.inputs);
@@ -1307,7 +1312,8 @@ impl Doc {
             let value = set(field)?;
             Some(value.as_f64().map_or_else(|| format!("{field}={value}"), |number| format!("{field}={number}")))
         });
-        Some(format!("{}+{}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
+        let sized = if set("megapixels").is_some() { SIZED } else { "" };
+        Some(format!("{}+{}{sized}", &digest(&Value::Object(payload))[..BASIS_PART], heard.collect::<Vec<_>>().join(",")))
     }
 
     /// Editable inputs from this frozen document, before binding or text-asset expansion.
@@ -2712,6 +2718,10 @@ mod tests {
         assert!(holds(&unset, &unset) && holds(&silent, &silent));
         assert!(!holds(&silent, &basis(vec![("generate_audio", json!(true))])) && !holds(&silent, &unset) && !holds(&unset, &silent));
         assert!(!holds(&unset, &basis(vec![("hear_source_audio", json!(true))])) && !holds(&unset, &basis(vec![("duration_s", json!(8))])));
+        // Megapixels change no words, but one that was written while they were set by hand hasn't read them (cl-1806).
+        let sized = |megapixels: u32| basis(vec![("megapixels", json!(megapixels))]);
+        assert!(holds(&unset, &sized(4)) && holds(&sized(2), &sized(4)) && !holds(&sized(4), &unset));
+        assert!(!holds(&silent, &sized(4)));
         // Set and unset again, by its other name, and as another kind of number.
         assert_eq!(basis(vec![("generate_audio", Value::Null)]), unset);
         assert_eq!(basis(vec![("duration", json!(15))]), basis(vec![("duration_s", json!(15.0))]));

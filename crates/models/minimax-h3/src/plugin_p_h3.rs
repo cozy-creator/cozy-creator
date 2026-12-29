@@ -20,8 +20,10 @@ use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
     outpaint_paste_allowed, resize_unpadded_overlap_rgb8, resolve_inherited_canvas_aspect,
 };
+use strassen_media::kept_size::{Fit, KeptSize};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
+use strassen_model::staged_media::probe_staged_image_dims;
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
@@ -52,6 +54,7 @@ use crate::plugin_image_shared::{
     apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_prepare_hints,
     decode_and_finish_h3_image, encode_qwen3_vl_prompt, finish_h3_image_paused,
     h3_image_package_with_vae_slots, invalid_op, log_cut_white_margins, mount_h3_image_dit_trunk,
+    resized_whole,
     open_staged_references, push_text_tag_segments, resolve_adaln_source,
     resolve_image_attn_and_seed, sample_h3_image_dit, unpack_h3_image_resume_checkpoint,
     unpatchify_h3_target_rows, validate_even_latent_grid,
@@ -91,6 +94,8 @@ pub struct NormalizedPH3ImageRequest {
     pub(crate) references: Vec<StagedMedia>,
     pub has_edit_target: bool,
     pub edit_frame: Option<EditFrame>,
+    /// The result is as large as the edited picture, to the pixel.
+    pub keep_size: bool,
     pub upscale: bool,
     pub denoise: f64,
     pub seed: u64,
@@ -99,6 +104,13 @@ pub struct NormalizedPH3ImageRequest {
 }
 
 impl NormalizedPH3ImageRequest {
+    /// How `<Picture 1>` keeps its size. A size, a shape or a frame that the caller names goes first.
+    fn kept_size(&self, picture: Option<(u32, u32)>) -> Option<KeptSize> {
+        let named = self.explicit_dimensions || self.aspect_ratio.is_some() || self.edit_frame.is_some_and(|frame| !frame.is_identity());
+        let picture = picture.filter(|_| self.keep_size && self.has_edit_target && !named)?;
+        KeptSize::plan(picture, &PH3ImageConfig::canonical().aspect_grid_spec(), self.megapixels, Fit::Stretch)
+    }
+
     pub fn planned_steps(&self) -> usize {
         if self.upscale {
             ph3_upscale_first_step(self.denoise)
@@ -145,6 +157,7 @@ fn build_normalized_ph3(
     denoise_opt: Option<f64>,
     seed_opt: Option<u64>,
     edit_frame_opt: Option<CatalogEditFrame>,
+    keep_size: bool,
 ) -> ModelResult<NormalizedPH3ImageRequest> {
     let canonical = PH3ImageConfig::canonical();
     let denoise = match denoise_opt {
@@ -185,6 +198,7 @@ fn build_normalized_ph3(
         references,
         has_edit_target,
         edit_frame: validated_edit_frame(edit_frame_opt.as_ref().map(catalog_edit_frame))?,
+        keep_size,
         upscale,
         denoise,
         seed: seed_opt.unwrap_or(42),
@@ -323,7 +337,7 @@ async fn generate(req: &mut Request<'_>, input: PH3ImageGenerateInputs) -> Autho
     let layout = resolve_prepared_or(req, "p_h3_image::generate", || {
         let f = input.into_fields();
         let mut norm = build_normalized_ph3(
-            false, f.prompt, None, f.aspect_ratio, f.megapixels, None, f.seed, f.edit_frame,
+            false, f.prompt, None, f.aspect_ratio, f.megapixels, None, f.seed, f.edit_frame, f.keep_size,
         )?;
         let staged = stage_image_references("ph3_ref", &norm.references, norm.has_edit_target, false)?;
         norm.references.clear();
@@ -337,7 +351,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Ima
     let layout = resolve_prepared_or(req, "p_h3_image::upscale", || {
         let f = input.into_fields();
         let mut norm = build_normalized_ph3(
-            true, PromptInput::default(), Some(f.image), None, Some(f.megapixels), Some(f.denoise), f.seed, None,
+            true, PromptInput::default(), Some(f.image), None, Some(f.megapixels), Some(f.denoise), f.seed, None, false,
         )?;
         let staged = stage_image_references("ph3_ref", &norm.references, false, false)?;
         norm.references.clear();
@@ -351,6 +365,7 @@ async fn run_ph3_entrypoint<'r>(
     layout: &ResolvedPH3ImageLayout,
 ) -> AuthorResult<Image> {
     let norm = &layout.req;
+    let kept_size = norm.kept_size(layout.references.first().map(|read| (read.src_width, read.src_height)));
     if norm.upscale && layout.references.is_empty() {
         return Err(invalid_op("p_h3_image::upscale", "p-h3-image `upscale` requires Picture 1"));
     }
@@ -439,8 +454,10 @@ async fn run_ph3_entrypoint<'r>(
     } else {
         // 1. Open staged reference pictures & resolve canvas / edit_frame.
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
-        let (target_width, target_height) =
-            resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?;
+        let (target_width, target_height) = match kept_size {
+            Some(kept) => kept.canvas,
+            None => resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?,
+        };
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
         let H3AppliedEditFrame {
             outpaint_mask,
@@ -478,7 +495,11 @@ async fn run_ph3_entrypoint<'r>(
                 let (vw, vh) = resolve_ph3_reference_vae_size(
                     norm.upscale, idx, w, h, target_width, target_height, vae_grid,
                 )?;
-                (vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?)
+                let resized = match kept_size.filter(|_| idx == 0) {
+                    Some(_) => resized_whole(rgb, (w, h), (vw, vh))?,
+                    None => cover_crop_if_needed(rgb, w, h, vw, vh)?,
+                };
+                (vw, vh, resized)
             };
             ref_vae_resized.push((vw, vh, resized));
         }
@@ -727,6 +748,7 @@ async fn run_ph3_entrypoint<'r>(
             output_format: norm.output_format,
             outpaint_paste: true,
             last_try: true,
+            kept_size,
             snapback: InPlaceEditSnapback {
                 has_edit_target: norm.has_edit_target,
                 upscale: norm.upscale,
@@ -751,6 +773,10 @@ fn finalize_ph3_hints(
 ) -> ModelResult<EntrypointPrepareHints> {
     let (planned_steps, is_upscale) = (req.planned_steps(), req.upscale);
     let refs = std::mem::take(&mut req.references);
+    let kept = req.kept_size(refs.first().and_then(probe_staged_image_dims));
+    if let Some(kept) = kept {
+        (req.width, req.height) = kept.canvas;
+    }
     let encoded_prompt = ph3_encoded_prompt(&req.prompt, (req.has_edit_target || is_upscale) && !refs.is_empty());
     if !is_upscale && is_pure_outpaint(req.edit_frame, &req.prompt, refs.len()) {
         // It repeats what fills the added sides, and with the source alone it enlarges the picture, as nothing holds the inside (cr-635).
@@ -765,7 +791,8 @@ fn finalize_ph3_hints(
         ctx, encoded_prompt, req.width, req.height, planned_steps, req.seed, req.megapixels,
         req.aspect_ratio.clone(), is_upscale.then_some(req.denoise), edit_preserve, "ph3_ref",
         &refs, req.has_edit_target, |references| ResolvedPH3ImageLayout { req, references },
-    )?;
+    )?
+    .at_kept_size(kept);
     if !is_upscale {
         hints.set_feature("upscale", false);
     }
@@ -779,7 +806,7 @@ fn prepare_ph3_generate(
     finalize_ph3_hints(
         build_normalized_ph3(
             false, input.prompt.clone(), None, input.aspect_ratio.clone(),
-            input.megapixels, None, input.seed, input.edit_frame.clone(),
+            input.megapixels, None, input.seed, input.edit_frame.clone(), input.keep_size,
         )?,
         ctx,
     )
@@ -792,7 +819,7 @@ fn prepare_ph3_upscale(
     finalize_ph3_hints(
         build_normalized_ph3(
             true, PromptInput::default(), Some(input.image.clone()), None,
-            Some(input.megapixels), Some(input.denoise), input.seed, None,
+            Some(input.megapixels), Some(input.denoise), input.seed, None, false,
         )?,
         ctx,
     )
@@ -1022,6 +1049,7 @@ mod ph3_tap_tests {
             references: vec![],
             has_edit_target: true,
             edit_frame: Some(pure_crop),
+            keep_size: false,
             upscale: false,
             denoise: 0.85,
             seed: 42,

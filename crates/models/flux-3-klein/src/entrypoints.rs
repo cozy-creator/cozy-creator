@@ -24,6 +24,7 @@ use strassen_media::edit_frame::{
     plan_unpadded_overlap_placement, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::SourceImage;
+use strassen_media::kept_size::Fit;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageDitEditFinish, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -881,16 +882,17 @@ impl KleinPlanInput {
 
     fn from_generate(i: &GenerateInput) -> strassen_model::Result<Self> {
         let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, false, i.edit_frame.as_ref().map(catalog_edit_frame));
-        (c.steps, c.guidance, c.negative_prompt) = (i.steps, i.guidance, i.negative_prompt.clone());
+        (c.steps, c.guidance, c.negative_prompt, c.keep_size) = (i.steps, i.guidance, i.negative_prompt.clone(), i.keep_size);
         Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_turbo(i: &GenerateTurboInput) -> strassen_model::Result<Self> {
         let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, true, i.edit_frame.as_ref().map(catalog_edit_frame));
-        c.steps = i.steps;
+        (c.steps, c.keep_size) = (i.steps, i.keep_size);
         Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_image(i: &ImageInput) -> strassen_model::Result<Self> {
-        let c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame));
+        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame));
+        c.keep_size = i.keep_size;
         Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_upscale(i: &UpscaleInput) -> Self {
@@ -947,7 +949,7 @@ fn build_klein_layout(
             model_name: "FLUX.3 Klein", ref_id_prefix: "klein_ref", init_id_prefix: "klein_init",
             canvas: FLUX3_CANVAS, block_inheritance: has_placed_refs,
             inherits_target: spec.common.upscale || has_edit_target || spec.common.init_image.is_some(),
-            has_edit_target, fallback_ref_dims: None,
+            has_edit_target, fallback_ref_dims: None, fit: Fit::Margin,
         },
         &spec.common, &ref_media, dim_overrides, is_staged,
         |idx, sw, sh, ew, eh, ef| {
@@ -1000,7 +1002,8 @@ fn finalize_klein_hints(
 ) -> strassen_model::Result<EntrypointPrepareHints> {
     let (layout, summary) =
         build_klein_layout(spec, (ctx.overrides.width, ctx.overrides.height), ctx.meta, ctx.is_staged)?;
-    Ok(EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout))
+    let kept = layout.kept_size;
+    Ok(EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout).at_kept_size(kept))
 }
 
 fn flux2_vae_mount() -> CustomSlotMountFn {
@@ -1070,6 +1073,17 @@ mod tests {
             },
             |buf, dims| klein_standard_ref_rgba(buf, dims, total_cond_refs, patch_px),
         )
+    }
+
+    /// The box promises "same size as the original" by what the field says.
+    #[test]
+    fn the_catalogue_says_whose_size_is_kept() {
+        let own = crate::layout::FLUX3_CANVAS.makes();
+        for field in FLUX3_KLEIN_SPEC.entrypoints.iter().flat_map(|function| function.fields).filter(|field| field.name == "keep_size") {
+            let said: serde_json::Value = serde_json::from_str(field.extra_json.unwrap()).unwrap();
+            let said = &said["keeps"];
+            assert_eq!((said["megapixels"].as_f64(), said["side"].as_f64(), said["ratio"].as_f64()), (Some(own.max_megapixels), Some(own.max_side.into()), Some(own.max_aspect)));
+        }
     }
 
     #[test]

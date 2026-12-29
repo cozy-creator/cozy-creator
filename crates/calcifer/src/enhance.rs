@@ -629,7 +629,7 @@ impl EnhancerService {
             }
             let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line, number| async move {
                 if own {
-                    without_unknown_seed(&api, &place, &target, &mut input).await;
+                    without_unknown(&api, &place, &target, &mut input).await;
                 }
                 let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
                     Some(Box::new(move |run| {
@@ -658,16 +658,19 @@ impl EnhancerService {
     }
 }
 
-/// A person's own rewriter that doesn't declare `seed` isn't sent it, as it would refuse the whole call: that came after the first such
-/// rewriters (cl-1740). If its package can't be read here, the call itself says why.
-async fn without_unknown_seed(api: &Arc<Api>, place: &Place, target: &str, input: &mut Map<String, Value>) {
+/// What came after the first rewriters: a person's own that doesn't declare one of these would refuse the whole call for it.
+const LATER: [&str; 2] = ["seed", "inferable_params"];
+
+/// Takes from `input` what a person's own rewriter doesn't declare of [`LATER`] (cl-1740). If its package can't be read here, the call itself
+/// says why.
+async fn without_unknown(api: &Arc<Api>, place: &Place, target: &str, input: &mut Map<String, Value>) {
     let on = place.on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
     let Ok(package) = crate::project::host::Host::new(api).read_published(&place.hub, target, &on).await else { return };
     let function = target.split('@').next().and_then(|target| target.rsplit('/').next()).unwrap_or_default();
     let interface = Interface::parse(package.document()).ok();
     let Some(callable) = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == function)) else { return };
-    if !callable.request.open && !callable.has_field("seed") {
-        input.remove("seed");
+    if !callable.request.open {
+        LATER.iter().filter(|field| !callable.has_field(field)).for_each(|field| drop(input.remove(*field)));
     }
 }
 
@@ -2005,10 +2008,7 @@ mod tests {
     #[tokio::test]
     async fn inferable_params_cache_key_validation_and_user_locked_precedence() {
         let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
-        let mut qwen2_iface = qwen2.interface();
-        for field in qwen2_iface.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
-            field.extra.insert("inferable".into(), json!(true));
-        }
+        let qwen2_iface = qwen2.interface();
         let qwen2_call = qwen2_iface
             .callables
             .iter()
@@ -2025,7 +2025,7 @@ mod tests {
             hear_source_audio: None,
         };
 
-        // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
+        // 1. What's unset is asked about; a shape and a size set by hand aren't, nor whether to keep the original's
         //    and produces a distinct cache key.
         let unset_inputs = Map::from_iter([("prompt".into(), json!("a wide panoramic sunset"))]);
         let rw_unset = PromptFor {
@@ -2044,13 +2044,14 @@ mod tests {
         .expect("rewriting built");
         assert_eq!(
             rw_unset.inferable_params.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["aspect_ratio"]
+            vec!["aspect_ratio", "megapixels", "keep_size"]
         );
         assert!(rw_unset.input.contains_key("inferable_params"));
 
         let locked_inputs = Map::from_iter([
             ("prompt".into(), json!("a wide panoramic sunset")),
             ("aspect_ratio".into(), json!("1:1")),
+            ("megapixels".into(), json!(2)),
         ]);
         let rw_locked = PromptFor {
             package: qwen2.package,

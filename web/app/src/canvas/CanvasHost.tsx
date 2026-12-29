@@ -10,6 +10,7 @@ import { isProjectRetired } from "../api/transport"
 import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
 import { useConnection } from "../app/Connection"
+import { useRewriterSetting } from "../panels/common"
 import { loadSelection, loadToolsShut, loadViewed, loadViewport, saveToolsShut } from "../app/view"
 import type { Canvas, Opened } from "../api/calcifer"
 import type { Project } from "../types"
@@ -161,6 +162,8 @@ function useMachines(store: CanvasStore, pinned: string[]) {
     if (names.length) store.machineUp()
     return unbind
   }, [store, key])
+  const rewriter = useRewriterSetting()
+  useEffect(() => store.setRewriter(rewriter), [store, rewriter])
   return isPending ? null : names
 }
 

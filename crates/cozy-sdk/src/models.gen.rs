@@ -326,6 +326,8 @@ pub struct Flux3KleinGenerateRequest {
     pub negative_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinGenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Flux3KleinGenerateRequest {
@@ -372,6 +374,8 @@ pub struct Flux3KleinGenerateTurboRequest {
     pub regions: Option<Vec<Flux3KleinGenerateTurboRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinGenerateTurboEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Flux3KleinGenerateTurboRequest {
@@ -418,6 +422,8 @@ pub struct Flux3KleinImageRequest {
     pub regions: Option<Vec<Flux3KleinImageRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Flux3KleinImageEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Flux3KleinImageRequest {
@@ -480,6 +486,8 @@ pub struct Ideogram46GenerateRequest {
     pub steps: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Ideogram46GenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Ideogram46GenerateRequest {
@@ -510,6 +518,8 @@ pub struct Ideogram46ImageRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Ideogram46ImageEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for Ideogram46ImageRequest {
@@ -875,6 +885,8 @@ pub struct MinimaxH3ImageGenerateRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<MinimaxH3ImageGenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for MinimaxH3ImageGenerateRequest {
@@ -936,6 +948,8 @@ pub struct PH3ImageGenerateRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<PH3ImageGenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for PH3ImageGenerateRequest {
@@ -1059,7 +1073,7 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loras: Option<Vec<String>>,
-    /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
+    /// The settings nobody set by hand, which the words may set (`{ name, type, choices?, min?, max?, default? }`). `params` in the answer holds what they do, each as `{ "value": …, "said": "the words that ask for it" }`; one whose words don't stand in the prompt is dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferable_params: Option<Vec<Value>>,
     /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
@@ -1095,6 +1109,8 @@ pub struct QwenImage2GenerateRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2GenerateEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2GenerateRequest {
@@ -1125,6 +1141,8 @@ pub struct QwenImage2GenerateTurboRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2GenerateTurboEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2GenerateTurboRequest {
@@ -1157,6 +1175,8 @@ pub struct QwenImage2ImageRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2ImageEditFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_size: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2ImageRequest {
