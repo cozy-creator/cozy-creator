@@ -47,6 +47,15 @@ async fn next(film: &Film, target: &str, after: u64) -> RunRow {
 
 fn sent(run: &RunRow) -> Value { serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap() }
 
+/// A take of the box made with other words, which are rewritten before it's sent.
+async fn rewritten(film: &Film) -> RunRow {
+    let with = json!({"tool": "minimax-h3/generate", "fields": {"prompt": TYPED}});
+    film.asks(Method::POST, "runs", json!({"names": ["Movie"], "on": ["rental"], "with": with})).await;
+    let rewrite = next(film, "prompt-enhancer", 0).await;
+    film.api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": REWRITTEN})));
+    next(film, "minimax-h3/generate", 0).await
+}
+
 async fn retried(film: &Film, run: &RunRow) {
     let said = reqwest::Client::new().post(format!("{}/runs/{}/retry", film.at, run.number)).header("Idempotency-Key", format!("again-{}", run.number)).send().await.unwrap();
     assert!(said.status().is_success(), "{}", said.text().await.unwrap());
@@ -66,14 +75,12 @@ fn a_part_made_anew_leaves_its_box_as_it_was() {
         let (before, draft) = (boxes(&film), film.project.draft_seed("Movie"));
 
         film.asks(Method::POST, "runs", json!({"names": ["Movie"], "on": ["rental"], "with": retake()})).await;
-        let rewrite = next(&film, "prompt-enhancer", 0).await;
-        film.api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": REWRITTEN})));
         let first = next(&film, "minimax-h3/retake", 0).await;
         let asked = sent(&first);
-        assert!(asked["prompt"].to_string().contains(REWRITTEN) && !asked.to_string().contains("ferry"), "{asked}");
+        assert!(asked["prompt"].to_string().contains(TYPED) && !asked.to_string().contains("ferry"), "{asked}");
         assert_eq!((&asked["start_s"], &asked["end_s"], first.machine.as_deref()), (&json!(1.0), &json!(3.0), Some("rental")), "{asked}");
         assert!(asked["video"].to_string().contains(film.project.folder.keep(&film.clip).unwrap().trim_start_matches("sha256:")), "{asked}");
-        assert_eq!(boxes(&film), before, "on its way: its words and their rewrite are no box's");
+        assert_eq!(boxes(&film), before, "on its way");
         assert!(film.project.draft_seed("Movie") == draft && asked["seed"].as_u64().is_some_and(|seed| seed != draft), "it took the seed that the box's next render was made ready with");
 
         film.loses(first.number).await;
@@ -103,6 +110,26 @@ fn a_part_made_anew_leaves_its_box_as_it_was() {
         assert_eq!((&landed["with"], &row["asset"]["approved"]), (&json!("minimax-h3/retake"), &json!(1)), "{landed}");
         let made = row["versions"].as_array().unwrap().iter().max_by_key(|take| take["number"].as_u64()).unwrap();
         assert!(made["made_by"].as_str().unwrap().contains("minimax-h3/retake") && made["fields"]["prompt"] == TYPED, "{made}");
+        film.api.down().await.unwrap();
+    });
+}
+
+/// Where such a take's words are rewritten, the rewrite is that take's too, and asked again it isn't written anew.
+#[test]
+fn its_rewrite_is_no_boxs_and_is_kept_for_a_retry() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        let before = boxes(&film);
+        let first = rewritten(&film).await;
+        assert!(sent(&first)["prompt"].to_string().contains(REWRITTEN), "{}", sent(&first));
+        assert_eq!(boxes(&film), before);
+        film.loses(first.number).await;
+        film.is_over().await;
+        retried(&film, &first).await;
+        let second = next(&film, "minimax-h3/generate", first.number).await;
+        assert_eq!((sent(&second), film.runs().await, boxes(&film)), (sent(&first), 3, before), "one rewrite and two takes");
         film.api.down().await.unwrap();
     });
 }
@@ -151,10 +178,7 @@ fn an_encrypted_projects_action_is_nowhere_else() {
         let film = Film::within(api.clone(), api.projects.open(&api, &vault.root).unwrap(), root.path()).await;
         has_a_clip(&film);
         let before = boxes(&film);
-        film.asks(Method::POST, "runs", json!({"names": ["Movie"], "on": ["rental"], "with": retake()})).await;
-        let rewrite = next(&film, "prompt-enhancer", 0).await;
-        film.api.calcifer.ended_here(&rewrite.id, Ok(json!({"prompt": REWRITTEN})));
-        let run = next(&film, "minimax-h3/retake", 0).await;
+        let run = rewritten(&film).await;
         film.loses(run.number).await;
         film.is_over().await;
         assert_eq!(boxes(&film), before);
@@ -163,7 +187,7 @@ fn an_encrypted_projects_action_is_nowhere_else() {
         let holding = |except: &[&std::path::Path]| -> Vec<_> {
             snapshot_tree_files(root.path()).into_iter().filter(|file| !except.iter().any(|at| file.starts_with(at))).filter(|file| {
                 let bytes = std::fs::read(file).unwrap_or_default();
-                [TYPED, REWRITTEN, "minimax-h3/retake"].iter().any(|said| bytes.windows(said.len()).any(|part| part == said.as_bytes()))
+                [TYPED, REWRITTEN].iter().any(|said| bytes.windows(said.len()).any(|part| part == said.as_bytes()))
             }).collect()
         };
         assert!(holding(&[]).iter().any(|file| file.starts_with(&view)), "the search is blind: the open project holds them");

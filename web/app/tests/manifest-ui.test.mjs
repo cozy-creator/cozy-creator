@@ -88,7 +88,7 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
   const model = (id, makes, more) => sampleTool({ id, package: id, function: "", label: "Image", package_title: id, makes, ...more })
   const flow = (keyword, field, kinds, more) => ({ function: "f", makes: "image", gets: "field", keyword, does: `${keyword} it`, field, kinds, on_take: true, ...more })
   const file = (accept) => ({ field: accept, type: "slot", accept, label: accept, required: true })
-  const cutout = sampleTool({ id: "birefnet/remove", package: "birefnet", function: "remove", label: "Remove background", fields: [file("image")], workflows: [flow("Cutout", "image", ["image"])] })
+  const cutout = sampleTool({ id: "birefnet/remove", package: "birefnet", function: "remove", label: "Remove background", fields: [file("image")], workflows: [flow("Cutout", "image", ["image"], { sets: { output_mode: "rgba" } })] })
   const orbit = sampleTool({ id: "orbit/orbit", package: "orbit", function: "orbit", label: "Orbit", makes: "video", workflows: [flow("Orbit", "prompt", ["image", "character"], { makes: "video" })] })
   const retake = sampleTool({ id: "h3/retake", package: "h3", function: "retake", label: "Retake", makes: "video", hidden_in_palette: true, fields: [file("video")], workflows: [flow("Retake", "video", ["video"], { makes: "video" })] })
   const upscale = sampleTool({ id: "seed/upscale", package: "seed", function: "upscale", label: "Upscale", role: "upscale", fields: [file("image")], workflows: [flow("Upscale", "image", ["image"])] })
@@ -127,6 +127,7 @@ describe("manifest-driven palette, auto lookup, visibility predicates, and displ
     assert.deepEqual(said("image"), [["Acme Ink · Trace", true], ["Remove background", true], ["Orbit", false]])
     assert.deepEqual(said("video"), [["Retake", true]])
     assert.deepEqual(said("character"), [["Orbit", false]])
+    assert.deepEqual(takeActions("image", [cutout])[0].sets, { output_mode: "rgba" }, "what its package gives it")
     // Two that do the same are one button: the box's own maker's first, then the better ranked.
     const other = { ...cutout, id: "acme/cut", package: "acme", router_priority: 3 }
     assert.deepEqual(takeActions("image", [cutout, other]).map(({ tool }) => tool.id), ["acme/cut"])

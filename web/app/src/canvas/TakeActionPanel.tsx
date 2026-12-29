@@ -32,7 +32,7 @@ function Panel({ name, number, action, x, y }: Acting) {
   const store = useCanvasStore()
   const view = useElement(name)
   const own = useRef<HTMLDivElement>(null)
-  const [typed, setTyped] = useState<Record<string, unknown>>({})
+  const [typed, setTyped] = useState<Record<string, unknown>>(action.sets)
   const [estimate, setEstimate] = useState<BoxEstimate>()
   const [at, setAt] = useState({ left: x, top: y })
   const { tool, field: takes } = action

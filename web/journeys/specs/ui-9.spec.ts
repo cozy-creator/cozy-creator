@@ -63,7 +63,7 @@ test("UI-9: the menu shows kinds of boxes, and a finished take has its own butto
     const asked = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/runs"))
     await panel.getByRole("button", { name: "Render" }).click()
     const sent = (await asked).postDataJSON()
-    expect(sent).toMatchObject({ names: ["lamp"], with: { fields: { image: "<self.1>" } } })
+    expect(sent).toMatchObject({ names: ["lamp"], with: { fields: { image: "<self.1>", output_mode: "rgba" } } })
     expect(sent.with.tool).toMatch(/birefnet/)
     await expect(panel).toBeHidden()
     await page.waitForTimeout(1_000)

@@ -4482,7 +4482,7 @@ export class CanvasStore {
     if (!rec?.asset) return
     // A Character is meant by its name, whichever of its sheets is shown.
     const take = number === undefined || rec.asset.fields?.character ? `<${rec.localName}>` : `<${rec.localName}.${number}>`
-    this.madeFrom(rec.localName, rec.asset, action.tool, { fields: takeIn(action.tool, action.field, take), name: asName(`${rec.localName} ${action.label.toLowerCase()}`) })
+    this.madeFrom(rec.localName, rec.asset, action.tool, { fields: takeIn(action.tool, action.field, take, action.sets), name: asName(`${rec.localName} ${action.label.toLowerCase()}`) })
   }
 
   private madeFrom(from: string, asset: Asset, tool: Tool, exact?: { fields: Record<string, unknown>; name: string }) {
