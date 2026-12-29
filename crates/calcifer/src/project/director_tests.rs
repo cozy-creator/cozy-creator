@@ -3353,6 +3353,9 @@ fn a_chat_takes_somebody_over_from_another_shot() {
 
         let why = |args| applied(&args).unwrap_err().iter().map(|error| error.code).collect::<Vec<_>>();
         assert!(why(plan("<Mara> comes back.", json!({ "target": "<a:0s>", "name": "Mara" }))).contains(&"ref_subject_incomplete"));
+        // One fault is told as one: "unknown tag" beside it would say that such a name can't stand in the words.
+        let no_moment = json!({ "target": "<a>", "name": "Mara", "looks": "red wool coat" });
+        assert_eq!(why(plan("<Mara> comes back.", no_moment)), ["ref_selector_syntax_invalid"]);
         assert!(why(plan("<Mara> comes back.", whom("Slogan"))).contains(&"ref_name_is_a_box"));
         assert!(why(plan("<Mara> comes back.", whom("Tom"))).contains(&"shot_prompt_grammar_violation"));
         api.down().await.unwrap();

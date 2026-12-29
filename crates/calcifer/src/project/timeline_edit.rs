@@ -3209,6 +3209,8 @@ pub(super) fn apply_and_validate(
         let mut ref_videos = usize::from(is_edit);
         let mut ref_audios = 0usize;
         let mut named_ref_chips: Vec<String> = Vec::new();
+        // Whom its references name, those that are refused below too: their names in the prompt aren't a second fault.
+        let named: Vec<String> = ws.authored_refs.iter().flatten().filter_map(|spec| spec.name.as_deref().map(name_key)).collect();
 
         if let Some(authored) = ws.authored_refs.take() {
             let mut resolved_refs = Vec::new();
@@ -3864,6 +3866,7 @@ pub(super) fn apply_and_validate(
                 &ws.shot,
                 is_ref_or_edit_mode,
                 &named_ref_chips,
+                &named,
                 &shot_durations,
                 ctx,
                 &mut errors,
@@ -4073,6 +4076,7 @@ fn validate_shot_prompt_grammar(
     shot: &Shot,
     is_ref_or_edit_mode: bool,
     named_ref_chips: &[String],
+    named: &[String],
     shot_durations: &BTreeMap<String, (String, u32, f64)>,
     ctx: &ProjectContext,
     errors: &mut Vec<TimelineValidationError>,
@@ -4242,7 +4246,7 @@ fn validate_shot_prompt_grammar(
     let whom: Vec<(&str, &str)> = shot.refs.iter().filter_map(strassen_media::timeline::ShotRef::whom).collect();
     // Check unknown `<Tag>` mentions inside `prompt` (ignoring H3's own tags).
     for inner in extract_bracketed_mentions(prompt) {
-        if is_h3_reserved_tag(inner) || whom.iter().any(|(name, _)| name_key(name) == name_key(inner)) {
+        if is_h3_reserved_tag(inner) || named.contains(&name_key(inner)) || whom.iter().any(|(name, _)| name_key(name) == name_key(inner)) {
             continue;
         }
         if let Some(p) = parse_inline_frame_mention(inner)
