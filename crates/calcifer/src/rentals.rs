@@ -1789,8 +1789,8 @@ impl Machines {
     }
 
     /// One course of the end asked under `ask`: true once its Hub affirms the pod gone (or an added machine is removed), false once
-    /// it failed, settled as failed (`end_failed`). Its Hub silent past `END_UNCONFIRMED` after it took the release is noted on the
-    /// ask (`end_unconfirmed`), and asked on.
+    /// it failed, settled as failed (`end_failed`). A Hub that hasn't taken the release, or is silent past `END_UNCONFIRMED`
+    /// after it did, is noted on the ask (`end_unconfirmed`), and asked on.
     async fn end_once(self: &Arc<Self>, ask: &Ask) -> bool {
         let id = ask.digest.clone();
         // Its machine as named now: its Hub may have named its host since the end was asked (`rename_machine` moves the ask with it).
@@ -1820,6 +1820,11 @@ impl Machines {
             return settle(Ok(()));
         }
         let (mut released, mut noted) = (None::<tokio::time::Instant>, false);
+        let note = |why: Option<&str>| match self.store().note_ask(&ask.key, why) {
+            Ok(()) => self.calcifer.machine_changed(),
+            Err(e) => warn!(ask = ask.key, "{e}"),
+        };
+        let mut waits = self.store().ask(&ask.key).ok().flatten().is_some_and(|now| now.reason.is_some());
         loop {
             pause = (pause * 2).clamp(Duration::from_secs(2), Duration::from_secs(30));
             let client = match self.hubs.insisting(&ask.hub) {
@@ -1850,8 +1855,16 @@ impl Machines {
                     Err(e) if e.kind == Kind::Unavailable => {
                         warn!(rental = id, "releasing it: {e}");
                         pause = e.wait_or(pause);
+                        if !waits {
+                            waits = true;
+                            note(Some(&format!("{} hasn't taken the end yet, so the rental still bills. Cozy keeps asking.", ask.hub)));
+                        }
                     }
                     Err(e) => return settle(Err(said(&e))),
+                }
+                if released.is_some() && waits {
+                    waits = false;
+                    note(None);
                 }
             }
             if let Some(at) = released {
@@ -1859,10 +1872,7 @@ impl Machines {
                     noted = true;
                     let minutes = END_UNCONFIRMED.as_secs() / 60;
                     let said = format!("The Hub accepted the end {minutes}m ago but hasn't confirmed the rental is gone, so it may still be billing. Cozy keeps checking.");
-                    match self.store().note_ask(&ask.key, &said) {
-                        Ok(()) => self.calcifer.machine_changed(),
-                        Err(e) => warn!(ask = ask.key, "{e}"),
-                    }
+                    note(Some(&said));
                 }
                 match client.get_rental(&id).await {
                     Ok(rental) => {
@@ -2952,6 +2962,63 @@ pub(crate) mod tests {
         assert!(lost.is_empty(), "{} of {} have no key: {lost:?}", lost.len(), aliases.len());
         machines.close();
         calcifer.close();
+    }
+
+    /// While its Hub is away, an end says that it waits for it and that the rental still bills; once the Hub took it, no more (cl-1889).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_end_says_that_it_waits_for_a_hub_that_is_away() {
+        use axum::{Json, Router, http::StatusCode, routing::delete};
+        let state = Arc::new(Mutex::new("away"));
+        let (releases, reads) = (state.clone(), state.clone());
+        let release = move || async move {
+            match *lock(&releases) {
+                "away" => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::ACCEPTED,
+            }
+        };
+        let read = move || async move { Json(serde_json::json!({"rental_id": "r-1", "name": "rinslet", "state": *lock(&reads)})) };
+        let app = Router::new().route("/v1/rentals/{id}", delete(release).get(read));
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let hub_gone = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() }).abort_handle();
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub.clone(), ..Default::default() };
+        let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        let row = MachineRow {
+            name: "rinslet".into(), kind: MachineKind::Rental, trust: crate::store::Trust::Own, hub: hub.as_str().into(), rental_id: Some("r-1".into()),
+            endpoint: None, key: dir.path().join("rinslet.pem"), state: MachineState::Ready, served: true, reason: None, tier: None,
+        };
+        calcifer.store.put_machine(&row).unwrap();
+        let now = || machines.picture(&calcifer.store.machine("rinslet").unwrap().unwrap()).unwrap();
+        let until = async |what: &str, done: &dyn Fn(&Machine) -> bool| {
+            for _ in 0..1500 {
+                if done(&now()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{what}: {:?}", now());
+        };
+
+        machines.end_here(row, false).unwrap();
+        until("it says what it waits for", &|m| m.end_unconfirmed.is_some()).await;
+        let said = now().end_unconfirmed.unwrap();
+        assert!(said.contains(hub.as_str()) && said.contains("still bills"), "{said}");
+        assert_eq!(now().state, MachineState::Ending);
+
+        *lock(&state) = "releasing";
+        until("the Hub took it", &|m| m.end_unconfirmed.is_none()).await;
+        assert_eq!(now().state, MachineState::Ending);
+
+        *lock(&state) = "released";
+        until("it's gone", &|m| m.state == MachineState::Ended).await;
+        machines.close();
+        calcifer.close();
+        hub_gone.abort();
     }
 
     /// The Hub lists what this account may rent, so it has to know who asks; and what it says when nothing is, is said (cl-1120).

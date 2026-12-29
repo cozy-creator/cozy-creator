@@ -156,7 +156,7 @@ async fn ended(
     path: &str,
     released: &mut Option<tokio::time::Instant>,
 ) -> Result<Machine, Error> {
-    let mut waited = String::new();
+    let (mut waited, mut unconfirmed) = (String::new(), None);
     while machine.state == MachineState::Ending {
         match &machine.ending {
             Some(waits) if *waits != waited => {
@@ -168,6 +168,12 @@ async fn ended(
                 *released = Some(tokio::time::Instant::now());
             }
             _ => {}
+        }
+        if machine.end_unconfirmed != unconfirmed {
+            unconfirmed.clone_from(&machine.end_unconfirmed);
+            if let Some(why) = &unconfirmed {
+                output::say(ctx, why);
+            }
         }
         let since = *released;
         let over = async move {
