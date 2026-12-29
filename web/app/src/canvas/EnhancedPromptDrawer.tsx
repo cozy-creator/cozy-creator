@@ -286,18 +286,27 @@ export function EnhancedPromptDrawer({
 
   const abortRef = useRef<AbortController | null>(null)
   const coalescedSpeculativeRef = useRef<AbortController | null>(null)
+  const idleTimerRef = useRef<number | null>(null)
   const lastRequestedRef = useRef<string>("")
   const prevBlurRef = useRef(blurTick)
   const prevToolRef = useRef<string | null>(serverTool)
 
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current)
+      idleTimerRef.current = null
+    }
+  }, [])
+
   useEffect(() => {
     return () => {
+      clearIdleTimer()
       abortRef.current?.abort()
       abortRef.current = null
       coalescedSpeculativeRef.current?.abort()
       coalescedSpeculativeRef.current = null
     }
-  }, [])
+  }, [clearIdleTimer])
 
   const triggerEnhance = useCallback(
     async (opts: { speculative: boolean; force: boolean; promoteQueued?: boolean }) => {
@@ -305,6 +314,7 @@ export function EnhancedPromptDrawer({
       const trimmed = prompt.trim()
       if (!projectId || !tool || serverTool !== tool || !trimmed || enhancerMode === "off" || waits) return
       if (!opts.force && !opts.promoteQueued && reqKey === lastRequestedRef.current) return
+      clearIdleTimer()
       const promotingSameKey = Boolean(
         !opts.speculative && reqKey === lastRequestedRef.current && abortRef.current,
       )
@@ -342,6 +352,7 @@ export function EnhancedPromptDrawer({
           return
         }
         if (res.status === "superseded" || res.status === "canceled") {
+          clearIdleTimer()
           setNote(null)
         } else if (res.status === "skipped" && res.note) {
           setNote(res.note)
@@ -349,7 +360,7 @@ export function EnhancedPromptDrawer({
           setNote(null)
         }
       } catch {
-        if (abortRef.current === controller && lastRequestedRef.current === reqKey) {
+        if (!controller.signal.aborted && abortRef.current === controller && lastRequestedRef.current === reqKey) {
           lastRequestedRef.current = ""
         }
         // Speculative/background enhancement errors never disrupt prompt editing.
@@ -362,25 +373,29 @@ export function EnhancedPromptDrawer({
         }
       }
     },
-    [store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, client],
+    [clearIdleTimer, store, name, tool, serverTool, reqKey, activeModelKey, prompt, enhancerMode, waits, client],
   )
 
   const cancelEnhance = useCallback(() => {
+    clearIdleTimer()
     abortRef.current?.abort()
     abortRef.current = null
     coalescedSpeculativeRef.current?.abort()
     coalescedSpeculativeRef.current = null
-    lastRequestedRef.current = ""
+    // Keep `reqKey` marked as handled so neither a pending idle timer nor a subsequent blur
+    // resurrects the canceled rewrite until the user edits the prompt or clicks Refresh (`cl-1855`).
+    lastRequestedRef.current = reqKey
     setBusy(false)
     setNote(null)
     if (store.projectId) {
       void client.cancelEnhanceAsset(store.projectId, name).catch(() => {})
     }
-  }, [store.projectId, name, client])
+  }, [clearIdleTimer, reqKey, store.projectId, name, client])
 
   // Speculative pre-enhance after ~1.8s idle pause (immediately cancels stale in-flight/queued
   // speculative requests on further typing, draft switch, or pending tool switch, `cl-1855`).
   useEffect(() => {
+    clearIdleTimer()
     const trimmed = prompt.trim()
     if (enhancerMode === "off" || waits || !trimmed || !store.projectId || !tool || serverTool !== tool) {
       // Its own end resets `busy`; asked for again if it's wanted again.
@@ -398,11 +413,17 @@ export function EnhancedPromptDrawer({
       lastRequestedRef.current = ""
       setNote(null)
     }
-    const timer = window.setTimeout(() => {
+    if (lastRequestedRef.current === reqKey) {
+      return
+    }
+    idleTimerRef.current = window.setTimeout(() => {
+      idleTimerRef.current = null
       void triggerEnhance({ speculative: true, force: false })
     }, IDLE_ENHANCE_MS)
-    return () => window.clearTimeout(timer)
-  }, [prompt, draftId, enhancerMode, waits, models, reqKey, store.projectId, tool, serverTool, triggerEnhance])
+    return () => {
+      clearIdleTimer()
+    }
+  }, [clearIdleTimer, prompt, draftId, enhancerMode, waits, models, reqKey, store.projectId, tool, serverTool, triggerEnhance])
 
   // Speculative pre-enhance immediately once a switched tool has committed on Calcifer (`cl-1740`).
   useEffect(() => {
