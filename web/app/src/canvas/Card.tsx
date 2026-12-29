@@ -33,6 +33,8 @@ import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
 import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
 import { canHaveTakeDetails } from "./takeDetailsData"
+import { VideoDirectorChat } from "./timeline/VideoDirectorChat"
+import { onTimeline } from "./timeline/opens"
 import { VideoEditor } from "./timeline/VideoEditor"
 import { videoView, VideoTimeline } from "./timeline/VideoTimeline"
 
@@ -135,6 +137,7 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
         asset={mode.asset}
         version={mode.version}
         onEditDraft={mode.canEditDraft ? ctx.openDraft : undefined}
+        editLabel={onTimeline(ctx.view) ? "Timeline" : undefined}
       />
     </FocusFrame>
   ),
@@ -200,6 +203,18 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
     renderMediaInFrame(ctx, {
       showCorner: ctx.vm.showCorner,
       savedFramePill: ctx.vm.savedFramePill,
+    }),
+  video_director_chat: (_mode, ctx) => (
+    <VideoDirectorChat
+      name={ctx.name}
+      view={ctx.view}
+      status={<Status view={ctx.view} name={ctx.name} />}
+    />
+  ),
+  video_timeline: (mode, ctx) =>
+    renderMediaInFrame(ctx, {
+      full: true,
+      under: !mode.isWatching && ctx.vm.plays ? <VideoTransport name={ctx.name} view={ctx.view} /> : undefined,
     }),
   video_playing: (mode, ctx) =>
     renderMediaInFrame(ctx, {
@@ -273,7 +288,7 @@ const CardBody = memo(function CardBody({
     inspectedTakeEligible,
   )
 
-  const timelineKey = `${name}:${showing ?? ""}:${shownSha ?? ""}:${view?.ui.timelineOpen ? 1 : 0}`
+  const timelineKey = `${name}:${showing ?? ""}:${shownSha ?? ""}:${view?.ui.focusTab ?? "video"}`
 
   useEffect(() => {
     if (showing !== undefined && unseen?.includes(showing)) store.markSeen(name, showing)
@@ -322,7 +337,8 @@ const CardBody = memo(function CardBody({
 
   const inspectSource = sourcePreviewFor === timelineKey
   const setInspectSource = (open: boolean) => setSourcePreviewFor(open ? timelineKey : null)
-  const timeline = videoView(view, vm.plays, inspectSource)
+  const timeline = vm.surface.kind === "video_timeline" ? videoView(view, vm.plays, inspectSource) : undefined
+  const isDirectorChat = vm.surface.kind === "video_director_chat"
 
   const applyEditFrame = (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => {
     const nextFields = buildApplyEditFramePatch({
@@ -368,7 +384,7 @@ const CardBody = memo(function CardBody({
       ) : vm.inFrameMode === "in_frame" ? (
         <InFrame key={cardDrafts.find((draft) => draft.id === activeDraftId)?.createdAt ?? "live"} name={name} view={view} />
       ) : null,
-    openDraft: () => store.openDraft(name),
+    openDraft: () => (onTimeline(view) ? store.patchUi(name, { viewed: undefined, focusTab: "video" }) : store.openDraft(name)),
     toggleCrop,
     closeCrop: () => setCropping(false),
     applyEditFrame,
@@ -392,7 +408,7 @@ const CardBody = memo(function CardBody({
 
   return (
     <div
-      className={timeline ? vm.cardClassName + " planning" : vm.cardClassName}
+      className={vm.cardClassName}
       data-asset={view.localName}
       data-kind={vm.kind}
       data-attached={view.ui.attachedTo ? "true" : undefined}
@@ -400,7 +416,7 @@ const CardBody = memo(function CardBody({
       onClick={buttonsOnly}
     >
       <FocusReferences refs={focusRefs} />
-      {!timeline && vm.showFocusActions && (
+      {!timeline && !isDirectorChat && vm.showFocusActions && (
         <FocusActions
           view={view}
           name={name}
@@ -412,14 +428,39 @@ const CardBody = memo(function CardBody({
           actionsSlot={actionsSlot}
         />
       )}
-      {(!timeline || timeline.invalid || timeline.direct) && renderCardSurface(vm.surface, surfaceCtx)}
-      {timeline ? (
-        <VideoTimeline view={view} mode={timeline} onInspectSource={setInspectSource} />
+      {isDirectorChat ? (
+        renderCardSurface(vm.surface, surfaceCtx)
+      ) : timeline ? (
+        timeline.invalid ? (
+          <>
+            {renderCardSurface(vm.surface, surfaceCtx)}
+            <VideoTimeline view={view} mode={timeline} onInspectSource={setInspectSource} />
+          </>
+        ) : (
+          <VideoTimeline
+            view={view}
+            mode={timeline}
+            onInspectSource={setInspectSource}
+            frameAspect={vm.frameAspect}
+            framePixels={vm.framePixels}
+            directMedia={
+              <Media
+                view={view}
+                name={name}
+                cardWidth={vm.here ? HERE_THUMB : bodyWidth(view, width)}
+                restWidth={width}
+              />
+            }
+          />
+        )
       ) : (
-        <FocusControlsRow name={name} view={view} width={width} vm={vm} />
+        <>
+          {renderCardSurface(vm.surface, surfaceCtx)}
+          <FocusControlsRow name={name} view={view} width={width} vm={vm} />
+        </>
       )}
       {vm.showTakesRail && <TakesRail view={view} name={name} width={width} />}
-      {timeline ? (
+      {timeline || isDirectorChat ? (
         <div className="plan-status-area canvas-control">
           <SlowNotice name={name} view={view} />
           <Status view={view} name={name} />

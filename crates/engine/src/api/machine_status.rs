@@ -217,11 +217,15 @@ async fn look(
     ).await
 }
 
-/// Disk use moves all the time; it alone is news once it moved by a hundredth of the disk.
+/// Disk use moves all the time; it alone is news once it moved by a hundredth of the disk, or by as much as a model that a render
+/// waits for may lack. What models may take of it is news at once: a render waits for that too (cl-1762).
 /// Page accounting moves with every allocation: never news alone.
 fn changed(last: &v1::StatusFrame, next: &v1::StatusFrame) -> bool {
     let moved = match (&last.disk, &next.disk) {
-        (Some(a), Some(b)) => (a.free_bytes.abs_diff(b.free_bytes)).max(a.reclaimable_bytes.abs_diff(b.reclaimable_bytes)) >= b.total_bytes / 100,
+        (Some(a), Some(b)) => {
+            let by = (a.free_bytes.abs_diff(b.free_bytes)).max(a.reclaimable_bytes.abs_diff(b.reclaimable_bytes)).max(a.reserve_bytes.abs_diff(b.reserve_bytes));
+            by >= (b.total_bytes / 100).min(::api::room::LARGE) || a.budget_bytes != b.budget_bytes
+        }
         (a, b) => a != b,
     };
     let still = |frame: &v1::StatusFrame| v1::StatusFrame {
@@ -607,8 +611,8 @@ fn picture(
             .collect(),
         environments,
         warm,
-        disk: disk(&identity.store, if lifecycle.is_local() { crate::reclaim::OWN_COMPUTER } else { 0 }),
-        models: models.models,
+        disk: disk(&identity.store, if lifecycle.is_local() { ::api::room::KEPT_FREE } else { 0 }),
+        models: with_going(models.models),
         webrtc: identity.webrtc_bound.map(|bound| {
             let cert_der = identity
                 .webrtc_dtls_cert()
@@ -631,6 +635,12 @@ fn picture(
     }
 }
 
+/// `models` with what of each may go for a download now.
+fn with_going(mut models: Vec<v1::Model>) -> Vec<v1::Model> {
+    models.iter_mut().flat_map(|model| &mut model.checkpoints).for_each(|held| held.going_bytes = crate::reclaim::going(&held.manifest).min(held.held_bytes));
+    models
+}
+
 fn disk(path: &std::path::Path, models_leave: u64) -> Option<v1::Disk> {
     let disk = crate::reclaim::measure(path).ok()?;
     crate::reclaim::seen_free(disk.available);
@@ -642,8 +652,9 @@ fn disk(path: &std::path::Path, models_leave: u64) -> Option<v1::Disk> {
         environments_bytes: usage.environments,
         runtime_bytes: usage.runtime,
         runs_bytes: usage.runs,
-        reserve_bytes: disk.reserve().max(models_leave),
+        reserve_bytes: disk.reserve().max(models_leave).max(usage.leaves),
         reclaimable_bytes: usage.reclaimable,
+        budget_bytes: usage.budget,
     })
 }
 
@@ -695,6 +706,18 @@ mod tests {
         apply_remote_build_fields(&mut with_marker, || engine_sha.clone());
         assert_eq!(with_marker.engine_sha256, engine_sha);
         assert_eq!(with_marker.executor_sha256, engine_sha);
+    }
+
+    /// A render that waits for its room goes on as a person raises the budget, or once a model of a few GB can go, however large the disk is.
+    #[test]
+    fn a_disk_with_room_for_a_render_that_waits_is_news() {
+        const GB: u64 = 1_000_000_000;
+        let frame = |disk: v1::Disk| v1::StatusFrame { disk: Some(disk), ..Default::default() };
+        let was = v1::Disk { total_bytes: 4000 * GB, free_bytes: 300 * GB, reserve_bytes: 50 * GB, budget_bytes: 100 * GB, ..Default::default() };
+        let news = |next: v1::Disk| super::changed(&frame(was.clone()), &frame(next));
+        assert!(news(v1::Disk { budget_bytes: 200 * GB, ..was.clone() }));
+        assert!(news(v1::Disk { reclaimable_bytes: 3 * GB, ..was.clone() }));
+        assert!(!news(v1::Disk { free_bytes: was.free_bytes - GB / 2, ..was.clone() }));
     }
 
     #[test]

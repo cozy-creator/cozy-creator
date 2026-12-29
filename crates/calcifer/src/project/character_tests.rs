@@ -112,7 +112,7 @@ async fn character_and_raw_cleanup_survive_delete_and_undo() {
         assert!(folder.written().unwrap().get(first).is_some());
         for (name,keep) in [(first,true),(last,false)] {
             assert!(delete(name).await.unwrap().status().is_success());
-            purge::purge(folder,super::now_ms()+purge::window_ms()+1,&[]).unwrap();
+            purge::purge(folder,super::now_ms()+purge::window_ms()+1).unwrap();
             let lock = folder.lock().unwrap();
             assert_eq!(lock.files.contains_key(&raw),keep);
             assert_eq!(kept_files(&Doc::load(folder).unwrap(),&lock).contains(&raw),keep);
@@ -681,7 +681,7 @@ async fn character_unpinned_raw_rename_copy_and_purge_retention() {
     for name in ["Hero", hero_copy.as_str(), "TempPhoto"] {
         assert!(http.delete(format!("{at}/assets/{name}")).send().await.unwrap().status().is_success());
     }
-    purge::purge(folder, super::now_ms() + purge::window_ms() + 1, &[]).unwrap();
+    purge::purge(folder, super::now_ms() + purge::window_ms() + 1).unwrap();
     {
         let lock = folder.lock().unwrap();
         let kept = kept_files(&Doc::load(folder).unwrap(), &lock);

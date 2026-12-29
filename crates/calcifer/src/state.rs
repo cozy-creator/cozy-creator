@@ -25,11 +25,6 @@ pub(crate) const TABLES: &str = "
         current INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS project_keys_current ON project_keys (id) WHERE current = 1;
-    CREATE TABLE IF NOT EXISTS projects_gone (
-        id TEXT PRIMARY KEY,
-        code TEXT NOT NULL,
-        path TEXT NOT NULL
-    ) STRICT;
     CREATE TABLE IF NOT EXISTS machine_owed (
         machine TEXT NOT NULL,
         view TEXT NOT NULL,
@@ -294,9 +289,9 @@ impl Store {
         crate::project::plain_again(self, &entry).unwrap_or(entry)
     }
 
-    /// These left the index: their folders are gone (cl-1031). Only where each was stays, as a locked project's folder does: not its
-    /// id, code or KEY-N names (`erase`). Opened again from its folder, it registers again from its own project.db. Each with the folder that
-    /// was looked for: one opened somewhere else since then stays. Answers the ids of those that left.
+    /// These left the index: their folders are gone (cl-1031). Nothing of them stays (`erase`). Opened again from its folder, one registers
+    /// again from its own project.db. Each with the folder that was looked for: one opened somewhere else since then stays. Answers the ids
+    /// of those that left.
     pub(crate) fn projects_gone(&self, gone: &[(String, PathBuf)]) -> Result<Vec<String>> {
         let mut left = vec![];
         self.erase(|tx| {
@@ -309,8 +304,6 @@ impl Store {
                 if path.as_ref().is_some_and(|path| folder(Path::new(path)) != folder(was)) { continue; }
                 left.push(id.clone());
                 let Some(path) = path else { continue };
-                tx.execute("DELETE FROM projects_gone WHERE path = ?1", [&path])?;
-                tx.execute("INSERT INTO projects_gone (id, code, path) VALUES (?1, '', ?2)", params![handle("gone"), path])?;
                 tx.execute("DELETE FROM projects WHERE id = ?1 OR path = ?2", params![id, path])?;
                 tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
                 tx.execute("DELETE FROM purge_due WHERE project = ?1", [id])?;
@@ -338,8 +331,7 @@ impl Store {
         let kept = self.read(|conn| {
             let kept = conn.query_row(
                 "SELECT code FROM projects WHERE id = ?1 AND path = ?2 AND code <> ''
-                   AND NOT EXISTS (SELECT 1 FROM projects WHERE path = ?2 AND id <> ?1)
-                   AND NOT EXISTS (SELECT 1 FROM projects_gone WHERE id = ?1 OR path = ?2)",
+                   AND NOT EXISTS (SELECT 1 FROM projects WHERE path = ?2 AND id <> ?1)",
                 params![id, path],
                 |row| row.get::<_, String>(0),
             );
@@ -355,7 +347,6 @@ impl Store {
             // What stood in for it there while it was encrypted was this project: its last use stays.
             let was: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", params![id, path], |row| row.get(0))?;
             tx.execute("DELETE FROM projects WHERE path = ?2 AND id <> ?1", params![id, path])?;
-            tx.execute("DELETE FROM projects_gone WHERE id = ?1 OR path = ?2", params![id, path])?;
             let code = project_code(tx, &self.unlocked(), id, preferred, crate::project::code::generate)?;
             tx.execute("INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, ?3, ?4)
                 ON CONFLICT(id) DO UPDATE SET path = excluded.path, code = excluded.code, used_at_ms = excluded.used_at_ms",
@@ -401,7 +392,6 @@ impl Store {
             // When it was last used stays, so the list keeps its place.
             let was: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", [id, path], |row| row.get(0))?;
             tx.execute("DELETE FROM projects WHERE id = ?1 OR path = ?2", [id, path])?;
-            tx.execute("DELETE FROM projects_gone WHERE id = ?1 OR path = ?2", [id, path])?;
             tx.execute("DELETE FROM project_keys WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM purge_due WHERE project = ?1", [id])?;
             tx.execute("INSERT INTO projects (id, path, code, used_at_ms) VALUES (?1, ?2, '', ?3)", params![handle("locked"), path, used_at_ms.unwrap_or(was).max(was)])?;

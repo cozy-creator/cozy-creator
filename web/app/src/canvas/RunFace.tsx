@@ -193,6 +193,7 @@ function faceNow(seen: Seen): Face {
     }
     // Its machines lack a GPU or memory for it (cl-1279, cl-1585): it waits for a machine that can run it.
     if (view.ui.noMachine) return face("queued", "Needs", "Waiting for a machine", view.ui.noMachine.needs)
+    if (view.ui.asks) return face("queued", "Asks before it downloads", "", view.ui.asks.size)
     if (view.ui.fetching) return face("download", `Downloading ${view.ui.fetching}`, "")
     // Its rewriter's model is another than the box's own, and may be 35 GB: named, with its size, where any other wait says "Waiting for download".
     if (view.ui.rewriting && rewriter) {

@@ -899,6 +899,7 @@ mod tests {
             holding: String::new(),
             held_by: String::new(),
             kept: vec![],
+            joined: vec![],
         };
         assert!(super::is_unlockable(&status(true, "locked")));
         assert!(super::is_unlockable(&status(true, "locking")));

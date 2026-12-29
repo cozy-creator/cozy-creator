@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::packages_store::PackagesStore;
 use super::{
     character::{from_the_document, in_the_document, listed, paired, unpaired},
-    db::{CardRow, OpRow, Stored},
+    db::{CardRow, DirectorTurnRow, OpRow, Stored},
     edits::{Merged, alone, edits, merged},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
@@ -79,7 +79,7 @@ enum Group {
 }
 
 fn record_namespace(key: &str) -> bool {
-    matches!(key, "boxes" | "assets" | "files" | "canvas" | "history" | "runs")
+    matches!(key, "boxes" | "assets" | "files" | "canvas" | "history" | "runs" | "director_chat")
 }
 
 impl Group {
@@ -550,6 +550,7 @@ impl Document {
                 for (version, is_discarded) in asset
                     .versions
                     .iter()
+                    .chain(&asset.films)
                     .map(|v| (v, false))
                     .chain(asset.discarded.iter().map(|v| (v, true)))
                 {
@@ -674,7 +675,7 @@ impl Document {
             }
             let Some(number) = fields[SELECTED_VERSION].as_u64() else { continue };
             let Some(pin) = fields["approved"].as_str().filter(|p| !p.is_empty()) else { continue };
-            let matching: Vec<_> = asset.on_record()
+            let matching: Vec<_> = asset.own_takes()
                 .filter(|v| v.main().is_some_and(|sha| folder::hex_of(sha).starts_with(pin)))
                 .collect();
             let Some(take) = matching.first() else { continue };
@@ -753,6 +754,79 @@ impl Document {
             assets.insert(held.id.clone(), Arc::new(row));
         }
         self.update_projection(next)
+    }
+
+    /// Mirror node-scoped Director Chat turns under `ROOT["director_chat"][box_id]` (`cl-1846`).
+    pub(super) fn update_director_turns(
+        &mut self,
+        upserts: &[DirectorTurnRow],
+        gone_boxes: &[String],
+        gone_ids: &[(String, String)],
+    ) -> Result<(), Error> {
+        let mut next = (*self.projection).clone();
+        let threads = records_mut(&mut next, "director_chat");
+        for box_id in gone_boxes {
+            if let Some(entry) = threads.get_mut(box_id) {
+                let row = Arc::make_mut(entry);
+                row["present"] = Value::Bool(false);
+                row["turns"] = json!({});
+            }
+        }
+        for (box_id, turn_id) in gone_ids {
+            if let Some(entry) = threads.get_mut(box_id)
+                && let Some(turns) = Arc::make_mut(entry).get_mut("turns").and_then(Value::as_object_mut)
+                && let Some(turn_val) = turns.get_mut(turn_id)
+            {
+                turn_val["present"] = Value::Bool(false);
+            }
+        }
+        for turn in upserts {
+            let entry = threads
+                .entry(turn.box_id.clone())
+                .or_insert_with(|| Arc::new(json!({ "present": true, "turns": {} })));
+            let obj = Arc::make_mut(entry);
+            obj["present"] = Value::Bool(true);
+            if !obj.get("turns").is_some_and(Value::is_object) {
+                obj["turns"] = json!({});
+            }
+            if let Some(turns) = obj.get_mut("turns").and_then(Value::as_object_mut) {
+                turns.insert(
+                    turn.turn_id.clone(),
+                    json!({
+                        "present": true,
+                        "ord": turn.ord,
+                        "after_id": turn.after_id,
+                        "record": turn.record,
+                    }),
+                );
+            }
+        }
+        self.update_projection(next)
+    }
+
+    /// Project all live Director Chat turns from `ROOT["director_chat"]`, ordered by `(box_id, ord, turn_id)`.
+    pub(super) fn director_turns(&self) -> Result<Vec<DirectorTurnRow>, Error> {
+        let mut out = Vec::new();
+        for (box_id, thread) in record_entries(&self.projection, "director_chat").filter(|(_, row)| present(row)) {
+            let Some(turns) = thread.get("turns").and_then(Value::as_object) else { continue };
+            for (turn_id, entry) in turns {
+                if !present(entry) {
+                    continue;
+                }
+                let Some(record) = entry.get("record").and_then(Value::as_str) else { continue };
+                let ord = entry.get("ord").and_then(Value::as_i64).unwrap_or(0);
+                let after_id = entry.get("after_id").and_then(Value::as_str).map(str::to_owned);
+                out.push(DirectorTurnRow {
+                    box_id: box_id.clone(),
+                    turn_id: turn_id.clone(),
+                    ord,
+                    after_id,
+                    record: record.to_owned(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.box_id.cmp(&b.box_id).then(a.ord.cmp(&b.ord)).then(a.turn_id.cmp(&b.turn_id)));
+        Ok(out)
     }
 
     fn update_projection(&mut self, projection: Projection) -> Result<(), Error> {
@@ -892,7 +966,7 @@ impl Document {
         let mut merged = self.clone();
         merged.merge_incremental(chunks)?;
         let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), String::new());
-        for (key, group) in merged.projection.iter().filter(|(key, _)| key.as_str() != "history") {
+        for (key, group) in merged.projection.iter().filter(|(key, _)| !matches!(key.as_str(), "history" | "director_chat")) {
             let records = match group {
                 Group::Records(records) => records,
                 Group::Value(value) => {
@@ -1339,7 +1413,7 @@ pub(super) fn identify(before: &Stored, after: &mut Stored) {
             .flat_map(|old| old.on_record())
             .map(|version| (version.number, version.id.clone()))
             .collect();
-        for version in held.versions.iter_mut().chain(&mut held.discarded) {
+        for version in held.versions.iter_mut().chain(&mut held.discarded).chain(&mut held.films) {
             if version.id.is_empty() {
                 version.id = known
                     .get(&version.number)
@@ -2015,7 +2089,7 @@ fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, 
 }
 
 /// What `splices` make of `text`.
-fn spliced(text: &str, splices: &[Splice]) -> String {
+pub(super) fn spliced(text: &str, splices: &[Splice]) -> String {
     let mut words: Vec<char> = text.chars().collect();
     for splice in splices {
         let at = (splice.at as usize).min(words.len());
@@ -2266,6 +2340,7 @@ fn put_changed(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<
 pub(super) fn has_canonical_content(asset: &Asset) -> bool {
     !asset.versions.is_empty()
         || !asset.discarded.is_empty()
+        || !asset.films.is_empty()
         || asset.deleted_ms.is_some()
         || asset.held.is_some()
         || !asset.held_media.is_empty()
@@ -2286,6 +2361,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "imported": version.imported,
         "seams": version.seams,
         "shot": version.shot,
+        "of_shot": version.of_shot,
         "run_id": version.run_id,
         "execution_ms": version.execution_ms,
         "tool": version.tool,
@@ -2307,6 +2383,7 @@ fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
     let mut versions: Vec<(String, Value)> = asset
         .versions
         .iter()
+        .chain(&asset.films)
         .map(|v| (v.id.clone(), canonical_version_sig(asset, v, false)))
         .chain(
             asset
@@ -2454,6 +2531,9 @@ fn known_version(
     if version.shot.is_some() {
         map.insert("shot".into(), encoded(&version.shot));
     }
+    if version.of_shot.is_some() {
+        map.insert("of_shot".into(), encoded(&version.of_shot));
+    }
     map.insert("run_id".into(), encoded(&version.run_id));
     map.insert("execution_ms".into(), json!(version.execution_ms));
     map.insert("tool".into(), encoded(&version.tool));
@@ -2491,6 +2571,7 @@ fn asset_doc_value(
     for (version, is_discarded) in asset
         .versions
         .iter()
+        .chain(&asset.films)
         .map(|v| (v, false))
         .chain(asset.discarded.iter().map(|v| (v, true)))
     {
@@ -2542,7 +2623,8 @@ fn asset_doc_value(
     map.insert("held".into(), json!(asset.held));
     put_media(&mut map, asset);
     if let Some(previous) = previous {
-        let held = files_in(previous, "held_media").into_iter().filter(|file| asset.deleted_ms.is_some() && !asset.held_media.contains(file));
+        let own = files_in(previous, "held_media").into_iter().chain(previous["held"].as_str().map(str::to_owned));
+        let held = own.filter(|file| asset.deleted_ms.is_some() && !asset.held_media.contains(file) && asset.held.as_ref() != Some(file));
         put_purged(&mut map, files_in(previous, PURGED_MEDIA).into_iter().chain(held).collect());
     }
     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
@@ -2594,8 +2676,8 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         let row_mut = Arc::make_mut(row);
         row_mut["present"] = Value::Bool(false);
         row_mut["deleted_ms"] = Value::Null;
-        row_mut["held"] = Value::Null;
-        let purged = files_in(row_mut, PURGED_MEDIA).into_iter().chain(files_in(row_mut, "held_media")).collect();
+        let showed = row_mut["held"].take().as_str().map(str::to_owned);
+        let purged = files_in(row_mut, PURGED_MEDIA).into_iter().chain(files_in(row_mut, "held_media")).chain(showed).collect();
         let map = row_mut.as_object_mut().expect("asset map");
         map.remove("held_media");
         put_purged(map, purged);
@@ -3004,7 +3086,7 @@ fn project_asset_numbers(
     local_runs: &BTreeMap<String, u64>,
 ) -> Result<(Vec<Version>, Vec<Version>, u32, Vec<folder::Unread>), Error> {
     entries.sort_by(|a, b| (a.original_number, &a.id).cmp(&(b.original_number, &b.id)));
-    let mut prev = 0u32;
+    let (mut prev, mut own) = (0u32, 0u32);
     let mut last_text: Option<String> = None;
     let mut versions = Vec::new();
     let mut discarded = Vec::new();
@@ -3016,6 +3098,8 @@ fn project_asset_numbers(
                 .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?,
         );
         prev = assigned;
+        // The films of a box's shots count on their own.
+        if assigned <= folder::FILMS { own = assigned; }
         if entry.purged {
             continue;
         }
@@ -3026,7 +3110,7 @@ fn project_asset_numbers(
         };
         take.number = assigned;
         take.original_number = (claimed != assigned).then_some(claimed);
-        let full_text = take.text.take();
+        let full_text = take.text.take().filter(|_| take.of_shot.is_none());
         take.text = full_text.clone().filter(|t| Some(t) != last_text.as_ref());
         last_text = full_text.or(last_text);
         if entry.discarded {
@@ -3035,7 +3119,7 @@ fn project_asset_numbers(
             versions.push(take);
         }
     }
-    Ok((versions, discarded, prev, unread))
+    Ok((versions, discarded, own, unread))
 }
 
 fn project_assets_from_doc(
@@ -3071,6 +3155,7 @@ fn project_assets_from_doc(
         let entries: Vec<RawVersionDoc> = raw.versions.into_values().collect();
         let (versions, discarded, numbered, unread) = project_asset_numbers(entries, &local_runs)?;
 
+        let (films, versions) = versions.into_iter().partition(|version| version.of_shot.is_some());
         let mut asset = Asset {
             id: asset_id.clone(),
             name: raw.name,
@@ -3078,6 +3163,7 @@ fn project_assets_from_doc(
             versions,
             numbered: local.map_or(numbered, |l| numbered.max(l.numbered)),
             discarded,
+            films,
             tried: local.and_then(|l| l.tried.clone()),
             failed: local.and_then(|l| l.failed.clone()),
             deleted_ms: raw.deleted_ms,

@@ -264,6 +264,7 @@ pub(crate) async fn route(
         input,
         asked.refresh_catalog,
         ::api::machine::Priority::Interactive,
+        Default::default(),
         Some(api.stop_signal()),
     )
     .await

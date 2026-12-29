@@ -506,6 +506,96 @@ pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
     named
 }
 
+/// Snapshot of one history entry scoped to a specific video node (used by `director_sync` for
+/// `cl-1842` user-edit & undo awareness without leaking `"canvas"` or other nodes' edits).
+#[derive(Clone, Debug)]
+pub(super) struct NodeHistoryEntry {
+    pub uid: String,
+    pub number: u64,
+    pub at_ms: i64,
+    pub is_chat: bool,
+    pub by: By,
+    pub words: String,
+    pub edits: Vec<String>,
+    pub undone: Option<Undone>,
+    pub touched_fields: Vec<String>,
+    /// Previous `video_timeline` JSON value before this entry (when `Change::Fields` touched it).
+    pub video_timeline_before: Option<Value>,
+}
+
+/// Returns all history entries affecting the content of node `(box_id, current_name)` oldest-first,
+/// tracing backwards through renames while excluding canvas card moves and edits to other nodes.
+pub(super) fn node_entries(folder: &Folder, box_id: &str, current_name: &str) -> Vec<NodeHistoryEntry> {
+    let entries = book(folder).entries();
+    let mut tracked_name = current_name.to_owned();
+    let mut matched = Vec::new();
+    for entry in entries.iter().rev() {
+        if entry.undone.is_none()
+            && let Some(Change::Renamed { from, .. }) = entry
+                .changes
+                .iter()
+                .find(|c| matches!(c, Change::Renamed { to, .. } if name_key(to) == name_key(&tracked_name)))
+        {
+            tracked_name = from.clone();
+            continue;
+        }
+        let mut touched_fields = Vec::new();
+        let mut video_timeline_before = None;
+        let mut hits_node = false;
+        for change in &entry.changes {
+            match change {
+                Change::Card { .. } | Change::Renamed { .. } => {}
+                Change::Fields { name, fields } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    if let Some((before, _)) = fields.get(super::format::VIDEO_TIMELINE) {
+                        video_timeline_before = Some(before.clone());
+                    }
+                    for key in fields.keys() {
+                        if !touched_fields.contains(key) {
+                            touched_fields.push(key.clone());
+                        }
+                    }
+                }
+                Change::Asset { name, before, after } => {
+                    let id_matches = !box_id.is_empty()
+                        && (before.as_ref().is_some_and(|b| b.id == box_id)
+                            || after.as_ref().is_some_and(|a| a.id == box_id));
+                    let name_matches = name_key(name) == name_key(&tracked_name);
+                    if id_matches || name_matches {
+                        hits_node = true;
+                        touched_fields.push("asset".to_owned());
+                    }
+                }
+                Change::Take { name, .. } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    touched_fields.push("take".to_owned());
+                }
+                Change::Metadata { name, output, .. } if name_key(name) == name_key(&tracked_name) => {
+                    hits_node = true;
+                    touched_fields.push(format!("metadata:{output}"));
+                }
+                _ => {}
+            }
+        }
+        if hits_node {
+            matched.push(NodeHistoryEntry {
+                uid: entry.uid.clone(),
+                number: entry.number,
+                at_ms: entry.at_ms,
+                is_chat: entry.is_chats(),
+                by: entry.by.clone(),
+                words: entry.words.clone(),
+                edits: entry.edits.clone(),
+                undone: entry.undone.clone(),
+                touched_fields,
+                video_timeline_before,
+            });
+        }
+    }
+    matched.reverse();
+    matched
+}
+
 /// When the oldest edit the history keeps was made: no Undo reaches past it.
 pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
     book(folder).entries().iter().map(|entry| entry.at_ms).min()
@@ -594,7 +684,7 @@ pub(super) fn named_in(rows: Vec<db::OpRow>, written: &Written, gone: &[(String,
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
-fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
+fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, override_words: Option<String>, changes: Vec<Change>, written: &Written, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
     let joins = entries.iter_mut().rev().find(|entry| entry.undone.is_none() && entry.edits.iter().any(|edit| edits.contains(edit)));
     if let Some(entry) = joins {
         for change in changes {
@@ -606,7 +696,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
                 entry.edits.push(edit);
             }
         }
-        entry.words = said_of(&entry.by, &entry.changes, lock);
+        entry.words = override_words.unwrap_or_else(|| said_of(&entry.by, &entry.changes, lock));
         entry.scope = scope_of(&entry.changes, written);
         let (number, uid, empty) = (entry.number, entry.uid.clone(), entry.changes.is_empty());
         if empty {
@@ -622,7 +712,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
         return (vec![], vec![]);
     }
     let number = entries.last().map_or(0, |entry| entry.number) + 1;
-    let words = said_of(&by, &composed, lock);
+    let words = override_words.unwrap_or_else(|| said_of(&by, &composed, lock));
     let scope = scope_of(&composed, written);
     let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None, scope };
     let row = entry.row();
@@ -1049,6 +1139,7 @@ impl<'a> Now<'a> {
                 }
                 Change::Take { id, number, noun, before, after, .. } => {
                     let (now, number) = self.folder.reading_lock(|lock| took(lock, &name, id, *number)).unwrap_or((Took::Absent, *number));
+                    let number = super::folder::shown(number);
                     now.is(*way.ends(before, after).0) || stays(match now {
                         Took::Absent => format!("{name}'s {noun} {number} is gone. Clearing out unused files removed it, so it can't come back"),
                         Took::Listed => format!("{name}'s {noun} {number} is back already"),
@@ -1426,6 +1517,7 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
         };
     }
     if let Some(Change::Take { name, number, noun, before, after, .. }) = changes.iter().find(|change| matches!(change, Change::Take { .. })) {
+        let number = super::folder::shown(*number);
         return match (before, after) {
             (_, Took::Discarded) | (_, Took::Absent) => format!("Discarded {noun} {number} of {name}"),
             (Took::Absent, _) => format!("Added {noun} {number} to {name}"),
@@ -1448,10 +1540,17 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
             None => format!("Approved {name}"),
         };
     }
+    if let [(name, only)] = fields.as_slice() && only.keys().all(|key| key == super::format::VIDEO_TIMELINE) {
+        return format!("Changed the timeline of {name}");
+    }
     if let Some((_, first)) = fields.first() {
         let said: Vec<&str> = first
             .keys()
-            .map(|k| if k.as_str() == "rewriter" { "prompt enhancer" } else { k.as_str() })
+            .map(|k| match k.as_str() {
+                "rewriter" => "prompt enhancer",
+                super::format::VIDEO_TIMELINE => "timeline",
+                other => other,
+            })
             .collect();
         let on: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
         return format!("Set {} on {}", listing(&said), listing(&on));
@@ -1495,6 +1594,8 @@ tokio::task_local! {
 struct Editing {
     by: By,
     edits: Vec<String>,
+    /// Optional explicit human-readable Undo label (used by `edit_video_timeline`'s `summary`).
+    words: Option<String>,
     /// The page arranging its own boxes: nothing to undo.
     quiet: bool,
 }
@@ -1502,7 +1603,38 @@ struct Editing {
 /// `edit` done as chat `name`'s, not a request's: its entry says so, and `tag` names it.
 pub(super) async fn as_chat<R>(name: &str, tag: String, edit: impl Future<Output = R>) -> R {
     let by = By { via: CHAT.to_owned(), client: Some(name.to_owned()) };
-    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], quiet: false }), edit).await
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], words: None, quiet: false }), edit).await
+}
+
+/// Test helper wrapping manual UI/page edits in `EDITING` so history entries are recorded.
+#[cfg(test)]
+pub(super) async fn as_page<R>(edit: impl Future<Output = R>) -> R {
+    let by = By { via: "page".to_owned(), client: Some("test-tab".to_owned()) };
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![], words: None, quiet: false }), edit).await
+}
+
+/// `edit` done by node-scoped Director Chat for `box_name`, using `summary` as its Undo label (`cl-1846`).
+pub(super) async fn as_director<R>(
+    box_name: &str,
+    tags: Vec<String>,
+    summary: Option<String>,
+    edit: impl Future<Output = R>,
+) -> R {
+    let by = By { via: CHAT.to_owned(), client: Some(box_name.to_owned()) };
+    let words = summary.and_then(|s| normalize_director_words(&s));
+    EDITING.scope(RefCell::new(Editing { by, edits: tags, words, quiet: false }), edit).await
+}
+
+/// Update the active `as_director` scope's Undo label after computing an edit inside `folder.edit`.
+pub(super) fn set_director_words(summary: &str) {
+    let words = normalize_director_words(summary);
+    let _ = EDITING.try_with(|editing| editing.borrow_mut().words = words);
+}
+
+fn normalize_director_words(summary: &str) -> Option<String> {
+    let joined = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = joined.chars().take(120).collect();
+    (!clipped.is_empty()).then_some(clipped)
 }
 
 /// Rows this request's write set: each as it was and is now.
@@ -1562,6 +1694,7 @@ fn kept(method: &Method, path: &str) -> bool {
         ("POST", ["functions", _]) => true,
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
+        ("DELETE", ["assets", _, "films", _]) => true,
         ("PATCH", ["canvas"]) => true,
         ("POST", ["deleted", _]) => true,
         _ => false,
@@ -1574,7 +1707,7 @@ pub(super) async fn record(request: Request, next: Next) -> Response {
     let said = |said: &str| said.split(',').map(|edit| edit.trim().chars().take(64).collect::<String>()).filter(|edit| !edit.is_empty()).collect::<Vec<_>>();
     let edits = kept(request.method(), request.uri().path()).then(|| headers.get("cozy-edit").and_then(|value| value.to_str().ok()).map(said).unwrap_or_default());
     let quiet = edits.is_none();
-    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), quiet };
+    let editing = Editing { by: by_of(headers), edits: edits.unwrap_or_default(), words: None, quiet };
     EDITING.scope(RefCell::new(editing), next.run(request)).await
 }
 
@@ -1603,7 +1736,7 @@ pub(super) fn composed(folder: &Folder, made: Vec<Made>, written: &Written, extr
     let lock = approves.then(|| folder.lock().ok()).flatten();
     let book = book(folder);
     let mut entries = Vec::clone(&book.entries());
-    let (rows, gone) = add(&mut entries, editing.by, editing.edits, changes, written, lock.as_ref());
+    let (rows, gone) = add(&mut entries, editing.by, editing.edits, editing.words, changes, written, lock.as_ref());
     extra.ops.extend(rows);
     extra.ops_gone.extend(gone);
     Some(entries)
@@ -1742,18 +1875,27 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     let body = body?;
     let asked: HistoryStep = if body.iter().all(u8::is_ascii_whitespace) { HistoryStep::default() } else { parse(&body)? };
     let project = api.projects.get(&api, &id)?;
-    let id = project.id.clone();
     let book = book(&project.folder);
     let _one = book.stepping.lock().await;
+    let (answer, films) = stepped(&api, &project, &book, &asked, &headers, way).await?;
+    if !films.is_empty() {
+        super::settle(&api, &project, &films.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    }
+    Ok(Json(answer))
+}
+
+/// The step itself, and the boxes whose approval or takes it changed: which film of an Edit stands depends on nothing else.
+async fn stepped(api: &Arc<Api>, project: &Arc<Project>, book: &Book, asked: &HistoryStep, headers: &HeaderMap, way: Way) -> Result<(HistoryStepped, Vec<String>), Refusal> {
+    let id = project.id.clone();
     let scope = asked.scope.as_deref().filter(|s| !s.is_empty());
     let already = |now: &Now| {
         let History { undo, redo, .. } = now.told(scope);
         HistoryStepped { entries: vec![], already: true, lost: vec![], undo, redo }
     };
     let now = Now::of(&project.folder, book.entries()).map_err(Refusal)?;
-    let Some(chosen) = chosen(&now, &asked, way).map_err(Refusal)? else { return Ok(Json(already(&now))) };
+    let Some(chosen) = chosen(&now, asked, way).map_err(Refusal)? else { return Ok((already(&now), vec![])) };
     let named = asked.entry.is_some() || asked.edit.is_some();
-    let by = by_of(&headers);
+    let by = by_of(headers);
     // `walking` before any transaction, as every writer takes them: a rename put back follows a walk going. The gate, then `walking`,
     // then the writer: its read first, so its writes are granted beside it and never queue holding `walking`.
     let _read = super::vault::read_gate(&project.root).await.map_err(Refusal)?;
@@ -1784,7 +1926,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
         if left.changes.is_empty() {
-            return Ok((None, vec![], HistoryStepped { lost: passed, ..already(&now) }));
+            return Ok((None, vec![], vec![], HistoryStepped { lost: passed, ..already(&now) }));
         }
         // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
@@ -1800,8 +1942,12 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             }
         }
         let places = project.folder.canvas()?;
-        let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
+        let bare = taken(api, project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
         let moved_names = left.listed().names;
+        let films: Vec<String> = left.changes.iter().filter(|change| match change {
+            Change::Fields { fields, .. } => fields.contains_key("approved"),
+            other => matches!(other, Change::Take { .. }),
+        }).map(|change| change.name().to_owned()).collect();
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
         // of its own: it can go back once what came after it did. When the whole projected entry applied cleanly, keep the original
         // un-projected `entry` so cross-box mentions aren't permanently rewritten if a later rename is undone.
@@ -1818,7 +1964,8 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             let rest_scope = scope_of(&rest, &written);
             stands = Some(Entry { uid: super::new_key(), words: said_of(&entry.by, &rest, None), edits: vec![], changes: rest, undone: entry.undone.clone(), scope: rest_scope, ..entry.clone() });
         }
-        if entry.is_chats() && way == Way::Forth {
+        let is_director = marked.edits.iter().any(|tag| tag.starts_with("director_chat:"));
+        if entry.is_chats() && way == Way::Forth && (!is_director || stands.is_some()) {
             marked.words = said_of(&marked.by, &marked.changes, None);
         }
         // Where a box stood is where the step the other way puts it back: an edit passed over (`Book::refused`) can have moved it since.
@@ -1842,9 +1989,9 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         let answer = HistoryStepped { entries: vec![marked.listed()], already: false, lost, undo, redo };
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
-        Ok((Some((stands, marked)), moved_names, answer))
+        Ok((Some((stands, marked)), moved_names, films, answer))
     });
-    let (marked, moved_names, answer) = stepped.map_err(Refusal)?;
+    let (marked, moved_names, films, answer) = stepped.map_err(Refusal)?;
     if let Some((stands, marked)) = marked {
         book.change(|entries| put_in(entries, stands.as_ref(), &marked));
         tell(&project.folder);
@@ -1853,9 +2000,9 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     for name in &moved_names {
         project.walker.lock().expect("walker lock").moved(name);
     }
-    super::draft_takes::boxes_moved(&project);
+    super::draft_takes::boxes_moved(project);
     project.asked.notify_one();
-    Ok(Json(answer))
+    Ok((answer, films))
 }
 
 /// The take that `deletion` names back on its box, with what else went as it was discarded (its approval, its place in a character's look) and is
@@ -2001,7 +2148,7 @@ fn same_fields(a: &Boxed, b: &Boxed) -> bool {
 fn took(lock: &Lock, name: &str, id: &str, number: u32) -> (Took, u32) {
     let at = |versions: &[super::folder::Version]| versions.iter().find(|version| if id.is_empty() { version.number == number } else { version.id == id }).map(|version| version.number);
     let Some(held) = lock.asset(name) else { return (Took::Absent, number) };
-    match (at(&held.versions), at(&held.discarded)) {
+    match (at(&held.versions).or_else(|| at(&held.films)), at(&held.discarded)) {
         (Some(now), _) => (Took::Listed, now),
         (_, Some(now)) => (Took::Discarded, now),
         _ => (Took::Absent, number),

@@ -15,10 +15,16 @@ use api::{
 };
 use serde_json::Value;
 
-use crate::{api::{Api, Refusal}, store::{RunFilter, RunJournal}};
+use crate::{api::{Api, Refusal}, store::{RunFilter, RunJournal, RunRow}};
 
 /// The newest runs of a project read for them.
 const READ: u64 = 2000;
+
+/// Whether a settled run was warm, by its measurements (`measured`): its executor was prepared before it started. None: they don't say.
+fn warm(row: &RunRow, measured: &Value) -> Option<bool> {
+    let prepared = measured["execution"]["construction"]["prepared_unix_ms"].as_f64().filter(|at| *at > 0.0);
+    prepared.zip(row.started_at_ms).map(|(at, started)| at <= started as f64)
+}
 
 pub(super) async fn benchmarks(State(api): State<Arc<Api>>, Path(id): Path<String>, query: Result<Query<BenchmarksAsk>, QueryRejection>) -> Result<Json<Benchmarks>, Refusal> {
     let Query(asked) = query?;
@@ -43,7 +49,7 @@ pub(super) async fn benchmarks(State(api): State<Arc<Api>>, Path(id): Path<Strin
         // Its size as its run's record keeps it (its function's own variables, cl-1286), else the guess from its request.
         let request = serde_json::from_value(measured["size"].clone()).ok().filter(|size: &JobSize| !size.values.is_empty()).unwrap_or_else(|| JobSize::of(&payload));
         let key = (function.to_owned(), outcome.gpu.clone(), gpus, serde_json::to_string(&request).unwrap_or_default());
-        let warm = crate::reports::warm(row, &measured).unwrap_or(false);
+        let warm = warm(row, &measured).unwrap_or(false);
         groups.entry(key).or_insert_with(|| (request, vec![])).1.push((outcome.execution_ms, warm));
     }
     let cozy = ::api::RELEASE.to_owned();

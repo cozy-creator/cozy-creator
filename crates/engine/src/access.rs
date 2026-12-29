@@ -224,7 +224,7 @@ pub(crate) fn failed(refusal: Refusal) -> io::Error {
 /// what it says.
 pub(crate) fn code_of(failure: &str) -> (&'static str, &str) {
     let words = |code: &str| failure.strip_prefix(code).and_then(|rest| rest.strip_prefix(": "));
-    match ["machine_disk_full", "machine_disk_failed", crate::published::NEEDS_CONNECTION].into_iter().find_map(|code| Some((code, words(code)?))) {
+    match ["machine_disk_full", "machine_disk_failed", crate::published::NEEDS_CONNECTION, crate::reclaim::UNAGREED].into_iter().find_map(|code| Some((code, words(code)?))) {
         Some(said) => said,
         None => ("model_fetch_failed", ["model_fetch_failed", "hub_credential_refused"].into_iter().find_map(words).unwrap_or(failure)),
     }
@@ -517,25 +517,15 @@ impl Fetch {
         self.hinted.lock().unwrap().clear();
     }
 
-    /// The bytes of `lined`'s needed objects absent here that the disk has set aside already, each once: for downloads under way, as the
-    /// store took each one's whole length as it began (`Store::partial`), and for ones that were cut (`Store::set_aside`).
-    pub(crate) fn set_aside(&self, lined: &Lined) -> (u64, u64) {
-        let (mut seen, mut under_way, mut cut) = (HashSet::new(), 0, 0);
-        for (_, part) in &lined.wants {
-            for (object, state) in part.absent.iter().zip(self.machine.fetching(&part.remote, &part.absent)) {
-                if !seen.insert(&object.sha256) {
-                    continue;
-                }
-                match state.is_some_and(|state| !matches!(state.phase, tensorfs::fetch::Phase::Queued | tensorfs::fetch::Phase::Starting)) {
-                    true => under_way += object.length,
-                    false => {
-                        let (open, was_cut) = self.machine.store().set_aside(object);
-                        (under_way, cut) = (under_way + open, cut + was_cut);
-                    }
-                }
-            }
-        }
-        (under_way, cut)
+    /// What of `lined`'s needs isn't here and no download under way brings: the store took each one's whole length as it began
+    /// (`Store::partial`).
+    pub(crate) fn coming(&self, lined: &Lined) -> crate::reclaim::Coming {
+        let begun = |state: Option<&tensorfs::fetch::Phase>| state.is_some_and(|phase| !matches!(phase, tensorfs::fetch::Phase::Queued | tensorfs::fetch::Phase::Starting));
+        let absent = lined.wants.iter().flat_map(|(_, part)| {
+            let states = self.machine.fetching(&part.remote, &part.absent);
+            part.absent.iter().zip(states).filter(|(_, state)| !begun(state.as_ref().map(|state| &state.phase))).map(|(object, _)| object).collect::<Vec<_>>()
+        });
+        crate::reclaim::Coming::of(self.machine.store(), absent)
     }
 
     /// Want what a call `needs` (cl-1102), before its executor reads it. What of `needed` isn't here (Y) comes next, in Runtime's
@@ -546,7 +536,7 @@ impl Fetch {
     /// chunks already on disk are read into the page cache in the same order meanwhile, for any other only its tables (`read_ahead`).
     /// Answers what the machine had and fetches (`Account`), and each extra held back, in words.
     pub(crate) fn ahead(
-        self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(u64, u64) -> Result<(), String>,
+        self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(crate::reclaim::Coming) -> Result<(), String>,
         extras: Option<(&dyn Fn(u32) -> u64, u64)>,
     ) -> io::Result<(Account, Vec<String>)> {
         self.read_ahead(&needs.needed, cold);
@@ -568,8 +558,7 @@ impl Fetch {
         // Its checkpoints are held from `lined` on: making room never evicts its own. What of it a download under way has taken its
         // room for (its early fetch's, cl-966) isn't asked for again (cl-1256: counted twice, a call that fit failed mid-download).
         let account = lined.account;
-        let (under_way, cut) = self.set_aside(&lined);
-        room(account.needs.saturating_sub(under_way), cut).map_err(|why| refuse(why))?;
+        room(self.coming(&lined)).map_err(|why| refuse(why))?;
         let wanted: Vec<(u64, Lining)> = std::mem::take(&mut lined.wants).into_iter().filter(|(_, part)| !part.absent.is_empty()).collect();
         {
             let mut state = self.required.lock().unwrap();
@@ -748,7 +737,8 @@ impl Fetch {
             } else {
                 components
             };
-            if let Some(remote) = self.source(checkpoint.id(), grant_components)? {
+            // On a person's own computer nothing comes back by itself for what is only to be ready (cl-1762).
+            if let Some(remote) = self.source(checkpoint.id(), grant_components)?.filter(|_| self.store().models_leave() == 0) {
                 kept.push(self.machine.want(&remote, resolved.objects, priority::BEHIND).map_err(failed)?);
             }
             self.held.lock().unwrap().push(checkpoint);
