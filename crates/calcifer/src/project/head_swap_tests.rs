@@ -100,9 +100,14 @@ fn what_was_saved_with_the_head_swap_opens_and_never_becomes_another_edit_by_its
         // With one it's Qwen4's to choose, also where a rewrite was made for a head swap or had chosen it.
         for name in ["Rewritten", "Chosen"] {
             let (run, asked) = edits(&api, &project, name).await;
-            let asked = asked.unwrap_or_else(|| panic!("{name}: the rewrite for a head swap was sent"));
-            let kinds = asked["inferable_params"].as_array().unwrap().iter().find(|one| one["name"] == "edit").unwrap()["choices"].clone();
-            assert_eq!((kinds, asked.get("edit_mode")), (json!(["character_swap", "motion_transfer", "style_transfer", "vfx_edit"]), None), "{name}");
+            // Both ask the same, so the second has the first one's answer.
+            assert_eq!(asked.is_some(), name == "Rewritten", "{name}");
+            if let Some(asked) = asked {
+                let kinds = asked["inferable_params"].as_array().unwrap().iter().find(|one| one["name"] == "edit").unwrap()["choices"].clone();
+                assert_eq!((kinds, asked.get("edit_mode")), (json!(["character_swap", "motion_transfer", "style_transfer", "vfx_edit"]), None), "{name}");
+            }
+            let words = payload(&run)["prompt"]["text"].as_str().unwrap().to_owned();
+            assert!(words.contains("his clothes stay") && !words.contains("head swap"), "{name}: the rewrite for a head swap was sent: {words}");
             assert_eq!(payload(&run)["edit"], "character_swap", "{name}");
             // Kept with the take, for whoever wasn't watching.
             let told = project.folder.walk_now().unwrap().pending.values().find(|sent| sent.run == run.number).unwrap().version.warnings.join("\n");
