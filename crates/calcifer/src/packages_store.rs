@@ -1285,12 +1285,12 @@ pub(crate) fn fits_this_cozy(package: &str, release: &str, interface: &Value) ->
 }
 
 fn validate_interface(doc: &Value) -> Result<Interface, Error> {
-    Interface::parse(doc).map_err(|why| {
-        Error::validation(
-            "package_interface_invalid",
-            format!("Invalid cozy.package/1 document: {why}"),
-        )
-    })
+    let invalid = |why: String| Error::validation("package_interface_invalid", format!("Invalid cozy.package/1 document: {why}"));
+    let interface = Interface::parse(doc).map_err(|why| invalid(why.to_string()))?;
+    match ::api::workflow::fault(&interface) {
+        Some(fault) => Err(invalid(format!("workflows: {fault}"))),
+        None => Ok(interface),
+    }
 }
 
 fn compute_sha256(bytes: &[u8]) -> String {

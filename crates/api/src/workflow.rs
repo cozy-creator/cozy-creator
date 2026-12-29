@@ -456,6 +456,31 @@ mod tests {
     }
 
     #[test]
+    fn a_package_whose_words_dont_hold_is_refused() {
+        let package = |workflow: serde_json::Value| serde_json::json!({
+            "format": "cozy.package/1", "package": "acme/reel", "release": "0.1.0",
+            "functions": [{
+                "name": "make", "module": "reel", "export": "make", "tool": {"label": "Reel", "named": "reel", "reserved": ["cutoff"]}, "workflows": [workflow],
+                "request": {"fields": [{"name": "prompt", "type": {"prompt": {"kinds": ["video"]}}, "wire": "required"}, {"name": "pace", "type": "int", "wire": "optional"}]},
+                "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]},
+            }],
+        });
+        let flow = |keyword: &str, field: &str, sets: serde_json::Value| serde_json::json!({"keyword": keyword, "does": "Slows it", "field": field, "kinds": ["video"], "sets": sets});
+        for (workflow, says) in [
+            (flow("Slow", "prompt", serde_json::json!({"pace": 1})), None),
+            (flow("Pace", "prompt", serde_json::json!({})), Some("Pace is a field already")),
+            (flow("Cutoff", "prompt", serde_json::json!({})), Some("Cutoff is one of the model's own tags")),
+            (flow("Slow", "clip", serde_json::json!({})), Some("Slow: make has no field clip")),
+            (flow("Slow", "prompt", serde_json::json!({"speed": 1})), Some("Slow: make has no field speed")),
+            (flow("slow down", "prompt", serde_json::json!({})), Some("\"slow down\" can't be a keyword: it's a letter, then letters, digits and -")),
+        ] {
+            let document = package(workflow);
+            assert_eq!(fault(&Interface::parse(&document).unwrap()).as_deref(), says);
+            assert_eq!(crate::package_manifest::PackageManifest::validate_for_publish(&document).err(), says.map(|says| vec![format!("workflows: {says}")]));
+        }
+    }
+
+    #[test]
     fn every_builtin_has_one_ordinary_function_for_what_it_makes_and_no_faults() {
         for package in builtins::BUILTINS {
             assert_eq!(fault(&package.interface()), None, "{}", package.package);
