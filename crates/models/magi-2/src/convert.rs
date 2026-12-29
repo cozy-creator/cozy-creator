@@ -1384,7 +1384,8 @@ pub fn convert_magi2_checkpoint(
     //    `ObjectRef::sha256` as a fixed 32-byte byte string).
     let placeholder_chunks: Vec<ObjectRef> = planned_chunk_lens
         .iter()
-        .map(|&len| ObjectRef::new("0".repeat(64), len))
+        .enumerate()
+        .map(|(i, &len)| ObjectRef::new(format!("{i:064x}"), len))
         .collect::<cozytensors::format::Result<Vec<_>>>()
         .map_err(|e| Magi2Error::Convert(format!("placeholder chunk refs: {e}")))?;
     let placeholder_header = build_v2_header(
