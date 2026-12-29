@@ -4980,7 +4980,7 @@ impl Calcifer {
     /// `machine`'s carrier: what its guesses read (`carry_ahead`), landed there behind every run's carry, again as that changes, until
     /// nothing is.
     async fn carry_ahead_to(self: Arc<Self>, machine: String, mut wanted: watch::Receiver<Vec<AheadFile>>) {
-        let mut said: Option<String> = None;
+        let mut said = false;
         loop {
             let files = wanted.borrow_and_update().clone();
             if files.is_empty() {
@@ -4994,16 +4994,11 @@ impl Calcifer {
             let carried = self.behind_runs(&machine, || self.carried_ahead(&machine, &files));
             tokio::select! {
                 carried = carried => {
-                    match carried {
-                        Ok(()) => said = None,
-                        Err(why) => {
-                            lock(&self.ahead.failed).insert(machine.clone());
-                            if said.as_ref() != Some(&why) {
-                                tracing::info!(target: prefetch::TARGET, "nothing more goes ahead to {machine} for now: {why}");
-                                said = Some(why);
-                            }
-                        }
+                    if !carried {
+                        lock(&self.ahead.failed).insert(machine.clone());
+                        if !said { tracing::info!(target: prefetch::TARGET, "nothing more goes ahead to {machine} for now: a project's files didn't go"); }
                     }
+                    said = !carried;
                     if wanted.changed().await.is_err() {
                         return;
                     }
@@ -5018,29 +5013,29 @@ impl Calcifer {
 
     /// `files` landed on `machine`, each what it lacks of them, each project's through its own check (`ahead_to`), so its render
     /// finds them held and sends nothing more. Said once for each box whose files landed, with what a carry cut earlier had landed
-    /// of them; an encrypted project's said so. Err: the first project's that didn't go, after every other's went.
-    async fn carried_ahead(&self, machine: &str, files: &[AheadFile]) -> Result<(), String> {
+    /// of them; an encrypted project's said so. Whether every project's went.
+    async fn carried_ahead(&self, machine: &str, files: &[AheadFile]) -> bool {
         let mut projects: Vec<&project::Located> = vec![];
         for file in files {
             if !projects.contains(&&file.project) {
                 projects.push(&file.project);
             }
         }
-        let mut failed = None;
+        let mut all = true;
         for project in projects {
             let of: Vec<&AheadFile> = files.iter().filter(|file| file.project == *project).collect();
             let inputs: Vec<&StagedInput> = of.iter().copied().map(|file| &file.input).collect();
             let began = Instant::now();
-            // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. What failed
-            // is said in Calcifer's log, which names nothing of an encrypted project (`prefetch::say`).
-            let encrypted = of.iter().any(|file| file.encrypted);
+            // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. Why is
+            // said in its own log: it can name a file of it (`prefetch::say`).
             let mut names: Vec<&str> = of.iter().flat_map(|file| file.boxes.iter().map(String::as_str)).collect();
             names.sort_unstable();
             names.dedup();
             let sent = match self.ahead_to(machine, Some(project), &format!("Files for {}", names.join(", ")), &inputs).await {
                 Ok(sent) => sent,
                 Err(why) => {
-                    failed.get_or_insert(if encrypted { "an encrypted project's files didn't go".to_owned() } else { why });
+                    all = false;
+                    prefetch::say(&of[0].folder, || format!("{}'s files didn't go ahead to {machine}: {why}", names.join(", ")));
                     continue;
                 }
             };
@@ -5062,7 +5057,7 @@ impl Calcifer {
                 prefetch::say(folder, || format!("{folder}: {name}'s guess carried {} files ({size}) ahead to {machine} in {} ms{on}{whose}", theirs.len(), began.elapsed().as_millis()));
             }
         }
-        failed.map_or(Ok(()), Err)
+        all
     }
 
     /// What `machine` lacks of the objects a run reads or a guess carries, landed there: the one way objects go to a machine (cl-1123).
