@@ -39,6 +39,13 @@ fn stood(job: &Job) -> Option<&str> {
     (job.state == JobState::Done && job.run.is_none() && job.number.is_some() && job.seconds.is_none() && !MADE_NOTHING.contains(&why)).then_some(why)
 }
 
+/// What's said of a job that ended with no take of its box: a shot made alone, say.
+fn without_a_take(job: &Job) -> (&str, Value) {
+    let what = job.why.as_deref().unwrap_or("done");
+    let state = if MADE_NOTHING.contains(&what) { json!("stands") } else { json!(job.state) };
+    (what, json!({"name": job.asset, "job_id": job.id, "state": state, "why": job.why}))
+}
+
 const EXAMPLES: &str = "Examples
   cozy render shot_1 --detach --action-id cut1
   cozy run wait render:cut1 --timeout 30s
@@ -668,7 +675,8 @@ impl<'a> Follow<'a> {
     async fn landed(&mut self, project: &Project, job: &Job, file: Option<&Path>) -> Result<(), Error> {
         let label = label(job);
         let Some(number) = job.number else {
-            self.line(&label, job.why.as_deref().unwrap_or("done"), json!({"name": job.asset, "job_id": job.id, "state": job.state, "why": job.why}));
+            let (what, about) = without_a_take(job);
+            self.line(&label, what, about);
             return Ok(());
         };
         let held = project.versions(&job.asset).await.ok();
@@ -1088,6 +1096,17 @@ mod tests {
         follow.board(Board { seq: 2, ..Board::default() });
         assert!(follow.done());
         assert!(follow.missing.is_empty());
+    }
+
+    /// Told as "nothing new", a shot that was made and paid would be asked for again.
+    #[test]
+    fn a_shot_made_alone_is_told_as_made() {
+        let made = Job { state: JobState::Done, noun: "shot".into(), why: Some("the shot is made".into()), ..shot("a", Some(9)) };
+        let made = Job { number: None, run: None, ..made };
+        assert_eq!((label(&made), without_a_take(&made).0, stood(&made)), (made.asset.clone(), "the shot is made", None));
+        assert_eq!(without_a_take(&made).1["state"], "done");
+        let nothing = Job { why: Some("nothing to do".into()), ..made };
+        assert_eq!((without_a_take(&nothing).0, &without_a_take(&nothing).1["state"]), ("nothing to do", &json!("stands")));
     }
 
     #[test]
