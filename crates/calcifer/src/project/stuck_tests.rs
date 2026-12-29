@@ -173,6 +173,62 @@ fn what_a_box_asks_first_ends_while_a_save_waits_for_the_disk() {
     });
 }
 
+/// While another program has the project's file, a stop is refused and ends nothing: not a run that's at its machine, nor what a box asks there first.
+/// Once the file is free, the same stop goes through.
+#[test]
+fn a_stop_that_is_refused_ends_nothing() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let two = Two::going(root.path()).await;
+        let ((project, at, boat), http) = (&two.of[0], Client::new());
+        let question = waits_for(&two, FILM).await;
+        let other = rusqlite::Connection::open(project.folder.db()).unwrap();
+        other.busy_timeout(Duration::from_secs(5)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let stops = [
+            http.post(format!("{at}/runs/{}/cancel", boat.id)),
+            http.post(format!("{at}/cancel")).json(&json!({"names": ["Boat", "Film"]})),
+            http.delete(format!("{at}/assets/Boat")),
+        ];
+        for stop in &stops {
+            let refused = stop.try_clone().unwrap().header("idempotency-key", hex::encode(crate::random())).send().await.unwrap();
+            assert!(refused.status().is_server_error(), "{}: {}", refused.status(), refused.text().await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(two.told.canceled.lock().unwrap().is_empty(), "{:?}", two.told.canceled.lock().unwrap());
+        other.execute_batch("ROLLBACK").unwrap();
+        for run in [boat, &question] {
+            run_that("it goes on", &two.api, project, |now| now.id == run.id && now.state == State::Accepted && !now.cancel_requested).await;
+        }
+
+        let [_, both, _] = stops;
+        answered(both).await;
+        two.hears("Boat", boat).await;
+        two.hears("Film", &question).await;
+        owes_nothing(&two.api, project, "minimax-h3").await;
+        two.api.down().await.unwrap();
+    });
+}
+
+/// What a box asked, and doesn't wait for any more, is canceled also if another program has the project's file at that moment.
+#[test]
+fn a_question_nobody_waits_for_is_canceled_once_the_file_is_free() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let two = Two::going(root.path()).await;
+        let project = &two.of[0].0;
+        let question = waits_for(&two, FILM).await;
+        let other = rusqlite::Connection::open(project.folder.db()).unwrap();
+        other.busy_timeout(Duration::from_secs(5)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        two.api.calcifer.let_go(&question.id);
+        other.execute_batch("ROLLBACK").unwrap();
+        run_that("its cancel", &two.api, project, |now| now.id == question.id && now.cancel_requested).await;
+        two.hears("Film", &question).await;
+        two.api.down().await.unwrap();
+    });
+}
+
 /// A box deleted within another edit, as a chat or an undo does it, stays stopped until that edit is over, and is made no further. If the edit fails,
 /// the box is still there and asks again.
 #[test]

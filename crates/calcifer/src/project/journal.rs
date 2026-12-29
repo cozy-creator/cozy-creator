@@ -474,6 +474,9 @@ impl ProjectStore {
     /// Whether this thread is inside one of the project's own edits, which holds its writer until it commits.
     pub(crate) fn acting(&self) -> bool { self.project.folder.acting_here() }
 
+    /// Whether nothing can be saved in it now, as another program has its file (`Folder::held_elsewhere`).
+    pub(crate) fn held_elsewhere(&self) -> bool { self.project.folder.held_elsewhere() == Some(true) }
+
     /// Run `id`'s cancel written in the project's edit going on this thread (`Folder::join_act`): it commits with the edit or not at
     /// all, and `then` has its events once it committed; dropped unrun, with the edit, when it doesn't. False: no edit is going here.
     pub(crate) fn cancel_in_act(&self, id: &str, then: impl FnOnce(Vec<api::calcifer::Event>) + 'static) -> bool {

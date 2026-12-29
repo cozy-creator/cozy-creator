@@ -316,11 +316,7 @@ struct CalciferRunGuard {
 impl Drop for CalciferRunGuard {
     fn drop(&mut self) {
         crate::machines::lock(&self.api.calcifer.awaited).remove(&self.id);
-        if !self.ended
-            && let Err(err) = self.api.calcifer.cancel(&self.id)
-        {
-            tracing::warn!(run = %self.id, "canceling VLM run after caller dropped stream: {err}");
-        }
+        if !self.ended { self.api.calcifer.let_go(&self.id); }
     }
 }
 

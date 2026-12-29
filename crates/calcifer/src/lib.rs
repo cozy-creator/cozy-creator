@@ -1913,12 +1913,15 @@ impl Calcifer {
             // Asked from inside the project's own edit (a cancel, or a delete of what the run makes), which holds its writer until it
             // commits: the request is written in that edit's transaction, kept with it or not at all, and nothing sends the run
             // meanwhile (its send waits on that writer). Its machine is told now, as its driver may itself be waiting on that writer
-            // to keep the run's progress; once the edit ends, its driver looks again.
-            let canceling = Canceling::new(self, id);
-            self.stop_at_machine(id);
+            // to keep the run's progress; once the edit ends, its driver looks again. With the project's file another program's, the edit
+            // may not be saved, and its machine is told once it is.
+            let canceling = (!store.held_elsewhere()).then(|| Canceling::new(self, id));
+            if canceling.is_some() { self.stop_at_machine(id); }
+            let (me, run) = (self.clone(), id.clone());
             if store.cancel_in_act(id.as_str(), move |events| {
-                canceling.calcifer.publish(&canceling.id, events);
-                canceling.calcifer.wake(&canceling.id);
+                me.publish(&run, events);
+                me.wake(&run);
+                if canceling.is_none() { me.stop_at_machine(&run); }
             }) {
                 return Ok(None);
             }
@@ -1929,17 +1932,19 @@ impl Calcifer {
         if past.as_ref().is_some_and(|past| past.contains(id)) {
             return Err(Error::Refused(::api::error::Error::conflict("operation_goes_on", "This can't be stopped once it began.")));
         }
-        // Its machine hears it before it's written down: that write may wait for a disk which this very run keeps busy (cl-1906).
+        // Its machine hears it before it's written down: that write may wait for a disk which this very run keeps busy (cl-1906). Not while another
+        // program has the project's file: then it may not be written at all, and ends nothing.
+        let ahead = !matches!(&self.run_store(id.as_str())?, store::RunStore::Project(store) if store.held_elsewhere());
         let there = |row: &Option<RunRow>| row.as_ref().filter(|row| should_stop_at_machine(row.state)).map(|row| row.attempt);
         let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-        let told = there(&row);
-        let _canceling = row.as_ref().and_then(|row| self.stopping(row));
+        let told = there(&row).filter(|_| ahead);
+        let _canceling = row.as_ref().filter(|_| ahead).and_then(|row| self.stopping(row));
         let events = self.with_run_store(id.as_str(), |store| store.request_cancel(id.as_str()))?;
         drop(past);
         self.publish(id, events);
         self.wake(id);
         let row = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-        // One that was sent meanwhile: its driver may be blocked on attach/send/retry.
+        // One that was sent meanwhile, or wasn't told: its driver may be blocked on attach/send/retry.
         if there(&row).is_some_and(|attempt| told != Some(attempt)) { self.stop_at_machine(id); }
         Ok(match row {
             Some(row) => Some(self.record(&row)?),
@@ -1959,6 +1964,20 @@ impl Calcifer {
                 id
             })
             .collect())
+    }
+
+    /// Cancels run `id`, which nobody waits for any more. While that can't be saved, as another program has its project's file, it's tried again: in
+    /// the line, the run would go to a machine for nobody.
+    pub(crate) fn let_go(self: &Arc<Self>, id: &RunId) {
+        let Err(why) = self.cancel(id) else { return };
+        warn!(run = %id, "nobody waits for it any more, and its cancel isn't saved: {why}");
+        if !matches!(why, Error::Store(_)) || tokio::runtime::Handle::try_current().is_err() { return }
+        let (me, id) = (self.clone(), id.clone());
+        self.spawn_task(async move {
+            let (mut pause, nothing) = (Pause::default(), Notify::new());
+            // A project that's closed or locked meanwhile sees to its runs itself.
+            while me.run_store(id.as_str()).is_ok() && matches!(me.cancel(&id), Err(Error::Store(_))) { pause.wait(&nothing, None).await }
+        });
     }
 
     /// `run` is being canceled, which isn't saved yet: its machine hears it now. One that isn't sent yet may ask something first, and that ends,

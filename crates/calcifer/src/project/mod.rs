@@ -5023,7 +5023,8 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
 
 /// What's canceled or deleted, before that is saved: saving it waits for the project's writer, which a run's own progress, the disk or another
 /// program may hold, and a held commit never keeps a render going. So its runs are told to stop at their machines now, and what's asked for it on
-/// its way ends: a rewrite, say, whose model may be downloading. Dropped once it's saved, or isn't: then it goes on.
+/// its way ends: a rewrite, say, whose model may be downloading. But nothing ends ahead while another program has the project's file, as that may
+/// not be saved at all. Dropped once it's saved, or isn't: then it goes on.
 struct Stopping {
     project: Arc<Project>,
     /// The numbers of its runs that hadn't ended.
@@ -5034,10 +5035,11 @@ struct Stopping {
 
 impl Stopping {
     fn new(api: &Arc<Api>, project: &Arc<Project>, lock: &folder::Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Self {
-        let jobs = project.walker.lock().expect("walker lock").graph.stopping(wanted);
+        let ahead = project.folder.held_elsewhere() != Some(true);
+        let jobs = project.walker.lock().expect("walker lock").graph.stopping(wanted, ahead);
         project.canceled.notify_waiters();
         let (mut told, mut unsent) = (vec![], vec![]);
-        if let Ok(store) = api.calcifer.project_store(&project.id) {
+        if ahead && let Ok(store) = api.calcifer.project_store(&project.id) {
             for (_, pending) in lock.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))) {
                 if let Ok(Some(row)) = store.run_by_number(pending.run) && row.state != crate::store::State::Settled {
                     unsent.extend(api.calcifer.stopping(&row));

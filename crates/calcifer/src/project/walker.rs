@@ -383,10 +383,11 @@ impl Graph {
         }
     }
 
-    /// Those going that `wanted` names are being canceled (`Job::stopping`): their keys.
-    pub(crate) fn stopping(&mut self, wanted: impl Fn(&str, &str) -> bool) -> Vec<String> {
+    /// Those going that `wanted` names are being canceled: their keys. `ahead`: what they ask on their way ends before that's saved
+    /// (`Job::stopping`).
+    pub(crate) fn stopping(&mut self, wanted: impl Fn(&str, &str) -> bool, ahead: bool) -> Vec<String> {
         let going = self.jobs.iter_mut().filter(|job| job.state == State::Going && wanted(&job.asset, &job.key));
-        going.map(|job| { job.stopping = true; job.key.clone() }).collect()
+        going.map(|job| { job.stopping = ahead; job.key.clone() }).collect()
     }
 
     /// That's over for these jobs. One whose cancel wasn't saved goes on.

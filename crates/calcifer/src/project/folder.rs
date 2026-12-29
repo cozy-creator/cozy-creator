@@ -2428,8 +2428,9 @@ impl Folder {
     }
 
     /// Whether another program holds project.db's write lock, asked this moment with no wait. None while a write of Calcifer's has the
-    /// turn, which finds out.
+    /// turn, which finds out: but an act going on this thread, which takes that lock only as it's saved.
     pub(crate) fn held_elsewhere(&self) -> Option<bool> {
+        if self.acting_here() { return self.reading_db(db::locked_elsewhere).ok(); }
         let mut turn = self.shared.writing.try_lock()?;
         self.writer(&mut turn).ok().map(|conn| db::locked_elsewhere(conn))
     }
