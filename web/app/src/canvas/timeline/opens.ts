@@ -1,4 +1,4 @@
-// Which video boxes open with the timeline (cl-1847): one that has a timeline, and a new, empty H3 box. Every other keeps its own page.
+// Which video boxes open with the timeline: only one that has a timeline. Every other opens on its words and takes, a new one too (cl-1913).
 import type { Asset } from "../../api/calcifer"
 import { canonicalToolId } from "../autoRoute"
 import { onlyHere } from "../pageFiles"
@@ -26,8 +26,7 @@ export function isNewVideo(view: NodeRecord): boolean {
 
 export const hasTimeline = (view: NodeRecord | undefined): boolean => view?.asset?.kind === "video" && !view.asset.timeline && valueIn(view, FIELD) != null
 
-/** `ui.newTimeline`: it shows, empty. So does a new box's as it's opened, and one whose last shot was taken out; a box whose words are only cleared
- * to be written anew stays on its page. */
+/** `ui.newTimeline`: it shows, empty, until Focus leaves: asked for in an empty box, or its last shot was taken out. */
 export const onTimeline = (view: NodeRecord | undefined): boolean => hasTimeline(view) || Boolean(view?.ui.newTimeline && makesShots(view.asset))
 
 /** Whether Focus shows `view`'s timeline or its chat, and not a failed take or an orbit of it. */

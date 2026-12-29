@@ -68,7 +68,17 @@ export function fieldsOf(asset: Asset, tools: Map<string, Tool>): ToolField[] {
     const fixed = value != null && !(typeof value === "string" && value.toLowerCase() === "auto")
     return { ...field, default: value, auto: Boolean(field.auto && !fixed), ...(field.members ? { members: visible(field.members) } : {}) }
   })
-  return visible(tool ? tool.fields : fromFields(asset.fields ?? {}))
+  return visible(tool ? asked(tool, asset, tools) : fromFields(asset.fields ?? {}))
+}
+
+/** Of a model, what the function takes that its box's words ask for now (`asset.runs`), its words always; the file they mention for it is in them. */
+function asked(model: Tool, asset: Asset, tools: Map<string, Tool>): ToolField[] {
+  const runs = !model.function && asset.runs?.tool ? tools.get(asset.runs.tool) : undefined
+  if (!runs) return model.fields
+  const from = new Set(runs.workflows?.map((flow) => flow.field))
+  const fields = runs.fields.filter((field) => field.type === "prompt" || !from.has(field.field))
+  const words = mainText(model.fields)
+  return words && !fields.some((field) => field.field === words.field) ? [words, ...fields] : fields
 }
 
 export const empty = (value: unknown) => value === undefined || value === null || value === "" || (Array.isArray(value) && !value.length)

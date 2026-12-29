@@ -173,6 +173,11 @@ static FINISHING: LazyLock<Vec<Flow>> = LazyLock::new(|| {
     ranked.into_iter().map(|(_, flow)| flow).collect()
 });
 
+/// What works on something finished, whatever model a box has.
+pub fn finishing() -> &'static [Flow] {
+    &FINISHING
+}
+
 impl Workflows {
     /// The built-in `package`'s, by any of its names.
     pub fn builtin(package: &str) -> Option<&'static Self> {
@@ -448,6 +453,31 @@ mod tests {
         assert_eq!(told("<Mia> dances as in <Motion:Video1>.", &[motion, mia]).unwrap(), format!("{moves}\n<Mia> dances as in the guide video."));
         assert_eq!(told("<Style:Video1> a woodcut", &[word("Style:Video1", "video")]).unwrap(), "The whole of the guide video in another style.\na woodcut");
         assert_eq!(told("make <Edit:Video1> winter", &[word("Edit:Video1", "video")]), None, "an edit says what the person says");
+    }
+
+    #[test]
+    fn a_package_whose_words_dont_hold_is_refused() {
+        let package = |workflow: serde_json::Value| serde_json::json!({
+            "format": "cozy.package/1", "package": "acme/reel", "release": "0.1.0",
+            "functions": [{
+                "name": "make", "module": "reel", "export": "make", "tool": {"label": "Reel", "named": "reel", "reserved": ["cutoff"]}, "workflows": [workflow],
+                "request": {"fields": [{"name": "prompt", "type": {"prompt": {"kinds": ["video"]}}, "wire": "required"}, {"name": "pace", "type": "int", "wire": "optional"}]},
+                "result": {"fields": [{"name": "video", "type": {"asset": "video"}}]},
+            }],
+        });
+        let flow = |keyword: &str, field: &str, sets: serde_json::Value| serde_json::json!({"keyword": keyword, "does": "Slows it", "field": field, "kinds": ["video"], "sets": sets});
+        for (workflow, says) in [
+            (flow("Slow", "prompt", serde_json::json!({"pace": 1})), None),
+            (flow("Pace", "prompt", serde_json::json!({})), Some("Pace is a field already")),
+            (flow("Cutoff", "prompt", serde_json::json!({})), Some("Cutoff is one of the model's own tags")),
+            (flow("Slow", "clip", serde_json::json!({})), Some("Slow: make has no field clip")),
+            (flow("Slow", "prompt", serde_json::json!({"speed": 1})), Some("Slow: make has no field speed")),
+            (flow("slow down", "prompt", serde_json::json!({})), Some("\"slow down\" can't be a keyword: it's a letter, then letters, digits and -")),
+        ] {
+            let document = package(workflow);
+            assert_eq!(fault(&Interface::parse(&document).unwrap()).as_deref(), says);
+            assert_eq!(crate::package_manifest::PackageManifest::validate_for_publish(&document).err(), says.map(|says| vec![format!("workflows: {says}")]));
+        }
     }
 
     #[test]

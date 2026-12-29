@@ -295,8 +295,7 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
   try {
     const words12 = "A barista greets a regular and hands over a latte. Twelve seconds, no sound."
     const clip = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24")
-    // Its seed keeps it on its page: an H3 box with nothing set opens on its timeline.
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n    seed: 12345\n`)
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
     const { state, patch, focus, drawer, prompt, words, skip, badge } = await open(page, scratch)
     const names = focus.locator(".edit-parameters .ctl-name")
     await expect(names).toHaveText(["Turbo", "Quality"], { useInnerText: true })
@@ -336,6 +335,32 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
     await page.goto(`${scratch.url}/nodes/cut`)
     await expect(page.locator('section.focus-viewport[data-focused-asset="cut"] .edit-parameters .ctl-name')).toHaveText(["Turbo", "Quality"], { useInnerText: true })
     await shots.snap(page, "edit")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("a new H3 box opens on its words, and on a timeline only if somebody asks for one", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("h3-new", info)
+  const scratch = createScratchProject("h3_new")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `film:\n  kind: video\n  ${VIDEO_TOOL}: {}\n`)
+    const film = page.locator('section.focus-viewport[data-focused-asset="film"]')
+    const words = film.locator('[contenteditable][data-field="prompt"]')
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(words).toBeFocused()
+    await expect(film.locator(".video-workspace")).toHaveCount(0)
+    await shots.snap(page, "words")
+    await film.getByRole("button", { name: "Put on a timeline" }).click()
+    await expect(film.locator(".timeline-quick-prompt")).toBeVisible()
+    await shots.snap(page, "timeline")
+    // An empty one isn't kept.
+    await page.goto(`${scratch.url}/nodes/film`)
+    await expect(words).toBeVisible()
+    await expect(film.locator(".video-workspace")).toHaveCount(0)
     health.assertClean("at the end")
   } finally {
     await page.close()

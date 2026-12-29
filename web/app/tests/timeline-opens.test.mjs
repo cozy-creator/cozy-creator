@@ -55,8 +55,9 @@ const plan = { version: 2, fps: { num: 24, den: 1 }, frames: 0, shots: [], clips
 const planFromWords = (view) => timelineFromWords(view).video_timeline
 
 describe("which video boxes open with the timeline (cl-1847)", () => {
-  it("one that has a timeline, and a new, empty H3 box", () => {
+  it("one that has a timeline; a new, empty H3 box only once somebody asks for one", () => {
     assert.ok(onTimeline(box({ video_timeline: plan })))
+    assert.ok(!onTimeline(box()))
     assert.ok(isNewVideo(box()))
     assert.ok(isNewVideo(box({ node_kind: "video", prompt: "  ", lora: [], quality: "full", turbo: false })), "Quality and Turbo are on the timeline's page, too")
     assert.ok(onTimeline(box({}, {}, { newTimeline: true })))

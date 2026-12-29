@@ -13,6 +13,7 @@ import {
   selectActiveEnhancedEntry,
   type EnhancedEntry,
 } from "./autoRoute"
+import { fieldsOf } from "./controls"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { formatInferredParamChips, madeAsWritten } from "./inferredParams"
@@ -218,11 +219,12 @@ export function EnhancedPromptDrawer({
   const off = enhancerMode === "off"
   const serverTool = view.serverAsset?.tool ?? null
   const models = JSON.stringify(rawModels)
-  const toolObj = lookupTool(tools, tool, view.asset?.kind)
+  // Of a model, what its box's words ask for: an edit's kind is nothing to a new video.
+  const toolFields = useMemo(() => (view.asset && tool === view.asset.tool ? fieldsOf(view.asset, tools) : lookupTool(tools, tool, view.asset?.kind)?.fields), [tools, tool, view.asset])
   const inferredChips = useMemo(
     // What was set by hand since counts instead, and megapixels over the original's size, too.
-    () => formatInferredParamChips(entry?.inferred_params, toolObj?.fields).filter((chip) => [chip.key, ...(chip.key === "keep_size" ? ["megapixels"] : [])].every((field) => store.valueOf(name, field) == null)),
-    [entry?.inferred_params, toolObj?.fields, store, name, view.asset?.fields],
+    () => formatInferredParamChips(entry?.inferred_params, toolFields).filter((chip) => [chip.key, ...(chip.key === "keep_size" ? ["megapixels"] : [])].every((field) => store.valueOf(name, field) == null)),
+    [entry?.inferred_params, toolFields, store, name, view.asset?.fields],
   )
   const rewrite = entry?.prompt ?? ""
   const waits = !off && readsUnmade(view.asset)
@@ -385,7 +387,7 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, serverTool, tool, triggerEnhance])
 
-  const asWritten = off ? madeAsWritten(toolObj?.fields ?? [], valuesOf(view)) : ""
+  const asWritten = off ? madeAsWritten(toolFields ?? [], valuesOf(view)) : ""
   const presentation = describeEnhancedDrawerState({
     off,
     asWritten,

@@ -1239,7 +1239,7 @@ pub(crate) mod tests {
         };
         assert_eq!(installed.package, "acme/filter");
         assert_eq!(installed.source, tool::PackageSource::Wasm);
-        assert_eq!(installed.tools, vec!["acme/filter/apply"]);
+        assert_eq!(installed.tools, vec!["acme/filter/apply", "acme/filter"]);
         let sha = installed.sha256.clone().expect("wasm sha256");
 
         // Appears in GET /v1/packages/installed and GET /v1/tools.

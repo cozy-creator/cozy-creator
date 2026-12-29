@@ -1285,12 +1285,12 @@ pub(crate) fn fits_this_cozy(package: &str, release: &str, interface: &Value) ->
 }
 
 fn validate_interface(doc: &Value) -> Result<Interface, Error> {
-    Interface::parse(doc).map_err(|why| {
-        Error::validation(
-            "package_interface_invalid",
-            format!("Invalid cozy.package/1 document: {why}"),
-        )
-    })
+    let invalid = |why: String| Error::validation("package_interface_invalid", format!("Invalid cozy.package/1 document: {why}"));
+    let interface = Interface::parse(doc).map_err(|why| invalid(why.to_string()))?;
+    match ::api::workflow::fault(&interface) {
+        Some(fault) => Err(invalid(format!("workflows: {fault}"))),
+        None => Ok(interface),
+    }
 }
 
 fn compute_sha256(bytes: &[u8]) -> String {
@@ -1507,7 +1507,7 @@ mod tests {
         assert_eq!(installed.package, "acme/demo-filter");
         assert_eq!(installed.source, PackageSource::Wasm);
         assert_eq!(installed.sha256.as_deref(), Some(expected_sha.as_str()));
-        assert_eq!(installed.tools, vec!["acme/demo-filter/apply"]);
+        assert_eq!(installed.tools, vec!["acme/demo-filter/apply", "acme/demo-filter"]);
         assert!(installed.removable);
 
         let blob_dir = store.root().join(&expected_sha);
@@ -1595,7 +1595,7 @@ mod tests {
         let tool_ids: BTreeSet<String> = store.tools().into_iter().map(|t| t.id).collect();
         assert_eq!(
             tool_ids,
-            BTreeSet::from(["acme/alpha/alpha_fn".to_owned(), "acme/beta/beta_fn".to_owned()])
+            BTreeSet::from(["acme/alpha", "acme/alpha/alpha_fn", "acme/beta", "acme/beta/beta_fn"].map(str::to_owned))
         );
         assert!(store.tool_of("acme/alpha/alpha_fn").is_some());
         assert!(store.tool_of("acme/beta/beta_fn").is_some());
