@@ -130,7 +130,7 @@ pub(super) fn is_plain(held: Option<&Value>) -> bool {
 
 /// An old plan that edits a source was never what Render made: a section of it is made when it's asked for by its name, and the whole when its asker
 /// was shown what that makes (`Runs::video_makes`).
-pub(super) fn old_over_a_source(value: &Value) -> bool {
+fn old_over_a_source(value: &Value) -> bool {
     value.get("version").and_then(Value::as_u64) == Some(u64::from(TIMELINE_V1))
         && value.get("source").is_some_and(|source| !source.is_null())
         && value.get("generate").and_then(Value::as_array).is_some_and(|spans| !spans.is_empty())

@@ -4608,6 +4608,11 @@ async fn retry(
     if row.status == Some(RunStatus::Completed) && !api.calcifer.record(&row).is_ok_and(|run| run.short()) {
         return Err(Refusal(Error::new(Kind::Conflict, "run_completed", format!("{name} completed: nothing to retry"))));
     }
+    let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
+    let shot_again = || Refusal(Error::new(Kind::Validation, "video_shot", "Review the current timeline and render the shot again. The saved timeline may have moved."));
+    if prompt.asked.shot.is_some() {
+        return Err(shot_again());
+    }
     let lock = project.folder.lock().map_err(Refusal)?;
     let made = lock.assets.values().find_map(|held| {
         let version = held.versions.iter().find(|version| (version.is_failed() || version.stopped()) && version.run == Some(row.number));
@@ -4629,11 +4634,8 @@ async fn retry(
             let fields = v.fields.as_ref()?;
             fields.get("video_shot").or_else(|| fields.get("video_span"))?.as_str()
         }).map(str::to_owned);
-        // A shot's failure is its box's, with no take: of an old plan over a source, whose box would be rendered by its own fields instead.
-        let written = project.folder.written().map_err(Refusal)?;
-        let shot_of_old = version.is_none() && written.get(&held.name).and_then(|held| held.get(format::VIDEO_TIMELINE)).is_some_and(video_timeline::old_over_a_source);
-        if video_shot.is_some() || shot_of_old {
-            return Err(Refusal(Error::new(Kind::Validation, "video_shot", "Review the current timeline and render the shot again. The saved timeline may have moved.")));
+        if video_shot.is_some() {
+            return Err(shot_again());
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
@@ -4643,7 +4645,6 @@ async fn retry(
     if row.kind != RunKind::Call {
         return Err(Refusal(Error::new(Kind::Usage, "retry_call_only", format!("{name} is no call of a function: nothing to retry"))));
     }
-    let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
     let (Some(hub), Some(asked)) = (row.hub.as_ref(), crate::runs::asked(&row, &prompt)) else {
         let said = format!("{name} ran local code, which goes from its folder");
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
@@ -8333,6 +8334,7 @@ impl Walk {
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
                 inferred_params: inferred_params.clone(),
+                shot: None,
             };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -9089,6 +9091,7 @@ impl Walk {
                         typed: Default::default(),
                         rewriter: Some("off".into()),
                         inferred_params: Default::default(),
+                        shot: Some(shot.id.clone()),
                     };
 
                     // Keep `_on_the_way` held on `shot_key` (distinct from `key`) so `Walk::run`
@@ -9873,7 +9876,7 @@ impl Walk {
             self.missed.lock().expect("missed lock").names.insert(name.clone());
             // Its machine shut down under it (cl-1085): said as that, which Retry renders again elsewhere. Not the machine's fault.
             let lost = run.status == RunStatus::Failed && run.reason.as_ref().is_some_and(|reason| reason.code == api::calcifer::MACHINE_LOST);
-            let err = failed_run_error(&name, run, lost);
+            let err = failed_run_error(&name, run, lost, pending.version.of_shot.is_some());
             // Made again with what it asked, its seed too; and its number stays taken, so the next try is the next.
             let tried = pending.version.seed.map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
             let words = partway.map(|words| folder.keep_words(&words)).transpose()?;
@@ -10943,7 +10946,7 @@ fn media_type(path: &FsPath) -> &'static str {
 /// top-level `code` (`version_failed`, `machine_lost`, or `version_canceled`), preserving the
 /// run's typed failure code in `cause`, and attaching structured run/machine diagnostics in
 /// `metadata` for UI and CLI reporting.
-fn failed_run_error(name: &str, run: &Run, lost: bool) -> Error {
+fn failed_run_error(name: &str, run: &Run, lost: bool, shot: bool) -> Error {
     let said = match (&run.reason, run.status) {
         (Some(reason), RunStatus::Canceled) => format!("{name}: the run was canceled. {}", reason.message),
         (Some(reason), _) => format!("{name}: {}", reason.message),
@@ -10955,7 +10958,8 @@ fn failed_run_error(name: &str, run: &Run, lost: bool) -> Error {
         _ if lost => api::calcifer::MACHINE_LOST,
         _ => "version_failed",
     };
-    let retry = lost.then(|| format!("cozy run retry {}", run.name));
+    // A shot is made again by its video, which has the films that did come.
+    let retry = lost.then(|| if shot { format!("cozy render {name}") } else { format!("cozy run retry {}", run.name) });
     let next = retry
         .into_iter()
         .chain(run.reason.iter().flat_map(|reason| reason.next.iter().cloned()))
@@ -11027,7 +11031,7 @@ mod audit_tests {
                 ..Default::default()
             }),
         );
-        let err = failed_run_error("shot_1", &run, false);
+        let err = failed_run_error("shot_1", &run, false, false);
         assert_eq!(err.code, "version_failed");
         assert_eq!(err.cause.as_deref(), Some("missing_weights"));
         assert!(!err.transient());
@@ -11052,7 +11056,7 @@ mod audit_tests {
                 ..Default::default()
             }),
         );
-        let oom_err = failed_run_error("shot_2", &oom_run, false);
+        let oom_err = failed_run_error("shot_2", &oom_run, false, false);
         assert_eq!(oom_err.code, "version_failed");
         assert_eq!(oom_err.cause.as_deref(), Some("device_out_of_memory"));
 
@@ -11067,7 +11071,7 @@ mod audit_tests {
                 ..Default::default()
             }),
         );
-        let lost_err = failed_run_error("shot_3", &lost_run, true);
+        let lost_err = failed_run_error("shot_3", &lost_run, true, false);
         assert_eq!(lost_err.code, api::calcifer::MACHINE_LOST);
         assert_eq!(lost_err.cause, None);
         assert!(lost_err.next.iter().any(|cmd| cmd == "cozy run retry calm-river"));
@@ -11083,7 +11087,7 @@ mod audit_tests {
                 ..Default::default()
             }),
         );
-        let canceled_err = failed_run_error("shot_4", &canceled_run, false);
+        let canceled_err = failed_run_error("shot_4", &canceled_run, false, false);
         assert_eq!(canceled_err.code, CANCELED);
         assert_eq!(canceled_err.cause.as_deref(), Some("preparation_canceled"));
     }
@@ -11091,7 +11095,7 @@ mod audit_tests {
     #[test]
     fn failed_run_error_without_reason_omits_cause() {
         let run = sample_run(RunStatus::Failed, None);
-        let err = failed_run_error("shot_5", &run, false);
+        let err = failed_run_error("shot_5", &run, false, false);
         assert_eq!(err.code, "version_failed");
         assert_eq!(err.cause, None);
         assert_eq!(err.message, "shot_5: the run failed.");

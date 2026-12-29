@@ -109,6 +109,17 @@ impl Film {
         self.api.calcifer.wake(&run.id);
     }
 
+    /// Its machine is lost under run `number`.
+    async fn loses(&self, number: u64) {
+        self.accepted(number).await;
+        let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
+        let run = store.run_by_number(number).unwrap().unwrap();
+        let reason = json!({"code": api::calcifer::MACHINE_LOST, "message": "its machine shut down"});
+        let events = store.settle(run.id.as_str(), &serde_json::from_value(json!({"status": "failed", "reason": reason})).unwrap(), 1).unwrap();
+        self.api.calcifer.publish(&run.id, events);
+        self.api.calcifer.wake(&run.id);
+    }
+
     fn versions(&self) -> Vec<(u32, bool)> { self.project.folder.lock().unwrap().asset("Movie").map(|held| held.versions.iter().map(|version| (version.number, version.failure.is_some())).collect()).unwrap_or_default() }
 
     async fn lands(&self, versions: usize) {
@@ -518,6 +529,29 @@ fn an_old_plan_over_a_source_is_made_for_who_was_shown_it() {
     });
 }
 
+/// A shot whose machine is lost: its box says so and that its video makes it again. Its run alone isn't asked again, as nothing would take that film.
+#[test]
+fn a_lost_shot_is_made_again_by_its_video() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.loses(2).await;
+        film.is_over().await;
+        let failed = film.project.folder.lock().unwrap().asset("Movie").unwrap().failed.clone().expect("its box says why").error;
+        assert!(failed.next.iter().any(|next| next == "cozy render Movie") && !failed.next.iter().any(|next| next.contains("retry")), "{failed:?}");
+        let again = reqwest::Client::new().post(format!("{}/runs/2/retry", film.at)).header("Idempotency-Key", "again").send().await.unwrap();
+        assert_eq!((again.status().is_client_error(), film.runs().await), (true, 2), "{}", again.text().await.unwrap());
+        film.renders().await;
+        film.makes(3).await;
+        film.lands(1).await;
+        assert_eq!((film.runs().await, film.takes()), (3, [1, 1]));
+        film.api.down().await.unwrap();
+    });
+}
+
 /// An old plan's words can be corrected by typing alone, though its project still holds it in the old form.
 #[test]
 fn the_words_of_an_old_plan_can_be_corrected() {
@@ -634,9 +668,16 @@ fn nothing_is_left_of_a_deleted_videos_films() {
 
         let folder = &film.project.folder;
         film.asks(Method::DELETE, "assets/Movie", json!({})).await;
-        super::purge::purge(folder, super::now_ms() + super::purge::window_ms() + 1).unwrap();
-        super::copies::clear(&film.api, folder).unwrap();
-        assert_eq!((holds(&made), holds(&frame)), (vec![], vec![]));
+        // Looked at again while something of its runs is still on its way, as Cozy does.
+        let began = std::time::Instant::now();
+        loop {
+            super::purge::purge(folder, super::now_ms() + super::purge::window_ms() + 1).unwrap();
+            super::copies::clear(&film.api, folder).unwrap();
+            let left = [holds(&made), holds(&frame)].concat();
+            if left.is_empty() { break }
+            assert!(began.elapsed() < Duration::from_secs(60), "{left:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         film.api.down().await.unwrap();
     });
 }

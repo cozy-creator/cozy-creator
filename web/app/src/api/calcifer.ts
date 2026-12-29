@@ -180,7 +180,11 @@ rewriter?: string | null,
 /**
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
-inferred_params?: { [key in string]: JsonValue }, };
+inferred_params?: { [key in string]: JsonValue },
+/**
+ * The shot of a video's timeline that the run makes. It's asked again there, not by its run: only its video has a place for its film.
+ */
+shot?: string | null, };
 
 /**
  * An asset: a stable name holding a set of files.
