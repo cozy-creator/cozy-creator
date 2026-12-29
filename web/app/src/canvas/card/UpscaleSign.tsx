@@ -3,10 +3,12 @@ import type { VersionPrefix } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { Menu } from "../../ui/Menu"
 import { useCanvasStore } from "../context"
+import { shortFailureSummary } from "../FailedTakePanel"
 import { pickedUpscale, upscaleName } from "../versions"
 import "./UpscaleSign.css"
 
-/** On a take with upscales, the size it has: a click lists them, and choosing one shows it and has it stand for the take. A take without any shows nothing. */
+/** On a take with upscales, the size it has: a click lists them, and choosing one shows it and has it stand for the take. One that failed says why there, till the take is upscaled again. A take
+ *  without any shows nothing. */
 export function UpscaleSign({ name, take }: { name: string; take: VersionPrefix }) {
   const store = useCanvasStore()
   const [at, setAt] = useState<{ x: number; y: number } | null>(null)
@@ -17,9 +19,10 @@ export function UpscaleSign({ name, take }: { name: string; take: VersionPrefix 
   }, [])
   const made = take.upscales ?? []
   const coming = take.upscaling ?? []
-  if (!made.length && !coming.length) return null
+  const failed = coming.length ? undefined : take.upscale_failed
+  if (!made.length && !coming.length && !failed) return null
   const picked = pickedUpscale(take)
-  const size = (picked ?? made.at(-1))?.size || (made.length ? "Upscale" : "Upscaling")
+  const size = (picked ?? made.at(-1))?.size || (made.length ? "Upscale" : failed ? "Upscale failed" : "Upscaling")
   const pick = (upscale: string | null) => {
     store.pickUpscale(name, take.number, upscale)
     close()
@@ -28,11 +31,11 @@ export function UpscaleSign({ name, take }: { name: string; take: VersionPrefix 
     <>
       <button
         type="button"
-        className={`upscale-sign canvas-control ${picked ? "on" : ""}`}
+        className={`upscale-sign canvas-control ${picked ? "on" : failed ? "failed" : ""}`}
         aria-haspopup="menu"
         aria-expanded={Boolean(at)}
         aria-label={`Sizes of v${take.number}: ${picked ? upscaleName(picked) : "original"}`}
-        title={picked ? `Shows ${upscaleName(picked)}` : made.length ? "Shows the original; larger ones are there" : "An upscale is on its way"}
+        title={failed ? "The last upscale failed" : picked ? `Shows ${upscaleName(picked)}` : made.length ? "Shows the original; larger ones are there" : "An upscale is on its way"}
         onClick={(event) => {
           event.stopPropagation()
           const box = event.currentTarget.getBoundingClientRect()
@@ -64,6 +67,19 @@ export function UpscaleSign({ name, take }: { name: string; take: VersionPrefix 
               )}
             </div>
           ))}
+          {failed && (
+            <div className="upscale-row failed">
+              <span>Failed: {shortFailureSummary(name, failed.error)}</span>
+              {failed.run != null && (
+                <button type="button" role="menuitem" onClick={() => {
+                  store.retryUpscale(name, failed.run!)
+                  close()
+                }}>
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
           {coming.map((next) => (
             <div key={next.id} className="upscale-row coming">
               <span title={next.why ?? undefined}>{next.why ?? (next.run != null ? "Upscaling…" : "Queued")}</span>

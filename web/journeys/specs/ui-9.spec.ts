@@ -143,6 +143,46 @@ test("UI-9: an upscale asks for its size alone and stands beside its take, not a
   }
 })
 
+test("UI-9: a take says why its upscale failed, in its list of sizes", async ({ page }, info) => {
+  const shots = new StepScreenshots("ui-9-upscale-failed", info)
+  const scratch = createScratchProject("ui9_upscale_failed")
+  try {
+    // No runner upscales anything, so what Calcifer would say of a failed one is put on what it answers.
+    const failed = { id: "project-0123456789abcdef0123456789abcdef", run: 7, error: { kind: "capacity", code: "out_of_memory", message: "The GPU ran out of memory while it upscaled this picture to 4 megapixels." } }
+    const marked = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(marked)
+      if (!value || typeof value !== "object") return value
+      const held = Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, marked(inner)])) as Record<string, unknown>
+      if (held.name === "lamp" && Array.isArray(held.prefixes)) held.prefixes = held.prefixes.map((take) => ({ ...(take as object), upscale_failed: failed }))
+      return held
+    }
+    await page.route("**/v1/projects/**", async (route) => {
+      const answer = await route.fetch().catch(() => null)
+      if (!answer) return route.abort()
+      if (!answer.headers()["content-type"]?.includes("application/json")) return route.fulfill({ response: answer })
+      const body = await answer.text()
+      return route.fulfill({ response: answer, body: body.includes('"prefixes"') ? JSON.stringify(marked(JSON.parse(body))) : body })
+    })
+    await opens(page, scratch)
+    await page.goto(`${scratch.url}/nodes/lamp`)
+    const sign = page.locator(".focus-heading .upscale-sign")
+    await expect(sign).toHaveText("Upscale failed")
+    await sign.click()
+    const sizes = page.getByRole("menu", { name: "Sizes of lamp v1" })
+    await expect(sizes).toContainText("ran out of memory")
+    await expect(sizes.getByRole("menuitem", { name: "Retry" })).toBeVisible()
+    const fits = await sizes.evaluate((menu) => [...menu.querySelectorAll("span, button")].every((el) => el.scrollWidth <= el.clientWidth + 1))
+    expect(fits, "every line is whole").toBe(true)
+    await page.waitForTimeout(400)
+    await shots.snap(page, "failed")
+    await expect(page.locator(".failed-take-panel"), "the take itself didn't fail").toHaveCount(0)
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" })
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("UI-9: in Focus a part of a clip is picked on the clip and made anew", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-9-focus", info)

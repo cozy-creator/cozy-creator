@@ -453,6 +453,9 @@ function failedTakeKeys(version: VersionPrefix): string[] {
   return keys
 }
 
+/** An upscale that failed is its take's to say, and no failed take. */
+const failedUpscaleKey = (version: VersionPrefix) => (version.upscale_failed ? `upscale:${version.upscale_failed.id}` : undefined)
+
 function assetFailureKey(failure: ErrorBody): string {
   const meta = bodyDiagnostics(failure.metadata)
   if (meta.run !== undefined) return `run:${meta.run}`
@@ -501,8 +504,6 @@ export class CanvasStore {
   readonly menu = signal<{ name: string; x: number; y: number; number?: number } | null>(null)
   /** What's being asked for of one finished take, before it's rendered. */
   readonly acting = signal<Acting | null>(null)
-  /** Upscales seen on their way: no box says why one failed, only its job. */
-  private upscaling = new Set<string>()
   /** What's typed for a finished take's action, by box, take and tool, till Calcifer has it: here alone, as the project may be encrypted. */
   readonly asking = signal<ReadonlyMap<string, Saying>>(new Map())
   readonly focusedName = signal<string | null>(null)
@@ -972,7 +973,6 @@ export class CanvasStore {
     this.landings.clear()
     this.unsettled.clear()
     this.notifiedFailedTakes.clear()
-    this.upscaling.clear()
     this.acting.set(null)
     this.asking.set(new Map())
     this.estimating.clear()
@@ -2482,10 +2482,6 @@ export class CanvasStore {
       this.stoodSaid.add(job.id)
       if (this.seen) this.note(said)
     }
-    for (const job of state.board?.jobs ?? []) {
-      if (job.state === "failed" && job.error && this.upscaling.delete(job.id)) this.note(`Couldn't upscale ${job.asset}`, new ApiError(0, job.error))
-    }
-    for (const take of (state.assets ?? []).flatMap((asset) => asset.prefixes ?? []).flatMap((take) => take.upscaling ?? [])) this.upscaling.add(take.id)
   }
 
   private applyReconciledAsset(
@@ -2542,6 +2538,13 @@ export class CanvasStore {
           notifiedPrefixFailure = true
           this.failed(id, cur.localName, version.failure, version.number)
         }
+      }
+      for (const version of asset.prefixes ?? []) {
+        const upscale = failedUpscaleKey(version)
+        if (!upscale || seen?.has(upscale)) continue
+        if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+        seen.add(upscale)
+        this.note(`Couldn't upscale ${cur.localName} v${version.number}`, new ApiError(0, version.upscale_failed!.error))
       }
       for (const version of asset.prefixes ?? []) {
         if (!version.with || version.failure || !asset.pinned || asset.approved === version.number || prevAsset?.prefixes?.some((held) => held.number === version.number)) continue
@@ -3829,8 +3832,11 @@ export class CanvasStore {
     if (!asset) return
     let seen = this.notifiedFailedTakes.get(id)
     for (const version of asset.prefixes ?? []) {
-      if (!version.failure) continue
+      const upscale = failedUpscaleKey(version)
+      if (!version.failure && !upscale) continue
       if (!seen) this.notifiedFailedTakes.set(id, (seen = new Set()))
+      if (upscale) seen.add(upscale)
+      if (!version.failure) continue
       for (const key of failedTakeKeys(version)) seen.add(key)
     }
     if (asset.failure) {
@@ -3942,6 +3948,12 @@ export class CanvasStore {
     const back = () => this.onUpscale(name, `Couldn't bring back ${called}`, (served) => this.client.moveUpscale(this.projectId!, served, upscale, true))
     this.onUpscale(name, `Couldn't delete ${called}`, (served) => this.client.moveUpscale(this.projectId!, served, upscale), () =>
       this.note(`Deleted ${called} of ${name}`, undefined, { action: { label: "Undo", run: back } }))
+  }
+
+  /** One that failed, asked for again as it was. */
+  retryUpscale(name: string, run: number) {
+    const id = this.get(name)?.id
+    if (id) this.retryRun(id, name, run)
   }
 
   cancelUpscale(name: string, take: string) {
