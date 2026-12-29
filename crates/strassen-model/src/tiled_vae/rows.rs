@@ -10,7 +10,8 @@ use std::collections::VecDeque;
 use rayon::prelude::*;
 use strassen::prelude::*;
 use strassen_media::tiling::{
-    AxisTilePlan, CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, TileNumbers, TileRow, blend_f32, denormalize_ncthw_to_rgb8_frames, slice_axis_f32,
+    AxisTilePlan, CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, TileNumbers, TileRow,
+    blend_f32, denormalize_ncthw_to_rgb8_frames, linear_blend_weights, slice_axis_f32,
 };
 
 use super::{SpatialBlendMode, TemporalWindowSlice, feather_1d, halo_crop_bounds, tiled_err, window_frame_geometry};
@@ -20,6 +21,9 @@ pub(super) struct Band {
     pub(super) top: usize,
     pub(super) values: Vec<f32>,
     pub(super) shape: Vec<usize>,
+    /// Optional per-pixel spatial validity mask (`len == rows * width`) for sparse canonical tile
+    /// decode (`cr-768`). `None` means all pixels in the band were decoded.
+    pub(super) valid: Option<Vec<bool>>,
 }
 
 impl Band {
@@ -29,7 +33,7 @@ impl Band {
 
     fn frames(&self, start: usize, count: usize) -> AuthorResult<Self> {
         let (values, shape) = slice_axis_f32(&self.values, &self.shape, 2, start, count).map_err(|e| tiled_err("frames of a band", e))?;
-        Ok(Self { top: self.top, values, shape })
+        Ok(Self { top: self.top, values, shape, valid: self.valid.clone() })
     }
 }
 
@@ -76,13 +80,26 @@ pub(super) struct TileRows {
     came: usize,
     row: Vec<u8>,
     above: Vec<u8>,
+    cur_row_active: Vec<bool>,
+    above_row_active: Vec<bool>,
     sum: Vec<f32>,
     weight: Vec<f32>,
 }
 
 impl TileRows {
     pub(super) fn new(grid: TileGridPlan, mode: SpatialBlendMode, batch: usize) -> Self {
-        Self { grid, mode, batch, came: 0, row: Vec::new(), above: Vec::new(), sum: Vec::new(), weight: Vec::new() }
+        Self {
+            grid,
+            mode,
+            batch,
+            came: 0,
+            row: Vec::new(),
+            above: Vec::new(),
+            cur_row_active: Vec::new(),
+            above_row_active: Vec::new(),
+            sum: Vec::new(),
+            weight: Vec::new(),
+        }
     }
 
     pub(super) fn push(&mut self, tiles: &HostTensor, mut done: impl FnMut(Band) -> AuthorResult<()>) -> AuthorResult<()> {
@@ -103,7 +120,7 @@ impl TileRows {
         let (columns, tile_bytes) = (self.grid.num_cols(), bytes.len() / count);
         for tile in bytes.chunks_exact(tile_bytes) {
             if self.grid.num_tiles() == 1 {
-                done(Band { top: 0, values: numbers.read(tile), shape: one.clone() })?;
+                done(Band { top: 0, values: numbers.read(tile), shape: one.clone(), valid: None })?;
                 continue;
             }
             let (r, c) = (self.came / columns, self.came % columns);
@@ -121,6 +138,152 @@ impl TileRows {
                 if last {
                     done(self.finish_sum(one.clone()))?;
                 }
+            }
+            self.came = if last { 0 } else { self.came + 1 };
+        }
+        Ok(())
+    }
+
+    /// Push a sparse canonical tile batch for the current window (`cr-768`): `tile_ids` lists
+    /// the strictly ascending row-major canonical tile indices present in the leading
+    /// `tile_ids.len()` batch slots of `tiles` (trailing padded batch slots are ignored), and
+    /// `window_tiles` marks all active tiles (`len == grid.num_tiles()`) for this window.
+    pub(super) fn push_sparse(
+        &mut self,
+        tiles: &HostTensor,
+        tile_ids: &[usize],
+        window_tiles: &[bool],
+        mut done: impl FnMut(Band) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        let num_tiles = self.grid.num_tiles();
+        if window_tiles.len() != num_tiles || tile_ids.is_empty() {
+            return Err(tiled_err(
+                "tiles_sparse",
+                format!(
+                    "invalid sparse batch: window_tiles={} (grid={num_tiles}), tile_ids={}",
+                    window_tiles.len(),
+                    tile_ids.len()
+                ),
+            ));
+        }
+        let (shape, bytes) = (tiles.shape(), tiles.bytes());
+        let numbers = match tiles.dtype() {
+            DType::Bf16 => TileNumbers::Bf16,
+            DType::Fp16 => TileNumbers::F16,
+            DType::F32 => TileNumbers::F32,
+            other => {
+                return Err(tiled_err(
+                    "tiles_sparse",
+                    format!("a decoder's tiles are BF16, FP16 or F32, not {other}"),
+                ));
+            }
+        };
+        let tile = (self.grid.y.lengths[0], self.grid.x.lengths[0]);
+        let total_slots = shape[0] / self.batch;
+        if !self.grid.all_tiles_same_size()
+            || shape.len() < 4
+            || shape[shape.len() - 2..] != [tile.0, tile.1]
+            || total_slots * self.batch != shape[0]
+            || tile_ids.len() > total_slots
+        {
+            return Err(tiled_err(
+                "tiles_sparse",
+                format!(
+                    "sparse tiles {shape:?} mismatch grid {}x{} (batch={}, ids={})",
+                    tile.0,
+                    tile.1,
+                    self.batch,
+                    tile_ids.len()
+                ),
+            ));
+        }
+        let mut one = shape.to_vec();
+        one[0] = self.batch;
+        let columns = self.grid.num_cols();
+        let tile_bytes = bytes.len() / total_slots;
+
+        for (&tid, tile_slice) in tile_ids
+            .iter()
+            .zip(bytes.chunks_exact(tile_bytes).take(tile_ids.len()))
+        {
+            self.flush_skipped_until(tid, numbers, &one, tile_bytes, window_tiles, &mut done)?;
+            if self.came != tid || !window_tiles[tid] {
+                return Err(tiled_err(
+                    "tiles_sparse",
+                    format!("expected tile {} next, got {tid}", self.came),
+                ));
+            }
+            if num_tiles == 1 {
+                done(Band {
+                    top: 0,
+                    values: numbers.read(tile_slice),
+                    shape: one.clone(),
+                    valid: None,
+                })?;
+                self.came = 0;
+                continue;
+            }
+            let (r, c) = (self.came / columns, self.came % columns);
+            let last = self.came + 1 == num_tiles;
+            if self.mode == SpatialBlendMode::EndpointRamp {
+                if c == 0 {
+                    self.row.resize(columns * tile_bytes, 0);
+                    self.cur_row_active.clear();
+                    self.cur_row_active.resize(columns, false);
+                }
+                self.row[c * tile_bytes..(c + 1) * tile_bytes].copy_from_slice(tile_slice);
+                self.cur_row_active[c] = true;
+                if c + 1 == columns {
+                    done(self.finish_row_sparse(numbers, &one, r)?)?;
+                }
+            } else {
+                self.add(&numbers.read(tile_slice), &one, (r, c))?;
+                if last {
+                    done(self.finish_sum_sparse(one.clone()))?;
+                }
+            }
+            self.came = if last { 0 } else { self.came + 1 };
+        }
+
+        // If no further active tiles remain in this window, flush trailing skipped tiles/rows.
+        if self.came > 0 && window_tiles[self.came..].iter().all(|&a| !a) {
+            self.flush_skipped_until(num_tiles, numbers, &one, tile_bytes, window_tiles, &mut done)?;
+        }
+        Ok(())
+    }
+
+    fn flush_skipped_until(
+        &mut self,
+        stop_at: usize,
+        numbers: TileNumbers,
+        one: &[usize],
+        tile_bytes: usize,
+        window_tiles: &[bool],
+        done: &mut impl FnMut(Band) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        let num_tiles = self.grid.num_tiles();
+        let columns = self.grid.num_cols();
+        while self.came < stop_at {
+            if window_tiles[self.came] {
+                return Err(tiled_err(
+                    "tiles_sparse",
+                    format!("active tile {} omitted before {stop_at}", self.came),
+                ));
+            }
+            let (r, c) = (self.came / columns, self.came % columns);
+            let last = self.came + 1 == num_tiles;
+            if self.mode == SpatialBlendMode::EndpointRamp {
+                if c == 0 {
+                    self.row.resize(columns * tile_bytes, 0);
+                    self.cur_row_active.clear();
+                    self.cur_row_active.resize(columns, false);
+                }
+                self.cur_row_active[c] = false;
+                if c + 1 == columns {
+                    done(self.finish_row_sparse(numbers, one, r)?)?;
+                }
+            } else if last {
+                done(self.finish_sum_sparse(one.to_vec()))?;
             }
             self.came = if last { 0 } else { self.came + 1 };
         }
@@ -147,7 +310,74 @@ impl TileRows {
         self.row.clear();
         let mut shape = one.to_vec();
         (shape[rank - 2], shape[rank - 1]) = (shown, self.size().1);
-        Ok(Band { top: self.grid.y.starts[r], values, shape })
+        Ok(Band { top: self.grid.y.starts[r], values, shape, valid: None })
+    }
+
+    fn finish_row_sparse(
+        &mut self,
+        numbers: TileNumbers,
+        one: &[usize],
+        r: usize,
+    ) -> AuthorResult<Band> {
+        let (rank, starts) = (one.len(), &self.grid.y.starts);
+        let (height, tile_w) = (one[rank - 2], one[rank - 1]);
+        let shown = starts.get(r + 1).map_or(height, |next| next - starts[r]);
+        let hidden = r.checked_sub(1).map_or(0, |up| self.grid.y.overlaps[up]);
+        let full_w = self.size().1;
+        let above_active = (r > 0).then_some(self.above_row_active.as_slice());
+        let row = TileRow {
+            tiles: &self.row,
+            numbers,
+            planes: one[..rank - 2].iter().product(),
+            tile: (height, tile_w),
+            above: r.checked_sub(1).map(|up| (self.above.as_slice(), self.grid.y.overlaps[up])),
+            below: height - shown,
+            width_overlaps: &self.grid.x.overlaps,
+        };
+        let values = row
+            .stitch_sparse(&self.cur_row_active, above_active)
+            .map_err(|e| tiled_err("sparse row of tiles", e))?;
+
+        let all_active = self.cur_row_active.iter().all(|&v| v)
+            && above_active.is_none_or(|a| a.iter().all(|&v| v));
+        let valid = if all_active {
+            None
+        } else {
+            let mut col_top = vec![false; full_w];
+            let mut col_body = vec![false; full_w];
+            for c in 0..self.grid.num_cols() {
+                let x0 = self.grid.x.starts[c];
+                let x1 = (x0 + self.grid.x.lengths[c]).min(full_w);
+                if self.cur_row_active[c] {
+                    col_body[x0..x1].fill(true);
+                    col_top[x0..x1].fill(true);
+                }
+                if above_active.is_some_and(|a| a[c]) {
+                    col_top[x0..x1].fill(true);
+                }
+            }
+            let top_rows = hidden.min(shown);
+            let mut mask = vec![false; shown * full_w];
+            for y in 0..top_rows {
+                mask[y * full_w..(y + 1) * full_w].copy_from_slice(&col_top);
+            }
+            for y in top_rows..shown {
+                mask[y * full_w..(y + 1) * full_w].copy_from_slice(&col_body);
+            }
+            Some(mask)
+        };
+
+        std::mem::swap(&mut self.above, &mut self.row);
+        std::mem::swap(&mut self.above_row_active, &mut self.cur_row_active);
+        self.cur_row_active.clear();
+        let mut shape = one.to_vec();
+        (shape[rank - 2], shape[rank - 1]) = (shown, full_w);
+        Ok(Band {
+            top: self.grid.y.starts[r],
+            values,
+            shape,
+            valid,
+        })
     }
 
     fn size(&self) -> (usize, usize) {
@@ -195,8 +425,99 @@ impl TileRows {
         let (mut values, weight) = (std::mem::take(&mut self.sum), std::mem::take(&mut self.weight));
         values.par_chunks_mut(rows * width).for_each(|values| values.iter_mut().zip(&weight).for_each(|(value, weight)| *value /= weight.max(1e-8)));
         (shape[rank - 2], shape[rank - 1]) = (rows, width);
-        Band { top: 0, values, shape }
+        Band { top: 0, values, shape, valid: None }
     }
+
+    fn finish_sum_sparse(&mut self, mut shape: Vec<usize>) -> Band {
+        let (rank, (rows, width)) = (shape.len(), self.size());
+        let (mut values, weight) = (std::mem::take(&mut self.sum), std::mem::take(&mut self.weight));
+        let all_valid = !weight.is_empty() && weight.iter().all(|&w| w > 0.0);
+        if values.is_empty() {
+            let planes: usize = shape[..rank - 2].iter().copied().product();
+            values = vec![0.0_f32; planes * rows * width];
+        } else {
+            values.par_chunks_mut(rows * width).for_each(|values| {
+                values
+                    .iter_mut()
+                    .zip(&weight)
+                    .for_each(|(value, &w)| *value = if w > 0.0 { *value / w } else { 0.0 });
+            });
+        }
+        let valid = if all_valid {
+            None
+        } else if weight.is_empty() {
+            Some(vec![false; rows * width])
+        } else {
+            Some(weight.iter().map(|&w| w > 0.0).collect())
+        };
+        (shape[rank - 2], shape[rank - 1]) = (rows, width);
+        Band { top: 0, values, shape, valid }
+    }
+}
+
+/// Active-aware temporal overlap crossfade between `before` (tail of previous window) and `own`
+/// (head of current window). Bit-identical to [`blend_f32`] wherever both windows decoded a pixel,
+/// and preserves weight `1.0` wherever only one window decoded a pixel (never blending with zeros).
+fn blend_band_temporal(before: &Band, own: &Band, overlap: usize) -> AuthorResult<Band> {
+    if before.valid.is_none() && own.valid.is_none() {
+        let (values, shape) =
+            blend_f32(&before.values, &before.shape, &own.values, &own.shape, overlap, -3)
+                .map_err(|e| tiled_err("blend in time", e))?;
+        return Ok(Band { top: own.top, values, shape, valid: None });
+    }
+    if before.shape.len() != 5
+        || own.shape.len() != 5
+        || before.shape[..2] != own.shape[..2]
+        || before.shape[3..] != own.shape[3..]
+    {
+        return Err(tiled_err(
+            "blend in time",
+            format!("sparse band shape mismatch: {:?} vs {:?}", before.shape, own.shape),
+        ));
+    }
+    let (a_len, b_len) = (before.shape[2], own.shape[2]);
+    let extent = overlap.min(a_len).min(b_len);
+    if extent == 0 {
+        return Ok(Band {
+            top: own.top,
+            values: own.values.clone(),
+            shape: own.shape.clone(),
+            valid: own.valid.clone(),
+        });
+    }
+    let outer: usize = own.shape[..2].iter().copied().product();
+    let hw = own.shape[3] * own.shape[4];
+    let (wa, wb) = linear_blend_weights(extent);
+    let mut out = own.values.clone();
+    let a_stride = a_len * hw;
+    let b_stride = b_len * hw;
+    let before_v = before.valid.as_deref();
+    let own_v = own.valid.as_deref();
+    for o in 0..outer {
+        for pos in 0..extent {
+            let (w_a, w_b) = (wa[pos], wb[pos]);
+            let a_off = o * a_stride + (a_len - extent + pos) * hw;
+            let b_off = o * b_stride + pos * hw;
+            let a_slice = &before.values[a_off..a_off + hw];
+            let b_slice = &mut out[b_off..b_off + hw];
+            for i in 0..hw {
+                let va = before_v.is_none_or(|m| m[i]);
+                let vb = own_v.is_none_or(|m| m[i]);
+                b_slice[i] = match (va, vb) {
+                    (true, true) => a_slice[i] * w_a + b_slice[i] * w_b,
+                    (true, false) => a_slice[i],
+                    (false, true) => b_slice[i],
+                    (false, false) => 0.0,
+                };
+            }
+        }
+    }
+    Ok(Band {
+        top: own.top,
+        values: out,
+        shape: own.shape.clone(),
+        valid: own.valid.clone(),
+    })
 }
 
 /// Bands of one window in time after the other in, frames as bytes out.
@@ -314,10 +635,7 @@ impl FramesOfBands {
                 }
             } else {
                 let own = match self.before.pop_front() {
-                    Some(before) => {
-                        let (values, shape) = blend_f32(&before.values, &before.shape, &own.values, &own.shape, overlap, -3).map_err(|e| tiled_err("blend in time", e))?;
-                        Band { top: own.top, values, shape }
-                    }
+                    Some(before) => blend_band_temporal(&before, &own, overlap)?,
                     None => own,
                 };
                 match count {

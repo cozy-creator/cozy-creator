@@ -47,8 +47,8 @@ use strassen_media::video_composite::{
     recommended_source_alignment,
 };
 use strassen_model::tiled_vae::{
-    DistributedMp4Sink, FramesOfClip, TiledVaeOomPolicy, TiledVaePlan,
-    decode_tiled_distributed_to_mp4, decode_tiled_distributed_with_active_windows,
+    DistributedMp4Sink, FramesOfClip, SparseVaeTileSchedule, TiledVaeOomPolicy, TiledVaePlan,
+    decode_tiled_distributed_to_mp4, decode_tiled_distributed_with_tile_schedule,
 };
 use strassen_model::{
     HostLatentMemo, TextEncodeRgbImage, decode_video_range_resampled_rgb8,
@@ -83,7 +83,7 @@ use crate::continuation::{
 };
 use crate::latent_snapback::{
     H3LatentSnapbackConfig, H3LatentSnapbackTelemetry, analyze_h3_final_latent_snapback,
-    blit_roi_chunk_into_canvas, crop_ncthw_spatial_roi_f32, plan_h3_vae_roi_decode,
+    build_h3_canonical_tile_grid, build_pixel_decoded_cells_from_tile_plan, plan_h3_vae_roi_decode,
 };
 use crate::orbit::{compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config};
 use crate::pdd::AdalnPrunedHostTables;
@@ -854,7 +854,7 @@ pub(super) async fn decode_h3_video_tiled_to_mp4<'r, S>(
 
 /// Rank-0 raw RGB8 tiled Video VAE decode (no MP4 sink; used by Orbit's raw frame
 /// collection and `cr-738`'s overlapped streaming compositor) delegating to
-/// [`decode_tiled_distributed_with_active_windows`], wire-compatible with follower
+/// [`decode_tiled_distributed_with_tile_schedule`], wire-compatible with follower
 /// [`decode_h3_video_tiled_to_mp4(..., None, ...)`].
 #[allow(clippy::too_many_arguments)]
 async fn decode_h3_video_tiled_raw<'r, S>(
@@ -862,7 +862,7 @@ async fn decode_h3_video_tiled_raw<'r, S>(
     meta: &H3VideoSessionMeta,
     z_host_f32: &[f32],
     latent_shape: [usize; 5],
-    active_windows: Option<&[bool]>,
+    tile_schedule: Option<&SparseVaeTileSchedule>,
     state: &mut S,
     mut on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
     mut on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
@@ -873,14 +873,14 @@ async fn decode_h3_video_tiled_raw<'r, S>(
         tile_ctx: H3VaeTileContext::new(),
         user: state,
     };
-    decode_tiled_distributed_with_active_windows(
+    decode_tiled_distributed_with_tile_schedule(
         req,
         Some(plan),
         Some(oom),
         h3_video_decoder_ready(meta),
         meta.video_dec_dtype,
         Some((&z_denorm, latent_shape)),
-        active_windows,
+        tile_schedule,
         &mut decode_state,
         |st| {
             st.tile_ctx.clear();
@@ -2315,12 +2315,11 @@ async fn decode_and_mux_h3_video_audio(
     let capture_tap = req.tap_enabled();
 
     // Final-latent 3D `M_dit(t, y, x)` (`z_gen` vs `z_src` at `sigma = 0.0`) anti-flicker gate +
-    // temporal chunk-skip & spatial ROI-bbox H3 VAE decode plan (`cr-768` v2), overlaid directly
-    // onto `cr-738`'s single-pass streaming compositor.
+    // temporal chunk-skip & per-window sparse canonical tile H3 VAE decode plan (`cr-768`),
+    // overlaid directly onto `cr-738`'s single-pass streaming compositor.
     let mut latent_snapback_telem: Option<H3LatentSnapbackTelemetry> = None;
     let mut dit_mask: Option<Arc<DitActiveSpacetimeMask>> = None;
-    let mut active_windows_for_sink: Option<Vec<bool>> = None;
-    let mut spatial_roi_lat: Option<[usize; 4]> = None;
+    let mut tile_schedule_for_sink: Option<SparseVaeTileSchedule> = None;
 
     let mut z_src_ncthw_f32 = z_src_ncthw_f32;
     if composite_source.is_some()
@@ -2331,14 +2330,15 @@ async fn decode_and_mux_h3_video_audio(
         let snap_cfg = H3LatentSnapbackConfig::default();
         let temporal = decode_h3_video_temporal_plan(&meta.video_dec_cfg, f_lat)
             .map_err(|e| invalid_op("decode_h3_video_temporal_plan", e))?;
-        let full_tiles = strassen_media::tiling::TileGridPlan::build(
-            eff_req.height as usize,
-            eff_req.width as usize,
+        let canonical_grid = build_h3_canonical_tile_grid(
+            h_lat,
+            w_lat,
             meta.video_dec_cfg.tile_size,
             meta.video_dec_cfg.min_overlap,
             meta.video_dec_cfg.patch_size_s,
         )
-        .map_or(1, |g| g.num_tiles());
+        .map_err(|e| invalid_op("build_h3_canonical_tile_grid", e))?;
+        let full_tiles = canonical_grid.num_tiles();
 
         let decision =
             analyze_h3_final_latent_snapback(&video_ncthw_f32, &z_src, latent_shape, &snap_cfg)
@@ -2361,24 +2361,54 @@ async fn decode_and_mux_h3_video_audio(
             )
             .map_err(|e| invalid_op("plan_h3_vae_roi_decode", e))?;
 
-            let (used_skipped_chunks, used_roi_lat, used_roi_area, used_roi_tiles) =
-                if can_partial_decode {
-                    if roi_plan.skipped_vae_chunks > 0 {
-                        active_windows_for_sink = Some(roi_plan.active_windows.clone());
-                    }
-                    spatial_roi_lat = roi_plan.spatial_roi_lat;
-                    (
-                        roi_plan.skipped_vae_chunks,
-                        roi_plan.spatial_roi_lat,
-                        roi_plan.roi_vae_bbox_area_fraction,
-                        roi_plan.roi_vae_tiles_per_chunk,
-                    )
-                } else {
-                    (0, None, 1.0, roi_plan.full_vae_tiles_per_chunk)
-                };
-
             let n_pix = delivered_video_frames as usize;
             let ranges = h3_vae_latent_pixel_ranges(n_pix, f_lat);
+            let (
+                used_skipped_chunks,
+                used_roi_lat,
+                used_roi_area,
+                used_roi_tiles,
+                used_decoded_tiles,
+                used_per_chunk_tiles,
+                decoded_cells_opt,
+            ) = if can_partial_decode
+                && let Some(ref window_tiles) = roi_plan.window_tiles
+            {
+                let cells = build_pixel_decoded_cells_from_tile_plan(
+                    window_tiles,
+                    &canonical_grid,
+                    &temporal.0,
+                    h_lat,
+                    w_lat,
+                    meta.video_dec_cfg.patch_size_s,
+                    deliver_start_frame,
+                    n_pix,
+                )
+                .map_err(|e| invalid_op("build_pixel_decoded_cells_from_tile_plan", e))?;
+                tile_schedule_for_sink = Some(SparseVaeTileSchedule {
+                    window_tiles: window_tiles.clone(),
+                });
+                (
+                    roi_plan.skipped_vae_chunks,
+                    roi_plan.spatial_roi_lat,
+                    roi_plan.roi_vae_bbox_area_fraction,
+                    roi_plan.roi_vae_tiles_per_chunk,
+                    roi_plan.decoded_vae_tiles,
+                    roi_plan.per_chunk_vae_tiles.clone(),
+                    Some(cells),
+                )
+            } else {
+                (
+                    0,
+                    None,
+                    1.0,
+                    roi_plan.full_vae_tiles_per_chunk,
+                    roi_plan.total_vae_tiles,
+                    vec![roi_plan.full_vae_tiles_per_chunk; roi_plan.total_vae_chunks],
+                    None,
+                )
+            };
+
             match DitActiveSpacetimeMask::from_latent_grid(
                 active_3d,
                 f_lat,
@@ -2387,7 +2417,7 @@ async fn decode_and_mux_h3_video_audio(
                 &ranges,
                 n_pix,
             )
-            .and_then(|m| m.with_decoded_roi(used_roi_lat))
+            .and_then(|m| m.with_decoded_cells(decoded_cells_opt))
             {
                 Ok(mask) => {
                     dit_mask = Some(Arc::new(mask));
@@ -2396,27 +2426,43 @@ async fn decode_and_mux_h3_video_audio(
                     tracing::warn!(
                         "failed to build DitActiveSpacetimeMask ({err}); falling back to full decode & unmasked composite"
                     );
-                    active_windows_for_sink = None;
-                    spatial_roi_lat = None;
+                    tile_schedule_for_sink = None;
                 }
             }
 
             let ratio = H3_VAE_SPATIAL_COMPRESSION as usize;
+            let mask_ok = dit_mask.is_some();
             latent_snapback_telem = Some(H3LatentSnapbackTelemetry {
                 active_fraction: decision.active_fraction,
                 bypassed: false,
                 bypass_reason: None,
                 total_vae_chunks: roi_plan.total_vae_chunks,
-                skipped_vae_chunks: if dit_mask.is_some() { used_skipped_chunks } else { 0 },
-                roi_vae_bbox_area_fraction: if dit_mask.is_some() { used_roi_area } else { 1.0 },
+                skipped_vae_chunks: if mask_ok { used_skipped_chunks } else { 0 },
+                roi_vae_bbox_area_fraction: if mask_ok { used_roi_area } else { 1.0 },
                 full_vae_tiles_per_chunk: roi_plan.full_vae_tiles_per_chunk,
-                roi_vae_tiles_per_chunk: if dit_mask.is_some() {
+                roi_vae_tiles_per_chunk: if mask_ok {
                     used_roi_tiles
                 } else {
                     roi_plan.full_vae_tiles_per_chunk
                 },
-                roi_vae_bbox_px: spatial_roi_lat
-                    .map(|[y0, y1, x0, x1]| [y0 * ratio, y1 * ratio, x0 * ratio, x1 * ratio]),
+                total_vae_tiles: roi_plan.total_vae_tiles,
+                decoded_vae_tiles: if mask_ok {
+                    used_decoded_tiles
+                } else {
+                    roi_plan.total_vae_tiles
+                },
+                per_chunk_vae_tiles: if mask_ok {
+                    used_per_chunk_tiles
+                } else {
+                    vec![roi_plan.full_vae_tiles_per_chunk; roi_plan.total_vae_chunks]
+                },
+                roi_vae_bbox_px: if mask_ok {
+                    used_roi_lat.map(|[y0, y1, x0, x1]| {
+                        [y0 * ratio, y1 * ratio, x0 * ratio, x1 * ratio]
+                    })
+                } else {
+                    None
+                },
                 fallback_full_decode: false,
                 global_mean_shift: decision.global_mean_shift,
                 max_channel_mean_shift: decision.max_channel_mean_shift,
@@ -2425,15 +2471,19 @@ async fn decode_and_mux_h3_video_audio(
                 elapsed_ms: decision.elapsed_ms,
             });
         } else {
+            let total_chunks = temporal.windows.len();
             latent_snapback_telem = Some(H3LatentSnapbackTelemetry {
                 active_fraction: decision.active_fraction,
                 bypassed: true,
                 bypass_reason: decision.bypass_reason.map(|r| r.as_str().to_owned()),
-                total_vae_chunks: temporal.windows.len(),
+                total_vae_chunks: total_chunks,
                 skipped_vae_chunks: 0,
                 roi_vae_bbox_area_fraction: 1.0,
                 full_vae_tiles_per_chunk: full_tiles,
                 roi_vae_tiles_per_chunk: full_tiles,
+                total_vae_tiles: total_chunks * full_tiles,
+                decoded_vae_tiles: total_chunks * full_tiles,
+                per_chunk_vae_tiles: vec![full_tiles; total_chunks],
                 roi_vae_bbox_px: None,
                 fallback_full_decode: false,
                 global_mean_shift: decision.global_mean_shift,
@@ -2451,8 +2501,7 @@ async fn decode_and_mux_h3_video_audio(
     let (edited_mp4_path, composite_report, composite_warning) =
         if let Some((mode, source)) = composite_source {
             let expected_delivered = delivered_video_frames as usize;
-            let planned_partial_decode =
-                active_windows_for_sink.is_some() || spatial_roi_lat.is_some();
+            let planned_partial_decode = tile_schedule_for_sink.is_some();
             let comp_sink = (|| -> AuthorResult<H3CompositeSink<'_>> {
                 if expected_delivered == 0 {
                     return Err(invalid_op(
@@ -2484,8 +2533,7 @@ async fn decode_and_mux_h3_video_audio(
             // direct fallback on an unreadable source, disable partial decode so the direct MP4
             // receives 100% genuine full-frame H3 output with zero re-decode.
             if !comp_sink.will_composite_overlapped() {
-                active_windows_for_sink = None;
-                spatial_roi_lat = None;
+                tile_schedule_for_sink = None;
                 if let Some(ref mut telem) = latent_snapback_telem
                     && !telem.bypassed
                 {
@@ -2494,31 +2542,13 @@ async fn decode_and_mux_h3_video_audio(
                     telem.skipped_vae_chunks = 0;
                     telem.roi_vae_bbox_area_fraction = 1.0;
                     telem.roi_vae_tiles_per_chunk = telem.full_vae_tiles_per_chunk;
+                    telem.decoded_vae_tiles = telem.total_vae_tiles;
+                    telem.per_chunk_vae_tiles =
+                        vec![telem.full_vae_tiles_per_chunk; telem.total_vae_chunks];
                     telem.roi_vae_bbox_px = None;
                 }
             }
-            let used_partial_vae_decode =
-                active_windows_for_sink.is_some() || spatial_roi_lat.is_some();
-            let cropped_decode = if let Some(roi) = spatial_roi_lat {
-                Some(
-                    crop_ncthw_spatial_roi_f32(&video_ncthw_f32, latent_shape, roi)
-                        .map_err(|e| invalid_op("crop_ncthw_spatial_roi_f32", e))?,
-                )
-            } else {
-                None
-            };
-            let (decode_latents, decode_shape) = match cropped_decode.as_ref() {
-                Some((buf, sh)) => (buf.as_slice(), *sh),
-                None => (video_ncthw_f32.as_slice(), latent_shape),
-            };
-            let full_h = eff_req.height as usize;
-            let full_w = eff_req.width as usize;
-            let roi_px_offset = spatial_roi_lat.map(|[y0, _, x0, _]| {
-                (
-                    y0 * H3_VAE_SPATIAL_COMPRESSION as usize,
-                    x0 * H3_VAE_SPATIAL_COMPRESSION as usize,
-                )
-            });
+            let used_partial_vae_decode = tile_schedule_for_sink.is_some();
 
             // Account for the active native `Mp4StreamWriter` + compositor sliding-window host RAM
             // alongside tiled VAE decode (matching `decode_tiled_distributed_to_mp4` on 4K/low-RAM hosts).
@@ -2545,9 +2575,9 @@ async fn decode_and_mux_h3_video_audio(
             let _ = decode_h3_video_tiled_raw(
                 req,
                 meta,
-                decode_latents,
-                decode_shape,
-                active_windows_for_sink.as_deref(),
+                &video_ncthw_f32,
+                latent_shape,
+                tile_schedule_for_sink.as_ref(),
                 &mut acc,
                 |state| {
                     state.seen_frames = 0;
@@ -2564,7 +2594,7 @@ async fn decode_and_mux_h3_video_audio(
                     if keep_hi <= keep_lo {
                         return Ok(());
                     }
-                    let kept_chunk = if keep_lo == chunk_start && keep_hi == chunk_end {
+                    let delivered_chunk = if keep_lo == chunk_start && keep_hi == chunk_end {
                         chunk
                     } else {
                         let rel_lo = keep_lo - chunk_start;
@@ -2598,13 +2628,6 @@ async fn decode_and_mux_h3_video_audio(
                             data,
                         }
                     };
-                    let delivered_chunk = match roi_px_offset {
-                        Some((y0_px, x0_px)) => {
-                            blit_roi_chunk_into_canvas(kept_chunk, full_h, full_w, y0_px, x0_px)
-                                .map_err(|e| invalid_op("blit_roi_chunk_into_canvas", e))?
-                        }
-                        None => kept_chunk,
-                    };
                     capture_first_video_tap_frame(
                         capture_tap,
                         &mut state.tap_frame,
@@ -2617,7 +2640,6 @@ async fn decode_and_mux_h3_video_audio(
                 },
             )
             .await?;
-            drop(cropped_decode);
 
             if let Some((th, tw, frame_f32)) = acc.tap_frame {
                 req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
@@ -2707,6 +2729,8 @@ async fn decode_and_mux_h3_video_audio(
             roi_vae_bbox_area_fraction = format_args!("{:.4}", telem.roi_vae_bbox_area_fraction),
             roi_vae_tiles_per_chunk = telem.roi_vae_tiles_per_chunk,
             full_vae_tiles_per_chunk = telem.full_vae_tiles_per_chunk,
+            decoded_vae_tiles = telem.decoded_vae_tiles,
+            total_vae_tiles = telem.total_vae_tiles,
             fallback_full_decode = telem.fallback_full_decode,
             global_mean_shift = format_args!("{:.4}", telem.global_mean_shift),
             max_quadrant_mean_shift = format_args!("{:.4}", telem.max_quadrant_mean_shift),

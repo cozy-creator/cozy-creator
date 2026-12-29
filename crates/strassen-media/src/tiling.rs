@@ -1224,6 +1224,179 @@ impl TileRow<'_> {
         }
     }
 
+    /// Active-aware sparse variant of [`Self::stitch`] (`cr-768`): blends adjacent tiles identically
+    /// to [`Self::stitch`] wherever both tiles are active (`cur_active[c]` / `above_active[c]`),
+    /// preserves a single decoded tile at weight `1.0` wherever its neighbor was skipped (never
+    /// blending against placeholder zeros), and leaves uncovered pixels `0.0`.
+    pub fn stitch_sparse(
+        &self,
+        cur_active: &[bool],
+        above_active: Option<&[bool]>,
+    ) -> Result<Vec<f32>> {
+        let columns = self.width_overlaps.len() + 1;
+        if cur_active.len() != columns {
+            return Err(MediaError::Geometry(format!(
+                "TileRow::stitch_sparse cur_active len {} != columns {columns}",
+                cur_active.len()
+            )));
+        }
+        if let Some(above) = above_active
+            && above.len() != columns
+        {
+            return Err(MediaError::Geometry(format!(
+                "TileRow::stitch_sparse above_active len {} != columns {columns}",
+                above.len()
+            )));
+        }
+        let all_cur = cur_active.iter().all(|&v| v);
+        let all_above = self.above.is_none() || above_active.is_none_or(|a| a.iter().all(|&v| v));
+        if all_cur && all_above {
+            return self.stitch();
+        }
+        let read_u16 = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[2 * at], bytes[2 * at + 1]]);
+        match self.numbers {
+            TileNumbers::Bf16 => self.stitch_sparse_with(cur_active, above_active, |bytes, at| {
+                f32::from_bits(u32::from(read_u16(bytes, at)) << 16)
+            }),
+            TileNumbers::F16 => {
+                let lut = f16_to_f32_lut();
+                self.stitch_sparse_with(cur_active, above_active, |bytes, at| {
+                    lut[usize::from(read_u16(bytes, at))]
+                })
+            }
+            TileNumbers::F32 => self.stitch_sparse_with(cur_active, above_active, |bytes, at| {
+                f32::from_le_bytes([
+                    bytes[4 * at],
+                    bytes[4 * at + 1],
+                    bytes[4 * at + 2],
+                    bytes[4 * at + 3],
+                ])
+            }),
+        }
+    }
+
+    fn stitch_sparse_with(
+        &self,
+        cur_active: &[bool],
+        above_active: Option<&[bool]>,
+        read: impl Fn(&[u8], usize) -> f32 + Sync,
+    ) -> Result<Vec<f32>> {
+        let (th, tw) = self.tile;
+        let columns = self.width_overlaps.len() + 1;
+        let hidden = self.above.map_or(0, |(_, rows)| rows);
+        let bytes = [columns, self.planes, th, tw, self.numbers.bytes()]
+            .iter()
+            .try_fold(1usize, |all, &n| all.checked_mul(n));
+        let fits = |tiles: &[u8]| Some(tiles.len()) == bytes;
+        if self.below >= th
+            || hidden > th
+            || self.width_overlaps.iter().any(|&overlap| overlap >= tw)
+            || !fits(self.tiles)
+            || self.above.is_some_and(|(above, _)| !fits(above))
+        {
+            return Err(MediaError::Geometry(format!(
+                "a row of {columns} tiles of {th}x{tw} with {} planes, {hidden} rows under the one above and {} under the next, doesn't fit its {} bytes",
+                self.planes,
+                self.below,
+                self.tiles.len()
+            )));
+        }
+        let shown: Vec<usize> = (0..columns)
+            .map(|c| tw - self.width_overlaps.get(c).copied().unwrap_or(0))
+            .collect();
+        let (rows, width) = (th - self.below, shown.iter().sum::<usize>());
+        let any_cur = cur_active.iter().any(|&v| v);
+        let any_above = hidden > 0 && above_active.is_some_and(|a| a.iter().any(|&v| v));
+        if !any_cur && !any_above {
+            return Ok(vec![0.0_f32; self.planes * rows * width]);
+        }
+        let down = linear_blend_weights(hidden);
+        let across: Vec<_> = self
+            .width_overlaps
+            .iter()
+            .map(|&overlap| linear_blend_weights(overlap))
+            .collect();
+        let tile_stride = self.planes * th * tw;
+        let mut out = vec![0.0_f32; self.planes * rows * width];
+        out.par_chunks_mut(rows * width)
+            .enumerate()
+            .for_each(|(plane, out)| {
+                for (y, out) in out.chunks_exact_mut(width).enumerate() {
+                    let at = |c: usize, y: usize| c * tile_stride + (plane * th + y) * tw;
+                    let mut left = 0;
+                    for c in 0..columns {
+                        let dst = &mut out[left..left + shown[c]];
+                        left += shown[c];
+                        let has_cur = cur_active[c];
+                        let above_slice = self
+                            .above
+                            .filter(|_| y < hidden && above_active.is_some_and(|a| a[c]))
+                            .map(|(buf, _)| buf);
+                        let cur_valid = has_cur || above_slice.is_some();
+                        match (above_slice, has_cur) {
+                            (Some(above), true) => {
+                                let (up, here, a, b) = (
+                                    at(c, th - hidden + y),
+                                    at(c, y),
+                                    down.0[y],
+                                    down.1[y],
+                                );
+                                dst.iter_mut().enumerate().for_each(|(x, slot)| {
+                                    *slot = read(above, up + x) * a + read(self.tiles, here + x) * b
+                                });
+                            }
+                            (Some(above), false) => {
+                                let up = at(c, th - hidden + y);
+                                dst.iter_mut()
+                                    .enumerate()
+                                    .for_each(|(x, slot)| *slot = read(above, up + x));
+                            }
+                            (None, true) => {
+                                let here = at(c, y);
+                                dst.iter_mut()
+                                    .enumerate()
+                                    .for_each(|(x, slot)| *slot = read(self.tiles, here + x));
+                            }
+                            (None, false) => {}
+                        }
+                        if c > 0 {
+                            let overlap = self.width_overlaps[c - 1];
+                            let (a, b) = &across[c - 1];
+                            let prev_cur = cur_active[c - 1];
+                            let prev_above = self
+                                .above
+                                .filter(|_| y < hidden && above_active.is_some_and(|aa| aa[c - 1]))
+                                .map(|(buf, _)| buf);
+                            if prev_cur {
+                                let before = at(c - 1, y) + tw - overlap;
+                                if cur_valid {
+                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
+                                        *slot = read(self.tiles, before + x) * a[x] + *slot * b[x]
+                                    });
+                                } else {
+                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
+                                        *slot = read(self.tiles, before + x)
+                                    });
+                                }
+                            } else if let Some(above) = prev_above {
+                                let up_before = at(c - 1, th - hidden + y) + tw - overlap;
+                                if cur_valid {
+                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
+                                        *slot = read(above, up_before + x) * a[x] + *slot * b[x]
+                                    });
+                                } else {
+                                    dst.iter_mut().take(overlap).enumerate().for_each(|(x, slot)| {
+                                        *slot = read(above, up_before + x)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        Ok(out)
+    }
+
     fn stitch_with(&self, read: impl Fn(&[u8], usize) -> f32 + Sync) -> Result<Vec<f32>> {
         let (th, tw) = self.tile;
         let columns = self.width_overlaps.len() + 1;
@@ -2096,5 +2269,78 @@ mod tests {
 
         let mismatched = vec![crate::image::RgbImage::new(3, 2, vec![0; 18]).unwrap()];
         assert!(crossfade_rgb8_overlap(&a, &mismatched, TemporalFadeMode::HannThird).is_err());
+    }
+
+    #[test]
+    fn tile_row_stitch_sparse_matches_full_and_never_blends_against_skipped_zeros() {
+        let (th, tw) = (8usize, 8usize);
+        let overlap_x = 2usize;
+        let overlap_y = 2usize;
+        let make_row_bytes = |vals: [f32; 3]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(3 * th * tw * 4);
+            for v in vals {
+                for _ in 0..th * tw {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        };
+        let above = make_row_bytes([1.0, 2.0, 3.0]);
+        let cur = make_row_bytes([4.0, 5.0, 6.0]);
+        let row = TileRow {
+            tiles: &cur,
+            numbers: TileNumbers::F32,
+            planes: 1,
+            tile: (th, tw),
+            above: Some((&above, overlap_y)),
+            below: 0,
+            width_overlaps: &[overlap_x, overlap_x],
+        };
+
+        // 1. All active -> bit-identical to `TileRow::stitch`.
+        let full = row.stitch().unwrap();
+        let sparse_all = row
+            .stitch_sparse(&[true, true, true], Some(&[true, true, true]))
+            .unwrap();
+        assert_eq!(full, sparse_all);
+
+        // 2. Skip col 0 and col 2, keep ONLY col 1 (constant 5.0 in cur, 2.0 in above):
+        //    every pixel covered by col 1 (including its left & right 2px overlaps!) must keep
+        //    exact weight 1.0 (never darkened toward 0.0 by skipped neighbors!), while uncovered
+        //    outer pixels stay 0.0.
+        let cur_sparse = make_row_bytes([0.0, 5.0, 0.0]);
+        let above_sparse = make_row_bytes([0.0, 2.0, 0.0]);
+        let sparse_row = TileRow {
+            tiles: &cur_sparse,
+            above: Some((&above_sparse, overlap_y)),
+            ..row
+        };
+        let out = sparse_row
+            .stitch_sparse(&[false, true, false], Some(&[false, true, false]))
+            .unwrap();
+        let width = (tw - overlap_x) + (tw - overlap_x) + tw; // 6 + 6 + 8 = 20
+        assert_eq!(out.len(), th * width);
+        // Col 1 spans x in [6..14); below overlap_y (y >= 2), every pixel in [6..14) is exact 5.0!
+        for y in overlap_y..th {
+            for x in 0..width {
+                let expected = if (6..14).contains(&x) { 5.0 } else { 0.0 };
+                assert!(
+                    (out[y * width + x] - expected).abs() < 1e-6,
+                    "at ({y},{x}): got {}, expected {expected}",
+                    out[y * width + x]
+                );
+            }
+        }
+        // In vertical overlap (y = 0 -> above=2.0, y = 1 -> 0.5*2 + 0.5*5 = 3.5) across ALL of x in [6..14)!
+        for x in 6..14 {
+            assert!((out[x] - 2.0).abs() < 1e-6, "y=0 x={x}: got {}", out[x]);
+            assert!((out[width + x] - 3.5).abs() < 1e-6, "y=1 x={x}: got {}", out[width + x]);
+        }
+
+        // 3. All skipped -> exact zero slice without touching buffers.
+        let zeros = sparse_row
+            .stitch_sparse(&[false, false, false], Some(&[false, false, false]))
+            .unwrap();
+        assert_eq!(zeros, vec![0.0_f32; th * width]);
     }
 }

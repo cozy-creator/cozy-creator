@@ -153,6 +153,9 @@ pub struct DitActiveSpacetimeMask {
     /// Optional decoded spatial ROI `[y0, y1, x0, x1]` in grid coordinates when the VAE only
     /// decoded a padded bounding box around `active` and left outside pixels zero-filled.
     pub decoded_roi: Option<[usize; 4]>,
+    /// Optional per-frame decoded coverage `[num_frames * grid_h * grid_w]` in grid coordinates
+    /// when the VAE decoded a per-window sparse subset of canonical tiles (`cr-768`).
+    pub decoded_cells: Option<Vec<bool>>,
 }
 
 impl DitActiveSpacetimeMask {
@@ -218,6 +221,7 @@ impl DitActiveSpacetimeMask {
             grid_w,
             active,
             decoded_roi: None,
+            decoded_cells: None,
         })
     }
 
@@ -233,6 +237,22 @@ impl DitActiveSpacetimeMask {
             )));
         }
         self.decoded_roi = roi;
+        Ok(self)
+    }
+
+    /// Attach optional per-pixel-frame decoded coverage `[num_frames * grid_h * grid_w]` (in grid
+    /// coordinates) when the VAE decoded a per-window sparse subset of canonical tiles (`cr-768`).
+    pub fn with_decoded_cells(mut self, decoded_cells: Option<Vec<bool>>) -> Result<Self> {
+        if let Some(ref cells) = decoded_cells {
+            let expected = self.num_frames * self.grid_h * self.grid_w;
+            if cells.len() != expected {
+                return Err(MediaError::Geometry(format!(
+                    "DitActiveSpacetimeMask decoded_cells len {} != num_frames*grid_h*grid_w ({expected})",
+                    cells.len()
+                )));
+            }
+        }
+        self.decoded_cells = decoded_cells;
         Ok(self)
     }
 
@@ -302,10 +322,118 @@ impl DitActiveSpacetimeMask {
         }
         MeasurementDecodedRoi::Cropped([my0, my1, mx0, mx1])
     }
+
+    /// Map frame `frame_idx`'s decoded region (`decoded_cells` if present, else `decoded_roi`)
+    /// onto the measurement grid `(mw, mh)`, rounding strictly inward and eroding interior
+    /// decoded/undecoded boundaries by `2 px` while keeping true canvas borders un-eroded.
+    fn safe_decoded_for_frame(
+        &self,
+        frame_idx: usize,
+        mw: usize,
+        mh: usize,
+    ) -> MeasurementDecodedRoi {
+        let Some(ref cells) = self.decoded_cells else {
+            return self.safe_decoded_roi_in_measurement(mw, mh);
+        };
+        if self.num_frames == 0 || mw == 0 || mh == 0 {
+            return MeasurementDecodedRoi::Cropped([0, 0, 0, 0]);
+        }
+        let f = frame_idx.min(self.num_frames - 1);
+        let grid_cells = self.grid_h * self.grid_w;
+        let src = &cells[f * grid_cells..(f + 1) * grid_cells];
+        if src.iter().all(|&v| v) {
+            return MeasurementDecodedRoi::FullFrame;
+        }
+        if src.iter().all(|&v| !v) {
+            return MeasurementDecodedRoi::Cropped([0, 0, 0, 0]);
+        }
+
+        // Strict inward projection from (grid_h, grid_w) onto (mh, mw): a measurement pixel is
+        // decoded iff EVERY grid cell overlapping its footprint is decoded.
+        let y_ranges: Vec<(usize, usize)> = (0..mh)
+            .map(|my| {
+                let gy0 = (my * self.grid_h) / mh;
+                let gy1 = ((my + 1) * self.grid_h)
+                    .div_ceil(mh)
+                    .max(gy0 + 1)
+                    .min(self.grid_h);
+                (gy0, gy1)
+            })
+            .collect();
+        let x_ranges: Vec<(usize, usize)> = (0..mw)
+            .map(|mx| {
+                let gx0 = (mx * self.grid_w) / mw;
+                let gx1 = ((mx + 1) * self.grid_w)
+                    .div_ceil(mw)
+                    .max(gx0 + 1)
+                    .min(self.grid_w);
+                (gx0, gx1)
+            })
+            .collect();
+
+        let hw = mw * mh;
+        let mut raw = vec![false; hw];
+        for (my, &(gy0, gy1)) in y_ranges.iter().enumerate() {
+            let row = my * mw;
+            for (mx, &(gx0, gx1)) in x_ranges.iter().enumerate() {
+                let mut ok = true;
+                'cell: for gy in gy0..gy1 {
+                    let srow = gy * self.grid_w;
+                    for gx in gx0..gx1 {
+                        if !src[srow + gx] {
+                            ok = false;
+                            break 'cell;
+                        }
+                    }
+                }
+                raw[row + mx] = ok;
+            }
+        }
+
+        // Erode interior undecoded edges by `EDGE_GUARD = 2` px (Chebyshev radius 2), leaving
+        // true canvas borders (`0` and `mw - 1` / `mh - 1`) un-eroded.
+        const EDGE_GUARD: usize = 2;
+        let mut horiz = vec![false; hw];
+        for my in 0..mh {
+            let row = my * mw;
+            for mx in 0..mw {
+                let lo = mx.saturating_sub(EDGE_GUARD);
+                let hi = (mx + EDGE_GUARD).min(mw - 1);
+                horiz[row + mx] = raw[row + lo..=row + hi].iter().all(|&v| v);
+            }
+        }
+        let mut eroded = vec![false; hw];
+        let mut any_true = false;
+        let mut all_true = true;
+        for my in 0..mh {
+            let y0 = my.saturating_sub(EDGE_GUARD);
+            let y1 = (my + EDGE_GUARD).min(mh - 1);
+            let row = my * mw;
+            for mx in 0..mw {
+                let mut ok = true;
+                for ny in y0..=y1 {
+                    if !horiz[ny * mw + mx] {
+                        ok = false;
+                        break;
+                    }
+                }
+                eroded[row + mx] = ok;
+                any_true |= ok;
+                all_true &= ok;
+            }
+        }
+        if all_true {
+            MeasurementDecodedRoi::FullFrame
+        } else if !any_true {
+            MeasurementDecodedRoi::Cropped([0, 0, 0, 0])
+        } else {
+            MeasurementDecodedRoi::Mask { mask: eroded, mw }
+        }
+    }
 }
 
 /// Decoded spatial coverage mapped onto the `(mw, mh)` measurement grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MeasurementDecodedRoi {
     /// Full frame was decoded (no zero-filled border outside any ROI).
     FullFrame,
@@ -313,22 +441,36 @@ enum MeasurementDecodedRoi {
     /// and must never enter blur/Lab/grade/edge measurements. Empty (`y0 == y1 || x0 == x1`) means
     /// no safe interior measurement pixels exist (never misinterpreted as `FullFrame`).
     Cropped([usize; 4]),
+    /// Arbitrary per-pixel safe decoded mask (`len == mw * mh`), strictly inset from every
+    /// interior undecoded tile boundary by `EDGE_GUARD = 2` px (`cr-768` sparse canonical tiles).
+    Mask { mask: Vec<bool>, mw: usize },
 }
 
 impl MeasurementDecodedRoi {
     #[inline]
-    fn contains(self, x: usize, y: usize) -> bool {
+    fn is_full_frame(&self) -> bool {
+        matches!(self, Self::FullFrame)
+    }
+
+    #[inline]
+    fn contains(&self, x: usize, y: usize) -> bool {
         match self {
             Self::FullFrame => true,
-            Self::Cropped([y0, y1, x0, x1]) => y >= y0 && y < y1 && x >= x0 && x < x1,
+            Self::Cropped([y0, y1, x0, x1]) => y >= *y0 && y < *y1 && x >= *x0 && x < *x1,
+            Self::Mask { mask, mw } => y
+                .checked_mul(*mw)
+                .and_then(|row| row.checked_add(x))
+                .and_then(|idx| mask.get(idx))
+                .copied()
+                .unwrap_or(false),
         }
     }
 
     #[inline]
-    fn bounds(self, mw: usize, mh: usize) -> [usize; 4] {
+    fn bounds(&self, mw: usize, mh: usize) -> [usize; 4] {
         match self {
-            Self::FullFrame => [0, mh, 0, mw],
-            Self::Cropped(r) => r,
+            Self::FullFrame | Self::Mask { .. } => [0, mh, 0, mw],
+            Self::Cropped(r) => *r,
         }
     }
 }
@@ -833,21 +975,29 @@ fn masked_edge_corr_and_energy(
     exclude_mask: Option<&[bool]>,
     h: usize,
     w: usize,
-    roi: MeasurementDecodedRoi,
+    roi: &MeasurementDecodedRoi,
 ) -> (f64, f64) {
     let raw_m = ((0.04 * (h.max(w) as f64)).round() as usize).max(1);
     let m = raw_m.min((h.min(w).saturating_sub(1)) / 2);
     let (y_lo, y_hi, x_lo, x_hi) = match roi {
         MeasurementDecodedRoi::Cropped([ry0, ry1, rx0, rx1]) => (
-            (ry0 + 1).min(ry1),
-            ry1.saturating_sub(1).max(ry0),
-            (rx0 + 1).min(rx1),
-            rx1.saturating_sub(1).max(rx0),
+            (ry0 + 1).min(*ry1),
+            ry1.saturating_sub(1).max(*ry0),
+            (rx0 + 1).min(*rx1),
+            rx1.saturating_sub(1).max(*rx0),
+        ),
+        MeasurementDecodedRoi::Mask { .. } => (
+            1.min(h),
+            h.saturating_sub(1).max(1.min(h)),
+            1.min(w),
+            w.saturating_sub(1).max(1.min(w)),
         ),
         MeasurementDecodedRoi::FullFrame => (m, h - m, m, w - m),
     };
-    let include = |i: usize| {
-        de_corr.is_none_or(|d| d[i] < threshold) && exclude_mask.is_none_or(|mask| !mask[i])
+    let include = |x: usize, y: usize, i: usize| {
+        roi.contains(x, y)
+            && de_corr.is_none_or(|d| d[i] < threshold)
+            && exclude_mask.is_none_or(|mask| !mask[i])
     };
     let mut count = 0usize;
     let mut sum_a = 0.0_f64;
@@ -856,7 +1006,7 @@ fn masked_edge_corr_and_energy(
         let row = y * w;
         for x in x_lo..x_hi {
             let i = row + x;
-            if include(i) {
+            if include(x, y, i) {
                 sum_a += f64::from(a[i]);
                 sum_b += f64::from(b[i]);
                 count += 1;
@@ -875,7 +1025,7 @@ fn masked_edge_corr_and_energy(
         let row = y * w;
         for x in x_lo..x_hi {
             let i = row + x;
-            if include(i) {
+            if include(x, y, i) {
                 let da = f64::from(a[i]) - mean_a;
                 let db = f64::from(b[i]) - mean_b;
                 dot += da * db;
@@ -1085,22 +1235,34 @@ fn analyze_measurement_frame(
         });
     }
 
-    // When the VAE decoded only a spatial ROI-bbox, replace zero-filled outside pixels with
-    // `orig_rgb` BEFORE Gaussian blur so zero artificial black-border edge ever bleeds inward.
-    if let MeasurementDecodedRoi::Cropped([sy0, sy1, sx0, sx1]) = safe_roi {
-        for y in 0..mh {
-            let row_off = y * mw * 3;
-            if y < sy0 || y >= sy1 || sx0 >= sx1 {
-                gen_rgb[row_off..row_off + mw * 3]
-                    .copy_from_slice(&orig_rgb[row_off..row_off + mw * 3]);
-            } else {
-                if sx0 > 0 {
-                    gen_rgb[row_off..row_off + sx0 * 3]
-                        .copy_from_slice(&orig_rgb[row_off..row_off + sx0 * 3]);
+    // When the VAE decoded only a spatial ROI-bbox or sparse canonical tile subset, replace
+    // zero-filled outside pixels with `orig_rgb` BEFORE Gaussian blur so zero artificial
+    // black-border edge ever bleeds inward.
+    match safe_roi {
+        MeasurementDecodedRoi::FullFrame => {}
+        MeasurementDecodedRoi::Cropped([sy0, sy1, sx0, sx1]) => {
+            for y in 0..mh {
+                let row_off = y * mw * 3;
+                if y < sy0 || y >= sy1 || sx0 >= sx1 {
+                    gen_rgb[row_off..row_off + mw * 3]
+                        .copy_from_slice(&orig_rgb[row_off..row_off + mw * 3]);
+                } else {
+                    if sx0 > 0 {
+                        gen_rgb[row_off..row_off + sx0 * 3]
+                            .copy_from_slice(&orig_rgb[row_off..row_off + sx0 * 3]);
+                    }
+                    if sx1 < mw {
+                        gen_rgb[row_off + sx1 * 3..row_off + mw * 3]
+                            .copy_from_slice(&orig_rgb[row_off + sx1 * 3..row_off + mw * 3]);
+                    }
                 }
-                if sx1 < mw {
-                    gen_rgb[row_off + sx1 * 3..row_off + mw * 3]
-                        .copy_from_slice(&orig_rgb[row_off + sx1 * 3..row_off + mw * 3]);
+            }
+        }
+        MeasurementDecodedRoi::Mask { ref mask, .. } => {
+            for (i, &is_safe) in mask.iter().enumerate() {
+                if !is_safe {
+                    let p = i * 3;
+                    gen_rgb[p..p + 3].copy_from_slice(&orig_rgb[p..p + 3]);
                 }
             }
         }
@@ -1135,16 +1297,14 @@ fn analyze_measurement_frame(
     let [sy0, sy1, sx0, sx1] = safe_roi.bounds(mw, mh);
     let roi_area = sy1.saturating_sub(sy0).saturating_mul(sx1.saturating_sub(sx0));
     let mut used_bg_halo = false;
-    let sample_indices: Option<Vec<usize>> = if dit_active.is_some()
-        || !matches!(safe_roi, MeasurementDecodedRoi::FullFrame)
-    {
+    let sample_indices: Option<Vec<usize>> = if dit_active.is_some() || !safe_roi.is_full_frame() {
         let mut bg = Vec::with_capacity(roi_area);
         if let Some(ref dit) = dit_active {
             for y in sy0..sy1 {
                 let row = y * mw;
                 for x in sx0..sx1 {
                     let i = row + x;
-                    if !dit[i] {
+                    if safe_roi.contains(x, y) && !dit[i] {
                         bg.push(i);
                     }
                 }
@@ -1158,7 +1318,9 @@ fn analyze_measurement_frame(
             for y in sy0..sy1 {
                 let row = y * mw;
                 for x in sx0..sx1 {
-                    bg.push(row + x);
+                    if safe_roi.contains(x, y) {
+                        bg.push(row + x);
+                    }
                 }
             }
             Some(bg)
@@ -1311,20 +1473,22 @@ fn analyze_measurement_frame(
     let orig_edges = edge_map(&orig_gray, mh, mw, false, &[], &[]);
     let gen_edges = edge_map(&gen_gray, mh, mw, false, &[], &[]);
     let (edge_corr, src_edge_energy) = match safe_roi {
-        MeasurementDecodedRoi::Cropped(_) => masked_edge_corr_and_energy(
-            &orig_edges,
-            &gen_edges,
-            None,
-            0.0,
-            if used_bg_halo {
-                dit_active.as_deref()
-            } else {
-                None
-            },
-            mh,
-            mw,
-            safe_roi,
-        ),
+        MeasurementDecodedRoi::Cropped(_) | MeasurementDecodedRoi::Mask { .. } => {
+            masked_edge_corr_and_energy(
+                &orig_edges,
+                &gen_edges,
+                None,
+                0.0,
+                if used_bg_halo {
+                    dit_active.as_deref()
+                } else {
+                    None
+                },
+                mh,
+                mw,
+                &safe_roi,
+            )
+        }
         MeasurementDecodedRoi::FullFrame => (
             match_edges(&orig_edges, &gen_edges, mh, mw),
             orig_edges.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64,
@@ -1338,7 +1502,7 @@ fn analyze_measurement_frame(
         None,
         mh,
         mw,
-        safe_roi,
+        &safe_roi,
     );
 
     // 5. Soft edit confidence + noise-cleaned core for temporal mask smoothing (gated by M_dit).
@@ -1750,7 +1914,6 @@ struct Pass1Runner<'a> {
     mh: usize,
     cfg: VideoCompositeConfig,
     dit_mask: Option<&'a DitActiveSpacetimeMask>,
-    safe_roi: MeasurementDecodedRoi,
     pushed_frames: usize,
     win_radius: usize,
     window: VecDeque<PerFrameRaw>,
@@ -1775,15 +1938,11 @@ impl<'a> Pass1Runner<'a> {
             .saturating_add(win_radius.saturating_mul(2))
             .saturating_add(2)
             .min(4096);
-        let safe_roi = dit_mask.map_or(MeasurementDecodedRoi::FullFrame, |m| {
-            m.safe_decoded_roi_in_measurement(mw, mh)
-        });
         Self {
             mw,
             mh,
             cfg,
             dit_mask,
-            safe_roi,
             pushed_frames: 0,
             win_radius,
             window: VecDeque::with_capacity(cap),
@@ -1804,7 +1963,6 @@ impl<'a> Pass1Runner<'a> {
         let mh = self.mh;
         let cfg = self.cfg;
         let dit_mask = self.dit_mask;
-        let safe_roi = self.safe_roi;
         let base_idx = self.pushed_frames;
         self.pushed_frames += pairs.len();
         let analyzed: Result<Vec<PerFrameRaw>> = pairs
@@ -1817,6 +1975,13 @@ impl<'a> Pass1Runner<'a> {
                     Some(vec![false; mw * mh])
                 } else {
                     dit_mask.map(|m| m.expand_frame_to_measurement(frame_idx, mw, mh))
+                };
+                let safe_roi = if frame_skipped {
+                    MeasurementDecodedRoi::Cropped([0, 0, 0, 0])
+                } else {
+                    dit_mask.map_or(MeasurementDecodedRoi::FullFrame, |m| {
+                        m.safe_decoded_for_frame(frame_idx, mw, mh)
+                    })
                 };
                 analyze_measurement_frame(
                     orig_rgb,
@@ -6438,8 +6603,8 @@ mod tests {
             MeasurementDecodedRoi::Cropped([y0, y1, x0, x1]) => {
                 assert!(y0 == y1 || x0 == x1, "narrow ROI expected empty interior, got {narrow_safe:?}");
             }
-            MeasurementDecodedRoi::FullFrame => {
-                panic!("narrow cropped ROI must NEVER fall back to FullFrame");
+            MeasurementDecodedRoi::FullFrame | MeasurementDecodedRoi::Mask { .. } => {
+                panic!("narrow cropped ROI must NEVER fall back to FullFrame/Mask");
             }
         }
 
@@ -6464,5 +6629,100 @@ mod tests {
         .unwrap();
         assert!(!rep.bypassed, "narrow ROI with zero-fill outside must not false-bypass: {rep:?}");
         assert_eq!(out_opt.unwrap(), orig, "collapsed narrow ROI must preserve native source bit-exact");
+    }
+
+    #[test]
+    fn sparse_per_frame_decoded_cells_composites_l_shaped_edit_with_zero_zero_fill_bleed() {
+        // Models Ginda-like L-shaped sparse canonical tile decode: center subject + top-right patch
+        // decoded, while far-left and bottom-right tiles are zero-filled (`decoded_cells == false`).
+        let (w, h) = (256usize, 192usize);
+        let (gh, gw) = (12usize, 16usize);
+        let nf = 3usize;
+        let mut active_lat = vec![false; gh * gw];
+        let mut decoded_cells = vec![false; nf * gh * gw];
+        for y in 0..gh {
+            for x in 0..gw {
+                // Edited subject in center [2..11, 5..10] + tiny top-right watermark [1..3, 13..15].
+                let is_subject = (2..11).contains(&y) && (5..10).contains(&x);
+                let is_mark = (1..3).contains(&y) && (13..15).contains(&x);
+                active_lat[y * gw + x] = is_subject || is_mark;
+                // Sparse canonical tiles cover center band [0..12, 3..12] + top-right [0..5, 12..16],
+                // leaving far-left [0..12, 0..3] and bottom-right [5..12, 12..16] undecoded (zeros!).
+                let is_dec = (3..12).contains(&x) || (y < 5 && x >= 12);
+                for f in 0..nf {
+                    decoded_cells[(f * gh + y) * gw + x] = is_dec;
+                }
+            }
+        }
+        let dit_mask = DitActiveSpacetimeMask::from_latent_grid(
+            &active_lat,
+            1,
+            gh,
+            gw,
+            &[0..nf],
+            nf,
+        )
+        .unwrap()
+        .with_decoded_cells(Some(decoded_cells))
+        .unwrap();
+
+        let orig_owned: Vec<Vec<u8>> = (0..nf)
+            .map(|f| make_textured_scene_frame(w, h, f))
+            .collect();
+        let mut gen_owned = Vec::with_capacity(nf);
+        for f in 0..nf {
+            let mut g = vec![0u8; w * h * 3];
+            for y in 0..h {
+                let gy = (y * gh) / h;
+                for x in 0..w {
+                    let gx = (x * gw) / w;
+                    let is_dec = (3..12).contains(&gx) || (gy < 5 && gx >= 12);
+                    if !is_dec {
+                        continue; // zero-filled undecoded tile!
+                    }
+                    let p = (y * w + x) * 3;
+                    let is_subject = (2..11).contains(&gy) && (5..10).contains(&gx);
+                    let is_mark = (1..3).contains(&gy) && (13..15).contains(&gx);
+                    if is_subject || is_mark {
+                        g[p] = 230;
+                        g[p + 1] = 45;
+                        g[p + 2] = 195;
+                    } else {
+                        // Mild 0.90 VAE darkening on decoded background halo.
+                        g[p] = (f32::from(orig_owned[f][p]) * 0.90) as u8;
+                        g[p + 1] = (f32::from(orig_owned[f][p + 1]) * 0.90) as u8;
+                        g[p + 2] = (f32::from(orig_owned[f][p + 2]) * 0.90) as u8;
+                    }
+                }
+            }
+            gen_owned.push(g);
+        }
+        let orig_refs: Vec<&[u8]> = orig_owned.iter().map(Vec::as_slice).collect();
+        let gen_refs: Vec<&[u8]> = gen_owned.iter().map(Vec::as_slice).collect();
+        let (out_opt, rep) = composite_video_rgb8_frames_with_dit_mask(
+            &orig_refs,
+            (w as u32, h as u32),
+            &gen_refs,
+            (w as u32, h as u32),
+            &VideoCompositeConfig::auto(),
+            Some(&dit_mask),
+        )
+        .unwrap();
+        assert!(!rep.bypassed, "sparse L-shaped decoded_cells must not false-bypass: {rep:?}");
+        let out_frames = out_opt.unwrap();
+        // Undecoded far-left and bottom-right regions stay 100% bit-exact to native source.
+        for y in 96..h {
+            for x in 192..w {
+                let p = (y * w + x) * 3;
+                assert_eq!(&out_frames[1][p..p + 3], &orig_owned[1][p..p + 3]);
+            }
+        }
+        // Center edited subject carries the magenta edit cleanly.
+        let p_sub = (96 * w + 120) * 3;
+        assert!(
+            out_frames[1][p_sub] > 200 && out_frames[1][p_sub + 1] < 80,
+            "subject center corrupted: {:?}",
+            &out_frames[1][p_sub..p_sub + 3]
+        );
     }
 }

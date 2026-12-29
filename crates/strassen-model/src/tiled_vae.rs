@@ -12,6 +12,7 @@
 //!   `with_bounded_media_pool`, and direct P2P `send_bytes` / `recv_bytes` (`<= 64 MiB` chunks).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -294,6 +295,47 @@ fn grid_of(plan: &TiledVaePlan, shape: &[usize]) -> AuthorResult<TileGridPlan> {
     Ok(plan.spatial_grid()?.unwrap_or_else(|| TileGridPlan { y: whole(shape.len() - 2), x: whole(shape.len() - 1) }))
 }
 
+/// Per-temporal-window sparse canonical tile schedule for single-GPU tiled VAE decode (`cr-768`).
+///
+/// Each entry `window_tiles[w]` has length `grid.num_tiles()` (`true` = decode canonical tile,
+/// `false` = skip). Windows where all entries are `false` skip GPU VAE decode completely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparseVaeTileSchedule {
+    pub window_tiles: Vec<Vec<bool>>,
+}
+
+/// Choose a single fixed GPU tile-batch size `b <= max_batch` across all active sparse windows so
+/// the entire clip reuses ONE CUDA Graph capture shape while minimizing total padded GPU tiles
+/// plus per-launch overhead (`cr-768`).
+pub fn choose_sparse_tile_batch(active_counts: &[usize], max_batch: usize) -> usize {
+    let max_k = active_counts.iter().copied().max().unwrap_or(0);
+    if max_k == 0 {
+        return 1;
+    }
+    let cap = max_batch.max(1).min(max_k);
+    let min_b = 4.min(cap);
+    let mut best_b = cap;
+    let mut best_score = f64::INFINITY;
+    for b in min_b..=cap {
+        let mut padded_tiles = 0usize;
+        let mut launches = 0usize;
+        for &k in active_counts {
+            if k > 0 {
+                let n = k.div_ceil(b);
+                launches += n;
+                padded_tiles += n * b;
+            }
+        }
+        // Weight each extra launch at 0.75 tile-equivalents (~22 ms sync/readback vs ~30 ms/tile).
+        let score = padded_tiles as f64 + 0.75 * launches as f64;
+        if score <= best_score {
+            best_score = score;
+            best_b = b;
+        }
+    }
+    best_b
+}
+
 /// Decodes `z` tile by tile, in the order of their rows, and hands on what `plan` decodes at once as soon as it's there.
 async fn decode_tiles<'r, S, F>(
     req: &mut Request<'r>,
@@ -326,6 +368,70 @@ where
             return Err(tiled_err("decode tiles", format!("the model made {:?} of {shape:?}", made.shape())));
         }
         on_tiles(state, made)?;
+    }
+    Ok(())
+}
+
+/// Decodes ONLY the active canonical tiles in `window_tiles` using one fixed uniform `chunk_batch`
+/// (padding a partial final sub-batch by repeating its last tile so the GPU keeps one graph shape).
+#[allow(clippy::too_many_arguments)]
+async fn decode_tiles_sparse<'r, S, F>(
+    req: &mut Request<'r>,
+    plan: &TiledVaePlan,
+    grid: &TileGridPlan,
+    (z, shape): (&[f32], &[usize]),
+    window_tiles: &Arc<[bool]>,
+    chunk_batch: usize,
+    state: &mut S,
+    decode_tile_batch: &mut F,
+    mut on_tiles: impl FnMut(&mut S, HostTensor, Vec<usize>) -> AuthorResult<()>,
+) -> AuthorResult<()>
+where
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+{
+    let (ratio, world_size) = (plan.spatial_ratio, req.distributed().rank().world_size.max(1));
+    let active_ids: Vec<usize> = window_tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &active)| active.then_some(idx))
+        .collect();
+    if active_ids.is_empty() {
+        return Ok(());
+    }
+    let batch_size = chunk_batch.max(1);
+    for some in active_ids.chunks(batch_size) {
+        req.check_cancelled()?;
+        let pad_len = batch_size.saturating_sub(some.len());
+        let (z_batch, batch_shape) = with_bounded_media_pool(world_size, || {
+            let cut = |&tile: &usize| {
+                let (r, c) = (tile / grid.num_cols(), tile % grid.num_cols());
+                let (rows, rows_shape) =
+                    slice_axis_f32(z, shape, -2, grid.y.starts[r] / ratio, grid.y.lengths[r] / ratio)?;
+                slice_axis_f32(&rows, &rows_shape, -1, grid.x.starts[c] / ratio, grid.x.lengths[c] / ratio)
+            };
+            let cuts = some.iter().map(cut).collect::<strassen_media::Result<Vec<_>>>()?;
+            let mut refs: Vec<(&[f32], &[usize])> = Vec::with_capacity(cuts.len() + pad_len);
+            for (buf, sh) in &cuts {
+                refs.push((buf.as_slice(), sh.as_slice()));
+            }
+            if pad_len > 0
+                && let Some((last_buf, last_sh)) = cuts.last()
+            {
+                for _ in 0..pad_len {
+                    refs.push((last_buf.as_slice(), last_sh.as_slice()));
+                }
+            }
+            concat_axis_f32(&refs, 0)
+        })
+        .map_err(|e| tiled_err("cut sparse tiles", e))?;
+        let made = decode_tile_batch(req, state, &z_batch, &batch_shape).await?;
+        if made.shape().first() != batch_shape.first() {
+            return Err(tiled_err(
+                "decode sparse tiles",
+                format!("the model made {:?} of {batch_shape:?}", made.shape()),
+            ));
+        }
+        on_tiles(state, made, some.to_vec())?;
     }
     Ok(())
 }
@@ -565,6 +671,11 @@ enum Stitched {
 
 enum StitchWork {
     Tiles(HostTensor),
+    SparseTiles {
+        tiles: HostTensor,
+        tile_ids: Vec<usize>,
+        window_tiles: Arc<[bool]>,
+    },
     SkipWindow,
 }
 
@@ -589,8 +700,9 @@ impl Drop for Stitching {
 impl Stitching {
     fn start(plan: &TiledVaePlan, grid: &TileGridPlan, mut frames: FramesOfBands, world_size: usize) -> Self {
         let batch = TiledVaePlan::balanced_tile_batch(grid.num_tiles(), plan.tile_batch_size).max(1);
-        let (tiles, waiting) = std::sync::mpsc::sync_channel::<StitchWork>(grid.num_cols().div_ceil(batch));
-        let (done, made) = std::sync::mpsc::sync_channel(1);
+        let wait_cap = grid.num_cols().div_ceil(batch).max(1);
+        let (tiles, waiting) = std::sync::mpsc::sync_channel::<StitchWork>(wait_cap);
+        let (done, made) = std::sync::mpsc::sync_channel(wait_cap + 2);
         let mut rows = TileRows::new(grid.clone(), plan.blend_mode, 1);
         let worker = std::thread::spawn(move || {
             while let Ok(work) = waiting.recv() {
@@ -598,6 +710,16 @@ impl Stitching {
                 let stitched = match work {
                     StitchWork::Tiles(tiles) => with_bounded_media_pool(world_size, || {
                         rows.push(&tiles, |band| {
+                            whole.extend(frames.push(band)?);
+                            Ok(())
+                        })
+                    }),
+                    StitchWork::SparseTiles {
+                        tiles,
+                        tile_ids,
+                        window_tiles,
+                    } => with_bounded_media_pool(world_size, || {
+                        rows.push_sparse(&tiles, &tile_ids, &window_tiles, |band| {
                             whole.extend(frames.push(band)?);
                             Ok(())
                         })
@@ -647,6 +769,25 @@ impl Stitching {
         self.send_work(StitchWork::Tiles(tiles), state, on_frames)
     }
 
+    fn give_sparse<S>(
+        &mut self,
+        tiles: HostTensor,
+        tile_ids: Vec<usize>,
+        window_tiles: Arc<[bool]>,
+        state: &mut S,
+        on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        self.send_work(
+            StitchWork::SparseTiles {
+                tiles,
+                tile_ids,
+                window_tiles,
+            },
+            state,
+            on_frames,
+        )
+    }
+
     fn skip_window<S>(&mut self, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
         self.send_work(StitchWork::SkipWindow, state, on_frames)
     }
@@ -688,6 +829,7 @@ async fn decode_temporal_slice<'r, S, F>(
     z_denorm: &[f32],
     shape: [usize; 5],
     active_windows: Option<&[bool]>,
+    tile_schedule: Option<&SparseVaeTileSchedule>,
     state: &mut S,
     on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
     decode_tile_batch: &mut F,
@@ -703,6 +845,12 @@ where
     let (zp, zpsh): (&[f32], &[usize]) = z_pad.as_ref().map_or((z_denorm, &shape), |(b, s)| (b, s));
     let world_size = req.distributed().rank().world_size.max(1);
     let grid = grid_of(plan, zpsh)?;
+    let sparse_batch = tile_schedule.map(|sched| {
+        let counts: Vec<usize> = (slice.window_start..slice.window_end)
+            .map(|wi| sched.window_tiles[wi].iter().filter(|&&a| a).count())
+            .collect();
+        choose_sparse_tile_batch(&counts, plan.tile_batch_size)
+    });
     let frames = FramesOfBands::new(temporal.clone(), slice, plan.pix_h, plan.pix_w, plan.pixel_mean, plan.pixel_std);
     let mut stitching = Stitching::start(plan, &grid, frames, world_size);
     for (idx, window) in temporal.windows[slice.window_start..slice.window_end].iter().enumerate() {
@@ -710,6 +858,40 @@ where
         if active_windows.is_some_and(|flags| !flags[win_idx]) {
             req.check_cancelled()?;
             stitching.skip_window(state, on_frames)?;
+            continue;
+        }
+        if let Some(sched) = tile_schedule {
+            let win_tiles = &sched.window_tiles[win_idx];
+            if win_tiles.iter().all(|&a| !a) {
+                req.check_cancelled()?;
+                stitching.skip_window(state, on_frames)?;
+                continue;
+            }
+            let win_tiles_arc: Arc<[bool]> = Arc::from(win_tiles.as_slice());
+            let (z, z_shape) = with_bounded_media_pool(world_size, || {
+                slice_axis_f32(zp, zpsh, 2, window.latent_start, window.latent_len())
+            })
+            .map_err(|e| tiled_err("slice_window", e))?;
+            decode_tiles_sparse(
+                req,
+                plan,
+                &grid,
+                (&z, &z_shape),
+                &win_tiles_arc,
+                sparse_batch.unwrap_or(1),
+                state,
+                decode_tile_batch,
+                |state, tiles, tile_ids| {
+                    stitching.give_sparse(
+                        tiles,
+                        tile_ids,
+                        Arc::clone(&win_tiles_arc),
+                        state,
+                        on_frames,
+                    )
+                },
+            )
+            .await?;
             continue;
         }
         let (z, z_shape) = with_bounded_media_pool(world_size, || slice_axis_f32(zp, zpsh, 2, window.latent_start, window.latent_len()))
@@ -930,6 +1112,7 @@ where
         wire_dtype,
         rank0_z_denorm_f32,
         None,
+        None,
         state,
         on_reset,
         on_frames,
@@ -966,6 +1149,43 @@ where
         wire_dtype,
         rank0_z_denorm_f32,
         rank0_active_windows,
+        None,
+        state,
+        on_reset,
+        on_frames,
+        decode_tile_batch,
+    )
+    .await
+}
+
+/// Variant of [`decode_tiled_distributed`] accepting an optional single-GPU per-window sparse
+/// canonical tile schedule (`cr-768`). Ignored on distributed multi-GPU runs.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_tiled_distributed_with_tile_schedule<'r, S, F>(
+    req: &mut Request<'r>,
+    rank0_plan: Option<TiledVaePlan>,
+    rank0_oom: Option<TiledVaeOomPolicy>,
+    local_vae_ready: bool,
+    wire_dtype: DType,
+    rank0_z_denorm_f32: Option<(&[f32], [usize; 5])>,
+    rank0_tile_schedule: Option<&SparseVaeTileSchedule>,
+    state: &mut S,
+    on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
+    on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
+    decode_tile_batch: F,
+) -> AuthorResult<usize>
+where
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+{
+    decode_tiled_distributed_inner(
+        req,
+        rank0_plan,
+        rank0_oom,
+        local_vae_ready,
+        wire_dtype,
+        rank0_z_denorm_f32,
+        None,
+        rank0_tile_schedule,
         state,
         on_reset,
         on_frames,
@@ -983,6 +1203,7 @@ async fn decode_tiled_distributed_inner<'r, S, F>(
     wire_dtype: DType,
     rank0_z_denorm_f32: Option<(&[f32], [usize; 5])>,
     rank0_active_windows: Option<&[bool]>,
+    rank0_tile_schedule: Option<&SparseVaeTileSchedule>,
     state: &mut S,
     mut on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
     mut on_frames: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>,
@@ -1088,6 +1309,25 @@ where
     } else {
         None
     };
+    let tile_schedule = if distributed_active {
+        None
+    } else if let Some(sched) = rank0_tile_schedule {
+        let num_tiles = initial_plan.num_tiles();
+        if sched.window_tiles.len() != temporal.windows.len()
+            || sched.window_tiles.iter().any(|w| w.len() != num_tiles)
+        {
+            return Err(tiled_err(
+                "decode_tiled_distributed",
+                format!(
+                    "tile_schedule shape mismatch for {} windows x {num_tiles} tiles",
+                    temporal.windows.len()
+                ),
+            ));
+        }
+        Some(sched)
+    } else {
+        None
+    };
     let win_plan = TemporalWindowPlan::build(temporal.windows.len(), if distributed_active { world_size } else { 1 });
     let my_slice = if distributed_active { win_plan.slice_for_rank(rank_cfg.rank) } else { TemporalWindowSlice::all(temporal.windows.len()) };
 
@@ -1109,6 +1349,18 @@ where
     if !my_slice.is_empty() {
         let _ = req.memory_phase(MemoryPhase::NeedsRam { bytes: ram_of(&initial_plan, &temporal) });
     }
+    let mut initial_plan = initial_plan;
+    if let Some(sched) = tile_schedule {
+        let max_active = sched
+            .window_tiles
+            .iter()
+            .map(|w| w.iter().filter(|&&a| a).count())
+            .max()
+            .unwrap_or(0);
+        if max_active > 0 {
+            initial_plan.tile_batch_size = initial_plan.tile_batch_size.min(max_active).max(1);
+        }
+    }
     let (mut cur_plan, mut relieved, mut attempt) = (initial_plan, false, 0usize);
     let local_done = loop {
         req.check_cancelled()?;
@@ -1120,12 +1372,12 @@ where
                 return Ok(LocalSliceDone::Idle);
             }
             if is_leader {
-                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, active_windows, state, &mut on_frames, &mut decode_tile_batch).await?;
+                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, active_windows, tile_schedule, state, &mut on_frames, &mut decode_tile_batch).await?;
                 Ok(LocalSliceDone::Leader { emitted_frames: out.emitted_rgb8_frames, tail_overlap: out.tail_f32 })
             } else {
                 let layout = SliceFrameLayout::compute(&temporal, cur_plan.pix_h, cur_plan.pix_w, cur_plan.out_channels, &my_slice)?;
                 let (mut rgb8, mut rgb8_frames) = (Vec::with_capacity(layout.rgb8_bytes), 0usize);
-                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, None, state, &mut |_, ch| {
+                let out = decode_temporal_slice(req, &cur_plan, &temporal, my_slice, z_slice, z_shape, None, None, state, &mut |_, ch| {
                     rgb8_frames += ch.num_frames;
                     rgb8.extend_from_slice(&ch.data);
                     Ok(())
@@ -1451,6 +1703,7 @@ where
         wire_dtype,
         rank0_z_denorm_f32,
         active_windows.as_deref(),
+        None,
         &mut mp4_state,
         |st| {
             on_reset(st.user)?;
@@ -2950,6 +3203,7 @@ mod tests {
                 DType::F32,
                 Some((&z, shape)),
                 Some(&active),
+                None,
                 &mut (),
                 |_| Ok(()),
                 |_, ch| {
@@ -2978,5 +3232,164 @@ mod tests {
         assert!(frames[17..34].iter().all(|f| f.iter().all(|&b| b == 255)));
         // Window 2 + trailing tail (34..output_frames): skipped -> all-zero placeholder frames.
         assert!(frames[34..].iter().all(|f| f.iter().all(|&b| b == 0)));
+    }
+
+    #[test]
+    fn sparse_canonical_tile_schedule_matches_full_decode_bit_exact_and_uses_one_batch_shape() {
+        // 2x3 = 6 canonical tiles (each 8x8 px = 4x4 lat, spatial_ratio=2, overlap=2 px),
+        // canvas 14x20 px (7x10 lat), 3 temporal windows (`f_lat = 17`, `output_frames = 56`).
+        let temporal = CausalTemporalDecodePlan::with_params(17, 17, 4, 3).unwrap();
+        assert_eq!(temporal.windows.len(), 3);
+        let plan = TiledVaePlan {
+            pix_h: 14,
+            pix_w: 20,
+            out_channels: 3,
+            spatial_ratio: 2,
+            tile_size_px: Some(8),
+            min_overlap_px: 2,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            tile_batch_size: 6,
+            temporal: Some(temporal.clone()),
+            pixel_mean: [0.0; 3],
+            pixel_std: [1.0; 3],
+        };
+        let grid = plan.spatial_grid().unwrap().unwrap();
+        assert_eq!((grid.num_rows(), grid.num_cols(), grid.num_tiles()), (2, 3, 6));
+
+        let shape = [1usize, 3, 17, 7, 10];
+        let mut z = vec![0.0_f32; shape.iter().product()];
+        for (idx, slot) in z.iter_mut().enumerate() {
+            *slot = 0.25 + 0.5 * ((idx as f32 * 0.13).sin() * 0.5 + 0.5);
+        }
+
+        // Deterministic pixel-linear mock decoder (spatial 2x nearest upsample, temporal 4x repeat).
+        let mock_decode = |tiles: &[f32], sh: &[usize]| -> HostTensor {
+            let [b, c, t, lh, lw] = [sh[0], sh[1], sh[2], sh[3], sh[4]];
+            let (ot, oh, ow) = (t * 4, lh * 2, lw * 2);
+            let mut out = vec![0.0_f32; b * c * ot * oh * ow];
+            for bi in 0..b {
+                for ci in 0..c {
+                    for ti in 0..t {
+                        for ly in 0..lh {
+                            for lx in 0..lw {
+                                let v = tiles[((((bi * c + ci) * t + ti) * lh + ly) * lw) + lx];
+                                for dt in 0..4 {
+                                    for dy in 0..2 {
+                                        for dx in 0..2 {
+                                            let dst = ((((bi * c + ci) * ot + (ti * 4 + dt)) * oh
+                                                + (ly * 2 + dy))
+                                                * ow)
+                                                + (lx * 2 + dx);
+                                            out[dst] = v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HostTensor::from_f32(&out, [b, c, ot, oh, ow]).unwrap()
+        };
+
+        // 1. Full reference decode.
+        let (full_res, _, _, _) = run_gang(1, |_, req| {
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            block_on(decode_tiled_distributed(
+                req,
+                Some(plan.clone()),
+                Some(TiledVaeOomPolicy::default()),
+                true,
+                DType::F32,
+                Some((&z, shape)),
+                &mut (),
+                |_| Ok(()),
+                |_, ch| {
+                    let fb = ch.width * ch.height * 3;
+                    for f in ch.data.chunks_exact(fb) {
+                        frames.push(f.to_vec());
+                    }
+                    Ok(())
+                },
+                async |_, _, tiles, sh| Ok(mock_decode(tiles, sh)),
+            ))
+            .unwrap();
+            frames
+        });
+        let full_frames = full_res.into_iter().next().unwrap();
+        assert_eq!(full_frames.len(), temporal.output_frames);
+
+        // 2. Sparse canonical tile schedule:
+        //    - Win 0: decode ONLY center column tiles (r=0,c=1) & (r=1,c=1) + top-right (r=0,c=2) [3 tiles]
+        //    - Win 1: decode ONLY center column tiles (r=0,c=1) & (r=1,c=1) [2 tiles]
+        //    - Win 2: SKIP ALL TILES [0 tiles]
+        let sched = SparseVaeTileSchedule {
+            window_tiles: vec![
+                vec![false, true, true, false, true, false],
+                vec![false, true, false, false, true, false],
+                vec![false, false, false, false, false, false],
+            ],
+        };
+        let (sparse_res, _, _, _) = run_gang(1, |_, req| {
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            let mut seen_batches: Vec<usize> = Vec::new();
+            let total = block_on(decode_tiled_distributed_with_tile_schedule(
+                req,
+                Some(plan.clone()),
+                Some(TiledVaeOomPolicy::default()),
+                true,
+                DType::F32,
+                Some((&z, shape)),
+                Some(&sched),
+                &mut (),
+                |_| Ok(()),
+                |_, ch| {
+                    let fb = ch.width * ch.height * 3;
+                    for f in ch.data.chunks_exact(fb) {
+                        frames.push(f.to_vec());
+                    }
+                    Ok(())
+                },
+                async |_, _, tiles, sh| {
+                    seen_batches.push(sh[0]);
+                    Ok(mock_decode(tiles, sh))
+                },
+            ))
+            .unwrap();
+            (total, frames, seen_batches)
+        });
+        let (total, sparse_frames, seen_batches) = sparse_res.into_iter().next().unwrap();
+        assert_eq!(total, temporal.output_frames);
+        assert_eq!(sparse_frames.len(), temporal.output_frames);
+        // Every GPU call used ONE identical batch shape (`seen_batches` all equal) and skipped win 2!
+        assert_eq!(seen_batches.len(), 2, "win 0 and win 1 each 1 launch, win 2 skipped");
+        assert!(seen_batches.iter().all(|&b| b == seen_batches[0]));
+
+        // Center column c=1 covers x in [6..14) on all y in [0..14) in BOTH win 0 and win 1 ->
+        // every pixel in x in [6..14) across ALL frames 0..34 (including temporal overlap 17..22!)
+        // MUST match full-frame decode BIT-EXACT (0 max diff)!
+        let (w, h) = (plan.pix_w, plan.pix_h);
+        for f in 0..34 {
+            for y in 0..h {
+                for x in 6..14 {
+                    let p = (y * w + x) * 3;
+                    assert_eq!(
+                        &sparse_frames[f][p..p + 3],
+                        &full_frames[f][p..p + 3],
+                        "bit-exact mismatch inside covered canonical tiles at f={f} ({x},{y})"
+                    );
+                }
+            }
+        }
+        // Uncovered far-left x in [0..6) stays exact 0 across all frames, and skipped win 2 (34..) stays 0.
+        for f in 0..34 {
+            for y in 0..h {
+                for x in 0..6 {
+                    let p = (y * w + x) * 3;
+                    assert_eq!(&sparse_frames[f][p..p + 3], &[0, 0, 0]);
+                }
+            }
+        }
+        assert!(sparse_frames[34..].iter().all(|f| f.iter().all(|&b| b == 0)));
     }
 }
