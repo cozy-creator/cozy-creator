@@ -690,9 +690,35 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     assert.equal(past.get(), before)
   })
 
+  it("what was done to a box from the canvas never stands in the way of what was done before it there", async () => {
+    const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
+    const { store, queue } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
+    store.focusedName.set(null)
+    store.newStep("Deleted harbor")
+    const next = () => store.history.nextUndo("canvas")?.words
+    store.star("shot", true)
+    assert.equal(next(), "Starred shot")
+    // Something else was done in the box since: the star is its own history's, after that.
+    store.focusedName.set("shot")
+    store.setTool("shot", H3_GENERATE.id)
+    assert.equal(next(), "Deleted harbor")
+    store.undo()
+    assert.equal(next(), "Starred shot")
+    // Refused, it's let go.
+    store.focusedName.set(null)
+    store.undo()
+    queue.at(-1).refused(new ApiError(409, { kind: "conflict", code: "history_conflict", message: "No.", next: [] }))
+    assert.equal(next(), "Deleted harbor")
+    // Its box gone for good, too.
+    store.star("shot", true)
+    assert.equal(next(), "Starred shot")
+    store.history.holds = () => false
+    assert.equal(next(), "Deleted harbor")
+  })
+
   it("a refused Undo is said where it was asked for, and the box's edit is still there to undo", async () => {
     const { past } = await vite.ssrLoadModule("/src/ui/notes.ts")
-    const { answer } = await vite.ssrLoadModule("/src/ui/here.ts")
+    const { answers } = await vite.ssrLoadModule("/src/ui/inPlace.ts")
     const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
     const { store, queue } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
     store.setTool("shot", H3_GENERATE.id)
@@ -700,7 +726,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     const before = past.get()
     store.undo()
     queue.shift().refused(new ApiError(409, { kind: "conflict", code: "history_conflict", message: "shot has changed since. Delete it instead.", next: [] }))
-    assert.equal(answer.get().words, "shot has changed since. Delete it instead.")
+    assert.equal(answers.get().at(-1).words, "shot has changed since. Delete it instead.")
     assert.equal(past.get(), before)
     assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
     assert.equal(store.history.nextUndo().target.edit, edit)

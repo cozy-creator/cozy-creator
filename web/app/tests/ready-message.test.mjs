@@ -75,3 +75,20 @@ it("says nothing of what a person does: deleting, and taking it back", () => {
   assert.ok(store.get("shore"))
   assert.deepEqual([said(), notes.past.get()], [[], []])
 })
+
+it("keeps the reasons that stand nowhere else, each in a line of its own", () => {
+  const { store } = page("pier")
+  store.applyState({ id: "p", name: "p", assets: [], queue: [], entities: [], heads: ["h"], seq: 9, unsent: ["pier: no machine has room", "shore: its file is gone"].map((message) => ({ kind: "conflict", code: "x", message, remedy: "Rent one." })) })
+  assert.deepEqual(said(), ["pier: no machine has room Rent one.", "shore: its file is gone Rent one."])
+})
+
+it("keeps every answer that comes late, and a locked project's go with it", async () => {
+  const { answers, closeAnswers, here } = await vite.ssrLoadModule("/src/ui/inPlace.ts")
+  closeAnswers(() => true)
+  for (const name of ["a.png", "b.png"]) here(`${name} couldn't be added`, undefined, { project: "p" })
+  here("A file wasn't saved", undefined, { project: "q" })
+  assert.deepEqual(answers.get().map(({ words, stays }) => [words, stays]), [["a.png couldn't be added", true], ["b.png couldn't be added", true], ["A file wasn't saved", true]])
+  closeAnswers(({ project }) => project === "p")
+  assert.deepEqual(answers.get().map(({ words }) => words), ["A file wasn't saved"])
+  closeAnswers(() => true)
+})

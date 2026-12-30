@@ -44,7 +44,7 @@ import type {
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
 import { formatErrorNotice, formatRenderFailure } from "../ui/errorCopy"
-import { here } from "../ui/here"
+import { here } from "../ui/inPlace"
 import { happened, type Place } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
@@ -592,7 +592,7 @@ export class CanvasStore {
     this.outbox = outbox
     this.projectId = projectId
     this.ports = { ...DEFAULT_PORTS, ...ports }
-    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits())
+    this.history = new PageHistory(client, () => this.projectId, () => outbox.edits(), (id) => Boolean(this.getById(id as NodeId)))
     this.focusedName.subscribe(() => {
       if (!this.retired) this.history.setScope(this.activeHistoryScope())
     })
@@ -2412,7 +2412,7 @@ export class CanvasStore {
     for (const failure of state.unsent ?? []) {
       if (this.unsentSaid.has(failure.message)) continue
       this.unsentSaid.add(failure.message)
-      if (!this.retired) happened({ what: "failed", why: failure.message, at: { project: this.projectId ?? undefined, name: () => "", isOpen: () => false, open: this.ports.askMachine } })
+      if (!this.retired) happened({ what: "unsent", why: [failure.message, failure.remedy].filter(Boolean).join(" "), at: { project: this.projectId ?? undefined, name: () => "", isOpen: () => false, open: this.ports.askMachine } })
     }
     for (const job of state.board?.jobs ?? []) {
       const said = stands(job)

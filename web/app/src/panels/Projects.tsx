@@ -5,7 +5,7 @@ import { projectsQuery } from "../api/queries"
 import { projectPath } from "../app/project"
 import { useByUse } from "../app/projectUse"
 import { useConnection } from "../app/Connection"
-import { here } from "../ui/here"
+import { here } from "../ui/inPlace"
 import { DrawerFrame } from "./Drawer"
 
 /** Past this many, a field searches them by name or folder. */

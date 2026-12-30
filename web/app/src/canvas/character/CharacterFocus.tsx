@@ -1,6 +1,6 @@
 import { type CSSProperties, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { Icon } from "../../ui/Icon"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import type { NodeRecord } from "../CanvasStore"
 import { Status } from "../card/FocusFooter"

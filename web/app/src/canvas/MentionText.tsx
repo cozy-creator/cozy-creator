@@ -1,7 +1,7 @@
 import { type ClipboardEvent, type KeyboardEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { Tool, ToolField, Unused } from "../api/calcifer"
-import { here } from "../ui/here"
+import { here } from "../ui/inPlace"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore } from "./CanvasStore"
 import { characterOf, resolveLook } from "./character/model"

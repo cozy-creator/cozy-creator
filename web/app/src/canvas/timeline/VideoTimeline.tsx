@@ -15,7 +15,7 @@ import {
 import { useConnection } from "../../app/Connection"
 import type { ClipNow, ShotFilm } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { useSignal } from "../../ui/signal"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { LET_GO, type LetGo } from "../carry"
@@ -781,7 +781,7 @@ function TimelineWorkspace({
       const readyFile = captured.png.then((blob) => new File([blob], filename, { type: "image/png" }))
       store.ports.placeFiles(
         { name: filename, aspect: captured.aspect, ready: readyFile },
-        {},
+        { saved: (saved) => here(`It's on the canvas as ${saved}`, undefined, { project, passing: true }) },
         name,
       )
     } catch (error) {

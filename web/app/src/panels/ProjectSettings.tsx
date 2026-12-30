@@ -5,7 +5,7 @@ import type { Appearance } from "../api/calcifer"
 import { appearanceQuery, projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useProjectId } from "../app/project"
-import { here } from "../ui/here"
+import { here } from "../ui/inPlace"
 import { Copyable } from "../ui/Copyable"
 import { DrawerFrame } from "./Drawer"
 import { LeftoverFiles } from "./Leftovers"
@@ -95,7 +95,8 @@ function Delete({ id, path, joined = [] }: { id: string; path: string; joined?: 
     const { kept = [] } = await client.deleteProject(id)
     await queries.invalidateQueries({ queryKey: ["projects"] })
     navigate("/")
-    if (kept.length) here(kept.join(" "))
+    // Of no project: the one it was is gone.
+    if (kept.length) here(kept.join(" "), undefined, { project: "" })
   })
   return (
     <Section title="Delete">

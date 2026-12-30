@@ -5,7 +5,7 @@ import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable } from "../../app/project"
 import type { Project } from "../../types"
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import { usdAnHour } from "../format"
 import { called, gpusWords, stateWords } from "./words"
 

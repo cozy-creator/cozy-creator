@@ -3,7 +3,7 @@ import { lost } from "../api/outbox"
 import { projectRetired } from "../api/transport"
 import { listed } from "../api/moving"
 import { hashFile, inLine, sendFile } from "../api/upload"
-import { here as told } from "../ui/here"
+import { here as told } from "../ui/inPlace"
 import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
 import {
   type Bytes,

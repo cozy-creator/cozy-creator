@@ -1,4 +1,4 @@
-import { here } from "../../ui/here"
+import { here } from "../../ui/inPlace"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { selectedOf, valueIn } from "../shown"
 import { listed } from "../words"

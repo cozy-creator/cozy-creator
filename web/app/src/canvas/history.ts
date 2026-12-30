@@ -71,7 +71,11 @@ export class PageHistory<S> {
   /** The edits still on their way to Calcifer. */
   private owed: () => Set<string>
 
-  constructor(client: Client, project: () => string | null, owed: () => Set<string>) {
+  /** Whether the box of a step is still there. */
+  private holds: (nodeId: string) => boolean
+
+  constructor(client: Client, project: () => string | null, owed: () => Set<string>, holds: (nodeId: string) => boolean = () => true) {
+    this.holds = holds
     this.client = client
     this.project = project
     this.owed = owed
@@ -344,13 +348,20 @@ export class PageHistory<S> {
     return Boolean(entry.undone)
   }
 
+  /** Whether the canvas's Undo can take `step`, done there to a box: nothing was done in that box since, which would be in its way, and the box is there. */
+  private reachable(step: Step<S>): boolean {
+    if (!step.onCanvas || (step.nodeId && !this.holds(step.nodeId))) return false
+    const next = this.nextUndo(step.scope)?.target
+    return Boolean(next && this.editsOf(next).includes(step.edit))
+  }
+
   /** What Undo takes now in `scope`: this page's newest in `scope`, while it isn't an entry yet, else what Calcifer's Undo for `scope` would. */
   nextUndo(scope: string = this.activeScope): Next | undefined {
     const entries = this.entriesFor(scope)
     const undoHead = this.heads.get(scope)?.undo
     const at = entries.findIndex((held) => held.id === undoHead)
     const top = entries.find((held, i) => !this.undone(held) && (held.undone || (at >= 0 && i >= at)))
-    const own = [...this.steps].reverse().find((step) => (step.scope === scope || (step.onCanvas && scope === SCOPE_CANVAS)) && !this.isUndone({ edit: step.edit }))
+    const own = [...this.steps].reverse().find((step) => (step.scope === scope || (scope === SCOPE_CANVAS && this.reachable(step))) && !this.isUndone({ edit: step.edit }))
     if (own && own.scope !== scope) return { target: { edit: own.edit, scope: own.scope }, words: own.words }
     const entry = own && entries.find((held) => held.edits?.includes(own.edit))
     if (own && !entry) return { target: { edit: own.edit, scope }, words: own.words }
@@ -400,8 +411,10 @@ export class PageHistory<S> {
     this.tell()
   }
 
-  /** What this page asked was refused: the history is as it says. */
+  /** What this page asked was refused: the history is as it says. It stays its box's own to undo, and no longer stands in the canvas's way. */
   unmark(target: Target) {
+    const step = this.stepOf(target)
+    if (step) step.onCanvas = false
     const key = keyOf(target)
     this.asked.delete(key)
     const scope = this.stackOf(target)

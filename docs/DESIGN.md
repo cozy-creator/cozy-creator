@@ -204,7 +204,7 @@ A notice says that something happened by itself, later, and could be missed. Pau
 - `happened` (`web/app/src/ui/notes.ts`) is the only way to make one, and it takes what happened and where: a render is done or failed, a rental is up or has ended, a download is there, a model was removed to make room, an install that waited has ended, a box was deleted elsewhere while somebody typed in it. The words are written there.
 - It decides there whether the person is watching: that box is open in Focus (that machine's drawer, for a machine) and the page is in front. Then there's none.
 - One of a kind that's still up takes the next one in: "4 videos are done". Pressed, a notice opens its box.
-- What a person does shows itself. What can't be done is said where they did it (`here`, `web/app/src/ui/here.ts`): at the box, else at the button, the field or the place of the drop.
+- What a person does shows itself. What can't be done is said where they did it (`here`, `web/app/src/ui/inPlace.ts`): at the box, else at the button, the field or the place of the drop.
 
 ### Undo and what was deleted
 

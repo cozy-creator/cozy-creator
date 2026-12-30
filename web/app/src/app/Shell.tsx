@@ -8,7 +8,7 @@ import { DrawerFrame } from "../panels/Drawer"
 import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, sayEnded, vaultKey, vaultQuery } from "../panels/ProjectVault"
 import { protectProjectView, privateProject } from "./view"
 import { Here } from "../ui/Here"
-import { here } from "../ui/here"
+import { here } from "../ui/inPlace"
 import { noteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
 import { CanvasHost } from "../canvas/CanvasHost"
@@ -342,7 +342,7 @@ function NewProject() {
     const ask = asked.get()
     asked.set(null)
     rememberProject(queries, project)
-    if (project.said?.length) here(project.said.join(" "))
+    if (project.said?.length) here(project.said.join(" "), undefined, { project: project.id })
     if (ask?.by === "drop") ask.resolve(project)
     else navigate(projectPath(project))
   }

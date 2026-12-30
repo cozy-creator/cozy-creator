@@ -13,14 +13,21 @@ before(async () => {
 })
 after(() => vite.close())
 
-const rental = (state, status) => ({ name: "pod", kind: "rental", state, status })
+const rental = (state, status) => ({ name: "pod", kind: "rental", rental_id: "r-1", hub: "h", state, status })
+const list = (...machines) => ({ machines, signed_out: [] })
+const names = ({ up, ended }) => [up.map(({ name }) => name), ended.map(({ name }) => name)]
 
-it("a rental is told once it's up and once it has ended, and not as somebody ends it", () => {
-  assert.equal(told.turned(rental("booting"), rental("ready")), "ready")
-  assert.equal(told.turned(rental("ready"), rental("ready")), null)
-  assert.equal(told.turned(rental("ready"), rental("ended")), "ended")
-  assert.equal(told.turned(rental("ending"), rental("ended")), null)
-  assert.equal(told.turned({ ...rental("booting"), kind: "peer" }, rental("ready")), null)
+it("a rental is told once it's up, and once it's off the list, unless it was ended here", () => {
+  assert.deepEqual(names(told.turned([rental("booting")], list(rental("ready")))), [["pod"], []])
+  assert.deepEqual(names(told.turned([rental("ready")], list(rental("ready")))), [[], []])
+  // The list leaves an ended one out, and its Hub's own end goes through `ending`.
+  assert.deepEqual(names(told.turned([rental("ready")], list(rental("ending")))), [[], []])
+  for (const state of ["booting", "ready", "ending"]) assert.deepEqual(names(told.turned([rental(state)], list())), [[], ["pod"]], state)
+  assert.deepEqual(names(told.turned([rental("ready")], { machines: [], signed_out: ["h"] })), [[], []], "signed out, it's only out of sight")
+  assert.deepEqual(names(told.turned([{ ...rental("ready"), kind: "peer" }], list())), [[], []])
+  told.endedHere.add("r-1")
+  assert.deepEqual(names(told.turned([rental("ready")], list())), [[], []])
+  told.endedHere.clear()
 })
 
 it("a download is told when the model is there whole, and not when it was canceled", () => {
