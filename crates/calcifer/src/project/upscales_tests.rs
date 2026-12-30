@@ -1,6 +1,7 @@
 //! A take's upscales (cl-1912): what they're to their take, to the box's other takes, to who reads the box, and to another computer.
 use std::{collections::BTreeMap, time::Duration};
 
+use axum::extract::{Path, Query, State};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -211,6 +212,37 @@ fn two_computers_first_of_a_size_are_first_and_second_on_both() {
         lock.settle_upscales();
         assert_eq!(names(&lock), expected);
     }
+}
+
+/// A box whose only take is deleted while that is upscaled has nothing on its way that another could wait for: what names it says so, and is refused
+/// before anything is queued (cl-1919).
+#[test]
+fn an_upscale_on_its_way_is_no_take_to_wait_for() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        has_a_clip(&film);
+        film.asks(Method::POST, "assets", json!({"name": "Other", "exact": true, "kind": "video", "tool": "minimax-h3/generate", "fields": {"prompt": "As in <Movie>."}})).await;
+        let says = async || {
+            let read = super::state(State(film.api.clone()), Path(film.project.id.clone()), Query(super::Read { assets: true })).await.unwrap().0;
+            serde_json::to_value(read).unwrap()["assets"].as_array().unwrap().iter().find(|row| row["name"] == "Other").unwrap()["runs"]["refused"].as_str().map(str::to_owned)
+        };
+        film.asks(Method::POST, "runs", upscale()).await;
+        next(&film, "seedvr2/upscale", 0).await;
+        assert_eq!(says().await, None);
+
+        film.asks(Method::DELETE, "assets/Movie/versions/1", json!({})).await;
+        let on_its_way = || super::takes_now(&film.project, &film.project.folder.walk_now().unwrap());
+        assert!(on_its_way()["movie"][0].upscale_of.is_some(), "the upscale goes on");
+        let said = says().await.expect("Other can't be rendered");
+        assert!(said.starts_with("Movie has no video yet."), "{said}");
+        let render = reqwest::Client::new().post(format!("{}/runs", film.at)).json(&json!({"names": ["Other"], "on": ["rental"], "rewriter": "off"})).send().await.unwrap();
+        let (status, words) = (render.status(), render.text().await.unwrap());
+        assert!(status.is_client_error() && words.contains("Movie has no video yet."), "{status} {words}");
+        assert!(!on_its_way().contains_key("other"), "nothing is queued");
+        film.api.down().await.unwrap();
+    });
 }
 
 /// The highest of a size deleted for good takes its number with it, and a take deleted for good takes its upscales and their files.

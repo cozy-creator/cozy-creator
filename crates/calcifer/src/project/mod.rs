@@ -55,6 +55,8 @@ pub(crate) mod files_room_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
+mod stuck_tests;
+#[cfg(test)]
 mod owed_tests;
 #[cfg(test)]
 mod picture_size_tests;
@@ -5037,15 +5039,30 @@ async fn cancel(
 ) -> Result<Json<Cancelled>, Refusal> {
     let asked: Cancel = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
+    let told = {
+        let lock = project.folder.lock().map_err(Refusal)?;
+        stop_at_machines(&api, &project, &lock, &wanted(&lock, &asked.names, &asked.takes))
+    };
     // One transaction: what the walk owes dropped, and its answer with its key (cl-885). Its runs are asked to end inside it, before it
     // commits: a resend of one that never committed asks them again, which ends nothing twice.
     let done = project.folder.act(|| {
         project.canceled_ids.lock().expect("canceled lock").add(&asked.takes);
-        let done = cancelled(&api, &project, &asked.names, &asked.takes, &|_| "canceled".to_owned()).map_err(|Refusal(why)| why)?;
+        let mut done = cancelled(&api, &project, &asked.names, &asked.takes, &|_| "canceled".to_owned()).map_err(|Refusal(why)| why)?;
+        // One that ended since was asked to stop too.
+        done.canceled.extend(told.iter().filter(|run| !done.canceled.contains(run)).copied().collect::<Vec<_>>());
         keyed::answering(StatusCode::OK, &done);
         Ok(done)
     });
     Ok(Json(done.map_err(Refusal)?))
+}
+
+/// Whether a job of a box is `names`' or one of `takes`: a box's work, or one take of it by its id (cl-945). With `all` everything is.
+fn wanted(lock: &folder::Lock, names: &[String], takes: &[String]) -> impl Fn(&str, &str) -> bool + use<> {
+    let all = matches!(names, [only] if name_key(only) == name_key(ALL));
+    let keys: BTreeSet<String> = names.iter().map(|name| name_key(name)).collect();
+    // What a chat has asked of itself since, too (`chat_work`).
+    let takes = chat_work::with_next(lock, takes);
+    move |name, take| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take)
 }
 
 /// `names`' queued work dropped, its rows saying `why`, and their runs canceled, or with `all` everything's.
@@ -5053,11 +5070,8 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     let folder = &project.folder;
     let lock = folder.lock().map_err(Refusal)?;
     let all = matches!(names, [only] if name_key(only) == name_key(ALL));
-    let keys: BTreeSet<String> = names.iter().map(|name| name_key(name)).collect();
-    // What a chat has asked of itself since, too (`chat_work`).
+    let wanted = wanted(&lock, names, takes);
     let takes = chat_work::with_next(&lock, takes);
-    // A box's work, or one take of it by its id (cl-945).
-    let wanted = |name: &str, take: &str| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take);
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
     chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
@@ -5161,16 +5175,18 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
     Ok((dropped.into_iter().map(|job| job.asset).collect(), canceled))
 }
 
-/// Box `name`'s runs not yet ended, each told to stop at its machine now: what deletes it waits for the project's writer, which a
-/// run's own progress or another program may hold, and a held commit never keeps a render going.
-fn stop_at_machines(api: &Arc<Api>, project: &Project, name: &str) {
-    let (Ok(lock), Ok(store)) = (project.folder.lock(), api.calcifer.project_store(&project.id)) else { return };
-    let key = name_key(name);
-    for pending in lock.pending.values().filter(|pending| pending.run > 0 && name_key(&pending.asset) == key) {
+/// The runs of the jobs that `wanted` names, not yet ended, each told to stop at its machine now, and their numbers: what cancels or deletes them
+/// waits for the project's writer, which a run's own progress or another program may hold, or the disk that this very run keeps busy (cl-1906).
+/// None of that keeps a render going.
+fn stop_at_machines(api: &Arc<Api>, project: &Project, lock: &folder::Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Vec<u64> {
+    let (mut told, Ok(store)) = (vec![], api.calcifer.project_store(&project.id)) else { return vec![] };
+    for (_, pending) in lock.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))) {
         if let Ok(Some(row)) = store.run_by_number(pending.run) && row.state != crate::store::State::Settled {
             api.calcifer.stop_at_machine(&row.id);
+            told.push(pending.run);
         }
     }
+    told
 }
 
 /// `source` kept as a file of the project, in the lock.
