@@ -40,16 +40,6 @@ body:has(.compare-takes) :is(.focus-viewport, .tools, .zoom, .canvas-root) {
   flex-wrap: wrap;
   min-width: 0;
 }
-/* Leave the bottom-left notification bell and its unread badge beside the footer
-   hint, playback error, transport, and source marks, including when controls wrap
-   or the marks scroll sideways. */
-.compare-stage ~ :is(.compare-bar, span) {
-  margin-inline-start: calc(var(--zoom-h) + 16px);
-}
-/* Pictures have no bar under them: there the first one's facts leave the bell its place. */
-.compare-stage:last-child > figure:first-child .compare-facts {
-  padding-inline-start: calc(var(--zoom-h) + 8px);
-}
 .compare-bar h2 {
   margin: 0 8px 0 0;
   font-size: var(--title);
