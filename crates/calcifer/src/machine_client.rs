@@ -388,7 +388,7 @@ impl Machine {
     fn kept(&self, spki: &[u8; 32]) -> Option<(String, project_vault::blob::BlobKey)> {
         match &self.store {
             Some(store) => store.as_ref().ok()?.0.derive_scope(spki).ok(),
-            None => self.scratch_secret.as_ref()?.as_project().ok()?.derive_scope(spki).ok(),
+            None => self.scratch_secret.as_ref()?.derive_kept_scope(spki).ok(),
         }
     }
 

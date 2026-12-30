@@ -184,7 +184,7 @@ pub(crate) fn validate_scope_id(scope: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Whether `scope` is an encrypted project's; `scratch:` holds what belongs to none.
+/// Whether `scope` is an encrypted project's, or kept like one (`project_vault::wrap::NO_PROJECT`); `scratch:` holds what belongs to none.
 pub(crate) fn is_project(scope: &str) -> bool {
     scope.starts_with("project:")
 }

@@ -2950,6 +2950,53 @@ async fn a_rental_keeps_a_project_that_only_the_project_opens() {
     api.machines.close();
 }
 
+/// What belongs to no project is kept on such a rental as a project is: its runs' files are in memory, it closes as this computer goes, and
+/// only this computer opens it again. But it isn't counted among the projects that are locked there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_belongs_to_no_project_is_no_locked_project() {
+    use engine::in_process::SealedVaultWorkerServer as Server;
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, project, _) = super::super::plain_tests::stage(temp.path()).await;
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5e; 32]).unwrap();
+    let key_path = temp.path().join("rented-key.pem");
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = Server::start_hosted(there.path(), [1; 32], vec![key.verifying_key()]).await.unwrap();
+    let way = Way::to(server.address()).await;
+    let row = rental("rented", &way.address, &server, key_path);
+    api.calcifer.store().put_machine(&row).unwrap();
+    follow(&api, "rented").await;
+    let link = api.calcifer.link("rented").unwrap().unwrap();
+    let of_project = crate::private_io::existing_run_link(&project.located(), "rented", &link).await.unwrap();
+    let opens = async |link: &crate::link::Link| link.cancel(&crate::store::Sent::for_test("a-run-it-never-had")).await.map(drop);
+
+    opens(&link).await.unwrap();
+    let [none] = &server.open_scopes()[..] else { panic!("{:?}", server.open_scopes()) };
+    assert!(none.starts_with(project_vault::wrap::NO_PROJECT), "{none}");
+    let files = server.run_root(none).unwrap();
+    assert!(files.starts_with("/dev/shm") && files.is_dir(), "{}", files.display());
+    opens(&of_project).await.unwrap();
+    assert_eq!(server.open_scopes().len(), 2);
+
+    // This computer goes and comes back: both have closed, and it's told of the project alone.
+    way.cut(true);
+    for _ in 0..1000 {
+        if server.open_scopes().is_empty() { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(server.open_scopes(), Vec::<String>::new());
+    assert!(!files.exists());
+    let frame = link.status().await.unwrap();
+    assert_eq!(frame.vault_scopes.iter().filter(|scope| scope.locked).count(), 2);
+    api.machines.observe("rented", frame);
+    assert_eq!(api.machines.picture(&row).unwrap().status.unwrap().locked_projects, 1);
+    opens(&link).await.unwrap();
+    assert_eq!(server.open_scopes(), [none.clone()]);
+    api.machines.close();
+}
+
 /// Before an ordinary project is deleted, its settings can name the joined computers that have runs of it, left ones too: those stay there.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
