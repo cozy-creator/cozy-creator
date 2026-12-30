@@ -1200,6 +1200,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_machine_that_keeps_nothing_says_that_its_rental_ends() {
+        for (keeps, code) in [(false, "machine_released"), (true, "machine_sleeps")] {
+            let dir = tempfile::tempdir().unwrap();
+            let lifecycle = Lifecycle::open(dir.path().join("idle.json"), true, true, 900_000).unwrap();
+            lifecycle.sleeps.store(keeps, Ordering::Release);
+            let late = now_ms() + 1_000_000;
+            assert!(lifecycle.claim_at(late).unwrap() && lifecycle.released());
+            assert_eq!(lifecycle.gives_up_its_rental(), !keeps);
+            assert_eq!(lifecycle.admit().err().unwrap().code, code);
+            assert_eq!(lifecycle.renew_at(late).unwrap_err().code, code);
+        }
+    }
+
+    #[test]
     fn keepalive_continues_past_60_minutes_while_renewed_and_releases_when_idle() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("idle.json");
