@@ -595,6 +595,87 @@ fn a_long_tail_is_written_whole_at_the_first_edit_after_it_was_read() {
     }
 }
 
+/// The pages of `path` once all of its log is in it, as a database without one.
+fn pages(conn: &Connection, path: &Path) -> Vec<Vec<u8>> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let mut all = std::fs::read(path).unwrap();
+    all[18..20].fill(1);
+    all.chunks(4096).map(<[u8]>::to_vec).collect()
+}
+
+/// Whatever part of an edit a database has: it agrees with itself only if that's all of the edit or none, as far as anything of the project
+/// says. And it stands only without any of it, as a page of `meta` or the document is one in which nothing need show.
+#[test]
+fn a_part_of_an_edit_shows() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, part) = (temp.path().join(DB), temp.path().join("part.db"));
+    let mut conn = current(&path);
+    fn boxed(n: usize) -> Boxed {
+        Boxed { id: format!("box-{n}"), name: format!("note_{n}"), fields: vec![("text".into(), serde_json::json!(format!("Part {n} of the harbour. ").repeat(n % 9 + 1)))], ..Default::default() }
+    }
+    let save = |conn: &mut Connection, change: &dyn Fn(&mut Stored)| {
+        let before = load(conn, &path).unwrap();
+        let mut after = before.clone();
+        change(&mut after);
+        commit(conn, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+    };
+    save(&mut conn, &|after| Arc::make_mut(&mut after.written).boxes.extend((0..150).map(boxed)));
+    for n in 0..5 {
+        save(&mut conn, &|after| Arc::make_mut(&mut after.written).boxes[n * 20].fields[0].1 = serde_json::json!(format!("draft {n}")));
+    }
+    type Change = dyn Fn(&mut Stored);
+    let changes: [&Change; 5] = [
+        &|after| Arc::make_mut(&mut after.written).boxes[70].fields[0].1 = serde_json::json!("The crane turns."),
+        &|after| Arc::make_mut(&mut after.written).boxes[70].fields[0].1 = serde_json::json!("The tide comes in. ".repeat(500)),
+        &|after| Arc::make_mut(&mut after.written).boxes.push(boxed(200)),
+        &|after| drop(Arc::make_mut(&mut after.written).boxes.pop()),
+        &|after| Arc::make_mut(&mut after.written).boxes[70].name = "quay".into(),
+    ];
+    let said = |conn: &Connection| {
+        let rows = |table: &str| {
+            let mut rows = conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2")).unwrap();
+            let columns = rows.column_count();
+            let rows = rows.query_map([], |row| (0..columns).map(|at| row.get::<_, Sql>(at)).collect::<rusqlite::Result<Vec<_>>>()).unwrap();
+            format!("{:?}", rows.collect::<Vec<_>>())
+        };
+        ["meta", HEAD, BOXES, FIELDS, CANVAS, "crdt_document", "crdt_tail"].map(rows)
+    };
+    for (kind, change) in changes.into_iter().enumerate() {
+        let was = (pages(&conn, &path), said(&conn));
+        save(&mut conn, change);
+        let log = std::fs::read(temp.path().join("project.db-wal")).unwrap();
+        for frame in log[32..].chunks_exact(4096 + 24).take_while(|frame| frame[8..16] == log[16..24]) {
+            let number = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+            assert!(number == 1 || was.0.get(number - 1).is_none_or(|page| page[..] != frame[24..]), "edit {kind} writes page {number} as it was");
+        }
+        let is = (pages(&conn, &path), said(&conn));
+        let changed: Vec<_> = (0..was.0.len().max(is.0.len())).filter(|at| was.0.get(*at) != is.0.get(*at)).collect();
+        assert!((3..=14).contains(&changed.len()), "edit {kind}: {changed:?}");
+        let mut stood = 0;
+        for some in 0..1_usize << changed.len() {
+            let copied: Vec<_> = changed.iter().enumerate().filter(|(bit, _)| some >> bit & 1 == 1).map(|(_, at)| *at).filter(|at| *at < is.0.len()).collect();
+            let mut mix = was.0.clone();
+            for at in &copied {
+                mix.resize(mix.len().max(at + 1), vec![0; 4096]);
+                mix[*at] = is.0[*at].clone();
+            }
+            std::fs::write(&part, mix.concat()).unwrap();
+            let left = Connection::open(&part).unwrap();
+            let has: Vec<_> = copied.iter().map(|at| *at as u32 + 1).collect();
+            let (agrees, stands) = (agrees(&left, &part).unwrap_or(false), stands(&left, &has, &part).unwrap_or(false));
+            if agrees {
+                stood += 1;
+                let now = said(&left);
+                assert!(now == was.1 || now == is.1, "edit {kind} with pages {has:?} of {changed:?}");
+                assert!(!stands || now == was.1, "edit {kind} stands with pages {has:?} of {changed:?}");
+            }
+            assert!(agrees || !stands);
+            assert!(!has.is_empty() || stands, "edit {kind}: not even before it");
+        }
+        assert!(stood >= 2, "edit {kind}: neither before nor after it");
+    }
+}
+
 /// The check of a project with a box of several megabytes sorts it in memory, not in a file.
 #[cfg(target_os = "linux")]
 #[test]
