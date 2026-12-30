@@ -139,7 +139,8 @@ jobs:
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             [ -z "$REF" ] || [ "$SCOPE" = cpu ] || { echo "::error::a run with a rented GPU tests the ref it runs on: start it with --ref $REF"; exit 1; }
-            target=$GITHUB_REF_NAME; [ -z "$REF" ] || target=refs/heads/$REF
+            # Its commit now, so that each job tests the same one.
+            target=$GITHUB_REF_NAME; [ -z "$REF" ] || target=$(git ls-remote --exit-code origin "refs/heads/$REF" | cut -f1)
             echo "target_ref=$target" >> "$GITHUB_OUTPUT"
             case "$SCOPE" in
               cpu) echo "run_cpu=true" >> "$GITHUB_OUTPUT"; echo "run_gpu=false" >> "$GITHUB_OUTPUT" ;;
